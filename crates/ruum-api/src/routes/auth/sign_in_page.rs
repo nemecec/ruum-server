@@ -40,7 +40,7 @@ fn accepts_html(item: &str) -> bool {
 }
 
 /// The language of the page: the one that the sign-in started with, else the browser's.
-pub(super) fn page_language(flow: Option<PageLanguage>, headers: &HeaderMap) -> PageLanguage {
+fn page_language(flow: Option<PageLanguage>, headers: &HeaderMap) -> PageLanguage {
     flow.unwrap_or_else(|| {
         PageLanguage::of_accept_language(
             headers
@@ -129,16 +129,28 @@ fn texts(problem: Problem, language: PageLanguage) -> Texts {
 }
 
 /// The link that starts the sign-in again. `return_to` stays when it fits into the cookie of the
-/// new sign-in.
-fn login_link(state: &AppState, return_to: Option<&str>, language: PageLanguage) -> String {
+/// new sign-in. The identity provider gets the language that the sign-in asked for, or Estonian from
+/// the browser. Without either it follows the browser itself, which may want a language that this
+/// page does not have.
+fn login_link(
+    state: &AppState,
+    return_to: Option<&str>,
+    asked: Option<PageLanguage>,
+    page: PageLanguage,
+) -> String {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
     if let Some(r) = return_to
         && sign_in_can_return_to(state, r).unwrap_or(false)
     {
         q.append_pair("return_to", r);
     }
-    q.append_pair("ui_locales", language.tag());
-    format!("/v1/auth/login?{}", q.finish())
+    if let Some(language) = asked.or((page != PageLanguage::En).then_some(page)) {
+        q.append_pair("ui_locales", language.tag());
+    }
+    match q.finish().as_str() {
+        "" => "/v1/auth/login".into(),
+        query => format!("/v1/auth/login?{query}"),
+    }
 }
 
 /// The sign-in page of the web UI, where the person picks a way to sign in.
@@ -153,14 +165,17 @@ fn choose_link(return_to: Option<&str>) -> String {
     }
 }
 
-/// The page for `problem` in place of `answer`, the JSON answer of the same failure.
+/// The page for `problem` in place of `answer`, the JSON answer of the same failure. `asked` is
+/// the language that the sign-in started with.
 pub(super) fn page(
     state: &AppState,
+    headers: &HeaderMap,
     answer: Response,
     problem: Problem,
-    language: PageLanguage,
+    asked: Option<PageLanguage>,
     return_to: Option<&str>,
 ) -> Response {
+    let language = page_language(asked, headers);
     // The sign-in checked it when it started; a page never links to another site either way.
     let return_to = return_to.filter(|r| valid_return_to(r));
     let en = language == PageLanguage::En;
@@ -176,7 +191,7 @@ pub(super) fn page(
     };
     let (first, second) = match problem {
         Problem::Expired | Problem::Cancelled | Problem::Failed => (
-            (login_link(state, return_to, language), again),
+            (login_link(state, return_to, asked, language), again),
             Some((choose_link(return_to), other_way)),
         ),
         Problem::SignedInAlready => (
@@ -189,7 +204,7 @@ pub(super) fn page(
         Problem::NotInvited => ((choose_link(return_to), other_way), None),
         Problem::ReturnToTooLong => (
             (
-                login_link(state, None, language),
+                login_link(state, None, asked, language),
                 if en { "Sign in" } else { "Logi sisse" },
             ),
             None,
@@ -351,10 +366,53 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(html.contains("Sign-in expired"), "{html}");
         assert!(
-            html.contains("href=\"/v1/auth/login?return_to=%2Ffiles&amp;ui_locales=en\""),
+            html.contains("href=\"/v1/auth/login?return_to=%2Ffiles\""),
             "{html}"
         );
         is_page(&headers, &html);
+    }
+
+    /// The new sign-in has the language of the first one. A browser with a language that we do not
+    /// have gets an English page, but the provider is not told to use English.
+    #[tokio::test]
+    async fn a_new_sign_in_keeps_the_language_of_the_first() {
+        let (app, _, state) = app();
+        for (asked, browser, link) in [
+            (None, "de", "return_to=%2Ffiles"),
+            (None, "en", "return_to=%2Ffiles"),
+            (None, "et", "return_to=%2Ffiles&amp;ui_locales=et"),
+            (
+                Some(PageLanguage::En),
+                "et",
+                "return_to=%2Ffiles&amp;ui_locales=en",
+            ),
+        ] {
+            let fc = flow_cookie(&state, "s1", "/files", asked, 60);
+            let headers = [
+                ("cookie", fc.as_str()),
+                ("accept-language", browser),
+                BROWSER,
+            ];
+            let (_, _, html) = get(&app, "/v1/auth/callback?code=no&state=s1", &headers).await;
+            let link = format!("href=\"/v1/auth/login?{link}\"");
+            assert!(html.contains(&link), "{asked:?} {browser}: {html}");
+        }
+    }
+
+    /// A callback whose query is not readable is a page for a person too, with the status of the
+    /// JSON answer.
+    #[tokio::test]
+    async fn a_malformed_callback_is_a_page_too() {
+        let (app, _, _) = app();
+        let uri = "/v1/auth/callback?code=x&state=a&state=b";
+        let (json_status, _, json) = get(&app, uri, &[]).await;
+        assert_eq!(json_status, StatusCode::BAD_REQUEST);
+        assert!(json.starts_with("{\"error\""), "{json}");
+        let (status, headers, html) = get(&app, uri, &[BROWSER]).await;
+        assert_eq!(status, json_status);
+        is_page(&headers, &html);
+        assert!(html.contains("Sign-in didn&#39;t work"), "{html}");
+        assert!(html.contains("href=\"/v1/auth/login\""), "{html}");
     }
 
     /// Time ran out, an old link, another browser: one page, the status of the JSON answer.
@@ -371,10 +429,7 @@ mod tests {
                 assert_eq!((status, status), (json_status, StatusCode::BAD_REQUEST));
                 is_page(&headers, &html);
                 assert!(html.contains("Sign-in expired"), "{html}");
-                assert!(
-                    html.contains("href=\"/v1/auth/login?ui_locales=en\""),
-                    "{html}"
-                );
+                assert!(html.contains("href=\"/v1/auth/login\""), "{html}");
                 assert!(!html.contains("secret-code"), "{html}");
             }
         }
@@ -591,13 +646,13 @@ mod tests {
             .unwrap()
             .0
             .clone();
-        let flow = None;
         let res = super::page(
             &state,
+            &HeaderMap::new(),
             answer,
             super::Problem::Failed,
-            PageLanguage::Et,
-            flow,
+            Some(PageLanguage::Et),
+            None,
         );
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(

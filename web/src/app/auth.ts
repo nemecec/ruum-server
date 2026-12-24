@@ -1,18 +1,20 @@
 import type { paths } from '../api/client'
-import { browserLanguages, resolveLocale, SOURCE_LANGUAGE } from '../i18n/config'
+import { browserLanguages, catalogueFor, SOURCE_LANGUAGE } from '../i18n/config'
 
 type LoginQuery = NonNullable<paths['/v1/auth/login']['get']['parameters']['query']>
 export type Idp = NonNullable<LoginQuery['idp']>
 type LoginLanguage = NonNullable<LoginQuery['ui_locales']>
 
 /**
- * The language to ask the identity provider for (`ui_locales`): only when it is not plain English
- * in an English browser. A person who picked another language than the browser's gets it too.
+ * The language to ask the identity provider for (`ui_locales`): Estonian, and English that the
+ * person picked in a browser with another first language. English that the UI only falls back to
+ * is not sent: the provider can have the language of a German browser, which the UI has not.
  */
-export function loginLanguage(language: string): LoginLanguage | undefined {
-  const byBrowser = resolveLocale(null, browserLanguages()).language
-  if (language !== 'en' && language !== 'et') return undefined
-  return language === SOURCE_LANGUAGE && byBrowser === SOURCE_LANGUAGE ? undefined : language
+export function loginLanguage(language: string, preference: string | null): LoginLanguage | undefined {
+  if (language === 'et') return 'et'
+  if (language !== SOURCE_LANGUAGE || !preference || catalogueFor(preference) !== SOURCE_LANGUAGE) return undefined
+  const first = browserLanguages()[0]
+  return first && catalogueFor(first) === SOURCE_LANGUAGE ? undefined : 'en'
 }
 
 /** The contract allows only relative paths in the UI (`^/[^/\\]`) as `return_to`. */

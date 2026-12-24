@@ -17,8 +17,10 @@
 //!   (and the preview) the host resolves to now, and carry the hash of the nonce of the browser's
 //!   `__Host-ruum_auth`; then the core redeems the code once. The answer sets `__Host-ruum_app`
 //!   (a random session secret, never a token; 12 hours) and redirects to `return_to`. Anything
-//!   else is `400`, sets no session and **spends the code**. `code` and `state` may still come in
-//!   the query, from a platform of the release before; no platform of this release sends them so.
+//!   else is `400`, sets no session and **spends the code**. A callback that does not carry the hash of
+//!   this browser's nonce leaves the nonce alone: it can be of another tab, or of another site.
+//!   `code` and `state` may still come in the query, from a platform of the release before; no
+//!   platform of this release sends them so.
 //! - `POST /.ruum/v1/auth/logout`: ends the session in the core (`204`).
 //!
 //! Every cookie of the gateway is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
@@ -288,9 +290,13 @@ async fn callback(
     uri: &axum::http::Uri,
     headers: &HeaderMap,
 ) -> Response {
-    let refuse = || {
+    // The nonce goes only with its own sign-in: one browser has one, so a callback of an older tab
+    // must not end the sign-in that runs in a newer one.
+    let refuse = |own_nonce: bool| {
         let mut r = pages::sign_in_again(site.look(), SignInStop::Expired, language(headers));
-        add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
+        if own_nonce {
+            add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
+        }
         add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
         r
     };
@@ -299,13 +305,13 @@ async fn callback(
         (Some(code), _) => (code.clone(), q.get("state").cloned().unwrap_or_default()),
         (None, Some(both)) => match both.split_once('.') {
             Some((code, state)) => (code.to_string(), state.to_string()),
-            None => return refuse(),
+            None => return refuse(false),
         },
-        (None, None) => return refuse(),
+        (None, None) => return refuse(false),
     };
     let Some(return_to) = checked_state(gw, site, &state, headers) else {
         spend_code(gw, site, &code).await;
-        return refuse();
+        return refuse(false);
     };
     let redeemed = gw
         .core
@@ -317,7 +323,7 @@ async fn callback(
         .await;
     let session = match redeemed {
         Ok(Some(s)) if is_random_value(&s.session) => s,
-        Ok(_) => return refuse(),
+        Ok(_) => return refuse(true),
         Err(e) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the sign-in callback failed");
             return pages::unavailable(site.look());

@@ -668,3 +668,55 @@ async fn an_old_app_callback_offers_a_new_sign_in() {
         assert!(!page.contains("<script"), "{page}");
     }
 }
+
+/// Backlog A-32: an app sign-in has 20 minutes, in its state and in its nonce cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_sign_in_has_twenty_minutes() {
+    use base64::Engine as _;
+    let w = World::new().await.unwrap();
+    let (_, _, _, host) = app_scene(&w).await;
+    let start = w
+        .gateway_get(&host, "/.ruum/v1/auth/start?return_to=/", None)
+        .await
+        .unwrap();
+    let cookies = start.set_cookies().join("\n");
+    assert!(cookies.contains("__Host-ruum_auth="), "{cookies}");
+    assert!(cookies.ends_with("; Max-Age=1200"), "{cookies}");
+    let login = url::Url::parse(start.header("location").unwrap()).unwrap();
+    let (_, state) = login.query_pairs().find(|(k, _)| k == "app_state").unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(state.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+    let time = |name: &str| claims[name].as_i64().unwrap();
+    assert_eq!(time("exp") - time("iat"), 1200);
+}
+
+/// Two tabs share the one nonce cookie, and any site can open the callback. Neither the older
+/// tab nor a callback without a sign-in ends the sign-in that started last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_callback_leaves_another_sign_in_alone() {
+    let w = World::new().await.unwrap();
+    let (_, _, u, host) = app_scene(&w).await;
+    let (old, _) = code_for(&w, &u, &host).await;
+    let (new, nonce) = code_for(&w, &u, &host).await;
+    let nonce = format!("__Host-ruum_auth={nonce}");
+    let callback = "/.ruum/v1/auth/callback";
+    for target in [&old, callback, &format!("{callback}?code=x&state=y")] {
+        let r = w.gateway_get(&host, target, Some(&nonce)).await.unwrap();
+        assert_eq!(r.status, 400, "{target}");
+        assert!(!has_session(&r));
+        assert_eq!(cookie_value(&r, "__Host-ruum_auth"), None, "{target}");
+    }
+    let r = w.gateway_get(&host, &new, Some(&nonce)).await.unwrap();
+    assert_eq!(r.status, 302, "{}", r.text());
+    assert!(has_session(&r));
+    // The nonce ends with its own sign-in, also when the code was used already.
+    assert_eq!(cookie_value(&r, "__Host-ruum_auth").as_deref(), Some(""));
+    let again = w.gateway_get(&host, &new, Some(&nonce)).await.unwrap();
+    assert_eq!(again.status, 400);
+    assert_eq!(
+        cookie_value(&again, "__Host-ruum_auth").as_deref(),
+        Some("")
+    );
+}

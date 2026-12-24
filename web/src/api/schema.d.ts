@@ -8071,7 +8071,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The request is malformed. A page for a browser (see `loginCallback`). */
+            /** @description The request is malformed. The error JSON, but a page for a browser when `return_to` is too long (see `loginCallback`). */
             400: {
                 headers: {
                     [name: string]: unknown;

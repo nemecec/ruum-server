@@ -296,7 +296,12 @@ impl OidcClient for HttpOidcClient {
             .send()
             .await
             .map_err(|e| unavailable(&format!("OIDC token endpoint: {e}")))?;
-        if !res.status().is_success() {
+        // A provider that is down or busy did not judge the code.
+        let status = res.status();
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(unavailable(&format!("OIDC token endpoint: {status}")));
+        }
+        if !status.is_success() {
             return Err(unauthenticated(
                 "the identity provider refused the sign-in code",
                 "start the sign-in again",
@@ -417,13 +422,17 @@ mod login_url_tests {
 
     /// A client that has read a stub discovery document.
     fn stub_client(s: OidcSettings) -> HttpOidcClient {
+        stub_client_at(s, "https://auth.example/oauth/v2/token")
+    }
+
+    fn stub_client_at(s: OidcSettings, token_endpoint: &str) -> HttpOidcClient {
         let client = HttpOidcClient::new(s, None).unwrap();
         client
             .discovery
             .set(Discovery {
                 issuer: "https://auth.example".into(),
                 authorization_endpoint: "https://auth.example/oauth/v2/authorize".into(),
-                token_endpoint: "https://auth.example/oauth/v2/token".into(),
+                token_endpoint: token_endpoint.into(),
                 jwks_uri: "https://auth.example/oauth/v2/keys".into(),
                 end_session_endpoint: None,
                 id_token_signing_alg_values_supported: vec![],
@@ -461,6 +470,40 @@ mod login_url_tests {
             let url = url::Url::parse(&start.authorize_url).unwrap();
             let found = url.query_pairs().find(|(k, _)| k == "ui_locales");
             assert_eq!(found.map(|(_, v)| v.into_owned()).as_deref(), sent);
+        }
+    }
+
+    /// A provider that is down is not a refused code: the person reads "didn't work", not "expired".
+    #[tokio::test]
+    async fn only_an_answer_about_the_code_refuses_it() {
+        use crate::error::ErrorCode;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, code) in [
+            ("400 Bad Request", ErrorCode::Unauthenticated),
+            ("401 Unauthorized", ErrorCode::Unauthenticated),
+            ("429 Too Many Requests", ErrorCode::Unavailable),
+            ("500 Internal Server Error", ErrorCode::Unavailable),
+            ("503 Service Unavailable", ErrorCode::Unavailable),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/token", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 16 * 1024];
+                let _ = s.read(&mut request).await.unwrap();
+                let answer =
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                s.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let client = stub_client_at(settings(&[]), &url);
+            let start = client.start_login(None, None, None).await.unwrap();
+            let refused = client.finish_login("code", &start).await;
+            server.await.unwrap();
+            assert!(
+                matches!(&refused, Err(Error::Api(e)) if e.code == code),
+                "{status}: {:?}",
+                refused.err()
+            );
         }
     }
 

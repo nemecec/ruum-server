@@ -195,7 +195,8 @@ paths:
         '400':
           description: |
             `return_to` is not a path on this origin, or it is too long to keep during the sign-in
-            (about 1000 characters): the page then says so and starts the sign-in without it.
+            (about 1000 characters). Only the page of an address that is too long has a link that
+            starts the sign-in without it.
   /.ruum/v1/auth/callback:
     post:
       tags: [auth]

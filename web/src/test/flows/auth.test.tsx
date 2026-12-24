@@ -36,12 +36,16 @@ describe('sign-in', () => {
       const google = await screen.findByRole('link', { name: "Jätka Google'iga" })
       expect(google).toHaveAttribute('href', '/v1/auth/login?return_to=%2Ffiles&idp=google&ui_locales=et')
       // English picked in an Estonian browser is said too; the pseudo-locale of the tests never is.
-      expect(loginLanguage('en')).toBe('en')
-      expect(loginLanguage('en-XA')).toBeUndefined()
+      expect(loginLanguage('en', 'en-GB')).toBe('en')
+      expect(loginLanguage('en-XA', 'en-XA')).toBeUndefined()
+      // A language that the UI does not have: the provider may have it, unless the person picked.
+      browser.mockReturnValue(['de-DE', 'en'])
+      expect(loginLanguage('en', null)).toBeUndefined()
+      expect(loginLanguage('en', 'en')).toBe('en')
     } finally {
       browser.mockRestore()
     }
-    expect(loginLanguage('en')).toBeUndefined()
+    expect(loginLanguage('en', 'en')).toBeUndefined()
   })
 
   it('never puts an absolute URL in return_to', () => {

@@ -516,9 +516,10 @@ async fn start_platform_login(
         }
         return Ok(sign_in_page::page(
             state,
+            headers,
             error.into_response(),
             Problem::ReturnToTooLong,
-            sign_in_page::page_language(language, headers),
+            language,
             None,
         ));
     };
@@ -588,9 +589,9 @@ async fn callback_page(
         },
         other => other,
     };
-    let language = sign_in_page::page_language(flow.as_ref().and_then(|f| f.language), headers);
+    let asked = flow.as_ref().and_then(|f| f.language);
     let return_to = flow.map(|f| f.start.return_to);
-    sign_in_page::page(state, answer, problem, language, return_to.as_deref())
+    sign_in_page::page(state, headers, answer, problem, asked, return_to.as_deref())
 }
 
 /// OIDC callback. `GET /v1/auth/callback` (operationId `loginCallback`).
@@ -606,8 +607,16 @@ async fn callback_page(
 pub async fn login_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
-    QueryParams(q): QueryParams<CallbackQuery>,
+    query: Result<QueryParams<CallbackQuery>, Response>,
 ) -> Response {
+    let q = match query {
+        Ok(QueryParams(q)) => q,
+        // The query names no flow, so there is no flow cookie to read or to clear.
+        Err(answer) if sign_in_page::wants_page(&headers) => {
+            return sign_in_page::page(&state, &headers, answer, Problem::Failed, None, None);
+        }
+        Err(answer) => return answer,
+    };
     let flow_cookie = q
         .state
         .as_deref()
