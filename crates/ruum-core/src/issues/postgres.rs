@@ -1220,6 +1220,21 @@ impl IssueStore for PgIssueStore {
         Ok(out)
     }
 
+    async fn try_lock_report_sweep(&self) -> Result<Option<Box<dyn Send>>> {
+        let mut tx = self.pool.begin().await?;
+        crate::db_pool::hold_while_idle(&mut tx).await?;
+        let got: bool = sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtextextended('ruum.issue_report_sweep', 0))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if got {
+            Ok(Some(Box::new(tx)))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let name: Option<String> = sqlx::query_scalar(
@@ -1564,6 +1579,26 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+    }
+
+    /// Backlog T-185: one server at a time sweeps the reports, and the next one can after it.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn one_server_at_a_time_sweeps_the_reports(pool: PgPool) {
+        let (a, b) = (PgIssueStore::new(pool.clone()), PgIssueStore::new(pool));
+        let held = a.try_lock_report_sweep().await.unwrap();
+        assert!(held.is_some());
+        assert!(b.try_lock_report_sweep().await.unwrap().is_none());
+        drop(held);
+        // The rollback of the dropped transaction runs when its connection is used again.
+        let mut next = None;
+        for _ in 0..50 {
+            next = b.try_lock_report_sweep().await.unwrap();
+            if next.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(next.is_some());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

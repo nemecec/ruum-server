@@ -22,7 +22,8 @@ pub const MAX_NEW_GROUPS_PER_BATCH: usize = 32;
 /// The most distinct fingerprints one ingest batch routes one by one (one group lookup each,
 /// under the app's admission lock). Every further fingerprint of the batch counts under the
 /// app's hourly "more new errors" parent without a lookup, also when it has a group of its
-/// own (Kimi re-check 2, finding 1).
+/// own (Kimi re-check 2, finding 1). A fingerprint that found no group and could not open one
+/// (admission lock not free in time, unmapped frames) counts too.
 pub const MAX_ROUTED_PER_BATCH: usize = 256;
 
 /// Overflow parents already looked up in this batch (by fingerprint).

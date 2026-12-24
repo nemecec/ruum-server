@@ -958,9 +958,37 @@ pub trait TelemetryIngest: Send + Sync {
     }
 }
 
+/// Records dropped by a store's size limits (Loki `MAX_LOG_LINE`, Mimir `MAX_LABEL_VALUE`)
+/// before metering and writing (backlog P-98).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteSkipped {
+    pub logs: u64,
+    pub metrics: u64,
+    pub raw_copies_stripped: u64,
+}
+
+/// The metrics and traces of a tenant that are past its plan's days (backlog T-512).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OldRecords {
+    /// Metric points.
+    pub metrics: u64,
+    /// Traces with a span of that age. A store may stop at its search limit.
+    pub traces: u64,
+    /// The start of the time that was counted; older records are not in the numbers. `None`: all
+    /// were counted.
+    pub counted_from: Option<OffsetDateTime>,
+}
+
 /// The telemetry store: one storage tenant per Ruum tenant.
 #[async_trait]
 pub trait TelemetryStore: Send + Sync {
+    /// Drops records that exceed this store's size limits (Loki `MAX_LOG_LINE`, Mimir
+    /// `MAX_LABEL_VALUE`) before metering and writing, so skipped records are neither counted
+    /// as stored nor metered (backlog P-98). The default drops nothing (memory store).
+    fn filter_for_store(&self, _batch: &mut ClassifiedBatch) -> WriteSkipped {
+        WriteSkipped::default()
+    }
+
     /// Writes classified records into the storage tenant of `identity.tenant`. The storage
     /// tenant comes only from the identity.
     async fn write(&self, identity: &SourceIdentity, batch: ClassifiedBatch) -> Result<()>;
@@ -990,6 +1018,26 @@ pub trait TelemetryStore: Send + Sync {
     /// T-323, [`retention`]). A store may take minutes to leave them out of its answers and longer
     /// to delete them from its files; the day between two sweeps covers both.
     async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()>;
+
+    /// Counts the metrics and traces of `tenant` older than `before` (backlog T-512). Changes
+    /// nothing.
+    async fn count_old_metrics_and_traces(
+        &self,
+        _tenant: TenantId,
+        _before: OffsetDateTime,
+    ) -> Result<OldRecords> {
+        Ok(OldRecords::default())
+    }
+
+    /// Deletes the metrics and traces of `tenant` older than `before`. `None`: this store cannot
+    /// delete them for one tenant, and nothing changed (Mimir and Tempo, T-512).
+    async fn expire_metrics_and_traces(
+        &self,
+        _tenant: TenantId,
+        _before: OffsetDateTime,
+    ) -> Result<Option<OldRecords>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------- keys
@@ -1181,47 +1229,139 @@ impl PipelineIngest {
             }
             None => Vec::new(),
         };
+        let store_skipped = self.store.filter_for_store(&mut out);
+        apply_store_skipped(&mut report, store_skipped);
         if !out.is_empty() {
-            let bytes = out.byte_size();
-            report.bytes = bytes as u64;
-            // Meter first: when metering fails, nothing is stored (no stored telemetry without
-            // usage) and no error reaches an issue. A store failure after this charges bytes
-            // that were not stored; that is the safe side for budgets and hard caps (design
-            // 21.5). The monitoring attributes added below are not charged.
-            self.usage
-                .record(UsageEvent {
-                    tenant: identity.tenant,
-                    app: identity.app,
-                    deployment: None,
-                    charged: Charged::App,
-                    meter: Meter::TelemetryBytes,
-                    quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
-                    at: crate::now(),
-                })
-                .await?;
-            if let Some(s) = &self.services {
+            self.meter_and_write(
+                identity,
+                &target,
+                out,
+                &mut report,
+                &matcher,
+                &pseudonymizer,
+                errors::Visitor::Workload(subject),
+            )
+            .await?;
+        }
+        Ok((report, records))
+    }
+
+    /// Routes the errors of `out` to their issues, charges the batch and stores it.
+    ///
+    /// - **Routing before charging** (backlog T-202): a batch that is refused because its errors
+    ///   cannot be routed is not charged.
+    /// - **Charging before storing**: when metering fails, nothing is stored (no stored telemetry
+    ///   without usage). A store failure after it charges bytes that were not stored, for the whole
+    ///   batch or for one signal; that is the safe side for budgets and hard caps (design 21.5).
+    ///   The attributes that the routing adds are not charged.
+    /// - **One signal at a time** (backlog P-98): a failure of the first signal refuses the batch,
+    ///   and nothing is stored. After that, a signal that the store refuses is left out of the
+    ///   report's counts and the batch succeeds: a sender that sent it again would store the
+    ///   other signals twice.
+    #[allow(clippy::too_many_arguments)]
+    async fn meter_and_write(
+        &self,
+        identity: &SourceIdentity,
+        target: &SourceIdentity,
+        mut out: ClassifiedBatch,
+        report: &mut IngestReport,
+        matcher: &secrets::SecretMatcher,
+        pseudonymizer: &HmacPseudonymizer,
+        visitor: errors::Visitor<'_>,
+    ) -> Result<()> {
+        let bytes = out.byte_size();
+        let mut routed = match &self.services {
+            Some(s) => {
                 let monitor = &s.telemetry.monitor;
                 // Queue space first, so a busy queue leaves no issue write behind.
                 let reserved = monitor.reserve(s, identity, &out.logs).await?;
                 let counts = monitor
-                    .prepare(
-                        s,
-                        identity,
-                        &mut out.logs,
-                        &matcher,
-                        &pseudonymizer,
-                        errors::Visitor::Workload(subject),
-                    )
+                    .prepare(s, identity, &mut out.logs, matcher, pseudonymizer, visitor)
                     .await?;
-                monitor
-                    .write(self.store.as_ref(), &target, out, counts, reserved)
-                    .await?;
-            } else {
-                self.store.write(&target, out).await?;
+                Some((monitor, counts, reserved))
+            }
+            None => None,
+        };
+        self.usage
+            .record(UsageEvent {
+                tenant: identity.tenant,
+                app: identity.app,
+                deployment: None,
+                // Charged to the app, never a visitor (decision 0006-18, card G-2).
+                charged: Charged::App,
+                meter: Meter::TelemetryBytes,
+                quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
+                at: crate::now(),
+            })
+            .await?;
+        report.bytes = bytes as u64;
+
+        let ClassifiedBatch {
+            logs,
+            metrics,
+            spans,
+        } = out;
+        let mut stored_one = false;
+        if !logs.is_empty() {
+            let part = ClassifiedBatch {
+                logs,
+                ..Default::default()
+            };
+            match routed.take() {
+                Some((monitor, counts, reserved)) => {
+                    monitor
+                        .write(self.store.as_ref(), target, part, counts, reserved)
+                        .await?;
+                }
+                None => self.store.write(target, part).await?,
+            }
+            stored_one = true;
+        }
+        for (part, stored) in [
+            (
+                ClassifiedBatch {
+                    metrics,
+                    ..Default::default()
+                },
+                &mut report.stored_metrics,
+            ),
+            (
+                ClassifiedBatch {
+                    spans,
+                    ..Default::default()
+                },
+                &mut report.stored_spans,
+            ),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            match self.store.write(target, part).await {
+                Ok(()) => stored_one = true,
+                Err(e) if !stored_one => return Err(e),
+                Err(e) => {
+                    tracing::warn!(tenant = %identity.tenant, app = %identity.app, error = %e,
+                        records = *stored,
+                        "a signal of a stored batch could not be stored; its records are lost");
+                    *stored = 0;
+                }
             }
         }
-        Ok((report, records))
+        Ok(())
     }
+}
+
+/// Takes the records that the store would refuse for their size out of the report's counts.
+fn apply_store_skipped(report: &mut IngestReport, skipped: WriteSkipped) {
+    if skipped.logs > 0 {
+        report.stored_logs = report.stored_logs.saturating_sub(skipped.logs);
+        *report.dropped.entry(DropReason::ValueTooLong).or_default() += skipped.logs;
+    }
+    if skipped.metrics > 0 {
+        report.stored_metrics = report.stored_metrics.saturating_sub(skipped.metrics);
+        *report.dropped.entry(DropReason::ValueTooLong).or_default() += skipped.metrics;
+    }
+    report.raw_copies_skipped += skipped.raw_copies_stripped;
 }
 
 // ---------------------------------------------------------------------------- browser ingest (G-2)
@@ -1475,40 +1615,19 @@ impl PipelineIngest {
             None => Vec::new(),
         };
 
+        let store_skipped = self.store.filter_for_store(&mut out);
+        apply_store_skipped(&mut report, store_skipped);
         if !out.is_empty() {
-            let bytes = out.byte_size();
-            report.bytes = bytes as u64;
-            // Charged to the app, never a visitor (decision 0006-18, card G-2).
-            self.usage
-                .record(UsageEvent {
-                    tenant: identity.tenant,
-                    app: identity.app,
-                    deployment: None,
-                    charged: Charged::App,
-                    meter: Meter::TelemetryBytes,
-                    quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
-                    at: crate::now(),
-                })
-                .await?;
-            if let Some(s) = &self.services {
-                let monitor = &s.telemetry.monitor;
-                let reserved = monitor.reserve(s, identity, &out.logs).await?;
-                let counts = monitor
-                    .prepare(
-                        s,
-                        identity,
-                        &mut out.logs,
-                        &matcher,
-                        &pseudonymizer,
-                        errors::Visitor::Browser(meta),
-                    )
-                    .await?;
-                monitor
-                    .write(self.store.as_ref(), &target, out, counts, reserved)
-                    .await?;
-            } else {
-                self.store.write(&target, out).await?;
-            }
+            self.meter_and_write(
+                identity,
+                &target,
+                out,
+                &mut report,
+                &matcher,
+                &pseudonymizer,
+                errors::Visitor::Browser(meta),
+            )
+            .await?;
         }
         Ok((report, records))
     }

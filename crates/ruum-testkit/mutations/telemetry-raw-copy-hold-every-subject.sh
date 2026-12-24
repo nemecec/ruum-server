@@ -3,6 +3,6 @@
 # report keeps only the reporter's own values past normal retention.
 DESCRIPTION="a report holds the raw-copy keys of every subject of the visit"
 FILE="crates/ruum-core/src/telemetry/raw_copy/day_keys.rs"
-PERL='s/&& \(s\.subject == subject \|\|/\&\& (true ||/'
+PERL='s/&& \(s\.subject == subject \|\| \(until/\&\& (true || (until/'
 TESTS="-p ruum-core --lib telemetry::raw_copy::tests::a_report_holds_only_the_reporters_keys -- --exact"
 PLACEHOLDER=0

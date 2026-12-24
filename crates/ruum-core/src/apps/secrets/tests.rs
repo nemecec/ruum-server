@@ -12,6 +12,7 @@ use crate::identity::VerifiedLogin;
 use crate::journal::EventType;
 use crate::nodes::{NewNode, NodeKind, OnConflict};
 use crate::runtime::EnvValue;
+use crate::telemetry::secrets::SecretMatcher;
 use crate::tenants::{MemberRole, Tenant};
 use crate::{Services, UserId};
 use std::time::Duration;
@@ -1078,7 +1079,7 @@ async fn a_purge_deletes_the_secrets() {
     )
     .await
     .unwrap();
-    let hook = SecretPurge(w.s.apps.secrets().unwrap().store.clone());
+    let hook = SecretPurge(w.s.apps.secrets().unwrap());
     use crate::apps::provider::PurgeHook;
     hook.app_purged(w.team.id, app).await.unwrap();
     let s = w.s.apps.secrets().unwrap();
@@ -1499,6 +1500,9 @@ impl SecretStore for FailOptionsAt {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -1667,6 +1671,9 @@ impl SecretStore for ReplaceAfterGenerate {
     }
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
+    }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
     }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
@@ -2106,6 +2113,9 @@ impl SecretStore for StuckApp {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -2280,6 +2290,9 @@ impl SecretStore for DeletingStore {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -2342,4 +2355,200 @@ async fn a_start_never_goes_without_a_generated_value() {
             .err()
             .expect("refused");
     assert_eq!(code(&e), (409, Some("secret_changed".into())));
+}
+
+/// The opened values of an app, as the gateway route takes them, and the matcher of a batch.
+async fn redaction(w: &World, app: NodeId) -> (Arc<Vec<SecretValue>>, SecretMatcher) {
+    let values =
+        w.s.apps
+            .secret_values_for_redaction(w.team.id, app)
+            .await
+            .unwrap();
+    let matcher = SecretMatcher::new(values.iter().map(|s| s.expose()));
+    (values, matcher)
+}
+
+/// Backlog T-177: a new value is hidden from the next batch on, whichever server took it; without
+/// a change the values are kept; they go with the secret and with the app.
+#[tokio::test]
+async fn a_new_secret_is_hidden_at_once_inside_the_cache_window() {
+    let w = world().await;
+    let app = w.app("FreshSecret").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let kept = || secrets.redaction().contains_key(&(w.team.id, app));
+    let (v0, _) = redaction(&w, app).await;
+    assert!(v0.is_empty());
+    let (again, _) = redaction(&w, app).await;
+    assert!(Arc::ptr_eq(&v0, &again), "the values are opened once");
+
+    let first = "fresh-secret-value-alpha-1234";
+    let set = SetSecretInput {
+        value: Some(SecretValue::new(first)),
+        preview: None,
+    };
+    w.s.apps
+        .set_app_secret(&w.o(), app, "API_KEY", set)
+        .await
+        .unwrap();
+    assert!(!kept(), "a write drops the kept values");
+    assert!(redaction(&w, app).await.1.contains(first));
+
+    // A write on another server: only the revision tells.
+    let second = "other-replica-secret-beta-5678";
+    let sealer = secrets.sealer(w.team.id, app).await.unwrap();
+    let sealed = sealer
+        .seal("SECOND_KEY", Environment::Live, 1, second)
+        .unwrap();
+    let change = Change::Value {
+        environment: Environment::Live,
+        sealed,
+        version: 1,
+        previous_until: None,
+        rotated: false,
+        next_rotation_at: None,
+    };
+    secrets
+        .store()
+        .write(
+            &w.o(),
+            app,
+            Write::new(Declared::entered("SECOND_KEY"), change, None),
+        )
+        .await
+        .unwrap();
+    assert!(kept());
+    let (_, m2) = redaction(&w, app).await;
+    assert!(m2.contains(first) && m2.contains(second));
+
+    // A preview value that another server took changes no revision of the running app, but it is
+    // hidden at once too.
+    let preview = "preview-secret-gamma-9012";
+    let sealed = sealer
+        .seal("SECOND_KEY", Environment::Preview, 2, preview)
+        .unwrap();
+    let change = Change::Value {
+        environment: Environment::Preview,
+        sealed,
+        version: 2,
+        previous_until: None,
+        rotated: false,
+        next_rotation_at: None,
+    };
+    let write = Write::new(Declared::entered("SECOND_KEY"), change, None);
+    secrets.store().write(&w.o(), app, write).await.unwrap();
+    let (_, m3) = redaction(&w, app).await;
+    assert!(m3.contains(second) && m3.contains(preview));
+
+    w.s.apps
+        .delete_app_secret(&w.o(), app, "API_KEY")
+        .await
+        .unwrap();
+    assert!(!kept(), "a deleted secret is not kept");
+    redaction(&w, app).await;
+    assert!(kept());
+    let purge = SecretPurge(secrets.clone());
+    crate::apps::provider::PurgeHook::app_purged(&purge, w.team.id, app)
+        .await
+        .unwrap();
+    assert!(!kept(), "a purged app's values are not kept");
+}
+
+/// The opened values end after their time without another batch.
+#[tokio::test]
+async fn opened_values_end_after_their_time_without_another_batch() {
+    let w = world().await;
+    let app = w.app("Quiet").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    redaction(&w, app).await;
+    assert_eq!(secrets.redaction().len(), 1);
+    tokio::time::sleep(REDACTION_CACHE_TTL + Duration::from_millis(500)).await;
+    assert!(secrets.redaction().is_empty());
+}
+
+/// A `SecretStore` wrapper that blocks `values()` for one slow app until released (T-177).
+struct SlowAppStore {
+    inner: Arc<dyn SecretStore>,
+    slow: (TenantId, NodeId),
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl SecretStore for SlowAppStore {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        if (tenant, app) == self.slow {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.values(tenant, app).await
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        self.inner.write(ctx, app, w).await
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// Backlog T-177: one app's slow secret load does not block or refuse other tenants' batches.
+#[tokio::test]
+async fn one_slow_app_secret_load_does_not_block_other_tenants() {
+    let w = world().await;
+    let slow_app = w.app("SlowApp").await;
+    let other_tenant = TenantId::new();
+    let other_app = NodeId::new();
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(SlowAppStore {
+            inner,
+            slow: (w.team.id, slow_app),
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+
+    let apps = w.s.apps.clone();
+    let slow_tenant = w.team.id;
+    let slow_task = tokio::spawn(async move {
+        apps.secret_values_for_redaction(slow_tenant, slow_app)
+            .await
+            .unwrap()
+    });
+    entered.notified().await;
+
+    // While slow_app is stuck inside values(), another tenant's load must complete at once.
+    let fast = tokio::time::timeout(
+        Duration::from_millis(500),
+        w.s.apps
+            .secret_values_for_redaction(other_tenant, other_app),
+    )
+    .await
+    .expect("another tenant's secret load must not wait on a slow app")
+    .unwrap();
+    assert!(fast.is_empty());
+
+    release.notify_one();
+    slow_task.await.unwrap();
 }
