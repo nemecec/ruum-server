@@ -1837,7 +1837,7 @@ fn destructive_reasons(
         let at = |k: &str, from: usize| (from..end).find(|&j| depth[j] == d && ts[j].is_kw(k));
         let has_where = at("WHERE", i + 1).is_some_and(|w| {
             let stop = at("RETURNING", w).unwrap_or(end);
-            !takes_every_row(&ts[w + 1..stop], is_column)
+            !takes_every_row(&ts[w + 1..stop], &target_names(ts, i), is_column)
         });
         if !has_where {
             push(if is_delete {
@@ -1848,6 +1848,44 @@ fn destructive_reasons(
         }
     }
     out
+}
+
+/// The names of the table that the `UPDATE` or `DELETE` at `i` changes, in lower case: its name, and
+/// its alias when there is one.
+fn target_names(ts: &[T], i: usize) -> Vec<String> {
+    let text = |t: &T| match t {
+        T::Word(_, text) | T::Quoted(text) => Some(text.to_lowercase()),
+        _ => None,
+    };
+    let mut j = i + 1;
+    while ts
+        .get(j)
+        .is_some_and(|t| t.is_kw("FROM") || t.is_kw("ONLY"))
+    {
+        j += 1;
+    }
+    // `schema.table`: the last part.
+    while ts.get(j + 1) == Some(&T::Period) {
+        j += 2;
+    }
+    let table = ts.get(j).and_then(text);
+    j += 1;
+    if ts.get(j) == Some(&T::Star) {
+        j += 1;
+    }
+    let explicit = ts.get(j).is_some_and(|t| t.is_kw("AS"));
+    j += usize::from(explicit);
+    let alias = ts.get(j).filter(|t| {
+        explicit
+            || !["SET", "USING", "WHERE", "RETURNING"]
+                .iter()
+                .any(|k| t.is_kw(k))
+    });
+    // With an alias the name of the table is hidden.
+    match alias.and_then(text) {
+        Some(a) => vec![a],
+        None => table.into_iter().collect(),
+    }
 }
 
 /// Whether the name at `i` of a condition is a word of the grammar, a type or a field, although a
@@ -1898,6 +1936,7 @@ fn is_grammar(ts: &[T], i: usize) -> bool {
         "SIMILAR",
         "SOME",
         "SYMMETRIC",
+        "SYSTEM_USER",
         "THEN",
         "TO",
         "TRUE",
@@ -1936,7 +1975,11 @@ fn is_grammar(ts: &[T], i: usize) -> bool {
 /// compares one column with itself and nothing else (`id = id`, `id is not distinct from id`).
 /// A name that no table has (also a column that the server does not know yet) is no column, so
 /// such a statement asks a person. Not a proof: `id > 0` and `id = 1 or id <> 1` count as conditions.
-fn takes_every_row(ts: &[T], is_column: &dyn Fn(&T) -> bool) -> bool {
+///
+/// In a subquery only `t.x` counts, where `t` is a name of `target` (the changed table, or its alias)
+/// that the subquery does not use for something else: every other name there can be an alias
+/// (`where (select true x)`) or a column of another table.
+fn takes_every_row(ts: &[T], target: &[String], is_column: &dyn Fn(&T) -> bool) -> bool {
     fn parts<'a>(ts: &'a [T], by: &str) -> Vec<&'a [T]> {
         let depth = depths(ts);
         let mut out = Vec::new();
@@ -1950,15 +1993,42 @@ fn takes_every_row(ts: &[T], is_column: &dyn Fn(&T) -> bool) -> bool {
         out.push(&ts[start..]);
         out
     }
+    // At a `(`: also `((select ...))`.
+    let starts_query = |ts: &[T], i: usize| {
+        let first = ts[i.min(ts.len())..].iter().find(|t| **t != T::LParen);
+        first.is_some_and(|t| t.is_kw("SELECT") || t.is_kw("WITH") || t.is_kw("VALUES"))
+    };
     let text = |t: &T| match t {
         T::Word(_, text) | T::Quoted(text) => text.to_lowercase(),
         _ => String::new(),
     };
     let mut ts = ts;
-    while ts.first() == Some(&T::LParen) && skip_group(ts, 0) == ts.len() && ts.len() > 2 {
+    // The parentheses of a subquery stay: they say that it is one.
+    while ts.first() == Some(&T::LParen)
+        && ts.len() > 2
+        && skip_group(ts, 0) == ts.len()
+        && !starts_query(ts, 1)
+    {
         ts = &ts[1..ts.len() - 1];
     }
+    let mut in_subquery = vec![false; ts.len()];
+    for i in 0..ts.len() {
+        if ts[i] == T::LParen && starts_query(ts, i + 1) {
+            in_subquery[i..skip_group(ts, i)].fill(true);
+        }
+    }
+    // The name of the changed table, used only as `t.x` in the subqueries.
+    let correlated = |name: &str| {
+        target.iter().any(|t| t == name)
+            && (0..ts.len()).all(|i| {
+                !in_subquery[i] || text(&ts[i]) != name || ts.get(i + 1) == Some(&T::Period)
+            })
+    };
     let columns: Vec<usize> = (0..ts.len())
+        .filter(|&i| {
+            let qualifier = (i >= 2 && ts[i - 1] == T::Period).then(|| text(&ts[i - 2]));
+            !in_subquery[i] || qualifier.is_some_and(|q| correlated(&q))
+        })
         .filter(|&i| {
             let next = ts.get(i + 1);
             is_column(&ts[i])
@@ -1982,11 +2052,16 @@ fn takes_every_row(ts: &[T], is_column: &dyn Fn(&T) -> bool) -> bool {
     }
     let or = parts(ts, "OR");
     if or.len() > 1 {
-        return or.into_iter().any(|p| takes_every_row(p, is_column));
+        return or
+            .into_iter()
+            .any(|p| takes_every_row(p, target, is_column));
     }
     // `BETWEEN 1 AND 5`: its first part names the column.
     let and = parts(ts, "AND");
-    and.len() > 1 && and.into_iter().all(|p| takes_every_row(p, is_column))
+    and.len() > 1
+        && and
+            .into_iter()
+            .all(|p| takes_every_row(p, target, is_column))
 }
 
 /// Whether a statement changes rows (see [`Footprint::writes`]): a DML keyword that is not part
@@ -2515,6 +2590,7 @@ mod tests {
             "zone",
             "C",
             "between",
+            "system_user",
         ] {
             odd.add("odd", c, DataClass::Normal);
         }
@@ -2528,6 +2604,12 @@ mod tests {
             "now() at time zone 'utc' is not null",
             "'a' collate \"C\" = 'a'",
             "2 between 1 and 3",
+            "system_user is not null",
+            "(select true year)",
+            "((select true year))",
+            "exists (select 1 from (select 1) year)",
+            "exists (select year from odd)",
+            "exists (select odd.year from (select 1 year) odd)",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
@@ -2536,13 +2618,26 @@ mod tests {
             );
             assert!(f.destructive(), "{all}");
         }
-        for some in ["\"true\"", "year = 2020", "id::text = 'a'", "boolean"] {
+        for some in [
+            "\"true\"",
+            "year = 2020",
+            "id::text = 'a'",
+            "boolean",
+            "year in (select year from odd)",
+            "exists (select 1 from people p where p.id = odd.year)",
+        ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
                 &format!("delete from odd where {some}"),
                 &odd,
             );
             assert!(!f.destructive(), "{some}");
+        }
+        for sql in [
+            "delete from only orders as o where exists (select 1 from people where id = o.id)",
+            "update orders o set amount = 0 where exists (select 1 from people p where p.id = o.id)",
+        ] {
+            assert!(!d(sql), "{sql}");
         }
         assert!(!d("delete from orders where id = 1"));
         assert!(!d("update orders set amount = 0 where id = 1"));
