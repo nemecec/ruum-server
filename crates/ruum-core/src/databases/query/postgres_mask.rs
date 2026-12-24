@@ -847,6 +847,8 @@ enum T {
     Lit,
     /// `=>` or `:=` after the name of an argument.
     Arg,
+    /// `]`, the end of a value.
+    RBracket,
     /// Any other token (operators).
     Other,
 }
@@ -913,6 +915,7 @@ fn tokens(engine: EngineKind, sql: &str) -> Option<Vec<T>> {
                 | Token::SingleQuotedByteStringLiteral(_)
                 | Token::Placeholder(_) => T::Lit,
                 Token::RArrow | Token::Assignment => T::Arg,
+                Token::RBracket => T::RBracket,
                 _ => T::Other,
             })
             .collect(),
@@ -2027,7 +2030,7 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
     let is = |k: &str| ts[i].is_kw(k);
     // A name after a value is an operator or a part of a call (`('a') glob x`, `null value 1`).
     let value = |t: &T| {
-        matches!(t, T::Lit | T::RParen)
+        matches!(t, T::Lit | T::RParen | T::RBracket)
             || t.kw().is_some_and(|k| {
                 ["END", "FALSE", "NULL", "TRUE", "UNKNOWN", "USER"].contains(&k)
                     || k.starts_with("CURRENT_")
@@ -2777,6 +2780,7 @@ mod tests {
             "('a') glob cast('a' as text)",
             "null glob cast('a' as text) is null",
             "json_object(('a') value -1) is not null",
+            "json_object((array['a'])[1] value -1) is not null",
             "xmlparse(document cast('<x/>' as text)) is not null",
             "xmlparse(content cast('<x/>' as text)) is not null",
         ] {
