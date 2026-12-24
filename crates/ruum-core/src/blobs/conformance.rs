@@ -76,15 +76,16 @@ use crate::authz::memory::MemoryAuthz;
 use crate::authz::{Authz, RelationshipUpdate, Role, tuples};
 use crate::blobs::postgres::PgContentStore;
 use crate::blobs::{ContentSigner, NewUpload};
-use crate::ids::{NodeId, UserId, VersionId};
-use crate::journal::EventType;
+use crate::ids::{NodeId, UploadId, UserId, VersionId};
+use crate::journal::{EventType, Written};
 use crate::nodes::{Node, NodeKind, NodeStore, OnConflict};
 use crate::paging::PageRequest;
-use crate::versions::{VersionFilter, VersionStore};
+use crate::versions::{Version, VersionFilter, VersionStore};
 use async_trait::async_trait;
 use futures::StreamExt;
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What the content suite needs from a store under test.
 #[async_trait]
@@ -108,6 +109,10 @@ trait Harness: Send + Sync {
     async fn copy_head(&self, from: NodeId) -> (NodeId, Option<crate::versions::Version>);
     /// Moves the file to the trash, as `trashNode` of the nodes area does to the `nodes` row.
     async fn trash(&self, node: NodeId);
+    /// The node store under the content store.
+    fn nodes(&self) -> Arc<dyn NodeStore>;
+    /// Makes [`Harness::nodes`] know a node of another harness of the same kind.
+    fn know(&self, node: &Node);
 }
 
 fn code<T: std::fmt::Debug>(r: crate::Result<T>) -> ErrorCode {
@@ -794,6 +799,297 @@ async fn a_sweep_spares_reused_chunks(h: &dyn Harness, gate: &GatedBlobs) {
     assert_eq!(gate.has_chunks(tenant, &[hash]).await.unwrap(), [false]);
 }
 
+/// The stores of two tenants behind one diff service, with saves at chosen moments.
+struct Between {
+    sides: [Side; 2],
+    /// One entry for each coming `open_content`: the save that runs just before it.
+    saves: Saves,
+    /// The same for each coming `get` of a version.
+    saves_at_get: Saves,
+    opens: AtomicUsize,
+    /// Whether a body goes on after its last byte, and how many of the parts too many were read.
+    longer: std::sync::atomic::AtomicBool,
+    too_many: Arc<AtomicUsize>,
+}
+
+type Side = (TenantId, Arc<dyn Transfers>, Arc<dyn VersionStore>);
+type Save = (Context, NodeId, Bytes);
+type Saves = std::sync::Mutex<std::collections::VecDeque<Option<Save>>>;
+
+impl Between {
+    fn new(a: &dyn Harness, b: &dyn Harness) -> Self {
+        let side = |h: &dyn Harness| (h.owner().tenant, h.transfers(), h.versions());
+        Self {
+            sides: [side(a), side(b)],
+            saves: Default::default(),
+            saves_at_get: Default::default(),
+            opens: Default::default(),
+            longer: Default::default(),
+            too_many: Default::default(),
+        }
+    }
+    fn side(&self, tenant: TenantId) -> &Side {
+        self.sides.iter().find(|s| s.0 == tenant).unwrap()
+    }
+    async fn save(&self, (ctx, node, data): Save) -> VersionId {
+        let t = &self.side(ctx.tenant).1;
+        let w = t.put_content(&ctx, node, data, None, None).await.unwrap();
+        w.value.1.id
+    }
+}
+
+#[async_trait]
+impl Transfers for Between {
+    async fn open_content(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: Option<VersionId>,
+        range: Option<ByteRange>,
+    ) -> crate::Result<super::Content> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let save = self.saves.lock().unwrap().pop_front().flatten();
+        if let Some(save) = save {
+            self.save(save).await;
+        }
+        let t = &self.side(ctx.tenant).1;
+        let mut c = t.open_content(ctx, node, version, range).await?;
+        if self.longer.load(Ordering::SeqCst) {
+            let read = self.too_many.clone();
+            let more = futures::stream::iter(0..100).map(move |_| {
+                read.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from_static(b"more"))
+            });
+            c.body = c.body.chain(more).boxed();
+        }
+        Ok(c)
+    }
+    async fn create_upload(&self, _: &Context, _: NewUpload) -> crate::Result<super::Upload> {
+        unimplemented!()
+    }
+    async fn get_upload(&self, _: &Context, _: UploadId) -> crate::Result<super::Upload> {
+        unimplemented!()
+    }
+    async fn put_chunk(&self, _: &Context, _: UploadId, _: Hash, _: Bytes) -> crate::Result<()> {
+        unimplemented!()
+    }
+    async fn complete_upload_since(
+        &self,
+        _: &Context,
+        _: UploadId,
+        _: Option<i64>,
+    ) -> crate::Result<Written<(Node, Version)>> {
+        unimplemented!()
+    }
+    async fn abort_upload(&self, _: &Context, _: UploadId) -> crate::Result<()> {
+        unimplemented!()
+    }
+    async fn put_content_with(
+        &self,
+        _: &Context,
+        _: NodeId,
+        _: Bytes,
+        _: Option<String>,
+        _: Option<VersionId>,
+        _: bool,
+    ) -> crate::Result<Written<(Node, Version)>> {
+        unimplemented!()
+    }
+    async fn content_grant(
+        &self,
+        _: &Context,
+        _: NodeId,
+        _: Option<VersionId>,
+        _: super::Disposition,
+    ) -> crate::Result<(String, super::ContentClaims)> {
+        unimplemented!()
+    }
+    async fn open_granted(
+        &self,
+        _: &str,
+        _: Option<ByteRange>,
+    ) -> crate::Result<(super::Content, super::ContentClaims)> {
+        unimplemented!()
+    }
+}
+
+#[async_trait]
+impl VersionStore for Between {
+    async fn list_filtered(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        filter: VersionFilter,
+        page: PageRequest,
+    ) -> crate::Result<crate::paging::Page<Version>> {
+        let vs = &self.side(ctx.tenant).2;
+        vs.list_filtered(ctx, node, filter, page).await
+    }
+    async fn get(&self, ctx: &Context, node: NodeId, v: VersionId) -> crate::Result<Version> {
+        let save = self.saves_at_get.lock().unwrap().pop_front().flatten();
+        if let Some(save) = save {
+            self.save(save).await;
+        }
+        self.side(ctx.tenant).2.get(ctx, node, v).await
+    }
+    async fn restore(
+        &self,
+        _: &Context,
+        _: NodeId,
+        _: VersionId,
+    ) -> crate::Result<Written<Version>> {
+        unimplemented!()
+    }
+    async fn set_label(
+        &self,
+        _: &Context,
+        _: NodeId,
+        _: VersionId,
+        _: Option<String>,
+    ) -> crate::Result<Written<Version>> {
+        unimplemented!()
+    }
+}
+
+/// A diff plugin that answers with the two contents and counts its runs.
+struct Counted(Arc<AtomicUsize>);
+
+impl crate::versions::DiffPlugin for Counted {
+    fn id(&self) -> &str {
+        "counted@1.0.0"
+    }
+    fn matches(&self, _: &crate::versions::diff::ContentInfo<'_>) -> Option<u32> {
+        Some(1000)
+    }
+    fn diff(&self, old: &[u8], new: &[u8]) -> crate::Result<crate::versions::DiffResult> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let text = |b: &[u8]| Some(String::from_utf8(b.to_vec()).unwrap());
+        let mut r = crate::versions::plugins::binary_result(0, 0, false);
+        r.plugin = self.id().into();
+        r.changes[0].old = text(old);
+        r.changes[0].new = text(new);
+        Ok(r)
+    }
+}
+
+/// Card DIFF-1: a comparison reads the content that it selected and keeps results per workspace.
+async fn a_comparison_reads_what_it_selected(h: &dyn Harness, other: &dyn Harness) {
+    use crate::versions::diff::{DiffRegistry, DiffService, MAX_ATTEMPTS, PluginDiffService};
+    const OLD: &[u8] = b"first.";
+    const NEW: &[u8] = b"second";
+
+    let between = Arc::new(Between::new(h, other));
+    // The same two contents in both tenants. The editor's saves join the editor's version.
+    let mut files = Vec::new();
+    for side in [h, other] {
+        let owner = side.owner();
+        let editor = side.user_with(Role::Edit, side.docs()).await;
+        let target = new_file(side.docs(), "compare.txt", OnConflict::Fail);
+        let t = side.transfers();
+        let (node, v1) = upload(&*t, &owner, target, OLD).await.unwrap();
+        h.know(&node);
+        let v2 = between
+            .save((editor.clone(), node.id, Bytes::from_static(NEW)))
+            .await;
+        assert_ne!(v1.id, v2);
+        files.push((owner, editor, node.id, v1.id, v2));
+    }
+    let (owner, editor, node, v1, v2) = files.remove(0);
+    let (other_owner, _, other_node, other_v1, other_v2) = files.remove(0);
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let ran = || runs.load(Ordering::SeqCst);
+    let diffs = PluginDiffService::with_registry(
+        h.nodes(),
+        between.clone(),
+        between.clone(),
+        DiffRegistry::new(vec![Box::new(Counted(runs.clone()))]),
+    );
+    let save = |data: &[u8]| (editor.clone(), node, Bytes::copy_from_slice(data));
+    let next = |saves: Vec<Option<Save>>| *between.saves.lock().unwrap() = saves.into();
+    let compare = async || {
+        let r = diffs.diff(&owner, node, v1, v2, None).await?;
+        assert_eq!(r.changes[0].old.as_deref(), Some("first."));
+        assert_eq!((r.from, r.to), (Some(v1), Some(v2)));
+        crate::Result::Ok(r.changes[0].new.clone().unwrap())
+    };
+
+    // A save before each of the reads: the head of the new version, the old one, the new one.
+    for before in 0..3 {
+        let (selected, late) = (format!("chosen {before}"), format!("later {before}."));
+        assert_eq!(between.save(save(selected.as_bytes())).await, v2);
+        let mut saves = vec![None; before];
+        saves.push(Some(save(late.as_bytes())));
+        next(saves);
+        assert_eq!(compare().await.unwrap(), late);
+        // The selected content again.
+        assert_eq!(between.save(save(selected.as_bytes())).await, v2);
+        assert_eq!(compare().await.unwrap(), selected, "a save before {before}");
+    }
+    between.save(save(NEW)).await;
+    assert_eq!(compare().await.unwrap(), "second");
+
+    // Another tenant with the same contents gets a result of its own.
+    let before = ran();
+    for _ in 0..2 {
+        let r = diffs
+            .diff(&other_owner, other_node, other_v1, other_v2, None)
+            .await
+            .unwrap();
+        assert_eq!(r.changes[0].new.as_deref(), Some("second"));
+        assert_eq!(ran(), before + 1, "one run in this tenant, then the cache");
+    }
+
+    // A file that changes at each try: a clear answer, and nothing was compared.
+    let busy = || {
+        let contents: [&[u8]; 3] = [b"sixth.", NEW, b"eighth"];
+        assert_eq!(contents.len(), MAX_ATTEMPTS);
+        next(contents.map(|c| Some(save(c))).into());
+        between.opens.store(0, Ordering::SeqCst);
+    };
+    let before = ran();
+    busy();
+    assert_eq!(code(compare().await), ErrorCode::Conflict);
+    assert_eq!(between.opens.load(Ordering::SeqCst), MAX_ATTEMPTS);
+    assert_eq!(ran(), before);
+    assert_eq!(compare().await.unwrap(), "eighth");
+    // The same for the plugins that match.
+    between.save(save(NEW)).await;
+    busy();
+    assert_eq!(code(diffs.plugins(&owner, node).await), ErrorCode::Conflict);
+    next(vec![Some(save(b"ninth."))]);
+    assert_eq!(
+        diffs.plugins(&owner, node).await.unwrap()[0].name,
+        "counted"
+    );
+
+    // The head of a large content is a ranged read. The save changes only bytes after the range,
+    // or leaves no bytes at all.
+    let large = |last: &str| format!("{}{last}", "x".repeat(5000));
+    between.save(save(large("1").as_bytes())).await;
+    next(vec![Some(save(large("2").as_bytes()))]);
+    between.opens.store(0, Ordering::SeqCst);
+    assert_eq!(compare().await.unwrap(), large("2"));
+    assert_eq!(between.opens.load(Ordering::SeqCst), 1 + 3);
+    next(vec![Some(save(b""))]);
+    assert_eq!(compare().await.unwrap(), "");
+    // An empty content that was selected is checked like any other.
+    next(vec![Some(save(b"filled"))]);
+    assert_eq!(compare().await.unwrap(), "filled");
+    between.save(save(b"")).await;
+    *between.saves_at_get.lock().unwrap() = [None, Some(save(b"filled"))].into();
+    let same = diffs.diff(&owner, node, v2, v2, None).await.unwrap();
+    assert!(same.changes.is_empty(), "one version equals itself");
+
+    // A body with more bytes than its version is not read to its end.
+    between.save(save(b"tenth.")).await;
+    let before = ran();
+    between.longer.store(true, Ordering::SeqCst);
+    assert!(matches!(compare().await, Err(Error::Internal(_))));
+    assert_eq!(between.too_many.load(Ordering::SeqCst), 1);
+    assert_eq!(ran(), before);
+}
+
 struct MemoryHarness(World);
 
 #[async_trait]
@@ -871,6 +1167,12 @@ impl Harness for MemoryHarness {
         let n = nodes.get_mut(&node).expect("the node");
         n.trashed_at = Some(crate::now());
     }
+    fn nodes(&self) -> Arc<dyn NodeStore> {
+        self.0.nodes.clone()
+    }
+    fn know(&self, node: &Node) {
+        self.0.nodes.insert(node.clone());
+    }
 }
 
 #[tokio::test]
@@ -886,6 +1188,12 @@ async fn memory_preconditions_stop_lost_updates() {
 #[tokio::test]
 async fn memory_upload_names_are_normalized() {
     upload_names_are_normalized(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_a_comparison_reads_what_it_selected() {
+    let (h, other) = (World::new().await, World::new().await);
+    a_comparison_reads_what_it_selected(&MemoryHarness(h), &MemoryHarness(other)).await;
 }
 
 #[tokio::test]
@@ -1038,6 +1346,7 @@ struct PgHarness {
     owner: UserId,
     docs: NodeId,
     authz: Arc<MemoryAuthz>,
+    nodes: Arc<PgNodes>,
     store: Arc<PgContentStore>,
 }
 
@@ -1136,7 +1445,7 @@ impl PgHarness {
         let store = Arc::new(PgContentStore::new(
             store_pool.clone(),
             authz.clone(),
-            nodes,
+            nodes.clone(),
             blobs,
             ContentSigner::random(),
         ));
@@ -1147,6 +1456,7 @@ impl PgHarness {
             owner,
             docs,
             authz,
+            nodes,
             store,
         }
     }
@@ -1289,6 +1599,10 @@ impl Harness for PgHarness {
         .await
         .unwrap();
     }
+    fn nodes(&self) -> Arc<dyn NodeStore> {
+        self.nodes.clone()
+    }
+    fn know(&self, _: &Node) {} // Both harnesses use the tables of one database.
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1313,6 +1627,13 @@ async fn postgres_preconditions_stop_lost_updates(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_upload_names_are_normalized(pool: PgPool) {
     upload_names_are_normalized(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_comparison_reads_what_it_selected(pool: PgPool) {
+    let h = PgHarness::new(pool.clone()).await;
+    let other = PgHarness::new(pool).await;
+    a_comparison_reads_what_it_selected(&h, &other).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
