@@ -35,6 +35,7 @@ use guard::Guard;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -118,6 +119,16 @@ struct Entry {
 #[derive(Default)]
 pub struct MemoryEngine {
     dbs: crate::lock::Mutex<HashMap<String, Entry>>,
+    /// Fault injection for tests (card DB-COPY, T-206): next N `create_restore_point` calls fail.
+    fail_restore_point: AtomicUsize,
+    /// Fault injection for tests (card DB-COPY, T-206): next N `restore_in_place_keeping` calls fail.
+    fail_restore_in_place: AtomicUsize,
+}
+
+fn take_fault(counter: &AtomicUsize) -> bool {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 fn neutral_name(prefix: &str) -> String {
@@ -257,6 +268,17 @@ impl MemoryEngine {
         })
     }
 
+    /// Fails the next `count` calls to `create_restore_point` with an engine error (tests, T-206).
+    pub fn fail_next_restore_point(&self, count: usize) {
+        self.fail_restore_point.store(count, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` calls to `restore_in_place_keeping` with an unchanged engine error
+    /// (tests, T-206).
+    pub fn fail_next_restore_in_place(&self, count: usize) {
+        self.fail_restore_in_place.store(count, Ordering::SeqCst);
+    }
+
     /// The lens steps recorded for a database (tests).
     pub async fn lens_events(&self, db: &DatabaseRef) -> Result<Vec<LensEvent>, EngineError> {
         Ok(self.lock(db).await?.lens.clone())
@@ -340,6 +362,29 @@ impl DatabaseEngine for MemoryEngine {
         held.dropped = true;
         self.dbs.lock().remove(&db.engine_name);
         Ok(())
+    }
+
+    async fn list_databases(
+        &self,
+        tenant_id: Option<Uuid>,
+        node_id: Option<Uuid>,
+    ) -> Result<Vec<DatabaseRef>, EngineError> {
+        let dbs = self.dbs.lock();
+        let mut out: Vec<DatabaseRef> = dbs
+            .iter()
+            .filter(|(_, e)| {
+                tenant_id.is_none_or(|t| e.tenant_id == t)
+                    && node_id.is_none_or(|n| e.node_id == n)
+            })
+            .map(|(name, e)| DatabaseRef {
+                tenant_id: e.tenant_id,
+                node_id: e.node_id,
+                cluster: MEMORY_CLUSTER.to_string(),
+                engine_name: name.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.engine_name.cmp(&b.engine_name));
+        Ok(out)
     }
 
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError> {
@@ -450,6 +495,11 @@ impl DatabaseEngine for MemoryEngine {
         &self,
         db: &DatabaseRef,
     ) -> Result<RestorePointMark, EngineError> {
+        if take_fault(&self.fail_restore_point) {
+            return Err(EngineError::Internal(
+                "injected restore point failure".to_string(),
+            ));
+        }
         self.run(db, |db| {
             crate::check_snapshot_capacity(db.points.len())?;
             let snapshot = dump::dump(&db.conn, true).map_err(conn::internal)?;
@@ -552,6 +602,12 @@ impl DatabaseEngine for MemoryEngine {
         if !fence.holds().await {
             return Err(crate::RestoreFailure {
                 error: EngineError::NotReady,
+                changed: false,
+            });
+        }
+        if take_fault(&self.fail_restore_in_place) {
+            return Err(crate::RestoreFailure {
+                error: EngineError::Internal("injected restore failure".to_string()),
                 changed: false,
             });
         }

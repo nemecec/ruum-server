@@ -2391,3 +2391,54 @@ async fn a_write_grant_waits_for_a_running_migration() {
         .await
         .unwrap();
 }
+
+/// D2-5: direct `applyDatabaseMigration` writes an open-outcome intent row before running `up`
+/// and resolves it once the outcome is known (clean apply or clean SQL failure); an unresolved
+/// intent row stays visible in `listDatabaseMigrations` and blocks a subsequent publish batch.
+#[tokio::test]
+async fn direct_migration_resolves_intent_on_known_outcome() {
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let node = database(&w, "DirectIntent", sqlite()).await;
+    let db = &w.s.databases;
+
+    // Clean apply: only the single `applied` row remains (the pre-run intent was resolved).
+    let applied = ran(db
+        .apply_migration(
+            &a,
+            node,
+            req("0001_init", "create table items (id integer primary key)"),
+            "",
+        )
+        .await
+        .unwrap());
+    assert_eq!(applied.value.status, MigrationStatus::Applied);
+    let rows = db
+        .list_migrations(&a, node, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, MigrationStatus::Applied);
+
+    // Clean SQL failure: only the sanitized `failed` row remains (no leftover `outcome_unknown`).
+    let err = db
+        .apply_migration(
+            &a,
+            node,
+            req("0002_bad", "insert into nonexistent (id) values (1)"),
+            "",
+        )
+        .await;
+    assert_eq!(code(err).0, 422);
+    let rows = db
+        .list_migrations(&a, node, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| !r
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN))));
+}

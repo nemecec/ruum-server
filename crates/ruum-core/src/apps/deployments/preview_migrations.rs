@@ -618,22 +618,21 @@ pub(super) fn with_rollback(err: Error, report: Vec<Value>) -> Error {
     if report.is_empty() {
         return err;
     }
-    match err {
-        Error::Api(mut a) => {
-            let mut details = a.details.map(|d| *d).unwrap_or_else(|| json!({}));
-            if let Some(obj) = details.as_object_mut() {
-                obj.insert("rollback".into(), Value::Array(report));
-            }
-            a.details = Some(Box::new(details));
-            Error::Api(a)
-        }
+    let mut api = match err {
+        Error::Api(a) => a,
         other => {
-            let rollback = Value::Array(report);
+            let rollback = Value::Array(report.clone());
             tracing::error!(%rollback, error = %other,
-                "a failed publish restored live databases; the answer has no details");
-            other
+                "a failed publish restored live databases after an internal error");
+            other.to_api()
         }
+    };
+    let mut details = api.details.map(|d| *d).unwrap_or_else(|| json!({}));
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("rollback".into(), Value::Array(report));
     }
+    api.details = Some(Box::new(details));
+    Error::Api(api)
 }
 
 /// Result of applying a publish deployment's migrations on its live databases.

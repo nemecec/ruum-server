@@ -262,16 +262,22 @@ impl Reconciler {
             reason,
             "the provider refused; the row is failed"
         );
+        let message = if reason == "create_refused"
+            && e.to_api().hint.as_deref() == Some("branch_source_lost")
+        {
+            // DB-10: a lost branch create gets the clear branch failure text instead of the
+            // generic provider refusal text.
+            crate::databases::provider::MESSAGE_BRANCH_FAILED.to_string()
+        } else {
+            format!("The provider refused the change ({}).", error_text(e))
+        };
         let status = ProviderStatus {
             node_id: row.node_id,
             state: ProviderState::Failed,
             generation: row.generation + 1,
             observed_version_id: row.observed_version,
             reason: Some(reason.to_string()),
-            message: Some(format!(
-                "The provider refused the change ({}).",
-                error_text(e)
-            )),
+            message: Some(message),
             detail: None,
             export: None,
             at: crate::now(),

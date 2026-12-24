@@ -527,6 +527,51 @@ impl DatabaseEngine for PostgresEngine {
         copy::drop_database(self, db).await
     }
 
+    async fn list_databases(
+        &self,
+        tenant_id: Option<Uuid>,
+        node_id: Option<Uuid>,
+    ) -> Result<Vec<DatabaseRef>, EngineError> {
+        let names: Vec<String> = {
+            let mut admin = self.admin().await?;
+            sqlx::query_scalar(
+                "select datname::text from pg_catalog.pg_database \
+                 where datallowconn and datname ~ '^d_[0-9a-f]{16}$' \
+                 order by datname",
+            )
+            .persistent(false)
+            .fetch_all(&mut *admin)
+            .await
+            .map_err(|e| internal("list engine databases", e))?
+        };
+        let mut out = Vec::new();
+        for name in names {
+            let mut conn = match self.dbhost(&name).await {
+                Ok(c) => c,
+                Err(EngineError::NotFound | EngineError::NotReady) => continue,
+                Err(e) => return Err(e),
+            };
+            let meta = setup::read_meta(&mut conn).await;
+            let _ = sqlx::Connection::close(conn).await;
+            let Ok(Some(meta)) = meta else {
+                continue;
+            };
+            if tenant_id.is_some_and(|t| meta.tenant_id != t) {
+                continue;
+            }
+            if node_id.is_some_and(|n| meta.node_id != n) {
+                continue;
+            }
+            out.push(DatabaseRef {
+                tenant_id: meta.tenant_id,
+                node_id: meta.node_id,
+                cluster: self.config.cluster.clone(),
+                engine_name: name,
+            });
+        }
+        Ok(out)
+    }
+
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError> {
         let state = self.resolve(db).await?;
         let _gate = self.enter(&state).await?;

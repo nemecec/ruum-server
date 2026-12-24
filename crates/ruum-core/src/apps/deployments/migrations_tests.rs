@@ -3722,3 +3722,145 @@ async fn a_release_that_lost_its_record_restores_no_database() {
             .items;
     assert_eq!(open.len(), 1);
 }
+
+
+/// T-206: `with_rollback` attaches `details.rollback` to every error kind, including internal
+/// (`500`) errors, without leaking internal text.
+#[test]
+fn with_rollback_preserves_report_on_internal_error() {
+    let report = vec![json!({
+        "database_id": NodeId::new(),
+        "outcome": "restored",
+    })];
+    let err = super::preview_migrations::with_rollback(
+        Error::Internal("secret internal detail".into()),
+        report.clone(),
+    );
+    let (status, code, _hint, details) = refusal(&err);
+    assert_eq!(status, 500);
+    assert_eq!(code, "internal");
+    assert!(!err.to_api().message.contains("secret internal detail"));
+    assert_eq!(details["rollback"], json!(report));
+}
+
+/// T-206: an injected failed safety point (`MemoryEngine::fail_next_restore_point`) leaves the
+/// publish's migrations kept (`outcome: "kept"`, `reason: "safety_point_failed"`) and carries
+/// `details.rollback` even on a `500` internal error.
+#[tokio::test]
+async fn failed_safety_point_reports_kept_with_rollback_details() {
+    struct ArmSafetyFault(Arc<ruum_dbengine::memory::MemoryEngine>);
+    #[async_trait::async_trait]
+    impl crate::apps::deployments::LiveReleaseHook for ArmSafetyFault {
+        async fn live_changed(
+            &self,
+            _tenant: TenantId,
+            _app: NodeId,
+            _before: Option<&Value>,
+            _after: &Value,
+            _actor: &Actor,
+        ) -> crate::error::Result<()> {
+            self.0.fail_next_restore_point(1);
+            Err(Error::Internal("injected store error".into()))
+        }
+    }
+    let engine = Arc::new(ruum_dbengine::memory::MemoryEngine::new());
+    let w = world_on(pg_services(engine.clone()), false).await;
+    let live = w.database(w.data, "SafetyKept").await;
+    let app = w.app(w.data, "SafetyApp").await;
+    let y = yaml("db", live, "edit");
+    let d = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    w.s.apps
+        .add_live_hook(Arc::new(ArmSafetyFault(engine.clone())));
+    let err = w
+        .s
+        .apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            d.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap_err();
+    let (status, code, _hint, details) = refusal(&err);
+    assert_eq!(status, 500);
+    assert_eq!(code, "internal");
+    let rollback = details["rollback"].as_array().expect("details.rollback");
+    assert_eq!(rollback.len(), 1);
+    assert_eq!(rollback[0]["outcome"], "kept");
+    assert_eq!(rollback[0]["reason"], "safety_point_failed");
+    assert_eq!(w.tables(live).await, ["plants"]);
+}
+
+/// T-206: when two bindings of a publish migrate the same live database and the rollback of the
+/// later batch fails (`MemoryEngine::fail_next_restore_in_place`), the earlier batch is kept
+/// with `reason: "later_restore_not_done"`.
+#[tokio::test]
+async fn failed_later_restore_blocks_earlier_batch_as_later_restore_not_done() {
+    let engine = Arc::new(ruum_dbengine::memory::MemoryEngine::new());
+    let w = world_on(pg_services(engine.clone()), false).await;
+    let live = w.database(w.data, "TwoBatches").await;
+    let app = w.app(w.data, "TwoBatchApp").await;
+    let two_yaml = format!(
+        "runtime: static\nbindings:\n  db_a:\n    node: \"node:{live}\"\n    role: edit\n  \
+         db_b:\n    node: \"node:{live}\"\n    role: edit\n\
+         migrations:\n  db_a: migrations_a/\n  db_b: migrations_b/\n"
+    );
+    let dep = w
+        .deploy_files(
+            &w.a(),
+            app,
+            &[
+                ("app.yaml", two_yaml.as_bytes()),
+                ("index.html", INDEX),
+                ("migrations_a/0001_plants.sql", PLANTS.as_bytes()),
+                ("migrations_b/0002_beds.sql", BEDS.as_bytes()),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let d = w.settled(&w.a(), app, dep.id).await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+
+    struct ArmRestoreFault(Arc<ruum_dbengine::memory::MemoryEngine>);
+    #[async_trait::async_trait]
+    impl crate::apps::deployments::LiveReleaseHook for ArmRestoreFault {
+        async fn live_changed(
+            &self,
+            _tenant: TenantId,
+            _app: NodeId,
+            _before: Option<&Value>,
+            _after: &Value,
+            _actor: &Actor,
+        ) -> crate::error::Result<()> {
+            self.0.fail_next_restore_in_place(1);
+            Err(Error::Internal("injected release error".into()))
+        }
+    }
+    w.s.apps
+        .add_live_hook(Arc::new(ArmRestoreFault(engine.clone())));
+    let err = w
+        .s
+        .apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            d.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap_err();
+    let (status, _code, _hint, details) = refusal(&err);
+    assert_eq!(status, 500);
+    let rollback = details["rollback"].as_array().expect("details.rollback");
+    assert_eq!(rollback.len(), 2, "{rollback:?}");
+    assert_eq!(rollback[0]["outcome"], "restore_failed");
+    assert_eq!(rollback[1]["outcome"], "kept");
+    assert_eq!(rollback[1]["reason"], "later_restore_not_done");
+}

@@ -1707,7 +1707,11 @@ impl DatabaseService {
             self.wait_serving(tenant, node).await?;
             self.mark_updating(tenant, node, REASON_MIGRATION).await
         };
-        if !manage_status && !run.dry_run {
+        // D2-5 / W-3a-m: record a durable open-outcome intent row before the engine runs `up`,
+        // for both publish runs and direct `applyDatabaseMigration` runs. Resolved once the
+        // outcome is known (committed row written, or rolled back for sure); stays as a fence if
+        // the server stops or the store write fails after `up` committed.
+        if !run.dry_run {
             let intent = MigrationRow {
                 id: Uuid::now_v7(),
                 tenant_id: tenant,
@@ -1723,7 +1727,8 @@ impl DatabaseService {
                 at,
             };
             let id = intent.id;
-            d.store
+            if let Err(e) = d
+                .store
                 .record_migration(
                     ctx,
                     MigrationRecord {
@@ -1733,7 +1738,13 @@ impl DatabaseService {
                     },
                     &*d.approvals,
                 )
-                .await?;
+                .await
+            {
+                if manage_status {
+                    self.unmark(tenant, node, marked).await;
+                }
+                return Err(e);
+            }
             trace.intent = Some(id);
         }
         let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));

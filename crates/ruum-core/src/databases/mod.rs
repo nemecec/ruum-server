@@ -38,6 +38,7 @@ pub mod app_roles;
 pub mod backups;
 pub mod branches;
 pub mod classes;
+pub mod copy_jobs;
 pub mod manifest;
 pub mod migrations;
 pub mod provider;
@@ -558,6 +559,114 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         node: NodeId,
         id: uuid::Uuid,
     ) -> Result<bool>;
+
+    // ----------------------------------------- durable copy/provisioning jobs (card DB-COPY)
+
+    /// Creates a durable provisioning or copy job for `(new.tenant_id, new.node_id)` with a
+    /// lease of `lease` (using the database's clock), or claims an existing running job whose
+    /// lease has expired. Returns [`copy_jobs::ClaimOutcome::Busy`] when another server holds a
+    /// live lease, and [`copy_jobs::ClaimOutcome::Finished`] when the job already ended.
+    async fn start_or_claim_copy_job(
+        &self,
+        new: &copy_jobs::NewCopyJob,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome>;
+
+    /// Claims an existing running job whose lease has expired according to the database's clock.
+    async fn claim_expired_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome>;
+
+    /// Extends the lease of a running job while `claim_token` still holds an unexpired lease.
+    async fn renew_copy_lease(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// Records the staged engine database `(cluster, engine_name)` on the running job while
+    /// `claim_token` still holds an unexpired lease. Returns `false` if the lease was lost.
+    async fn record_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        cluster: &str,
+        engine_name: &str,
+    ) -> Result<bool>;
+
+    /// Clears the staged engine database after it has been dropped, while `claim_token` still
+    /// holds an unexpired lease.
+    async fn clear_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+    ) -> Result<bool>;
+
+    /// Atomically verifies `claim_token` and its unexpired lease, writes the `databases` row and
+    /// its related metadata (`roles`, `columns`, copied migrations, journal entry), and marks the
+    /// job `ready`. Returns [`copy_jobs::FinishOutcome::LeaseLost`] without writing anything if
+    /// the lease expired, another server claimed the job, or the target node was purged.
+    async fn finish_copy_job(
+        &self,
+        claim_token: uuid::Uuid,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        finish: copy_jobs::CopyFinish<'_>,
+        ready_message: Option<&str>,
+    ) -> Result<copy_jobs::FinishOutcome>;
+
+    /// Fails a running copy job (`final_fail = true`) or releases its lease for retry
+    /// (`final_fail = false`) while `claim_token` still holds an unexpired lease. Returns
+    /// `false` if the lease was lost (nothing changed).
+    async fn fail_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        reason: &str,
+        final_fail: bool,
+    ) -> Result<bool>;
+
+    /// Records whether the node was trashed (`true`) or restored (`false`) while provisioning
+    /// (P-20).
+    async fn mark_copy_job_trashed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        trashed: bool,
+    ) -> Result<bool>;
+
+    /// The durable provisioning or copy job of a node, if any.
+    async fn get_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>>;
+
+    /// Running copy jobs across all tenants whose lease has expired or been released (system
+    /// scan of IDs only).
+    async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>>;
+
+    /// Deletes and returns the copy job of a node (purge / tenant deletion).
+    async fn delete_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>>;
+
+    /// All copy jobs of a tenant (tenant deletion).
+    async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>>;
+
+    /// True when the node currently has `trashed_at` set.
+    async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 }
 
 /// The journal entry `database.branch_created` that [`DatabaseStore::insert_branch`] writes
@@ -651,6 +760,8 @@ struct MemDbInner {
     restore_preparing: std::collections::HashSet<(TenantId, NodeId)>,
     /// Restore jobs that a recovery claimed (`database_restores.recovery_claimed_at`).
     restore_claims: std::collections::HashSet<uuid::Uuid>,
+    /// Durable provisioning and copy jobs (`database_copy_jobs`, card DB-COPY).
+    copy_jobs: HashMap<(TenantId, NodeId), copy_jobs::MemCopyJob>,
 }
 
 impl MemoryDatabaseStore {
@@ -1001,6 +1112,7 @@ impl DatabaseStore for MemoryDatabaseStore {
             }
         });
         inner.restores.retain(|(j, _)| !j.references(tenant, node));
+        inner.copy_jobs.remove(&(tenant, node));
         inner.nodes.remove(&(tenant, node));
         inner.branches.remove(&(tenant, node));
         Ok(inner.rows.remove(&(tenant, node)).map(|(r, _)| r))
@@ -1131,6 +1243,142 @@ impl DatabaseStore for MemoryDatabaseStore {
         Ok(migrations::store::mem_clear_lens_pending(
             self, tenant, node, id,
         ))
+    }
+
+    async fn start_or_claim_copy_job(
+        &self,
+        new: &copy_jobs::NewCopyJob,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome> {
+        Ok(copy_jobs::mem_start_or_claim_copy_job(self, new, lease))
+    }
+
+    async fn claim_expired_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome> {
+        Ok(copy_jobs::mem_claim_expired_copy_job(
+            self, tenant, node, lease,
+        ))
+    }
+
+    async fn renew_copy_lease(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_renew_copy_lease(
+            self,
+            tenant,
+            node,
+            claim_token,
+            lease,
+        ))
+    }
+
+    async fn record_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        cluster: &str,
+        engine_name: &str,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_record_copy_stage(
+            self,
+            tenant,
+            node,
+            claim_token,
+            cluster,
+            engine_name,
+        ))
+    }
+
+    async fn clear_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_clear_copy_stage(
+            self,
+            tenant,
+            node,
+            claim_token,
+        ))
+    }
+
+    async fn finish_copy_job(
+        &self,
+        claim_token: uuid::Uuid,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        finish: copy_jobs::CopyFinish<'_>,
+        ready_message: Option<&str>,
+    ) -> Result<copy_jobs::FinishOutcome> {
+        copy_jobs::mem_finish_copy_job(self, claim_token, row, roles, columns, finish, ready_message)
+    }
+
+    async fn fail_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        reason: &str,
+        final_fail: bool,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_fail_copy_job(
+            self,
+            tenant,
+            node,
+            claim_token,
+            reason,
+            final_fail,
+        ))
+    }
+
+    async fn mark_copy_job_trashed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        trashed: bool,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_mark_copy_job_trashed(
+            self, tenant, node, trashed,
+        ))
+    }
+
+    async fn get_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>> {
+        Ok(copy_jobs::mem_get_copy_job(self, tenant, node))
+    }
+
+    async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>> {
+        Ok(copy_jobs::mem_expired_copy_jobs(self, limit))
+    }
+
+    async fn delete_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>> {
+        Ok(copy_jobs::mem_delete_copy_job(self, tenant, node))
+    }
+
+    async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>> {
+        Ok(copy_jobs::mem_list_copy_jobs_tenant(self, tenant))
+    }
+
+    async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(copy_jobs::mem_is_node_trashed(self, tenant, node))
     }
 }
 
@@ -1730,6 +1978,7 @@ impl DatabaseStore for PgDatabaseStore {
             "delete from database_restore_points where tenant_id = $1 and node_id = $2",
             "delete from database_columns where tenant_id = $1 and node_id = $2",
             "delete from database_roles where tenant_id = $1 and node_id = $2",
+            "delete from database_copy_jobs where tenant_id = $1 and node_id = $2",
         ] {
             sqlx::query(stmt)
                 .bind(tenant)
@@ -1859,6 +2108,114 @@ impl DatabaseStore for PgDatabaseStore {
         id: uuid::Uuid,
     ) -> Result<bool> {
         migrations::store::pg_clear_lens_pending(&self.pool, tenant, node, id).await
+    }
+
+    async fn start_or_claim_copy_job(
+        &self,
+        new: &copy_jobs::NewCopyJob,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome> {
+        copy_jobs::pg_start_or_claim_copy_job(self, new, lease).await
+    }
+
+    async fn claim_expired_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        lease: std::time::Duration,
+    ) -> Result<copy_jobs::ClaimOutcome> {
+        copy_jobs::pg_claim_expired_copy_job(self, tenant, node, lease).await
+    }
+
+    async fn renew_copy_lease(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        copy_jobs::pg_renew_copy_lease(self, tenant, node, claim_token, lease).await
+    }
+
+    async fn record_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        cluster: &str,
+        engine_name: &str,
+    ) -> Result<bool> {
+        copy_jobs::pg_record_copy_stage(self, tenant, node, claim_token, cluster, engine_name).await
+    }
+
+    async fn clear_copy_stage(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+    ) -> Result<bool> {
+        copy_jobs::pg_clear_copy_stage(self, tenant, node, claim_token).await
+    }
+
+    async fn finish_copy_job(
+        &self,
+        claim_token: uuid::Uuid,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        finish: copy_jobs::CopyFinish<'_>,
+        ready_message: Option<&str>,
+    ) -> Result<copy_jobs::FinishOutcome> {
+        copy_jobs::pg_finish_copy_job(self, claim_token, row, roles, columns, finish, ready_message)
+            .await
+    }
+
+    async fn fail_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        claim_token: uuid::Uuid,
+        reason: &str,
+        final_fail: bool,
+    ) -> Result<bool> {
+        copy_jobs::pg_fail_copy_job(self, tenant, node, claim_token, reason, final_fail).await
+    }
+
+    async fn mark_copy_job_trashed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        trashed: bool,
+    ) -> Result<bool> {
+        copy_jobs::pg_mark_copy_job_trashed(self, tenant, node, trashed).await
+    }
+
+    async fn get_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>> {
+        copy_jobs::pg_get_copy_job(self, tenant, node).await
+    }
+
+    async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>> {
+        copy_jobs::pg_expired_copy_jobs(self, limit).await
+    }
+
+    async fn delete_copy_job(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<copy_jobs::CopyJob>> {
+        copy_jobs::pg_delete_copy_job(self, tenant, node).await
+    }
+
+    async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>> {
+        copy_jobs::pg_list_copy_jobs_tenant(self, tenant).await
+    }
+
+    async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        copy_jobs::pg_is_node_trashed(self, tenant, node).await
     }
 }
 
@@ -2255,6 +2612,20 @@ impl DatabaseService {
         self.deps.store.usage(tenant).await
     }
 
+    /// Recovers expired provisioning and copy jobs across all tenants (card DB-COPY; P-18, DB-5).
+    pub async fn sweep_copy_jobs(&self) -> Result<usize> {
+        self.deps.provider.sweep_copy_jobs().await
+    }
+
+    /// Drops unregistered engine databases of tenants known to this platform (card DB-COPY;
+    /// T-192 part 2).
+    pub async fn sweep_orphan_databases(&self) -> Result<usize> {
+        self.deps
+            .provider
+            .sweep_orphan_databases(&*self.deps.tenants)
+            .await
+    }
+
     /// A node that the caller sees and that is a database; else `404`.
     async fn database_node(&self, ctx: &Context, id: NodeId) -> Result<Node> {
         let node = self.deps.nodes.get(ctx, id).await?;
@@ -2481,6 +2852,7 @@ pub fn build(
         platform,
         masking: masking.clone(),
         columns: parts.columns.clone(),
+        max_branch_source_bytes: DatabaseSettings::default().max_branch_source_bytes,
     }));
     let mut registry = crate::providers::ProviderRegistry::new();
     registry.register(provider.clone())?;

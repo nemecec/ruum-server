@@ -70,6 +70,18 @@ pub trait DatabaseEngine: Send + Sync {
     /// Drops the database and its roles, its app roles too. Its restore points go with it.
     async fn drop_database(&self, db: &DatabaseRef) -> Result<(), EngineError>;
 
+    /// Live engine databases matching the optional tenant and node filters. Used to drop
+    /// abandoned copies, half-finished restores, and databases left after a partial purge or
+    /// tenant deletion (DB-5, T-192 part 2).
+    async fn list_databases(
+        &self,
+        tenant_id: Option<uuid::Uuid>,
+        node_id: Option<uuid::Uuid>,
+    ) -> Result<Vec<DatabaseRef>, EngineError> {
+        let _ = (tenant_id, node_id);
+        Ok(Vec::new())
+    }
+
     /// The schema of the database, without the Ruum objects.
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError>;
 

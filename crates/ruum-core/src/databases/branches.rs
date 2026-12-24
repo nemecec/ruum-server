@@ -41,6 +41,7 @@
 //! section 8.5. A `full` branch is no draft branch: an agent needs `write_live` there.
 
 use super::classes::{ColumnRow, LiveColumn, live_columns, plan, user_schema};
+use super::copy_jobs::{CopyFinish, FinishOutcome};
 use super::provider::ProviderDeps;
 use super::{
     Database, DatabaseRow, DatabaseService, NODE_TYPE, PROVIDER_ID, engine_not_available, in_trash,
@@ -186,7 +187,7 @@ pub fn left_out_message(left_out: &[String]) -> Option<String> {
 }
 
 /// The platform principal pair of a provider request.
-fn actor_of(by: ActorPair) -> Actor {
+pub(super) fn actor_of(by: ActorPair) -> Actor {
     let kind = match by.actor.kind {
         ProviderPrincipalKind::User => PrincipalKind::User,
         ProviderPrincipalKind::Group => PrincipalKind::Group,
@@ -203,18 +204,25 @@ fn actor_of(by: ActorPair) -> Actor {
     }
 }
 
-/// What [`make_branch`] made.
-pub(super) struct MadeBranch {
-    /// The key of the branch's lens.
-    pub key: PseudonymKey,
-    /// The constraints that the masking left out (`table.name`), for the status.
-    pub left_out: Vec<String>,
+/// What [`make_branch`] did.
+pub(super) enum MadeBranchOutcome {
+    Committed {
+        /// The key of the branch's lens.
+        key: PseudonymKey,
+        /// The constraints that the masking left out (`table.name`), for the status.
+        left_out: Vec<String>,
+        /// True when the branch node was trashed before or during provisioning (P-20).
+        trashed: bool,
+    },
+    /// This server lost its lease; the branch was not committed and any engine database was dropped.
+    LeaseLost,
 }
 
-/// Makes the branch `target` of `source` in the engine and writes its rows (the provider's
-/// task, cards D-3a and D-3b). `version` is the branch's first manifest version; `by` asked for
-/// the branch. Leaves no engine database without its row, and no row without its engine
+/// Makes the branch `target` of `source` in the engine and writes its rows under the copy job's
+/// lease (cards D-3a, D-3b and DB-COPY). `version` is the branch's first manifest version; `by`
+/// asked for the branch. Leaves no engine database without its row, and no row without its engine
 /// database.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn make_branch(
     deps: &ProviderDeps,
     tenant: TenantId,
@@ -222,8 +230,11 @@ pub(super) async fn make_branch(
     target: NodeId,
     version: VersionId,
     data: DataCopy,
-    by: ActorPair,
-) -> Result<MadeBranch> {
+    by: Actor,
+    claim_token: uuid::Uuid,
+    lease: std::time::Duration,
+    #[cfg(test)] kill: &(dyn Fn(super::provider::CopyKillPoint) -> bool + Sync),
+) -> Result<MadeBranchOutcome> {
     let src = deps
         .store
         .get(tenant, source)
@@ -254,6 +265,16 @@ pub(super) async fn make_branch(
         .store
         .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
         .await?;
+    // DB-4: measure the source size again under the migration lock right before the copy, so a
+    // source that grew past the branch limit after `create_branch` admitted it is refused here.
+    let current_size = engine
+        .size_bytes(&src.database_ref())
+        .await
+        .map_err(engine_error)?;
+    let current_size = i64::try_from(current_size).unwrap_or(i64::MAX);
+    if current_size > deps.max_branch_source_bytes {
+        return Err(too_large(current_size, deps.max_branch_source_bytes));
+    }
     let mut masked_from = None;
     // What the data of a masked branch was masked with: a class that becomes stricter later
     // shows against it (card MAIL-1, DATABASES-4).
@@ -303,6 +324,13 @@ pub(super) async fn make_branch(
             CopyData::Masked(plan)
         }
     };
+    if !deps
+        .store
+        .renew_copy_lease(tenant, target, claim_token, lease)
+        .await?
+    {
+        return Ok(MadeBranchOutcome::LeaseLost);
+    }
     let created = engine
         .copy_database(
             &src.database_ref(),
@@ -318,6 +346,29 @@ pub(super) async fn make_branch(
         )
         .await
         .map_err(engine_error)?;
+    #[cfg(test)]
+    if kill(super::provider::CopyKillPoint::AfterEngineBeforeStage) {
+        return Ok(MadeBranchOutcome::LeaseLost);
+    }
+    if !deps
+        .store
+        .record_copy_stage(
+            tenant,
+            target,
+            claim_token,
+            &created.database.cluster,
+            &created.database.engine_name,
+        )
+        .await?
+    {
+        let _ = engine.drop_database(&created.database).await;
+        return Ok(MadeBranchOutcome::LeaseLost);
+    }
+    #[cfg(test)]
+    if kill(super::provider::CopyKillPoint::AfterStageBeforeFinish) {
+        return Ok(MadeBranchOutcome::LeaseLost);
+    }
+    let ready_message = left_out_message(&created.left_out);
     let rest = async {
         // A class of the source that became stricter between the plan and the engine's copy
         // would leave its values in clear (Kimi review of D-3b, finding 2): the classes are
@@ -367,31 +418,48 @@ pub(super) async fn make_branch(
         };
         let live = live_columns(&catalog, user_schema(src.engine));
         let columns = branch_columns(&source_rows, &live, version, crate::now());
-        // One transaction: the `databases` row, the roles, the copied migration rows and the
-        // column rows (review D-3a 1). A catalog sync never sees the row without its columns,
-        // and a restart never leaves a row (`ready`) without them.
+        // One transaction: verify the lease, mark the job ready, and write the `databases` row,
+        // roles, copied migration rows, column rows and `database.branch_created` journal entry.
         deps.store
-            .insert_branch(
+            .finish_copy_job(
+                claim_token,
                 &row,
                 &created.roles,
                 &columns,
-                &super::BranchCreated {
-                    by: actor_of(by),
+                CopyFinish::Branch(&super::BranchCreated {
+                    by,
                     constraints_left_out: created.left_out.len(),
                     masked_as,
-                },
+                }),
+                ready_message.as_deref(),
             )
             .await
     }
     .await;
-    if let Err(e) = rest {
-        let _ = engine.drop_database(&created.database).await;
-        return Err(e);
+    match rest {
+        Ok(FinishOutcome::Committed { trashed }) => {
+            if trashed {
+                let _ = engine.suspend_app_access(&created.database).await;
+            }
+            Ok(MadeBranchOutcome::Committed {
+                key,
+                left_out: created.left_out,
+                trashed,
+            })
+        }
+        Ok(FinishOutcome::LeaseLost) => {
+            let _ = engine.drop_database(&created.database).await;
+            Ok(MadeBranchOutcome::LeaseLost)
+        }
+        Err(e) => {
+            let _ = engine.drop_database(&created.database).await;
+            let _ = deps
+                .store
+                .clear_copy_stage(tenant, target, claim_token)
+                .await;
+            Err(e)
+        }
     }
-    Ok(MadeBranch {
-        key,
-        left_out: created.left_out,
-    })
 }
 
 impl DatabaseService {

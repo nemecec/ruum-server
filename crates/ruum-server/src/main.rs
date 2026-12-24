@@ -299,6 +299,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(ruum_core::databases::migrations::run_lens_sweeper(
         services.databases.clone(),
     ));
+    // Interrupted database creates, branches and copies, plus orphan engine databases (card DB-COPY).
+    tokio::spawn(ruum_core::databases::provider::run_copy_sweeper(
+        services.databases.clone(),
+    ));
     // Template setups without a runner (a restart) end as failed (card L-2).
     tokio::spawn(ruum_core::templates::setup::run_sweeper(
         services.template_setups.clone(),
