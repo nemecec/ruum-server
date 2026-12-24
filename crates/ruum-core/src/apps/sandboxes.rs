@@ -798,6 +798,7 @@ impl SandboxDirectory {
                 },
                 _ => false,
             };
+            let mut replaced = false;
             if !stale
                 && renewed < MAX_PER_SWEEP
                 && let Some(row) = &serves
@@ -806,11 +807,15 @@ impl SandboxDirectory {
                     .is_some_and(|s| s.state == InstanceState::Running)
                 && self.inner.renew_running(key, id, row).await
             {
+                replaced = true;
                 renewed += 1;
                 stopped += 1;
             }
             if keep && !stale {
-                stopped += self.inner.reconcile(&key, &identity, false).await.0;
+                // The replacement runs beside this and stops the same old instance: it counts once
+                // (backlog LR2-5).
+                let n = self.inner.reconcile(&key, &identity, false).await.0;
+                stopped += n.saturating_sub(usize::from(replaced));
                 continue;
             }
             match self.inner.driver.stop(tenant, id).await {

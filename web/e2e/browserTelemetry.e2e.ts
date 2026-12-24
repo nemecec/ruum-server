@@ -174,7 +174,13 @@ function startFixture(opts: FixtureOptions): Promise<{
         url: `http://127.0.0.1:${addr.port}`,
         beacons,
         presses,
-        close: () => new Promise<void>((done) => server.close(() => done())),
+        // The browser can hold a spare connection open; close() alone would wait for it until the
+        // test's timeout.
+        close: () =>
+          new Promise<void>((done) => {
+            server.close(() => done())
+            server.closeAllConnections()
+          }),
       })
     })
   })
