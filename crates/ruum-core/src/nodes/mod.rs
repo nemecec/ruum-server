@@ -555,6 +555,12 @@ pub trait NodeStore: Send + Sync {
             "nodes: is_trashed is not supported here".into(),
         ))
     }
+    /// Holds back every write of nodes (a trash, a restore, a purge) until the guard goes: for the
+    /// in-memory stores that give a right on a node and must not meet its purge. Taken after the
+    /// limit lock. A store with row locks gives nothing.
+    async fn hold_writes(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
     /// The ancestors of a node of the context's tenant as nodes, root first, without the node.
     /// No permission check: for the server's own refusals (`createTemplate` refuses a source
     /// inside `.agents`, a session, log or memory folder or an issue folder), never for an

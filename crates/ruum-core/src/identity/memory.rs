@@ -167,6 +167,8 @@ pub(crate) struct State {
     pub oauth_codes: HashMap<[u8; 32], OAuthCodeRow>,
     /// The last known names of people who left a tenant (`principal_names`, decision 0003-5).
     pub principal_names: HashMap<(TenantId, Uuid), String>,
+    /// When people left a tenant, the last time ([`crate::tenants::TenantStore::left_at`]).
+    pub left_at: HashMap<(TenantId, UserId), OffsetDateTime>,
     /// Sign-in codes of app origins, by tenant and SHA-256 of the code.
     pub app_codes: HashMap<(TenantId, [u8; 32]), AppCodeRow>,
     /// Sessions of app origins, by tenant and SHA-256 of the secret.
@@ -191,7 +193,8 @@ impl State {
     pub fn address_of(&self, user: UserId) -> Option<String> {
         let u = &self.users.get(&user)?.user;
         let held = u.email_verified
-            && !u.email.trim().is_empty()
+            && !u.email.is_empty()
+            && !u.email.contains(char::is_whitespace)
             && self.identities.iter().any(|i| {
                 i.user_id == user
                     && i.email_verified
@@ -554,6 +557,7 @@ fn not_found_user() -> Error {
 #[async_trait]
 impl IdentityStore for MemoryIdentityStore {
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
+        let login = &checked_login(login);
         let now = crate::now();
         // 1. A known identity.
         let known = {

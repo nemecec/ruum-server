@@ -425,6 +425,7 @@ const USER_EMAIL_IS_1: &str = email_is!("email", "$1");
 #[async_trait]
 impl IdentityStore for PgIdentityStore {
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
+        let login = &checked_login(login);
         let mut tx = self.area.system().await?;
         // 1. A known identity.
         if let Some(r) = sqlx::query(crate::sql!(

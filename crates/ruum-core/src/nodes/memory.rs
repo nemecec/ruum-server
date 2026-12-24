@@ -199,7 +199,7 @@ pub struct MemoryNodeStore {
     publications: std::sync::RwLock<Option<Arc<dyn crate::publication::PublicationCleanup>>>,
     state: Mutex<State>,
     /// Held across a whole write, so the checks and the change of one write see one state.
-    writes: tokio::sync::Mutex<()>,
+    writes: Arc<tokio::sync::Mutex<()>>,
     /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
     trash_scan_page: std::sync::atomic::AtomicUsize,
     /// Tests only: the next typed node creation fails after the node is made (the step that
@@ -227,7 +227,7 @@ impl MemoryNodeStore {
             hooks: OnceLock::new(),
             publications: std::sync::RwLock::new(None),
             state: Mutex::new(State::default()),
-            writes: tokio::sync::Mutex::new(()),
+            writes: Arc::default(),
             trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
             #[cfg(test)]
             fail_after_create: std::sync::atomic::AtomicBool::new(false),
@@ -1922,6 +1922,10 @@ impl NodeStore for MemoryNodeStore {
 
     async fn is_trashed(&self, ctx: &Context, id: NodeId) -> Result<bool> {
         Ok(self.st().row(ctx.tenant, id)?.node.trashed_at.is_some())
+    }
+
+    async fn hold_writes(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Some(self.writes.clone().lock_owned().await)
     }
 
     async fn ancestor_nodes(&self, ctx: &Context, id: NodeId) -> Result<Vec<Node>> {

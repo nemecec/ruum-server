@@ -263,10 +263,14 @@ impl MemorySharingStore {
             });
             theirs.map(|g| g.grant.node_id).collect()
         };
-        let mut trashed = Vec::new();
+        // The nodes that are live, and stay so until the tuples are written. A purged one, or an
+        // answer that fails, is not live.
+        let _writes = self.nodes.hold_writes().await;
+        let left = self.tenants.left_at(tenant, user).await?;
+        let mut live = Vec::new();
         for node in waiting {
-            if matches!(self.nodes.is_trashed(&ctx, node).await, Ok(true)) {
-                trashed.push(node);
+            if matches!(self.nodes.is_trashed(&ctx, node).await, Ok(false)) {
+                live.push(node);
             }
         }
         let mut updates = Vec::new();
@@ -284,7 +288,8 @@ impl MemorySharingStore {
                 if let Grantee::Email { email: e } = &g.grant.grantee
                     && crate::identity::same_email(e, email)
                     && !taken.contains(&g.grant.node_id)
-                    && !trashed.contains(&g.grant.node_id)
+                    && live.contains(&g.grant.node_id)
+                    && left.is_none_or(|l| g.grant.created_at > l)
                 {
                     g.grant.grantee = Grantee::User { id: user };
                     updates.push(RelationshipUpdate::Touch(tuples::grant(

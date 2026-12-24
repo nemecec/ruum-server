@@ -3,6 +3,6 @@
 # address can belong to somebody else. Needs DATABASE_URL.
 DESCRIPTION="a Postgres address of the past still decides about rights"
 FILE="crates/ruum-core/src/identity/mod.rs"
-PERL='s/\.email\) <> \x27\x27 and exists \(/.email) <> \x27\x27 or exists (/'
+PERL='s/\.email !~ \x27\\\\s\x27 and exists \(/.email !~ \x27\\\\s\x27 or exists (/'
 TESTS="-p ruum-core --lib tenants::tests::email_grants::postgres_an_address_of_the_past_decides_nothing -- --exact"
 PLACEHOLDER=0

@@ -435,6 +435,14 @@ pub trait TenantStore: Send + Sync {
         let _ = (tenant, email);
         Ok(None)
     }
+    /// When `user` last left the tenant or was removed, if ever. What waited for their address
+    /// before that never binds to them: the removal ends it, or could not know that the address
+    /// is theirs (card PEOPLE; Kimi PEOPLE-R3-1). The default knows of no removal; the Postgres
+    /// stores read it in SQL.
+    async fn left_at(&self, tenant: TenantId, user: UserId) -> Result<Option<OffsetDateTime>> {
+        let _ = (tenant, user);
+        Ok(None)
+    }
     /// Makes `user` a guest of the tenant because an email grant bound to them (decision
     /// 0003-2 (c)): the membership, its tuples and the audit row `member.added` with
     /// `data` (`via: email_grant`, the grant IDs and their creators). The caller has checked

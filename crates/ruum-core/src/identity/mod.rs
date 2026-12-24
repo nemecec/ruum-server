@@ -612,6 +612,16 @@ pub fn same_email(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// `login` as the stores take it: an address with a blank or a control character in it is never a
+/// verified one. ` a@b.c` and `a@b.c` are two addresses to the unique index of `users`, but one
+/// where rights wait for an address (card PEOPLE; Kimi PEOPLE-R3-2).
+pub(crate) fn checked_login(login: &VerifiedLogin) -> VerifiedLogin {
+    let mut login = login.clone();
+    let odd = |e: &String| e.chars().any(|c| c.is_whitespace() || c.is_control());
+    login.email_verified &= !login.email.as_ref().is_some_and(odd);
+    login
+}
+
 /// [`same_email`] in SQL, for the column `$col` and the parameter `$param` (trimmed by the
 /// caller). The first half uses the indexes on `lower(..)`. `lower` follows Unicode in the
 /// databases' collation, so the second half compares with the letters A to Z only.
@@ -642,13 +652,15 @@ macro_rules! holds_address {
         concat!(
             "(",
             $u,
-            ".email_verified and trim(",
+            ".email_verified and ",
             $u,
-            ".email) <> '' and exists (select 1 from identities i where i.user_id = ",
+            ".email <> '' and ",
             $u,
-            ".id and i.email_verified and lower(trim(i.email) collate \"C\") = lower(trim(",
+            ".email !~ '\\s' and exists (select 1 from identities i where i.user_id = ",
             $u,
-            ".email) collate \"C\")))"
+            ".id and i.email_verified and lower(i.email collate \"C\") = lower(",
+            $u,
+            ".email collate \"C\")))"
         )
     };
 }

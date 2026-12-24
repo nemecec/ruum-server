@@ -143,6 +143,7 @@ impl RoleStore for MemoryRoleStore {
         // checks or waits until after this insert, and then ends the grant to the person or to
         // their address (backlog S-53, card PEOPLE).
         let _hold = tenants.hold_limits(ctx.tenant).await?;
+        let _writes = nodes.hold_writes().await;
         if nodes.is_trashed(ctx, grant.app_id).await? {
             return Err(Error::not_found("app"));
         }
@@ -277,8 +278,20 @@ impl RoleStore for MemoryRoleStore {
             .collect();
         email_grants.sort_by_key(|g| g.id);
         let mut bound = BoundRoleGrants::default();
+        // The apps stay as they are until the tuples are written.
+        let (left, _writes) = match self.stores.get() {
+            Some((tenants, nodes)) => (
+                tenants.left_at(ctx.tenant, user).await?,
+                nodes.hold_writes().await,
+            ),
+            None => (None, None),
+        };
         for g in email_grants {
-            // A grant on an app in the trash waits for the restore (as in the Postgres store).
+            // A grant on an app in the trash waits for the restore, and one of before the
+            // person's last removal never binds to them (as in the Postgres store).
+            if left.is_some_and(|l| g.created_at <= l) {
+                continue;
+            }
             if let Some((_, nodes)) = self.stores.get()
                 && nodes.is_trashed(ctx, g.app_id).await.unwrap_or(true)
             {

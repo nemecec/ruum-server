@@ -2844,6 +2844,14 @@ mod email_grants {
         assert_eq!(a.tenants.role_of(tid, alike.id).await.unwrap(), None);
         waits(kates, kates_role).await;
 
+        // A blank before or after it (Kimi's PEOPLE-R3-2): not a verified address.
+        for odd in [format!(" {kate}"), format!("{kate}\u{a0}")] {
+            let odd = a.identity.upsert_from_login(&login(&odd)).await.unwrap();
+            assert!(!odd.email_verified);
+            assert_eq!(a.tenants.role_of(tid, odd.id).await.unwrap(), None);
+        }
+        waits(kates, kates_role).await;
+
         // A person whose address at the provider changed to hers: her rights stay hers, and
         // what waits for the address that the person had before binds to them no more.
         let mary = format!("mary-{}@example.test", Uuid::now_v7().simple());
@@ -3413,6 +3421,23 @@ mod email_grants {
             .remove_member(&ctx(tid, person.id), person.id)
             .await
             .unwrap();
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));
+        assert_eq!(
+            role_grantee_kind(&pool, role).await.as_deref(),
+            Some("email")
+        );
+
+        // The address comes back (Kimi's PEOPLE-R3-1): what waited before the removal does not
+        // bind to them, what is given now does.
+        moves.email = Some(old.clone());
+        a.identity.upsert_from_login(&moves).await.unwrap();
+        let (session, _) = a.identity.create_session(person.id, None).await.unwrap();
+        let bind = || a.identity.bind_email_grants(person.id, session.id, true);
+        assert_eq!(bind().await.unwrap(), 0);
+        assert_eq!(a.tenants.role_of(tid, person.id).await.unwrap(), None);
+        let second = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        email_role(&pool, &t, second, &old).await;
+        assert_eq!(bind().await.unwrap(), 1, "only the new one");
         assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));
         assert_eq!(
             role_grantee_kind(&pool, role).await.as_deref(),

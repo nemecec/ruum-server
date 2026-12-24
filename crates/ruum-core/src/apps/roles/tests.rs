@@ -2384,6 +2384,43 @@ async fn memory_requests_wait_for_a_removal_and_old_addresses_decide_nothing() {
             .await
             .unwrap();
     assert!(left.items.iter().any(|g| g.id == waiting.value.id));
+
+    // The address comes back: what waited before the removal does not bind to them, what is given
+    // now does (Kimi's PEOPLE-R3-1). A blank makes another address (PEOPLE-R3-2).
+    let share = w.s.sharing.share(&oc, app, view(to(&old))).await.unwrap();
+    moves.email = Some(old.clone());
+    w.s.tenants
+        .remove_member(&oc, person.id)
+        .await
+        .expect_err("they are out");
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    let mut odd = login("odd");
+    odd.email = Some(format!(" {old}"));
+    odd.email_verified = true;
+    let odd = w.s.identity.upsert_from_login(&odd).await.unwrap();
+    assert!(!odd.email_verified);
+    assert_eq!(w.s.tenants.role_of(tid, odd.id).await.unwrap(), None);
+    let (session, _) = w.s.identity.create_session(person.id, None).await.unwrap();
+    let bind = || w.s.identity.bind_email_grants(person.id, session.id, true);
+    assert_eq!(
+        bind().await.unwrap(),
+        1,
+        "the share is new, the role is old"
+    );
+    let grants =
+        w.s.sharing
+            .list_grants(&oc, app, PageRequest::default())
+            .await
+            .unwrap();
+    let share = share.written.value.id;
+    let bound = grants.items.iter().find(|g| g.id == share).unwrap();
+    assert_eq!(bound.grantee, Grantee::User { id: person.id });
+    let list =
+        w.s.apps
+            .list_app_role_grants(&oc, app, None, PageRequest::default());
+    let roles = list.await.unwrap().items;
+    let old_role = roles.iter().find(|g| g.id == waiting.value.id).unwrap();
+    assert_eq!(old_role.grantee, to(&old), "it still waits");
 }
 
 /// Card PEOPLE (in memory, as `an_email_grant_in_the_trash_does_not_bind` in Postgres; Kimi's
@@ -2434,4 +2471,36 @@ async fn memory_grants_in_the_trash_wait_for_the_restore() {
             .await;
     assert_eq!(bound.unwrap(), 2);
     assert_eq!(role_of().await.unwrap(), Some(MemberRole::Guest));
+}
+
+/// A purge leaves the rows of the in-memory sharing store; none of them binds (Kimi's
+/// PEOPLE-R3-3).
+#[tokio::test]
+async fn a_memory_grant_on_a_purged_node_does_not_bind() {
+    let w = world().await;
+    let oc = w.c(w.owner);
+    let folder = NewNode {
+        parent_id: w.team.root_node_id,
+        name: "Gone soon".into(),
+        kind: NodeKind::Folder,
+        node_type: None,
+        link: None,
+        on_conflict: OnConflict::Fail,
+    };
+    let folder = w.s.nodes.create(&oc, folder).await.unwrap().value.id;
+    let mut newcomer = login("newcomer");
+    newcomer.email_verified = true;
+    let share = crate::sharing::NewGrant {
+        grantee: Grantee::Email {
+            email: newcomer.email.clone().unwrap(),
+        },
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    w.s.sharing.share(&oc, folder, share).await.unwrap();
+    w.s.nodes.trash(&oc, folder, None).await.unwrap();
+    w.s.nodes.purge(&oc, folder).await.unwrap();
+    let person = w.s.identity.upsert_from_login(&newcomer).await.unwrap().id;
+    assert_eq!(w.s.tenants.role_of(w.team.id, person).await.unwrap(), None);
 }

@@ -290,6 +290,10 @@ impl TenantStore for MemoryTenantStore {
             .find(|u| st.address_of(*u).is_some_and(|e| same_email(&e, email))))
     }
 
+    async fn left_at(&self, tenant: TenantId, user: UserId) -> Result<Option<OffsetDateTime>> {
+        Ok(self.area.lock().left_at.get(&(tenant, user)).copied())
+    }
+
     async fn add_guest_from_email_grant(
         &self,
         tenant: TenantId,
@@ -579,6 +583,7 @@ impl TenantStore for MemoryTenantStore {
                 st.principal_names.insert((ctx.tenant, user.0), name);
             }
             st.memberships.remove(&(ctx.tenant, user));
+            st.left_at.insert((ctx.tenant, user), now);
             let mut ended = Vec::new();
             for a in st.agents.values_mut() {
                 if a.tenant_id == ctx.tenant && a.owner_id == user {

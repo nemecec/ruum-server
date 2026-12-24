@@ -273,7 +273,7 @@ pub(crate) struct Waiting {
 ///
 /// Only live nodes count, and they stay live until the commit: a purge must not miss a tuple that
 /// comes meanwhile (card TREE-1). A grant on a node in the trash binds at a later sign-in, when
-/// the node was restored.
+/// the node was restored. And only what is newer than the person's last removal ([`left_at`]).
 pub(crate) async fn lock_waiting(
     conn: &mut PgConnection,
     t: TenantId,
@@ -296,6 +296,7 @@ pub(crate) async fn lock_waiting(
     if live.is_empty() {
         return Ok(Waiting::default());
     }
+    let left = left_at(conn, t, user).await?;
     // A new grant to this person by their ID holds the membership row shared until its commit.
     sqlx::query(
         "select 1 from memberships where tenant_id = $1 and user_id = $2 for no key update",
@@ -306,7 +307,8 @@ pub(crate) async fn lock_waiting(
     .await?;
     let grants: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
         "select id, grantee_kind = 'email' from grants \
-         where tenant_id = $1 and node_id = any($3) and ((grantee_kind = 'email' and ",
+         where tenant_id = $1 and node_id = any($3) and ((grantee_kind = 'email' \
+         and ($5::timestamptz is null or created_at > $5) and ",
         email_is!("grantee_email", "$2"),
         ") or (grantee_kind = 'user' and grantee_user_id = $4)) order by id for update"
     ))
@@ -314,11 +316,13 @@ pub(crate) async fn lock_waiting(
     .bind(email)
     .bind(&live)
     .bind(user)
+    .bind(left)
     .fetch_all(&mut *conn)
     .await?;
     let roles: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
         "select id, grantee_kind = 'email' from app_role_grants \
-         where tenant_id = $1 and app_node_id = any($3) and ((grantee_kind = 'email' and ",
+         where tenant_id = $1 and app_node_id = any($3) and ((grantee_kind = 'email' \
+         and ($5::timestamptz is null or created_at > $5) and ",
         email_is!("grantee_email", "$2"),
         ") or (grantee_kind = 'user' and grantee_id = $4)) order by id for update"
     ))
@@ -326,6 +330,7 @@ pub(crate) async fn lock_waiting(
     .bind(email)
     .bind(&live)
     .bind(user)
+    .bind(left)
     .fetch_all(&mut *conn)
     .await?;
     let waiting = |rows: Vec<(Uuid, bool)>| {
@@ -572,6 +577,22 @@ pub(crate) async fn bind_email_grants_on_sign_in(
     Ok(total)
 }
 
+/// When `user` last left `t` or was removed ([`TenantStore::left_at`]): the time of the row that
+/// each removal, and nothing else, writes to `principal_names`.
+async fn left_at(
+    conn: &mut PgConnection,
+    t: TenantId,
+    user: UserId,
+) -> Result<Option<OffsetDateTime>> {
+    Ok(sqlx::query_scalar(
+        "select updated_at from principal_names where tenant_id = $1 and principal_id = $2",
+    )
+    .bind(t)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// The person of tenant `t` who holds the address `email` now ([`holds_address`]), with their
 /// role. `conn` is a system transaction.
 pub(crate) async fn person_with_address(
@@ -602,19 +623,21 @@ async fn bind_in_tenant(area: &PgArea, t: TenantId, email: &str, user: UserId) -
         .await?;
     // First without a lock: a grant can wait for a long time, in the trash or while the tenant
     // allows no guests, and then each check of a session comes here.
+    let left = left_at(&mut tx, t, user).await?;
     let live: bool = sqlx::query_scalar(concat!(
         "select exists (select 1 from grants g join nodes n on n.tenant_id = g.tenant_id \
          and n.id = g.node_id where g.tenant_id = $1 and n.trashed_at is null \
-         and g.grantee_kind = 'email' and ",
+         and ($3::timestamptz is null or g.created_at > $3) and g.grantee_kind = 'email' and ",
         email_is!("g.grantee_email", "$2"),
         ") or exists (select 1 from app_role_grants r join nodes n on n.tenant_id = r.tenant_id \
          and n.id = r.app_node_id where r.tenant_id = $1 and n.trashed_at is null \
-         and r.grantee_kind = 'email' and ",
+         and ($3::timestamptz is null or r.created_at > $3) and r.grantee_kind = 'email' and ",
         email_is!("r.grantee_email", "$2"),
         ")"
     ))
     .bind(t)
     .bind(email)
+    .bind(left)
     .fetch_one(&mut *tx)
     .await?;
     if !live || !may_bind(&mut tx, t, user).await?.1 {
@@ -864,15 +887,20 @@ impl PgTenantStore {
 
         let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
-        // before the membership goes: then the user is no longer visible here.
+        // before the membership goes: then the user is no longer visible here. Its time is the end
+        // of all that waits for an address of this person (`left_at`): after the limit lock, by
+        // the later one of the two clocks that date grants.
         sqlx::query(
-            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name) \
-             select $1, u.id, 'user', u.display_name from users u where u.id = $2 \
+            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
+             updated_at) \
+             select $1, u.id, 'user', u.display_name, greatest(clock_timestamp(), $3) \
+             from users u where u.id = $2 \
              on conflict (tenant_id, principal_id) do update \
-             set display_name = excluded.display_name, updated_at = now()",
+             set display_name = excluded.display_name, updated_at = excluded.updated_at",
         )
         .bind(t)
         .bind(user)
+        .bind(crate::now())
         .execute(&mut *tx)
         .await?;
         sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")
