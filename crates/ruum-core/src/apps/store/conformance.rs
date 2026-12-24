@@ -4700,9 +4700,11 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
             .await
             .unwrap();
     }
+    let mut ran_out = Vec::new();
     for (node, d) in [(server, all[2].0), (still, all[2].1)] {
         let mut a = new_approval(node, d);
         a.expires_at = at + time::Duration::milliseconds(1);
+        ran_out.push(a.id);
         s.request_app_approval(&c, a, 10, at).await.unwrap();
     }
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4733,7 +4735,12 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
         let marked = s.mark_versions_reclaimed(t, &[id]).await.unwrap();
         assert_eq!(marked, Vec::<Uuid>::new());
     }
-    // Nobody can ask for a version that was given up.
+    // Nobody can ask for a version that was given up, and a yes that began before the request ran
+    // out does not open it again. A no is fine.
+    let late = |yes| s.decide_approval(&c, server, ran_out[0], decision(yes), at);
+    let e = late(true).await.unwrap_err().to_api();
+    assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
+    assert_eq!(late(false).await.unwrap().value.status, "denied");
     let gone = s.request_app_approval(&c, new_approval(server, all[2].0), 10, crate::now());
     let e = gone.await.unwrap_err().to_api();
     assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");

@@ -3,6 +3,6 @@
 # IMAGE-LIFE).
 DESCRIPTION="image sweep deletes manifests before marking versions reclaimed"
 FILE="crates/ruum-core/src/apps/image_gc.rs"
-PERL='s/store\.mark_versions_reclaimed\(tenant, &reclaim_ids\)\.await\?;(\s*let done =\s*delete_images_ordered)/let _ = \&reclaim_ids;$1/'
+PERL='s/let given_up = store\.mark_versions_reclaimed\(tenant, &reclaim_ids\)\.await\?;(\s*\/\/ An agent asked)/let given_up = reclaim_ids.clone();$1/'
 TESTS="-p ruum-core --lib apps::lifecycle_tests::crash_mid_sweep_leaves_no_version_that_looks_usable -- --exact"
 PLACEHOLDER=0

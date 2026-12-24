@@ -267,6 +267,16 @@ fn content_of(d: &DeploymentRow) -> String {
     }
 }
 
+/// Refuses an approval request that names a release a sweep gave up.
+fn refuse_reclaimed(st: &Inner, tenant: TenantId, deployment: Uuid) -> Result<()> {
+    match st.deployments.get(&(tenant, deployment)) {
+        Some(d) if d.artifacts_reclaimed_at.is_some() => {
+            Err(super::super::image_gc::version_reclaimed(deployment))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The app and the content of every release that an open approval request names (a preview keeps its
 /// own image and files).
 fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(NodeId, String)> {
@@ -1975,13 +1985,7 @@ impl AppStore for MemoryAppStore {
                 return Err(super::super::approvals::too_many_pending());
             }
         }
-        if st
-            .deployments
-            .get(&(tenant, a.deployment_id))
-            .is_some_and(|d| d.artifacts_reclaimed_at.is_some())
-        {
-            return Err(super::super::image_gc::version_reclaimed(a.deployment_id));
-        }
+        refuse_reclaimed(&st, tenant, a.deployment_id)?;
         Ok((insert_approval_in(&mut st, ctx, a)?, true))
     }
 
@@ -2050,6 +2054,9 @@ impl AppStore for MemoryAppStore {
             .ok_or_else(super::super::approvals::approval_not_found)?;
         if super::super::approvals::status_at(&a, at) != "pending" {
             return Err(super::super::approvals::not_pending());
+        }
+        if d.approve {
+            refuse_reclaimed(&st, ctx.tenant, a.deployment_id)?;
         }
         let decided = super::super::approvals::decided(a, user, &d, at);
         // The journal first: a failed append leaves the row as it was (as the Postgres

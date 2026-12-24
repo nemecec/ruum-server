@@ -1835,10 +1835,13 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
 - **Order.** The platform writes `artifacts_reclaimed_at` first and deletes then, so a server that stops half
   way leaves no version that only looks usable. The next sweep finishes, also when the switch is off again.
   An image keeps its grace time of 1 hour after a sweep first saw it old.
+- **An agent's request against a sweep.** The mark and a request for the same version (also a person's yes to it)
+  take turns on the version's row in the database: either the request keeps the version, or it is refused with
+  `version_reclaimed`.
 - **One server at a time.** Each sweep has a lease in the platform's database (`app_sweep_leases`; the
   database's clock decides, and only the platform's own context can read or write it). The holder renews it
-  while the sweep runs, however long that takes, stops before the lease ends when it cannot, and stops at once when
-  another server has it. After a run the next one waits (14 minutes, 55 for static sites). The operator's
+  while the sweep runs, however long that takes, and stops when it cannot renew it in time or another server has
+  it. To stop means: the delete that runs ends, with its lock held, and no other one begins. After a run the next one waits (14 minutes, 55 for static sites). The operator's
   `ruum-server registry-sweep` takes no lease; the live switch of each app keeps the two apart.
 - **Fewer calls.** The bytes of a space come from its own apps and not from the registry's whole
   catalogue. The sweep deletes at most 5 images per hold of an app's live switch, and images that the
@@ -1846,7 +1849,8 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   whole catalogue, at most every 60 seconds per server and before each build.
 - **Purged apps.** The purge of an app that had a server runtime leaves a tombstone
   (`app_image_purge_tombstones`), the proof that a missing app row is a purge and not a wrong database.
-  It goes 2 hours after the purge, once the repository is empty. Apps that were always static leave none.
+  It goes 2 hours after the purge, once the repository lists no image (the registry cannot list an image without
+  a tag, T-302: the sweep does not see such an image, with or without a tombstone). Apps that were always static leave none.
 
 **Three switches, all off.** Nothing new is deleted until the owner sets one of them to `on` for `ruum-server`
 (they are not in the chart, which means off):
@@ -1857,8 +1861,9 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
 | `RUUM_APP_TOMBSTONE_ERASE` | images that arrive after the purge of their app go at once, without the brake and the grace time | `swept app images`: `would_erase_tombstoned` (repositories) |
 | `RUUM_STATIC_DELETE_LEGACY` | the old copies of static sites in the blob bucket go | `swept the old copies of static sites in the blob bucket` (every 5 minutes): `would_delete` (objects), `would_free_bytes` |
 
-- **How to read the counts.** They are what the next sweep would delete if the switch were on now, over all
-  spaces. Bytes of images are what the registry frees; zot frees them within about 30 hours.
+- **How to read the counts.** They are what would go in the first hours after the switch goes on, over all
+  spaces, and not what the next sweep deletes: the first sweep with the switch on only starts the grace time of 1 hour
+  of the old images. Bytes of images are what the registry frees; zot frees them within about 30 hours.
 - **Not before the release after this one.** A server of the release before does not know
   `artifacts_reclaimed_at`. It refuses a rollback to a deleted version too, because it looks for the image
   (`image_gone`) or copies the files of the site (an internal error; nothing goes live). But its sweep takes the image for a

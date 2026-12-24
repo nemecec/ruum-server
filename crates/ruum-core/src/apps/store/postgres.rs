@@ -189,6 +189,28 @@ const RETAINED_RELEASES: &str = "with releases as ( \
        on a.tenant_id = $1 and a.deployment_id = q.id \
        where a.status in ('pending', 'approved') and a.expires_at > now()))";
 
+/// Refuses an approval request that names a release a sweep gave up, and holds the release's row until
+/// the transaction ends: no sweep gives it up while the request is written, and the next one sees the
+/// request (`mark_versions_reclaimed`).
+async fn refuse_reclaimed(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    deployment: Uuid,
+) -> Result<()> {
+    let gone: Option<bool> = sqlx::query_scalar(
+        "select artifacts_reclaimed_at is not null from app_deployments \
+         where tenant_id = $1 and id = $2 for share",
+    )
+    .bind(tenant)
+    .bind(deployment)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if gone == Some(true) {
+        return Err(crate::apps::image_gc::version_reclaimed(deployment));
+    }
+    Ok(())
+}
+
 /// When a new deployment was created (`$24`, the clock of this server). A release always comes after
 /// the releases of its app that are there, also when the clock of the server that made them was
 /// ahead: the order of the versions, and so which are the last ones ([`KEPT_RELEASES`]), is the order
@@ -2795,19 +2817,7 @@ impl AppStore for PgAppStore {
         if pending >= max_pending as i64 {
             return Err(crate::apps::approvals::too_many_pending());
         }
-        // A sweep does not give the version up while this request is written, and sees it then
-        // (`mark_versions_reclaimed`).
-        let gone: Option<bool> = sqlx::query_scalar(
-            "select artifacts_reclaimed_at is not null from app_deployments \
-             where tenant_id = $1 and id = $2 for share",
-        )
-        .bind(tenant)
-        .bind(a.deployment_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if gone == Some(true) {
-            return Err(crate::apps::image_gc::version_reclaimed(a.deployment_id));
-        }
+        refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_approvals (tenant_id, id, app_node_id, deployment_id, changes, \
              bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
@@ -2918,6 +2928,11 @@ impl AppStore for PgAppStore {
         let a = approval_row(&row)?;
         if crate::apps::approvals::status_at(&a, at) != "pending" {
             return Err(crate::apps::approvals::not_pending());
+        }
+        if d.approve {
+            // The request may have run out by the database's clock, and a sweep gave its version up:
+            // a yes would open it again.
+            refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
         }
         let a = crate::apps::approvals::decided(a, user, &d, at);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
