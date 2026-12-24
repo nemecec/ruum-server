@@ -5,6 +5,6 @@
 # writes the journal entry finds nothing. Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="Postgres branch_at lookup reads 'tenant_id <> \$1'"
 FILE="crates/ruum-core/src/databases/mod.rs"
-PERL='s/(let branch_at: OffsetDateTime = sqlx::query_scalar\(\n\s*"select branch_at from databases where )tenant_id = \$1/${1}tenant_id <> \$1/'
+PERL='s/(let branch_at: OffsetDateTime =\s+sqlx::query_scalar\(\s*"select branch_at from databases where )tenant_id = \$1/${1}tenant_id <> \$1/'
 TESTS="-p ruum-core --lib databases::tests::postgres_store_writes_a_branch_in_one_transaction -- --exact"
 PLACEHOLDER=0

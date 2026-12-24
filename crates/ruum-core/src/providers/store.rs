@@ -482,6 +482,14 @@ impl MemoryTypedNodeStore {
         Self::default()
     }
 
+    /// Makes the stored state of a node older (tests).
+    #[cfg(test)]
+    pub(crate) fn age(&self, tenant: TenantId, node: NodeId, by: Duration) {
+        if let Some(r) = self.lock().rows.get_mut(&(tenant, node)) {
+            r.state_at -= by;
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MemInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }

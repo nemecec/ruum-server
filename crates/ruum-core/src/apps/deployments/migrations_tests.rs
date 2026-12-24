@@ -3723,7 +3723,6 @@ async fn a_release_that_lost_its_record_restores_no_database() {
     assert_eq!(open.len(), 1);
 }
 
-
 /// T-206: `with_rollback` attaches `details.rollback` to every error kind, including internal
 /// (`500`) errors, without leaking internal text.
 #[test]
@@ -3774,18 +3773,17 @@ async fn failed_safety_point_reports_kept_with_rollback_details() {
     assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
     w.s.apps
         .add_live_hook(Arc::new(ArmSafetyFault(engine.clone())));
-    let err = w
-        .s
-        .apps
-        .publish_deployment(
-            &w.a(),
-            app,
-            d.id,
-            PublishDeployment::default(),
-            "https://ruum.test",
-        )
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
     let (status, code, _hint, details) = refusal(&err);
     assert_eq!(status, 500);
     assert_eq!(code, "internal");
@@ -3844,18 +3842,17 @@ async fn failed_later_restore_blocks_earlier_batch_as_later_restore_not_done() {
     }
     w.s.apps
         .add_live_hook(Arc::new(ArmRestoreFault(engine.clone())));
-    let err = w
-        .s
-        .apps
-        .publish_deployment(
-            &w.a(),
-            app,
-            d.id,
-            PublishDeployment::default(),
-            "https://ruum.test",
-        )
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
     let (status, _code, _hint, details) = refusal(&err);
     assert_eq!(status, 500);
     let rollback = details["rollback"].as_array().expect("details.rollback");

@@ -1,7 +1,8 @@
-# Purging a node while provisioning skips dropping unregistered engine copies of that node
-# (card DB-COPY). Security rule: no copy of personal data lives longer than its row.
-DESCRIPTION="drop_node queries wrong node_id when dropping unregistered copies on purge"
+# A purge does not drop what the job of the node named (card DBCOPY).
+# Security rule: no copy of personal data lives longer than its row.
+CARD="DBCOPY"
+DESCRIPTION="drop_node forgets the half-made databases of the job"
 FILE="crates/ruum-core/src/databases/provider.rs"
-PERL='s/\.list_databases\(Some\(tenant\.0\), Some\(node\.0\)\)/.list_databases(Some(tenant.0), Some(NodeId::new().0))/'
-TESTS="-p ruum-core --lib databases::copy_jobs::tests::no_copy_of_personal_data_lives_longer_than_its_row -- --exact"
+PERL='s/self\.purge_names\(&job, &\[\]\)\.await\?;//'
+TESTS="-p ruum-core --lib databases::copy_jobs::tests::a_purge_drops_the_half_made_copy -- --exact"
 PLACEHOLDER=0

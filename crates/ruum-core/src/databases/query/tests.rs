@@ -547,6 +547,7 @@ async fn the_interim_sync_takes_the_manifest_classes() {
                 node_id: Uuid::now_v7(),
                 engine_version: "3".into(),
                 extensions: Vec::new(),
+                engine_name: None,
             },
             &key,
         )

@@ -112,6 +112,8 @@ fn app_key(role: &RoleRef) -> Result<(RoleKind, Uuid), EngineError> {
 struct Entry {
     tenant_id: Uuid,
     node_id: Uuid,
+    /// [`DatabaseEngine::mark_in_use`].
+    in_use: bool,
     db: Arc<Mutex<MemDb>>,
 }
 
@@ -123,11 +125,15 @@ pub struct MemoryEngine {
     fail_restore_point: AtomicUsize,
     /// Fault injection for tests (card DB-COPY, T-206): next N `restore_in_place_keeping` calls fail.
     fail_restore_in_place: AtomicUsize,
+    /// Fault injection for tests (card DBCOPY): next N `copy_database` calls fail half way.
+    fail_copy: AtomicUsize,
+    /// Calls of `reopen_after_interrupted_restore`, for tests (card DBCOPY).
+    reopened: AtomicUsize,
 }
 
 fn take_fault(counter: &AtomicUsize) -> bool {
     counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
 }
 
@@ -242,17 +248,21 @@ impl MemoryEngine {
             .map_err(|e| EngineError::Internal(e.to_string()))??;
         let (db, left_out) = made;
         let mut dbs = self.dbs.lock();
-        let engine_name = loop {
-            let name = neutral_name("d_");
-            if !dbs.contains_key(&name) {
-                break name;
-            }
-        };
+        let engine_name = new
+            .engine_name
+            .clone()
+            .unwrap_or_else(|| neutral_name("d_"));
+        if dbs.contains_key(&engine_name) {
+            return Err(EngineError::Internal(format!(
+                "the database {engine_name} exists"
+            )));
+        }
         dbs.insert(
             engine_name.clone(),
             Entry {
                 tenant_id: new.tenant_id,
                 node_id: new.node_id,
+                in_use: false,
                 db: Arc::new(Mutex::new(db)),
             },
         );
@@ -277,6 +287,17 @@ impl MemoryEngine {
     /// (tests, T-206).
     pub fn fail_next_restore_in_place(&self, count: usize) {
         self.fail_restore_in_place.store(count, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` calls to `copy_database` after the new database is made, as a
+    /// process that cannot clean up behind itself (tests, card DBCOPY).
+    pub fn fail_next_copy(&self, count: usize) {
+        self.fail_copy.store(count, Ordering::SeqCst);
+    }
+
+    /// How often a database was opened again after an interrupted operation (tests).
+    pub fn reopened(&self) -> usize {
+        self.reopened.load(Ordering::SeqCst)
     }
 
     /// The lens steps recorded for a database (tests).
@@ -364,26 +385,59 @@ impl DatabaseEngine for MemoryEngine {
         Ok(())
     }
 
-    async fn list_databases(
+    fn new_database_ref(&self, tenant_id: Uuid, node_id: Uuid) -> DatabaseRef {
+        DatabaseRef {
+            tenant_id,
+            node_id,
+            cluster: MEMORY_CLUSTER.to_string(),
+            engine_name: neutral_name("d_"),
+        }
+    }
+
+    async fn drop_unfinished(
         &self,
-        tenant_id: Option<Uuid>,
-        node_id: Option<Uuid>,
-    ) -> Result<Vec<DatabaseRef>, EngineError> {
-        let dbs = self.dbs.lock();
-        let mut out: Vec<DatabaseRef> = dbs
+        db: &DatabaseRef,
+        _with_roles: bool,
+    ) -> Result<bool, EngineError> {
+        if db.cluster != MEMORY_CLUSTER {
+            return Err(EngineError::NotFound);
+        }
+        let mut dbs = self.dbs.lock();
+        if dbs.get(&db.engine_name).is_some_and(|e| e.in_use) {
+            return Ok(false);
+        }
+        dbs.remove(&db.engine_name);
+        Ok(true)
+    }
+
+    async fn mark_in_use(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        self.handle(db)?;
+        if let Some(e) = self.dbs.lock().get_mut(&db.engine_name) {
+            e.in_use = true;
+        }
+        Ok(())
+    }
+
+    async fn unknown_databases(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<UnknownDatabase>, EngineError> {
+        let mut out: Vec<UnknownDatabase> = self
+            .dbs
+            .lock()
             .iter()
-            .filter(|(_, e)| {
-                tenant_id.is_none_or(|t| e.tenant_id == t)
-                    && node_id.is_none_or(|n| e.node_id == n)
-            })
-            .map(|(name, e)| DatabaseRef {
-                tenant_id: e.tenant_id,
-                node_id: e.node_id,
-                cluster: MEMORY_CLUSTER.to_string(),
-                engine_name: name.clone(),
+            .filter(|(name, _)| !known.contains(name))
+            .map(|(name, e)| UnknownDatabase {
+                database: DatabaseRef {
+                    tenant_id: e.tenant_id,
+                    node_id: e.node_id,
+                    cluster: MEMORY_CLUSTER.to_string(),
+                    engine_name: name.clone(),
+                },
+                in_use: e.in_use,
             })
             .collect();
-        out.sort_by(|a, b| a.engine_name.cmp(&b.engine_name));
+        out.sort_by(|a, b| a.database.engine_name.cmp(&b.database.engine_name));
         Ok(out)
     }
 
@@ -484,7 +538,17 @@ impl DatabaseEngine for MemoryEngine {
                 dump::dump(&db.conn, with_rows).map_err(conn::internal)
             })
             .await?;
-        self.make(new, Some(dump), key, mask).await
+        let made = self.make(new, Some(dump), key, mask).await?;
+        if take_fault(&self.fail_copy) {
+            return Err(EngineError::Internal("injected copy failure".to_string()));
+        }
+        Ok(made)
+    }
+
+    async fn reopen_after_interrupted_restore(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        self.handle(db)?;
+        self.reopened.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     fn supports_restore_points(&self) -> bool {

@@ -589,24 +589,16 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         lease: std::time::Duration,
     ) -> Result<bool>;
 
-    /// Records the staged engine database `(cluster, engine_name)` on the running job while
-    /// `claim_token` still holds an unexpired lease. Returns `false` if the lease was lost.
-    async fn record_copy_stage(
+    /// Adds the name of the engine database that this attempt is about to make, while
+    /// `claim_token` still holds an unexpired lease. Before the engine call, with a fresh name
+    /// each time. Returns `false` if the lease was lost: then nothing may be made.
+    async fn add_copy_engine_name(
         &self,
         tenant: TenantId,
         node: NodeId,
         claim_token: uuid::Uuid,
         cluster: &str,
         engine_name: &str,
-    ) -> Result<bool>;
-
-    /// Clears the staged engine database after it has been dropped, while `claim_token` still
-    /// holds an unexpired lease.
-    async fn clear_copy_stage(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        claim_token: uuid::Uuid,
     ) -> Result<bool>;
 
     /// Atomically verifies `claim_token` and its unexpired lease, writes the `databases` row and
@@ -620,28 +612,18 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         roles: &[EngineRole],
         columns: &[classes::ColumnRow],
         finish: copy_jobs::CopyFinish<'_>,
-        ready_message: Option<&str>,
+        made: copy_jobs::CopyMade<'_>,
     ) -> Result<copy_jobs::FinishOutcome>;
 
-    /// Fails a running copy job (`final_fail = true`) or releases its lease for retry
-    /// (`final_fail = false`) while `claim_token` still holds an unexpired lease. Returns
-    /// `false` if the lease was lost (nothing changed).
-    async fn fail_copy_job(
+    /// Ends the hold of `claim_token` without a database ([`copy_jobs::CopyStop`]): the job
+    /// failed, waits for its next try, or found the database made. Returns `false` if the lease
+    /// was lost (nothing changed).
+    async fn stop_copy_job(
         &self,
         tenant: TenantId,
         node: NodeId,
         claim_token: uuid::Uuid,
-        reason: &str,
-        final_fail: bool,
-    ) -> Result<bool>;
-
-    /// Records whether the node was trashed (`true`) or restored (`false`) while provisioning
-    /// (P-20).
-    async fn mark_copy_job_trashed(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        trashed: bool,
+        stop: copy_jobs::CopyStop<'_>,
     ) -> Result<bool>;
 
     /// The durable provisioning or copy job of a node, if any.
@@ -651,9 +633,13 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         node: NodeId,
     ) -> Result<Option<copy_jobs::CopyJob>>;
 
-    /// Running copy jobs across all tenants whose lease has expired or been released (system
-    /// scan of IDs only).
+    /// Running copy jobs across all tenants whose lease or wait has ended, the oldest first
+    /// (system scan of IDs only).
     async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>>;
+
+    /// The engine names of all `databases` rows and of all running copy jobs, of every tenant
+    /// (system scan of names only): what the sweep of unknown engine databases compares with.
+    async fn known_engine_names(&self) -> Result<Vec<String>>;
 
     /// Deletes and returns the copy job of a node (purge / tenant deletion).
     async fn delete_copy_job(
@@ -806,6 +792,94 @@ impl MemoryDatabaseStore {
 
 fn engine_of(manifest: &Value) -> Option<EngineKind> {
     manifest::EngineSpec::of(manifest).ok().map(|s| s.engine)
+}
+
+impl MemoryDatabaseStore {
+    /// The `databases` row, its roles and its first column rows. `conflict` when the node has a
+    /// row; then nothing is written.
+    fn put_rows(
+        &self,
+        inner: &mut MemDbInner,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()> {
+        let key = (row.tenant_id, row.node_id);
+        if inner.rows.contains_key(&key) {
+            return Err(Error::api(
+                ErrorCode::Conflict,
+                format!("database {} has a row", row.node_id),
+            ));
+        }
+        if !columns.is_empty() {
+            self.columns.put_new(row.tenant_id, row.node_id, columns)?;
+        }
+        inner.rows.insert(key, (row.clone(), roles.to_vec()));
+        inner.nodes.entry(key).or_insert(row.engine);
+        Ok(())
+    }
+
+    /// The rows of [`DatabaseStore::insert_branch`]; `revision` is that of the source.
+    fn put_branch(
+        &self,
+        inner: &mut MemDbInner,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        created: &BranchCreated,
+        revision: i64,
+    ) -> Result<()> {
+        self.put_rows(inner, row, roles, columns)?;
+        let key = (row.tenant_id, row.node_id);
+        if let Some(source) = row.branch_of {
+            migrations::store::mem_copy_applied(
+                &mut inner.migrations,
+                row.tenant_id,
+                source,
+                row.node_id,
+                None,
+            );
+        }
+        inner.branches.insert(key);
+        if let Some(m) = &created.masked_as {
+            inner.masked_as.insert(key, m.clone());
+        }
+        self.journal.append(
+            &created.context(row.tenant_id),
+            created.entry(row, revision, crate::now()),
+        )?;
+        Ok(())
+    }
+
+    /// The rows of [`DatabaseStore::insert_copy`].
+    fn put_copy(
+        &self,
+        inner: &mut MemDbInner,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+        history: CopiedHistory,
+    ) -> Result<()> {
+        self.put_rows(inner, row, roles, columns)?;
+        let (source, ids) = match history {
+            CopiedHistory::Of(source) => (source, None),
+            CopiedHistory::At { source, point } => {
+                let known = inner.point_facts.get(&point);
+                match known.and_then(|f| f.applied.clone()) {
+                    Some(ids) => (source, Some(ids)),
+                    None => return Ok(()),
+                }
+            }
+        };
+        migrations::store::mem_copy_applied(
+            &mut inner.migrations,
+            row.tenant_id,
+            source,
+            row.node_id,
+            ids.as_deref(),
+        );
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -987,20 +1061,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         columns: &[classes::ColumnRow],
     ) -> Result<()> {
         // The order of the locks is that of `insert_branch`.
-        let mut inner = self.lock();
-        let key = (row.tenant_id, row.node_id);
-        if inner.rows.contains_key(&key) {
-            return Err(Error::api(
-                ErrorCode::Conflict,
-                format!("database {} has a row", row.node_id),
-            ));
-        }
-        if !columns.is_empty() {
-            self.columns.put_new(row.tenant_id, row.node_id, columns)?;
-        }
-        inner.rows.insert(key, (row.clone(), roles.to_vec()));
-        inner.nodes.entry(key).or_insert(row.engine);
-        Ok(())
+        self.put_rows(&mut self.lock(), row, roles, columns)
     }
 
     async fn insert_branch(
@@ -1024,35 +1085,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         // Both locks, in the order database store, then column store (no path takes them the
         // other way round): a sync reads the row through `get` and then writes the columns, so
         // it sees either no row or the row with its columns.
-        let mut inner = self.lock();
-        let key = (row.tenant_id, row.node_id);
-        if inner.rows.contains_key(&key) {
-            return Err(Error::api(
-                ErrorCode::Conflict,
-                format!("database {} has a row", row.node_id),
-            ));
-        }
-        self.columns.put_new(row.tenant_id, row.node_id, columns)?;
-        if let Some(source) = row.branch_of {
-            migrations::store::mem_copy_applied(
-                &mut inner.migrations,
-                row.tenant_id,
-                source,
-                row.node_id,
-                None,
-            );
-        }
-        inner.rows.insert(key, (row.clone(), roles.to_vec()));
-        inner.nodes.entry(key).or_insert(row.engine);
-        inner.branches.insert(key);
-        if let Some(m) = &created.masked_as {
-            inner.masked_as.insert(key, m.clone());
-        }
-        self.journal.append(
-            &created.context(row.tenant_id),
-            created.entry(row, revision, crate::now()),
-        )?;
-        Ok(())
+        self.put_branch(&mut self.lock(), row, roles, columns, created, revision)
     }
 
     async fn insert_copy(
@@ -1062,26 +1095,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         columns: &[classes::ColumnRow],
         history: CopiedHistory,
     ) -> Result<()> {
-        self.insert_with_columns(row, roles, columns).await?;
-        let mut inner = self.lock();
-        let (source, ids) = match history {
-            CopiedHistory::Of(source) => (source, None),
-            CopiedHistory::At { source, point } => {
-                let known = inner.point_facts.get(&point);
-                match known.and_then(|f| f.applied.clone()) {
-                    Some(ids) => (source, Some(ids)),
-                    None => return Ok(()),
-                }
-            }
-        };
-        migrations::store::mem_copy_applied(
-            &mut inner.migrations,
-            row.tenant_id,
-            source,
-            row.node_id,
-            ids.as_deref(),
-        );
-        Ok(())
+        self.put_copy(&mut self.lock(), row, roles, columns, history)
     }
 
     async fn masked_as(
@@ -1280,7 +1294,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         ))
     }
 
-    async fn record_copy_stage(
+    async fn add_copy_engine_name(
         &self,
         tenant: TenantId,
         node: NodeId,
@@ -1288,27 +1302,13 @@ impl DatabaseStore for MemoryDatabaseStore {
         cluster: &str,
         engine_name: &str,
     ) -> Result<bool> {
-        Ok(copy_jobs::mem_record_copy_stage(
+        Ok(copy_jobs::mem_add_copy_engine_name(
             self,
             tenant,
             node,
             claim_token,
             cluster,
             engine_name,
-        ))
-    }
-
-    async fn clear_copy_stage(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        claim_token: uuid::Uuid,
-    ) -> Result<bool> {
-        Ok(copy_jobs::mem_clear_copy_stage(
-            self,
-            tenant,
-            node,
-            claim_token,
         ))
     }
 
@@ -1319,37 +1319,24 @@ impl DatabaseStore for MemoryDatabaseStore {
         roles: &[EngineRole],
         columns: &[classes::ColumnRow],
         finish: copy_jobs::CopyFinish<'_>,
-        ready_message: Option<&str>,
+        made: copy_jobs::CopyMade<'_>,
     ) -> Result<copy_jobs::FinishOutcome> {
-        copy_jobs::mem_finish_copy_job(self, claim_token, row, roles, columns, finish, ready_message)
+        copy_jobs::mem_finish_copy_job(self, claim_token, row, roles, columns, finish, made)
     }
 
-    async fn fail_copy_job(
+    async fn stop_copy_job(
         &self,
         tenant: TenantId,
         node: NodeId,
         claim_token: uuid::Uuid,
-        reason: &str,
-        final_fail: bool,
+        stop: copy_jobs::CopyStop<'_>,
     ) -> Result<bool> {
-        Ok(copy_jobs::mem_fail_copy_job(
+        Ok(copy_jobs::mem_stop_copy_job(
             self,
             tenant,
             node,
             claim_token,
-            reason,
-            final_fail,
-        ))
-    }
-
-    async fn mark_copy_job_trashed(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        trashed: bool,
-    ) -> Result<bool> {
-        Ok(copy_jobs::mem_mark_copy_job_trashed(
-            self, tenant, node, trashed,
+            stop,
         ))
     }
 
@@ -1363,6 +1350,10 @@ impl DatabaseStore for MemoryDatabaseStore {
 
     async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>> {
         Ok(copy_jobs::mem_expired_copy_jobs(self, limit))
+    }
+
+    async fn known_engine_names(&self) -> Result<Vec<String>> {
+        Ok(copy_jobs::mem_known_engine_names(self))
     }
 
     async fn delete_copy_job(
@@ -1628,6 +1619,84 @@ async fn insert_database_row(
     Ok(())
 }
 
+/// The rows of [`DatabaseStore::insert_branch`], in `conn`'s transaction.
+async fn insert_branch_rows(
+    conn: &mut sqlx::PgConnection,
+    row: &DatabaseRow,
+    roles: &[EngineRole],
+    columns: &[classes::ColumnRow],
+    created: &BranchCreated,
+) -> Result<()> {
+    let Some(source) = row.branch_of else {
+        return Err(Error::Internal(
+            "insert_branch of a row without branch_of".into(),
+        ));
+    };
+    insert_database_row(&mut *conn, row, roles).await?;
+    copy_applied_migrations(&mut *conn, row.tenant_id, source, row.node_id, None).await?;
+    if let Some(m) = &created.masked_as {
+        sqlx::query("update databases set mask_plan = $3 where tenant_id = $1 and node_id = $2")
+            .bind(row.tenant_id)
+            .bind(row.node_id)
+            .bind(sqlx::types::Json(m))
+            .execute(&mut *conn)
+            .await?;
+    }
+    for c in columns {
+        classes::postgres::insert_row(&mut *conn, row.tenant_id, row.node_id, c).await?;
+    }
+    // The journal entry `database.branch_created` on the source (card D-3b), in the same
+    // transaction: with the source's revision and the branch's `branch_at` as written.
+    let revision: i64 =
+        sqlx::query_scalar("select revision from nodes where tenant_id = $1 and id = $2")
+            .bind(row.tenant_id)
+            .bind(source)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(|| Error::not_found("database"))?;
+    let branch_at: OffsetDateTime =
+        sqlx::query_scalar("select branch_at from databases where tenant_id = $1 and node_id = $2")
+            .bind(row.tenant_id)
+            .bind(row.node_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    crate::journal::postgres::append(
+        conn,
+        &created.context(row.tenant_id),
+        created.entry(row, revision, branch_at),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The rows of [`DatabaseStore::insert_copy`], in `conn`'s transaction.
+async fn insert_copy_rows(
+    conn: &mut sqlx::PgConnection,
+    row: &DatabaseRow,
+    roles: &[EngineRole],
+    columns: &[classes::ColumnRow],
+    history: CopiedHistory,
+) -> Result<()> {
+    let tenant = row.tenant_id;
+    insert_database_row(&mut *conn, row, roles).await?;
+    for c in columns {
+        classes::postgres::insert_row(&mut *conn, tenant, row.node_id, c).await?;
+    }
+    match history {
+        CopiedHistory::Of(source) => {
+            copy_applied_migrations(&mut *conn, tenant, source, row.node_id, None).await?;
+        }
+        CopiedHistory::At { source, point } => {
+            let facts = backups::pg_point_facts(&mut *conn, tenant, source, point).await?;
+            if let Some(ids) = facts.applied {
+                copy_applied_migrations(&mut *conn, tenant, source, row.node_id, Some(&ids))
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl DatabaseStore for PgDatabaseStore {
     fn approvals(
@@ -1870,49 +1939,8 @@ impl DatabaseStore for PgDatabaseStore {
         columns: &[classes::ColumnRow],
         created: &BranchCreated,
     ) -> Result<()> {
-        let Some(source) = row.branch_of else {
-            return Err(Error::Internal(
-                "insert_branch of a row without branch_of".into(),
-            ));
-        };
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
-        insert_database_row(&mut tx, row, roles).await?;
-        copy_applied_migrations(&mut tx, row.tenant_id, source, row.node_id, None).await?;
-        if let Some(m) = &created.masked_as {
-            sqlx::query(
-                "update databases set mask_plan = $3 where tenant_id = $1 and node_id = $2",
-            )
-            .bind(row.tenant_id)
-            .bind(row.node_id)
-            .bind(sqlx::types::Json(m))
-            .execute(&mut *tx)
-            .await?;
-        }
-        for c in columns {
-            classes::postgres::insert_row(&mut tx, row.tenant_id, row.node_id, c).await?;
-        }
-        // The journal entry `database.branch_created` on the source (card D-3b), in the same
-        // transaction: with the source's revision and the branch's `branch_at` as written.
-        let revision: i64 =
-            sqlx::query_scalar("select revision from nodes where tenant_id = $1 and id = $2")
-                .bind(row.tenant_id)
-                .bind(source)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| Error::not_found("database"))?;
-        let branch_at: OffsetDateTime = sqlx::query_scalar(
-            "select branch_at from databases where tenant_id = $1 and node_id = $2",
-        )
-        .bind(row.tenant_id)
-        .bind(row.node_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        crate::journal::postgres::append(
-            &mut tx,
-            &created.context(row.tenant_id),
-            created.entry(row, revision, branch_at),
-        )
-        .await?;
+        insert_branch_rows(&mut tx, row, roles, columns, created).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1924,24 +1952,8 @@ impl DatabaseStore for PgDatabaseStore {
         columns: &[classes::ColumnRow],
         history: CopiedHistory,
     ) -> Result<()> {
-        let tenant = row.tenant_id;
-        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
-        insert_database_row(&mut tx, row, roles).await?;
-        for c in columns {
-            classes::postgres::insert_row(&mut tx, tenant, row.node_id, c).await?;
-        }
-        match history {
-            CopiedHistory::Of(source) => {
-                copy_applied_migrations(&mut tx, tenant, source, row.node_id, None).await?;
-            }
-            CopiedHistory::At { source, point } => {
-                let facts = backups::pg_point_facts(&mut tx, tenant, source, point).await?;
-                if let Some(ids) = facts.applied {
-                    copy_applied_migrations(&mut tx, tenant, source, row.node_id, Some(&ids))
-                        .await?;
-                }
-            }
-        }
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
+        insert_copy_rows(&mut tx, row, roles, columns, history).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2137,7 +2149,7 @@ impl DatabaseStore for PgDatabaseStore {
         copy_jobs::pg_renew_copy_lease(self, tenant, node, claim_token, lease).await
     }
 
-    async fn record_copy_stage(
+    async fn add_copy_engine_name(
         &self,
         tenant: TenantId,
         node: NodeId,
@@ -2145,16 +2157,8 @@ impl DatabaseStore for PgDatabaseStore {
         cluster: &str,
         engine_name: &str,
     ) -> Result<bool> {
-        copy_jobs::pg_record_copy_stage(self, tenant, node, claim_token, cluster, engine_name).await
-    }
-
-    async fn clear_copy_stage(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        claim_token: uuid::Uuid,
-    ) -> Result<bool> {
-        copy_jobs::pg_clear_copy_stage(self, tenant, node, claim_token).await
+        copy_jobs::pg_add_copy_engine_name(self, tenant, node, claim_token, cluster, engine_name)
+            .await
     }
 
     async fn finish_copy_job(
@@ -2164,30 +2168,19 @@ impl DatabaseStore for PgDatabaseStore {
         roles: &[EngineRole],
         columns: &[classes::ColumnRow],
         finish: copy_jobs::CopyFinish<'_>,
-        ready_message: Option<&str>,
+        made: copy_jobs::CopyMade<'_>,
     ) -> Result<copy_jobs::FinishOutcome> {
-        copy_jobs::pg_finish_copy_job(self, claim_token, row, roles, columns, finish, ready_message)
-            .await
+        copy_jobs::pg_finish_copy_job(self, claim_token, row, roles, columns, finish, made).await
     }
 
-    async fn fail_copy_job(
+    async fn stop_copy_job(
         &self,
         tenant: TenantId,
         node: NodeId,
         claim_token: uuid::Uuid,
-        reason: &str,
-        final_fail: bool,
+        stop: copy_jobs::CopyStop<'_>,
     ) -> Result<bool> {
-        copy_jobs::pg_fail_copy_job(self, tenant, node, claim_token, reason, final_fail).await
-    }
-
-    async fn mark_copy_job_trashed(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        trashed: bool,
-    ) -> Result<bool> {
-        copy_jobs::pg_mark_copy_job_trashed(self, tenant, node, trashed).await
+        copy_jobs::pg_stop_copy_job(self, tenant, node, claim_token, stop).await
     }
 
     async fn get_copy_job(
@@ -2200,6 +2193,10 @@ impl DatabaseStore for PgDatabaseStore {
 
     async fn expired_copy_jobs(&self, limit: usize) -> Result<Vec<(TenantId, NodeId)>> {
         copy_jobs::pg_expired_copy_jobs(self, limit).await
+    }
+
+    async fn known_engine_names(&self) -> Result<Vec<String>> {
+        copy_jobs::pg_known_engine_names(self).await
     }
 
     async fn delete_copy_job(
@@ -2612,17 +2609,19 @@ impl DatabaseService {
         self.deps.store.usage(tenant).await
     }
 
-    /// Recovers expired provisioning and copy jobs across all tenants (card DB-COPY; P-18, DB-5).
-    pub async fn sweep_copy_jobs(&self) -> Result<usize> {
-        self.deps.provider.sweep_copy_jobs().await
+    /// Takes over the database jobs that no server holds, each in a task (card DBCOPY).
+    pub async fn take_over_copy_jobs(&self) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+        self.deps.provider.take_over_copy_jobs().await
     }
 
-    /// Drops unregistered engine databases of tenants known to this platform (card DB-COPY;
-    /// T-192 part 2).
-    pub async fn sweep_orphan_databases(&self) -> Result<usize> {
+    /// Looks for engine databases that nobody knows (card DBCOPY, T-192 part 2).
+    pub async fn sweep_orphan_databases(
+        &self,
+        sweep: &mut provider::OrphanSweep,
+    ) -> Result<provider::OrphanRound> {
         self.deps
             .provider
-            .sweep_orphan_databases(&*self.deps.tenants)
+            .sweep_orphan_databases(sweep, &*self.deps.tenants)
             .await
     }
 

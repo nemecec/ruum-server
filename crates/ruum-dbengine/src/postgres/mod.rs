@@ -36,6 +36,7 @@ mod setup;
 mod split;
 #[cfg(test)]
 mod tests;
+mod unfinished;
 mod values;
 
 use crate::DatabaseEngine;
@@ -352,6 +353,13 @@ pub(crate) fn neutral_name(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(rand::random::<[u8; 8]>()))
 }
 
+/// The name of a database to make: the caller's ([`NewDatabase::engine_name`]) or a fresh one.
+pub(crate) fn name_for(new: &NewDatabase) -> String {
+    new.engine_name
+        .clone()
+        .unwrap_or_else(|| neutral_name("d_"))
+}
+
 impl PostgresEngine {
     /// Connects to the data cluster as `ruum_dbhost`.
     pub async fn connect(config: PostgresConfig) -> Result<PostgresEngine, EngineError> {
@@ -527,49 +535,32 @@ impl DatabaseEngine for PostgresEngine {
         copy::drop_database(self, db).await
     }
 
-    async fn list_databases(
-        &self,
-        tenant_id: Option<Uuid>,
-        node_id: Option<Uuid>,
-    ) -> Result<Vec<DatabaseRef>, EngineError> {
-        let names: Vec<String> = {
-            let mut admin = self.admin().await?;
-            sqlx::query_scalar(
-                "select datname::text from pg_catalog.pg_database \
-                 where datallowconn and datname ~ '^d_[0-9a-f]{16}$' \
-                 order by datname",
-            )
-            .persistent(false)
-            .fetch_all(&mut *admin)
-            .await
-            .map_err(|e| internal("list engine databases", e))?
-        };
-        let mut out = Vec::new();
-        for name in names {
-            let mut conn = match self.dbhost(&name).await {
-                Ok(c) => c,
-                Err(EngineError::NotFound | EngineError::NotReady) => continue,
-                Err(e) => return Err(e),
-            };
-            let meta = setup::read_meta(&mut conn).await;
-            let _ = sqlx::Connection::close(conn).await;
-            let Ok(Some(meta)) = meta else {
-                continue;
-            };
-            if tenant_id.is_some_and(|t| meta.tenant_id != t) {
-                continue;
-            }
-            if node_id.is_some_and(|n| meta.node_id != n) {
-                continue;
-            }
-            out.push(DatabaseRef {
-                tenant_id: meta.tenant_id,
-                node_id: meta.node_id,
-                cluster: self.config.cluster.clone(),
-                engine_name: name,
-            });
+    fn new_database_ref(&self, tenant_id: Uuid, node_id: Uuid) -> DatabaseRef {
+        DatabaseRef {
+            tenant_id,
+            node_id,
+            cluster: self.config.cluster.clone(),
+            engine_name: neutral_name("d_"),
         }
-        Ok(out)
+    }
+
+    async fn drop_unfinished(
+        &self,
+        db: &DatabaseRef,
+        with_roles: bool,
+    ) -> Result<bool, EngineError> {
+        unfinished::drop_unfinished(self, db, with_roles).await
+    }
+
+    async fn mark_in_use(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        unfinished::mark_in_use(self, db).await
+    }
+
+    async fn unknown_databases(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<UnknownDatabase>, EngineError> {
+        unfinished::unknown(self, known).await
     }
 
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError> {
@@ -732,7 +723,9 @@ impl DatabaseEngine for PostgresEngine {
         at: &RestorePointMark,
         key: &PseudonymKey,
     ) -> Result<(), EngineError> {
-        copy::restore_in_place(self, db, at, key).await
+        copy::restore_in_place(self, db, at, key).await?;
+        unfinished::mark_again(self, db).await;
+        Ok(())
     }
 
     async fn restore_in_place_keeping(
@@ -743,7 +736,9 @@ impl DatabaseEngine for PostgresEngine {
         safety: &RestorePointMark,
         fence: &dyn crate::Fence,
     ) -> Result<(), crate::RestoreFailure> {
-        copy::restore_in_place_keeping(self, db, at, key, Some((safety, fence))).await
+        copy::restore_in_place_keeping(self, db, at, key, Some((safety, fence))).await?;
+        unfinished::mark_again(self, db).await;
+        Ok(())
     }
 
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError> {

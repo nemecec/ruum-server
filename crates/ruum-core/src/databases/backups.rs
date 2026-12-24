@@ -1043,6 +1043,7 @@ impl DatabaseService {
                 node_id: job.target.0,
                 engine_version: row.engine_version.clone(),
                 extensions: row.extensions.clone(),
+                engine_name: None,
             };
             let made = engine
                 .restore_into_new(&db, mark, &new, key)

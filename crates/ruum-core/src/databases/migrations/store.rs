@@ -74,6 +74,13 @@ impl MemoryLocks {
             .map_err(|_| lock_busy())?;
         Ok(MigrationLock::new(MemoryLock(guard)))
     }
+
+    /// The holder of a lock loses it, as a server whose database connection broke (tests).
+    #[cfg(test)]
+    pub(crate) fn lose(&self, tenant: TenantId, node: NodeId) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(tenant, node));
+    }
 }
 
 /// Inserts a named or automatic restore point in the memory store.

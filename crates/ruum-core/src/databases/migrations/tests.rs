@@ -2437,8 +2437,67 @@ async fn direct_migration_resolves_intent_on_known_outcome() {
         .unwrap()
         .items;
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|r| !r
-        .error
-        .as_deref()
-        .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN))));
+    assert!(rows.iter().all(|r| {
+        !r.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN))
+    }));
+}
+
+/// D2-5: the intent row is stored as `failed` while its run goes on. No reader sees that: the
+/// list leaves it out while the run holds the database's lock, and shows it when no run goes on
+/// (the server stopped, and the outcome is open).
+#[tokio::test]
+async fn a_run_that_goes_on_is_not_listed_as_failed() {
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let node = database(&w, "GoingOn", sqlite()).await;
+    let db = &w.s.databases;
+    let done = ran(db
+        .apply_migration(&a, node, req("0001_t", "create table t (id integer)"), "")
+        .await
+        .unwrap());
+    let store = db.deps().store.clone();
+    let lock = store
+        .lock_migrations(w.team.id, node, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let intent = MigrationRow {
+        id: Uuid::now_v7(),
+        tenant_id: w.team.id,
+        node_id: node,
+        name: "0002_u".into(),
+        checksum: checksum("create table u (id integer)"),
+        up_sql: "create table u (id integer)".into(),
+        data_classes: json!({}),
+        status: MigrationStatus::Failed,
+        error: Some(RUN_STARTED.into()),
+        restore_point_id: None,
+        actor: a.actor,
+        at: crate::now(),
+    };
+    store
+        .record_migration(
+            &a,
+            MigrationRecord {
+                row: intent.clone(),
+                event: None,
+                take: None,
+            },
+            &*db.deps().approvals,
+        )
+        .await
+        .unwrap();
+    let listed = async || -> Vec<Uuid> {
+        db.list_migrations(&a, node, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    };
+    assert_eq!(listed().await, [done.value.id]);
+    lock.release().await;
+    assert_eq!(listed().await, [intent.id, done.value.id]);
 }
