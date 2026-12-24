@@ -8393,6 +8393,86 @@ pub(crate) mod tests {
         assert_eq!(preview.published_at, None);
     }
 
+    /// Card IMAGE-LIFE (Kimi round 4): the migration puts the releases that are there already in the
+    /// order of the journal. A release in order keeps its time.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_migration_orders_the_releases_that_are_there(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let n = h.app_node(a, ua).await;
+        s.insert_app(&c, app(n, &unique("before")))
+            .await
+            .unwrap()
+            .unwrap();
+        // The third and the fourth release come from a server whose clock is two hours behind.
+        let mut releases = Vec::new();
+        for behind in [0, 0, 120, 120, 0] {
+            let d = deployment(n, Environment::Live, DeploymentState::Live);
+            let id = s.insert_deployment(&c, d).await.unwrap().id;
+            releases.push(id);
+            let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update app_deployments set created_at = created_at - make_interval(mins => $2) \
+                 where id = $1",
+            )
+            .bind(id)
+            .bind(behind)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let entry = crate::journal::NewEntry {
+                node_id: Some(n),
+                revision: None,
+                event: crate::journal::EventType::AppDeployed,
+                data: serde_json::json!({ "deployment_id": id, "environment": "live" }),
+            };
+            crate::journal::postgres::append(&mut tx, &c, entry)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let times = async || {
+            let mut out = Vec::new();
+            for id in &releases {
+                let d = s.get_deployment(a, n, *id).await.unwrap().unwrap();
+                out.push(d.created_at);
+            }
+            out
+        };
+        let before = times().await;
+        assert!(before[2] < before[0]);
+        let migration = include_str!("../../../../../migrations/0077_app_image_lifecycle.sql");
+        let (_, rest) = migration
+            .split_once("-- order of the old releases: begin")
+            .unwrap();
+        let (order, _) = rest
+            .split_once("-- order of the old releases: end")
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let done = sqlx::query(sqlx::AssertSqlSafe(order.to_owned()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(done.rows_affected(), 2);
+        let after = times().await;
+        assert!(after.is_sorted_by(|x, y| x < y), "{after:?}");
+        for i in [0, 1, 4] {
+            assert_eq!(after[i], before[i]);
+        }
+    }
+
     /// Card IMAGE-LIFE: the lease of a sweep belongs to the platform. A connection in the context of
     /// a tenant can neither see, take nor end it.
     #[sqlx::test(migrations = "../../migrations")]

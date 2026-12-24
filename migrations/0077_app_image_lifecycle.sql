@@ -36,6 +36,8 @@
 --    from its own clock. A release always comes after the newest one of its app that is there. In
 --    the database, so that it holds for a server of the previous release too, whose rows are there
 --    when the deletion is turned on later. The releases of one app take turns (the app's row).
+--    The releases that are there already get the same order from the journal, which has one number
+--    after the other: only a release whose time is not after the ones before it changes.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
@@ -87,3 +89,35 @@ create trigger app_deployments_release_comes_last
     before insert on app_deployments
     for each row when (new.environment = 'live' and new.version_id is not null)
     execute function ruum_release_comes_last();
+
+-- Two servers must not insert between the order of the old releases and the trigger's first row: the
+-- trigger above holds the table until this migration ends.
+-- `app_deployments` and `journal` force row-level security; the migration works on all tenants.
+select set_config('ruum.system', 'on', true);
+
+-- order of the old releases: begin
+with releases as (
+    select d.tenant_id, d.app_node_id, d.id, d.created_at, j.seq
+    from app_deployments d
+    join lateral (
+        select min(e.seq) as seq from journal e
+        where e.tenant_id = d.tenant_id and e.node_id = d.app_node_id
+        and e.type = 'app.deployed' and e.data->>'deployment_id' = d.id::text
+        and e.data->>'environment' = 'live'
+    ) j on j.seq is not null
+    where d.environment = 'live' and d.version_id is not null
+), placed as (
+    select *, row_number() over app as place, max(created_at) over (
+        partition by tenant_id, app_node_id order by seq
+        rows between unbounded preceding and 1 preceding) as newest
+    from releases
+    window app as (partition by tenant_id, app_node_id order by seq)
+)
+update app_deployments d
+set created_at = p.newest + p.place * interval '1 microsecond',
+    published_at = p.newest + p.place * interval '1 microsecond'
+from placed p
+where d.tenant_id = p.tenant_id and d.id = p.id and p.created_at <= p.newest;
+-- order of the old releases: end
+
+select set_config('ruum.system', '', true);
