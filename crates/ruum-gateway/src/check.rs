@@ -296,12 +296,14 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
                 Ok(lookup) => lookup,
                 Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
             };
-            let info = match partner_key(gw, site, hash).await {
+            let info = partner_key(gw, site, hash).await;
+            let good =
+                |i: &Option<PartnerKeyInfo>| i.as_ref().is_some_and(|i| key_is_good(i, site));
+            lookup.answered(info.as_ref().ok().map(good));
+            match info {
                 Ok(info) => info,
                 Err(()) => return Outcome::Unavailable,
-            };
-            lookup.answered(info.as_ref().is_some_and(|i| key_is_good(i, site)));
-            info
+            }
         }
     };
     let Some(info) = info.filter(|i| key_is_good(i, site)) else {
@@ -359,9 +361,8 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
             recheck: !count_rate,
         })
         .await;
-    if let Ok(answer) = &answer {
-        lookup.answered(!matches!(answer, AppBindingAnswer::Unauthorized));
-    }
+    let valid = |a: &AppBindingAnswer| !matches!(a, AppBindingAnswer::Unauthorized);
+    lookup.answered(answer.as_ref().ok().map(valid));
     match answer {
         Ok(AppBindingAnswer::Allowed(info)) => {
             if info.expires_at <= ruum_core::now().unix_timestamp() {
@@ -430,9 +431,8 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
                     Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
                 };
                 let answer = gw.core.agent(&site.binding, token).await;
-                if let Ok(answer) = &answer {
-                    lookup.answered(matches!(answer, AgentAnswer::Agent { .. }));
-                }
+                let valid = |a: &AgentAnswer| matches!(a, AgentAnswer::Agent { .. });
+                lookup.answered(answer.as_ref().ok().map(valid));
                 answer
             }
         };
@@ -477,11 +477,10 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
                     Ok(lookup) => lookup,
                     Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
                 };
-                match gw.core.session(&site.binding, &secret).await {
-                    Ok(info) => {
-                        lookup.answered(info.is_some());
-                        info.map(|i| (i, secret))
-                    }
+                let info = gw.core.session(&site.binding, &secret).await;
+                lookup.answered(info.as_ref().ok().map(Option::is_some));
+                match info {
+                    Ok(info) => info.map(|i| (i, secret)),
                     Err(e) => {
                         tracing::warn!(target: "ruum::gateway", error = %e, "the session check failed");
                         return Outcome::Unavailable;

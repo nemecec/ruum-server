@@ -182,6 +182,9 @@ async fn run() -> Result<(), String> {
     let database_url = required("RUUM_GATEWAY_DATABASE_URL")?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
+        // They stay open: a new one takes seconds while a flood keeps the gateway busy (see
+        // `PgReportStore::pool_options`).
+        .min_connections(8)
         .connect_lazy(&database_url)
         .map_err(|e| format!("RUUM_GATEWAY_DATABASE_URL: {e}"))?;
     // The report store's own small pool with bounded waits (review of GW-SHARED, finding 1).

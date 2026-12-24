@@ -508,13 +508,12 @@ pub(crate) async fn site_of(
             Some(r) => r,
             None => {
                 let lookup = enter_host(gw, raw_host).await?;
-                match gw.hosts.lookup(&app_host).await {
-                    Ok(Some(r)) => {
-                        lookup.answered(true);
-                        Some(r)
-                    }
-                    // `no_app` asks for a former address and says whether the host is unknown.
-                    Ok(None) => None,
+                let found = gw.hosts.lookup(&app_host).await;
+                // For `None`, `no_app` asks for a former address and says whether the host is
+                // unknown.
+                lookup.answered(found.as_ref().ok().and_then(|r| r.map(|_| true)));
+                match found {
+                    Ok(r) => r,
                     Err(e) => {
                         tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
                         return Err(Box::new(pages::unavailable(no_site(gw))));
@@ -581,13 +580,11 @@ pub(crate) async fn site_of(
         Some(d) => d,
         None => {
             let lookup = enter_host(gw, &normalized).await?;
-            match gw.domains.lookup(&normalized).await {
-                Ok(Some(d)) => {
-                    lookup.answered(true);
-                    Some(d)
-                }
-                // `activate_or_not_found` says whether the domain is unknown.
-                Ok(None) => None,
+            let found = gw.domains.lookup(&normalized).await;
+            // For `None`, `activate_or_not_found` says whether the domain is unknown.
+            lookup.answered(found.as_ref().ok().and_then(|d| d.map(|_| true)));
+            match found {
+                Ok(d) => d,
                 Err(e) => {
                     tracing::warn!(target: "ruum::gateway", error = %e, "the custom domain lookup failed");
                     return Err(Box::new(pages::unavailable(no_site(gw))));
@@ -645,9 +642,10 @@ async fn activate_or_not_found(
         return Err(Box::new(pages::not_found(no_site(gw))));
     }
     let lookup = enter_host(gw, normalized).await?;
-    match gw.core.activate_domain(normalized).await {
+    let activated = gw.core.activate_domain(normalized).await;
+    lookup.answered(activated.as_ref().ok().map(Option::is_some));
+    match activated {
         Ok(Some(_)) => {
-            lookup.answered(true);
             gw.domains.invalidate_host(normalized);
             match gw.domains.lookup(normalized).await {
                 Ok(Some(d)) => Ok(d),
@@ -662,10 +660,7 @@ async fn activate_or_not_found(
                 }
             }
         }
-        Ok(None) => {
-            lookup.answered(false);
-            Err(Box::new(pages::not_found(no_site(gw))))
-        }
+        Ok(None) => Err(Box::new(pages::not_found(no_site(gw)))),
         Err(e) => {
             tracing::warn!(
                 target: "ruum::gateway",
@@ -688,9 +683,7 @@ async fn no_app(gw: &Gateway, raw_host: &str, app_host: &AppHost, method: &Metho
                 Err(r) => return *r,
             };
             let moved = gw.hosts.moved(app_host).await;
-            if let Ok(to) = &moved {
-                lookup.answered(to.is_some());
-            }
+            lookup.answered(moved.as_ref().ok().map(Option::is_some));
             moved
         }
     };

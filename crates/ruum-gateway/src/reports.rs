@@ -578,6 +578,10 @@ impl ReportState {
         else {
             return Ok(Admit::Busy);
         };
+        // The turn before this one may have found it full.
+        if self.full_buckets.any_full(tenant, scopes, visitors) {
+            return Ok(Admit::Limited);
+        }
         // The store says how long the bucket stays full. That time runs from before the question,
         // so an answer that was slow never keeps out a visitor whose window has ended.
         let asked = Instant::now();

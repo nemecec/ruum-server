@@ -3,6 +3,6 @@
 # otherwise one workspace could stop the calls of another.
 DESCRIPTION="app calls count per source only, not per called app"
 FILE="crates/ruum-gateway/src/lookup_limits.rs"
-PERL='s/            app: Some\(app\),\n/            app: None,\n/'
+PERL='s/Some\(\(app, _\)\) => Some\(app\),/Some(_) => None,/'
 TESTS="-p ruum-gateway --lib lookup_limits::"
 PLACEHOLDER=0

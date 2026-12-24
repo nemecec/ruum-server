@@ -677,3 +677,20 @@ async fn a_full_bucket_has_room_again_when_its_window_ends(pool: PgPool) {
     assert_eq!(rows, 1, "the old row is still there");
     assert_eq!(admit().await, AdmitOutcome::Admitted);
 }
+
+/// The store has all its connections before it needs them: while a flood keeps the gateway busy, a
+/// new one takes longer than the store waits for it (sqlx gives way about 800 times while it
+/// computes the key of the password).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_report_store_keeps_its_connections_open(pool: PgPool) {
+    let report_pool = PgReportStore::pool_options()
+        .connect_with(PgReportStore::connect_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        report_pool.size(),
+        ruum_gateway::reports::store::REPORT_POOL_SIZE
+    );
+}

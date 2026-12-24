@@ -409,7 +409,7 @@ impl Counts {
         let (start, count) = self.counts.get(key)?;
         let elapsed = now.duration_since(*start);
         if elapsed < window && *count >= max {
-            Some(window.saturating_sub(elapsed).max(Duration::from_millis(1)))
+            Some(window.saturating_sub(elapsed))
         } else {
             None
         }
@@ -838,9 +838,14 @@ impl PgReportStore {
     /// The gateway gives the store this pool, never the pool of its host lookups: a flood of
     /// handoffs (which wait for one advisory lock of all tenants) then cannot hold the
     /// connections that every app request needs (review of GW-SHARED, finding 1).
+    ///
+    /// The connections stay open. To open one, sqlx computes the key of the password in about 800
+    /// steps and lets all other tasks run after each, so while a flood keeps the gateway busy, a
+    /// new connection takes longer than [`REPORT_POOL_WAIT`] (card GATEWAY-LOAD, measured).
     pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(REPORT_POOL_SIZE)
+            .min_connections(REPORT_POOL_SIZE)
             .acquire_timeout(REPORT_POOL_WAIT)
     }
 

@@ -3,6 +3,6 @@
 # address must not starve other visitors of the same tenant into 503 Busy.
 DESCRIPTION="ReportState skips the per-replica full-bucket cache before taking a turn"
 FILE="crates/ruum-gateway/src/reports.rs"
-PERL='s/        if self\.full_buckets\.any_full\(tenant, scopes, visitors\) \{/        if false \&\& self.full_buckets.any_full(tenant, scopes, visitors) {/'
+PERL='s/            \.any\(\|\(kind, bucket, _\)\| self\.entries\.get\(&\(tenant, \*kind, \*bucket\)\)\.is_some\(\)\)/            .any(|_| false)/'
 TESTS="-p ruum-gateway --lib reports::"
 PLACEHOLDER=0

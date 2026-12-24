@@ -202,6 +202,33 @@ async fn fifty_visitors_behind_one_address_are_never_refused() {
     assert_eq!(r.status, 200, "{}", r.text());
 }
 
+/// People of an app that makes its own bearer tokens: the core knows none of these, but each counts
+/// once, however often it is looked up. So 50 of them behind one address go on over several
+/// lifetimes of the cache with a limit just above their number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifty_visitors_with_tokens_of_the_apps_own_are_not_refused() {
+    let w = world(LookupLimitsConfig {
+        bearers: 51,
+        ..LookupLimitsConfig::default()
+    })
+    .await;
+    let (_, _, host) = public_app(&w, "acme", "garden").await;
+    for round in 0..3 {
+        let calls = (0..50).map(|i| {
+            let token = format!("Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig{i}");
+            send_from(
+                &w,
+                FLOOD,
+                Req::get(&host, "/").header("Authorization", &token),
+            )
+        });
+        for r in futures::future::join_all(calls).await {
+            assert_eq!(r.status, 200, "round {round}: {}", r.text());
+        }
+        tokio::time::sleep(CHECK_TTL + Duration::from_millis(200)).await;
+    }
+}
+
 /// Backlog T-189: unknown partner keys stop before Postgres and the core with `429`, never the
 /// `401` of a bad key. A flood from many sources against one app does not refuse the app's real
 /// partners: not from a clean source, and not one that already worked from the flood's own.

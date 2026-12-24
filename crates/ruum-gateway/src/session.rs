@@ -289,7 +289,7 @@ async fn callback(
     };
     let Some(return_to) = checked_state(gw, site, &state, headers) else {
         spend_code(gw, site, &code).await;
-        lookup.answered(false);
+        lookup.answered(Some(false));
         return refuse();
     };
     let redeemed = gw
@@ -303,17 +303,18 @@ async fn callback(
     let session = match redeemed {
         Ok(Some(s)) if is_random_value(&s.session) => s,
         Ok(_) => {
-            lookup.answered(false);
+            lookup.answered(Some(false));
             return refuse();
         }
         Err(e) => {
+            lookup.answered(None);
             tracing::warn!(target: "ruum::gateway", error = %e, "the sign-in callback failed");
             return pages::unavailable(site.look());
         }
     };
     // The first page after the sign-in is not refused by a limit that somebody else's requests
     // from the same address reached in between.
-    drop(lookup);
+    lookup.answered(None);
     gw.lookup_limits
         .is_valid(&Value::session(&site.binding, &session.session));
     let mut r = redirect(&return_to);
@@ -335,12 +336,13 @@ async fn logout(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Response {
             Err(retry_after) => return pages::too_many_unknown(site.look(), retry_after),
         };
         if let Err(e) = gw.core.end_session(site.resolved.tenant_id, &secret).await {
+            lookup.answered(None);
             tracing::warn!(target: "ruum::gateway", error = %e, "the logout failed");
             return pages::unavailable(site.look());
         }
         // The session is not valid now, whatever it was: that of a visitor who used the app is
         // known, and its end does not count.
-        lookup.answered(false);
+        lookup.answered(Some(false));
     }
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::NO_CONTENT;
