@@ -11,6 +11,9 @@
 //! or got another type, or a table was dropped and made again, the same text gives another hash
 //! and the call gets `409`; the agent asks again and the person sees a new request.
 //!
+//! A write to a view changes the table below it, so the views count with the tables they read
+//! ([`named_views`]).
+//!
 //! The bound of this check: the server reads the catalog right before it takes the approval, so a
 //! schema change that commits in the moment between that read and the locks of the statement is
 //! not seen. It also does not see what the catalog of the engine does not hold: a changed
@@ -21,16 +24,18 @@
 //! checked by the engine under the locks of the tables
 //! ([`DatabaseEngine::truncate_tables`]).
 
-use super::rules::{self, Refusal, RefusalCode};
+use super::postgres_mask::{ClassMap, VIEW_LIMITS};
+use super::rules::{self, Refusal, RefusalCode, SecretReach};
 use super::{AgentAccess, own_schema, refusal_error};
 use crate::actor::Context;
 use crate::authz::{self, Role};
 use crate::databases::access::approvals::ApprovalReason;
 use crate::databases::{DatabaseRow, DatabaseService};
 use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::ids::{NodeId, TenantId};
 use ruum_dbengine::{
     Catalog, CatalogTable, DatabaseEngine, DatabaseRef, EngineKind, ForeignKey, PseudonymKey,
-    RoleKind, RoleRef, StatementMode, StatementRequest, Value,
+    RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest, Value, ViewDefinition,
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -59,6 +64,111 @@ pub fn truncate_refusal() -> Refusal {
             .into(),
         hint: Some(HINT_DELETE_FROM.into()),
     }
+}
+
+/// The hint of [`check_secret_reach`].
+pub const HINT_SECRET_REACH: &str = "a person with manage makes this change; to copy rows, create \
+     the table with its columns and use INSERT ... SELECT without the secret column";
+
+/// The classes of the database's columns as they are now.
+pub async fn classes_now(
+    svc: &DatabaseService,
+    tenant: TenantId,
+    id: NodeId,
+    engine: EngineKind,
+) -> Result<ClassMap> {
+    let typed = svc.typed_row(tenant, id).await?;
+    let manifest = svc
+        .deps()
+        .store
+        .manifest(tenant, typed.desired_version)
+        .await?
+        .ok_or_else(|| Error::Internal(format!("database {id} has no manifest")))?;
+    super::class_map_of(svc, tenant, id, engine, &manifest).await
+}
+
+/// `403 class_read_required` for a schema change (or a migration) of an agent that could give the
+/// values of a `secret` column a place or a name without a class: a new or renamed column counts
+/// as `personal` until a person confirms it, and an agent with `read_personal` reads that. The
+/// change runs as the owner, so the lens does not help. The dialog cannot show it, so no person
+/// is asked. Refuses too much rather than too little:
+///
+/// - a statement that fills a table or a column (`CREATE TABLE AS`, `SELECT INTO`, a materialized
+///   view, `USING`, a generated column) or makes code: when any column of the database is `secret`
+///   (a view or a function can bring its values);
+/// - a rename or a retype: when a table that it can mean has one;
+/// - rows in a migration: the same, or when it can mean a view (`db`; without it, any column).
+///   Not seen: a function that the database already had and that reads the column (as D2-8).
+pub async fn check_secret_reach(
+    engine: EngineKind,
+    sql: &str,
+    classes: &ClassMap,
+    db: Option<(&dyn DatabaseEngine, &DatabaseRef)>,
+) -> Result<()> {
+    if !classes.has_secret(None) {
+        return Ok(());
+    }
+    let text = sql.to_string();
+    let (reach, words) = tokio::task::spawn_blocking(move || {
+        let words = rules::statement_words(engine, &text);
+        (rules::secret_reach(engine, &text), words)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+    let refused = match (reach, db) {
+        (SecretReach::Nothing, _) => false,
+        (SecretReach::Names, _) => classes.has_secret(Some(&words)),
+        (SecretReach::Rows, Some((e, db))) => {
+            classes.has_secret(Some(&words)) || {
+                let catalog = e
+                    .catalog(db)
+                    .await
+                    .map_err(|e| super::engine_problem(e, false))?;
+                catalog
+                    .tables
+                    .iter()
+                    .any(|t| t.kind == RelationKind::View && words.contains(&t.name.to_lowercase()))
+            }
+        }
+        (SecretReach::Rows, None) | (SecretReach::Everything, _) => true,
+    };
+    if !refused {
+        return Ok(());
+    }
+    Err(Error::Api(
+        ApiError::new(
+            ErrorCode::ClassReadRequired,
+            "this change could copy the values of a secret column, or give the column a new name \
+             or type, and the result would not be secret; nothing ran",
+        )
+        .with_hint(HINT_SECRET_REACH),
+    ))
+}
+
+/// The definitions of the views that a statement names and of the views that they read, for
+/// [`schema_fingerprint`].
+pub async fn named_views(
+    engine: &dyn DatabaseEngine,
+    kind: EngineKind,
+    db: &DatabaseRef,
+    sql: &str,
+    catalog: &Catalog,
+) -> Result<Vec<ViewDefinition>> {
+    let words = rules::statement_words(kind, sql);
+    let names: Vec<String> = catalog
+        .tables
+        .iter()
+        .filter(|t| t.kind == RelationKind::View && t.schema == own_schema(kind))
+        .filter(|t| words.contains(&t.name.to_lowercase()))
+        .map(|t| t.name.clone())
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    engine
+        .view_definitions(db, &names, VIEW_LIMITS)
+        .await
+        .map_err(|e| super::engine_problem(e, false))
 }
 
 /// The checks of an agent's schema change that the person could not judge from the dialog: the
@@ -115,12 +225,24 @@ pub fn approval_reasons(
 }
 
 /// The form of the tables and views that a statement can mean, as a hash (module docs): every
-/// relation of the database's own schema whose name is a word of the statement, and from there at
-/// every depth the child tables and the tables that refer to one with a foreign key.
-pub fn schema_fingerprint(engine: EngineKind, sql: &str, catalog: &Catalog) -> [u8; 32] {
-    let words = rules::statement_words(engine, sql);
+/// relation of the database's own schema whose name is a word of the statement or of the `views`
+/// that it names ([`named_views`]: a write to a view changes the table below it), and from there
+/// at every depth the child tables and the tables that refer to one with a foreign key. Every
+/// relation when a view was too large to read.
+pub fn schema_fingerprint(
+    engine: EngineKind,
+    sql: &str,
+    catalog: &Catalog,
+    views: &[ViewDefinition],
+) -> [u8; 32] {
+    let mut words = rules::statement_words(engine, sql);
+    for v in views {
+        words.extend(rules::statement_words(engine, &v.sql));
+    }
+    let unread = views.iter().any(|v| v.sql.is_empty());
     let own = own_schema(engine);
-    let named = |t: &CatalogTable| t.schema == own && words.contains(&t.name.to_lowercase());
+    let named =
+        |t: &CatalogTable| unread || t.schema == own && words.contains(&t.name.to_lowercase());
     let mut picked: Vec<bool> = catalog.tables.iter().map(named).collect();
     // Until nothing is added: the children of a picked table, and the tables that refer to one (a
     // delete can go on from table to table through `ON DELETE CASCADE`).
@@ -293,6 +415,18 @@ pub fn after_spent_approval(e: Error) -> Error {
     Error::Api(p)
 }
 
+/// The approved statement ran, but its entry of the query log could not be written: the agent must
+/// not send it again. The approval itself (`used`) stays as the record.
+pub fn ran_without_log() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Internal,
+            "the statement ran and the approval is used up, but the query log has no entry of it",
+        )
+        .with_hint("do not send it again; read the tables to see the result"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +470,7 @@ mod tests {
                 &Catalog {
                     tables: tables.to_vec(),
                 },
+                &[],
             )
         };
         let sql = "delete from Plants";
@@ -426,6 +561,39 @@ mod tests {
         }
         let no_column = |oid| [table(oid, "plants", &[], &[])];
         assert_ne!(of(sql, &no_column(1)), of(sql, &no_column(9)), "no column");
+    }
+
+    /// A write to a view changes the table below it, and what refers to that table (Kimi's review
+    /// of A2W, finding 1).
+    #[test]
+    fn the_fingerprint_follows_a_view_to_its_tables() {
+        let mut view = table(3, "v", &["id"], &[]);
+        view.kind = RelationKind::View;
+        let mut audit = table(2, "audit", &["id"], &[]);
+        audit.foreign_keys.push(ForeignKey {
+            columns: vec!["id".into()],
+            references_schema: "public".into(),
+            references_table: "orders".into(),
+            references_columns: vec!["id".into()],
+            actions: "aa".into(),
+        });
+        let of = |actions: &str, text: &str| {
+            let mut audit = audit.clone();
+            audit.foreign_keys[0].actions = actions.into();
+            let views = [ViewDefinition {
+                name: "v".into(),
+                columns: vec!["id".into()],
+                sql: text.into(),
+            }];
+            let catalog = Catalog {
+                tables: vec![view.clone(), audit, table(1, "orders", &["id"], &[])],
+            };
+            schema_fingerprint(EngineKind::Postgres, "delete from v", &catalog, &views)
+        };
+        let text = "SELECT orders.id FROM orders";
+        assert_eq!(of("aa", text), of("aa", text));
+        assert_ne!(of("aa", text), of("ca", text), "a foreign key below it");
+        assert_ne!(of("aa", ""), of("ca", ""), "a view that was not read");
     }
 
     /// The limit of the count holds for all tables together, not for each.

@@ -1971,6 +1971,25 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
         "the failed run is logged with its approval and its grant"
     );
     assert_eq!(error(with(clash, id)).await.code, ErrorCode::Conflict);
+
+    // The log entry fails after the approval was used up: the agent still learns what happened.
+    let mut deps = db.deps().clone();
+    deps.queries.log = Arc::new(BrokenLog);
+    let broken = DatabaseService::new(deps);
+    for (text, message, hint) in [
+        (clash, "used up", agent_statements::HINT_ASK_AGAIN),
+        (del, "the statement ran", "do not send it again"),
+    ] {
+        let id = ask(text).await;
+        approve(&bob, id).await;
+        let r = query(&broken, &bot, q.db, with(text, id)).await;
+        let e = r.unwrap_err().to_api();
+        assert!(e.message.contains(message), "{text}: {e:?}");
+        assert!(e.hint.unwrap().starts_with(hint), "{text}");
+        assert_eq!(status(id).await, ApprovalStatus::Used, "{text}");
+    }
+    let rows = q.run(&alice, sql("select count(*) from plants")).await;
+    assert_eq!(rows.unwrap().rows, vec![vec![json!(0)]]);
 }
 
 /// What an agent never gets a request for (card A2W): a `TRUNCATE` on SQLite, a schema change

@@ -3412,3 +3412,124 @@ async fn an_agents_truncate_and_the_tables_of_an_approval_on_postgres() {
 
     pg.drop().await;
 }
+
+async fn approve(pg: &Pg, id: Uuid) {
+    let req = DecideRequest {
+        decision: DecisionKind::Approve,
+        comment: None,
+        classes: None,
+    };
+    let s = &pg.w.s.databases;
+    s.decide_approval(&pg.alice(), &*pg.w.s.agents, pg.db, id, req)
+        .await
+        .unwrap();
+}
+
+/// Card A2W (review): a schema change of an agent never gives the values of a `secret` column a
+/// place or a name without a class; no person is asked, because the dialog cannot show it.
+#[tokio::test]
+async fn an_agents_schema_change_never_moves_a_secret_on_postgres() {
+    let Some(pg) = setup().await else { return };
+    let (alice, agent) = (pg.alice(), pg.agent());
+    pg.grant(GrantKind::WriteLive).await;
+    pg.grant(GrantKind::ReadPersonal).await;
+    let refused = async |text: &str| {
+        let (code, name, hint) = pg.refused(&agent, write(text)).await;
+        assert_eq!(
+            (code, name.as_str()),
+            (403, "class_read_required"),
+            "{text}"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some(agent_statements::HINT_SECRET_REACH),
+            "{text}"
+        );
+    };
+    for text in [
+        "create table leak as select id as lid, token as tv from people",
+        "select id as lid, token as tv into leak2 from people",
+        "create table l2 as select * from people",
+        "create table l3 as table people",
+        "create table l1 as select t as tv from v",
+        "create materialized view m1 as select token as tv from people",
+        "alter table people rename column token to tt",
+        "alter table people rename to folk",
+        "alter table people alter column token type varchar",
+        "alter table people alter column nick type text using token",
+        "alter table people add column copy text generated always as (token) stored",
+        "create function f() returns text language sql security definer \
+         return (select max(token) from people)",
+    ] {
+        refused(text).await;
+    }
+    assert_eq!(pg.approvals().await, 0, "no request was made");
+
+    // What moves no value still asks a person, and a view stays hidden.
+    for text in [
+        "alter table people add column note text",
+        "alter table orders rename column label to tag",
+        "create table pots (id integer primary key, made timestamptz default now())",
+        "drop view safe",
+    ] {
+        pg.pending_approval(&agent, write(text)).await;
+    }
+    let view = write("create view leakv as select id as lid, token as tv from people");
+    let a = pg.pending_approval(&agent, view.clone()).await;
+    approve(&pg, a.id).await;
+    let mut run = view;
+    run.approval_id = Some(a.id);
+    pg.ok(&agent, run).await;
+    let r = pg.ok(&agent, sql("select tv from leakv")).await;
+    let all = serde_json::to_string(&r.rows).unwrap();
+    assert!(!all.contains("tok-"), "{all}");
+
+    // The column became secret after the decision: checked again, and the approval stays unused.
+    let text = "alter table orders rename column name_copy to nc";
+    let a = pg.pending_approval(&agent, write(text)).await;
+    approve(&pg, a.id).await;
+    pg.confirm(&[("orders", "name_copy", DataClass::Secret)])
+        .await;
+    let mut run = write(text);
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run).await.0, 403);
+    let s = &pg.w.s.databases;
+    let now = s.get_approval(&alice, pg.db, a.id).await.unwrap();
+    assert_eq!(now.status, ApprovalStatus::Approved);
+    pg.drop().await;
+}
+
+/// Kimi's review of A2W, finding 1: a delete through a view changes the table below it, so the
+/// approval holds only while the tables that refer to that table are as they were.
+#[tokio::test]
+async fn an_approval_of_a_write_to_a_view_binds_the_tables_below_it_on_postgres() {
+    let Some(pg) = setup().await else { return };
+    let (alice, agent) = (pg.alice(), pg.agent());
+    pg.grant(GrantKind::WriteLive).await;
+    for s in [
+        "create view plain_orders as select id, label from orders",
+        "create view outer_orders as select id from plain_orders",
+        "create table audit (id integer constraint of_order references orders (id))",
+        "insert into audit values (1)",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let del = write("delete from outer_orders");
+    let a = pg.pending_approval(&agent, del.clone()).await;
+    approve(&pg, a.id).await;
+    for s in [
+        "alter table audit drop constraint of_order",
+        "alter table audit add constraint of_order foreign key (id) references orders (id) \
+         on delete cascade",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let mut run = del;
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run).await.0, 409);
+    for t in ["orders", "audit"] {
+        let n = pg.count(&alice, &format!("select count(*) from {t}")).await;
+        assert_ne!(n, json!(0), "{t}");
+    }
+    pg.drop().await;
+}

@@ -2399,3 +2399,68 @@ async fn an_approved_migration_needs_the_right_of_its_approver() {
     give_write_live(&w, node, &agent).await;
     ran(db.apply_migration(&ac, node, run, "").await.unwrap());
 }
+
+/// Card A2W (review): an agent's migration on real data never gives a `secret` column a place or
+/// a name without a class, and no person is asked about one that could.
+#[tokio::test]
+async fn an_agents_migration_never_moves_a_secret_on_postgres() {
+    let Some((w, _engine)) = pg_world().await else {
+        return;
+    };
+    let node = pg_database(&w, "pg a2w secrets").await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let init = with_classes(
+        req(
+            "0001_init",
+            "create table keys (id integer primary key, k text);\n\
+             create table plants (id integer primary key, name text);\n\
+             create view shown as select id, upper(k) as u from keys",
+        ),
+        &[
+            ("public.keys.id", DataClass::Normal),
+            ("public.keys.k", DataClass::Secret),
+        ],
+    );
+    ran(db.apply_migration(&a, node, init, "").await.unwrap());
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+    for up in [
+        "create table l9 as select k as kk from keys",
+        "alter table keys rename column k to kk",
+        "alter table keys rename to old_keys",
+        "insert into plants select id, k from keys",
+        "insert into plants select id, u from shown",
+        "create view w as select id, k as x from keys; insert into plants select id, x from w",
+    ] {
+        let (status, name, text) = code(
+            db.apply_migration(&ac, node, req("0002_copy", up), "")
+                .await,
+        );
+        assert_eq!(
+            (status, name.as_str()),
+            (403, "class_read_required"),
+            "{up}"
+        );
+        assert!(text.contains("INSERT ... SELECT"), "{text}");
+    }
+    for (name, up) in [
+        ("0003_add", "alter table keys add column note text"),
+        (
+            "0004_fill",
+            "alter table plants add column size integer; update plants set size = 1",
+        ),
+        (
+            "0005_name",
+            "alter table plants rename column name to title",
+        ),
+    ] {
+        approval(
+            db.apply_migration(&ac, node, req(name, up), "")
+                .await
+                .unwrap(),
+        );
+    }
+    pg_drop(&w, &[node]).await;
+}
