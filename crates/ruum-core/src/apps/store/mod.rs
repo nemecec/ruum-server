@@ -266,6 +266,11 @@ pub struct DeploymentRow {
     /// to the app's repository (`sha256:<64 hex>`, card I6-13). `None` for a static app and
     /// until the stage `image` is done. A release copies it from the deployment it publishes.
     pub image_digest: Option<String>,
+    /// When the platform marked this old live release's registry image or static files as
+    /// reclaimed (card IMAGE-LIFE, decision 0011-2). Set BEFORE any image or static object is
+    /// deleted so a crash mid-sweep never leaves a version that looks usable while its files
+    /// are gone. `None` for every usable version and every preview.
+    pub artifacts_reclaimed_at: Option<OffsetDateTime>,
 }
 
 /// A live deployment with scheduled jobs ([`AppStore::live_job_apps`], card R-5).
@@ -795,25 +800,84 @@ pub struct NewReleaseRun {
     pub trash_seq: i64,
 }
 
+/// How many different versions before the live one stay available to go back to (decision 0011-2,
+/// card IMAGE-LIFE, backlogs T-304 and W2S-4).
+///
+/// The rule: the live version and the last 10 different versions before it stay, in the order in
+/// which they last went live. Going back to a version makes it the newest one again (a rollback is
+/// a release of its own), and releases with the same content (the same image, or for a static app
+/// the same archive) count once and stay or go together; an image and its rebuild are the same content. A release that an open approval request
+/// names stays too: for the whole time of the request, or of its approval, also when the clock of the
+/// server that wrote its end (`expires_at`) is behind (`app_approvals.kept_until`, the store's clock).
+pub const KEPT_RELEASES: usize = 10;
+
+/// Which periodic sweep holds a row in `app_sweep_leases` (card IMAGE-LIFE, backlog T-303).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SweepKind {
+    ImageGc,
+    StaticGc,
+}
+
+impl SweepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImageGc => "image_gc",
+            Self::StaticGc => "static_gc",
+        }
+    }
+}
+
 /// A deployment as the garbage collection of static sites sees it
 /// ([`AppStore::static_deployments`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticDeployment {
     pub id: Uuid,
     pub app_node_id: NodeId,
-    /// The site of the deployment may still be served or deployed again: a live deployment
-    /// (the one that serves and every earlier release, which a rollback deploys again; the
-    /// release history is the rollback list, as for the archive chunks), or a preview that has
-    /// not ended (`pending`, `running`, `ready`). A failed, expired or superseded preview never
-    /// comes back.
+    /// The site of the deployment may still be served or deployed again: a live deployment that
+    /// the platform keeps ([`KEPT_RELEASES`]), or a preview that has not ended (`pending`,
+    /// `running`, `ready`). A failed, expired or superseded preview never comes back.
     pub reachable: bool,
+    /// A static release behind the kept ones ([`KEPT_RELEASES`]). It is not `reachable`, but only
+    /// `RUUM_APP_VERSION_RECLAIM` lets the collection free it. A release of a server runtime is
+    /// never one: the image sweep decides about it.
+    pub old_release: bool,
+    /// The platform gave the release up (`artifacts_reclaimed_at`).
+    pub reclaimed: bool,
     /// When the deployment was created, while it is `pending` or `running` (its stages may
     /// still write its site); `None` in every other state.
     pub in_flight_since: Option<OffsetDateTime>,
 }
 
+impl StaticDeployment {
+    /// The one rule of both stores. `retained`: the release is among the kept ones
+    /// ([`KEPT_RELEASES`]); `server`: its runtime has an image.
+    pub(crate) fn of(
+        d: (Uuid, NodeId, Environment, DeploymentState, OffsetDateTime),
+        published: bool,
+        server: bool,
+        retained: bool,
+        reclaimed: bool,
+    ) -> Self {
+        let (id, app_node_id, environment, state, created_at) = d;
+        let starts = matches!(state, DeploymentState::Pending | DeploymentState::Running);
+        let live = environment == Environment::Live;
+        let past = live && published && !starts && state != DeploymentState::Live;
+        let old_release = past && !server && (reclaimed || !retained);
+        Self {
+            id,
+            app_node_id,
+            reachable: (live || starts || state == DeploymentState::Ready)
+                && !old_release
+                && !(past && reclaimed),
+            old_release,
+            reclaimed,
+            in_flight_since: starts.then_some(created_at),
+        }
+    }
+}
+
 /// A deployment as the sweep of app images sees it ([`AppStore::image_deployments`], card
-/// REG-CAP).
+/// REG-CAP and card IMAGE-LIFE).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageDeployment {
     pub id: Uuid,
@@ -821,11 +885,11 @@ pub struct ImageDeployment {
     /// The digest of its image (`sha256:...`), once its stage `image` stored it (a release
     /// copies the digest of the preview it publishes).
     pub image_digest: Option<String>,
-    /// Its image may still run or run again: a live deployment of the release history (the
-    /// versions a rollback offers, and a publish in progress), a preview that has not ended
-    /// (`pending`, `running`, `ready`), or a deployment whose sandbox slot still counts as
-    /// running (its time or its start lease runs). A failed, expired, superseded or rolled
-    /// back preview never comes back.
+    /// Its image may still run or run again: a live deployment that the platform keeps
+    /// ([`KEPT_RELEASES`]; also one whose lost image is being rebuilt), a preview that has not
+    /// ended (`pending`, `running`, `ready`), or a deployment whose sandbox slot still counts as
+    /// running (its time or its start lease runs). A failed, expired, superseded or rolled back
+    /// preview never comes back.
     pub keep: bool,
     /// The sweep deleted its image (or found it gone) already
     /// ([`AppStore::mark_images_swept`]).
@@ -843,6 +907,13 @@ pub struct ImageDeployment {
     pub release: bool,
     /// Its state is `live`: the release the app serves now.
     pub live: bool,
+    /// A release behind the kept ones ([`KEPT_RELEASES`]). It is not `keep`, but only
+    /// `RUUM_APP_VERSION_RECLAIM` lets the sweep delete its image.
+    pub old_release: bool,
+    /// The platform gave the release up (`artifacts_reclaimed_at`).
+    pub reclaimed: bool,
+    /// An earlier sweep could not delete its image (backlog T-311): others go first.
+    pub delete_failed: bool,
     pub created_at: OffsetDateTime,
 }
 
@@ -1947,7 +2018,8 @@ pub trait AppStore: Send + Sync {
     /// expired at `at` and has the same bound hashes, bindings and `changes` is returned with
     /// `false` and nothing is written; else, when the app has fewer than `max_pending` pending
     /// requests at `at`, a new one is inserted (`true`); else `409 conflict`. Requests of one
-    /// app are serialized, so two at once make one row.
+    /// app are serialized, so two at once make one row. A release that a sweep gave up is refused
+    /// first, also when an equal request is there (`409`, reason `version_reclaimed`).
     async fn request_app_approval(
         &self,
         ctx: &Context,
@@ -2127,13 +2199,15 @@ pub trait AppStore: Send + Sync {
     /// W2S-1). No permission check.
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>>;
 
-    /// Every deployment of the tenant that has an image, or that may still push one (it runs,
-    /// or its image was never recorded), for the sweep of app images (card REG-CAP; see
+    /// Every deployment of the tenant (or of `app` only when `app` is `Some`, backlog T-303)
+    /// that has an image, or that may still push one (it runs, or its image was never
+    /// recorded), for the sweep of app images (card REG-CAP and IMAGE-LIFE; see
     /// [`ImageDeployment`]). Rows whose image the sweep deleted already and that are not kept
     /// are left out. No permission check.
     async fn image_deployments(
         &self,
         tenant: TenantId,
+        app: Option<NodeId>,
         clock: ImageClock,
     ) -> Result<Vec<ImageDeployment>>;
 
@@ -2146,6 +2220,73 @@ pub trait AppStore: Send + Sync {
     /// deployments not kept, where none is recorded; otherwise clears it (they are kept again).
     /// Rows of other tenants are never touched. No permission check.
     async fn mark_images_unkept(&self, tenant: TenantId, ids: &[Uuid], unkept: bool) -> Result<()>;
+
+    /// Marks old live releases of `tenant` as reclaimed (`artifacts_reclaimed_at = now()`)
+    /// BEFORE their image or static site files are deleted (card IMAGE-LIFE, decision 0011-2).
+    /// Marks whole versions: every release with the content of one of `ids`, or none of them. Never
+    /// marks a version that is `live`, rows of another tenant, or a version whose
+    /// content an open approval request names (also one made since the caller read the rows: a
+    /// request and this mark take turns on the row, and [`AppStore::request_app_approval`]
+    /// refuses a marked release). Returns the newly marked rows, also those that `ids` does not name;
+    /// the caller deletes nothing of the others. No permission check.
+    async fn mark_versions_reclaimed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<Vec<Uuid>>;
+
+    /// Records that a sweep's manifest delete failed for these deployments of `tenant`
+    /// (`image_delete_failed_at = now()`, backlog T-311), so later sweeps try never-failed
+    /// candidates first. Rows of other tenants are never touched. No permission check.
+    async fn mark_images_delete_failed(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()>;
+
+    /// Claims the platform-wide lease for periodic sweep `kind` for `lease` (backlog T-303:
+    /// two server replicas never run the same sweep twice). Returns `true` iff `holder` won
+    /// the lease (no unexpired claim and cooldown passed).
+    async fn claim_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// Extends a held sweep lease for `lease` while the sweep runs. Returns `false` if the
+    /// lease expired or another replica holds it.
+    async fn renew_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// Ends a held sweep lease and sets the cooldown (`next_run_at = now + cooldown`) so no
+    /// other replica immediately runs the same sweep again.
+    async fn finish_sweep_lease(
+        &self,
+        kind: SweepKind,
+        holder: Uuid,
+        cooldown: std::time::Duration,
+    ) -> Result<()>;
+
+    /// When `app` of `tenant`, which had a server runtime once, was purged (`app_image_purge_tombstones`, backlog T-301), or
+    /// `None` when no purge tombstone exists.
+    async fn purge_tombstone(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<OffsetDateTime>>;
+
+    /// The apps of `tenant` that have a purge tombstone: their repositories may still hold images
+    /// (a build that pushed after the purge), which count for the tenant's quota.
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>>;
+
+    /// At most `limit` purge tombstones of every tenant that are older than `age`, the oldest
+    /// first (the platform's own clean-up; the store's clock).
+    async fn old_purge_tombstones(
+        &self,
+        age: std::time::Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId)>>;
+
+    /// Deletes the purge tombstone of `app` of `tenant`: no build can push any more, and its
+    /// repository holds no image.
+    async fn clear_purge_tombstone(&self, tenant: TenantId, app: NodeId) -> Result<()>;
 
     /// The IDs of the deployments of `app` (only that app's), in ID order, after `after`
     /// (`None`: from the first), at most `limit`. A keyset page for the purge of the app's
@@ -2561,9 +2702,10 @@ pub trait AppStore: Send + Sync {
 
     /// Moves the release of the rebuild `heal` (a row with an app version) from its lost image
     /// `heal.old_digest` to the rebuilt image `new` (card APP-HEAL): only while it still names
-    /// the lost one and while `heal` runs under its live claim, in one unit. Its sweep marks are
-    /// cleared (the new image is kept as the row is). False otherwise. `new` is checked as
-    /// [`check_image_digest`].
+    /// the lost one and while `heal` runs under its live claim, in one unit. Every other release
+    /// of the app that names the lost image moves with it (card IMAGE-LIFE). The two images stay
+    /// connected: releases that name one or the other are one version ([`KEPT_RELEASES`]). Their sweep marks are cleared (the new image is kept
+    /// as the rows are). False otherwise. `new` is checked as [`check_image_digest`].
     ///
     /// The change is in the tenant's audit log, in the same unit ([`image_rebuilt_entry`], actor:
     /// the app): Postgres writes the entry in its transaction and ignores `audit`; the in-memory
@@ -2578,17 +2720,27 @@ pub trait AppStore: Send + Sync {
 
 /// The audit entry of [`AppStore::replace_image_digest`]: the release of `heal` names the image
 /// `new` instead of the lost one. IDs, digests and the trigger only (`command`: an operator
-/// asked).
-pub(crate) fn image_rebuilt_entry(heal: &ImageHeal, new: &str) -> crate::audit::NewAuditEntry {
+/// asked). `moved`: every release that moved; those besides the one of `heal`, if any, are in
+/// `other_deployment_ids`.
+pub(crate) fn image_rebuilt_entry(
+    heal: &ImageHeal,
+    new: &str,
+    moved: &[Uuid],
+) -> crate::audit::NewAuditEntry {
+    let mut data = serde_json::json!({
+        "deployment_id": heal.deployment_id,
+        "rebuild_id": heal.id,
+        "old_digest": heal.old_digest,
+        "new_digest": new,
+        "trigger": heal.trigger.as_str(),
+    });
+    let others: Vec<&Uuid> = moved.iter().filter(|d| **d != heal.deployment_id).collect();
+    if !others.is_empty() {
+        data["other_deployment_ids"] = serde_json::json!(others);
+    }
     crate::audit::NewAuditEntry::new(crate::audit::events::actions::APP_IMAGE_REBUILT)
         .target("node", heal.app_node_id)
-        .data(serde_json::json!({
-            "deployment_id": heal.deployment_id,
-            "rebuild_id": heal.id,
-            "old_digest": heal.old_digest,
-            "new_digest": new,
-            "trigger": heal.trigger.as_str(),
-        }))
+        .data(data)
 }
 
 /// The name of the migration that brings `app_release_starts`, as sqlx records it (the file name

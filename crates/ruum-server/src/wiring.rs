@@ -476,6 +476,19 @@ pub fn install_apps(
             "custom domains are enabled (RUUM_APPS_CUSTOM_DOMAINS)"
         );
     }
+    if services.apps.reclaim_old_versions() {
+        tracing::info!("old app version reclamation is enabled (RUUM_APP_VERSION_RECLAIM)");
+    }
+    if services.apps.tombstone_erase() {
+        tracing::info!(
+            "tombstone-backed purged app image erasure is enabled (RUUM_APP_TOMBSTONE_ERASE)"
+        );
+    }
+    if services.apps.delete_legacy_static() {
+        tracing::info!(
+            "legacy static site deletion from the blob bucket is enabled (RUUM_STATIC_DELETE_LEGACY)"
+        );
+    }
     if let Some(k) = kube {
         // node22 deployments (card I6-13): only with the Kubernetes builder, whose images the
         // driver runs from the same registry.

@@ -14,8 +14,9 @@ built** (run 44: point 4, without the events; run 45: points 5 to 7): each point
    Values that a person shared in a problem report are point 6.
 2. **Old versions of an app (plan Q5, T-304).** The live version and the last **10** stay available to go
    back to. Older ones stay in the history as entries, but nobody can go back to them.
-   *Today:* every published version keeps its image and files, and a rollback offers all of them, until
-   the space's image quota is full. Card IMAGE-LIFE builds the limit.
+   *Today (card IMAGE-LIFE):* built behind the switch `RUUM_APP_VERSION_RECLAIM`, which is off: every version
+   keeps its image and files, and the log counts what would go. `docs/STEP3.md`, "Old versions make room", says
+   which versions are the last 10 and how to turn the switch on.
 3. **One visitor's crash may not take an app back to its old version** (plan Q14, question 1 of
    `docs/design-proposals/2026-12-22-automatic-rollback.md`). This replaces the part of W3C-D2 that
    accepted one crash or one failed health check as a reason.
