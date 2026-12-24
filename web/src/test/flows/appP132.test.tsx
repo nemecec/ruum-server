@@ -98,6 +98,63 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(decision?.body).toMatchObject({ decision: 'approve', telemetry_fields: [{ field: 'api_token', kind: 'log_field', class: 'secret' }] })
   })
 
+  it('says that a role gets new powers and that the runtime changes, never "Only the code is new" (WEB-1)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.roles_changed = [
+      { role: 'admin', default: { from: false, to: true }, grants_roles: { from: true, to: true } },
+      { role: 'member', default: { from: true, to: false }, grants_roles: { from: false, to: true } },
+    ]
+    approval.changes.runtime = { from: 'static', to: 'node22' }
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('admin becomes the role of everyone who can use the app.')).toBeInTheDocument()
+    expect(within(d).getByText('member can give and take away every app role.')).toBeInTheDocument()
+    expect(within(d).getByText('Runs as: node22, not static')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('names the internet addresses and the jobs that the request names, also after the decision (card PUBLISH-2)', async () => {
+    const terms = { schedule: '0 3 * * *', path: '/tasks/clean', timeout_seconds: 60 }
+    const changes = {
+      ...addMockAppApproval(appIds.app).changes,
+      egress: { from: null, to: { any: false, hosts: ['api.example.com'] } },
+      jobs_changed: [
+        { job: 'nightly', from: null, to: terms },
+        { job: 'weekly', from: terms, to: null },
+      ],
+    }
+    for (const status of ['pending', 'used'] as const) {
+      const approval = addMockAppApproval(appIds.app, { status, changes })
+      const { unmount } = renderApp(`${app}/approvals/${approval.id}`)
+      const d = await dialog('Publish request from Claude Code')
+      expect(within(d).getByText('Can reach only these internet addresses: api.example.com')).toBeInTheDocument()
+      expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
+      expect(within(d).getByText(/weekly/)).toBeInTheDocument()
+      expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+      unmount()
+    }
+  })
+
+  it.each(['egress', 'jobs_changed'] as const)('does not claim that nothing changes when the request does not name %s', async (key) => {
+    const approval = addMockAppApproval(appIds.app)
+    delete approval.changes[key]
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('does not claim that nothing changes when the request does not say (an older server)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    delete approval.changes.roles_changed
+    delete approval.changes.runtime
+    delete approval.changes.source
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
   it('hides Approve and Deny when the signed-in person cannot decide', async () => {
     const approval = addMockAppApproval(appIds.app, {
       requested_by: {

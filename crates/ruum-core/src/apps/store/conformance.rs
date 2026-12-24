@@ -21,6 +21,8 @@ pub(crate) trait Harness: Send + Sync {
         sandboxes: Option<u32>,
         builds: Option<u32>,
     );
+    /// Makes `id` a preview of the release before leases (card PUBLISH-2).
+    async fn drop_preview_lease(&self, tenant: TenantId, id: Uuid);
 }
 
 pub(crate) fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -1761,6 +1763,7 @@ fn decision(approve: bool) -> ApprovalDecision {
         telemetry_fields: serde_json::json!([]),
         classes: serde_json::json!([{ "database_id": Uuid::nil(), "schema": "main",
             "table": "plants", "column": "owner_email", "class": "secret" }]),
+        trash_seq: 7,
         event: serde_json::json!({ "decision": if approve { "approve" } else { "deny" } }),
     }
 }
@@ -1869,6 +1872,7 @@ pub(crate) async fn approvals_follow_their_rules(h: &dyn Harness) {
     assert_eq!(w.value.decided_by, Some(ua.0));
     assert_eq!(w.value.comment.as_deref(), Some("fine"));
     assert_eq!(w.value.classes, decision(true).classes);
+    assert_eq!((r1.trash_seq, w.value.trash_seq), (0, 7));
     let decided_at = w.value.decided_at.unwrap();
     assert_eq!(w.value.expires_at, decided_at + time::Duration::minutes(15));
     assert_eq!(w.change.actor, c.actor);
@@ -4457,8 +4461,331 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
     release_starts_are_records_of_their_tenant(h).await;
+    previews_without_a_runner_end_once(h).await;
+    release_runs_are_records_of_their_app(h).await;
     image_heals_begin_once_within_their_bound(h).await;
     only_live_deployments_have_jobs(h).await;
+}
+
+/// Card PUBLISH-2 (RELIABILITY-3): a running preview is stale with a lease that ran out or past its
+/// end, and without a lease only when the caller asks for those; only such a preview is interrupted,
+/// once, in its own tenant.
+pub(crate) async fn previews_without_a_runner_end_once(h: &dyn Harness) {
+    use std::time::Duration as D;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let (ca, cb) = (ctx(a, ua), ctx(b, ub));
+    s.insert_app(&ca, app(n, &unique("interrupted")))
+        .await
+        .unwrap()
+        .unwrap();
+    let hour = D::from_secs(3600);
+    let stages = serde_json::json!([{ "name": "image", "state": "failed" }]);
+    let stale = |unleased: Option<D>, id: Uuid| async move {
+        s.stale_previews(unleased, 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+    };
+    let running = || deployment(n, Environment::Preview, DeploymentState::Running);
+    // A new preview has a lease from its row on, whatever its age counts for.
+    let p = s.insert_deployment(&ca, running()).await.unwrap().id;
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert_eq!(stale(Some(D::ZERO), p).await, None);
+    assert!(
+        !s.interrupt_preview(&ca, p, &stages, "image", Some(D::ZERO))
+            .await
+            .unwrap(),
+        "its runner has the lease"
+    );
+    // Another tenant cannot give one. It ran out.
+    assert!(!s.renew_preview_run(b, p, hour).await.unwrap());
+    assert!(s.renew_preview_run(a, p, D::ZERO).await.unwrap());
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert_eq!(stale(None, p).await.unwrap().app_node_id, n);
+    assert!(
+        !s.interrupt_preview(&cb, p, &stages, "image", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.interrupt_preview(&ca, p, &stages, "image", None)
+            .await
+            .unwrap()
+    );
+    let row = s.get_deployment(a, n, p).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.stages),
+        (DeploymentState::Failed, stages.clone())
+    );
+    assert!(
+        !s.interrupt_preview(&ca, p, &stages, "image", None)
+            .await
+            .unwrap(),
+        "once"
+    );
+    assert!(!s.renew_preview_run(a, p, hour).await.unwrap());
+    // A late failure of the runner changes nothing.
+    assert!(
+        s.fail_deployment(&ca, p, &serde_json::json!([]), None, "image", "late")
+            .await
+            .is_err()
+    );
+    // Past its end, also with a lease (stages that never stop).
+    let mut old = running();
+    old.expires_at = Some(crate::now() - time::Duration::minutes(1));
+    let old = s.insert_deployment(&ca, old).await.unwrap().id;
+    assert!(stale(None, old).await.is_some());
+    // A preview of the release before has no lease: counted, and ended only when that is asked
+    // for, also past its end.
+    let before = s.count_unleased_previews(D::ZERO).await.unwrap();
+    h.drop_preview_lease(a, old).await;
+    tokio::time::sleep(D::from_millis(5)).await;
+    assert_eq!(
+        s.count_unleased_previews(D::ZERO).await.unwrap(),
+        before + 1
+    );
+    assert_eq!(stale(None, old).await, None);
+    assert!(
+        !s.interrupt_preview(&ca, old, &stages, "image", None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stale(Some(hour), old).await, None);
+    assert!(stale(Some(D::ZERO), old).await.is_some());
+    assert!(
+        s.interrupt_preview(&ca, old, &stages, "image", Some(D::ZERO))
+            .await
+            .unwrap()
+    );
+    // A ready preview has no runner and needs none.
+    let ready = deployment(n, Environment::Preview, DeploymentState::Ready);
+    let ready = s.insert_deployment(&ca, ready).await.unwrap().id;
+    assert!(!s.renew_preview_run(a, ready, hour).await.unwrap());
+    assert_eq!(stale(Some(D::ZERO), ready).await, None);
+}
+
+/// Card PUBLISH-2 (RELIABILITY-1): the record of a release that changes the live side: who
+/// published, ended alone or with every record of its app, and only in its tenant.
+pub(crate) async fn release_runs_are_records_of_their_app(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let ca = ctx(a, ua);
+    s.insert_app(&ca, app(n, &unique("release-run")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mine = || async {
+        let mut ids: Vec<Uuid> = s
+            .release_runs(10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.tenant_id == a)
+            .map(|r| r.deployment_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let (d1, d2, d3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let run = |d: Uuid| NewReleaseRun {
+        trash_seq: 0,
+        app_node_id: n,
+        deployment_id: d,
+        regrant_live: (d != d2).then_some(d3),
+        migrations: vec![RunMigration {
+            database_id: n,
+            name: "0001_plants".into(),
+        }],
+        targets: RunTargets {
+            release: [("docs".to_string(), n)].into(),
+            live: Default::default(),
+        },
+    };
+    for d in [d1, d2, d3] {
+        s.begin_release_run(&ca, run(d)).await.unwrap();
+    }
+    assert_eq!(mine().await, [d1, d2, d3]);
+    let r = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_eq!((r.app_node_id, r.actor), (n, Actor::user(ua)));
+    assert_eq!(
+        (r.regrant_live, r.migrations.clone()),
+        (Some(d3), run(d1).migrations)
+    );
+    assert_eq!(r.targets, run(d1).targets);
+    // A newer release took the older records, and is the owner of its own.
+    assert_ne!(r.fence(), RunFence::of_release(d1));
+    let newest = s.release_run(a, d3).await.unwrap().unwrap();
+    assert_eq!(newest.fence(), RunFence::of_release(d3));
+    let nowhere = NewReleaseRun {
+        app_node_id: NodeId::new(),
+        ..run(Uuid::now_v7())
+    };
+    let e = s.request_release_repair(&ca, nowhere).await.unwrap_err();
+    assert_eq!(e.http_status(), 404);
+    // The trash takes the records from before it (their `trash_seq` is 0), and only of its app.
+    s.disown_release_runs(b, n, 5).await.unwrap();
+    s.disown_release_runs(a, NodeId::new(), 5).await.unwrap();
+    s.disown_release_runs(a, n, 0).await.unwrap();
+    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(r.clone()));
+    s.disown_release_runs(a, n, 1).await.unwrap();
+    let by_trash = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(by_trash.owner, r.owner);
+    let r = by_trash;
+    let newest = s.release_run(a, d3).await.unwrap().unwrap();
+    assert_ne!(newest.fence(), RunFence::of_release(d3));
+    // A repair is asked for: a record that is there stays, but nobody who works on it ends it.
+    let bare = NewReleaseRun {
+        regrant_live: None,
+        migrations: Vec::new(),
+        targets: Default::default(),
+        ..run(d1)
+    };
+    s.request_release_repair(&ca, bare).await.unwrap();
+    assert!(!s.end_release_run(a, n, Some(r.fence())).await.unwrap());
+    let again = s.release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(again.owner, r.owner);
+    let owner = r.owner;
+    assert_eq!(ReleaseRun { owner, ..again }, r);
+    let d4 = Uuid::now_v7();
+    s.request_release_repair(&ca, run(d4)).await.unwrap();
+    let asked = s.release_run(a, d4).await.unwrap().unwrap();
+    assert_ne!(asked.fence(), RunFence::of_release(d4));
+    assert_eq!(s.release_run(a, d3).await.unwrap(), Some(newest));
+    assert!(s.end_release_run(a, n, Some(asked.fence())).await.unwrap());
+    assert!(!s.end_release_run(a, n, Some(asked.fence())).await.unwrap());
+    let second = s.release_run(a, d2).await.unwrap().unwrap().fence();
+    assert_eq!(
+        s.release_run(a, d2).await.unwrap().unwrap().regrant_live,
+        None
+    );
+    assert_eq!(s.release_run(b, d1).await.unwrap(), None);
+    s.end_release_run(b, n, None).await.unwrap();
+    assert_eq!(mine().await.len(), 3, "another tenant ends nothing");
+    assert!(s.end_release_run(a, n, Some(second)).await.unwrap());
+    assert_eq!(mine().await, [d1, d3]);
+    // A sweep takes a record over: the release that made it ends nothing and writes nothing.
+    assert_eq!(s.take_release_run(b, d1).await.unwrap(), None);
+    assert_eq!(s.take_release_run(a, d2).await.unwrap(), None);
+    let taken = s.take_release_run(a, d1).await.unwrap().unwrap();
+    assert_ne!(taken.owner, d1);
+    assert_eq!(s.release_run(a, d1).await.unwrap(), Some(taken.clone()));
+    let order: Vec<Uuid> = s
+        .release_runs(10_000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.tenant_id == a)
+        .map(|r| r.deployment_id)
+        .collect();
+    assert_eq!(order, [d3, d1], "the one taken last comes last");
+    s.end_release_run(a, n, Some(RunFence::of_release(d1)))
+        .await
+        .unwrap();
+    assert_eq!(mine().await, [d1, d3]);
+    let authz = crate::authz::memory::MemoryAuthz::default();
+    let p = s
+        .insert_deployment(
+            &ca,
+            deployment(n, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap();
+    let kept = s
+        .grant_bindings(&ca, &authz, vec![new_binding(n, p.id, "docs", n)])
+        .await
+        .unwrap();
+    let live = deployment(n, Environment::Live, DeploymentState::Live);
+    let publish = Release {
+        kind: ReleaseKind::Publish,
+        expected_live: None,
+        restored_from: None,
+        rollback_of: None,
+        approval_id: None,
+        migrations_applied: 0,
+        rollback: None,
+    };
+    assert!(
+        s.hold_release_run(a, taken.fence())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let of_nothing = RunFence::of_release(d2);
+    let elsewhere = RunFence {
+        deployment: d3,
+        ..taken.fence()
+    };
+    assert!(
+        s.hold_release_run(b, taken.fence())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for lost in [RunFence::of_release(d1), of_nothing, elsewhere] {
+        assert!(s.hold_release_run(a, lost).await.unwrap().is_none());
+        let row = vec![new_binding(n, p.id, "again", n)];
+        let e = s.grant_bindings_of_run(&ca, &authz, row, Some(lost)).await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        let e = s
+            .revoke_bindings_of_run(
+                &ca,
+                &authz,
+                &[kept[0].id],
+                RevokeReason::Dropped,
+                Some(lost),
+            )
+            .await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        let e = s
+            .release_of_run(&ca, live.clone(), publish.clone(), Some(lost))
+            .await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+    }
+    let rows = s
+        .list_bindings(
+            a,
+            &BindingQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, kept);
+    assert_eq!(
+        s.get_app(a, n).await.unwrap().unwrap().live_deployment_id,
+        None
+    );
+    let mine_now = Some(taken.fence());
+    let row = vec![new_binding(n, p.id, "again", n)];
+    let again = s.grant_bindings_of_run(&ca, &authz, row, mine_now).await;
+    let ended = s
+        .revoke_bindings_of_run(
+            &ca,
+            &authz,
+            &[again.unwrap()[0].id],
+            RevokeReason::Dropped,
+            mine_now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended.len(), 1);
+    s.release_of_run(&ca, live, publish, mine_now)
+        .await
+        .unwrap();
+    s.delete_app_bindings(a, &authz, n, 10).await.unwrap();
+    s.end_release_run(a, n, None).await.unwrap();
+    assert!(mine().await.is_empty());
+    // A purge takes them along.
+    s.begin_release_run(&ca, run(d1)).await.unwrap();
+    s.remove_app(a, n).await.unwrap();
+    assert!(mine().await.is_empty());
 }
 
 /// Card RT-SEC (backlog T-307): the start before a release is a record of its tenant and app
@@ -5331,6 +5658,9 @@ pub(crate) mod tests {
         async fn set_workspace_limits(&self, t: TenantId, sb: Option<u32>, bd: Option<u32>) {
             self.0.set_workspace_limits(t, sb, bd);
         }
+        async fn drop_preview_lease(&self, t: TenantId, id: Uuid) {
+            self.0.drop_preview_lease(t, id);
+        }
     }
 
     #[tokio::test]
@@ -5833,6 +6163,22 @@ pub(crate) mod tests {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
+            tx.commit().await.unwrap();
+        }
+        async fn drop_preview_lease(&self, t: TenantId, id: Uuid) {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update app_deployments set run_lease_until = null where tenant_id = $1 and id = $2",
+            )
+            .bind(t.0)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
             tx.commit().await.unwrap();
         }
     }
@@ -7406,6 +7752,250 @@ pub(crate) mod tests {
         assert_eq!(got, want);
     }
 
+    /// Card PUBLISH-2 (second review): as many releases as there are live switches hold their
+    /// records at the same time, each under its switch. None of them reads its record as lost.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn every_release_under_a_live_switch_holds_its_record(pool: sqlx::PgPool) {
+        use crate::apps::deployments::runs::RunGuard;
+        use std::time::Duration;
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        let s = h.store.clone();
+        let (a, ua) = h.tenant().await;
+        let ca = ctx(a, ua);
+        let mut switches = Vec::new();
+        let mut guards = Vec::new();
+        for _ in 0..crate::apps::store::postgres::LIVE_SWITCH_CONNECTIONS {
+            let n = h.app_node(a, ua).await;
+            s.insert_app(&ca, app(n, &unique("busy-run")))
+                .await
+                .unwrap()
+                .unwrap();
+            switches.push(
+                s.lock_live_switch(a, n, Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let d = Uuid::now_v7();
+            s.begin_release_run(
+                &ca,
+                NewReleaseRun {
+                    trash_seq: 0,
+                    app_node_id: n,
+                    deployment_id: d,
+                    regrant_live: None,
+                    migrations: Vec::new(),
+                    targets: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+            let store: std::sync::Arc<dyn AppStore> = std::sync::Arc::new(s.clone());
+            guards.push(RunGuard::new(store, a, RunFence::of_release(d)));
+        }
+        // All at once, and each stays held (a restore) while the others ask.
+        let held = futures::future::join_all(guards.iter().map(|g| g.hold())).await;
+        let got: Vec<bool> = held.iter().map(Option::is_some).collect();
+        assert_eq!(got, vec![true; switches.len()]);
+        drop(held);
+        // And again, one hold after the other.
+        for g in &guards {
+            assert!(g.holds().await);
+        }
+    }
+
+    /// Card PUBLISH-2 (Kimi r9, 1): while a release holds its record (it restores a database), nobody
+    /// takes the record over, ends it or begins a newer release. After that they do.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_held_release_run_is_not_taken(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let n = h.app_node(a, ua).await;
+        let ca = ctx(a, ua);
+        s.insert_app(&ca, app(n, &unique("held-run")))
+            .await
+            .unwrap()
+            .unwrap();
+        let run = |d: Uuid| NewReleaseRun {
+            trash_seq: 0,
+            app_node_id: n,
+            deployment_id: d,
+            regrant_live: None,
+            migrations: Vec::new(),
+            targets: Default::default(),
+        };
+        let (d1, d2) = (Uuid::now_v7(), Uuid::now_v7());
+        s.begin_release_run(&ca, run(d1)).await.unwrap();
+        let mine = RunFence::of_release(d1);
+        let held = s.hold_release_run(a, mine).await.unwrap();
+        assert!(held.is_some());
+        let (disown, take, end, begin) = tokio::join!(
+            s.disown_release_runs(a, n, 1),
+            s.take_release_run(a, d1),
+            s.end_release_run(a, n, None),
+            s.begin_release_run(&ca, run(d2)),
+        );
+        assert!(disown.is_err() && take.is_err() && end.is_err() && begin.is_err());
+        let still = s.release_run(a, d1).await.unwrap().unwrap();
+        assert_eq!(still.fence(), mine);
+        assert!(s.release_run(a, d2).await.unwrap().is_none());
+        drop(held);
+        assert!(s.take_release_run(a, d1).await.unwrap().is_some());
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
+    }
+
+    /// Card PUBLISH-2 (Kimi r12, 1): the app goes to the trash while a release runs, and a server of the
+    /// release before runs the hook, which leaves the record. The release writes nothing more.
+    /// A trash of another app or from before the record changes nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_trash_ends_the_fence_of_a_release_that_runs(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let (n, other) = (h.app_node(a, ua).await, h.app_node(a, ua).await);
+        let ca = ctx(a, ua);
+        s.insert_app(&ca, app(n, &unique("trash-run")))
+            .await
+            .unwrap()
+            .unwrap();
+        // A trash as the nodes area writes it; it counts once the transaction commits.
+        let trash = async |node: NodeId| {
+            let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+                .await
+                .unwrap();
+            let entry = crate::journal::NewEntry {
+                node_id: Some(node),
+                revision: None,
+                event: crate::journal::EventType::NodeTrashed,
+                data: serde_json::json!({}),
+            };
+            let seq = crate::journal::postgres::append(&mut tx, &ca, entry)
+                .await
+                .unwrap()
+                .seq;
+            sqlx::query(
+                "insert into provider_deliveries \
+                 (tenant_id, delivery_id, provider, hook, node_id, seq, payload) \
+                 values ($1, $2, 'ruum.webapp', 'trashed', $3, $4, '{}')",
+            )
+            .bind(a)
+            .bind(Uuid::now_v7())
+            .bind(node)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            (tx, seq)
+        };
+        let d = Uuid::now_v7();
+        let (tx, seen) = trash(n).await;
+        tx.commit().await.unwrap();
+        // This one began before the record and commits after it (Kimi r13).
+        let (late, _) = trash(n).await;
+        s.begin_release_run(
+            &ca,
+            NewReleaseRun {
+                app_node_id: n,
+                deployment_id: d,
+                regrant_live: None,
+                migrations: Vec::new(),
+                targets: Default::default(),
+                trash_seq: seen,
+            },
+        )
+        .await
+        .unwrap();
+        let mine = RunFence::of_release(d);
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_some());
+        // What a publish asks before each migration (Kimi r15).
+        let store: std::sync::Arc<dyn AppStore> =
+            std::sync::Arc::new(PgAppStore::new(pool.clone()));
+        let guard = crate::apps::deployments::runs::RunGuard::new(store, a, mine);
+        assert!(guard.holds().await);
+        late.commit().await.unwrap();
+        assert!(!guard.holds().await);
+        assert!(s.hold_release_run(a, mine).await.unwrap().is_none());
+        // A trash of another app changes nothing.
+        let d2 = Uuid::now_v7();
+        let (tx, seen) = trash(n).await;
+        tx.commit().await.unwrap();
+        s.begin_release_run(
+            &ca,
+            NewReleaseRun {
+                app_node_id: n,
+                deployment_id: d2,
+                regrant_live: None,
+                migrations: Vec::new(),
+                targets: Default::default(),
+                trash_seq: seen,
+            },
+        )
+        .await
+        .unwrap();
+        trash(other).await.0.commit().await.unwrap();
+        let second = s.hold_release_run(a, RunFence::of_release(d2)).await;
+        assert!(second.unwrap().is_some());
+        // A write of the release that passed its check: a trash waits for its end, so the hook
+        // sees what it wrote (Kimi r14).
+        let begin = || crate::journal::postgres::begin_tenant(&pool, a);
+        let mut write = begin().await.unwrap();
+        let fence = Some(RunFence::of_release(d2));
+        super::super::postgres::hold_fence_and_app(&mut write, a, fence)
+            .await
+            .unwrap();
+        for written in [false, true] {
+            let mut tx = begin().await.unwrap();
+            sqlx::query("set local lock_timeout = '200ms'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let done = sqlx::query(
+                "update nodes set trashed_at = now(), trash_root = $2, \
+                 purge_after = now() + interval '30 days' where tenant_id = $1 and id = $2",
+            )
+            .bind(a)
+            .bind(n)
+            .execute(&mut *tx)
+            .await;
+            assert_eq!(done.is_ok(), written, "{done:?}");
+            drop(tx);
+            if !written {
+                write = {
+                    write.commit().await.unwrap();
+                    begin().await.unwrap()
+                };
+            }
+        }
+        drop(write);
+        let live = NewDeployment {
+            id: d,
+            ..deployment(n, Environment::Live, DeploymentState::Live)
+        };
+        let publish = Release {
+            kind: ReleaseKind::Publish,
+            expected_live: None,
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        let e = s.release_of_run(&ca, live, publish, Some(mine)).await;
+        assert_eq!(e.unwrap_err().http_status(), 409);
+        // The sweep still finds the record and ends it.
+        let taken = s.take_release_run(a, d).await.unwrap().unwrap();
+        assert!(s.end_release_run(a, n, Some(taken.fence())).await.unwrap());
+    }
+
     /// The Postgres store keeps every row in its tenant with row-level security off, so only
     /// the tenant filters of its statements hold (the mutation `apps-tenant-filter-postgres`
     /// drops one).
@@ -7416,6 +8006,7 @@ pub(crate) mod tests {
             "apps",
             "retired_app_slugs",
             "app_deployments",
+            "app_release_runs",
             "app_approvals",
             "app_purge_progress",
             "app_bindings",
@@ -7445,5 +8036,7 @@ pub(crate) mod tests {
         bindings_stay_in_their_tenant(&h).await;
         draft_branch_bindings_stay_in_their_tenant(&h).await;
         approvals_stay_in_their_tenant(&h).await;
+        previews_without_a_runner_end_once(&h).await;
+        release_runs_are_records_of_their_app(&h).await;
     }
 }

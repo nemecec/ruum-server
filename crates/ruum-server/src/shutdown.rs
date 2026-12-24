@@ -6,6 +6,10 @@
 //! during the grace time (`RUUM_SHUTDOWN_GRACE_SECONDS`, default 35: longer than the longest
 //! long poll, 30 seconds). Connections still open at the end of the grace time are closed when
 //! the process exits; clients retry against another replica.
+//!
+//! Work that goes on without its request (a publish, the stages of a preview; card PUBLISH-2)
+//! gets the same grace time ([`drain`]). What does not end in it is put right by the
+//! preview sweeper of another server.
 
 use std::future::Future;
 use std::time::Duration;
@@ -69,19 +73,21 @@ pub async fn signal() {
 pub enum Drained {
     /// The servers ended by themselves, without a stop.
     Ended,
-    /// After the stop, every open connection finished within the grace time.
+    /// After the stop, every open connection (and the work behind it) finished within the grace
+    /// time.
     Clean,
-    /// The grace time ran out with connections still open, or with writes that still run.
+    /// The grace time ran out with connections still open, or with work that still runs.
     TimedOut,
 }
 
 /// Runs `servers` (all listeners, each with a graceful shutdown on `stop`) until they end. Once
-/// `stop` resolves, waits at most `grace` for them to finish, and then for `writes`: the writes
-/// whose clients went away, which no connection shows (`ruum_api::auth::keyed_writes_done`, card
-/// IDEMP-1).
+/// `stop` resolves, waits at most `grace` for them to finish, and then for `work`: what no
+/// connection shows, the writes whose clients went away (`ruum_api::auth::keyed_writes_done`, card
+/// IDEMP-1), and after them the publishes and the stages of previews, which such a write can still
+/// start (card PUBLISH-2).
 pub async fn drain<S, W>(
     servers: S,
-    writes: W,
+    work: W,
     stop: Stop,
     grace: Duration,
 ) -> std::io::Result<Drained>
@@ -97,13 +103,13 @@ where
         }
         () = stop.stopped() => false,
     };
-    // Servers without a connection can end in the same moment as the stop, so the writes are
+    // Servers without a connection can end in the same moment as the stop, so the work is
     // waited for in both cases.
     let rest = async {
         if !ended {
             servers.await?;
         }
-        writes.await;
+        work.await;
         Ok::<(), std::io::Error>(())
     };
     match tokio::time::timeout(grace, rest).await {
@@ -212,6 +218,30 @@ mod tests {
             // The servers end at the stop itself, so `Ended` and `Clean` are both right.
             let in_time = r.unwrap() != Drained::TimedOut;
             assert_eq!(in_time, clean);
+            assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), clean);
+        }
+    }
+
+    /// The drain waits for work without a connection, and for at most the grace time.
+    #[tokio::test]
+    async fn work_without_a_connection_is_waited_for() {
+        for (work, want) in [(100, Drained::Clean), (30_000, Drained::TimedOut)] {
+            let (handle, stop) = stop_pair();
+            let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (stopped, seen) = (stop.clone().stopped(), ended.clone());
+            let servers = async move {
+                stopped.await;
+                Ok(())
+            };
+            let idle = async move {
+                tokio::time::sleep(Duration::from_millis(work)).await;
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            };
+            handle.stop();
+            let got = drain(servers, idle, stop, Duration::from_millis(500)).await;
+            let clean = want == Drained::Clean;
+            // The servers end at the stop itself, so `Ended` and `Clean` are both right.
+            assert_eq!(got.unwrap() != Drained::TimedOut, clean);
             assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), clean);
         }
     }

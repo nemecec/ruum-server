@@ -36,6 +36,8 @@ type AppState = {
   customDomainsEnabled: boolean
   /** Partner API keys (card B-3a); secrets are returned once and never kept here. */
   apiKeys: Schemas['AppApiKey'][]
+  /** The columns that the next publish makes or changes: it needs a class for each (card PUBLISH-2). */
+  newColumns: Schemas['AppApproval']['changes']['planned_columns']
   /** Agent publish approval requests (card W-3b / U-4c). */
   approvals: Schemas['AppApproval'][]
   /** Metric series for the last 24 hours (card O-2 / U-4c). */
@@ -238,6 +240,7 @@ function seed(): Map<string, AppState> {
     domains: [],
     customDomainsEnabled: true,
     apiKeys: [],
+    newColumns: [],
     approvals: [],
     metrics: [
       {
@@ -396,6 +399,11 @@ export function addMockAppApproval(
       bindings_removed: [],
       roles_added: [],
       roles_removed: [],
+      roles_changed: [],
+      runtime: null,
+      source: null,
+      egress: null,
+      jobs_changed: [],
       secrets_missing: [],
       migrations: [],
       planned_columns: [],
@@ -630,6 +638,7 @@ export const appHandlers: HttpHandler[] = [
         domains: [],
         customDomainsEnabled: true,
         apiKeys: [],
+        newColumns: [],
         approvals: [],
         metrics: [],
         traces: new Map(),
@@ -765,13 +774,19 @@ export const appHandlers: HttpHandler[] = [
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
     return d
   }),
-  route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, tenant }) => {
+  route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, body, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
     if (d.id === s.liveId) return d
     const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
     if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')
+    const { classes } = (body ?? {}) as Schemas['PublishAppDeploymentRequest']
+    if (classes && classes.length < s.newColumns.length) {
+      throw new Fail(409, 'conflict', 'this publish makes or changes table columns; choose who may see each of them', 'classes_needed', {
+        planned_columns: s.newColumns,
+      })
+    }
     const first = s.liveId === null
     const live = goLive(node, s, d)
     record('app.deployed', node.id, tenant)

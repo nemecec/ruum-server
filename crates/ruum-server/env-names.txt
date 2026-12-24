@@ -80,6 +80,9 @@ RUUM_DAV_SPOOL_DIR optional
 # sign-in redirect to app origins and the certificates of app hosts (tls-ask). The same value as
 # the gateway's RUUM_APPS_DOMAIN. Default ruumapps.net (production).
 RUUM_APPS_DOMAIN optional
+# `true`: the sweeper also ends the previews that the release before PUBLISH-2 left in running, and
+# their stored files go. Off by default: it only counts them. The owner decides.
+RUUM_APPS_END_OLD_PREVIEWS optional
 # Custom domains (card W-5; ruum-core apps::domains): server switch (default off), CNAME edge
 # target, extra forbidden domains, and optional DNS resolver server list.
 RUUM_APPS_CUSTOM_DOMAINS optional

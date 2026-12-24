@@ -725,7 +725,7 @@ async fn a_lost_image_does_not_use_an_agents_approval() {
             first.id,
             PublishDeployment {
                 approval_id: Some(id),
-                force: false,
+                ..Default::default()
             },
             URL,
         )

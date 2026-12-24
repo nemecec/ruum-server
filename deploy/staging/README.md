@@ -790,7 +790,7 @@ fails when one changes without this table (run it at every pool or replica chang
 | Role | Who | Pods | Main pool per pod | Side pools per pod | Worst case | Role limit |
 |---|---|---|---|---|---|---|
 | `ruum_gateway` | ruum-gateway | 3 | 8 | 5 | 39 | 40 |
-| `ruum_app` | ruum-server | 3 | 10 | 28 | 114 | none |
+| `ruum_app` | ruum-server | 3 | 10 | 32 | 126 | none |
 | `ruum` | the migration Job | 1 | 2 | 0 | 2 | none |
 | `zitadel` | Zitadel | 2 | 10 | 0 | 20 | none |
 | `spicedb` | SpiceDB | 2 | 30 | 0 | 60 | none |
@@ -801,9 +801,10 @@ fails when one changes without this table (run it at every pool or replica chang
   re-check of run 39, so the visit map never takes the report state's connections). The role's
   `connectionLimit` 40 covers two replicas and a surge pod.
 - `ruum_app`: the core pool (`RUUM_DB_MAX_CONNECTIONS`, 10 by default; the chart does not set it)
-  and four lazy side pools of the core: the plan-limit holds (8, `LIMIT_LOCK_CONNECTIONS`), the
-  error-group admission (8, `ADMISSION_CONNECTIONS`), the site locks (8, `SITE_LOCK_CONNECTIONS`)
-  and the live switch (4, `LIVE_SWITCH_CONNECTIONS`).
+  and five lazy side pools of the core: the plan-limit holds (8, `LIMIT_LOCK_CONNECTIONS`), the
+  error-group admission (8, `ADMISSION_CONNECTIONS`), the site locks (8, `SITE_LOCK_CONNECTIONS`),
+  the live switch (4, `LIVE_SWITCH_CONNECTIONS`) and the held release records (4,
+  `RUN_HOLD_CONNECTIONS`, card PUBLISH-2: as many as live switches, never fewer).
 - `ruum`: the migration Job of a release (`RUUM_DB_MAX_CONNECTIONS` 2, `migrate-job.yaml`).
 - `zitadel`: `MaxOpenConns` 10, Zitadel's default (v4.19.5, `ZITADEL_DATABASE_POSTGRES_MAXOPENCONNS`
   is not set); one replica.
@@ -812,7 +813,7 @@ fails when one changes without this table (run it at every pool or replica chang
 
 **Steady state** (no rollout, every main pool full): 2 x 13 + 2 x 10 + 10 + 30 = 86 of 97. A
 release of the ruum chart with every main pool full: 3 x 13 + 3 x 10 + 2 + 10 + 30 = 111, and the
-server's side pools can add up to 3 x 28 = 84 more. So the worst case does not fit: the budget
+server's side pools can add up to 3 x 32 = 96 more. So the worst case does not fit: the budget
 counts on lazy pools and a short rollout. Only the gateway's role has a limit. When the cluster
 is out of connections, a new connection of any role fails ("too many clients"), Zitadel and
 SpiceDB included. Backlog row (ops owner): limit `ruum_app` and pin SpiceDB's pools, or raise

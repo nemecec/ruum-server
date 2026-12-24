@@ -28,7 +28,7 @@ pub(crate) mod conformance;
 
 use super::settings::AppSettings;
 use crate::actor::{Actor, Context};
-use crate::error::{Error, Result};
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, VersionId};
 use crate::journal::ChangeInfo;
 use crate::paging::{Cursor, Page, PageRequest};
@@ -609,7 +609,7 @@ pub struct NewApproval {
     /// `AppApproval.changes` (names only).
     pub changes: Value,
     pub bound_archive_hash: [u8; 32],
-    /// BLAKE3 of the canonical JSON of the parsed manifest.
+    /// BLAKE3 of a version and the canonical JSON of the parsed manifest ([`crate::apps::approvals`]).
     pub bound_manifest_hash: [u8; 32],
     /// The binding targets resolved at preview time (none until card B-1).
     pub bound_bindings: Value,
@@ -643,6 +643,11 @@ pub struct ApprovalRow {
     /// The column classes the decider confirmed (`DecideAppApprovalRequest.classes`), stored
     /// for the migrations of the publish (card W-3a-m).
     pub classes: Value,
+    /// The last trash of the app when the person decided (its journal entry, 0: none;
+    /// [`crate::providers::store::TypedNodeStore::last_trash`]). A later one ends the approval (card
+    /// PUBLISH-2). A decision that a server of the release before wrote has none and reads as 0: it
+    /// ends for an app that ever was in the trash, and the agent asks again.
+    pub trash_seq: i64,
     pub created_at: OffsetDateTime,
 }
 
@@ -666,6 +671,8 @@ pub struct ApprovalDecision {
     pub telemetry_fields: Value,
     /// Stored on the row (approve only).
     pub classes: Value,
+    /// See [`ApprovalRow::trash_seq`]. Read before the decision reads anything of the app.
+    pub trash_seq: i64,
     /// The `data` of `app.approval_decided`.
     pub event: Value,
 }
@@ -676,6 +683,115 @@ pub struct ExpiredPreview {
     pub tenant_id: TenantId,
     pub app_node_id: NodeId,
     pub id: Uuid,
+}
+
+/// A preview whose stages have no runner any more ([`AppStore::stale_previews`]), with its
+/// stages as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StalePreview {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub id: Uuid,
+    pub stages: Value,
+}
+
+/// A publish or a rollback that is changing the live side of an app, or that a stopped server
+/// left half way (card PUBLISH-2, `app_release_runs`; [`AppStore::begin_release_run`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRun {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    /// The new live deployment. It has a row only once the release committed.
+    pub deployment_id: Uuid,
+    /// Who published.
+    pub actor: Actor,
+    /// The version that was live with all its grants when the release began.
+    pub regrant_live: Option<Uuid>,
+    /// The migrations that the release was about to run on live databases.
+    pub migrations: Vec<RunMigration>,
+    /// The targets of the live bindings, as the release found them.
+    pub targets: RunTargets,
+    /// Who may act for this record now: the release itself (its deployment ID), or the sweep that
+    /// took it over ([`AppStore::take_release_run`]).
+    pub owner: Uuid,
+    /// The last trash of the app when the release was asked for
+    /// ([`crate::providers::store::TypedNodeStore::last_trash`]). A later one ends the fence: after
+    /// a restore a person publishes again.
+    pub trash_seq: i64,
+    pub started_at: OffsetDateTime,
+}
+
+impl ReleaseRun {
+    pub fn fence(&self) -> RunFence {
+        RunFence {
+            deployment: self.deployment_id,
+            owner: self.owner,
+        }
+    }
+}
+
+/// The right to change the live side for a [`ReleaseRun`]. A write with a fence happens only while
+/// the record is there and has this owner, checked in the transaction of the write: so a release
+/// that lost its live switch without a sign (the lock's connection broke) writes nothing after a
+/// sweep took its record over or the trash ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunFence {
+    pub deployment: Uuid,
+    pub owner: Uuid,
+}
+
+impl RunFence {
+    /// The fence of the release `deployment` itself.
+    pub fn of_release(deployment: Uuid) -> Self {
+        Self {
+            deployment,
+            owner: deployment,
+        }
+    }
+}
+
+/// How long a write of a release record waits for one that is held
+/// ([`AppStore::hold_release_run`]).
+pub const RUN_HELD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The error of a write whose [`RunFence`] does not hold any more; nothing was written.
+pub fn release_run_lost() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this publish was stopped: another server took it over, or the app went to the trash",
+        )
+        .with_hint("read the app again and repeat the publish"),
+    )
+}
+
+/// The target node of each live binding, by the binding's name. The repair of a cut release grants
+/// on these nodes only: a path of the manifest could name another node by now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTargets {
+    /// Of the version that the release makes live.
+    pub release: std::collections::BTreeMap<String, NodeId>,
+    /// Of the version that was live before ([`ReleaseRun::regrant_live`]).
+    pub live: std::collections::BTreeMap<String, NodeId>,
+}
+
+/// A migration of a [`ReleaseRun`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMigration {
+    pub database_id: NodeId,
+    pub name: String,
+}
+
+/// What [`AppStore::begin_release_run`] records; the actor is the caller's.
+#[derive(Clone, Debug)]
+pub struct NewReleaseRun {
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub regrant_live: Option<Uuid>,
+    pub migrations: Vec<RunMigration>,
+    pub targets: RunTargets,
+    /// See [`ReleaseRun::trash_seq`].
+    pub trash_seq: i64,
 }
 
 /// A deployment as the garbage collection of static sites sees it
@@ -1028,6 +1144,14 @@ pub fn binding_revoked_data(b: &BindingRow, reason: RevokeReason) -> Value {
         "reason": reason.as_str(),
     })
 }
+
+/// The `reason` of `app.deployment_failed` for a preview whose server stopped
+/// ([`AppStore::interrupt_preview`]).
+pub const INTERRUPTED: &str = "interrupted";
+
+/// How long a running preview's lease holds without a renewal (card PUBLISH-2). A preview that
+/// starts to run gets it with its row. Provisional (PUB2-D1).
+pub const PREVIEW_LEASE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The encoding of a release version (decision 0006-2).
 pub const RELEASE_ENCODING: &str = "app_release_v1";
@@ -1773,7 +1897,8 @@ pub trait AppStore: Send + Sync {
     ) -> Result<DeploymentState>;
 
     /// A deployment whose stage `stage` failed: state `failed`, its stages and check result, and
-    /// `app.deployment_failed` (reason a snake_case code), in one unit.
+    /// `app.deployment_failed` (reason a snake_case code), in one unit. `not_found` when the
+    /// deployment does not run any more: a late run never changes a deployment that ended.
     async fn fail_deployment(
         &self,
         ctx: &Context,
@@ -1788,7 +1913,18 @@ pub trait AppStore: Send + Sync {
     /// ([`release_version`]), makes it the app's live deployment, supersedes the old live one,
     /// fixes the slug and writes [`release_entries`]. `409 conflict` (nothing written) when the
     /// live deployment is not `r.expected_live` any more.
-    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released>;
+    async fn release(&self, ctx: &Context, d: NewDeployment, r: Release) -> Result<Released> {
+        self.release_of_run(ctx, d, r, None).await
+    }
+
+    /// [`Self::release`] while `fence` holds, else [`release_run_lost`] and nothing written.
+    async fn release_of_run(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+    ) -> Result<Released>;
 
     /// Takes the live-switch lock of `app` across processes and holds it until the guard
     /// drops (Kimi W-2s run 10b, 1): the service runs the live-release hooks, the release and
@@ -1891,6 +2027,100 @@ pub trait AppStore: Send + Sync {
     async fn expire_previews(&self, now: OffsetDateTime, limit: u32)
     -> Result<Vec<ExpiredPreview>>;
 
+    /// The server that runs the stages of a preview says that it still does: its lease runs
+    /// for `lease` from now (card PUBLISH-2). False when the preview does not run any more.
+    async fn renew_preview_run(
+        &self,
+        tenant: TenantId,
+        id: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// The previews of every tenant whose stages have no runner any more, at most `limit`: they
+    /// are `pending` or `running`, and their lease ran out or they are past their `expires_at`.
+    /// A preview without a lease (a server of the release before leases made it) counts only
+    /// with `unleased`, when it is older than that. A platform job (the sweeper), not a tenant
+    /// call.
+    async fn stale_previews(
+        &self,
+        unleased: Option<std::time::Duration>,
+        limit: u32,
+    ) -> Result<Vec<StalePreview>>;
+
+    /// [`Self::fail_deployment`] of a preview that is still stale ([`Self::stale_previews`] with
+    /// the same `unleased`), checked in the write itself. False, and nothing written, when it
+    /// is not: its runner renewed the lease, or it ended.
+    async fn interrupt_preview(
+        &self,
+        ctx: &Context,
+        id: Uuid,
+        stages: &Value,
+        stage: &str,
+        unleased: Option<std::time::Duration>,
+    ) -> Result<bool>;
+
+    /// How many `pending` or `running` previews of every tenant have no lease and are older than
+    /// `unleased` ([`Self::stale_previews`]). A platform job (the sweeper), not a tenant call.
+    async fn count_unleased_previews(&self, unleased: std::time::Duration) -> Result<u64>;
+
+    /// Records that a release (the actor of `ctx`) begins to change the live side of its app
+    /// (card PUBLISH-2). The caller holds the live switch. The older records of the app stay, but
+    /// each gets another owner: a release that lost its switch and still runs writes nothing over
+    /// this one.
+    async fn begin_release_run(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
+
+    /// Asks the sweep to put the live side of an app right, for a release that lost its record: a
+    /// record that nobody owns yet. When `run.deployment_id` has a record, that one stays as it is
+    /// and only gets a new owner: a sweep that repairs now cannot end it, and one more follows.
+    async fn request_release_repair(&self, ctx: &Context, run: NewReleaseRun) -> Result<()>;
+
+    /// Takes the record of `deployment` over: from now on only the fence of the returned record
+    /// holds, so the release that made it, if it still runs, writes nothing more. The caller holds
+    /// the live switch. `None` when the record ended.
+    async fn take_release_run(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<ReleaseRun>>;
+
+    /// Holds the record of `run` until the guard drops, for a step that must not go on after
+    /// another server took the record over (the restore of a live database): taking it,
+    /// ending it and beginning a newer release wait, and fail after [`RUN_HELD_WAIT`]. `None`
+    /// when the fence does not hold. The in-memory store lives in one process, where nothing takes a
+    /// record from a release that runs; it only checks the fence.
+    async fn hold_release_run(
+        &self,
+        tenant: TenantId,
+        run: RunFence,
+    ) -> Result<Option<LiveSwitchLock>>;
+
+    /// Gives every record of `app` from before the trash `trash_seq` another owner, and waits for one
+    /// that is held ([`Self::hold_release_run`]): after this no such release writes or restores
+    /// anything. The records stay for the sweeper. For the trash hook, under the live switch.
+    async fn disown_release_runs(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        trash_seq: i64,
+    ) -> Result<()>;
+
+    /// Ends the record of `run`, if that owner still has it; with `None` every record of `app`. True
+    /// when it ended one.
+    async fn end_release_run(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        run: Option<RunFence>,
+    ) -> Result<bool>;
+
+    /// The record of `deployment`, if it is still there.
+    async fn release_run(&self, tenant: TenantId, deployment: Uuid) -> Result<Option<ReleaseRun>>;
+
+    /// The records of every tenant, at most `limit`: releases that run now and the ones a stopped
+    /// server left. The one that was made or taken over the longest ago comes first, so records
+    /// that cannot be repaired never keep the others out. A platform job (the sweeper), not a tenant call.
+    async fn release_runs(&self, limit: u32) -> Result<Vec<ReleaseRun>>;
+
     /// Every deployment of the tenant, with whether its static site is still reachable (see
     /// [`StaticDeployment::reachable`]). For the garbage collection of static sites (backlog
     /// W2S-1). No permission check.
@@ -1971,6 +2201,17 @@ pub trait AppStore: Send + Sync {
         ctx: &Context,
         authz: &dyn crate::authz::Authz,
         rows: Vec<NewBinding>,
+    ) -> Result<Vec<BindingRow>> {
+        self.grant_bindings_of_run(ctx, authz, rows, None).await
+    }
+
+    /// [`Self::grant_bindings`] while `fence` holds, else [`release_run_lost`].
+    async fn grant_bindings_of_run(
+        &self,
+        ctx: &Context,
+        authz: &dyn crate::authz::Authz,
+        rows: Vec<NewBinding>,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>>;
 
     /// Ends the rows of `ids` that are still active: `revoked_at`, `revoke_reason`, an
@@ -1983,6 +2224,19 @@ pub trait AppStore: Send + Sync {
         authz: &dyn crate::authz::Authz,
         ids: &[Uuid],
         reason: RevokeReason,
+    ) -> Result<Vec<BindingRow>> {
+        self.revoke_bindings_of_run(ctx, authz, ids, reason, None)
+            .await
+    }
+
+    /// [`Self::revoke_bindings`] while `fence` holds, else [`release_run_lost`].
+    async fn revoke_bindings_of_run(
+        &self,
+        ctx: &Context,
+        authz: &dyn crate::authz::Authz,
+        ids: &[Uuid],
+        reason: RevokeReason,
+        fence: Option<RunFence>,
     ) -> Result<Vec<BindingRow>>;
 
     /// The binding rows of the tenant that match `q`, oldest first, at most `q.limit`.

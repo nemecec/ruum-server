@@ -20,7 +20,8 @@ function list(items: string[]): string {
   return currentIntl().formatList(items, { type: 'unit' })
 }
 
-function changeText(c: Change): string {
+/** One change in words. */
+export function changeText(c: Change): string {
   switch (c.kind) {
     case 'access.new':
       return t('apps.changes.access.new', { target: c.target, access: t(c.edit ? 'apps.changes.access.edit' : 'apps.changes.access.read') })
@@ -54,6 +55,18 @@ function changeText(c: Change): string {
       return t('apps.changes.secret.removed', { name: c.name })
     case 'runtime':
       return t('apps.changes.runtime', { from: c.from, to: c.to })
+    case 'egress.only':
+      return t('apps.changes.egress.only', { hosts: list(c.hosts) })
+    case 'egress.any':
+      return t('apps.changes.egress.any')
+    case 'egress.none':
+      return t('apps.changes.egress.none')
+    case 'job.new':
+      return t('apps.changes.job.new', { job: c.job, path: c.path, schedule: c.schedule, seconds: c.seconds })
+    case 'job.changed':
+      return t('apps.changes.job.changed', { job: c.job, path: c.path, schedule: c.schedule, seconds: c.seconds })
+    case 'job.removed':
+      return t('apps.changes.job.removed', { job: c.job })
   }
 }
 

@@ -6,8 +6,8 @@
 //!
 //! An agent's publish of a ready preview, or of an older live deployment (a rollback), answers
 //! `202` with a pending request ([`super::deployments`]). The row of `app_approvals` is bound to
-//! the deployment's archive hash, the hash of its parsed manifest (BLAKE3 of the canonical
-//! JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
+//! the deployment's archive hash, the hash of its parsed manifest (BLAKE3 of [`BOUND_VERSION`] and the
+//! canonical JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
 //! changes against the live deployment ([`AppService::requested`]). A second publish call of
 //! the same agent (and the same user it acts for) for the same deployment, while its request is
 //! pending and all of that still matches, returns that request; no second row is made. An app
@@ -43,7 +43,8 @@
 //! 1. the deployment can go live (a ready preview, or an older live deployment);
 //! 2. the approval is of this app in the tenant, of exactly this deployment, requested by the
 //!    same agent acting for the same user (provisional W3B-D2: any API key of that agent),
-//!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]);
+//!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]),
+//!    and the app did not go to the trash since the decision ([`ApprovalRow::trash_seq`]);
 //! 3. what the request computes now is what the approval is bound to: the archive hash, the
 //!    manifest hash, the binding targets and `changes` ([`check_bound`]);
 //! 4. the store takes the approval (`used`, with `used_at`) in one statement that checks 2
@@ -172,6 +173,7 @@ pub(crate) fn decided(
     a.decided_by = Some(user.0);
     a.decided_at = Some(at);
     a.comment = d.comment.clone();
+    a.trash_seq = d.trash_seq;
     a
 }
 
@@ -282,6 +284,21 @@ pub struct Requested {
     pub manifest_hash: [u8; 32],
 }
 
+/// The version of what an approval is bound to, in its manifest hash. Give it a new number with every
+/// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
+/// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
+/// it by the old rules (Kimi r23). The agent asks again.
+const BOUND_VERSION: &[u8] = b"ruum approval 2\n";
+
+/// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
+/// canonical JSON.
+fn manifest_hash(manifest: &Value) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(BOUND_VERSION);
+    h.update(&super::deployments::canonical(manifest));
+    *h.finalize().as_bytes()
+}
+
 /// The parts of `changes` that say what the publish does. The counts of unconfirmed fields are
 /// left out: they change when telemetry comes in, not when the publish changes.
 const CHANGE_KEYS: &[&str] = &[
@@ -289,6 +306,15 @@ const CHANGE_KEYS: &[&str] = &[
     "bindings_removed",
     "roles_added",
     "roles_removed",
+    // The powers of roles, the runtime and the source (card PUBLISH-2, WEB-1). A request of a
+    // server before these keys has none of them, so it is stale: the person did not see them.
+    "roles_changed",
+    "runtime",
+    "source",
+    // What the server may reach and the scheduled jobs (Kimi, third review, 1): the live version can
+    // lose a job or an address between the decision and the use. As above for an older request.
+    "egress",
+    "jobs_changed",
     "secrets_missing",
     "migrations",
     "planned_columns",
@@ -300,6 +326,100 @@ const CHANGE_KEYS: &[&str] = &[
 
 fn same_changes(a: &Value, b: &Value) -> bool {
     CHANGE_KEYS.iter().all(|k| a.get(k) == b.get(k))
+}
+
+/// The roles whose powers the publish changes, by name: `default` (everybody with `view` and no
+/// other role gets it) and `grants_roles` (its holders give and take away app roles), before and
+/// after. A new role is here when it comes with a power; a removed one is in `roles_removed`.
+fn roles_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let powers = |m: Option<&Value>, role: &str| {
+        let spec = m.and_then(|m| m.get("roles")).and_then(|r| r.get(role));
+        let on = |k: &str| spec.and_then(|s| s.get(k)).and_then(Value::as_bool) == Some(true);
+        (on("default"), on("grants_roles"))
+    };
+    new.get("roles")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|roles| roles.keys())
+        .filter_map(|role| {
+            let (was, now) = (powers(live, role), powers(Some(new), role));
+            (was != now).then(|| {
+                json!({
+                    "role": role,
+                    "default": { "from": was.0, "to": now.0 },
+                    "grants_roles": { "from": was.1, "to": now.1 },
+                })
+            })
+        })
+        .collect()
+}
+
+/// Where the server of a manifest may connect: `{any: true, hosts: []}` without `egress.allow`, else
+/// `any: false` and the hosts, sorted. `null` for a site without a server, or without a version.
+fn egress_of(manifest: Option<&Value>) -> Value {
+    let Some(m) = manifest.filter(|m| super::deployments::node22::is_server(m)) else {
+        return Value::Null;
+    };
+    let allow = m
+        .get("egress")
+        .and_then(|e| e.get("allow"))
+        .and_then(Value::as_array);
+    let hosts: std::collections::BTreeSet<&str> = allow
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    json!({ "any": allow.is_none(), "hosts": hosts })
+}
+
+/// `{from, to}` ([`egress_of`]; `from` is `null` at a first publish and after a site without a
+/// server) when the publish changes where the app's server may connect, else `null`; also for a
+/// version without a server.
+fn egress_changed(new: &Value, live: Option<&Value>) -> Value {
+    let (from, to) = (egress_of(live), egress_of(Some(new)));
+    if to.is_null() || from == to {
+        return Value::Null;
+    }
+    json!({ "from": from, "to": to })
+}
+
+/// The scheduled jobs that the publish adds, changes or ends, by name, before and after (`null`:
+/// not there), with the time limit that a run gets.
+fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let jobs = |m: Option<&Value>| -> BTreeMap<String, Value> {
+        m.and_then(|m| m.get("jobs"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, j)| {
+                let limit = j
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(super::jobs::DEFAULT_TIMEOUT.as_secs());
+                let job = json!({
+                    "schedule": j.get("schedule"),
+                    "path": j.get("path"),
+                    "timeout_seconds": limit,
+                });
+                (name.clone(), job)
+            })
+            .collect()
+    };
+    let (was, now) = (jobs(live), jobs(Some(new)));
+    let names: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| was.get(*n) != now.get(*n))
+        .map(|n| json!({ "job": n, "from": was.get(n), "to": now.get(n) }))
+        .collect()
+}
+
+/// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
+fn changed_pair(from: Option<&Value>, to: Option<&Value>) -> Value {
+    match (from, to) {
+        (Some(a), Some(b)) if a != b => json!({ "from": a, "to": b }),
+        _ => Value::Null,
+    }
 }
 
 /// Step 2 of the use (module docs): the approval of `actor`'s publish of `deployment` at `at`.
@@ -453,7 +573,8 @@ pub struct ApprovedMigration {
 /// What an approved publish hands over to card W-3a-m ([`AppService::approved_migrations`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedMigrations {
-    pub approval_id: Uuid,
+    /// `None` for the classes a person confirms with their own publish (card PUBLISH-2).
+    pub approval_id: Option<Uuid>,
     /// The person who decided: the classes are confirmed as theirs, and the migrations run as
     /// covered by their decision.
     pub decided_by: UserId,
@@ -498,20 +619,81 @@ fn column_key(db: Uuid, schema: &str, table: &str, column: &str) -> (Uuid, Strin
     (db, schema.into(), table.into(), column.into())
 }
 
-/// The planned columns of `changes` by key.
-fn planned_keys(changes: &Value) -> Vec<(Uuid, String, String, String)> {
+/// The planned columns of `changes`.
+fn planned_items(changes: &Value) -> &[Value] {
     changes
         .get("planned_columns")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
-        .iter()
-        .filter_map(|c| {
-            let s = |k: &str| c.get(k).and_then(Value::as_str);
-            let db = s("database_id")?.parse::<Uuid>().ok()?;
-            Some(column_key(db, s("schema")?, s("table")?, s("column")?))
-        })
-        .collect()
+}
+
+/// The key of a planned column as an approval lists it.
+fn planned_key(c: &Value) -> Option<(Uuid, String, String, String)> {
+    let s = |k: &str| c.get(k).and_then(Value::as_str);
+    let db = s("database_id")?.parse::<Uuid>().ok()?;
+    Some(column_key(db, s("schema")?, s("table")?, s("column")?))
+}
+
+/// `422` unless each class names another one of the `planned` columns.
+fn check_classes(planned: &[Value], classes: &[ClassItem]) -> Result<()> {
+    let keys: Vec<_> = planned.iter().filter_map(planned_key).collect();
+    let mut seen = Vec::with_capacity(classes.len());
+    for (i, c) in classes.iter().enumerate() {
+        let key = column_key(c.database_id, &c.schema, &c.table, &c.column);
+        if !keys.contains(&key) {
+            return Err(invalid(
+                "a class names a column that the publish does not plan",
+                &format!("/classes/{i}"),
+            ));
+        }
+        if seen.contains(&key) {
+            return Err(invalid("a column is named twice", &format!("/classes/{i}")));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// The classes that the person `user` confirms with their own publish of `planned` columns
+/// (card PUBLISH-2, DATABASES-1). Every planned column needs one: else `409 conflict`, hint
+/// `classes_needed`, with the columns in `details.planned_columns`, and nothing runs.
+pub(super) fn confirmed_by_publisher(
+    user: UserId,
+    planned: &[Value],
+    classes: &[ClassItem],
+) -> Result<ApprovedMigrations> {
+    if classes.len() > DECISION_ITEMS_MAX {
+        return Err(invalid("at most 2000 classes", "/classes"));
+    }
+    check_classes(planned, classes)?;
+    // Every class names another planned column, so equal counts cover them all.
+    if classes.len() < planned.len() {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "this publish makes or changes table columns; choose who may see each of them",
+            )
+            .with_hint("classes_needed")
+            .with_details(json!({ "planned_columns": planned })),
+        ));
+    }
+    let mut out: BTreeMap<Uuid, (usize, ApprovedDatabase)> = BTreeMap::new();
+    for c in classes {
+        database_entry(&mut out, c.database_id)
+            .classes
+            .push(DecidedClass {
+                schema: c.schema.clone(),
+                table: c.table.clone(),
+                column: c.column.clone(),
+                class: c.class,
+            });
+    }
+    Ok(ApprovedMigrations {
+        approval_id: None,
+        decided_by: user,
+        databases: out.into_values().map(|(_, d)| d).collect(),
+    })
 }
 
 /// A rewrite of a `confirmAppTelemetryFields` refusal: its pointers name `/fields`, the
@@ -623,6 +805,8 @@ pub(crate) struct ApprovedRelease<'a> {
     pub id: Uuid,
     pub bound_bindings: &'a Value,
     pub migrations: Option<&'a ApprovedMigrations>,
+    /// [`ApprovalRow::trash_seq`]: a later trash ends the approval too (card PUBLISH-2).
+    pub trash_seq: i64,
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -690,15 +874,24 @@ impl AppService {
     ) -> Result<Requested> {
         let tenant = ctx.tenant;
         let manifest = dep.manifest.clone().unwrap_or(Value::Null);
-        let live_manifest = match app.live_deployment_id {
-            Some(live) => self
-                .deps
-                .store
-                .get_deployment(tenant, app.node_id, live)
-                .await?
-                .and_then(|d| d.manifest),
+        let live = match app.live_deployment_id {
+            Some(live) => {
+                self.deps
+                    .store
+                    .get_deployment(tenant, app.node_id, live)
+                    .await?
+            }
             None => None,
         };
+        // The folder the code comes from (a file upload is a new node each time and says nothing).
+        let folder = |d: &DeploymentRow| {
+            d.source
+                .node_id
+                .filter(|_| d.source.kind == "folder")
+                .map(|n| json!(n))
+        };
+        let live_source = live.as_ref().and_then(folder);
+        let live_manifest = live.and_then(|d| d.manifest);
         let roles = |m: Option<&Value>| -> Vec<String> {
             m.and_then(|m| m.get("roles"))
                 .and_then(Value::as_object)
@@ -779,6 +972,14 @@ impl AppService {
             "bindings_removed": bindings_removed,
             "roles_added": new_roles.iter().filter(|r| !old_roles.contains(r)).collect::<Vec<_>>(),
             "roles_removed": old_roles.iter().filter(|r| !new_roles.contains(r)).collect::<Vec<_>>(),
+            "roles_changed": roles_changed(&manifest, live_manifest.as_ref()),
+            "runtime": changed_pair(
+                live_manifest.as_ref().and_then(|m| m.get("runtime")),
+                manifest.get("runtime"),
+            ),
+            "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
+            "egress": egress_changed(&manifest, live_manifest.as_ref()),
+            "jobs_changed": jobs_changed(&manifest, live_manifest.as_ref()),
             "secrets_missing": [],
             "migrations": migrations_json,
             "planned_columns": planned_columns_json,
@@ -792,12 +993,13 @@ impl AppService {
         Ok(Requested {
             changes,
             bound_bindings,
-            manifest_hash: *blake3::hash(&super::deployments::canonical(&manifest)).as_bytes(),
+            manifest_hash: manifest_hash(&manifest),
         })
     }
 
     /// The publish of `dep` by the agent of `ctx` with the approval `id` (steps 1 to 5 of the
-    /// module docs). `app` is the app row the publish read first.
+    /// module docs). `app` is the app row the publish read first, `seen` the last trash of the app
+    /// before that ([`Self::go_live`]).
     pub(crate) async fn publish_approved(
         &self,
         ctx: &Context,
@@ -805,6 +1007,7 @@ impl AppService {
         dep: &DeploymentRow,
         id: Uuid,
         force: bool,
+        seen: i64,
     ) -> Result<super::store::Released> {
         let kind = release_kind(dep)?;
         let a = self
@@ -814,6 +1017,10 @@ impl AppService {
             .await?
             .ok_or_else(unusable)?;
         check_use(&a, &ctx.actor, dep.id, crate::now())?;
+        // A restore gives no access back, and neither does a decision from before the trash.
+        // The journal says what came first, not the clocks of two machines.
+        self.refuse_trashed(ctx.tenant, app.node_id, a.trash_seq)
+            .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;
@@ -852,8 +1059,11 @@ impl AppService {
                 id: taken.id,
                 bound_bindings: &taken.bound_bindings,
                 migrations: approved_migs.as_ref(),
+                trash_seq: taken.trash_seq,
             }),
             force,
+            None,
+            seen,
         )
         .await
     }
@@ -974,7 +1184,12 @@ impl AppService {
     ) -> Result<Written<Value>> {
         let user = crate::actor::require_user_actor(ctx)?;
         let d = &self.deps;
+        // Before anything is read: a trash after this ends the decision, also one that commits
+        // while the person decides.
+        let trash_seq = d.typed.last_trash(ctx.tenant, app).await?;
         let node = self.app_node(ctx, app).await?;
+        #[cfg(test)]
+        super::bindings::database::Pause::hold(&self.pause_after_entry).await;
         let a = d
             .store
             .get_approval(ctx.tenant, app, id)
@@ -1026,21 +1241,7 @@ impl AppService {
         authz::require(&*d.authz, &*d.nodes, ctx, app, Role::Edit).await?;
         // The classes against the request's planned columns, only for a caller who may decide
         // (no oracle of planned columns for others; Kimi W-3b, 4).
-        let planned = planned_keys(&a.changes);
-        let mut seen = Vec::with_capacity(classes.len());
-        for (i, c) in classes.iter().enumerate() {
-            let key = column_key(c.database_id, &c.schema, &c.table, &c.column);
-            if !planned.contains(&key) {
-                return Err(invalid(
-                    "a class names a column that the publish does not plan",
-                    &format!("/classes/{i}"),
-                ));
-            }
-            if seen.contains(&key) {
-                return Err(invalid("a column is named twice", &format!("/classes/{i}")));
-            }
-            seen.push(key);
-        }
+        check_classes(planned_items(&a.changes), &classes)?;
         if approve {
             let mut databases = listed_databases(&a.changes)?;
             for c in &classes {
@@ -1126,6 +1327,7 @@ impl AppService {
             comment: req.comment,
             telemetry_fields: json_of(&telemetry)?,
             classes: json_of(&classes)?,
+            trash_seq,
             event,
         };
         let w = d
@@ -1208,7 +1410,7 @@ impl AppService {
             .map(UserId)
             .ok_or_else(|| Error::Internal(format!("approval {} has no decided_by", a.id)))?;
         Ok(ApprovedMigrations {
-            approval_id: a.id,
+            approval_id: Some(a.id),
             decided_by,
             databases: list.into_iter().map(|(_, d)| d).collect(),
         })

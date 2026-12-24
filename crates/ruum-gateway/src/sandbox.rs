@@ -54,7 +54,7 @@ use crate::core_api::{CoreError, CoreResult};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use ruum_core::identity::app_sign_in::wire::{PREFIX, UpstreamAnswer, UpstreamQuery};
+use ruum_core::identity::app_sign_in::wire::{PREFIX, UpstreamAnswer, UpstreamQuery, UpstreamTold};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,7 +80,16 @@ pub const PROBE_ONE_ADDRESS: Duration = Duration::from_secs(1);
 #[async_trait]
 pub trait Sandboxes: Send + Sync {
     async fn upstream(&self, q: &UpstreamQuery) -> CoreResult<UpstreamAnswer>;
+
+    /// [`Self::upstream`] with whether the platform is at fault ([`UpstreamTold`]).
+    async fn upstream_told(&self, q: &UpstreamQuery) -> CoreResult<UpstreamTold> {
+        self.upstream(q).await.map(UpstreamTold::from)
+    }
 }
+
+/// The least time that the core has for the question of [`SandboxHold::taken_away`]: a request that
+/// was held for long has none left.
+const RECHECK_MIN: Duration = Duration::from_secs(1);
 
 /// No sandbox directory: every deployment is `not_running` (the gateway built without one).
 pub struct NoSandboxes;
@@ -89,6 +98,14 @@ pub struct NoSandboxes;
 impl Sandboxes for NoSandboxes {
     async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
         Ok(UpstreamAnswer::NotRunning)
+    }
+
+    /// No directory is no fault of the app.
+    async fn upstream_told(&self, _: &UpstreamQuery) -> CoreResult<UpstreamTold> {
+        Ok(UpstreamTold {
+            answer: UpstreamAnswer::NotRunning,
+            platform_fault: true,
+        })
     }
 }
 
@@ -118,6 +135,10 @@ impl HttpSandboxes {
 #[async_trait]
 impl Sandboxes for HttpSandboxes {
     async fn upstream(&self, q: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+        self.upstream_told(q).await.map(|t| t.answer)
+    }
+
+    async fn upstream_told(&self, q: &UpstreamQuery) -> CoreResult<UpstreamTold> {
         let r = self
             .client
             .post(format!("{}{PREFIX}/upstream", self.base))
@@ -128,7 +149,7 @@ impl Sandboxes for HttpSandboxes {
         if !r.status().is_success() {
             return Err(CoreError(format!("/upstream: status {}", r.status())));
         }
-        r.json::<UpstreamAnswer>()
+        r.json::<UpstreamTold>()
             .await
             .map_err(|e| CoreError(format!("/upstream: {}", e.without_url())))
     }
@@ -261,6 +282,9 @@ pub enum Route {
     NotRunning,
     /// The instance ended by itself: `502`.
     Crashed,
+    /// The platform stopped the instance or could not start, wake or find it (card PUBLISH-2):
+    /// the page of [`Route::Crashed`] or [`Route::NotRunning`], and no error of the app.
+    PlatformFault { crashed: bool },
     /// The app's workspace runs the most sandboxes it may at once (card LIM-1): `503`.
     OverLimit,
     /// The core could not answer: `503` (fail closed).
@@ -277,7 +301,7 @@ fn key_of(q: &UpstreamQuery) -> Key {
     (q.tenant_id, q.deployment_id, q.environment)
 }
 
-type Asked = Shared<BoxFuture<'static, Result<(UpstreamAnswer, Instant), String>>>;
+type Asked = Shared<BoxFuture<'static, Result<(UpstreamTold, Instant), String>>>;
 
 /// The limits of one kind of slot: per share key (a deployment or an app), per tenant and in
 /// all.
@@ -507,16 +531,19 @@ impl SandboxHold {
         let limit = self.config.hold.min(PROBE_ONE_ADDRESS);
         let max_step = self.config.retry;
         let task = tokio::spawn(async move {
-            let mut r = inner.upstream(&query).await.map_err(|e| e.to_string());
+            let mut r = inner.upstream_told(&query).await.map_err(|e| e.to_string());
             let answered = Instant::now();
             // A running instance whose app does not listen yet is still starting (see the
             // module docs). An address of another form is refused by `route`.
-            if let Ok(UpstreamAnswer::Ready { url }) = &r
+            if let Ok(UpstreamTold {
+                answer: UpstreamAnswer::Ready { url },
+                ..
+            }) = &r
                 && let Some(u) = upstream_url(url)
                 && !takes_connection(&u, limit, max_step).await
             {
                 tracing::debug!(target: "ruum::gateway", "a sandbox does not take connections yet");
-                r = Ok(UpstreamAnswer::Starting);
+                r = Ok(UpstreamAnswer::Starting.into());
             }
             asked.lock().expect("asked lock").remove(&key_of(&query));
             r.map(|a| (a, answered))
@@ -529,6 +556,35 @@ impl SandboxHold {
         .shared();
         m.insert(k, shared.clone());
         shared
+    }
+
+    /// Whether the platform took the instance at `url` away (card PUBLISH-2, RELIABILITY-6),
+    /// after that address took no connection: the core says so, or names no instance or another
+    /// one. An instance that is still there but does not listen, and one that the app ended itself
+    /// and that waits for its restart (`crashed`), are not: they count as before. Without an
+    /// answer of the core nobody knows, and the app is not blamed. The core has until `deadline`,
+    /// but [`RECHECK_MIN`] at least. A crash that the core replaced already is counted by the watcher itself, from the
+    /// record of the crash (card SANDBOX-2).
+    pub async fn taken_away(
+        &self,
+        q: &UpstreamQuery,
+        url: &str,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let deadline = deadline.max(tokio::time::Instant::now() + RECHECK_MIN);
+        match tokio::time::timeout_at(deadline, self.inner.upstream_told(q)).await {
+            Ok(Ok(told)) => {
+                told.platform_fault
+                    || match told.answer {
+                        UpstreamAnswer::Ready { url: now } => {
+                            upstream_url(&now).is_none_or(|now| now != url)
+                        }
+                        UpstreamAnswer::Starting | UpstreamAnswer::OverLimit => true,
+                        UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => false,
+                    }
+            }
+            _ => true,
+        }
     }
 
     /// Where a request of `q` goes (see the module docs).
@@ -566,7 +622,14 @@ impl SandboxHold {
                 }
                 Ok(Ok(a)) => a,
             };
-            match answer {
+            let fault = answer.platform_fault;
+            match answer.answer {
+                UpstreamAnswer::NotRunning if fault => {
+                    return Route::PlatformFault { crashed: false };
+                }
+                UpstreamAnswer::Crashed if fault => {
+                    return Route::PlatformFault { crashed: true };
+                }
                 UpstreamAnswer::Ready { url } => {
                     return match upstream_url(&url) {
                         Some(u) => {
@@ -579,7 +642,8 @@ impl SandboxHold {
                                 event = "gateway.upstream_refused",
                                 "the core gave an upstream that is not http://host:port"
                             );
-                            Route::NotRunning
+                            // The core's mistake, not the app's.
+                            Route::PlatformFault { crashed: false }
                         }
                     };
                 }

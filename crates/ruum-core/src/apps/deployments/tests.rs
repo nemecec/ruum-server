@@ -1121,7 +1121,7 @@ async fn an_agent_publishes_through_a_person_and_cannot_restore() {
                 p.id,
                 PublishDeployment {
                     approval_id: Some(Uuid::now_v7()),
-                    force: false,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -3200,6 +3200,98 @@ mod node22_pipeline {
         assert!(page.items.is_empty());
     }
 
+    /// Card PUBLISH-2 (Kimi, third review, 1): an agent's request names the internet addresses and the
+    /// scheduled jobs that change, and is bound to them. The live version loses a job, or addresses,
+    /// after the person approved a version that changed neither: the approval does not bring them back.
+    #[tokio::test]
+    async fn a_request_names_the_addresses_and_jobs_and_binds_them() {
+        const BOTH: &str = "runtime: node22\nstart: node s.js\negress:\n  allow: [api.example.com]\njobs:\n  nightly:\n    schedule: \"0 3 * * *\"\n    path: /tasks/clean\n";
+        let no_job = BOTH.split("jobs:").next().unwrap().to_owned();
+        let no_host = BOTH.replace("[api.example.com]", "[]");
+        let host = json!({ "any": false, "hosts": ["api.example.com"] });
+        let nightly =
+            json!({ "schedule": "0 3 * * *", "path": "/tasks/clean", "timeout_seconds": 60 });
+        for (less, egress, jobs) in [
+            (
+                no_job,
+                Value::Null,
+                json!([{ "job": "nightly", "from": null, "to": nightly }]),
+            ),
+            (
+                no_host,
+                json!({ "from": { "any": false, "hosts": [] }, "to": host }),
+                json!([]),
+            ),
+        ] {
+            let (w, driver) = node22_world().await;
+            driver
+                .narrows
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            w.s.apps.enable_jobs();
+            let app = w.app("Ties").await;
+            let src = w.folder("bound", &[("s.js", b"//\n")]).await;
+            let yaml = w.file(src, "app.yaml", BOTH.as_bytes()).await;
+            let first = w.preview(app, src, None).await;
+            assert_eq!(first.state, DeploymentState::Ready, "{:?}", first.stages);
+            w.publish_live(&w.o(), app, first.id).await;
+            let agent = w.owners_agent().await;
+            let asked = w.deploy(&agent, app, src, None).await.unwrap();
+            let asked = w.settled(app, asked.id).await.id;
+            let ask = async || {
+                let Published::ApprovalRequired(v) = w.publish(&agent, app, asked).await.unwrap()
+                else {
+                    panic!("an agent's publish waits for a person");
+                };
+                v["approval"].clone()
+            };
+            let a = ask().await;
+            assert_eq!(a["changes"]["egress"], Value::Null);
+            assert_eq!(a["changes"]["jobs_changed"], json!([]));
+            let id: Uuid = a["id"].as_str().unwrap().parse().unwrap();
+            let yes = serde_json::from_value(json!({ "decision": "approve" })).unwrap();
+            w.s.apps
+                .decide_approval(&w.s, &w.o(), app, id, yes, "https://ruum.test")
+                .await
+                .unwrap();
+            // The same folder, so nothing but the key of this case differs from what was approved.
+            w.s.transfers
+                .put_content(
+                    &w.m(),
+                    yaml,
+                    bytes::Bytes::from(less.into_bytes()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let other = w.preview(app, src, None).await;
+            assert_eq!(other.state, DeploymentState::Ready, "{:?}", other.stages);
+            w.publish_live(&w.o(), app, other.id).await;
+            let live = w.live(app).await;
+            let e =
+                w.s.apps
+                    .publish_deployment(
+                        &agent,
+                        app,
+                        asked,
+                        PublishDeployment {
+                            approval_id: Some(id),
+                            ..Default::default()
+                        },
+                        "https://ruum.test",
+                    )
+                    .await
+                    .unwrap_err();
+            let Error::Api(e) = e else { panic!("{e:?}") };
+            assert_eq!(e.hint.as_deref(), Some("approval_stale"), "{e:?}");
+            assert_eq!(w.live(app).await, live);
+            // Asked again, the request names what comes back.
+            let changes = ask().await["changes"].clone();
+            assert_eq!(changes["egress"], egress);
+            assert_eq!(changes["jobs_changed"], jobs);
+        }
+    }
+
     /// Card EGRESS-1: an app with an `egress.allow` list deploys only on a driver that keeps it
     /// to the list, and the list reaches the driver as it is, also an empty one.
     #[tokio::test]
@@ -3575,7 +3667,7 @@ async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed()
                 p.id,
                 PublishDeployment {
                     approval_id: Some(approval),
-                    force: false,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -4075,7 +4167,7 @@ roles:
                 p.id,
                 PublishDeployment {
                     approval_id: Some(approval),
-                    force: false,
+                    ..Default::default()
                 },
                 "https://ruum.test",
             )
@@ -4313,4 +4405,176 @@ roles:
             .unwrap(),
         ["visitor"]
     );
+}
+
+// ------------------------------------------------------------------ card PUBLISH-2
+
+/// RELIABILITY-1: a caller that goes away (a closed tab, the request limit) after the publish
+/// began to change the live side does not stop it: the release commits, nothing is left half
+/// done, and a server that shuts down waits for it.
+#[tokio::test]
+async fn a_publish_goes_on_when_its_caller_is_gone() {
+    let w = world().await;
+    let gate = Arc::new(Gate::default());
+    w.s.apps.add_live_hook(gate.clone());
+    let app = w.app("Closed tab").await;
+    let site = w
+        .folder(
+            "closed tab site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let p = w.preview(app, site, None).await;
+    {
+        let m = w.m();
+        let mut publish = Box::pin(w.publish(&m, app, p.id));
+        tokio::select! {
+            r = &mut publish => panic!("the hook did not hold the publish: {r:?}"),
+            () = gate.entered.notified() => {}
+        }
+        // The caller goes away here.
+    }
+    assert_eq!(w.live(app).await, None);
+    let store = w.s.apps.store();
+    assert_eq!(store.release_runs(10).await.unwrap().len(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), w.s.apps.background_idle())
+            .await
+            .is_err(),
+        "a server that stops would not wait for the publish"
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), w.s.apps.background_idle())
+        .await
+        .expect("the publish ends");
+    assert!(w.live(app).await.is_some(), "the publish was cut off");
+    assert!(store.release_runs(10).await.unwrap().is_empty());
+}
+
+/// RELIABILITY-3: a preview whose server stopped while its stages ran has no lease any more. The
+/// sweeper fails it (hint `interrupted`), its files go, and a runner that comes back late changes
+/// nothing. A preview with a lease stays.
+#[tokio::test]
+async fn a_preview_whose_server_stopped_ends_as_failed() {
+    let w = world().await;
+    let app = w.app("Restart").await;
+    let site = w
+        .folder(
+            "restart site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let store = w.s.apps.store();
+    let state = |id: Uuid| async move {
+        store
+            .get_deployment(w.team.id, app, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    let mut ids = Vec::new();
+    for lease in [Duration::ZERO, Duration::from_secs(60)] {
+        let p = w.preview(app, site, None).await;
+        // As a restart leaves it: its stages do not run in any process.
+        store
+            .set_deployment_state(w.team.id, p.id, DeploymentState::Running)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .renew_preview_run(w.team.id, p.id, lease)
+                .await
+                .unwrap()
+        );
+        ids.push(p.id);
+    }
+    let (cut, runs) = (ids[0], ids[1]);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(w.s.apps.sweep_previews().await.unwrap(), 1);
+    assert_eq!(state(cut).await, DeploymentState::Failed);
+    assert_eq!(state(runs).await, DeploymentState::Running);
+    let d =
+        w.s.apps
+            .get_deployment(&w.m(), app, cut, Duration::ZERO)
+            .await
+            .unwrap();
+    let failed: Vec<&Value> = d.stages.iter().filter(|s| s["state"] == "failed").collect();
+    assert_eq!(failed.len(), 1, "{:?}", d.stages);
+    assert_eq!(failed[0]["error"]["hint"], "interrupted");
+    let sites = w.s.apps.sites();
+    assert!(sites.read_index(w.team.id, cut).await.unwrap().is_none());
+    assert!(sites.read_index(w.team.id, runs).await.unwrap().is_some());
+    assert!(
+        store
+            .static_deployments(w.team.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.id == cut && !x.reachable),
+        "its files count against the quota for ever"
+    );
+    // The runner that comes back.
+    assert!(
+        !store
+            .renew_preview_run(w.team.id, cut, Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_preview(&w.m(), cut, &json!([]), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .fail_deployment(&w.m(), cut, &json!([]), None, "check", "late")
+            .await
+            .is_err()
+    );
+    assert_eq!(state(cut).await, DeploymentState::Failed);
+}
+
+/// RELIABILITY-3: a preview that a server of the release before left in `running` has no lease. The
+/// sweeper leaves it and its files alone unless the operator turned that on.
+#[tokio::test]
+async fn old_stuck_previews_end_only_when_the_operator_says_so() {
+    for on in [false, true] {
+        let mut w = world().await;
+        let mem = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let mut parts = crate::apps::AppParts::memory(None);
+        parts.store = mem.clone();
+        parts.config.end_old_previews = on;
+        crate::apps::install(&mut w.s, parts).unwrap();
+        let app = w.app("Stuck").await;
+        let site = w
+            .folder(
+                "stuck site",
+                &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+            )
+            .await;
+        let p = w.preview(app, site, None).await;
+        let store = w.s.apps.store();
+        store
+            .set_deployment_state(w.team.id, p.id, DeploymentState::Running)
+            .await
+            .unwrap();
+        mem.drop_preview_lease(w.team.id, p.id);
+        mem.age_deployment(w.team.id, p.id, super::runs::PREVIEW_RUN_MAX * 2);
+        w.s.apps.sweep_previews().await.unwrap();
+        let state = store
+            .get_deployment(w.team.id, app, p.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        let index = w.s.apps.sites().read_index(w.team.id, p.id).await.unwrap();
+        let (want, kept) = if on {
+            (DeploymentState::Failed, false)
+        } else {
+            (DeploymentState::Running, true)
+        };
+        assert_eq!((state, index.is_some()), (want, kept));
+    }
 }

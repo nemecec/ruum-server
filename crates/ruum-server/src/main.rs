@@ -550,17 +550,24 @@ async fn main() -> anyhow::Result<()> {
     let servers = async move {
         tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds).map(|_| ())
     };
-    let writes = ruum_api::auth::keyed_writes_done();
-    let drained = shutdown::drain(servers, writes, stop, grace).await;
+    // What goes on without its request: the writes whose clients went away (card IDEMP-1), then the
+    // publishes and the stages of previews (card PUBLISH-2), which such a write can still start.
+    let apps = services.apps.clone();
+    let work = async move {
+        ruum_api::auth::keyed_writes_done().await;
+        apps.stop_rounds();
+        apps.background_idle().await
+    };
+    let drained = shutdown::drain(servers, work, stop, grace).await;
     // The meters since the last pass (card I-8).
     services.usage.stop().await;
     match drained? {
         shutdown::Drained::Ended | shutdown::Drained::Clean => {
-            tracing::info!("every connection is closed; bye")
+            tracing::info!("every connection is closed and no publish runs; bye")
         }
         shutdown::Drained::TimedOut => tracing::warn!(
             grace_seconds = grace.as_secs(),
-            "connections or writes still open at the end of the grace time; closing them"
+            "connections, writes or publishes still open at the end of the grace time; closing them"
         ),
     }
     Ok(())

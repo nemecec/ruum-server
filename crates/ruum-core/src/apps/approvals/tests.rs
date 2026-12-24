@@ -271,7 +271,7 @@ impl World {
                 dep,
                 PublishDeployment {
                     approval_id: approval,
-                    force: false,
+                    ..Default::default()
                 },
                 URL,
             )
@@ -383,6 +383,7 @@ fn row(actor: Actor, dep: Uuid, status: &str, decided: Option<OffsetDateTime>) -
         used_at: None,
         telemetry_fields: json!([]),
         classes: json!([]),
+        trash_seq: 0,
         created_at: now,
     }
 }
@@ -606,6 +607,95 @@ async fn an_approved_publish_goes_live_once_as_the_agent() {
     assert_eq!(w.live(app).await, Some(live.id));
 }
 
+/// Card PUBLISH-2 (Kimi r12, 2): a restore gives no access back, so a decision from before the trash
+/// does not count after it.
+#[tokio::test]
+async fn an_approval_from_before_a_trash_is_not_used_after_the_restore() {
+    let w = world().await;
+    let app = w.app("Back again").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.editor).await;
+    let dep = w.preview(&agent, app, site).await;
+    let yes = json!({ "decision": "approve" });
+    let before = w.ask(&agent, app, dep).await;
+    w.decide(&w.e(), app, before, yes.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    w.s.nodes
+        .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let e = w.publish(&agent, app, dep, Some(before)).await.unwrap_err();
+    assert_eq!(e.http_status(), 409, "{e:?}");
+    assert!(e.to_string().contains("in the trash"), "{e:?}");
+    assert_eq!(w.live(app).await, None);
+    assert_eq!(w.row(app, before).await.status, "approved", "not spent");
+    // A person decides again after the restore.
+    let after = w.ask(&agent, app, dep).await;
+    w.decide(&w.e(), app, after, yes).await.unwrap();
+    let done = w.publish(&agent, app, dep, Some(after)).await.unwrap();
+    assert!(matches!(done, Published::Live(_)));
+}
+
+/// Card PUBLISH-2 (Kimi, third review, 2): the order in the journal decides, not the clocks. A server
+/// whose clock is ahead wrote the decision, or the whole trash passed while the person decided.
+#[tokio::test]
+async fn a_trash_ends_a_decision_whatever_its_time_says() {
+    for clock_ahead in [true, false] {
+        let w = world().await;
+        let app = w.app("Skewed").await;
+        let site = w
+            .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+            .await;
+        let agent = w.agent(w.editor).await;
+        let dep = w.preview(&agent, app, site).await;
+        let id = w.ask(&agent, app, dep).await;
+        let yes = json!({ "decision": "approve" });
+        let trash_and_restore = async || {
+            w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+            w.s.nodes
+                .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+                .await
+                .unwrap();
+        };
+        if clock_ahead {
+            let yes = ApprovalDecision {
+                approve: true,
+                comment: None,
+                telemetry_fields: json!([]),
+                classes: json!([]),
+                trash_seq: 0,
+                event: json!({}),
+            };
+            let ahead = crate::now() + time::Duration::minutes(5);
+            w.s.apps
+                .store()
+                .decide_approval(&w.e(), app, id, yes, ahead)
+                .await
+                .unwrap();
+            trash_and_restore().await;
+        } else {
+            let pause = crate::apps::bindings::database::Pause::arm(&w.s.apps.pause_after_entry);
+            let e = w.e();
+            let (decided, ()) = tokio::join!(w.decide(&e, app, id, yes), async {
+                pause.reached.notified().await;
+                trash_and_restore().await;
+                pause.go.notify_one();
+            });
+            decided.unwrap();
+        }
+        let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+        assert_eq!(e.http_status(), 409, "{e:?}");
+        assert!(e.to_string().contains("in the trash"), "{e:?}");
+        assert_eq!(w.live(app).await, None, "clock ahead: {clock_ahead}");
+        assert_eq!(w.row(app, id).await.status, "approved", "not spent");
+    }
+}
+
+/// Two publishes at the same time with one approval.
 #[tokio::test]
 async fn two_publishes_with_one_approval_make_one_release() {
     let w = Arc::new(world().await);
@@ -775,6 +865,7 @@ async fn every_stale_approval_is_refused_and_nothing_goes_live() {
                 comment: None,
                 telemetry_fields: json!([]),
                 classes: json!([]),
+                trash_seq: 0,
                 event: json!({}),
             },
             crate::now() - time::Duration::minutes(16),
@@ -1477,7 +1568,7 @@ async fn the_decider_needs_manage_on_every_listed_database_and_the_publish_gets_
             .approved_migrations(&agent, app, only_mine)
             .await
             .unwrap();
-    assert_eq!(got.approval_id, only_mine);
+    assert_eq!(got.approval_id, Some(only_mine));
     assert_eq!(got.decided_by, w.editor);
     assert_eq!(
         got.databases,
@@ -1826,6 +1917,7 @@ async fn the_release_grants_only_the_approved_binding_plan() {
             id: Uuid::nil(),
             bound_bindings: bound,
             migrations: None,
+            trash_seq: 0,
         }
     }
     // The approved plan passes.
@@ -1939,4 +2031,253 @@ async fn a_path_that_moves_during_an_approved_rollback_stops_the_release() {
     assert_eq!(after[0].id, before[0].id);
     assert_ne!(after[0].target_node_id, b);
     assert_eq!(w.row(app, id).await.status, "used");
+}
+
+// ------------------------------------------------------------------ card PUBLISH-2
+
+const V1: &[u8] = b"runtime: static\nroles:\n  member:\n    description: Can use it\n    default: true\n  admin:\n    description: Runs it\n    grants_roles: true\n";
+const V2: &[u8] = b"runtime: static\nroles:\n  member:\n    description: Can use it\n  admin:\n    description: Runs it\n    default: true\n    grants_roles: true\n";
+
+/// WEB-1: the request names a role that gets a new power, although no role is added or removed,
+/// and another source folder; and it is stale once the live side of the power changed.
+#[tokio::test]
+async fn a_request_names_the_new_powers_of_a_role_and_binds_them() {
+    let w = world().await;
+    let app = w.app("Powers").await;
+    let v1 = w
+        .site("powers v1", &[("app.yaml", V1), ("index.html", INDEX)])
+        .await;
+    let v2 = w
+        .site("powers v2", &[("app.yaml", V2), ("index.html", INDEX)])
+        .await;
+    let first = w.preview(&w.o(), app, v1).await;
+    w.publish(&w.o(), app, first, None).await.unwrap();
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, v2).await;
+    let id = w.ask(&agent, app, dep).await;
+    let changes = w.row(app, id).await.changes;
+    assert_eq!(changes["roles_added"], json!([]));
+    assert_eq!(changes["roles_removed"], json!([]));
+    assert_eq!(
+        changes["roles_changed"],
+        json!([
+            { "role": "admin", "default": { "from": false, "to": true },
+              "grants_roles": { "from": true, "to": true } },
+            { "role": "member", "default": { "from": true, "to": false },
+              "grants_roles": { "from": false, "to": false } },
+        ])
+    );
+    assert_eq!(changes["runtime"], Value::Null);
+    assert_eq!(changes["source"], json!({ "from": v1, "to": v2 }));
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // The live version gets these powers meanwhile: the person approved another change.
+    let same = w.preview(&w.o(), app, v2).await;
+    w.publish(&w.o(), app, same, None).await.unwrap();
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
+}
+
+/// The pure rules: a new role shows its powers, the runtime shows only against a live version,
+/// and a request of a server before these keys is stale.
+#[test]
+fn powers_and_the_runtime_are_compared() {
+    let live = json!({ "runtime": "static", "roles": { "member": { "default": true } } });
+    let next = json!({ "runtime": "node22", "roles": {
+        "member": { "default": true }, "boss": { "grants_roles": true }, "plain": {} } });
+    let changed = roles_changed(&next, Some(&live));
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0]["role"], "boss");
+    assert_eq!(
+        changed_pair(live.get("runtime"), next.get("runtime")),
+        json!({ "from": "static", "to": "node22" })
+    );
+    assert_eq!(changed_pair(None, next.get("runtime")), Value::Null);
+    let old = json!({ "roles_added": [] });
+    let new = json!({ "roles_added": [], "roles_changed": [], "runtime": null, "source": null });
+    assert!(!same_changes(&old, &new));
+    assert!(same_changes(&new, &new));
+}
+
+/// Kimi r23: a server of the release before compares the plain hash of the canonical JSON and fewer
+/// `changes`. The hash of today differs, so that server refuses the approval of a new request.
+#[tokio::test]
+async fn a_server_of_the_release_before_refuses_a_new_approval() {
+    let w = world().await;
+    let app = w.app("Rollout").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let a = w.row(app, id).await;
+    let store = w.s.apps.store();
+    let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
+    let d = d.unwrap();
+    let canonical = crate::apps::deployments::canonical(d.manifest.as_ref().unwrap());
+    let before = Requested {
+        changes: a.changes.clone(),
+        bound_bindings: a.bound_bindings.clone(),
+        manifest_hash: *blake3::hash(&canonical).as_bytes(),
+    };
+    let e = check_bound(&a, &d.archive.content_hash, &before).unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    let now = Requested {
+        manifest_hash: a.bound_manifest_hash,
+        ..before
+    };
+    check_bound(&a, &d.archive.content_hash, &now).unwrap();
+}
+
+/// Where the server may connect: no list is every address, an empty list is none, and a site
+/// without a server says nothing.
+#[test]
+fn addresses_are_compared() {
+    let server = |egress: Value| json!({ "runtime": "node22", "egress": egress });
+    let any = json!({ "any": true, "hosts": [] });
+    let none = json!({ "any": false, "hosts": [] });
+    let two = json!({ "any": false, "hosts": ["a.example", "b.example"] });
+    let list = server(json!({ "allow": ["b.example", "a.example", "b.example"] }));
+    let site = json!({ "runtime": "static" });
+    let free = json!({ "runtime": "node22" });
+    let changed = |new: &Value, live: Option<&Value>| egress_changed(new, live);
+    assert_eq!(changed(&free, None), json!({ "from": null, "to": any }));
+    assert_eq!(
+        changed(&free, Some(&site)),
+        json!({ "from": null, "to": any })
+    );
+    assert_eq!(
+        changed(&free, Some(&list)),
+        json!({ "from": two, "to": any })
+    );
+    assert_eq!(
+        changed(&server(json!({ "allow": [] })), Some(&list)),
+        json!({ "from": two, "to": none })
+    );
+    let sorted = server(json!({ "allow": ["a.example", "b.example"] }));
+    assert_eq!(changed(&sorted, Some(&list)), Value::Null);
+    assert_eq!(changed(&server(json!({})), Some(&free)), Value::Null);
+    assert_eq!(changed(&site, Some(&list)), Value::Null);
+    let (a, b) = (
+        json!({ "egress": null }),
+        json!({ "egress": { "to": any } }),
+    );
+    assert!(!same_changes(&a, &b));
+}
+
+/// A job counts as changed by its schedule, path or time limit; without one the limit is that of a run.
+#[test]
+fn jobs_are_compared() {
+    let job = |path: &str| json!({ "schedule": "0 3 * * *", "path": path });
+    let terms = |path: &str, limit: u32| json!({ "schedule": "0 3 * * *", "path": path, "timeout_seconds": limit });
+    let live = json!({ "jobs": { "gone": job("/g"), "kept": job("/k"), "slow": job("/s") } });
+    let next =
+        json!({ "jobs": { "new": job("/n"), "kept": terms("/k", 60), "slow": terms("/s", 900) } });
+    assert_eq!(
+        json!(jobs_changed(&next, Some(&live))),
+        json!([
+            { "job": "gone", "from": terms("/g", 60), "to": null },
+            { "job": "new", "from": null, "to": terms("/n", 60) },
+            { "job": "slow", "from": terms("/s", 60), "to": terms("/s", 900) },
+        ])
+    );
+    assert_eq!(jobs_changed(&next, None).len(), 3);
+}
+
+/// Blocks the live change until it is opened.
+struct Held {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl LiveReleaseHook for Held {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        self.entered.notify_one();
+        self.open.notified().await;
+        Ok(())
+    }
+}
+
+/// RELIABILITY-1: an agent whose connection closes after its approval was taken still gets its
+/// release; before, the approval was used and nothing was live.
+#[tokio::test]
+async fn an_approved_publish_goes_on_when_its_caller_is_gone() {
+    let w = world().await;
+    let hook = Arc::new(Held {
+        entered: tokio::sync::Notify::new(),
+        open: tokio::sync::Notify::new(),
+    });
+    w.s.apps.add_live_hook(hook.clone());
+    let app = w.app("Agent gone").await;
+    let site = w
+        .site(
+            "agent gone site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    {
+        let mut publish = Box::pin(w.publish(&agent, app, dep, Some(id)));
+        tokio::select! {
+            r = &mut publish => panic!("the hook did not hold the publish: {r:?}"),
+            () = hook.entered.notified() => {}
+        }
+    }
+    assert_eq!(w.row(app, id).await.status, "used");
+    hook.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), w.s.apps.background_idle())
+        .await
+        .expect("the publish ends");
+    assert!(
+        w.live(app).await.is_some(),
+        "the approval is used and nothing is live"
+    );
+}
+
+/// Classes are a person's word: an agent's publish that carries some is refused.
+#[tokio::test]
+async fn an_agent_confirms_no_classes_with_its_publish() {
+    let w = world().await;
+    let app = w.app("Agent classes").await;
+    let site = w
+        .site(
+            "agent classes site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let e =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                dep,
+                PublishDeployment {
+                    classes: Some(Vec::new()),
+                    ..Default::default()
+                },
+                URL,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(e.http_status(), 422);
+    assert_eq!(hint(&e).as_deref(), Some("/classes"));
 }

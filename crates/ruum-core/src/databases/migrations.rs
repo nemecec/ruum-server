@@ -88,7 +88,9 @@
 //!     `data_classes` for columns that this migration added or reset are confirmed when the
 //!     author is a person with `manage` (as `confirmColumnClasses` by that person), and are
 //!     stored as suggestions otherwise (an agent, a person with `edit` on a draft branch); the
-//!     classes a person confirmed in the approval's decision are confirmed as that person.
+//!     classes a person confirmed in the approval's decision are confirmed as that person, for
+//!     the columns that this migration added or reset (never for one that was there, card
+//!     PUBLISH-2, DATABASES-3).
 //!     Entries for columns that do not exist after the migration are ignored. A failed or dry
 //!     run confirms nothing. The confirmation is card K-1's write (a manifest version, the
 //!     column rows, `database.columns_confirmed`, the lens rebuild), so it runs after the
@@ -358,11 +360,14 @@ pub struct ApprovalUse {
 }
 
 /// A decision made elsewhere (card W-3b: `decideAppApproval` covers the migrations of an
-/// agent's publish). Recorded on `database.migration_applied` and confirmed on new or reset
+/// agent's publish), or the classes a person confirms with their own publish (card PUBLISH-2).
+/// Recorded on `database.migration_applied` and confirmed on new or reset
 /// live columns as `decided_by`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecidedElsewhere {
-    pub approval_id: Uuid,
+    /// The approval of an agent's publish; `None` when a person confirms the classes with
+    /// their own publish.
+    pub approval_id: Option<Uuid>,
     pub decided_by: UserId,
     pub classes: Vec<DecidedClass>,
 }
@@ -413,6 +418,38 @@ pub struct PublishAuth<'a> {
     pub allowed_new: &'a HashSet<String>,
     /// A person's publish: `manage` on the database, checked again before anything runs.
     pub require_manage: bool,
+    /// Asked before each migration and before a failed batch is restored (card PUBLISH-2).
+    pub guard: Option<&'a dyn PublishGuard>,
+}
+
+/// Whether a publish may still act on its live databases. When another server took it over, the live
+/// app goes on writing, so no further migration runs and a failed batch is not restored.
+#[async_trait::async_trait]
+pub trait PublishGuard: Send + Sync + std::fmt::Debug {
+    async fn holds(&self) -> bool;
+
+    /// [`Self::holds`], and nobody takes the publish over until the answer drops (a restore). `None`
+    /// when it does not hold.
+    async fn hold(&self) -> Option<PublishHold>;
+}
+
+/// The guard of [`PublishGuard::hold`].
+pub type PublishHold = Box<dyn std::any::Any + Send>;
+
+impl PublishAuth<'_> {
+    async fn holds(&self) -> bool {
+        match self.guard {
+            Some(g) => g.holds().await,
+            None => true,
+        }
+    }
+
+    async fn hold(&self) -> Option<PublishHold> {
+        match self.guard {
+            Some(g) => g.hold().await,
+            None => Some(Box::new(())),
+        }
+    }
 }
 
 /// What a publish's run left behind for its caller ([`DatabaseService::run_publish_batch`]).
@@ -1137,7 +1174,7 @@ impl DatabaseService {
             .find(|&&i| !auth.allowed_new.contains(migrations[i].name.as_str()))
         {
             lock.release().await;
-            let hint = if decided.is_some() {
+            let hint = if decided.is_some_and(|d| d.approval_id.is_some()) {
                 "approval_stale"
             } else {
                 "live_migrations_changed"
@@ -1250,6 +1287,11 @@ impl DatabaseService {
                     ErrorCode::StatementTimeout,
                     "the migrations of the publish ran past their time budget",
                 ))
+            } else if !auth.holds().await {
+                Err(Error::api(
+                    ErrorCode::Conflict,
+                    "another server took this publish over",
+                ))
             } else {
                 self.run_one_locked(
                     &run,
@@ -1279,8 +1321,10 @@ impl DatabaseService {
                             undo.push(id);
                         }
                     }
-                    let restore = if !applied_ids.is_empty() || trace.touched == EngineTouch::Maybe
-                    {
+                    let changed = !applied_ids.is_empty() || trace.touched == EngineTouch::Maybe;
+                    // Held to the end of the restore.
+                    let hold = if changed { auth.hold().await } else { None };
+                    let restore = if hold.is_some() {
                         let r = self
                             .restore_after_failed_publish(
                                 ctx,
@@ -1409,6 +1453,48 @@ impl DatabaseService {
             }
         }
         Ok(None)
+    }
+
+    /// Of the migrations `names` of a release that was cut off (card PUBLISH-2), the ones that ran
+    /// on the live database `node` or that may have run ([`OUTCOME_UNKNOWN`]), sorted.
+    pub(crate) async fn left_by_a_cut_release(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        names: &HashSet<&str>,
+    ) -> Result<Vec<String>> {
+        let d = self.deps();
+        let mut out = std::collections::BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let page = d
+                .store
+                .list_migrations(
+                    tenant,
+                    node,
+                    &PageRequest {
+                        cursor,
+                        limit: Some(200),
+                    },
+                )
+                .await?;
+            for row in page.items {
+                let unknown = row.status == MigrationStatus::Failed
+                    && row
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN));
+                if names.contains(row.name.as_str())
+                    && (unknown || row.status == MigrationStatus::Applied)
+                {
+                    out.insert(row.name);
+                }
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(out.into_iter().collect()),
+            }
+        }
     }
 
     /// The `applied` migration rows of a database.
@@ -1610,7 +1696,7 @@ impl DatabaseService {
                 })
                 .collect();
             decider = Some(ext.decided_by);
-            external_approval_id = Some(ext.approval_id);
+            external_approval_id = ext.approval_id;
         }
         let marked = if !manage_status || run.dry_run {
             if manage_status {
@@ -2018,7 +2104,7 @@ impl DatabaseService {
         }
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
-            .filter(|(c, _)| live.contains(c) && (run.decided.is_none() || mine.contains(c)))
+            .filter(|(c, _)| live.contains(c) && mine.contains(c))
             .collect();
         if let Some(user) = decider
             && !decided.is_empty()

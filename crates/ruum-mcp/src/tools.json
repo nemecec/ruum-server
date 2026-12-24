@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "ff3fd7ba0e2efb987ca89470318a961bcf0205c2852757e563d36564a6ea3431",
+ "openapi_sha256": "cb005bc9e347a39fa3b15bc8bfb18ad1996cc6ca94216abac4ece36b65490d1d",
  "tools_sha256": "6e69d13749b4b4334e12a445b575b28a7c83b29395060a2ab3e7af95dd691621",
  "tools": [
   {
@@ -4514,6 +4514,57 @@
         "type": "boolean",
         "default": false,
         "description": "A rollback to a deployment older than a migration that ran since; the database stays as it is."
+       },
+       "classes": {
+        "type": "array",
+        "description": "People only: the class the person confirms for each column that the publish's\nmigrations add, rename or retype. Give a class for every such column, or an empty\nlist to get them (`409 conflict`, hint `classes_needed`,\n`error.details.planned_columns`). An agent leaves this out: a person decides the\nclasses with its approval.\n",
+        "maxItems": 2000,
+        "items": {
+         "allOf": [
+          {
+           "type": "object",
+           "required": [
+            "schema",
+            "table",
+            "column"
+           ],
+           "properties": {
+            "schema": {
+             "type": "string"
+            },
+            "table": {
+             "type": "string"
+            },
+            "column": {
+             "type": "string"
+            }
+           }
+          },
+          {
+           "type": "object",
+           "required": [
+            "database_id",
+            "class"
+           ],
+           "properties": {
+            "database_id": {
+             "type": "string",
+             "format": "uuid",
+             "description": "A UUIDv7."
+            },
+            "class": {
+             "type": "string",
+             "description": "The privacy class of a column (design section 8.5). `normal`: shown as is. `personal`\n(names, emails, phones, addresses, free text): agents see consistent pseudonyms.\n`secret` (tokens, password hashes): agents see that the column exists; a non-empty\nvalue is the hidden-value marker. A column that no person confirmed counts as\n`personal`.\n",
+             "enum": [
+              "normal",
+              "personal",
+              "secret"
+             ]
+            }
+           }
+          }
+         ]
+        }
        }
       }
      }

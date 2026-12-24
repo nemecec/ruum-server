@@ -1,12 +1,13 @@
 // What changes when a deployment goes live (card UI-APPS; docs/ux/apps/components.md 4.31, the
 // change summary of the publish dialog). The page compares the app.yaml of the deployment that goes
 // live with the one of the live version: access (bindings), app roles and their powers
-// (`default`, `grants_roles`), table changes (migrations) and secrets. An app's app.yaml is
+// (`default`, `grants_roles`), table changes (migrations), secrets, the internet addresses that the
+// app's server may reach (`egress.allow`) and its scheduled jobs. An app's app.yaml is
 // untrusted: a preview can quietly give a harmless-looking role the power to give every app role,
 // so the person who publishes sees each such change in words before the button works.
 
 import type { Schemas } from '../../api/client'
-import type { Deployment } from './api'
+import type { AppApproval, Deployment } from './api'
 
 /**
  * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
@@ -26,6 +27,10 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'tables'; binding: string; names: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'secret.new' | 'secret.removed'; name: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'runtime'; from: string; to: string }
+  | { sign: ChangeSign; warn?: boolean; kind: 'egress.only'; hosts: string[] }
+  | { sign: ChangeSign; warn?: boolean; kind: 'egress.any' | 'egress.none' }
+  | { sign: ChangeSign; warn?: boolean; kind: 'job.new' | 'job.changed'; job: string; schedule: string; path: string; seconds: number }
+  | { sign: ChangeSign; warn?: boolean; kind: 'job.removed'; job: string }
 
 type Obj = Record<string, unknown>
 
@@ -82,6 +87,86 @@ function sameTarget(next: Deployment, live: Deployment | null, name: string, par
 
 function scopesOf(spec: Obj): string[] {
   return Array.isArray(spec.scopes) ? spec.scopes.filter((x): x is string => typeof x === 'string') : []
+}
+
+/**
+ * The new powers of roles, the other runtime, the internet addresses and the scheduled jobs that an
+ * agent's publish request names, as the lines that a person's own publish shows for them
+ * ({@link deploymentChanges}): the dialog for the less trusted publisher never says less (WEB-1). They
+ * come from the request, because the approval is bound to what it names. `null` when the request does
+ * not say (a server from before these fields): then the dialog must not claim that nothing changes.
+ */
+export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null {
+  if (!c.roles_changed || c.runtime === undefined || c.source === undefined || c.egress === undefined || !c.jobs_changed) return null
+  const out: Change[] = []
+  if (c.runtime) out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
+  for (const r of c.roles_changed) {
+    if (r.grants_roles.to && !r.grants_roles.from) out.push({ sign: 'changed', warn: true, kind: 'role.grantsOn', role: r.role })
+    if (!r.grants_roles.to && r.grants_roles.from) out.push({ sign: 'changed', kind: 'role.grantsOff', role: r.role })
+    if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
+    if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
+  }
+  // The request has no word for a first publish; the sign is not shown.
+  if (c.egress) out.push(egressChange(reachOf(c.egress.to), c.egress.from ? reachOf(c.egress.from) : null, 'changed'))
+  for (const { job, from, to } of c.jobs_changed) {
+    if (to) out.push({ sign: from ? 'changed' : 'added', kind: from ? 'job.changed' : 'job.new', job, schedule: to.schedule, path: to.path, seconds: to.timeout_seconds })
+    else out.push({ sign: 'removed', kind: 'job.removed', job })
+  }
+  return out
+}
+
+type Reach = string[] | 'any'
+
+function reachOf(r: Schemas['AppEgressReach']): Reach {
+  return r.any ? 'any' : r.hosts
+}
+
+/** The line for a server that may connect to `now`, and before to `was` (`null`: no server). */
+function egressChange(now: Reach, was: Reach | null, sign: ChangeSign): Change {
+  if (now === 'any') return { sign, warn: true, kind: 'egress.any' }
+  if (now.length) return { sign, warn: Array.isArray(was), kind: 'egress.only', hosts: now }
+  return { sign, kind: 'egress.none' }
+}
+
+/**
+ * Where the server of `m` may connect: the hosts of `egress.allow` (sorted), or `'any'` without that
+ * list. `null` for a site without a server, or without a version.
+ */
+function serverReach(m: Obj | null): Reach | null {
+  if (!m || m.runtime === 'static') return null
+  const allow = isObj(m.egress) ? m.egress.allow : undefined
+  return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : 'any'
+}
+
+/** The time limit of one run of a job, in seconds (`DEFAULT_TIMEOUT` of the core's jobs when app.yaml has none). */
+function jobSeconds(spec: Obj): number {
+  return typeof spec.timeout_seconds === 'number' ? spec.timeout_seconds : 60
+}
+
+/**
+ * The internet addresses that the app's server may reach and its scheduled jobs, compared with the
+ * live version, for a person's own publish. An agent's request names them itself
+ * ({@link approvalPowerChanges}). `null` without a parsed app.yaml.
+ */
+export function egressAndJobChanges(next: Deployment, live: Deployment | null): Change[] | null {
+  if (!next.manifest) return null
+  const now = next.manifest as Obj
+  const before = (live?.manifest ?? {}) as Obj
+  const out: Change[] = []
+
+  const reach = serverReach(now)
+  const oldReach = serverReach(live ? before : null)
+  if (reach && !same(reach, oldReach)) out.push(egressChange(reach, oldReach, live ? 'changed' : 'added'))
+
+  const oldJobs = new Map(entries(before.jobs))
+  const newJobs = new Map(entries(now.jobs))
+  for (const [job, spec] of newJobs) {
+    const old = oldJobs.get(job)
+    if (old && old.schedule === spec.schedule && old.path === spec.path && jobSeconds(old) === jobSeconds(spec)) continue
+    out.push({ sign: old ? 'changed' : 'added', kind: old ? 'job.changed' : 'job.new', job, schedule: String(spec.schedule), path: String(spec.path), seconds: jobSeconds(spec) })
+  }
+  for (const job of oldJobs.keys()) if (!newJobs.has(job)) out.push({ sign: 'removed', kind: 'job.removed', job })
+  return out
 }
 
 /**
@@ -158,5 +243,6 @@ export function deploymentChanges(next: Deployment, live: Deployment | null, par
   for (const name of newSecrets) if (!oldSecrets.has(name)) out.push({ sign: 'added', kind: 'secret.new', name })
   for (const name of oldSecrets) if (!newSecrets.has(name)) out.push({ sign: 'removed', kind: 'secret.removed', name })
 
+  out.push(...(egressAndJobChanges(next, live) ?? []))
   return out
 }

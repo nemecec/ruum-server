@@ -258,7 +258,7 @@ pub mod gateway {
         GatewayMetricsReport, LiveDeploymentInfo, LiveDeploymentQuery, MAX_ACTIVITY_AGE_SECS,
         MAX_ACTIVITY_ITEMS, MAX_ACTIVITY_REPORT_BYTES, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
         RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
-        StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
+        StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery, UpstreamTold,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
     use ruum_core::issues::app_reports::{self, Reporter};
@@ -422,16 +422,21 @@ pub mod gateway {
 
     /// Where the instance of a sandbox deployment runs (card G-1b). The core's directory reads
     /// the deployment record by the query's tenant, app and deployment and checks its
-    /// environment; without a directory (the server until I-4) the answer is `not_running`.
+    /// environment; without a directory the answer is `not_running`, and
+    /// that is no fault of the app.
     /// A deployment that a usage cap stops (card I-8) answers `over_limit` and starts nothing.
     async fn upstream(State(s): State<AppState>, Json(q): Json<UpstreamQuery>) -> Response {
         if capped(&s, q.tenant_id, q.environment) {
             return Json(UpstreamAnswer::OverLimit).into_response();
         }
         let Some(dir) = s.services.sandboxes.clone() else {
-            return Json(UpstreamAnswer::NotRunning).into_response();
+            return Json(UpstreamTold {
+                answer: UpstreamAnswer::NotRunning,
+                platform_fault: true,
+            })
+            .into_response();
         };
-        match dir.upstream(&q).await {
+        match dir.upstream_told(&q).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("upstream", e),
         }
