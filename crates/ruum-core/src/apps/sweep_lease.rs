@@ -36,6 +36,12 @@ pub(super) fn must_stop() -> bool {
     STOP.try_with(|s| s.load(Ordering::SeqCst)).unwrap_or(false)
 }
 
+/// Runs `work` as a sweep that must stop when `stop` is set.
+#[cfg(test)]
+pub(super) async fn with_stop<T>(stop: Arc<AtomicBool>, work: impl Future<Output = T>) -> T {
+    STOP.scope(stop, work).await
+}
+
 impl AppService {
     /// Runs `work` under the lease of `kind`. `Ok(None)`: another server has the lease or ran the
     /// sweep less than `pause` ago, or this server lost the lease and stopped.

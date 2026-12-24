@@ -1058,6 +1058,15 @@ async fn a_version_given_up_meanwhile_does_not_go_live() {
     assert_eq!(reason.as_deref(), Some("version_reclaimed"));
     assert_eq!(w.live(app).await, live);
 
+    // Given up before it asks: refused at once, without the switch.
+    let switch = w.s.apps.lock_live_switch(t, app).await.unwrap();
+    let (member, version) = (w.m(), releases[0].version_id.unwrap());
+    let at_once = w.s.apps.restore_version(&member, app, version);
+    let at_once = tokio::time::timeout(Duration::from_secs(5), at_once).await;
+    let (_, reason) = api_reason(at_once.expect("it waits").map(drop).unwrap_err());
+    assert_eq!(reason.as_deref(), Some("version_reclaimed"));
+    drop(switch);
+
     // A static site: its collection marks under the site lock, for which a rollback waits last.
     let still = w.app("Meanwhile site").await;
     let mut sites = Vec::new();

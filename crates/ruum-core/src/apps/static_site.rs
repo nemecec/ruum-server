@@ -898,6 +898,10 @@ impl StaticSites {
         // file is held).
         let mut list = self.store.list(Some(&files_prefix(tenant)));
         while let Some(meta) = list.next().await {
+            // For a kept file too: the rest of the listing would only hold the site lock.
+            if super::sweep_lease::must_stop() {
+                return Ok(report);
+            }
             let meta = meta?;
             let Some(hash) = meta
                 .location
@@ -917,9 +921,6 @@ impl StaticSites {
                         report.would_free_release_bytes.saturating_add(meta.size);
                 }
                 continue;
-            }
-            if super::sweep_lease::must_stop() {
-                return Ok(report);
             }
             match self.store.delete(&meta.location).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
