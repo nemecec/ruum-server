@@ -1349,8 +1349,15 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
     }
     if lettered && touched {
         // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
+        // `fdab::` alone in a word (`xfdab::y`) counts as well; a public prefix does not, because
+        // names end like one (`Sha2512::new`).
         return groups.len() >= 3
-            || (groups.len() == 2 && has_digit && groups.iter().any(|g| g.len() >= 3));
+            || (groups.len() == 2 && has_digit && groups.iter().any(|g| g.len() >= 3))
+            || (groups.len() == 1
+                && groups[0].starts_with(['f', 'F'])
+                && !cand.starts_with(':')
+                && starts_an_address(groups[0])
+                && !ends_a_word(groups[0]));
     }
     // `fdab::` is an address, `face::` and `::add` are pieces of a path.
     has_digit
