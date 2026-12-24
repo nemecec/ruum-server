@@ -2080,26 +2080,28 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
         || ["NFC", "NFD", "NFKC", "NFKD"].iter().any(|k| is(k))
 }
 
-/// Whether the name at `i` stands where a subquery names its tables, so that it can be a schema
-/// (`from s.t`): the last clause word before it, out of closed parentheses, is `FROM`, `JOIN`,
-/// `USING` or `TABLE`. An expression after a `FROM` (`extract(year from t.x)`) counts as such a
-/// place too.
-fn is_relation(ts: &[T], i: usize) -> bool {
-    let mut closed = 0;
-    for j in (0..i).rev() {
-        match &ts[j] {
-            T::RParen => closed += 1,
-            T::LParen if closed > 0 => closed -= 1,
-            t if closed == 0 => match t.kw() {
-                Some("FROM") if j > 0 && ts[j - 1].is_kw("DISTINCT") => {}
-                Some("FROM" | "JOIN" | "TABLE" | "USING") => return true,
-                Some("SELECT" | "WHERE" | "ON" | "HAVING" | "BY" | "VALUES") => return false,
+/// For each token, whether it stands where a subquery names its tables, so that a name can be a
+/// schema (`from s.t`): the last clause word before it, out of closed parentheses, is `FROM`,
+/// `JOIN`, `USING` or `TABLE`. An expression after a `FROM` (`extract(year from t.x)`) counts as
+/// such a place too.
+fn relation_places(ts: &[T]) -> Vec<bool> {
+    let mut open = Vec::new();
+    let mut here = false;
+    let mut out = Vec::with_capacity(ts.len());
+    for (i, t) in ts.iter().enumerate() {
+        out.push(here);
+        match t {
+            T::LParen => open.push(here),
+            T::RParen => here = open.pop().unwrap_or(false),
+            t => match t.kw() {
+                Some("FROM") if i > 0 && ts[i - 1].is_kw("DISTINCT") => {}
+                Some("FROM" | "JOIN" | "TABLE" | "USING") => here = true,
+                Some("SELECT" | "WHERE" | "ON" | "HAVING" | "BY" | "VALUES") => here = false,
                 _ => {}
             },
-            _ => {}
         }
     }
-    false
+    out
 }
 
 /// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
@@ -2166,18 +2168,16 @@ fn takes_every_row(ts: &[T], target: &Target, is_column: &dyn Fn(&T) -> bool) ->
     let qualifier = |i: usize| (i >= 2 && ts[i - 1] == T::Period).then(|| &ts[i - 2]);
     let is_target = |t: &T| target.name.is_some() && exact(t, target.fold) == target.name;
     // The target, used only as `t.x` in the subqueries.
-    let correlated = || {
-        (0..ts.len()).all(|i| {
-            !in_subquery[i]
-                || !is_target(&ts[i])
-                || (ts.get(i + 1) == Some(&T::Period) && !is_relation(ts, i))
-        })
-    };
+    let relation = relation_places(ts);
+    let correlated = (0..ts.len()).all(|i| {
+        !in_subquery[i] || !is_target(&ts[i]) || (ts.get(i + 1) == Some(&T::Period) && !relation[i])
+    });
     let of_target = |i: usize| match qualifier(i) {
         // `t.x` or `schema.t.x`, not a field of a value: `(...).t.x`.
         Some(q) => {
-            let field = i >= 3 && ts[i - 3] == T::Period && (i < 4 || !ts[i - 4].is_name());
-            is_target(q) && !field && (!in_subquery[i] || correlated())
+            let period = |n: usize| i >= n && ts[i - n] == T::Period;
+            let field = period(3) && (i < 4 || !ts[i - 4].is_name() || period(5));
+            is_target(q) && !field && (!in_subquery[i] || correlated)
         }
         None => target.alone && !in_subquery[i] && !is_phrase(ts, i),
     };
@@ -2830,6 +2830,7 @@ mod tests {
             "delete from orders using people where people.id = 1",
             "delete from orders using people where score = 1",
             "delete from orders where ('((1,2))'::orders).orders.id is not null",
+            "delete from orders where ('(((1)),0)'::orders).label.orders.id is not null",
             "update orders set amount = 0 where (array['((1,2))'::orders])[1].orders.id is not null",
             "delete from orders using people where orders.id = people.id or people.id = 1",
             "update orders o set amount = 0 from people p where p.id = 1",
@@ -2860,6 +2861,13 @@ mod tests {
                 assert_eq!(f.destructive(), all, "{sql}");
             }
         }
+        // The work grows with the length of the text, not with its square.
+        let many = |one: &str| vec![one; 8_000].join(" or ");
+        assert!(!d(&format!("delete from orders where {}", many("id = 1"))));
+        let inner = many("p.id = orders.id");
+        assert!(!d(&format!(
+            "delete from orders where exists (select 1 from people p where {inner})"
+        )));
         let lite = |sql: &str| Footprint::of(EngineKind::Sqlite, sql, &m).destructive();
         assert!(lite(
             "update or fail orders set amount = 0 from people as fail where fail.id = 1"
