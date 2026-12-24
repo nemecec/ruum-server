@@ -417,7 +417,7 @@ describe('apps (card UI-APPS)', () => {
     const s = appState(appIds.app)
     const preview = s.deployments.find((d) => d.id === appIds.preview)!
     preview.created_by = {
-      actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude\u200BCode' },
+      actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude Code' },
       on_behalf_of: ids.ada,
       on_behalf_of_display_name: 'Ada Lovelace',
     }
@@ -426,12 +426,15 @@ describe('apps (card UI-APPS)', () => {
       apis: {
         orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.read'], audience: ['partners'] },
       },
+      roles: { 'mem\u200Bber': { description: 'Looks like member' } },
       secrets: ['STRIPE_KEY'],
     }
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
-    expect(within(d).getByText(/Some of the agent's text has characters that you can't see/)).toBeInTheDocument()
+    // Only a name of app.yaml has one: the label and the agent's name are clean.
+    expect(within(d).getByText(/Some names here have characters that you can't see/)).toBeInTheDocument()
+    expect(within(d).getByText(/mem⟨U\+200B⟩ber/)).toBeInTheDocument()
     expect(within(d).getByText("This preview was made by an agent. Ruum didn't check its code or app.yaml.")).toBeInTheDocument()
     expect(within(d).getByText('Offers external API orders for partners (scopes: orders.read)')).toBeInTheDocument()
     expect(within(d).getByText('New secret: STRIPE_KEY')).toBeInTheDocument()

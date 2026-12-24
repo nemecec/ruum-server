@@ -143,6 +143,8 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
       renderApp(`${app}/approvals/${approval.id}`)
       const d = await dialog('Publish request from Claude Code')
       expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
+      // The server refuses an approval of such a request, so the person reads what to do.
+      expect(within(d).getByText(/deny it, then have Claude Code ask again\.$/)).toBeInTheDocument()
       expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
     },
   )
@@ -153,7 +155,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
       {
         api: 'orders',
         from: null,
-        to: { visibility: 'external', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], granted_by: 'approver' },
+        to: { visibility: 'external', protocol: 'http', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], preview_scopes: [], granted_by: 'approver' },
       },
     ]
     approval.changes.secrets_added = ['STRIPE_KEY']
@@ -191,7 +193,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     ]
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude⟨U+200B⟩Code')
-    expect(within(d).getByText(/Some of the agent's text has characters that you can't see/)).toBeInTheDocument()
+    expect(within(d).getByText(/Some names here have characters that you can't see/)).toBeInTheDocument()
     expect(within(d).getByText(/Claude⟨U\+200B⟩Code \(agent of Ada⟨U\+200B⟩Lovelace\)/)).toBeInTheDocument()
     expect(within(d).getByText('New access: garden⟨U+202E⟩db, can change data')).toBeInTheDocument()
   })
@@ -212,6 +214,34 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
     expect(await within(d).findByText('5 more fields stay Personal until you confirm them in Settings.')).toBeInTheDocument()
+  })
+
+  it('names the one unconfirmed field, and says that later fields stay Personal (W3B-1)', async () => {
+    const field = (name: string, confirmed: boolean) => ({
+      field: name,
+      kind: 'log_field' as const,
+      class: 'personal' as const,
+      confirmed,
+      suggested_class: null,
+      suggestion_reason: null,
+      first_seen_at: null,
+    })
+    const later = 'Log fields that appear later stay Personal until a person confirms them in Settings.'
+    appState(appIds.app).telemetryFields = [field('customer_email', false), field('order_id', true)]
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.unconfirmed_telemetry_fields = 1
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(await within(d).findByRole('group', { name: /customer_email/ })).toBeInTheDocument()
+    expect(within(d).queryByRole('group', { name: /order_id/ })).not.toBeInTheDocument()
+    expect(within(d).getByText(later)).toBeInTheDocument()
+  })
+
+  it('says that later log fields stay Personal also when the request names none', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText(/^Log fields that appear later stay Personal/)).toBeInTheDocument()
   })
 
   it('does not claim that nothing changes when the request does not say (an older server)', async () => {
@@ -394,6 +424,28 @@ describe('app Logs tab (P-132, card U-4c)', () => {
     expect(await within(emptyLookup).findByText('No Personal log fields are known for this app yet.')).toBeInTheDocument()
     expect(within(emptyLookup).getByRole('button', { name: 'Find records' })).toBeDisabled()
     expect(within(emptyLookup).queryByRole('option', { name: 'email' })).not.toBeInTheDocument()
+  })
+
+  it('reads at most 2,000 fields for the person lookup, only when it opens, and says when there are more', async () => {
+    const seen = recordRequests()
+    const s = appState(appIds.app)
+    s.telemetryFields = Array.from({ length: 2001 }, (_, i) => ({
+      field: `field_${String(i).padStart(4, '0')}`,
+      kind: 'log_field' as const,
+      class: i ? ('normal' as const) : ('personal' as const),
+      confirmed: true,
+      suggested_class: null,
+      suggestion_reason: null,
+      first_seen_at: null,
+    }))
+    const reads = () => seen.filter((r) => r.path.includes('/telemetry-fields')).length
+    const { user } = renderApp(`${app}/logs`)
+    const open = await screen.findByRole('button', { name: 'Look up a person' })
+    expect(reads()).toBe(0)
+    await user.click(open)
+    const lookup = await dialog('Look up a person')
+    expect(await within(lookup).findByText('This app has more than 2000 log fields. Only the first 2000 are in this list.')).toBeInTheDocument()
+    expect(reads()).toBe(20)
   })
 })
 

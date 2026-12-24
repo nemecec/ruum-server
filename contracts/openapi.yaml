@@ -11337,7 +11337,7 @@ components:
                       - type: 'null'
             apis_changed:
               type: array
-              description: The APIs of app.yaml that the publish adds (`from` is `null`), changes (visibility, audience, scopes or `granted_by`), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change.
+              description: The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change.
               items:
                 type: object
                 required: [api, from, to]
@@ -11450,11 +11450,14 @@ components:
     AppApiTerms:
       type: object
       description: What an API declared in `apis` of app.yaml exposes.
-      required: [visibility, audience, scopes, granted_by]
+      required: [visibility, protocol, audience, scopes, preview_scopes, granted_by]
       properties:
         visibility:
           type: string
           enum: [internal, external]
+        protocol:
+          type: string
+          enum: [http, events]
         audience:
           type: array
           description: Sorted audience of an `external` API (`["users"]` when omitted); empty for an `internal` API.
@@ -11466,8 +11469,13 @@ components:
           description: The scopes of the API, sorted.
           items:
             type: string
+        preview_scopes:
+          type: array
+          description: The scopes that previews of calling apps may use, which run code that no person approved; sorted, empty when omitted.
+          items:
+            type: string
         granted_by:
-          description: Optional app role whose active holders may grant scopes besides `manage`.
+          description: The app role whose active holders may grant the scopes to other apps, besides people with `manage`; `null` when there is none.
           type: [string, 'null']
     FlagChange:
       type: object

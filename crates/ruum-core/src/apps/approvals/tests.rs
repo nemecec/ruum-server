@@ -2136,6 +2136,10 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     };
     let e = check_bound(&a, &d.archive.content_hash, &publish2).unwrap_err();
     assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    // The agent reads that it has to ask again, not that somebody changed its app.yaml.
+    let said = e.to_string();
+    assert!(said.contains("Ruum was updated"), "{said}");
+    assert!(said.contains("without approval_id"), "{said}");
     let now = Requested {
         manifest_hash: a.bound_manifest_hash,
         ..before
@@ -2293,11 +2297,11 @@ async fn an_agent_confirms_no_classes_with_its_publish() {
 }
 
 /// Backlog W3B-1: an agent's publish request reports the real count of unconfirmed telemetry
-/// fields of the app (not a constant 0), and confirming them drops the count without making
-/// the approved publish stale.
+/// fields of the app (not a constant 0). The count is not bound: confirming a field, or a field
+/// that comes in after the decision, does not make the approval stale.
 #[tokio::test]
 async fn a_request_counts_unconfirmed_telemetry_fields() {
-    use crate::telemetry::classes::{FieldKind, TelemetryFieldStore};
+    use crate::telemetry::FieldKind;
 
     let w = world().await;
     let app = w.app("Telemetry count").await;
@@ -2311,7 +2315,10 @@ async fn a_request_counts_unconfirmed_telemetry_fields() {
     let dep = w.preview(&agent, app, site).await;
     // Before any field is recorded: 0.
     let id0 = w.ask(&agent, app, dep).await;
-    assert_eq!(w.row(app, id0).await.changes["unconfirmed_telemetry_fields"], 0);
+    assert_eq!(
+        w.row(app, id0).await.changes["unconfirmed_telemetry_fields"],
+        0
+    );
     w.decide(&w.o(), app, id0, json!({ "decision": "deny" }))
         .await
         .unwrap();
@@ -2327,7 +2334,10 @@ async fn a_request_counts_unconfirmed_telemetry_fields() {
         .await
         .unwrap();
     let id1 = w.ask(&agent, app, dep).await;
-    assert_eq!(w.row(app, id1).await.changes["unconfirmed_telemetry_fields"], 1);
+    assert_eq!(
+        w.row(app, id1).await.changes["unconfirmed_telemetry_fields"],
+        1
+    );
     // Approving and confirming the field in the same decision lets the publish succeed (the
     // unconfirmed field count is intentionally not in CHANGE_KEYS).
     w.decide(
@@ -2345,11 +2355,25 @@ async fn a_request_counts_unconfirmed_telemetry_fields() {
     )
     .await
     .unwrap();
+    // A field that comes in after the decision does not end the approval; it stays unconfirmed.
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "customer_phone".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
     w.publish(&agent, app, dep, Some(id1)).await.unwrap();
-    // A subsequent request now sees 0 unconfirmed fields.
+    // The next request counts only the later field.
     let dep2 = w.preview(&agent, app, site).await;
     let id2 = w.ask(&agent, app, dep2).await;
-    assert_eq!(w.row(app, id2).await.changes["unconfirmed_telemetry_fields"], 0);
+    assert_eq!(
+        w.row(app, id2).await.changes["unconfirmed_telemetry_fields"],
+        1
+    );
 }
 
 /// Pure rules for `apis_changed` and `secret_names` (card APPROVER).
@@ -2418,6 +2442,7 @@ fn apis_and_secrets_are_compared() {
     assert_eq!(diff[0]["api"], "billing");
     assert_eq!(diff[0]["from"], Value::Null);
     assert_eq!(diff[0]["to"]["audience"], json!([]));
+    assert_eq!(diff[0]["to"]["preview_scopes"], json!([]));
     assert_eq!(diff[1]["api"], "internal_only");
     assert_eq!(diff[1]["to"], Value::Null);
     assert_eq!(diff[2]["api"], "orders");
@@ -2432,7 +2457,7 @@ fn apis_and_secrets_are_compared() {
 }
 
 /// Card APPROVER: an agent's approval is bound to `apis_changed` (visibility, audience, scopes,
-/// `granted_by`, or an API brought back after live removed it). Uses one folder so only
+/// `granted_by`, previews, protocol, or an API brought back after live removed it). Uses one folder so only
 /// `apis_changed` differs when live changes between decision and use.
 #[tokio::test]
 async fn a_request_names_offered_apis_and_binds_them() {
@@ -2441,61 +2466,56 @@ async fn a_request_names_offered_apis_and_binds_them() {
     let removed = "runtime: static\nroles:\n  approver:\n    description: Can grant\n";
     let internal = "runtime: static\nroles:\n  approver:\n    description: Can grant\napis:\n  orders:\n    visibility: internal\n    protocol: http\n    spec: o.yaml\n    scopes: [orders.read, orders.write]\n    granted_by: approver\n";
     let narrow_audience = FULL.replace("audience: [users, partners]", "audience: [users]");
-    let narrow_scopes = FULL.replace("scopes: [orders.read, orders.write]", "scopes: [orders.read]");
+    let narrow_scopes = FULL.replace(
+        "scopes: [orders.read, orders.write]",
+        "scopes: [orders.read]",
+    );
     let no_granter = FULL.replace("    granted_by: approver\n", "");
+    let preview = format!("{FULL}    preview_scopes: [orders.read]\n");
+    let events = FULL.replace("protocol: http", "protocol: events");
     let full_terms = json!({
         "visibility": "external",
+        "protocol": "http",
         "audience": ["partners", "users"],
         "scopes": ["orders.read", "orders.write"],
+        "preview_scopes": [],
         "granted_by": "approver",
     });
+    // The live version differs in exactly one term; `from` is the full terms with that one.
+    let with = |term: &str, value: Value| {
+        let mut t = full_terms.clone();
+        t[term] = value;
+        t
+    };
+    let mut internal_terms = with("visibility", json!("internal"));
+    internal_terms["audience"] = json!([]);
 
     for (case_name, live_yaml, expected_from) in [
         ("brought_back", removed.to_owned(), Value::Null),
-        (
-            "visibility",
-            internal.to_owned(),
-            json!({
-                "visibility": "internal",
-                "audience": [],
-                "scopes": ["orders.read", "orders.write"],
-                "granted_by": "approver",
-            }),
-        ),
+        ("visibility", internal.to_owned(), internal_terms),
         (
             "audience",
             narrow_audience,
-            json!({
-                "visibility": "external",
-                "audience": ["users"],
-                "scopes": ["orders.read", "orders.write"],
-                "granted_by": "approver",
-            }),
+            with("audience", json!(["users"])),
         ),
         (
             "scopes",
             narrow_scopes,
-            json!({
-                "visibility": "external",
-                "audience": ["partners", "users"],
-                "scopes": ["orders.read"],
-                "granted_by": "approver",
-            }),
+            with("scopes", json!(["orders.read"])),
         ),
+        ("granted_by", no_granter, with("granted_by", Value::Null)),
         (
-            "granted_by",
-            no_granter,
-            json!({
-                "visibility": "external",
-                "audience": ["partners", "users"],
-                "scopes": ["orders.read", "orders.write"],
-                "granted_by": null,
-            }),
+            "preview_scopes",
+            preview,
+            with("preview_scopes", json!(["orders.read"])),
         ),
+        ("protocol", events, with("protocol", json!("events"))),
     ] {
         let w = world().await;
         let app = w.app(&format!("Apis {case_name}")).await;
-        let folder = w.node(w.folder, &format!("apis-{case_name}"), NodeKind::Folder).await;
+        let folder = w
+            .node(w.folder, &format!("apis-{case_name}"), NodeKind::Folder)
+            .await;
         let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
         let idx = w.node(folder, "index.html", NodeKind::File).await;
         let spec = w.node(folder, "o.yaml", NodeKind::File).await;
@@ -2508,7 +2528,13 @@ async fn a_request_names_offered_apis_and_binds_them() {
             .await
             .unwrap();
         w.s.transfers
-            .put_content(&w.o(), yaml, bytes::Bytes::from(FULL.as_bytes().to_vec()), None, None)
+            .put_content(
+                &w.o(),
+                yaml,
+                bytes::Bytes::from(FULL.as_bytes().to_vec()),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let first = w.preview(&w.o(), app, folder).await;
@@ -2516,20 +2542,34 @@ async fn a_request_names_offered_apis_and_binds_them() {
         let agent = w.agent(w.owner).await;
         let dep = w.preview(&agent, app, folder).await;
         let id = w.ask(&agent, app, dep).await;
-        assert_eq!(w.row(app, id).await.changes["apis_changed"], json!([]), "{case_name}");
+        assert_eq!(
+            w.row(app, id).await.changes["apis_changed"],
+            json!([]),
+            "{case_name}"
+        );
         w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
             .await
             .unwrap();
         // Change only the live manifest in the same folder between decision and use.
         w.s.transfers
-            .put_content(&w.o(), yaml, bytes::Bytes::from(live_yaml.into_bytes()), None, None)
+            .put_content(
+                &w.o(),
+                yaml,
+                bytes::Bytes::from(live_yaml.into_bytes()),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let other = w.preview(&w.o(), app, folder).await;
         w.publish(&w.o(), app, other, None).await.unwrap();
         let live = w.live(app).await;
         let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
-        assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{case_name}: {e:?}");
+        assert_eq!(
+            hint(&e).as_deref(),
+            Some("approval_stale"),
+            "{case_name}: {e:?}"
+        );
         assert_eq!(w.live(app).await, live, "{case_name}");
         // Asking again names the API change against the new live version.
         let id2 = w.ask(&agent, app, dep).await;
@@ -2568,7 +2608,13 @@ async fn a_request_names_new_secrets_and_binds_them() {
         .await
         .unwrap();
     w.s.transfers
-        .put_content(&w.o(), yaml, bytes::Bytes::from_static(WITH_SECRET), None, None)
+        .put_content(
+            &w.o(),
+            yaml,
+            bytes::Bytes::from_static(WITH_SECRET),
+            None,
+            None,
+        )
         .await
         .unwrap();
     let first = w.preview(&w.o(), app, folder).await;
@@ -2583,7 +2629,13 @@ async fn a_request_names_new_secrets_and_binds_them() {
         .unwrap();
     // Live drops STRIPE_KEY between decision and use (same folder, so only `secrets_added` differs).
     w.s.transfers
-        .put_content(&w.o(), yaml, bytes::Bytes::from_static(MANIFEST), None, None)
+        .put_content(
+            &w.o(),
+            yaml,
+            bytes::Bytes::from_static(MANIFEST),
+            None,
+            None,
+        )
         .await
         .unwrap();
     let other = w.preview(&w.o(), app, folder).await;

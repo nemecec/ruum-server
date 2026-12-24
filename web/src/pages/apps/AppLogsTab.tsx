@@ -385,17 +385,17 @@ function LogRecordPanel({
   )
 }
 
-/** Reads every page of telemetry fields for an app (up to 20 pages = 2,000 fields; backlog P-194). */
-async function listAllTelemetryFields(appId: string): Promise<TelemetryField[]> {
-  const all: TelemetryField[] = []
+/** Reads the telemetry fields of an app, at most 2,000 (backlog P-194). `more`: there are others. */
+async function listAllTelemetryFields(appId: string): Promise<{ items: TelemetryField[]; more: boolean }> {
+  const items: TelemetryField[] = []
   let cursor: string | undefined
   for (let i = 0; i < 20; i++) {
     const page = await listTelemetryFields(appId, { limit: 100, ...(cursor ? { cursor } : {}) })
-    all.push(...page.items)
-    if (!page.next_cursor) break
+    items.push(...page.items)
+    if (!page.next_cursor) return { items, more: false }
     cursor = page.next_cursor
   }
-  return all
+  return { items, more: true }
 }
 
 /** "Look up a person" (APP-14, P-194): computes a stand-in once and clears the typed value immediately. */
@@ -410,7 +410,7 @@ function LookupPersonDialog({
 }) {
   const fields = useApi(() => listAllTelemetryFields(appId), [appId])
   const personalFields = useMemo(
-    () => [...new Set((fields.data ?? []).filter((f) => f.class === 'personal').map((f) => f.field))],
+    () => [...new Set((fields.data?.items ?? []).filter((f) => f.class === 'personal').map((f) => f.field))],
     [fields.data],
   )
   const [field, setField] = useState('')
@@ -475,6 +475,7 @@ function LookupPersonDialog({
             </Field>
           </>
         )}
+        {fields.data?.more && <Note>{t('apps.logs.lookup.moreFields', { n: fields.data.items.length })}</Note>}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={onClose} disabled={busy}>

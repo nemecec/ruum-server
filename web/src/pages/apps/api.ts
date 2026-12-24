@@ -23,25 +23,8 @@ export type AppDomainList = Schemas['AppDomainList']
 export type AppApiKey = Schemas['AppApiKey']
 export type AppApiKeyCreated = Schemas['AppApiKeyCreated']
 export type CreateAppApiKeyRequest = Schemas['CreateAppApiKeyRequest']
-/** What an API declared in `apis` of app.yaml exposes (`AppApiTerms` in contracts/openapi.yaml). */
-export type AppApiTerms = {
-  visibility: 'internal' | 'external'
-  audience: ('users' | 'agents' | 'partners' | 'public')[]
-  scopes: string[]
-  granted_by: string | null
-}
-export type AppApiChange = {
-  api: string
-  from: AppApiTerms | null
-  to: AppApiTerms | null
-}
-export type AppApproval = Omit<Schemas['AppApproval'], 'changes'> & {
-  changes: Schemas['AppApproval']['changes'] & {
-    apis_changed?: AppApiChange[]
-    secrets_added?: string[]
-    secrets_removed?: string[]
-  }
-}
+export type AppApiTerms = Schemas['AppApiTerms']
+export type AppApproval = Schemas['AppApproval']
 export type DecideAppApprovalRequest = Schemas['DecideAppApprovalRequest']
 export type AppMetrics = Schemas['AppMetrics']
 export type AppTrace = Schemas['AppTrace']

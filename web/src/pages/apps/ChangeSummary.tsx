@@ -37,20 +37,22 @@ export function changeText(c: Change): string {
       return t('apps.changes.api.removed', { api: shownName(c.api), target: shownName(c.target) })
     case 'offeredApi.new':
     case 'offeredApi.changed': {
-      const api = shownName(c.api)
-      const scopes = list(c.scopes.map(shownName))
-      const base =
-        c.visibility === 'external'
-          ? t(c.kind === 'offeredApi.new' ? 'apps.changes.offeredApi.external.new' : 'apps.changes.offeredApi.external.changed', {
-              api,
-              audience: c.audience.length ? list(c.audience.map((who) => t('apps.changes.offeredApi.audience', { who: shownName(who) }))) : t('apps.changes.offeredApi.noAudience'),
-              scopes,
+      const { visibility, protocol, audience, scopes, preview_scopes, granted_by } = c.terms
+      const isNew = c.kind === 'offeredApi.new'
+      const values = { api: shownName(c.api), scopes: list(scopes.map(shownName)) }
+      let text =
+        visibility === 'external'
+          ? t(isNew ? 'apps.changes.offeredApi.external.new' : 'apps.changes.offeredApi.external.changed', {
+              ...values,
+              audience: audience.length
+                ? list(audience.map((who) => t('apps.changes.offeredApi.audience', { who })))
+                : t('apps.changes.offeredApi.noAudience'),
             })
-          : t(c.kind === 'offeredApi.new' ? 'apps.changes.offeredApi.internal.new' : 'apps.changes.offeredApi.internal.changed', {
-              api,
-              scopes,
-            })
-      return c.grantedBy ? t('apps.changes.offeredApi.granter', { text: base, role: shownName(c.grantedBy) }) : base
+          : t(isNew ? 'apps.changes.offeredApi.internal.new' : 'apps.changes.offeredApi.internal.changed', values)
+      if (protocol === 'events') text = t('apps.changes.offeredApi.events', { text })
+      if (granted_by) text = t('apps.changes.offeredApi.granter', { text, role: shownName(granted_by) })
+      if (preview_scopes.length) text = t('apps.changes.offeredApi.previews', { text, scopes: list(preview_scopes.map(shownName)) })
+      return text
     }
     case 'offeredApi.removed':
       return t('apps.changes.offeredApi.removed', { api: shownName(c.api) })

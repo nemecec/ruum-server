@@ -50,7 +50,7 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
-import { approvalPowerChanges } from './changes'
+import { approvalPowerChanges, changeTexts } from './changes'
 import { changeText } from './ChangeSummary'
 import { SourceFolder } from './DeploymentPage'
 
@@ -221,6 +221,8 @@ function ApprovalBody({
   const moreTf = Math.max(0, a.changes.unconfirmed_telemetry_fields - tfItems.length)
   const hasMoreTf = Boolean(unconfirmedTf.data) && (moreTf > 0 || Boolean(unconfirmedTf.data?.next_cursor))
 
+  // `null`: the request does not say, so the dialog says that instead of "nothing changes".
+  const powers = approvalPowerChanges(a.changes)
   // Hidden characters in any untrusted name shown in this dialog (WEB-7, S-106).
   const hidden = [
     rawAgentName,
@@ -230,12 +232,7 @@ function ApprovalBody({
     ...a.changes.bindings_removed,
     ...a.changes.roles_added,
     ...a.changes.roles_removed,
-    ...(a.changes.roles_changed ?? []).map((r) => r.role),
-    ...(a.changes.egress?.to.hosts ?? []),
-    ...(a.changes.jobs_changed ?? []).flatMap((j) => [j.job, j.to?.path, j.to?.schedule]),
-    ...(a.changes.apis_changed ?? []).flatMap((x) => [x.api, ...(x.to?.scopes ?? []), x.to?.granted_by]),
-    ...(a.changes.secrets_added ?? []),
-    ...(a.changes.secrets_removed ?? []),
+    ...changeTexts(powers ?? []),
     ...a.changes.secrets_missing,
     ...a.changes.migrations.flatMap((m) => [m.binding, m.name]),
     ...(a.changes.force_across ?? []).map((m) => m.name),
@@ -243,8 +240,6 @@ function ApprovalBody({
     ...tfItems.flatMap((f) => [f.field, f.suggestion_reason]),
   ].some((x) => hasHidden(x, true))
 
-  // `null`: the request does not say, so the dialog says that instead of "nothing changes".
-  const powers = approvalPowerChanges(a.changes)
   const previewUrl = app.previews.find((p) => p.id === a.deployment_id)?.url
   const hasChanges =
     powers === null ||
@@ -316,7 +311,7 @@ function ApprovalBody({
         </Text>
       </Row>
 
-      {hidden && <Note tone="warning">{t('database.review.hiddenChars')}</Note>}
+      {hidden && <Note tone="warning">{t('apps.changes.hiddenChars')}</Note>}
 
       {!pending && (
         <Note tone={a.status === 'approved' || a.status === 'used' ? 'success' : 'info'}>
@@ -353,7 +348,7 @@ function ApprovalBody({
       <Stack gap={2}>
         <h3>{t('apps.changes.title')}</h3>
         <UntrustedNote>{t('apps.changes.untrustedMark')}</UntrustedNote>
-        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown')}</Note>}
+        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown', { agent: agentName })}</Note>}
         {a.changes.source && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {
@@ -469,6 +464,13 @@ function ApprovalBody({
             </Note>
           )}
         </Stack>
+      )}
+
+      {/* The number of fields is not bound to the approval: more can come in at any time. */}
+      {pending && canDecide && (
+        <Text tone="muted" size="sm">
+          {t('apps.approvals.telemetryLater')}
+        </Text>
       )}
 
       {pending && canDecide && !canManage && a.changes.unconfirmed_telemetry_fields > 0 && (

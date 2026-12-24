@@ -1859,8 +1859,10 @@ mod tests {
         let by_a = UserId(uuid::Uuid::now_v7());
         let ctx_a = crate::apps::store::conformance::ctx(ta, by_a);
         let s: Arc<dyn TelemetryFieldStore> = Arc::new(MemoryFieldStore::new(None));
-        unconfirmed_count_tracks_confirmations_and_tenants(s, &ctx_a, by_a, app_a, app_a2, tb, app_b)
-            .await;
+        unconfirmed_count_tracks_confirmations_and_tenants(
+            s, &ctx_a, by_a, app_a, app_a2, tb, app_b,
+        )
+        .await;
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1887,15 +1889,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let s: Arc<dyn TelemetryFieldStore> = Arc::new(PgFieldStore::new(pool.clone()));
-        unconfirmed_count_tracks_confirmations_and_tenants(
-            s,
-            &ctx(ta, ua),
-            ua,
-            na,
-            na2,
-            tb,
-            nb,
-        )
-        .await;
+        unconfirmed_count_tracks_confirmations_and_tenants(s, &ctx(ta, ua), ua, na, na2, tb, nb)
+            .await;
     }
 }

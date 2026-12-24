@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
 import type { AppApproval, Deployment } from '../../pages/apps/api'
+import { changeText } from '../../pages/apps/ChangeSummary'
 import { approvalPowerChanges, deploymentChanges, egressAndJobChanges } from '../../pages/apps/changes'
 
 const actor = { actor: { type: 'user', id: 'u1' }, on_behalf_of: null } as unknown as Schemas['ActorPair']
@@ -220,8 +221,8 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
     const after = {
       runtime: 'static',
       apis: {
-        orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.write', 'orders.read'], audience: ['partners', 'users'], granted_by: 'approver' },
-        fresh: { visibility: 'internal', protocol: 'http', spec: 'f.yaml', scopes: ['f.read'] },
+        orders: { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.write', 'orders.read'], preview_scopes: ['orders.read'], audience: ['partners', 'users'], granted_by: 'approver' },
+        fresh: { visibility: 'internal', protocol: 'events', spec: 'f.yaml', scopes: ['f.read'] },
       },
       secrets: { KEPT_KEY: {}, NEW_KEY: { generate: 'random-32-bytes' } },
     }
@@ -232,12 +233,12 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
       egress: null,
       jobs_changed: [],
       apis_changed: [
-        { api: 'fresh', from: null, to: { visibility: 'internal', audience: [], scopes: ['f.read'], granted_by: null } },
-        { api: 'gone', from: { visibility: 'internal', audience: [], scopes: ['g.read'], granted_by: null }, to: null },
+        { api: 'fresh', from: null, to: { visibility: 'internal', protocol: 'events', audience: [], scopes: ['f.read'], preview_scopes: [], granted_by: null } },
+        { api: 'gone', from: { visibility: 'internal', protocol: 'http', audience: [], scopes: ['g.read'], preview_scopes: [], granted_by: null }, to: null },
         {
           api: 'orders',
-          from: { visibility: 'external', audience: ['users'], scopes: ['orders.read'], granted_by: null },
-          to: { visibility: 'external', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], granted_by: 'approver' },
+          from: { visibility: 'external', protocol: 'http', audience: ['users'], scopes: ['orders.read'], preview_scopes: [], granted_by: null },
+          to: { visibility: 'external', protocol: 'http', audience: ['partners', 'users'], scopes: ['orders.read', 'orders.write'], preview_scopes: ['orders.read'], granted_by: 'approver' },
         },
       ],
       secrets_added: ['NEW_KEY'],
@@ -251,13 +252,29 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
       warn: true,
       kind: 'offeredApi.changed',
       api: 'orders',
-      visibility: 'external',
-      audience: ['partners', 'users'],
-      scopes: ['orders.read', 'orders.write'],
-      grantedBy: 'approver',
+      terms: c.apis_changed![2].to,
     })
+    expect(lines.map(changeText)).toContain(
+      'Changed external API orders for partners, users (scopes: orders.read, orders.write); role approver can grant it; previews of other apps can use: orders.read',
+    )
+    expect(lines.map(changeText)).toContain('Offers internal API fresh (scopes: f.read); events, not requests')
     expect(lines).toContainEqual({ sign: 'added', kind: 'secret.new', name: 'NEW_KEY' })
     expect(lines).toContainEqual({ sign: 'removed', kind: 'secret.removed', name: 'OLD_KEY' })
+  })
+
+  it.each([
+    ['visibility', 'internal'],
+    ['protocol', 'events'],
+    ['audience', ['users', 'public']],
+    ['scopes', ['orders.read', 'orders.write']],
+    ['preview_scopes', ['orders.read']],
+    ['granted_by', 'approver'],
+  ])('a person sees that %s of an offered API changes', (term, value) => {
+    const orders = { visibility: 'external', protocol: 'http', spec: 'o.yaml', scopes: ['orders.read'], audience: ['users'] }
+    const of = (spec: object) => dep({ manifest: { runtime: 'static', apis: { orders: spec } }, bindings: [] })
+    const live = { ...of(orders), environment: 'live' as const }
+    expect(deploymentChanges(of({ ...orders }), live)).toEqual([])
+    expect(deploymentChanges(of({ ...orders, [term]: value }), live)).toMatchObject([{ kind: 'offeredApi.changed', api: 'orders', warn: true }])
   })
 
   it('says that it does not know when the request has no such fields', () => {

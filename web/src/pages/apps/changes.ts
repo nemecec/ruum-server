@@ -1,8 +1,8 @@
 // What changes when a deployment goes live (card UI-APPS; docs/ux/apps/components.md 4.31, the
 // change summary of the publish dialog). The page compares the app.yaml of the deployment that goes
 // live with the one of the live version: access (bindings), app roles and their powers
-// (`default`, `grants_roles`), table changes (migrations), secrets, the internet addresses that the
-// app's server may reach (`egress.allow`) and its scheduled jobs. An app's app.yaml is
+// (`default`, `grants_roles`), table changes (migrations), the APIs that it offers, secrets, the
+// internet addresses that the app's server may reach (`egress.allow`) and its scheduled jobs. An app's app.yaml is
 // untrusted: a preview can quietly give a harmless-looking role the power to give every app role,
 // so the person who publishes sees each such change in words before the button works.
 
@@ -28,10 +28,7 @@ export type Change =
       warn?: boolean
       kind: 'offeredApi.new' | 'offeredApi.changed'
       api: string
-      visibility: 'internal' | 'external'
-      audience: string[]
-      scopes: string[]
-      grantedBy: string | null
+      terms: AppApiTerms
     }
   | { sign: ChangeSign; warn?: boolean; kind: 'offeredApi.removed'; api: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'role.new' | 'role.removed' | 'role.grantsOn' | 'role.grantsOff' | 'role.defaultOn' | 'role.defaultOff'; role: string }
@@ -51,6 +48,12 @@ function isObj(v: unknown): v is Obj {
 
 function entries(v: unknown): [string, Obj][] {
   return isObj(v) ? Object.entries(v).filter((e): e is [string, Obj] => isObj(e[1])) : []
+}
+
+/** Every text of the lines, for {@link hasHidden}: names come from app.yaml and from nodes. */
+export function changeTexts(changes: Change[]): string[] {
+  const texts = (v: unknown): string[] => (typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(texts) : isObj(v) ? Object.values(v).flatMap(texts) : [])
+  return changes.flatMap(texts)
 }
 
 /** The secret names of app.yaml: a list of names, or an object with one entry per name. */
@@ -109,9 +112,21 @@ function apiTerms(spec: Obj): AppApiTerms {
         ? [...new Set(spec.audience.filter((x): x is AppApiTerms['audience'][number] => typeof x === 'string'))].sort()
         : ['users' as const]
       : []
-  const scopes = [...new Set(scopesOf(spec))].sort()
-  const granted_by = typeof spec.granted_by === 'string' ? spec.granted_by : null
-  return { visibility, audience, scopes, granted_by }
+  const preview = Array.isArray(spec.preview_scopes) ? spec.preview_scopes.filter((x): x is string => typeof x === 'string') : []
+  return {
+    visibility,
+    protocol: spec.protocol === 'events' ? 'events' : 'http',
+    audience,
+    scopes: [...new Set(scopesOf(spec))].sort(),
+    preview_scopes: [...new Set(preview)].sort(),
+    granted_by: typeof spec.granted_by === 'string' ? spec.granted_by : null,
+  }
+}
+
+/** The line for an API that the version offers with the terms `to`, and the live version with `from` (`null`: not there). */
+function offeredApiChange(api: string, from: AppApiTerms | null, to: AppApiTerms | null): Change {
+  if (!to) return { sign: 'removed', warn: true, kind: 'offeredApi.removed', api }
+  return { sign: from ? 'changed' : 'added', warn: true, kind: from ? 'offeredApi.changed' : 'offeredApi.new', api, terms: to }
 }
 
 /**
@@ -142,20 +157,7 @@ export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null
     if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
     if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
   }
-  for (const { api, from, to } of c.apis_changed) {
-    if (to)
-      out.push({
-        sign: from ? 'changed' : 'added',
-        warn: true,
-        kind: from ? 'offeredApi.changed' : 'offeredApi.new',
-        api,
-        visibility: to.visibility,
-        audience: to.audience,
-        scopes: to.scopes,
-        grantedBy: to.granted_by,
-      })
-    else out.push({ sign: 'removed', warn: true, kind: 'offeredApi.removed', api })
-  }
+  for (const { api, from, to } of c.apis_changed) out.push(offeredApiChange(api, from, to))
   for (const name of c.secrets_added) out.push({ sign: 'added', kind: 'secret.new', name })
   for (const name of c.secrets_removed) out.push({ sign: 'removed', kind: 'secret.removed', name })
   // The request has no word for a first publish; the sign is not shown.
@@ -289,25 +291,13 @@ export function deploymentChanges(next: Deployment, live: Deployment | null, par
   }
   for (const [binding, names] of byBinding) out.push({ sign: 'changed', warn: true, kind: 'tables', binding, names })
 
-  // Offered APIs (`apis` of app.yaml): visibility, audience, scopes and optional `granted_by` role.
+  // The APIs that the app offers (`apis` of app.yaml), with every term that the platform enforces.
   const oldApis = new Map(entries(before.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
   const newApis = new Map(entries(now.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
   for (const api of [...new Set([...oldApis.keys(), ...newApis.keys()])].sort()) {
-    const old = oldApis.get(api)
-    const cur = newApis.get(api)
-    if (old && cur && same(old, cur)) continue
-    if (cur)
-      out.push({
-        sign: old ? 'changed' : 'added',
-        warn: true,
-        kind: old ? 'offeredApi.changed' : 'offeredApi.new',
-        api,
-        visibility: cur.visibility,
-        audience: cur.audience,
-        scopes: cur.scopes,
-        grantedBy: cur.granted_by,
-      })
-    else out.push({ sign: 'removed', warn: true, kind: 'offeredApi.removed', api })
+    const from = oldApis.get(api) ?? null
+    const to = newApis.get(api) ?? null
+    if (!same(from, to)) out.push(offeredApiChange(api, from, to))
   }
 
   // Secrets, by name (values are never read).

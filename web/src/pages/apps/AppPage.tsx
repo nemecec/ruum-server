@@ -53,7 +53,7 @@ import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
-import { deploymentChanges } from './changes'
+import { changeTexts, deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
@@ -477,8 +477,7 @@ export function PublishDialog(props: {
     app.node.name,
     d.label,
     d.created_by.actor.display_name,
-    ...d.bindings.flatMap((b) => [b.name, b.target_name, b.api, ...b.scopes]),
-    ...d.migrations.flatMap((m) => [m.binding, m.name]),
+    ...changeTexts(changes ?? []),
     ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
   ].some((x) => hasHidden(x, true))
   // Check whether any entered secrets declared by this deployment still have no value (P-132).
@@ -628,7 +627,7 @@ export function PublishDialog(props: {
     // Escape and the close button do nothing while the request runs (design-system 4.12).
     <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
       <Stack gap={4}>
-        {hidden && <Note tone="warning">{t('database.review.hiddenChars')}</Note>}
+        {hidden && <Note tone="warning">{t('apps.changes.hiddenChars')}</Note>}
         {byAgent && <UntrustedNote>{t('apps.publish.agentPreviewMark')}</UntrustedNote>}
         <ChangeSummary d={d} changes={changes} />
         {missingSecrets.length > 0 && (

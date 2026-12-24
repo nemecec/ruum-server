@@ -7200,6 +7200,16 @@ export interface components {
                     from: components["schemas"]["AppJobTerms"] | null;
                     to: components["schemas"]["AppJobTerms"] | null;
                 }[];
+                /** @description The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change. */
+                apis_changed?: {
+                    api: string;
+                    from: components["schemas"]["AppApiTerms"] | null;
+                    to: components["schemas"]["AppApiTerms"] | null;
+                }[];
+                /** @description The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added. */
+                secrets_added?: components["schemas"]["AppSecretName"][];
+                /** @description The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets. */
+                secrets_removed?: components["schemas"]["AppSecretName"][];
                 secrets_missing: components["schemas"]["AppSecretName"][];
                 migrations: components["schemas"]["AppMigrationRun"][];
                 /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
@@ -7243,6 +7253,21 @@ export interface components {
             path: string;
             /** @description The time limit of one run, also when app.yaml names none. */
             timeout_seconds: number;
+        };
+        /** @description What an API declared in `apis` of app.yaml exposes. */
+        AppApiTerms: {
+            /** @enum {string} */
+            visibility: "internal" | "external";
+            /** @enum {string} */
+            protocol: "http" | "events";
+            /** @description Sorted audience of an `external` API (`["users"]` when omitted); empty for an `internal` API. */
+            audience: ("users" | "agents" | "partners" | "public")[];
+            /** @description The scopes of the API, sorted. */
+            scopes: string[];
+            /** @description The scopes that previews of calling apps may use, which run code that no person approved; sorted, empty when omitted. */
+            preview_scopes: string[];
+            /** @description The app role whose active holders may grant the scopes to other apps, besides people with `manage`; `null` when there is none. */
+            granted_by: string | null;
         };
         FlagChange: {
             from: boolean;

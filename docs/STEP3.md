@@ -878,6 +878,12 @@ The approval is bound to them. A request that was made before the server knew th
 and the agent asks again. A server of the release before refuses the approval of a new request too
 (the bound manifest hash has a version), so a rollout never uses one by the old rules.
 
+**APIs, secrets and log fields (APPROVER)**: `changes` also has `apis_changed` (the outside
+interfaces of `apis` in app.yaml with all their terms, before and after), `secrets_added` and
+`secrets_removed`. The approval names and binds them, and both publish dialogs show them.
+`unconfirmed_telemetry_fields` is the real number of log fields that nobody confirmed. It is not bound,
+because a field can come in at any time; an unconfirmed field stays at least `personal`.
+
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`
 and then `createAppDeployment` with `source.kind: folder`. `AppDeployment.source` names the file

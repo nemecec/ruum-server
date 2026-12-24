@@ -315,9 +315,9 @@ const CHANGE_KEYS: &[&str] = &[
     // lose a job or an address between the decision and the use. As above for an older request.
     "egress",
     "jobs_changed",
-    // What APIs the app offers and which secrets it asks for (card APPROVER): the live version can
-    // change an API's visibility, audience, scopes or granter, or drop a secret, between the
-    // decision and the use. As above for an older request.
+    // The APIs that the app offers and the secrets that it asks for (card APPROVER): the live
+    // version can close or narrow an API, or drop a secret, between the decision and the use. As
+    // above for an older request.
     "apis_changed",
     "secrets_added",
     "secrets_removed",
@@ -421,47 +421,35 @@ fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
 }
 
 /// The offered APIs of `app.yaml` that the publish adds, changes or removes, by name, before and
-/// after (`null`: not there), with their visibility, audience (`external` only; `["users"]` when
-/// omitted), scopes and optional `granted_by` role (card APPROVER, WEB-1).
+/// after (`null`: not there), with every term that the platform enforces (card APPROVER), read by
+/// the parser that the gateways use ([`super::apis::manifest_apis`]). The audience counts only for
+/// an `external` API.
 fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    use std::collections::BTreeSet;
     let apis = |m: Option<&Value>| -> BTreeMap<String, Value> {
-        m.and_then(|m| m.get("apis"))
-            .and_then(Value::as_object)
+        m.map(super::apis::manifest_apis)
+            .unwrap_or_default()
             .into_iter()
-            .flatten()
-            .map(|(name, a)| {
-                let visibility = a
-                    .get("visibility")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let audience: std::collections::BTreeSet<&str> = if visibility == "external" {
-                    match a.get("audience").and_then(Value::as_array) {
-                        Some(arr) => arr.iter().filter_map(Value::as_str).collect(),
-                        None => std::collections::BTreeSet::from(["users"]),
-                    }
-                } else {
-                    std::collections::BTreeSet::new()
-                };
-                let scopes: std::collections::BTreeSet<&str> = a
-                    .get("scopes")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
+            .map(|a| {
+                let audience: BTreeSet<&String> = a
+                    .audience
+                    .iter()
+                    .filter(|_| a.visibility == "external")
                     .collect();
-                let granted_by = a.get("granted_by").and_then(Value::as_str);
                 let terms = json!({
-                    "visibility": visibility,
+                    "visibility": a.visibility,
+                    "protocol": a.protocol,
                     "audience": audience,
-                    "scopes": scopes,
-                    "granted_by": granted_by,
+                    "scopes": a.scopes.iter().collect::<BTreeSet<_>>(),
+                    "preview_scopes": a.preview_scopes.iter().collect::<BTreeSet<_>>(),
+                    "granted_by": a.granted_by,
                 });
-                (name.clone(), terms)
+                (a.name, terms)
             })
             .collect()
     };
     let (was, now) = (apis(live), apis(Some(new)));
-    let names: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    let names: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
     names
         .into_iter()
         .filter(|n| was.get(*n) != now.get(*n))
@@ -469,17 +457,13 @@ fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// The secret names declared in `m` (both the list form and the object form), sorted.
+/// The secret names that a manifest declares (the list form and the object form), sorted.
 fn secret_names(m: Option<&Value>) -> std::collections::BTreeSet<String> {
-    match m.and_then(|m| m.get("secrets")) {
-        Some(Value::Array(names)) => names
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        Some(Value::Object(map)) => map.keys().cloned().collect(),
-        _ => std::collections::BTreeSet::new(),
-    }
+    m.map(super::secrets::declared)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.name)
+        .collect()
 }
 
 /// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
@@ -537,23 +521,26 @@ pub fn check_use(
 pub fn check_bound(a: &ApprovalRow, archive_hash: &[u8; 32], now: &Requested) -> Result<()> {
     if a.bound_archive_hash != *archive_hash {
         return Err(stale(
-            "the deployment's archive is not the one the person approved",
+            "the deployment's archive is not the one the person approved; publish without \
+             approval_id to ask again",
         ));
     }
     if a.bound_manifest_hash != now.manifest_hash {
         return Err(stale(
-            "the deployment's app.yaml is not the one the person approved",
+            "the deployment's app.yaml is not the one the person approved, or Ruum was updated \
+             since the request; publish without approval_id to ask again",
         ));
     }
     if a.bound_bindings != now.bound_bindings {
         return Err(stale(
-            "the bindings resolve to other targets than the person approved",
+            "the bindings resolve to other targets than the person approved; publish without \
+             approval_id to ask again",
         ));
     }
     if !same_changes(&a.changes, &now.changes) {
         return Err(stale(
             "the publish would change other things than the person approved (the live \
-             deployment changed since the request)",
+             deployment changed since the request); publish without approval_id to ask again",
         ));
     }
     Ok(())
@@ -1028,7 +1015,7 @@ impl AppService {
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
-        // `secrets_missing` stays empty (live secrets are checked before the request is made).
+        // `secrets_missing` stays empty: the publish checks the live secrets before it asks.
         let unconfirmed_telemetry_fields = match self.privacy_suggestions() {
             Some(p) => p.count_unconfirmed(tenant, app.node_id).await?,
             None => 0,
