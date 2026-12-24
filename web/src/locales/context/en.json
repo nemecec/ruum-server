@@ -3689,6 +3689,11 @@
       "tone": "calm",
       "maxLength": 69
     },
+    "database.grant.usedCount": {
+      "description": "Database page (Agent access tab). How many queries ran under a grant.",
+      "tone": "calm",
+      "maxLength": 40
+    },
     "database.line.degraded": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database with a problem. {reason} is a reason in words.",
       "tone": "neutral",
@@ -3784,6 +3789,11 @@
       "tone": "neutral",
       "maxLength": 752
     },
+    "database.request.whatTables": {
+      "description": "Database page (Overview and Agent access tabs, request dialog). What an agent asks when the server names the tables a statement touches, after \"wants to\". {tables}: table names; {db}: the database name.",
+      "tone": "neutral",
+      "maxLength": 200
+    },
     "database.review.agentUnknown": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant request whose agent is not in the person's list of agents.",
       "tone": "calm",
@@ -3853,6 +3863,11 @@
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Before the comment of a decided request.",
       "tone": "calm",
       "maxLength": 30
+    },
+    "database.review.conflict": {
+      "description": "Database page (request dialog). Shown when deciding a request fails with 409 because someone else already decided it or it expired.",
+      "tone": "calm",
+      "maxLength": 160
     },
     "database.review.decided": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Who decided a request and when. {time} is a time of day.",

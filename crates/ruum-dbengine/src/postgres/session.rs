@@ -58,7 +58,7 @@ const LEXING: &str =
 /// Opens the request's transaction: read-only or not, with the timeout and the [`LEXING`]
 /// options. Returns the marker of the transaction (its start time in microseconds) and the
 /// session's users.
-async fn begin(
+pub(super) async fn begin(
     conn: &mut PgConnection,
     read_only: bool,
     timeout: Duration,
@@ -128,7 +128,10 @@ pub(crate) fn masked_write_kind(kind: RoleKind) -> bool {
 
 /// `statement_not_allowed` (`tenant_code_on_live`) when the database holds tenant code; checked
 /// in the request's own transaction (decision 0004-38).
-async fn refuse_tenant_code(conn: &mut PgConnection, state: &DbState) -> Result<(), EngineError> {
+pub(super) async fn refuse_tenant_code(
+    conn: &mut PgConnection,
+    state: &DbState,
+) -> Result<(), EngineError> {
     let found = super::depends::tenant_code(conn, state.meta.role(RoleKind::Owner)).await?;
     if found.any() {
         return Err(EngineError::StatementNotAllowed(

@@ -154,13 +154,49 @@ impl Refusal {
     }
 }
 
-/// The outcome of [`analyze`]: the verdict and the normalized statement for the query log.
+/// The outcome of [`analyze`]: the verdict, the normalized statement for the query log, and
+/// the relation names and kind flags for statement approvals (card A-2W, U2A-2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Analysis {
     pub verdict: Result<StatementKind, Refusal>,
     /// Every literal replaced by `$L1`, `$L2`, ... and every comment removed; [`UNPARSED`] when
     /// the statement does not parse.
     pub normalized: String,
+    /// The relations that a write or a schema change names as its targets, for the approval of an
+    /// agent's statement (card A2W): as the engine stores the names, with the schema when the
+    /// statement gives one (`extensions.x`), in order of appearance without duplicates. Empty for
+    /// a read or a refused statement.
+    pub tables: Vec<String>,
+    /// The statement is a `DROP` (`ApprovalReason::Drop`).
+    pub is_drop: bool,
+    /// The statement is a `TRUNCATE`.
+    pub truncate: Option<Truncate>,
+    /// The normalized text hides a literal that is no plain number (a text, or on SQLite a name
+    /// in double quotes).
+    pub hides_literal: bool,
+}
+
+/// The two forms of a `TRUNCATE` for an agent (card A2W).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Truncate {
+    /// `TRUNCATE [TABLE] [ONLY] <name>, ...` without a schema and without an option.
+    Plain,
+    /// `CASCADE`, `RESTART IDENTITY`, `<name> *`, `<schema>.<name>`, ...
+    Other,
+}
+
+impl Analysis {
+    /// The analysis of a statement that never runs.
+    pub fn refused(refusal: Refusal) -> Analysis {
+        Analysis {
+            verdict: Err(refusal),
+            normalized: UNPARSED.to_string(),
+            tables: Vec::new(),
+            is_drop: false,
+            truncate: None,
+            hides_literal: false,
+        }
+    }
 }
 
 /// Checks one statement against the rules (see the module docs) and normalizes it, in the
@@ -176,10 +212,7 @@ pub fn analyze(engine: EngineKind, sql: &str) -> Analysis {
     {
         Ok(Ok(analysis)) => analysis,
         // The thread could not start or the parser panicked: refuse (fail closed).
-        _ => Analysis {
-            verdict: Err(unparsed()),
-            normalized: UNPARSED.to_string(),
-        },
+        _ => Analysis::refused(unparsed()),
     }
 }
 
@@ -275,17 +308,11 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
     {
         Ok(t) => t,
         Err(_) => {
-            return Analysis {
-                verdict: Err(unparsed()),
-                normalized: UNPARSED.to_string(),
-            };
+            return Analysis::refused(unparsed());
         }
     };
     if !parse_work_is_bounded(&tokens) {
-        return Analysis {
-            verdict: Err(too_nested()),
-            normalized: UNPARSED.to_string(),
-        };
+        return Analysis::refused(too_nested());
     }
     let parsed = Parser::parse_sql(&*dialect, sql).ok();
     let normalized = match &parsed {
@@ -293,10 +320,95 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
         None => UNPARSED.to_string(),
     };
     let verdict = check(engine, &tokens, parsed.as_deref());
-    Analysis {
+    let mut analysis = Analysis {
         verdict,
         normalized,
+        tables: Vec::new(),
+        is_drop: false,
+        truncate: None,
+        hides_literal: tokens.iter().any(|t| is_literal(engine, t)),
+    };
+    if analysis.verdict.is_ok()
+        && let Some([statement]) = parsed.as_deref()
+    {
+        analysis.tables = target_relations(engine, statement);
+        analysis.is_drop = matches!(
+            statement,
+            Statement::Drop { .. }
+                | Statement::DropFunction(_)
+                | Statement::DropTrigger(_)
+                | Statement::DropDomain(_)
+        );
+        if let Statement::Truncate(t) = statement {
+            analysis.truncate = Some(truncate_form(t));
+        }
     }
+    analysis
+}
+
+/// [`Truncate`] of a `TRUNCATE`. Every field of the syntax tree is named, so a new option of the
+/// parser stops the build here.
+fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
+    let sqlparser::ast::Truncate {
+        table_names,
+        partitions,
+        table: _,
+        if_exists,
+        identity,
+        cascade,
+        on_cluster,
+    } = t;
+    let plain = partitions.is_none()
+        && !if_exists
+        && identity.is_none()
+        && cascade.is_none()
+        && on_cluster.is_none()
+        && !table_names.is_empty()
+        && table_names.iter().all(|t| {
+            // A name with a dot or a quote in it is written another way in `Analysis::tables`.
+            let simple = |i: &sqlparser::ast::Ident| !i.value.contains(['.', '"']);
+            !t.has_asterisk && t.name.0.len() == 1 && t.name.0[0].as_ident().is_some_and(simple)
+        });
+    if plain {
+        Truncate::Plain
+    } else {
+        Truncate::Other
+    }
+}
+
+/// The words of a statement in lower case (names and keywords; no literal, no comment), for the
+/// tables that it can mean (card A2W: an approval binds their form). A name is as the catalog has
+/// it: a doubled quote inside a quoted name is one quote, and Postgres cuts a name after 63 bytes.
+pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTreeSet<String> {
+    let stored = |name: &str| stored_length(engine, name).to_lowercase();
+    Tokenizer::new(&*dialect(engine), sql)
+        .with_unescape(true)
+        .tokenize()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(stored(&w.value)),
+            Token::DoubleQuotedString(s) => Some(stored(s)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the statement holds the word `CASCADE` outside `ON DELETE CASCADE` and `ON UPDATE
+/// CASCADE` (card A2W). A new column with this name counts too: that refuses too much, never too
+/// little.
+pub fn drops_with_cascade(engine: EngineKind, sql: &str) -> bool {
+    let tokens = Tokenizer::new(&*dialect(engine), sql)
+        .with_unescape(false)
+        .tokenize()
+        .unwrap_or_default();
+    let tokens = significant(&tokens);
+    let word = |i: Option<usize>| keyword(i.and_then(|i| tokens.get(i)));
+    (0..tokens.len()).any(|i| {
+        word(Some(i)).as_deref() == Some("CASCADE")
+            && !(matches!(word(i.checked_sub(1)).as_deref(), Some("DELETE" | "UPDATE"))
+                && word(i.checked_sub(2)).as_deref() == Some("ON"))
+    })
 }
 
 /// The tokens that are not whitespace or comments.
@@ -586,6 +698,55 @@ fn modifying_statements(q: &Query) -> Vec<&Statement> {
     out
 }
 
+/// A name as long as the engine stores it: Postgres cuts it after 63 bytes, at a whole character.
+fn stored_length(engine: EngineKind, name: &str) -> &str {
+    match engine {
+        EngineKind::Postgres => &name[..name.floor_char_boundary(63)],
+        EngineKind::Sqlite => name,
+    }
+}
+
+/// An identifier as the engine stores it: Postgres cuts a long name and folds an unquoted one to
+/// lower case (ASCII letters only). The parser made one quote of a doubled one already.
+pub fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
+    let name = stored_length(engine, &i.value);
+    if engine == EngineKind::Postgres && i.quote_style.is_none() {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// The parts of a name as one text; a part with a dot or a quote in it is quoted.
+fn dotted(parts: &[String]) -> String {
+    let parts: Vec<String> = parts.iter().map(|p| super::key_part(p)).collect();
+    parts.join(".")
+}
+
+/// A target name as the engine stores it, with its schema when the statement gives one.
+fn relation_text(engine: EngineKind, name: &ObjectName, is_column: bool) -> Option<String> {
+    let mut parts: Vec<String> = name
+        .0
+        .iter()
+        .filter_map(|p| p.as_ident())
+        .map(|i| ident_text(engine, i))
+        .collect();
+    if is_column && parts.len() > 1 {
+        parts.pop();
+    }
+    (!parts.is_empty()).then(|| dotted(&parts))
+}
+
+/// The relations of [`Analysis::tables`]: the targets of the catalog rule ([`Targets`]).
+fn target_relations(engine: EngineKind, statement: &Statement) -> Vec<String> {
+    let mut t = Targets {
+        engine: Some(engine),
+        ..Targets::default()
+    };
+    t.statement(statement);
+    t.relations
+}
+
 /// The catalog rule (rule 10): refuses a statement that writes to a catalog relation or changes
 /// a catalog object.
 fn check_catalog_targets(engine: EngineKind, statement: &Statement) -> Result<(), Refusal> {
@@ -630,11 +791,27 @@ struct Targets {
     names: Vec<Vec<String>>,
     /// Names of the form `<table>.<column>` (`COMMENT ON COLUMN`): the last part is a column.
     column_names: Vec<Vec<String>>,
+    /// Set by [`target_relations`]: fill `relations`, in the dialect of the engine.
+    engine: Option<EngineKind>,
+    relations: Vec<String>,
 }
 
 impl Targets {
     fn name(&mut self, n: &ObjectName) {
         self.names.push(name_parts(n));
+        self.relation(n, false);
+    }
+
+    fn relation(&mut self, n: &ObjectName, is_column: bool) {
+        if let Some(text) = self.engine.and_then(|e| relation_text(e, n, is_column)) {
+            self.shown(text);
+        }
+    }
+
+    fn shown(&mut self, text: String) {
+        if !self.relations.contains(&text) {
+            self.relations.push(text);
+        }
     }
 
     fn factor(&mut self, f: &TableFactor) {
@@ -656,6 +833,18 @@ impl Targets {
         match s {
             SetExpr::Select(select) => {
                 for target in select.into.iter().flat_map(|i| &i.targets) {
+                    if let Some(engine) = self.engine {
+                        let parts: Vec<String> = match target {
+                            Expr::Identifier(i) => vec![ident_text(engine, i)],
+                            Expr::CompoundIdentifier(is) => {
+                                is.iter().map(|i| ident_text(engine, i)).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        if !parts.is_empty() {
+                            self.shown(dotted(&parts));
+                        }
+                    }
                     self.names.push(match target {
                         Expr::Identifier(i) => vec![i.value.to_ascii_lowercase()],
                         Expr::CompoundIdentifier(is) => {
@@ -732,7 +921,7 @@ impl Targets {
             Statement::CreateIndex(c) => {
                 self.name(&c.table_name);
                 if let Some(n) = &c.name {
-                    self.name(n);
+                    self.names.push(name_parts(n));
                 }
             }
             Statement::CreateVirtualTable { name, .. }
@@ -750,7 +939,7 @@ impl Targets {
             }
             Statement::CreateTrigger(t) => {
                 self.name(&t.table_name);
-                self.name(&t.name);
+                self.names.push(name_parts(&t.name));
             }
             Statement::DropTrigger(t) => {
                 if let Some(n) = &t.table_name {
@@ -775,7 +964,10 @@ impl Targets {
                 object_name,
                 ..
             } => match object_type {
-                CommentObject::Column => self.column_names.push(name_parts(object_name)),
+                CommentObject::Column => {
+                    self.column_names.push(name_parts(object_name));
+                    self.relation(object_name, true);
+                }
                 _ => self.name(object_name),
             },
             _ => {}
@@ -3012,5 +3204,95 @@ mod tests {
             check_public_query(EngineKind::Sqlite, "select * from sqlite_master", &allowed)
                 .is_err()
         );
+    }
+
+    /// The names and flags that an approval of an agent's statement uses (card A2W).
+    #[test]
+    fn target_names_and_flags_come_from_the_syntax_tree() {
+        const LITE: EngineKind = EngineKind::Sqlite;
+        let names = |engine, sql: &str| {
+            let a = analyze(engine, sql);
+            assert!(a.verdict.is_ok(), "{sql}: {:?}", a.verdict);
+            a.tables
+        };
+        assert_eq!(names(PG, "DELETE FROM Plants"), ["plants"]);
+        assert_eq!(names(PG, r#"UPDATE "MixedCase" SET a = 1"#), ["MixedCase"]);
+        // The normalized text of SQLite hides a quoted name, the list does not.
+        assert_eq!(names(LITE, r#"delete from "My plants""#), ["My plants"]);
+        assert_eq!(names(PG, "TRUNCATE orders, plants"), ["orders", "plants"]);
+        assert_eq!(names(PG, "DROP TABLE a, b, a"), ["a", "b"]);
+        assert_eq!(names(PG, "ALTER TABLE orders ADD x int"), ["orders"]);
+        // A schema stays visible, and a dot inside a name cannot look like one.
+        assert_eq!(names(PG, "drop table extensions.t"), ["extensions.t"]);
+        assert_eq!(names(PG, r#"drop table "a.b""#), [r#""a.b""#]);
+        assert_eq!(names(PG, r#"drop table "a""b""#), [r#""a""b""#]);
+        assert_eq!(names(PG, r#"drop table "a""""b""#), [r#""a""""b""#]);
+        // The name that Postgres stores and acts on: 63 bytes.
+        let long = format!("delete from \"{}\"", "a".repeat(64));
+        assert_eq!(names(PG, &long), ["a".repeat(63)]);
+        let long = format!("drop table {}", "õ".repeat(40));
+        assert_eq!(names(PG, &long), ["õ".repeat(31)]);
+        assert_eq!(names(PG, "delete from ÄB"), ["Äb"]);
+        assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
+        assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
+        assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
+        assert_eq!(
+            names(
+                PG,
+                "WITH x AS (DELETE FROM t1 RETURNING id) UPDATE t2 SET y = 1"
+            ),
+            ["t1", "t2"]
+        );
+        assert!(names(PG, "SELECT * FROM plants").is_empty());
+
+        assert!(analyze(PG, "DROP TABLE orders").is_drop);
+        assert!(!analyze(PG, "ALTER TABLE orders ADD x int").is_drop);
+        assert!(!analyze(PG, "ALTER TABLE t ADD x numeric").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x integer DEFAULT 0").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT 'a'").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT $$a$$").hides_literal);
+        assert!(analyze(LITE, r#"drop table "My plants""#).hides_literal);
+    }
+
+    /// Only a `TRUNCATE` of plain names is one that the engine may run for an agent.
+    #[test]
+    fn cascade_is_found_outside_foreign_key_actions() {
+        for (sql, found) in [
+            ("drop table a cascade", true),
+            ("drop table a /* x */ CaScAdE", true),
+            ("alter table a drop column b cascade", true),
+            ("drop table delete cascade", true),
+            ("drop table a", false),
+            (r#"drop table "cascade""#, false),
+            (
+                "create table a (b int references c on delete cascade on update cascade)",
+                false,
+            ),
+        ] {
+            assert_eq!(drops_with_cascade(PG, sql), found, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_plain_truncate_has_names_only() {
+        for sql in ["truncate a", "truncate table a, \"B\"", "truncate only a"] {
+            assert_eq!(analyze(PG, sql).truncate, Some(Truncate::Plain), "{sql}");
+        }
+        for sql in [
+            "truncate a cascade",
+            "truncate a restrict",
+            "truncate a restart identity",
+            "truncate a *",
+            "truncate extensions.a",
+            r#"truncate "a.b""#,
+            r#"truncate "a""b""#,
+        ] {
+            let a = analyze(PG, sql);
+            assert!(
+                a.verdict.is_err() || a.truncate == Some(Truncate::Other),
+                "{sql}: {a:?}"
+            );
+        }
+        assert_eq!(analyze(PG, "delete from a").truncate, None);
     }
 }

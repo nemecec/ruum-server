@@ -1577,6 +1577,7 @@ impl DatabaseService {
                 .await?
                 .ok_or_else(approval_not_found)?;
             check_take(&a, &u.take, at)?;
+            self.require_approver(tenant, node, u.id).await?;
             decided = a
                 .planned_columns
                 .iter()
@@ -1650,7 +1651,7 @@ impl DatabaseService {
                 .await?;
             trace.intent = Some(id);
         }
-        let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));
+        let take = run.approval.as_ref().map(|u| (u.id, u.take.clone()));
         let ran = self
             .run_engine(run, engine, take, pre_restore_point, &mut trace.touched)
             .await;
@@ -1835,7 +1836,7 @@ impl DatabaseService {
         &self,
         run: &MigrationRun<'_>,
         engine: &dyn DatabaseEngine,
-        take: Option<(Uuid, Take, OffsetDateTime)>,
+        take: Option<(Uuid, Take)>,
         pre_restore_point: Option<Uuid>,
         touched: &mut EngineTouch,
     ) -> Result<(Ran, Option<Uuid>, Vec<ColumnRow>, Vec<ColumnRow>)> {
@@ -1860,8 +1861,13 @@ impl DatabaseService {
         let before = d.columns.list(tenant, node).await?;
         let key = d.queries.keys.engine_key(tenant, db.key_node_id).await?;
         let sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
-        if let Some((id, take, at)) = &take {
-            d.approvals.take(tenant, node, *id, take, *at).await?;
+        if let Some((id, take)) = &take {
+            // Again: the wait and the restore point take a while (card A2W). Only an agent has an
+            // approval; it was asked for on real data, where the migration needs `manage`.
+            query::agent_statements::access_now(self, ctx, db, Role::Manage, "").await?;
+            self.require_approver(tenant, node, *id).await?;
+            let at = micros(crate::now());
+            d.approvals.take(tenant, node, *id, take, at).await?;
         }
         let request = MigrationRequest {
             up: run.up.clone(),
@@ -2016,9 +2022,11 @@ impl DatabaseService {
                 }
             }
         }
+        // DATABASES-3: confirm only columns this migration actually added or reset, never an
+        // existing untouched column matched by `IF NOT EXISTS`.
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
-            .filter(|(c, _)| live.contains(c) && (run.decided.is_none() || mine.contains(c)))
+            .filter(|(c, _)| live.contains(c) && mine.contains(c))
             .collect();
         if let Some(user) = decider
             && !decided.is_empty()

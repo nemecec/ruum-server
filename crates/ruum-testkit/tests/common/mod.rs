@@ -65,26 +65,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Card P-3 added the typed-node rules to the node stores (decisions 0004-6, 0004-7 and
 /// 0004-18) and removed its entries. The branch cases (cards D-3 and D-3b) left the list when
 /// D-2 landed after D-3b (backlog T-77): with migrations and masked and full branches they run.
-pub const PENDING: &[(&str, &str)] = &[
-    // Card D-2 removed the planned marks of the migration operations; these cases also need
-    // the work of other cards.
-    (
-        "order_of_checks_for_a_destructive_statement",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "an_approval_never_replaces_write_live",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "who_decides_an_approval",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-    (
-        "waiting_for_you_across_the_tenant",
-        "needs an agent's destructive statement through queryDatabase (card A-2w, the statement path of A-2; it answers 501 until then)",
-    ),
-];
+pub const PENDING: &[(&str, &str)] = &[];
 
 /// Why a case stopped.
 #[derive(Debug)]
@@ -163,6 +144,16 @@ pub enum Outcome {
 /// The decision before a case runs: planned while any operation is planned, then blocked when
 /// [`PENDING`] lists it, else `None` (the case runs).
 pub fn gate(case: &str, ops: &[&str], is_planned: impl Fn(&str) -> bool) -> Option<Outcome> {
+    gate_with(PENDING, case, ops, is_planned)
+}
+
+/// [`gate`] with a list of blocked cases (the test of the gate has its own).
+pub fn gate_with(
+    pending: &[(&str, &'static str)],
+    case: &str,
+    ops: &[&str],
+    is_planned: impl Fn(&str) -> bool,
+) -> Option<Outcome> {
     let planned: Vec<String> = ops
         .iter()
         .filter(|op| is_planned(op))
@@ -171,7 +162,10 @@ pub fn gate(case: &str, ops: &[&str], is_planned: impl Fn(&str) -> bool) -> Opti
     if !planned.is_empty() {
         return Some(Outcome::Planned(planned));
     }
-    pending_reason(case).map(Outcome::Blocked)
+    pending
+        .iter()
+        .find(|(c, _)| *c == case)
+        .map(|(_, r)| Outcome::Blocked(r))
 }
 
 /// The reason of a case in [`PENDING`].

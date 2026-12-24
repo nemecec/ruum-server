@@ -14,13 +14,13 @@ use crate::error::{ApiResult, HttpError};
 use crate::limits::{client_ip, rate_limited_response};
 use crate::routes::nodes::{path_id, to_json};
 use crate::state::AppState;
-use axum::Router;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, FromRequestParts, Json, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use ruum_core::databases::engine::StatementMode;
 use ruum_core::databases::query::{self, ListQueries, PublicQueryRequest, QueryRequest};
 use ruum_core::{
@@ -117,14 +117,17 @@ pub async fn get_database_schema(
     )
 }
 
-/// Runs one statement. `POST /v1/databases/{node_id}/query` (operationId `queryDatabase`).
+/// Runs one statement. `POST /v1/databases/{node_id}/query` (operationId `queryDatabase`):
+/// `200` with the result, or `202` with a pending approval for an agent's destructive statement
+/// or schema change (card A-2W).
 ///
 /// The rows belong to the tenant's own database, so the idempotency layer keeps none of them
 /// (card IDEMP-1, WEB-2): a read, and a statement that was refused or failed
 /// ([`refusals_keep_no_key`]), gives the key up ([`NothingWritten`]); a write that returned rows
 /// says `Cache-Control: no-store`, so a retry gets `409 conflict` and does not write again. A
-/// write without rows is answered again. A call that fails after its commit (the query log) keeps
-/// the key (`ruum_core::identity::idempotency::write_committed`).
+/// write without rows is answered again. A `202` ran nothing and gives the key up too: the retry
+/// finds the request that waits. A call that fails after its commit (the query log) keeps the key
+/// (`ruum_core::identity::idempotency::write_committed`).
 pub async fn query_database(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
@@ -142,7 +145,15 @@ pub async fn query_database(
     )
     .await;
     let mut res = match result {
-        Ok(r) => {
+        Ok(query::QueryAnswer::Approval(a)) => (
+            StatusCode::ACCEPTED,
+            Extension(NothingWritten),
+            Json(json!({
+                "approval": a.view(&state.config.public_url, ruum_core::now()),
+            })),
+        )
+            .into_response(),
+        Ok(query::QueryAnswer::Ran(r)) => {
             let mut res = Json(to_json(&r)?).into_response();
             if !r.rows.is_empty() {
                 res.headers_mut()

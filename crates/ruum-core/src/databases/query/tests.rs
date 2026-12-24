@@ -396,7 +396,35 @@ impl Q {
     }
 
     async fn run(&self, c: &Context, req: QueryRequest) -> std::result::Result<QueryResult, Error> {
+        match query(&self.w.s.databases, c, self.db, req).await? {
+            QueryAnswer::Ran(r) => Ok(r),
+            QueryAnswer::Approval(a) => panic!("unexpected approval {}", a.id),
+        }
+    }
+
+    async fn run_answer(
+        &self,
+        c: &Context,
+        req: QueryRequest,
+    ) -> std::result::Result<QueryAnswer, Error> {
         query(&self.w.s.databases, c, self.db, req).await
+    }
+
+    /// Alice confirms `id` and `name` of `plants` as `normal`, so an agent may write them.
+    async fn confirm_plants(&self, node: NodeId) {
+        use crate::databases::classes::{ConfirmItem, ConfirmRequest};
+        let columns = ["id", "name"]
+            .map(|c| ConfirmItem {
+                schema: "main".into(),
+                table: "plants".into(),
+                column: c.into(),
+                class: DataClass::Normal,
+            })
+            .to_vec();
+        let (db, alice) = (&self.w.s.databases, self.alice());
+        db.confirm_columns(&alice, "", node, ConfirmRequest { columns }, None)
+            .await
+            .unwrap();
     }
 
     async fn log(&self, c: &Context) -> Vec<QueryLogEntry> {
@@ -1231,7 +1259,12 @@ async fn postgres_engine_masks_secrets_for_viewers_and_takes_a_managers_retype()
         .await
         .unwrap();
     let svc = &w.s.databases;
-    let run = |c: Context, r: QueryRequest| async move { query(svc, &c, db, r).await };
+    let run = |c: Context, r: QueryRequest| async move {
+        match query(svc, &c, db, r).await? {
+            QueryAnswer::Ran(res) => Ok(res),
+            QueryAnswer::Approval(a) => panic!("unexpected approval {}", a.id),
+        }
+    };
     run(
         a.clone(),
         write("create table accounts (id integer primary key, token text)"),
@@ -1379,4 +1412,594 @@ async fn postgres_engine_masks_secrets_for_viewers_and_takes_a_managers_retype()
         )
         .await
         .unwrap();
+}
+
+/// Card A-2W on the memory store: destructive DML and schema changes by an agent return a
+/// pending approval instead of running; an approval works once, for exactly that statement,
+/// parameters, agent and database, within 15 minutes, and never replaces `write_live` or the
+/// agent's scope.
+#[tokio::test]
+async fn agent_statement_approvals_follow_every_rule() {
+    use crate::databases::access::approvals::{
+        ApprovalReason, ApprovalStatus, ApprovalSubject, DecideRequest, Decision, DecisionKind,
+        USE_WITHIN_MINUTES,
+    };
+    use crate::databases::access::grants::{CreateGrant, GrantKind};
+
+    let q = setup().await;
+    let alice = q.alice();
+    q.confirm_plants(q.db).await;
+    // Create a second database in the same tenant to verify database binding.
+    let other_db =
+        q.w.s
+            .databases
+            .create(
+                &alice,
+                CreateDatabase {
+                    parent_id: q.w.folder,
+                    name: "OtherPlants".into(),
+                    manifest: json!({
+                        "engine": "sqlite", "version": "3", "plan": "shared-small",
+                        "data_classes": {
+                            "main.plants.id": "normal",
+                            "main.plants.name": "normal",
+                        },
+                    }),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+    settled(&q.w.s, &alice, other_db).await;
+    query(
+        &q.w.s.databases,
+        &alice,
+        other_db,
+        write("create table plants (id integer primary key, name text)"),
+    )
+    .await
+    .unwrap();
+
+    q.confirm_plants(other_db).await;
+
+    let bot_edit = agent(&q.w, q.w.alice, Role::Edit).await;
+    let bot_manage = agent(&q.w, q.w.alice, Role::Manage).await;
+    let bot_other = agent(&q.w, q.w.alice, Role::Manage).await;
+    let grant_live = |agent_ctx: &Context, db: NodeId| {
+        let s = q.w.s.databases.clone();
+        let agents = q.w.s.agents.clone();
+        let a = alice.clone();
+        let agent_id = crate::ids::AgentId(agent_ctx.actor.actor.id.0);
+        async move {
+            s.create_grant(
+                &a,
+                &*agents,
+                db,
+                CreateGrant {
+                    kind: GrantKind::WriteLive,
+                    agent_id,
+                    duration_minutes: 60,
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id
+        }
+    };
+    let g_edit = grant_live(&bot_edit, q.db).await;
+    let _g_manage = grant_live(&bot_manage, q.db).await;
+    let _g_other = grant_live(&bot_other, q.db).await;
+    let _g_other_db = grant_live(&bot_manage, other_db).await;
+
+    // An agent with only `edit` scope cannot ask for a schema change on live (`403 scope_exceeded`).
+    let err = q
+        .run_answer(&bot_edit, write("alter table plants add column extra text"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_api().code, ErrorCode::ScopeExceeded);
+
+    // Person sending `approval_id` gets `422`.
+    let mut person_with_id = write("delete from plants");
+    person_with_id.approval_id = Some(Uuid::now_v7());
+    assert_eq!(
+        q.run_answer(&alice, person_with_id)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Agent sending `approval_id` on a non-destructive statement gets `422`.
+    let mut safe_with_id = write("update plants set name = 'x' where id = 1");
+    safe_with_id.approval_id = Some(Uuid::now_v7());
+    assert_eq!(
+        q.run_answer(&bot_edit, safe_with_id)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 1. UPDATE without WHERE with bound param: returns 202 Approval, logs `approval_required`.
+    let mut upd = write("update plants set name = ?1");
+    upd.params = vec![json!("Sunflower")];
+    let QueryAnswer::Approval(a) = q.run_answer(&bot_edit, upd.clone()).await.unwrap() else {
+        panic!("expected approval");
+    };
+    assert_eq!(a.subject, ApprovalSubject::Statement);
+    assert_eq!(a.status, ApprovalStatus::Pending);
+    assert_eq!(a.reasons, vec![ApprovalReason::UpdateWithoutWhere]);
+    assert_eq!(a.tables, vec!["plants".to_string()]);
+    assert_eq!(a.estimated_rows, Some(2));
+    assert_eq!(
+        a.params,
+        vec![json!({ "$ruum": "hidden", "class": "personal" })]
+    );
+    // Nothing ran before approval.
+    let rows = q
+        .run(&alice, sql("select name from plants where id = 1"))
+        .await
+        .unwrap();
+    assert_eq!(rows.rows, vec![vec![json!("Rose")]]);
+    // Query log recorded `approval_required` with `approval_id` and `grant_id`.
+    let log = q.log(&alice).await;
+    assert!(log.iter().any(|e| {
+        e.outcome == QueryOutcome::ApprovalRequired
+            && e.approval_id == Some(a.id)
+            && e.grant_id == Some(g_edit)
+    }));
+
+    // Approve it.
+    q.w.s
+        .databases
+        .decide_approval(
+            &alice,
+            &*q.w.s.agents,
+            q.db,
+            a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: Some("go ahead".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wrong database: 404.
+    let mut with_id = upd.clone();
+    with_id.approval_id = Some(a.id);
+    assert_eq!(
+        query(&q.w.s.databases, &bot_manage, other_db, with_id.clone())
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::NotFound
+    );
+    // Wrong agent: 404.
+    assert_eq!(
+        q.run_answer(&bot_other, with_id.clone())
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::NotFound
+    );
+    // Wrong parameter: 409.
+    let mut wrong_param = with_id.clone();
+    wrong_param.params = vec![json!("Tulip")];
+    assert_eq!(
+        q.run_answer(&bot_edit, wrong_param)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::Conflict
+    );
+    // Wrong statement: 409.
+    let mut wrong_sql = write("delete from plants");
+    wrong_sql.approval_id = Some(a.id);
+    assert_eq!(
+        q.run_answer(&bot_edit, wrong_sql)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // Exact match runs once, logs `approval_id`, and updates both rows.
+    let QueryAnswer::Ran(ran) = q.run_answer(&bot_edit, with_id.clone()).await.unwrap() else {
+        panic!("expected query result");
+    };
+    assert_eq!(ran.rows_affected, Some(2));
+    let after = q
+        .run(
+            &alice,
+            sql("select count(*) from plants where name = 'Sunflower'"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.rows, vec![vec![json!(2)]]);
+    let log = q.log(&alice).await;
+    assert!(log.iter().any(|e| {
+        e.outcome == QueryOutcome::Ok && e.approval_id == Some(a.id) && e.grant_id == Some(g_edit)
+    }));
+
+    // Replay is refused (`409`).
+    assert_eq!(
+        q.run_answer(&bot_edit, with_id)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // 2. Denied approval never runs (`409`).
+    let del = write("delete from plants");
+    let QueryAnswer::Approval(denied_a) = q.run_answer(&bot_edit, del.clone()).await.unwrap()
+    else {
+        panic!("expected approval");
+    };
+    q.w.s
+        .databases
+        .decide_approval(
+            &alice,
+            &*q.w.s.agents,
+            q.db,
+            denied_a.id,
+            DecideRequest {
+                decision: DecisionKind::Deny,
+                comment: Some("keep the rows".into()),
+                classes: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut del_denied = del.clone();
+    del_denied.approval_id = Some(denied_a.id);
+    assert_eq!(
+        q.run_answer(&bot_edit, del_denied)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // 3. Expired approval (> 15 minutes after decision) never runs (`409`).
+    let QueryAnswer::Approval(exp_a) = q.run_answer(&bot_edit, del.clone()).await.unwrap() else {
+        panic!("expected approval");
+    };
+    let old = crate::now() - time::Duration::minutes(USE_WITHIN_MINUTES + 1);
+    q.w.s
+        .databases
+        .deps()
+        .approvals
+        .decide(
+            &alice,
+            &*q.w.s.authz,
+            q.db,
+            exp_a.id,
+            Decision {
+                approve: true,
+                comment: None,
+                classes: Vec::new(),
+                grant: None,
+            },
+            old,
+        )
+        .await
+        .unwrap();
+    let mut del_exp = del;
+    del_exp.approval_id = Some(exp_a.id);
+    assert_eq!(
+        q.run_answer(&bot_edit, del_exp)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // 4. Schema change by an agent with `manage`: 202 -> approve -> runs and syncs column.
+    let ddl = write("alter table plants add column height integer");
+    let QueryAnswer::Approval(ddl_a) = q.run_answer(&bot_manage, ddl.clone()).await.unwrap() else {
+        panic!("expected approval");
+    };
+    assert_eq!(ddl_a.reasons, vec![ApprovalReason::SchemaChange]);
+    assert_eq!(ddl_a.tables, vec!["plants".to_string()]);
+    assert_eq!(ddl_a.estimated_rows, None);
+    q.w.s
+        .databases
+        .decide_approval(
+            &alice,
+            &*q.w.s.agents,
+            q.db,
+            ddl_a.id,
+            DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: None,
+                classes: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut ddl_ok = ddl;
+    ddl_ok.approval_id = Some(ddl_a.id);
+    let QueryAnswer::Ran(_) = q.run_answer(&bot_manage, ddl_ok).await.unwrap() else {
+        panic!("expected schema change to run");
+    };
+    let s = schema(&q.w.s.databases, &alice, q.db).await.unwrap();
+    let plants = s.tables.iter().find(|t| t.name == "plants").unwrap();
+    assert!(plants.columns.iter().any(|c| c.name == "height"));
+}
+
+/// Card A2W: what holds between the person's decision and the run. Every right is checked again
+/// when the statement runs, the decision is about the tables as they were, and an approval whose
+/// run fails is used up, logged and explained.
+#[tokio::test]
+async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
+    use crate::databases::access::approvals::{ApprovalStatus, DecideRequest, DecisionKind};
+    use crate::databases::access::grants::{CreateGrant, GrantKind};
+
+    let q = setup().await;
+    let (alice, bob, carol) = (q.alice(), q.bob(), q.carol());
+    q.confirm_plants(q.db).await;
+    let db = &q.w.s.databases;
+    let agents = &*q.w.s.agents;
+    let bot = agent(&q.w, q.w.bob, Role::Edit).await;
+    let give = async || {
+        let req = CreateGrant {
+            kind: GrantKind::WriteLive,
+            agent_id: crate::ids::AgentId(bot.actor.actor.id.0),
+            duration_minutes: 60,
+            reason: None,
+        };
+        let g = db.create_grant(&bob, agents, q.db, req).await.unwrap();
+        g.value.id
+    };
+    let ask = async |text: &str| match q.run_answer(&bot, write(text)).await.unwrap() {
+        QueryAnswer::Approval(a) => a.id,
+        QueryAnswer::Ran(_) => panic!("{text} ran"),
+    };
+    let approve = async |who: &Context, id: Uuid| {
+        let req = DecideRequest {
+            decision: DecisionKind::Approve,
+            comment: None,
+            classes: None,
+        };
+        db.decide_approval(who, agents, q.db, id, req)
+            .await
+            .unwrap();
+    };
+    let with = |text: &str, id: Uuid| QueryRequest {
+        approval_id: Some(id),
+        ..write(text)
+    };
+    let error = async |r: QueryRequest| q.run_answer(&bot, r).await.unwrap_err().to_api();
+    let status = async |id: Uuid| db.get_approval(&alice, q.db, id).await.unwrap().status;
+    let grant = give().await;
+
+    // The approver lost the right between the decision and the run.
+    let manager =
+        q.w.s
+            .sharing
+            .add_grant(&alice, q.db, Grantee::User { id: q.carol }, Role::Manage)
+            .await
+            .unwrap()
+            .value
+            .id;
+    let del = "delete from plants";
+    let id = ask(del).await;
+    approve(&carol, id).await;
+    q.w.s
+        .sharing
+        .remove_grant(&alice, q.db, manager)
+        .await
+        .unwrap();
+    let e = error(with(del, id)).await;
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert!(e.message.contains("the person who approved"), "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    // Another agent learns nothing about it.
+    let other = agent(&q.w, q.w.bob, Role::Edit).await;
+    let req = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: crate::ids::AgentId(other.actor.actor.id.0),
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&bob, agents, q.db, req).await.unwrap();
+    let e = q.run_answer(&other, with(del, id)).await.unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::NotFound);
+
+    // The grant of the agent ended.
+    let id = ask(del).await;
+    approve(&bob, id).await;
+    db.revoke_grant(&bob, q.db, grant).await.unwrap();
+    let e = error(with(del, id)).await;
+    assert_eq!(e.code, ErrorCode::WriteGrantRequired, "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    give().await;
+
+    // The agent's user lost the role.
+    let grants =
+        q.w.s
+            .sharing
+            .list_grants(&alice, q.w.folder, PageRequest::default())
+            .await
+            .unwrap();
+    let bobs = grants
+        .items
+        .iter()
+        .find(|g| matches!(&g.grantee, Grantee::User { id } if *id == q.w.bob))
+        .unwrap()
+        .id;
+    let role = async |r: Role| {
+        q.w.s
+            .sharing
+            .update_grant(&alice, q.w.folder, bobs, r)
+            .await
+            .unwrap();
+    };
+    role(Role::View).await;
+    let e = error(with(del, id)).await;
+    assert_eq!(e.code, ErrorCode::PermissionDenied, "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    role(Role::Edit).await;
+
+    // A column got another name after the decision.
+    q.run(
+        &alice,
+        write("alter table plants rename column name to title"),
+    )
+    .await
+    .unwrap();
+    let e = error(with(del, id)).await;
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Approved);
+    assert_ne!(ask(del).await, id, "the changed table is a new request");
+    q.run(
+        &alice,
+        write("alter table plants rename column title to name"),
+    )
+    .await
+    .unwrap();
+
+    // The grant ended while the statement waited for the database.
+    use crate::providers::store::TypedNodeStore;
+    let typed = &q.w.handles.typed;
+    let was = typed.get(q.w.team.id, q.db).await.unwrap().unwrap();
+    let report = async |state: ProviderState, more: i64| {
+        let status = crate::providers::ProviderStatus {
+            node_id: q.db,
+            state,
+            generation: was.generation + more,
+            observed_version_id: was.observed_version,
+            reason: None,
+            message: None,
+            detail: None,
+            export: None,
+            at: crate::now(),
+        };
+        typed.report(q.w.team.id, &status).await.unwrap();
+    };
+    let bots = crate::ids::AgentId(bot.actor.actor.id.0);
+    let rescope = async |max_role: Role, subtree: Option<NodeId>| {
+        let change = crate::agents::AgentUpdate {
+            scope: Some(crate::agents::AgentScope {
+                subtree,
+                max_role,
+                expires_at: None,
+                budget: crate::agents::Budget::default(),
+            }),
+            ..Default::default()
+        };
+        agents.update(&bob, bots, change).await.unwrap();
+    };
+    let id = ask(del).await;
+    approve(&bob, id).await;
+    // What ends while the statement waits, and the answer. The grant is the last one.
+    for (n, (what, code)) in [
+        ("role", ErrorCode::PermissionDenied),
+        ("scope", ErrorCode::Conflict),
+        ("grant", ErrorCode::WriteGrantRequired),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = n as i64 * 2;
+        report(ProviderState::Updating, 10 + n).await;
+        let (e, ()) = tokio::join!(error(with(del, id)), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match what {
+                "role" => role(Role::View).await,
+                "scope" => rescope(Role::View, None).await,
+                _ => {
+                    let page = PageRequest::default();
+                    for g in db.list_grants(&bob, q.db, true, page).await.unwrap().items {
+                        db.revoke_grant(&bob, q.db, g.id).await.unwrap();
+                    }
+                }
+            }
+            report(ProviderState::Ready, 11 + n).await;
+        });
+        assert_eq!(e.code, code, "{what}: {e:?}");
+        assert_eq!(status(id).await, ApprovalStatus::Approved, "{what}");
+        role(Role::Edit).await;
+        rescope(Role::Edit, None).await;
+    }
+    give().await;
+
+    // Nothing ran until here.
+    let rows = q.run(&alice, sql("select count(*) from plants")).await;
+    assert_eq!(rows.unwrap().rows, vec![vec![json!(2)]]);
+
+    // A run that fails uses the approval up: the log has it, and the agent asks again.
+    let clash = "update plants set id = 1";
+    let id = ask(clash).await;
+    approve(&bob, id).await;
+    let e = error(with(clash, id)).await;
+    assert_eq!(e.code, ErrorCode::QueryFailed, "{e:?}");
+    assert_eq!(e.hint.as_deref(), Some(agent_statements::HINT_ASK_AGAIN));
+    assert!(e.message.contains("used up"), "{e:?}");
+    assert_eq!(status(id).await, ApprovalStatus::Used);
+    assert!(
+        q.log(&alice).await.iter().any(|l| {
+            l.outcome == QueryOutcome::Error && l.approval_id == Some(id) && l.grant_id.is_some()
+        }),
+        "the failed run is logged with its approval and its grant"
+    );
+    assert_eq!(error(with(clash, id)).await.code, ErrorCode::Conflict);
+}
+
+/// What an agent never gets a request for (card A2W): a `TRUNCATE` on SQLite, a schema change
+/// with a text that the dialog cannot show, and a NUL character (also for a person: Postgres
+/// takes none, not in the log either).
+#[tokio::test]
+async fn statements_that_no_person_is_asked_about() {
+    use crate::databases::access::grants::{CreateGrant, GrantKind};
+    let q = setup().await;
+    let alice = q.alice();
+    let bot = agent(&q.w, q.w.alice, Role::Manage).await;
+    let req = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: crate::ids::AgentId(bot.actor.actor.id.0),
+        duration_minutes: 60,
+        reason: None,
+    };
+    let db = &q.w.s.databases;
+    db.create_grant(&alice, &*q.w.s.agents, q.db, req)
+        .await
+        .unwrap();
+    for text in [
+        "truncate table plants",
+        "alter table plants add column note text default 'Mari Tamm'",
+        "drop table \"plants\"",
+        "drop table plants cascade",
+        "alter table plants add column size integer default 0",
+    ] {
+        let e = q.run_answer(&bot, write(text)).await.unwrap_err().to_api();
+        assert_eq!(e.code, ErrorCode::StatementNotAllowed, "{text}: {e:?}");
+        assert!(e.hint.is_some(), "{text}");
+    }
+    for c in [&alice, &bot] {
+        let text = "delete from plants where name = 'a\0b'";
+        let e = q.run_answer(c, write(text)).await.unwrap_err().to_api();
+        assert_eq!(e.code, ErrorCode::ValidationFailed, "{e:?}");
+    }
+    let page = PageRequest::default();
+    let made = db.list_approvals(&alice, q.db, None, page).await.unwrap();
+    assert!(made.items.is_empty());
 }

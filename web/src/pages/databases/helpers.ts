@@ -122,7 +122,8 @@ export function agentName(a: Approval): string {
 
 /** The person the agent of a request acts for. */
 export function agentPerson(a: Approval): string | null {
-  return a.requested_by.on_behalf_of_display_name ?? null
+  const name = a.requested_by.on_behalf_of_display_name
+  return name ? shownName(name) : null
 }
 
 /** The reasons that need `manage` (`ApprovalReason::changes_schema` of the server); `truncate` is a data write. */
@@ -136,10 +137,30 @@ export function mainReason(a: Approval): string {
   return order.find((r) => a.reasons.includes(r as Approval['reasons'][number])) ?? 'other'
 }
 
-/** "delete every row of a table in garden" (copy.md 3.8, "What, by reason"). */
-export function requestWhat(a: Approval, dbName: string): string {
+/**
+ * Table names as a list, written as in SQL, so `a, b` is one table. The server gives `schema.name`
+ * and puts a part with a dot or a quote in it in quotes; here every other part gets them too, but
+ * for small letters, digits and `_` that do not start with a digit.
+ */
+export function tableNames(names: string[]): string {
+  const part = (p: string) => (p.startsWith('"') || /^(?!\p{N})(?!.*[A-Z])[\p{L}\p{N}_]+$/u.test(p) ? p : `"${p}"`)
+  return names.map((n) => shownName((n.match(/"(?:[^"]|"")*"|[^."]+/g) ?? [n]).map(part).join('.'))).join(', ')
+}
+
+/** "delete every row of plants in garden" or "delete every row of a table in garden" (copy.md 3.8, U2A-2). */
+export function requestWhat(a: Approval, databaseName: string): string {
+  const reason = mainReason(a)
+  const dbName = shownName(databaseName)
+  const tables = a.tables ?? []
+  if (a.subject === 'statement' && tables.length > 0) {
+    return t('database.request.whatTables', {
+      reason,
+      tables: tableNames(tables),
+      db: dbName,
+    })
+  }
   return t('database.request.what', {
-    reason: mainReason(a),
+    reason,
     db: dbName,
     migration: shownName(a.migration_name ?? ''),
     kind: a.grant_request?.kind ?? 'write_live',
