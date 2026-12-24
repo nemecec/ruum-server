@@ -1139,6 +1139,15 @@ impl QueryLogStore for BrokenLog {
         Err(Error::Internal("the log is gone".into()))
     }
 
+    async fn count_by_grants(
+        &self,
+        _tenant: TenantId,
+        _node: NodeId,
+        _grant_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u64>> {
+        Err(Error::Internal("the log is gone".into()))
+    }
+
     async fn list(
         &self,
         _tenant: TenantId,
