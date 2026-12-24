@@ -604,6 +604,72 @@ pub(crate) fn address_moved(stored: Option<&str>, email: &str) -> bool {
     !stored.is_some_and(|s| s.eq_ignore_ascii_case(email))
 }
 
+/// The normal form of an address: trimmed, with the letters A to Z in lower case and every other
+/// character as it is. Unicode case rules would make two addresses one: they map the Kelvin sign
+/// to `k`, for example. Rights that wait for an address are stored in this form.
+pub fn normal_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+/// Whether two addresses are the same one ([`normal_email`]). In SQL: [`email_is`].
+pub fn same_email(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// `login` as the stores take it: an address with a blank or a control character in it is never a
+/// verified one. ` a@b.c` and `a@b.c` are two addresses to the unique index of `users`, but one
+/// where rights wait for an address (card PEOPLE; Kimi PEOPLE-R3-2).
+pub(crate) fn checked_login(login: &VerifiedLogin) -> VerifiedLogin {
+    let mut login = login.clone();
+    let odd = |e: &String| e.chars().any(|c| c.is_whitespace() || c.is_control());
+    login.email_verified &= !login.email.as_ref().is_some_and(odd);
+    login
+}
+
+/// [`same_email`] in SQL, for the column `$col` and the parameter `$param` (trimmed by the
+/// caller). The first half uses the indexes on `lower(..)`. `lower` follows Unicode in the
+/// databases' collation, so the second half compares with the letters A to Z only.
+macro_rules! email_is {
+    ($col:literal, $param:literal) => {
+        concat!(
+            "(lower(",
+            $col,
+            ") = lower(",
+            $param,
+            ") and lower(",
+            $col,
+            " collate \"C\") = lower(",
+            $param,
+            " collate \"C\"))"
+        )
+    };
+}
+pub(crate) use email_is;
+
+/// Whether the user row `$u` holds its address now: the user is verified, and an identity of the
+/// user still has the address as verified at its provider. `users.email` stays when the address
+/// changes there (backlog A-33), and then it can belong to another person: it decides nothing
+/// about rights any more (card PEOPLE). For a system transaction: a tenant does not see the
+/// identities of its people.
+macro_rules! holds_address {
+    ($u:literal) => {
+        concat!(
+            "(",
+            $u,
+            ".email_verified and ",
+            $u,
+            ".email <> '' and ",
+            $u,
+            ".email !~ '\\s' and exists (select 1 from identities i where i.user_id = ",
+            $u,
+            ".id and i.email_verified and lower(i.email collate \"C\") = lower(",
+            $u,
+            ".email collate \"C\")))"
+        )
+    };
+}
+pub(crate) use holds_address;
+
 /// A web session checks for email grants to bind at most once in this many seconds
 /// ([`IdentityStore::bind_email_grants`] without `force`).
 pub const BIND_CHECK_SECONDS: i64 = 60;

@@ -229,7 +229,7 @@ From the UX review of 2026-12-01 (findings C10 to C12, rule R9), card ET-1.
 | Accept page, personal space | *Person* invited you to their personal space. (the space still has the inviter's name) / *Person* invited you to the personal space *Space*. (renamed) / [Join the personal space *Space*] / As a guest, you see only what is shared with you in this personal space. |
 | Joined | You're in! Welcome to *Space*. / You're in! Welcome to the personal space *Space*. |
 | Personal space name | A personal space has the person's plain name ("Neeme Praks"), with no suffix in any language; never "*Name*'s space". Where someone else sees it, the kind is said apart: "Personal space · Your role: Guest", "the personal space *Space*". |
-| Remove member, confirm | Title: Remove *Name* from *Space*? Body: They lose access to everything in this space at once. Their 2 agents are paused, their 3 links are turned off, and their app passwords stop working. Their files stay. Button: Remove *Name* |
+| Remove member, confirm | Title: Remove *Name* from *Space*? Body: They lose access to everything in this space at once. Their 2 agents are paused, their 3 links are turned off, and their app passwords stop working. Their files stay. (If they sent open invitations: *N* open invitations they sent will also be cancelled.) Button: Remove *Name* |
 | Last owner | A space needs at least one owner. |
 | Sharing rules | Allow links / Allow links that can edit / Longest a link works (days; leave empty for no limit) / Allow guests / Members can share |
 

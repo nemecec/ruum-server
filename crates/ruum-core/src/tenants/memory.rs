@@ -11,7 +11,7 @@ use crate::actor::{PrincipalKind, require_user_actor};
 use crate::agents::DisabledReason;
 use crate::error::{Error, ErrorCode};
 use crate::identity::memory::{InvitationRow, MembershipRow, MemoryArea, page_of};
-use crate::identity::{check_email, check_name, secret};
+use crate::identity::{check_email, check_name, same_email, secret};
 use crate::ids::AgentId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -278,9 +278,7 @@ impl TenantStore for MemoryTenantStore {
         Ok(st.memberships.iter().any(|((t, u), m)| {
             *t == tenant
                 && m.role != MemberRole::Guest
-                && st.users.get(u).is_some_and(|r| {
-                    r.user.email_verified && r.user.email.eq_ignore_ascii_case(email)
-                })
+                && st.address_of(*u).is_some_and(|e| same_email(&e, email))
         }))
     }
 
@@ -291,11 +289,16 @@ impl TenantStore for MemoryTenantStore {
             .keys()
             .filter(|(t, _)| *t == tenant)
             .map(|(_, u)| *u)
-            .find(|u| {
-                st.users.get(u).is_some_and(|r| {
-                    r.user.email_verified && r.user.email.eq_ignore_ascii_case(email.trim())
-                })
-            }))
+            .find(|u| st.address_of(*u).is_some_and(|e| same_email(&e, email))))
+    }
+
+    async fn holds_address(&self, user: UserId, email: &str) -> Result<bool> {
+        let held = self.area.lock().address_of(user);
+        Ok(held.is_some_and(|e| same_email(&e, email)))
+    }
+
+    async fn left_at(&self, tenant: TenantId, user: UserId) -> Result<Option<OffsetDateTime>> {
+        Ok(self.area.lock().left_at.get(&(tenant, user)).copied())
     }
 
     async fn add_guest_from_email_grant(
@@ -344,6 +347,23 @@ impl TenantStore for MemoryTenantStore {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn record_email_grants_bound(
+        &self,
+        tenant: TenantId,
+        user: UserId,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let ctx = Context {
+            tenant,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        self.area
+            .audit(&ctx, "email_grants.bound", "user", user, data)
+            .await
     }
 
     async fn principal_names(
@@ -478,7 +498,9 @@ impl TenantStore for MemoryTenantStore {
             // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
             // AUTH-3).
             let ended = if rules::ends_invitations(old.0, Some(new.0)) {
-                revoke_invitations_of(&mut st, ctx.tenant, user)
+                revoke_invitations(&mut st, ctx.tenant, |inv| {
+                    inv.invited_by.effective_user() == Some(user)
+                })
             } else {
                 0
             };
@@ -547,17 +569,36 @@ impl TenantStore for MemoryTenantStore {
         if let Some(cleanup) = cleanup {
             cleanup.member_removed(ctx, user).await?;
         }
-        let (ended_agents, invitations): (Vec<AgentId>, usize) = {
+        // And what waits for the person's verified address, or a later sign-in lets them in
+        // again as a guest (card PEOPLE).
+        let address = self.area.lock().address_of(user);
+        let (mut waiting_grants, mut waiting_roles) = (0, 0);
+        if let Some(email) = &address {
+            if let Some(c) = self.area.cleanup_hook() {
+                waiting_grants = c.end_waiting_grants(ctx, email).await?;
+            }
+            if let Some(c) = self.area.role_cleanup_hook() {
+                waiting_roles = c.end_waiting_grants(ctx, email).await?;
+            }
+        }
+        let (ended_agents, invitations, waiting_invitations): (Vec<AgentId>, usize, usize) = {
             let mut st = self.area.lock();
             let now = crate::now();
             // With an open invitation of their own, the person could come back, also as an admin
             // (card MAIL-1, AUTH-3).
-            let invitations = revoke_invitations_of(&mut st, ctx.tenant, user);
+            let invitations = revoke_invitations(&mut st, ctx.tenant, |inv| {
+                inv.invited_by.effective_user() == Some(user)
+            });
+            // And those that others sent to their address (card PEOPLE).
+            let to_them =
+                |inv: &Invitation| address.as_ref().is_some_and(|a| same_email(&inv.email, a));
+            let waiting_invitations = revoke_invitations(&mut st, ctx.tenant, to_them);
             // Keep the name for the activity log of this tenant (decision 0003-5).
             if let Some(name) = st.users.get(&user).map(|u| u.user.display_name.clone()) {
                 st.principal_names.insert((ctx.tenant, user.0), name);
             }
             st.memberships.remove(&(ctx.tenant, user));
+            st.left_at.insert((ctx.tenant, user), now);
             let mut ended = Vec::new();
             for a in st.agents.values_mut() {
                 if a.tenant_id == ctx.tenant && a.owner_id == user {
@@ -577,7 +618,7 @@ impl TenantStore for MemoryTenantStore {
                     p.pw.revoked_at = Some(now);
                 }
             }
-            (ended, invitations)
+            (ended, invitations, waiting_invitations)
         };
         self.area
             .relate(relations::removed(ctx.tenant, user))
@@ -590,6 +631,9 @@ impl TenantStore for MemoryTenantStore {
                 user,
                 serde_json::json!({
                     "role": old,
+                    "waiting_grants_ended": waiting_grants,
+                    "waiting_app_role_grants_ended": waiting_roles,
+                    "waiting_invitations_ended": waiting_invitations,
                     "agents_disabled": ended_agents,
                     "invitations_revoked": invitations,
                 }),
@@ -828,6 +872,12 @@ impl TenantStore for MemoryTenantStore {
                 if !rules::may_invite(inviter) {
                     return Err(Error::not_found("invitation"));
                 }
+                // An invitation of before the person left does not let them in again, whatever
+                // its address (card PEOPLE).
+                let left = st.left_at.get(&(inv.tenant_id, user));
+                if left.is_some_and(|left| inv.created_at <= *left) {
+                    return Err(Error::not_found("invitation"));
+                }
                 let current = st
                     .memberships
                     .get(&(inv.tenant_id, user))
@@ -894,6 +944,9 @@ impl TenantStore for MemoryTenantStore {
             };
             if let Some(c) = self.area.cleanup_hook() {
                 c.invitation_accepted(&ctx, &email, user).await?;
+            }
+            if let Some(roles) = self.area.role_cleanup_hook() {
+                roles.invitation_accepted(&ctx, &email, user).await?;
             }
             self.area
                 .audit(
@@ -1092,17 +1145,17 @@ impl TenantStore for MemoryTenantStore {
     }
 }
 
-/// Ends the open invitations that `user` made in `tenant`. Returns how many.
-fn revoke_invitations_of(
+/// Ends the open invitations of `tenant` that `which` picks. Returns how many.
+fn revoke_invitations(
     st: &mut crate::identity::memory::State,
     tenant: TenantId,
-    user: UserId,
+    which: impl Fn(&Invitation) -> bool,
 ) -> usize {
     let now = crate::now();
     let mut ended = 0;
     for r in st.invitations.values_mut() {
         if r.inv.tenant_id == tenant
-            && r.inv.invited_by.effective_user() == Some(user)
+            && which(&r.inv)
             && r.inv.accepted_at.is_none()
             && r.revoked_at.is_none()
         {

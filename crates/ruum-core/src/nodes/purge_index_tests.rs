@@ -8,8 +8,8 @@
 const PURGED: [&str; 8] = [
     "project_publications",
     "node_tags",
-    "share_index",
     "grants",
+    "share_index",
     "share_links",
     "uploads",
     "versions",

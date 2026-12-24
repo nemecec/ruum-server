@@ -15,7 +15,9 @@ use crate::identity::postgres::{
     PgArea, TENANT_COLS, audit, enqueue, insert_owner_and_root, insert_tenant, offset, page,
     tenant_from, unique_to_conflict,
 };
-use crate::identity::{check_email, check_name, secret};
+use crate::identity::{
+    check_email, check_name, email_is, holds_address, normal_email, same_email, secret,
+};
 use crate::journal::{EventType, NewEntry};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
@@ -243,6 +245,26 @@ async fn revoke_invitations_of(
     .rows_affected())
 }
 
+/// Ends the open invitations of `tenant` to `email`, the address of a person who leaves, in the
+/// caller's transaction. Returns how many. The mail in their inbox would let them in again (card
+/// PEOPLE).
+async fn revoke_invitations_to(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    email: &str,
+) -> Result<u64> {
+    Ok(sqlx::query(concat!(
+        "update invitations set revoked_at = now() where tenant_id = $1 \
+         and accepted_at is null and revoked_at is null and ",
+        email_is!("email", "$2")
+    ))
+    .bind(tenant)
+    .bind(email)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Switches a transaction that started as a system lookup to tenant `t` and `user`, so the
 /// writes that follow are under the row-level security of that tenant.
 pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: UserId) -> Result<()> {
@@ -257,45 +279,117 @@ pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: Use
     Ok(())
 }
 
-/// Binds the email grants of `email` in `ctx.tenant` to `user` (an accepted invitation, or a
-/// sign-in with that email as a verified email of a trusted provider), in the caller's
-/// transaction, which must be in `ctx.tenant` (not a system transaction).
+/// The rows that wait for an address in one tenant, locked for a bind ([`lock_waiting`]): the IDs
+/// of its email grants and of its email app role grants, on live nodes only.
+#[derive(Debug, Default)]
+pub(crate) struct Waiting {
+    pub grants: Vec<Uuid>,
+    pub roles: Vec<Uuid>,
+}
+
+/// Locks everything that a bind of `email` to `user` in `t` reads or changes, before the bind
+/// writes its first journal entry (`hold` module docs, "The lock order of people and rights"):
+/// the nodes, the person's membership, then the grants of both kinds, also those that the person
+/// has already on the same nodes. Two kinds bound one after the other would wait for the second
+/// kind's nodes with the journal counter in hand.
 ///
-/// Each email grant gets `grant.removed` (the email grantee); then either it becomes a grant to
-/// the user (`grant.added`, same grant ID, a `share_index` row and the tuple), or, when the user
-/// already has a direct grant on that node, the email grant is deleted and the user's grant is
-/// raised to the higher of the two roles (`grant.updated` when it changes). A grant on a node in
-/// the trash stays an email grant until the node is back. Returns the tuples
-/// to write and what was bound.
-pub(crate) async fn bind_email_grants(
+/// Only live nodes count, and they stay live until the commit: a purge must not miss a tuple that
+/// comes meanwhile (card TREE-1). A grant on a node in the trash binds at a later sign-in, when
+/// the node was restored. And only what is newer than the person's last removal ([`left_at`]).
+pub(crate) async fn lock_waiting(
     conn: &mut PgConnection,
-    ctx: &Context,
+    t: TenantId,
     email: &str,
     user: UserId,
-) -> Result<(Vec<RelationshipUpdate>, Bound)> {
-    let t = ctx.tenant;
-    let mut tuples = Vec::new();
-    // Only on live nodes, which stay live until the commit: a purge must not miss a tuple that
-    // comes meanwhile (card TREE-1). A grant on a node in the trash binds at a later sign-in,
-    // when the node was restored. The nodes before the grants, as a new grant locks them.
-    let live: Vec<Uuid> = sqlx::query_scalar(
+) -> Result<Waiting> {
+    let live: Vec<Uuid> = sqlx::query_scalar(concat!(
         "select id from nodes where tenant_id = $1 and trashed_at is null and id in \
-         (select node_id from grants where tenant_id = $1 \
-          and grantee_kind = 'email' and lower(grantee_email) = lower($2)) \
-         order by id for share",
-    )
+         (select node_id from grants where tenant_id = $1 and grantee_kind = 'email' and ",
+        email_is!("grantee_email", "$2"),
+        " union all select app_node_id from app_role_grants \
+         where tenant_id = $1 and grantee_kind = 'email' and ",
+        email_is!("grantee_email", "$2"),
+        ") order by id for share"
+    ))
     .bind(t)
     .bind(email)
     .fetch_all(&mut *conn)
     .await?;
-    let rows = sqlx::query(
-        "select id, node_id, role::text as role, created_kind, created_by, created_obo \
-         from grants where tenant_id = $1 and node_id = any($3) \
-         and grantee_kind = 'email' and lower(grantee_email) = lower($2) order by id for update",
+    if live.is_empty() {
+        return Ok(Waiting::default());
+    }
+    let left = left_at(conn, t, user).await?;
+    // A new grant to this person by their ID holds the membership row shared until its commit.
+    sqlx::query(
+        "select 1 from memberships where tenant_id = $1 and user_id = $2 for no key update",
     )
+    .bind(t)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    let grants: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
+        "select id, grantee_kind = 'email' from grants \
+         where tenant_id = $1 and node_id = any($3) and ((grantee_kind = 'email' \
+         and ($5::timestamptz is null or created_at > $5) and ",
+        email_is!("grantee_email", "$2"),
+        ") or (grantee_kind = 'user' and grantee_user_id = $4)) order by id for update"
+    ))
     .bind(t)
     .bind(email)
     .bind(&live)
+    .bind(user)
+    .bind(left)
+    .fetch_all(&mut *conn)
+    .await?;
+    let roles: Vec<(Uuid, bool)> = sqlx::query_as(concat!(
+        "select id, grantee_kind = 'email' from app_role_grants \
+         where tenant_id = $1 and app_node_id = any($3) and ((grantee_kind = 'email' \
+         and ($5::timestamptz is null or created_at > $5) and ",
+        email_is!("grantee_email", "$2"),
+        ") or (grantee_kind = 'user' and grantee_id = $4)) order by id for update"
+    ))
+    .bind(t)
+    .bind(email)
+    .bind(&live)
+    .bind(user)
+    .bind(left)
+    .fetch_all(&mut *conn)
+    .await?;
+    let waiting = |rows: Vec<(Uuid, bool)>| {
+        rows.into_iter()
+            .filter_map(|(id, waits)| waits.then_some(id))
+            .collect()
+    };
+    Ok(Waiting {
+        grants: waiting(grants),
+        roles: waiting(roles),
+    })
+}
+
+/// Binds the email grants `ids` in `ctx.tenant` to `user` (an accepted invitation, or a sign-in
+/// with that email as a verified email of a trusted provider), in the caller's transaction,
+/// which must be in `ctx.tenant` (not a system transaction) and holds the rows
+/// ([`lock_waiting`]).
+///
+/// Each email grant gets `grant.removed` (the email grantee); then either it becomes a grant to
+/// the user (`grant.added`, same grant ID, a `share_index` row and the tuple), or, when the user
+/// already has a direct grant on that node, the email grant is deleted and the user's grant is
+/// raised to the higher of the two roles (`grant.updated` when it changes). Returns the tuples
+/// to write and what was bound.
+pub(crate) async fn bind_email_grants(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    ids: &[Uuid],
+    user: UserId,
+) -> Result<(Vec<RelationshipUpdate>, Bound)> {
+    let t = ctx.tenant;
+    let mut tuples = Vec::new();
+    let rows = sqlx::query(
+        "select id, node_id, role::text as role, grantee_email, created_kind, created_by \
+         from grants where tenant_id = $1 and id = any($2) order by id",
+    )
+    .bind(t)
+    .bind(ids)
     .fetch_all(&mut *conn)
     .await?;
     let mut bound = Bound::default();
@@ -311,7 +405,7 @@ pub(crate) async fn bind_email_grants(
         if !bound.granted_by.contains(&by) {
             bound.granted_by.push(by);
         }
-        let _: Option<Uuid> = g.try_get("created_obo")?;
+        let email: String = g.try_get("grantee_email")?;
         let revision = node_revision(conn, t, node).await?;
         let node_id = Some(crate::ids::NodeId(node));
         crate::journal::postgres::append(
@@ -323,7 +417,7 @@ pub(crate) async fn bind_email_grants(
                 event: EventType::GrantRemoved,
                 data: serde_json::json!({
                     "grant_id": id,
-                    "grantee": { "type": "email", "email": email.to_lowercase() },
+                    "grantee": { "type": "email", "email": normal_email(&email) },
                     "role": role,
                 }),
             },
@@ -461,96 +555,230 @@ impl Bound {
     }
 }
 
-/// Binds the email grants of `email` to `user` in every tenant (decision 0003-2 (b)): at every
-/// sign-in with that email as a verified email of a trusted provider, and at the bind check of
-/// a web session (`getMe`, `listSharedWithMe`). A system lookup finds the tenants that hold
-/// email grants for the address; then one transaction per tenant, under its row-level
-/// security. In a tenant where the user is not a member or guest, the bind makes them a guest
-/// (`member.added` with `via: email_grant`), only while the tenant allows guests; otherwise the
-/// tenant keeps its email grants (rule (c)). Returns the number of email grants bound.
+/// How long a bind at a sign-in waits for one lock of a tenant. A person who signs in does not
+/// wait for a busy space: its grants stay email grants until the next check of the session.
+const BIND_LOCK_WAIT: &str = "3s";
+
+/// Binds the email grants and the email app role grants of `email` to `user` in every tenant
+/// (decision 0003-2 (b), backlog S-44): at every sign-in with that email as a verified email of
+/// a trusted provider, and at the bind check of a web session (`getMe`, `listSharedWithMe`). A
+/// system lookup finds the tenants where something waits for the address; then one transaction
+/// per tenant, under its row-level security. In a tenant where the user is not a member or
+/// guest, the bind makes them a guest (`member.added` with `via: email_grant`), only while the
+/// tenant allows guests; otherwise the tenant keeps its email grants (rule (c)). A failure in one
+/// tenant is logged and does not stop the others. Returns the number of grants bound.
 pub(crate) async fn bind_email_grants_on_sign_in(
     area: &PgArea,
     email: &str,
     user: UserId,
 ) -> Result<usize> {
-    if email.trim().is_empty() {
+    let email = email.trim();
+    if email.is_empty() {
         return Ok(0);
     }
     let mut tx = area.system().await?;
-    let tenants: Vec<TenantId> = sqlx::query_scalar(
-        "select distinct tenant_id from grants where grantee_kind = 'email' \
-         and lower(grantee_email) = lower($1)",
-    )
+    let tenants: Vec<TenantId> = sqlx::query_scalar(concat!(
+        "select tenant_id from grants where grantee_kind = 'email' and ",
+        email_is!("grantee_email", "$1"),
+        " union select tenant_id from app_role_grants where grantee_kind = 'email' and ",
+        email_is!("grantee_email", "$1")
+    ))
     .bind(email)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let actor = Actor::user(user);
     let mut total = 0;
     for t in tenants {
-        let mut tx = area.tenant(t, Some(user)).await?;
-        let tenant = tenant_row(&mut tx, t).await?;
-        let old = role_in(&mut tx, t, user).await?;
-        if old.is_none() && !tenant.policy.allow_guests {
-            continue;
+        match without_deadlock(|| bind_in_tenant(area, t, email, user)).await {
+            Ok(n) => total += n,
+            Err(e) => {
+                tracing::warn!(error = %e, tenant = %t, %user, "could not bind email grants");
+            }
         }
-        let ctx = Context {
-            tenant: t,
-            actor,
-            scope: None,
-            idempotency_key: None,
-        };
-        let (mut tuples, bound) = bind_email_grants(&mut tx, &ctx, email, user).await?;
-        if bound.count() == 0 {
-            continue;
-        }
-        if old.is_none() {
-            sqlx::query(
-                "insert into memberships (tenant_id, user_id, role, created_kind, created_by) \
-                 values ($1, $2, 'guest', 'user', $2) on conflict (tenant_id, user_id) do nothing",
-            )
-            .bind(t)
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
-            tuples.extend(relations::membership(
-                t,
-                user,
-                None,
-                Some((MemberRole::Guest, None)),
-            ));
-            audit(
-                &mut tx,
-                t,
-                &actor,
-                "member.added",
-                "member",
-                user,
-                serde_json::json!({
-                    "role": MemberRole::Guest,
-                    "via": "email_grant",
-                    "grant_ids": bound.grant_ids,
-                    "granted_by": bound.granted_by,
-                }),
-            )
-            .await?;
-        }
-        let outbox = enqueue(&mut tx, t, &tuples).await?;
-        audit(
-            &mut tx,
-            t,
-            &actor,
-            "email_grants.bound",
-            "user",
-            user,
-            serde_json::json!({ "email_grants_bound": bound.count() }),
-        )
-        .await?;
-        tx.commit().await?;
-        area.apply(outbox).await?;
-        total += bound.count();
     }
     Ok(total)
+}
+
+/// When `user` last left `t` or was removed ([`TenantStore::left_at`]): the time of the row that
+/// each removal, and nothing else, writes to `principal_names`. Rights depend on this time: a
+/// change that renames, erases or cleans these rows must keep it.
+async fn left_at(
+    conn: &mut PgConnection,
+    t: TenantId,
+    user: UserId,
+) -> Result<Option<OffsetDateTime>> {
+    Ok(sqlx::query_scalar(
+        "select updated_at from principal_names where tenant_id = $1 and principal_id = $2",
+    )
+    .bind(t)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The address that `user` holds now ([`holds_address`]), if any. `conn` is a transaction in a
+/// tenant, which does not see the identities of its people: it is a system transaction for this
+/// one query.
+async fn address_now(conn: &mut PgConnection, user: UserId) -> Result<Option<String>> {
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *conn)
+        .await?;
+    let email = sqlx::query_scalar(concat!(
+        "select u.email from users u where u.id = $1 and u.deleted_at is null and ",
+        holds_address!("u")
+    ))
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?;
+    sqlx::query("select set_config('ruum.system', 'off', true)")
+        .execute(&mut *conn)
+        .await?;
+    Ok(email)
+}
+
+/// The person of tenant `t` who holds the address `email` now ([`holds_address`]), with their
+/// role. `conn` is a system transaction.
+pub(crate) async fn person_with_address(
+    conn: &mut PgConnection,
+    t: TenantId,
+    email: &str,
+) -> Result<Option<(UserId, MemberRole)>> {
+    Ok(sqlx::query_as(concat!(
+        "select m.user_id, m.role from memberships m join users u on u.id = m.user_id \
+         where m.tenant_id = $1 and u.deleted_at is null and ",
+        email_is!("u.email", "$2"),
+        " and ",
+        holds_address!("u"),
+        " limit 1"
+    ))
+    .bind(t)
+    .bind(email.trim())
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The bind of a sign-in in one tenant ([`bind_email_grants_on_sign_in`]).
+async fn bind_in_tenant(area: &PgArea, t: TenantId, email: &str, user: UserId) -> Result<usize> {
+    let mut tx = area.tenant(t, Some(user)).await?;
+    sqlx::query("select set_config('lock_timeout', $1, true)")
+        .bind(BIND_LOCK_WAIT)
+        .execute(&mut *tx)
+        .await?;
+    // First without a lock: a grant can wait for a long time, in the trash or while the tenant
+    // allows no guests, and then each check of a session comes here.
+    let left = left_at(&mut tx, t, user).await?;
+    let live: bool = sqlx::query_scalar(concat!(
+        "select exists (select 1 from grants g join nodes n on n.tenant_id = g.tenant_id \
+         and n.id = g.node_id where g.tenant_id = $1 and n.trashed_at is null \
+         and ($3::timestamptz is null or g.created_at > $3) and g.grantee_kind = 'email' and ",
+        email_is!("g.grantee_email", "$2"),
+        ") or exists (select 1 from app_role_grants r join nodes n on n.tenant_id = r.tenant_id \
+         and n.id = r.app_node_id where r.tenant_id = $1 and n.trashed_at is null \
+         and ($3::timestamptz is null or r.created_at > $3) and r.grantee_kind = 'email' and ",
+        email_is!("r.grantee_email", "$2"),
+        ")"
+    ))
+    .bind(t)
+    .bind(email)
+    .bind(left)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !live || !may_bind(&mut tx, t, user).await?.1 {
+        return Ok(0);
+    }
+    // The limit lock, then the role and the policy again: a removal of this person, a second
+    // sign-in and a change of the policy wait, or this call sees their result (backlog S-53).
+    hold::lock_for_count(&mut tx, t).await?;
+    let (old, may) = may_bind(&mut tx, t, user).await?;
+    if !may {
+        return Ok(0);
+    }
+    // And the address again: the provider can have changed it since the caller read it, and what
+    // was given to the address after that is for its new owner (Kimi PEOPLE-R5-1).
+    if !address_now(&mut tx, user)
+        .await?
+        .is_some_and(|a| same_email(&a, email))
+    {
+        return Ok(0);
+    }
+    let actor = Actor::user(user);
+    let ctx = Context {
+        tenant: t,
+        actor,
+        scope: None,
+        idempotency_key: None,
+    };
+    let waiting = lock_waiting(&mut tx, t, email, user).await?;
+    let (mut tuples, bound) = bind_email_grants(&mut tx, &ctx, &waiting.grants, user).await?;
+    let (role_tuples, bound_roles) =
+        crate::apps::roles::postgres::bind_email_grants(&mut tx, &ctx, &waiting.roles, user)
+            .await?;
+    tuples.extend(role_tuples);
+    let total = bound.count() + bound_roles.count();
+    if total == 0 {
+        return Ok(0);
+    }
+    if old.is_none() {
+        sqlx::query(
+            "insert into memberships (tenant_id, user_id, role, created_kind, created_by) \
+             values ($1, $2, 'guest', 'user', $2) on conflict (tenant_id, user_id) do nothing",
+        )
+        .bind(t)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        tuples.extend(relations::membership(
+            t,
+            user,
+            None,
+            Some((MemberRole::Guest, None)),
+        ));
+        let mut granted_by = bound.granted_by.clone();
+        for by in &bound_roles.granted_by {
+            if !granted_by.contains(by) {
+                granted_by.push(*by);
+            }
+        }
+        let mut data = serde_json::json!({
+            "role": MemberRole::Guest,
+            "via": "email_grant",
+            "grant_ids": bound.grant_ids,
+            "granted_by": granted_by,
+        });
+        if !bound_roles.grant_ids.is_empty() {
+            data["app_role_grant_ids"] = serde_json::json!(bound_roles.grant_ids);
+        }
+        audit(&mut tx, t, &actor, "member.added", "member", user, data).await?;
+    }
+    let outbox = enqueue(&mut tx, t, &tuples).await?;
+    audit(
+        &mut tx,
+        t,
+        &actor,
+        "email_grants.bound",
+        "user",
+        user,
+        serde_json::json!({
+            "email_grants_bound": bound.count(),
+            "app_role_grants_bound": bound_roles.count(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    area.apply(outbox).await?;
+    Ok(total)
+}
+
+/// The role of `user` in `t`, and whether rights that wait for their address may bind: the
+/// person is in the tenant, or the tenant allows guests.
+async fn may_bind(
+    conn: &mut PgConnection,
+    t: TenantId,
+    user: UserId,
+) -> Result<(Option<MemberRole>, bool)> {
+    let old = role_in(conn, t, user).await?;
+    let may = old.is_some() || tenant_row(conn, t).await?.policy.allow_guests;
+    Ok((old, may))
 }
 
 /// Runs a change of members again (3 tries) when Postgres ended it to break a deadlock (`40P01`):
@@ -696,15 +924,31 @@ impl PgTenantStore {
             target_role,
             owner_count(&mut tx, t).await?,
         )?;
+        // The address that a sign-in of this person binds: the one that they hold now, under the
+        // limit lock. What waits for an address of the past is for somebody else.
+        let email = address_now(&mut tx, user).await?;
 
         let mut tuples = relations::removed(t, user);
         // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
-        // before the membership goes: then the user is no longer visible here.
+        // before the membership goes: then the user is no longer visible here. Its time is the end
+        // of all that waits for an address of this person and of the invitations that they could
+        // still accept (`left_at`). Under the limit lock, every grant that waits is in the tables,
+        // so none is newer, also one that the previous release dated by the clock of a server that
+        // is ahead. An invitation takes no limit lock: one that commits later has the time of the
+        // database, so it is from before this time, or it is a new one.
         sqlx::query(
-            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name) \
-             select $1, u.id, 'user', u.display_name from users u where u.id = $2 \
+            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
+             updated_at) \
+             select $1, u.id, 'user', u.display_name, greatest(clock_timestamp(), \
+             (select max(created_at) from grants \
+              where tenant_id = $1 and grantee_kind = 'email'), \
+             (select max(created_at) from app_role_grants \
+              where tenant_id = $1 and grantee_kind = 'email'), \
+             (select max(created_at) from invitations where tenant_id = $1 \
+              and accepted_at is null and revoked_at is null)) \
+             from users u where u.id = $2 \
              on conflict (tenant_id, principal_id) do update \
-             set display_name = excluded.display_name, updated_at = now()",
+             set display_name = excluded.display_name, updated_at = excluded.updated_at",
         )
         .bind(t)
         .bind(user)
@@ -716,42 +960,41 @@ impl PgTenantStore {
             .execute(&mut *tx)
             .await?;
 
-        // Direct grants to the user (share_index rows go with them).
-        let grants = sqlx::query(
-            "delete from grants where tenant_id = $1 and grantee_kind = 'user' \
-             and grantee_user_id = $2 returning id, node_id, role::text as role",
-        )
+        // Every row goes before the first journal entry, which takes the journal counter of the
+        // tenant (`hold` module docs, "The lock order of people and rights").
+        //
+        // Direct grants to the user (share_index rows go with them), and the grants that wait
+        // for the user's verified address: one of them on a node in the trash would let the
+        // person in again as a guest after a restore (card PEOPLE).
+        const THEIR_GRANTS: &str = concat!(
+            "tenant_id = $1 and ((grantee_kind = 'user' and grantee_user_id = $2) \
+             or (grantee_kind = 'email' and ",
+            email_is!("grantee_email", "$3"),
+            "))"
+        );
+        sqlx::query(crate::sql!(
+            "select 1 from grants where {THEIR_GRANTS} order by id for update"
+        ))
         .bind(t)
         .bind(user)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        let grants = sqlx::query(crate::sql!(
+            "delete from grants where {THEIR_GRANTS} \
+             returning id, node_id, role::text as role, grantee_email"
+        ))
+        .bind(t)
+        .bind(user)
+        .bind(&email)
         .fetch_all(&mut *tx)
         .await?;
-        for g in &grants {
-            let id: Uuid = g.try_get("id")?;
-            let node: Uuid = g.try_get("node_id")?;
-            let role = role_from_text(&g.try_get::<String, _>("role")?)?;
-            tuples.push(RelationshipUpdate::Delete(node_tuple(
-                node,
-                role.relation(),
-                "user",
-                user.0,
-            )));
-            let revision = node_revision(&mut tx, t, node).await?;
-            crate::journal::postgres::append(
-                &mut tx,
-                ctx,
-                NewEntry {
-                    node_id: Some(crate::ids::NodeId(node)),
-                    revision,
-                    event: EventType::GrantRemoved,
-                    data: serde_json::json!({
-                        "grant_id": id,
-                        "grantee": { "type": "user", "id": user },
-                        "role": role,
-                    }),
-                },
-            )
-            .await?;
-        }
+        // App role grants to the user or waiting for the address, with the `holder` tuples
+        // (backlog S-43): a person who left keeps no `use` of an app through an app role (nor do
+        // the user's agents, which act only for the user).
+        let role_grants =
+            crate::apps::roles::postgres::delete_grants_of(&mut tx, t, user, email.as_deref())
+                .await?;
 
         // Share links the user or the user's agents made.
         let (kind, by, obo) = crate::identity::postgres::actor_cols(&ctx.actor);
@@ -767,36 +1010,6 @@ impl PgTenantStore {
         .bind(obo)
         .fetch_all(&mut *tx)
         .await?;
-        for l in &links {
-            let id: Uuid = l.try_get("id")?;
-            let node: Uuid = l.try_get("node_id")?;
-            let role: String = l.try_get("role")?;
-            tuples.push(RelationshipUpdate::Delete(node_tuple(
-                node,
-                &format!(
-                    "link_{}",
-                    match role.as_str() {
-                        "view" => "viewer",
-                        "comment" => "commenter",
-                        _ => "editor",
-                    }
-                ),
-                "share_link",
-                id,
-            )));
-            let revision = node_revision(&mut tx, t, node).await?;
-            crate::journal::postgres::append(
-                &mut tx,
-                ctx,
-                NewEntry {
-                    node_id: Some(crate::ids::NodeId(node)),
-                    revision,
-                    event: EventType::ShareLinkRevoked,
-                    data: serde_json::json!({ "share_link_id": id }),
-                },
-            )
-            .await?;
-        }
 
         // The user's agents: disabled for good, OAuth grants ended.
         let agents: Vec<Uuid> = sqlx::query_scalar(
@@ -830,16 +1043,87 @@ impl PgTenantStore {
         .bind(obo)
         .execute(&mut *tx)
         .await?;
-        // App role grants to the user, with their `holder` tuples (backlog S-43): a person who
-        // left keeps no `use` of an app through an app role (nor do the user's agents, which
-        // act only for the user).
-        let (roles_removed, role_tuples) =
-            crate::apps::roles::postgres::remove_user_grants(&mut tx, ctx, user).await?;
-        tuples.extend(role_tuples);
-
         // The open invitations that the person made: with one of them they could come back, also
         // as an admin (card MAIL-1, AUTH-3).
         let invitations = revoke_invitations_of(&mut tx, t, user).await?;
+        // And those that others sent to their address (card PEOPLE).
+        let waiting_invitations = match &email {
+            Some(email) => revoke_invitations_to(&mut tx, t, email).await?,
+            None => 0,
+        };
+
+        // From here on only new rows: the journal, the outbox and the audit entry.
+        let mut waiting_grants = 0;
+        for g in &grants {
+            let id: Uuid = g.try_get("id")?;
+            let node: Uuid = g.try_get("node_id")?;
+            let role = role_from_text(&g.try_get::<String, _>("role")?)?;
+            let waited: Option<String> = g.try_get("grantee_email")?;
+            let grantee = match waited {
+                Some(email) => {
+                    waiting_grants += 1;
+                    serde_json::json!({ "type": "email", "email": normal_email(&email) })
+                }
+                None => {
+                    tuples.push(RelationshipUpdate::Delete(node_tuple(
+                        node,
+                        role.relation(),
+                        "user",
+                        user.0,
+                    )));
+                    serde_json::json!({ "type": "user", "id": user })
+                }
+            };
+            let revision = node_revision(&mut tx, t, node).await?;
+            crate::journal::postgres::append(
+                &mut tx,
+                ctx,
+                NewEntry {
+                    node_id: Some(crate::ids::NodeId(node)),
+                    revision,
+                    event: EventType::GrantRemoved,
+                    data: serde_json::json!({ "grant_id": id, "grantee": grantee, "role": role }),
+                },
+            )
+            .await?;
+        }
+        for l in &links {
+            let id: Uuid = l.try_get("id")?;
+            let node: Uuid = l.try_get("node_id")?;
+            let role: String = l.try_get("role")?;
+            tuples.push(RelationshipUpdate::Delete(node_tuple(
+                node,
+                &format!(
+                    "link_{}",
+                    match role.as_str() {
+                        "view" => "viewer",
+                        "comment" => "commenter",
+                        _ => "editor",
+                    }
+                ),
+                "share_link",
+                id,
+            )));
+            let revision = node_revision(&mut tx, t, node).await?;
+            crate::journal::postgres::append(
+                &mut tx,
+                ctx,
+                NewEntry {
+                    node_id: Some(crate::ids::NodeId(node)),
+                    revision,
+                    event: EventType::ShareLinkRevoked,
+                    data: serde_json::json!({ "share_link_id": id }),
+                },
+            )
+            .await?;
+        }
+        tuples.extend(
+            crate::apps::roles::postgres::journal_removed(&mut tx, ctx, &role_grants).await?,
+        );
+        let waiting_roles = role_grants
+            .iter()
+            .filter(|g| matches!(g.grantee, crate::sharing::Grantee::Email { .. }))
+            .count();
 
         let outbox = enqueue(&mut tx, t, &tuples).await?;
         audit(
@@ -851,9 +1135,12 @@ impl PgTenantStore {
             user,
             serde_json::json!({
                 "role": target_role,
-                "grants_removed": grants.len(),
+                "grants_removed": grants.len() - waiting_grants,
                 "share_links_revoked": links.len(),
-                "app_role_grants_removed": roles_removed,
+                "app_role_grants_removed": role_grants.len() - waiting_roles,
+                "waiting_grants_ended": waiting_grants,
+                "waiting_app_role_grants_ended": waiting_roles,
+                "waiting_invitations_ended": waiting_invitations,
                 "agents_disabled": agents,
                 "invitations_revoked": invitations,
             }),
@@ -927,6 +1214,15 @@ impl PgTenantStore {
         if !rules::may_invite(inviter) {
             return Err(Error::not_found("invitation"));
         }
+        // An invitation of before the person left or was removed does not let them in again. The
+        // removal ends those to their address; the token works for whoever has it, so this covers
+        // one to another address (card PEOPLE).
+        if left_at(&mut tx, t, user)
+            .await?
+            .is_some_and(|left| inv.created_at <= left)
+        {
+            return Err(Error::not_found("invitation"));
+        }
         let current = access_in(&mut tx, t, user).await?;
         let old = current.map(|c| c.0);
         let new = accepted_role(old, inv.role);
@@ -966,16 +1262,21 @@ impl PgTenantStore {
             .execute(&mut *tx)
             .await?;
         let mut tuples = relations::membership(t, user, current, Some((new, new_content)));
-        // Email grants to the invitation's email become grants to the user.
+        // Email grants and email app role grants to the invitation's email become the user's.
         let ctx = Context {
             tenant: t,
             actor: *actor,
             scope: None,
             idempotency_key: None,
         };
-        let (bound_tuples, bound) = bind_email_grants(&mut tx, &ctx, &inv.email, user).await?;
+        let waiting = lock_waiting(&mut tx, t, inv.email.trim(), user).await?;
+        let (bound_tuples, bound) = bind_email_grants(&mut tx, &ctx, &waiting.grants, user).await?;
+        let (role_tuples, bound_roles) =
+            crate::apps::roles::postgres::bind_email_grants(&mut tx, &ctx, &waiting.roles, user)
+                .await?;
         let bound = bound.count();
         tuples.extend(bound_tuples);
+        tuples.extend(role_tuples);
         let outbox = enqueue(&mut tx, t, &tuples).await?;
         audit(
             &mut tx,
@@ -988,6 +1289,7 @@ impl PgTenantStore {
                 "role": new,
                 "content_role": new_content,
                 "email_grants_bound": bound,
+                "app_role_grants_bound": bound_roles.count(),
             }),
         )
         .await?;
@@ -1243,33 +1545,16 @@ impl TenantStore for PgTenantStore {
 
     async fn is_verified_member_email(&self, tenant: TenantId, email: &str) -> Result<bool> {
         let mut tx = self.area.system().await?;
-        // The same query as the email grant of `sharing::postgres::add_grant`.
-        let inside: bool = sqlx::query_scalar(
-            "select exists (select 1 from memberships m join users u on u.id = m.user_id \
-             where m.tenant_id = $1 and m.role <> 'guest' and u.email_verified \
-             and lower(u.email) = lower($2))",
-        )
-        .bind(tenant.0)
-        .bind(email)
-        .fetch_one(&mut *tx)
-        .await?;
+        let person = person_with_address(&mut tx, tenant, email).await?;
         tx.commit().await?;
-        Ok(inside)
+        Ok(person.is_some_and(|(_, role)| role != MemberRole::Guest))
     }
 
     async fn verified_person(&self, tenant: TenantId, email: &str) -> Result<Option<UserId>> {
-        let mut tx = self.area.tenant(tenant, None).await?;
-        let user: Option<UserId> = sqlx::query_scalar(
-            "select m.user_id from memberships m join users u on u.id = m.user_id \
-             where m.tenant_id = $1 and u.email_verified and u.deleted_at is null \
-             and lower(u.email) = lower($2) limit 1",
-        )
-        .bind(tenant)
-        .bind(email.trim())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let mut tx = self.area.system().await?;
+        let person = person_with_address(&mut tx, tenant, email).await?;
         tx.commit().await?;
-        Ok(user)
+        Ok(person.map(|(user, _)| user))
     }
 
     async fn principal_names(
@@ -1433,7 +1718,8 @@ impl TenantStore for PgTenantStore {
             let members = member_count(&mut tx, ctx.tenant).await?;
             check_member_limit(tenant_limits(t.plan, members).members, members)?;
         }
-        // An expired open invitation does not block a new one.
+        // An expired open invitation does not block a new one. `lower` as in the unique index of
+        // the open invitations (`invitations_open_email_key`).
         sqlx::query(
             "update invitations set revoked_at = now() where tenant_id = $1 \
              and lower(email) = lower($2) and accepted_at is null and revoked_at is null \
@@ -1444,26 +1730,26 @@ impl TenantStore for PgTenantStore {
         .execute(&mut *tx)
         .await?;
         let token = secret::random_secret(INVITATION_PREFIX);
-        let now = crate::now();
         let (kind, by, obo) = crate::identity::postgres::actor_cols(&ctx.actor);
         // The token returned here is stored as a hash in `invitation_tokens` and goes into no
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
-        // worker mints its own token when it sends (decision 0003-3).
+        // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
+        // insert, as it dates a removal: an accept compares the two (`left_at`).
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning {INVITATION_COLS}"
+             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, c.at + make_interval(days => $9), $10 \
+             from (select clock_timestamp() as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)
         .bind(&email)
         .bind(role)
         .bind(&message)
-        .bind(now)
         .bind(kind)
         .bind(by)
         .bind(obo)
-        .bind(now + time::Duration::days(INVITATION_DAYS))
+        .bind(INVITATION_DAYS as i32)
         .bind(content_role)
         .fetch_one(&mut *tx)
         .await

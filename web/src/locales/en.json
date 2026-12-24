@@ -1246,6 +1246,7 @@
     "members.locked.self": "You can't change your own role. Another admin or owner can.",
     "members.more": "More actions for {name}",
     "members.readOnly": "The people of {space}. Only admins can change roles.",
+    "members.invitations.cancel": "{n, plural, one {# open invitation they sent will also be cancelled.} other {# open invitations they sent will also be cancelled.}}",
     "members.remove.item": "Remove from {space}",
     "members.remove.label": "Remove {name}",
     "members.remove.message": "They lose access to everything in this space at once. Their agents are paused, their links are turned off, and their app passwords stop working. Their files stay.",

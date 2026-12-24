@@ -736,6 +736,15 @@ impl RoleStore for CountingRoles {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.add(c, a, g).await
     }
+    async fn add_checked(
+        &self,
+        c: &Context,
+        a: &dyn Authz,
+        g: NewRoleGrant,
+    ) -> Result<Written<RoleGrant>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.add_checked(c, a, g).await
+    }
     async fn get(&self, t: TenantId, app: NodeId, id: Uuid) -> Result<Option<RoleGrant>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get(t, app, id).await
@@ -1815,4 +1824,754 @@ async fn a_member_link_gives_a_guest_the_same_role_with_or_without_a_signed_in_p
         .unwrap();
     assert_eq!(w.roles_of(Some(w.guest)).await, ["member"]);
     assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
+}
+
+/// Backlog P-199: a guest who owns the source folder of a member link (`owner` tuple) gets the
+/// default role on a `signed_in` (`user:*`) publication, the same as without the publication.
+#[tokio::test]
+async fn a_guest_owning_a_member_link_source_gets_default_role_with_wildcard() {
+    let w = world().await;
+    w.release(ROLES).await;
+    let owned = NodeId::new();
+    let touch = |object: ObjectRef, relation: &str, subject: SubjectRef| {
+        RelationshipUpdate::Touch(Relationship {
+            object,
+            relation: relation.into(),
+            subject,
+        })
+    };
+    w.authz
+        .write(vec![
+            touch(ObjectRef::node(w.app), "viewer", SubjectRef::any_user()),
+            touch(
+                ObjectRef::node(w.app),
+                "collection",
+                SubjectRef::object(ObjectRef::node(owned)),
+            ),
+            touch(ObjectRef::node(owned), "owner", SubjectRef::user(w.guest)),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(w.roles_of(Some(w.guest)).await, ["member"]);
+    assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
+}
+
+/// Backlog S-44 (in-memory): an app role given to an email address binds automatically at the
+/// person's first verified sign-in (even with no other share), at a later web-session bind check,
+/// and when accepting an invitation; never for an unverified email and never while `allow_guests`
+/// is off. Each bind writes `member.added` and `email_grants.bound` audit entries.
+#[tokio::test]
+async fn email_app_role_grant_binds_at_first_sign_in_without_other_shares() {
+    let w = world().await;
+    let m = w.c(w.member);
+
+    // 1. First sign-in with an unverified email never binds.
+    let unverified_email = format!("unverified-{}@example.test", Uuid::now_v7().simple());
+    w.s.apps
+        .add_app_role_grant(
+            &m,
+            w.app,
+            AddRoleGrant {
+                role: "approver".into(),
+                grantee: Grantee::Email {
+                    email: unverified_email.clone(),
+                },
+                notify: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut unverified_login = login("unverified");
+    unverified_login.email = Some(unverified_email.clone());
+    unverified_login.email_verified = false;
+    let unverified =
+        w.s.identity
+            .upsert_from_login(&unverified_login)
+            .await
+            .unwrap();
+    assert_eq!(
+        w.s.tenants.role_of(w.team.id, unverified.id).await.unwrap(),
+        None,
+        "an unverified email never becomes a guest"
+    );
+    assert!(w.roles_of(Some(unverified.id)).await.is_empty());
+    assert!(!uses(&w, unverified.id).await);
+
+    // 2. First sign-in with a verified email binds automatically, with no node share at all.
+    let first_email = format!("first-{}@example.test", Uuid::now_v7().simple());
+    let grant =
+        w.s.apps
+            .add_app_role_grant(
+                &m,
+                w.app,
+                AddRoleGrant {
+                    role: "approver".into(),
+                    grantee: Grantee::Email {
+                        email: first_email.to_uppercase(),
+                    },
+                    notify: false,
+                },
+            )
+            .await
+            .unwrap();
+    let mut first_login = login("first");
+    first_login.email = Some(first_email.clone());
+    first_login.email_verified = true;
+    let newcomer = w.s.identity.upsert_from_login(&first_login).await.unwrap();
+    assert_eq!(
+        w.s.tenants.role_of(w.team.id, newcomer.id).await.unwrap(),
+        Some(MemberRole::Guest)
+    );
+    assert_eq!(w.roles_of(Some(newcomer.id)).await, ["approver"]);
+    assert!(uses(&w, newcomer.id).await);
+    let audit =
+        w.s.audit
+            .list(
+                &w.c(w.owner),
+                crate::audit::AuditQuery {
+                    page: PageRequest {
+                        cursor: None,
+                        limit: Some(100),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .items;
+    let target_id = newcomer.id.to_string();
+    let added = audit
+        .iter()
+        .find(|e| e.action == "member.added" && e.target_id.as_deref() == Some(target_id.as_str()))
+        .expect("member.added audited");
+    assert_eq!(added.data["via"], "email_grant");
+    assert_eq!(
+        added.data["app_role_grant_ids"][0],
+        grant.value.id.to_string()
+    );
+    let bound_audit = audit
+        .iter()
+        .find(|e| {
+            e.action == "email_grants.bound" && e.target_id.as_deref() == Some(target_id.as_str())
+        })
+        .expect("email_grants.bound audited");
+    assert_eq!(bound_audit.data["app_role_grants_bound"], 1);
+
+    // 3. An existing verified user given an email app role grant binds on web-session check.
+    let existing =
+        w.s.identity
+            .upsert_from_login(&login("existing"))
+            .await
+            .unwrap();
+    let (session, _) =
+        w.s.identity
+            .create_session(existing.id, None)
+            .await
+            .unwrap();
+    w.s.apps
+        .add_app_role_grant(
+            &m,
+            w.app,
+            AddRoleGrant {
+                role: "approver".into(),
+                grantee: Grantee::Email {
+                    email: existing.email.clone(),
+                },
+                notify: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(w.roles_of(Some(existing.id)).await.is_empty());
+    assert_eq!(
+        w.s.identity
+            .bind_email_grants(existing.id, session.id, true)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        w.s.tenants.role_of(w.team.id, existing.id).await.unwrap(),
+        Some(MemberRole::Guest)
+    );
+    assert_eq!(w.roles_of(Some(existing.id)).await, ["approver"]);
+
+    // 4. Accepting an invitation also binds pending email app role grants for that email.
+    let invited_user =
+        w.s.identity
+            .upsert_from_login(&login("invited"))
+            .await
+            .unwrap();
+    w.s.apps
+        .add_app_role_grant(
+            &m,
+            w.app,
+            AddRoleGrant {
+                role: "approver".into(),
+                grantee: Grantee::Email {
+                    email: invited_user.email.clone(),
+                },
+                notify: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, inv_token) =
+        w.s.tenants
+            .invite(
+                &w.c(w.owner),
+                invited_user.email.clone(),
+                MemberRole::Member,
+                None,
+            )
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(invited_user.id), &inv_token)
+        .await
+        .unwrap();
+    assert_eq!(w.roles_of(Some(invited_user.id)).await, ["approver"]);
+
+    // 5. While `allow_guests` is false, a verified first sign-in binds nothing and makes no guest.
+    let blocked_email = format!("blocked-{}@example.test", Uuid::now_v7().simple());
+    w.s.apps
+        .add_app_role_grant(
+            &m,
+            w.app,
+            AddRoleGrant {
+                role: "approver".into(),
+                grantee: Grantee::Email {
+                    email: blocked_email.clone(),
+                },
+                notify: false,
+            },
+        )
+        .await
+        .unwrap();
+    w.s.tenants
+        .update(
+            &w.c(w.owner),
+            None,
+            Some(crate::tenants::TenantPolicyChange {
+                allow_guests: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let mut blocked_login = login("blocked");
+    blocked_login.email = Some(blocked_email);
+    blocked_login.email_verified = true;
+    let blocked =
+        w.s.identity
+            .upsert_from_login(&blocked_login)
+            .await
+            .unwrap();
+    assert_eq!(
+        w.s.tenants.role_of(w.team.id, blocked.id).await.unwrap(),
+        None
+    );
+    assert!(w.roles_of(Some(blocked.id)).await.is_empty());
+    assert!(!uses(&w, blocked.id).await);
+}
+
+/// Backlog P-133: `AppPermissions.manage_roles` is computed by the server from `share` or the
+/// live manifest's `grants_roles` role (after an agent's scope).
+#[tokio::test]
+async fn manage_roles_in_app_permissions() {
+    let w = world().await;
+    let m = w.c(w.member);
+    let as_member = w.s.apps.get(&m, w.app).await.unwrap();
+    assert!(as_member.my_permissions.unwrap().manage_roles);
+
+    let as_viewer = w.s.apps.get(&w.c(w.viewer), w.app).await.unwrap();
+    let vp = as_viewer.my_permissions.unwrap();
+    assert!(!vp.share);
+    assert!(!vp.manage_roles);
+
+    // Granting the live `grants_roles` role (`admin`) turns `manage_roles` on without `share`.
+    w.grant(&m, "admin", w.viewer).await.unwrap();
+    let as_viewer = w.s.apps.get(&w.c(w.viewer), w.app).await.unwrap();
+    let vp = as_viewer.my_permissions.unwrap();
+    assert!(!vp.share);
+    assert!(vp.manage_roles);
+
+    // An agent of that admin whose scope cannot share gets `manage_roles = false`.
+    let view_agent = w.agent(w.viewer, Role::View).await;
+    let as_agent = w.s.apps.get(&view_agent, w.app).await.unwrap();
+    assert!(!as_agent.my_permissions.unwrap().manage_roles);
+
+    // Once a new release drops `admin`, `manage_roles` turns off again.
+    w.release(NO_ADMIN).await;
+    let as_viewer = w.s.apps.get(&w.c(w.viewer), w.app).await.unwrap();
+    assert!(!as_viewer.my_permissions.unwrap().manage_roles);
+}
+
+/// Backlog S-53 (in-memory): an app role grant or node grant that races `removeMember` never
+/// leaves the removed member with a grant or access.
+#[tokio::test]
+async fn memory_grants_race_with_remove_member() {
+    let w = world().await;
+    let (tid, owner, target, app) = (w.team.id, w.owner, w.viewer, w.app);
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let tenants = w.s.tenants.clone();
+    let remove = tokio::spawn(async move { tenants.remove_member(&ctx(tid, owner), target).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let apps = w.s.apps.clone();
+    let role_grant = tokio::spawn(async move {
+        apps.add_app_role_grant(
+            &ctx(tid, owner),
+            app,
+            AddRoleGrant {
+                role: "approver".into(),
+                grantee: Grantee::User { id: target },
+                notify: false,
+            },
+        )
+        .await
+    });
+    let sharing = w.s.sharing.clone();
+    let node_grant = tokio::spawn(async move {
+        sharing
+            .share(
+                &ctx(tid, owner),
+                app,
+                crate::sharing::NewGrant {
+                    grantee: Grantee::User { id: target },
+                    role: Role::View,
+                    notify: false,
+                    message: None,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(hold);
+
+    remove.await.unwrap().unwrap();
+    let _ = role_grant.await.unwrap();
+    let _ = node_grant.await.unwrap();
+
+    assert!(w.roles_of(Some(target)).await.is_empty());
+    assert!(!uses(&w, target).await);
+    assert!(
+        !w.s.authz
+            .check(
+                &SubjectRef::user(target),
+                "view",
+                &ObjectRef::node(app),
+                None
+            )
+            .await
+            .unwrap()
+    );
+    let left_roles =
+        w.s.apps
+            .list_app_role_grants(&w.c(owner), app, None, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+    assert!(
+        !left_roles
+            .iter()
+            .any(|g| g.grantee == Grantee::User { id: target }),
+        "removed member has no app role grant"
+    );
+    let left_grants =
+        w.s.sharing
+            .list_grants(&w.c(owner), app, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+    assert!(
+        !left_grants
+            .iter()
+            .any(|g| g.grantee == Grantee::User { id: target }),
+        "removed member has no node grant"
+    );
+}
+
+/// Card PEOPLE, rules 1 and 5 (in memory): a removal ends what waits for the person's verified
+/// address, and only the same address, verified now, binds.
+#[tokio::test]
+async fn a_removal_ends_what_waits_and_only_the_same_address_binds() {
+    let w = world().await;
+    let oc = w.c(w.owner);
+    let give = |email: &str| {
+        let req = AddRoleGrant {
+            role: "approver".into(),
+            grantee: Grantee::Email {
+                email: email.to_string(),
+            },
+            notify: false,
+        };
+        let (apps, oc, app) = (w.s.apps.clone(), oc.clone(), w.app);
+        async move { apps.add_app_role_grant(&oc, app, req).await.unwrap() }
+    };
+    let share = |email: &str| {
+        let req = crate::sharing::NewGrant {
+            grantee: Grantee::Email {
+                email: email.to_string(),
+            },
+            role: Role::View,
+            notify: false,
+            message: None,
+        };
+        let (sharing, oc, app) = (w.s.sharing.clone(), oc.clone(), w.app);
+        async move { sharing.share(&oc, app, req).await.unwrap() }
+    };
+    let waiting = || async {
+        let roles =
+            w.s.apps
+                .list_app_role_grants(&oc, w.app, None, PageRequest::default())
+                .await
+                .unwrap()
+                .items;
+        roles
+            .into_iter()
+            .filter(|g| matches!(g.grantee, Grantee::Email { .. }))
+            .count()
+    };
+
+    // The rights came while the person was outside; they join by an invitation to another
+    // address, so the rights still wait.
+    let gone =
+        w.s.identity
+            .upsert_from_login(&login("gone"))
+            .await
+            .unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite(&oc, "other@example.test".into(), MemberRole::Member, None)
+            .await
+            .unwrap();
+    give(&gone.email).await;
+    share(&gone.email).await;
+    w.s.tenants
+        .accept_invitation(&Actor::user(gone.id), &token)
+        .await
+        .unwrap();
+    assert_eq!(waiting().await, 1);
+    w.s.tenants.remove_member(&oc, gone.id).await.unwrap();
+    assert_eq!(waiting().await, 0);
+    let (session, _) = w.s.identity.create_session(gone.id, None).await.unwrap();
+    let bind = || w.s.identity.bind_email_grants(gone.id, session.id, true);
+    assert_eq!(bind().await.unwrap(), 0);
+    assert_eq!(w.s.tenants.role_of(w.team.id, gone.id).await.unwrap(), None);
+    give(&gone.email).await;
+    assert_eq!(bind().await.unwrap(), 1, "a new grant counts");
+
+    // A look-alike (the Kelvin sign), and a person whose address at the provider changed.
+    let kate = format!("kate-{}@example.test", Uuid::now_v7().simple());
+    give(&kate).await;
+    let mut alike = login("alike");
+    alike.email = Some(kate.replacen('k', "\u{212a}", 1));
+    alike.email_verified = true;
+    let alike = w.s.identity.upsert_from_login(&alike).await.unwrap();
+    let mut moves = login("mover");
+    moves.email_verified = true;
+    let mover = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    moves.email = Some(kate.clone());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    give(&mover.email).await;
+    for u in [alike.id, mover.id] {
+        let (session, _) = w.s.identity.create_session(u, None).await.unwrap();
+        let bound = w.s.identity.bind_email_grants(u, session.id, true).await;
+        assert_eq!(bound.unwrap(), 0);
+        assert_eq!(w.s.tenants.role_of(w.team.id, u).await.unwrap(), None);
+    }
+    assert_eq!(waiting().await, 2);
+}
+
+/// Card PEOPLE (in memory): a grant to an address and a share link wait for the limit lock, so a
+/// removal that came first is seen; and an address that the person no longer has at the provider
+/// decides nothing.
+#[tokio::test]
+async fn memory_requests_wait_for_a_removal_and_old_addresses_decide_nothing() {
+    let w = world().await;
+    let (tid, oc, app) = (w.team.id, w.c(w.owner), w.app);
+    let to = |email: &str| Grantee::Email {
+        email: email.to_string(),
+    };
+    let view = |grantee: Grantee| crate::sharing::NewGrant {
+        grantee,
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    let role = |grantee: Grantee| AddRoleGrant {
+        role: "approver".into(),
+        grantee,
+        notify: false,
+    };
+
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let (sharing, c, req) = (w.s.sharing.clone(), oc.clone(), view(to("a@example.test")));
+    let grant = tokio::spawn(async move { sharing.share(&c, app, req).await });
+    let (apps, c, req) = (w.s.apps.clone(), oc.clone(), role(to("a@example.test")));
+    let role_grant = tokio::spawn(async move { apps.add_app_role_grant(&c, app, req).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!grant.is_finished() && !role_grant.is_finished());
+    drop(hold);
+    let others = grant.await.unwrap().unwrap().written.value.id;
+    role_grant.await.unwrap().unwrap();
+
+    // The member may share the app; the removal comes first, then the link.
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let (tenants, c, member) = (w.s.tenants.clone(), oc.clone(), w.member);
+    let remove = tokio::spawn(async move { tenants.remove_member(&c, member).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (sharing, c) = (w.s.sharing.clone(), w.c(w.member));
+    let link = tokio::spawn(async move {
+        let link = crate::sharing::NewShareLink {
+            role: crate::sharing::ShareLinkRole::View,
+            expires_at: None,
+            password: None,
+        };
+        sharing.create_share_link(&c, app, link).await
+    });
+    // The same for grants to their own address (Kimi's PEOPLE-R2-1).
+    let own = w.s.identity.get_user(w.member).await.unwrap().email;
+    let (sharing, c, req) = (w.s.sharing.clone(), w.c(w.member), view(to(&own)));
+    let own_grant = tokio::spawn(async move { sharing.share(&c, app, req).await });
+    let (roles, authz, c) = (w.s.apps.roles().clone(), w.s.authz.clone(), w.c(w.member));
+    let req = crate::apps::roles::NewRoleGrant {
+        id: Uuid::now_v7(),
+        app_id: app,
+        role: "approver".into(),
+        grantee: to(&own),
+    };
+    let own_role = tokio::spawn(async move { roles.add_checked(&c, &*authz, req).await });
+    // And for a change of another person's grant.
+    let (sharing, c) = (w.s.sharing.clone(), w.c(w.member));
+    let raise =
+        tokio::spawn(async move { sharing.update_grant(&c, app, others, Role::Edit).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!link.is_finished() && !own_grant.is_finished() && !own_role.is_finished());
+    assert!(!raise.is_finished());
+    drop(hold);
+    remove.await.unwrap().unwrap();
+    assert!(link.await.unwrap().is_err(), "no link of a removed person");
+    assert!(own_grant.await.unwrap().is_err(), "no grant to themselves");
+    assert!(own_role.await.unwrap().is_err(), "no role for themselves");
+    // The answer of the Postgres store: the caller is not in the space, whatever the graph says.
+    let raised = raise.await.unwrap().unwrap_err().to_api();
+    assert_eq!(raised.message, "tenant not found");
+
+    let mut moves = login("moves");
+    moves.email_verified = true;
+    let person = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    let old = person.email.clone();
+    let (_, token) =
+        w.s.tenants
+            .invite(&oc, old.clone(), MemberRole::Member, None)
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(person.id), &token)
+        .await
+        .unwrap();
+    let known = w.s.tenants.verified_person(tid, &old).await.unwrap();
+    assert_eq!(known, Some(person.id));
+    moves.email = Some("moved@example.test".into());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    assert_eq!(w.s.tenants.verified_person(tid, &old).await.unwrap(), None);
+    let is_member = w.s.tenants.is_verified_member_email(tid, &old).await;
+    assert!(!is_member.unwrap());
+    let req = role(to(&old));
+    let waiting = w.s.apps.add_app_role_grant(&oc, app, req).await.unwrap();
+    assert_eq!(waiting.value.grantee, to(&old));
+    w.s.tenants
+        .remove_member(&w.c(person.id), person.id)
+        .await
+        .unwrap();
+    let left =
+        w.s.apps
+            .list_app_role_grants(&oc, app, None, PageRequest::default())
+            .await
+            .unwrap();
+    assert!(left.items.iter().any(|g| g.id == waiting.value.id));
+
+    // The address comes back: what waited before the removal does not bind to them, what is given
+    // now does (Kimi's PEOPLE-R3-1). A blank makes another address (PEOPLE-R3-2).
+    let share = w.s.sharing.share(&oc, app, view(to(&old))).await.unwrap();
+    moves.email = Some(old.clone());
+    w.s.tenants
+        .remove_member(&oc, person.id)
+        .await
+        .expect_err("they are out");
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    let mut odd = login("odd");
+    odd.email = Some(format!(" {old}"));
+    odd.email_verified = true;
+    let odd = w.s.identity.upsert_from_login(&odd).await.unwrap();
+    assert!(!odd.email_verified);
+    assert_eq!(w.s.tenants.role_of(tid, odd.id).await.unwrap(), None);
+    let (session, _) = w.s.identity.create_session(person.id, None).await.unwrap();
+    let bind = || w.s.identity.bind_email_grants(person.id, session.id, true);
+    assert_eq!(
+        bind().await.unwrap(),
+        1,
+        "the share is new, the role is old"
+    );
+    let grants =
+        w.s.sharing
+            .list_grants(&oc, app, PageRequest::default())
+            .await
+            .unwrap();
+    let share = share.written.value.id;
+    let bound = grants.items.iter().find(|g| g.id == share).unwrap();
+    assert_eq!(bound.grantee, Grantee::User { id: person.id });
+    let list =
+        w.s.apps
+            .list_app_role_grants(&oc, app, None, PageRequest::default());
+    let roles = list.await.unwrap().items;
+    let old_role = roles.iter().find(|g| g.id == waiting.value.id).unwrap();
+    assert_eq!(old_role.grantee, to(&old), "it still waits");
+}
+
+/// Card PEOPLE (in memory, as `an_email_grant_in_the_trash_does_not_bind` in Postgres; Kimi's
+/// PEOPLE-R2-2): what waits on an app in the trash binds only after the restore, and an app in
+/// the trash takes no new role grant.
+#[tokio::test]
+async fn memory_grants_in_the_trash_wait_for_the_restore() {
+    let w = world().await;
+    let (oc, app) = (w.c(w.owner), w.app);
+    let mut newcomer = login("newcomer");
+    newcomer.email_verified = true;
+    let email = newcomer.email.clone().unwrap();
+    let to = Grantee::Email { email };
+    let role = |grantee: Grantee| AddRoleGrant {
+        role: "approver".into(),
+        grantee,
+        notify: false,
+    };
+    let req = role(to.clone());
+    w.s.apps.add_app_role_grant(&oc, app, req).await.unwrap();
+    let share = crate::sharing::NewGrant {
+        grantee: to,
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    w.s.sharing.share(&oc, app, share).await.unwrap();
+    w.s.nodes.trash(&oc, app, None).await.unwrap();
+
+    let person = w.s.identity.upsert_from_login(&newcomer).await.unwrap().id;
+    let role_of = || w.s.tenants.role_of(w.team.id, person);
+    assert_eq!(role_of().await.unwrap(), None);
+    let grant = crate::apps::roles::NewRoleGrant {
+        id: Uuid::now_v7(),
+        app_id: app,
+        role: "approver".into(),
+        grantee: Grantee::User { id: w.member },
+    };
+    let refused = w.s.apps.roles().add_checked(&oc, &*w.s.authz, grant).await;
+    assert!(refused.is_err());
+
+    let back = crate::nodes::RestoreRequest::default();
+    w.s.nodes.restore(&oc, app, back).await.unwrap();
+    let (session, _) = w.s.identity.create_session(person, None).await.unwrap();
+    let bound =
+        w.s.identity
+            .bind_email_grants(person, session.id, true)
+            .await;
+    assert_eq!(bound.unwrap(), 2);
+    assert_eq!(role_of().await.unwrap(), Some(MemberRole::Guest));
+}
+
+/// A purge leaves the rows of the in-memory sharing store; none of them binds (Kimi's
+/// PEOPLE-R3-3).
+#[tokio::test]
+async fn a_memory_grant_on_a_purged_node_does_not_bind() {
+    let w = world().await;
+    let oc = w.c(w.owner);
+    let folder = NewNode {
+        parent_id: w.team.root_node_id,
+        name: "Gone soon".into(),
+        kind: NodeKind::Folder,
+        node_type: None,
+        link: None,
+        on_conflict: OnConflict::Fail,
+    };
+    let folder = w.s.nodes.create(&oc, folder).await.unwrap().value.id;
+    let mut newcomer = login("newcomer");
+    newcomer.email_verified = true;
+    let share = crate::sharing::NewGrant {
+        grantee: Grantee::Email {
+            email: newcomer.email.clone().unwrap(),
+        },
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    w.s.sharing.share(&oc, folder, share).await.unwrap();
+    w.s.nodes.trash(&oc, folder, None).await.unwrap();
+    w.s.nodes.purge(&oc, folder).await.unwrap();
+    let person = w.s.identity.upsert_from_login(&newcomer).await.unwrap().id;
+    assert_eq!(w.s.tenants.role_of(w.team.id, person).await.unwrap(), None);
+}
+
+/// Kimi's PEOPLE-R5-1 and R5-3 (in memory): a bind that waits sees an address that changed and a
+/// role grant that was removed meanwhile.
+#[tokio::test]
+async fn a_memory_bind_sees_what_changed_while_it_waited() {
+    let w = world().await;
+    let (tid, oc, app) = (w.team.id, w.c(w.owner), w.app);
+    let give = |email: String| {
+        let req = AddRoleGrant {
+            role: "approver".into(),
+            grantee: Grantee::Email { email },
+            notify: false,
+        };
+        let (apps, oc) = (w.s.apps.clone(), oc.clone());
+        async move { apps.add_app_role_grant(&oc, app, req).await.unwrap() }
+    };
+    let bind = |user: UserId, session: Uuid| {
+        let identity = w.s.identity.clone();
+        tokio::spawn(async move { identity.bind_email_grants(user, session, true).await })
+    };
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+
+    let mut moves = login("moves");
+    moves.email_verified = true;
+    let person = w.s.identity.upsert_from_login(&moves).await.unwrap();
+    give(person.email.clone()).await;
+    let share = crate::sharing::NewGrant {
+        grantee: Grantee::Email {
+            email: person.email.clone(),
+        },
+        role: Role::View,
+        notify: false,
+        message: None,
+    };
+    w.s.sharing.share(&oc, app, share).await.unwrap();
+    let (session, _) = w.s.identity.create_session(person.id, None).await.unwrap();
+    let hold = w.s.tenants.hold_limits(tid).await.unwrap();
+    let waits = bind(person.id, session.id);
+    pause().await;
+    moves.email = Some("moved@example.test".into());
+    w.s.identity.upsert_from_login(&moves).await.unwrap();
+    assert!(!waits.is_finished());
+    drop(hold);
+    assert_eq!(waits.await.unwrap().unwrap(), 0);
+
+    let mut other = login("other");
+    other.email_verified = true;
+    let other = w.s.identity.upsert_from_login(&other).await.unwrap();
+    let grant = give(other.email.clone()).await.value.id;
+    let (session, _) = w.s.identity.create_session(other.id, None).await.unwrap();
+    let nodes = w.s.nodes.hold_writes().await;
+    assert!(nodes.is_some());
+    let waits = bind(other.id, session.id);
+    pause().await;
+    assert!(!waits.is_finished());
+    w.s.apps
+        .remove_app_role_grant(&oc, app, grant)
+        .await
+        .unwrap();
+    drop(nodes);
+    assert_eq!(waits.await.unwrap().unwrap(), 0);
+    assert_eq!(w.s.tenants.role_of(tid, other.id).await.unwrap(), None);
 }

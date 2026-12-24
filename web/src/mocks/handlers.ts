@@ -523,8 +523,14 @@ export const handlers: HttpHandler[] = [
     // The content role applies only to members (decision 0003-1): another role clears it, a member
     // who stays a member keeps it when it is left out, and it is refused with another role.
     if (body.content_role && body.role !== 'member') throw new Fail(422, 'validation_failed', 'content_role needs role member.')
+    const oldRole = m.role
     m.content_role = body.role === 'member' ? (body.content_role ?? (m.role === 'member' ? (m.content_role ?? 'manage') : 'manage')) : null
     m.role = body.role
+    if ((oldRole === 'admin' || oldRole === 'owner') && body.role !== 'admin' && body.role !== 'owner') {
+      db.invitations = db.invitations.filter(
+        (i) => i.tenant_id !== params.tenant_id || (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) !== m.user_id,
+      )
+    }
     return m
   }),
   route('delete', '/v1/tenants/{tenant_id}/members/{user_id}', ({ params }) => {
@@ -533,6 +539,9 @@ export const handlers: HttpHandler[] = [
     if (!m) throw notFound('Member')
     if (m.role === 'owner') throw new Fail(409, 'conflict', 'Make another member the owner first.')
     db.members = db.members.filter((x) => x !== m)
+    db.invitations = db.invitations.filter(
+      (i) => i.tenant_id !== params.tenant_id || (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) !== m.user_id,
+    )
   }),
   route('get', '/v1/tenants/{tenant_id}/invitations', ({ params, query }) => {
     requireAdmin(params.tenant_id)

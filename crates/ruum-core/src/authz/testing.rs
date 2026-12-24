@@ -128,6 +128,9 @@ impl NodeStore for TreeNodes {
     async fn path_of(&self, _: &Context, _: NodeId) -> Result<String> {
         unimplemented!()
     }
+    async fn is_trashed(&self, ctx: &Context, id: NodeId) -> Result<bool> {
+        Ok(self.get(ctx, id).await?.trashed_at.is_some())
+    }
     async fn ancestors(&self, _: &Context, id: NodeId) -> Result<Vec<NodeId>> {
         let p = self.parents.read().unwrap();
         let mut out = Vec::new();
@@ -278,6 +281,13 @@ impl TenantStore for TestTenants {
     }
     async fn revoke_invitation(&self, _: &Context, _: crate::ids::InvitationId) -> Result<()> {
         unimplemented!()
+    }
+    async fn hold_limits(&self, tenant: TenantId) -> Result<crate::tenants::hold::LimitHold> {
+        Ok(crate::tenants::hold::LimitHold::new(
+            tenant,
+            Plan::Team,
+            Box::new(()),
+        ))
     }
     async fn accept_invitation(&self, _: &Actor, _: &str) -> Result<Member> {
         unimplemented!()
