@@ -1619,6 +1619,54 @@ async fn server_logs_redact_ips_and_keep_code_paths() {
     assert!(text.contains("Abc::face"), "{text}");
 }
 
+/// Backlog T-176: the core and the gateway take the same addresses out of a text and leave the
+/// same code paths in it.
+#[test]
+fn addresses_go_and_code_paths_stay() {
+    for (text, clean) in [
+        ("peer=xabcd::1y", "peer=x[redacted-ip]y"),
+        (
+            "x2001:db8::1 id7fe80::1:2",
+            "x[redacted-ip] id7[redacted-ip]",
+        ),
+        ("x2001::abcdy", "x[redacted-ip]y"),
+        ("a 2a01::beef b", "a [redacted-ip] b"),
+        (
+            "fdab::c dead::cafe fe80::1",
+            "[redacted-ip] [redacted-ip] [redacted-ip]",
+        ),
+        (
+            "[::1]:80 ::ffff:10.0.0.1",
+            "[[redacted-ip]]:80 [redacted-ip]",
+        ),
+        ("1203.0.113.7", "1[redacted-ip]"),
+    ] {
+        assert_eq!(scrub::redact_ips(text), clean, "{text}");
+    }
+    for path in [
+        "Self::default",
+        "Vec::decode",
+        "Vec::new",
+        "Abc::face",
+        "Dead::beef",
+        "std::f64::consts",
+        "f64::add",
+        "i32::default",
+        "u8::decode",
+        "Sha256::default",
+        "Sha256::face",
+        "Ed25519::decode",
+        "Rsa2048::decode",
+        "Buffed::default",
+        "Blake2b::add",
+        "face::add::bad",
+    ] {
+        for text in [path.to_owned(), format!("at {path}<u8>() (src/a.rs:10:5)")] {
+            assert_eq!(scrub::redact_ips(&text), text);
+        }
+    }
+}
+
 /// Backlog T-178: `WorkloadSecretSource` compiles the Aho-Corasick `SecretMatcher` once per
 /// app and secret set, reusing it across batches and rebuilding immediately when secrets change.
 #[tokio::test]

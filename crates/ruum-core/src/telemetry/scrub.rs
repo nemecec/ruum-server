@@ -1328,11 +1328,31 @@ pub fn redact_cookie_headers(raw: &str) -> String {
     out
 }
 
-/// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is a real IPv6 address
-/// rather than a Rust/C++ code path such as `Self::default`, `Vec::decode`, `Abc::face`,
-/// `std::fmt` or `Vec::new` (backlog T-176, T-180).
+/// Whether an IPv6 address of the public internet or of a private network can start with this
+/// group: the ranges in use (`2001`, `2400` to `2fff`, `3ffe`), private, link-local and multicast
+/// addresses. `a256` of `Sha256::default` and `2048` are none.
+fn starts_an_address(group: &str) -> bool {
+    let g = group.to_ascii_lowercase();
+    let b = g.as_bytes();
+    b.len() == 4
+        && match b[0] {
+            b'2' => g.starts_with("200") || b[1] >= b'4',
+            b'3' => g.starts_with("3ff"),
+            b'f' => matches!(b[1], b'c' | b'd' | b'f') || (b[1] == b'e' && b[2] >= b'8'),
+            _ => false,
+        }
+}
+
+/// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
+/// not a piece of a code path such as `Self::default`, `Sha256::decode`, `f64::add`, `std::fmt` or
+/// `Vec::new` (backlog T-176, T-180).
+///
+/// A path of two names is the hard case: `name::name`, where the second name starts with a letter
+/// (no name starts with a digit). Such a run is an address only when its first group is one that
+/// addresses in use start with, or when it stands alone with two groups of four.
 pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
-    if cand.matches(':').count() < 2 || !cand.bytes().any(|b| b.is_ascii_hexdigit()) {
+    let colons = cand.matches(':').count();
+    if colons < 2 || !cand.bytes().any(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     if Ipv6Addr::from_str(cand).is_err() {
@@ -1341,47 +1361,30 @@ pub fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> 
     let groups: Vec<&str> = cand.split([':', '.']).filter(|g| !g.is_empty()).collect();
     let has_digit = cand.bytes().any(|b| b.is_ascii_digit());
     let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
-    let prev_alnum = prev.is_some_and(|c| c.is_ascii_alphanumeric());
-    let next_alnum = next.is_some_and(|c| c.is_ascii_alphanumeric());
-    let touched_both = prev_alnum && next_alnum;
-    let touched_either = prev_alnum || next_alnum;
-
-    if lettered && touched_both {
-        // Letters/digits touch both sides (`Self::default` -> `f::defa`, `Vec::decode` -> `ec::dec`):
-        // require at least 3 groups, or at least 2 groups with a 4-char group containing a digit.
-        let has_four_with_digit = groups
-            .iter()
-            .any(|g| g.len() == 4 && g.bytes().any(|b| b.is_ascii_digit()));
-        if !(groups.len() >= 3 || (groups.len() >= 2 && has_four_with_digit)) {
-            return false;
-        }
-    } else if lettered && touched_either {
-        // Touched on one side (`x2001:db8::1`, `id7fe80::1:2`, vs `Code::dead`):
-        // require at least 3 groups, or at least 2 groups with a digit and a group of >= 3 chars.
-        let has_three_plus = groups.iter().any(|g| g.len() >= 3);
-        if !(groups.len() >= 3 || (groups.len() >= 2 && has_digit && has_three_plus)) {
-            return false;
-        }
-    } else if !has_digit && groups.len() <= 2 && cand.matches(':').count() == 2 {
-        // Untouched `X::Y` with hex letters only and no digits (`Abc::face`, `Dead::beef`):
-        // accept only one case, and either two groups of four (`dead::cafe`) or a first group of
-        // a private or link-local address (`fdab::c`), never other identifier paths.
-        let private = |g: &str| {
-            let g = g.to_ascii_lowercase();
-            g.len() == 4
-                && ["fc", "fd", "fe8", "fe9", "fea", "feb"]
-                    .iter()
-                    .any(|p| g.starts_with(p))
-        };
-        let all_four = groups.len() == 2 && groups.iter().all(|g| g.len() == 4)
-            || !cand.starts_with(':') && groups.first().is_some_and(|g| private(g));
-        let uniform_case = cand.bytes().all(|b| !b.is_ascii_uppercase())
-            || cand.bytes().all(|b| !b.is_ascii_lowercase());
-        if !(all_four && uniform_case) {
-            return false;
-        }
+    let one_case = !cand.bytes().any(|b| b.is_ascii_uppercase())
+        || !cand.bytes().any(|b| b.is_ascii_lowercase());
+    let touched = [prev, next]
+        .iter()
+        .any(|c| c.is_some_and(|c| c.is_ascii_alphanumeric()));
+    let path = cand.split_once("::").filter(|(a, b)| {
+        colons == 2 && !a.is_empty() && b.starts_with(|c: char| c.is_alphabetic())
+    });
+    if let Some((first, second)) = path {
+        let alone = !touched && first.len() == 4 && second.len() == 4;
+        let shape = starts_an_address(first) || alone;
+        // Without a digit a word like `Buffed::default` holds such a group too (`ffed`).
+        return shape && (has_digit || (one_case && !touched));
     }
-    true
+    if lettered && touched {
+        // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
+        return groups.len() >= 3
+            || (groups.len() == 2 && has_digit && groups.iter().any(|g| g.len() >= 3));
+    }
+    // `fdab::` is an address, `face::` and `::add` are pieces of a path.
+    has_digit
+        || groups.len() > 2
+        || colons > 2
+        || (one_case && !cand.starts_with(':') && starts_an_address(groups[0]))
 }
 
 /// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first
@@ -1449,7 +1452,7 @@ fn scan_ip_runs(
 }
 
 /// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, while preserving
-/// code paths like `Self::default`, `Vec::decode` and `Abc::face` (backlog T-176, T-180).
+/// code paths ([`is_ipv6_candidate`]; backlog T-176, T-180).
 pub fn redact_ips(raw: &str) -> String {
     let apply = |text: &str,
                  in_run: fn(char) -> bool,

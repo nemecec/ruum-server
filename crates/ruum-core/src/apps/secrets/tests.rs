@@ -1499,6 +1499,9 @@ impl SecretStore for FailOptionsAt {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -1667,6 +1670,9 @@ impl SecretStore for ReplaceAfterGenerate {
     }
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
+    }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
     }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
@@ -2106,6 +2112,9 @@ impl SecretStore for StuckApp {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -2280,6 +2289,9 @@ impl SecretStore for DeletingStore {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
+    }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await
     }
@@ -2408,6 +2420,25 @@ async fn a_new_secret_is_hidden_at_once_inside_the_cache_window() {
     let (_, m2) = redaction(&w, app).await;
     assert!(m2.contains(first) && m2.contains(second));
 
+    // A preview value that another server took changes no revision of the running app, but it is
+    // hidden at once too.
+    let preview = "preview-secret-gamma-9012";
+    let sealed = sealer
+        .seal("SECOND_KEY", Environment::Preview, 2, preview)
+        .unwrap();
+    let change = Change::Value {
+        environment: Environment::Preview,
+        sealed,
+        version: 2,
+        previous_until: None,
+        rotated: false,
+        next_rotation_at: None,
+    };
+    let write = Write::new(Declared::entered("SECOND_KEY"), change, None);
+    secrets.store().write(&w.o(), app, write).await.unwrap();
+    let (_, m3) = redaction(&w, app).await;
+    assert!(m3.contains(second) && m3.contains(preview));
+
     w.s.apps
         .delete_app_secret(&w.o(), app, "API_KEY")
         .await
@@ -2459,6 +2490,9 @@ impl SecretStore for SlowAppStore {
     }
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
+    }
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        self.inner.values_revision(tenant, app).await
     }
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         self.inner.floor(tenant, app).await

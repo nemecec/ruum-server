@@ -510,6 +510,11 @@ pub trait SecretStore: Send + Sync {
     /// sandbox sweep compares it).
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64>;
 
+    /// [`Self::revision`] and the sum of the rows' version counters, which a preview value raises
+    /// too: another answer after every change of a value in either environment (the redaction
+    /// cache compares it).
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)>;
+
     /// The app's version floor: the highest `max_version` of every row that
     /// [`Change::Remove`] deleted (`0` without one). A new row starts its counter there.
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32>;
@@ -721,7 +726,8 @@ pub const REDACTION_MATCHER_BYTES: usize = 64 * 1024 * 1024;
 pub const REDACTION_LOADS: usize = 8;
 
 struct CachedRedaction {
-    revision: i64,
+    /// [`SecretStore::values_revision`].
+    revision: (i64, i64),
     opened_at: std::time::Instant,
     values: Arc<Vec<SecretValue>>,
     matcher: Option<Arc<SecretMatcher>>,
@@ -964,7 +970,7 @@ impl AppService {
             return Ok(Arc::default());
         };
         let key = (tenant, app);
-        let cached = |revision: i64| {
+        let cached = |revision: (i64, i64)| {
             secrets.drop_expired_redactions();
             secrets
                 .redaction()
@@ -972,7 +978,7 @@ impl AppService {
                 .filter(|e| e.revision == revision)
                 .map(|e| e.values.clone())
         };
-        if let Some(values) = cached(secrets.store.revision(tenant, app).await?) {
+        if let Some(values) = cached(secrets.store.values_revision(tenant, app).await?) {
             return Ok(values);
         }
         let lock = secrets.load_lock(tenant);
@@ -984,7 +990,7 @@ impl AppService {
             .expect("the semaphore is never closed");
         // The revision is read before the values: a write in between makes the kept values newer
         // than their revision, and the next batch then reads them again.
-        let revision = secrets.store.revision(tenant, app).await?;
+        let revision = secrets.store.values_revision(tenant, app).await?;
         // Another miss of the same app may have filled it while this one waited.
         if let Some(values) = cached(revision) {
             return Ok(values);
