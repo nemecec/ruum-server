@@ -385,4 +385,29 @@ describe('tenant admin', () => {
     expect(await screen.findByText('Removed Grace Hopper from Analytical Engines.')).toBeInTheDocument()
     expect(db.invitations.some((i) => i.id === '0190a000-0000-7000-8000-000000000991')).toBe(false)
   })
+
+  it('counts the open invitations on all pages of the list (AUTH-3)', async () => {
+    const grace = db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!
+    grace.role = 'admin'
+    grace.content_role = null
+    // More than 20 pages of 100; the invitations of Grace are the first and the last.
+    for (let n = 0; n <= 2100; n++) {
+      const sender = n === 0 || n === 2100 ? ids.grace : ids.ada
+      db.invitations.push({
+        id: `0190a000-0000-7000-8000-${String(n).padStart(12, '0')}`,
+        tenant_id: ids.team,
+        email: `pending-${n}@example.com`,
+        role: 'admin',
+        content_role: null,
+        invited_by: { actor: { kind: 'user', id: sender, display_name: 'Somebody' }, on_behalf_of: null },
+        created_at: '2026-11-05T10:00:00Z',
+        expires_at: '2026-11-19T10:00:00Z',
+        accepted_at: null,
+      })
+    }
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, /Role of Grace Hopper/, /^Member/)
+    const demote = await dialog('Make Grace Hopper a member?')
+    expect(await within(demote).findByText('2 open invitations they sent will also be cancelled.', undefined, { timeout: 5000 })).toBeInTheDocument()
+  })
 })

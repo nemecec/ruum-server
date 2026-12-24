@@ -3305,6 +3305,69 @@ mod email_grants {
         }
     }
 
+    /// Kimi's PEOPLE-R2-1: a person starts a grant to their own address, and the removal comes
+    /// before its insert. A removed person gives nothing. The limit lock holds both: the removal
+    /// asks for it first.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_removed_person_gives_themselves_nothing(pool: sqlx::PgPool) {
+        use crate::apps::roles::{NewRoleGrant, RoleStore as _, postgres::PgRoleStore};
+        use crate::sharing::{Grantee, SharingStore as _};
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        let (authz, sharing) = stores(&pool, &t, app).await;
+        for what in ["grant", "role"] {
+            let person = user(&a, "leaves").await;
+            let (_, token) = a
+                .tenants
+                .invite(&oc, person.email.clone(), MemberRole::Member, None)
+                .await
+                .unwrap();
+            a.tenants
+                .accept_invitation(&Actor::user(person.id), &token)
+                .await
+                .unwrap();
+            let mut manage = view_for(Grantee::User { id: person.id });
+            manage.role = Role::Manage;
+            sharing.share(&oc, app, manage).await.unwrap();
+
+            let mut held = system(&pool).await;
+            hold::lock_for_count(&mut held, tid).await.unwrap();
+            let (tenants, oc2) = (a.tenants.clone(), oc.clone());
+            let remove = tokio::spawn(async move { tenants.remove_member(&oc2, person.id).await });
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let (sharing, authz, pool2) = (sharing.clone(), authz.clone(), pool.clone());
+            let (pc, email) = (ctx(tid, person.id), person.email.clone());
+            let request = tokio::spawn(async move {
+                let to = Grantee::Email { email };
+                if what == "grant" {
+                    return sharing.share(&pc, app, view_for(to)).await.map(|_| ());
+                }
+                let grant = NewRoleGrant {
+                    id: Uuid::now_v7(),
+                    app_id: app,
+                    role: "approver".into(),
+                    grantee: to,
+                };
+                let roles = PgRoleStore::new(pool2);
+                let done = roles.add_checked(&pc, authz.as_ref(), grant).await;
+                done.map(|_| ())
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(!remove.is_finished() && !request.is_finished(), "{what}");
+            held.commit().await.unwrap();
+            remove.await.unwrap().unwrap();
+            assert_eq!(code(request.await.unwrap()), ErrorCode::NotFound, "{what}");
+            let (session, _) = a.identity.create_session(person.id, None).await.unwrap();
+            let bound = a
+                .identity
+                .bind_email_grants(person.id, session.id, true)
+                .await;
+            assert_eq!(bound.unwrap(), 0, "{what}");
+        }
+    }
+
     /// Kimi's PEOPLE-2 and PEOPLE-3: after a change at the provider, the old address is no more
     /// the person's. A grant to it waits, also from a member, and a removal leaves it.
     #[sqlx::test(migrations = "../../migrations")]

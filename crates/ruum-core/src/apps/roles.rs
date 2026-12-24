@@ -627,11 +627,15 @@ impl BoundRoleGrants {
 /// in the transaction of the row.
 #[async_trait]
 pub trait RoleStore: Send + Sync {
-    /// Gives an in-memory store access to the tenant store so [`Self::add_checked`] can check
-    /// membership under the tenant's limit lock (backlog S-53). The Postgres store locks
-    /// `memberships` in SQL and ignores this.
-    fn set_tenants(&self, tenants: Arc<dyn crate::tenants::TenantStore>) {
-        let _ = tenants;
+    /// Gives an in-memory store the tenant store, so [`Self::add_checked`] can check memberships
+    /// under the tenant's limit lock (backlog S-53), and the node store, which knows the trash.
+    /// The Postgres store reads both in SQL and ignores this.
+    fn set_stores(
+        &self,
+        tenants: Arc<dyn crate::tenants::TenantStore>,
+        nodes: Arc<dyn crate::nodes::NodeStore>,
+    ) {
+        let _ = (tenants, nodes);
     }
 
     /// Inserts a grant, writes `app.role_granted` and its tuple. `conflict` ([`duplicate`]) when
@@ -647,7 +651,7 @@ pub trait RoleStore: Send + Sync {
     /// transaction (`for share` in Postgres, under the tenant's limit lock in memory) and checks
     /// that the user is still in the tenant (and passes `allow_guests` if a guest), so a
     /// concurrent `removeMember` never leaves an app role grant behind (backlog S-53). Also
-    /// refuses a trashed app node.
+    /// refuses a trashed app node, and a caller who is no more in the tenant (card PEOPLE).
     async fn add_checked(
         &self,
         ctx: &Context,

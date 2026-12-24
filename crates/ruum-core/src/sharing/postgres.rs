@@ -218,6 +218,20 @@ async fn lock_member_role(
     .await?)
 }
 
+/// The role of the caller's effective user, locked `for share`. `404` for a person who is no more
+/// in the tenant: the check of the permission can be older than a removal, and a removed person
+/// gives no rights, least of all to their own address (card PEOPLE; Kimi PEOPLE-R2-1).
+pub(crate) async fn caller_role(
+    conn: &mut PgConnection,
+    ctx: &Context,
+) -> Result<Option<MemberRole>> {
+    let Some(user) = ctx.actor.effective_user() else {
+        return Ok(None);
+    };
+    let role = lock_member_role(conn, ctx.tenant, user).await?;
+    role.map(Some).ok_or_else(|| Error::not_found("tenant"))
+}
+
 async fn append(
     conn: &mut PgConnection,
     ctx: &Context,
@@ -626,10 +640,7 @@ impl SharingStore for PgSharingStore {
             Some(u) => member_role(&mut tx, ctx.tenant, u).await?.map(|r| (u, r)),
             None => None,
         };
-        let caller_role = match ctx.actor.effective_user() {
-            Some(u) => member_role(&mut tx, ctx.tenant, u).await?,
-            None => None,
-        };
+        let caller_role = caller_role(&mut tx, ctx).await?;
         let grantee = match grantee {
             Grantee::Email { email } if is_inside(caller_role) => {
                 // (a) A caller who may list the members gets a user grant for the verified
@@ -930,11 +941,7 @@ impl SharingStore for PgSharingStore {
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
         // A removal of the person ends their links: it waits for this one, or it came first
         // (card PEOPLE).
-        if let Some(u) = ctx.actor.effective_user()
-            && lock_member_role(&mut tx, ctx.tenant, u).await?.is_none()
-        {
-            return Err(Error::not_found("tenant"));
-        }
+        caller_role(&mut tx, ctx).await?;
         let policy = policy_of(&mut tx, ctx.tenant).await?;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();

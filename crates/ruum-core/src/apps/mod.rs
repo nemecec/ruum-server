@@ -553,8 +553,13 @@ pub fn build(
         .add_purge_hook(Arc::new(domains::DomainPurge(service.deps.domains.clone())));
     // A member or guest who leaves loses the app role grants (backlog S-43), and verified-email
     // sign-ins and accepted invitations bind email role grants (backlog S-44). The in-memory
-    // role store also uses the tenant store to lock membership checks (backlog S-53).
-    service.deps.roles.set_tenants(service.deps.tenants.clone());
+    // role store also uses the tenant store to lock membership checks (backlog S-53), and the
+    // node store to know the trash.
+    let nodes = service.deps.nodes.clone();
+    service
+        .deps
+        .roles
+        .set_stores(service.deps.tenants.clone(), nodes);
     service
         .deps
         .tenants

@@ -228,14 +228,47 @@ impl MemorySharingStore {
             .ok_or_else(|| Error::not_found("grant"))
     }
 
+    /// `404` when the caller is no more in the tenant (as `caller_role` of the Postgres store).
+    /// Called under the limit lock.
+    async fn check_caller(&self, ctx: &Context) -> Result<()> {
+        if let Some(u) = ctx.actor.effective_user()
+            && self.tenants.role_of(ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
+        Ok(())
+    }
+
     /// Binds the email grants of `email` in `tenant` to `user` (invitation accepted, or a verified
-    /// email of a trusted provider). Returns the bound grants.
+    /// email of a trusted provider). Returns the bound grants. Those on a
+    /// node in the trash wait for its restore (as in the Postgres store).
     pub async fn bind_email_grants(
         &self,
         tenant: TenantId,
         email: &str,
         user: UserId,
     ) -> Result<Vec<Grant>> {
+        let ctx = Context {
+            tenant,
+            actor: crate::actor::Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        let waiting: Vec<NodeId> = {
+            let st = self.state();
+            let theirs = st.grants.iter().filter(|g| {
+                g.tenant == tenant
+                    && matches!(&g.grant.grantee, Grantee::Email { email: e }
+                        if crate::identity::same_email(e, email))
+            });
+            theirs.map(|g| g.grant.node_id).collect()
+        };
+        let mut trashed = Vec::new();
+        for node in waiting {
+            if matches!(self.nodes.is_trashed(&ctx, node).await, Ok(true)) {
+                trashed.push(node);
+            }
+        }
         let mut updates = Vec::new();
         let done;
         {
@@ -251,6 +284,7 @@ impl MemorySharingStore {
                 if let Grantee::Email { email: e } = &g.grant.grantee
                     && crate::identity::same_email(e, email)
                     && !taken.contains(&g.grant.node_id)
+                    && !trashed.contains(&g.grant.node_id)
                 {
                     g.grant.grantee = Grantee::User { id: user };
                     updates.push(RelationshipUpdate::Touch(tuples::grant(
@@ -371,13 +405,10 @@ impl SharingStore for MemorySharingStore {
             other => other,
         };
         // Hold the tenant's limit lock, so a concurrent `removeMember` either finishes before the
-        // membership check or waits until after the insert, and then ends the grant to the person
+        // membership checks or waits until after the insert, and then ends the grant to the person
         // or to their address (backlog S-53, card PEOPLE).
-        let hold = if matches!(grantee, Grantee::TenantMembers) {
-            None
-        } else {
-            Some(self.tenants.hold_limits(ctx.tenant).await?)
-        };
+        let hold = self.tenants.hold_limits(ctx.tenant).await?;
+        self.check_caller(ctx).await?;
         match &grantee {
             Grantee::User { id } => {
                 // Only people already in the tenant (see the Postgres store).
@@ -587,11 +618,7 @@ impl SharingStore for MemorySharingStore {
         let n = self.nodes.get(ctx, node).await?;
         // A removal of the person ends their links (as in the Postgres store).
         let _hold = self.tenants.hold_limits(ctx.tenant).await?;
-        if let Some(u) = ctx.actor.effective_user()
-            && self.tenants.role_of(ctx.tenant, u).await?.is_none()
-        {
-            return Err(Error::not_found("tenant"));
-        }
+        self.check_caller(ctx).await?;
         let policy = self.tenants.find(ctx.tenant).await?.policy;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();

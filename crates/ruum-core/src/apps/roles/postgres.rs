@@ -345,6 +345,7 @@ impl RoleStore for PgRoleStore {
         if live.is_none() {
             return Err(Error::not_found("app"));
         }
+        crate::sharing::postgres::caller_role(&mut tx, ctx).await?;
         if let Grantee::User { id } = &grant.grantee {
             // Lock the grantee's membership row `for share` so a concurrent `removeMember`
             // either finishes before this check or waits until after this insert and deletes

@@ -10,7 +10,10 @@ use std::sync::Mutex;
 pub struct MemoryRoleStore {
     journal: Option<Arc<MemoryJournal>>,
     rows: Mutex<BTreeMap<(TenantId, Uuid), RoleGrant>>,
-    tenants: std::sync::OnceLock<Arc<dyn crate::tenants::TenantStore>>,
+    stores: std::sync::OnceLock<(
+        Arc<dyn crate::tenants::TenantStore>,
+        Arc<dyn crate::nodes::NodeStore>,
+    )>,
 }
 
 impl MemoryRoleStore {
@@ -18,7 +21,7 @@ impl MemoryRoleStore {
         Self {
             journal,
             rows: Mutex::new(BTreeMap::new()),
-            tenants: std::sync::OnceLock::new(),
+            stores: std::sync::OnceLock::new(),
         }
     }
 
@@ -64,7 +67,7 @@ fn same_grantee(a: &Grantee, b: &Grantee) -> bool {
     match (a, b) {
         (Grantee::User { id: x }, Grantee::User { id: y }) => x == y,
         (Grantee::Email { email: x }, Grantee::Email { email: y }) => {
-            x.to_lowercase() == y.to_lowercase()
+            crate::identity::same_email(x, y)
         }
         (Grantee::TenantMembers, Grantee::TenantMembers) => true,
         _ => false,
@@ -73,8 +76,12 @@ fn same_grantee(a: &Grantee, b: &Grantee) -> bool {
 
 #[async_trait]
 impl RoleStore for MemoryRoleStore {
-    fn set_tenants(&self, tenants: Arc<dyn crate::tenants::TenantStore>) {
-        let _ = self.tenants.set(tenants);
+    fn set_stores(
+        &self,
+        tenants: Arc<dyn crate::tenants::TenantStore>,
+        nodes: Arc<dyn crate::nodes::NodeStore>,
+    ) {
+        let _ = self.stores.set((tenants, nodes));
     }
 
     async fn add(
@@ -129,10 +136,22 @@ impl RoleStore for MemoryRoleStore {
         authz: &dyn Authz,
         grant: NewRoleGrant,
     ) -> Result<Written<RoleGrant>> {
-        if let (Grantee::User { id }, Some(tenants)) = (&grant.grantee, self.tenants.get()) {
-            // Hold the tenant's limit lock so a concurrent `removeMember` either finishes before
-            // this check or waits until after this insert and deletes the grant (backlog S-53).
-            let _hold = tenants.hold_limits(ctx.tenant).await?;
+        let Some((tenants, nodes)) = self.stores.get() else {
+            return self.add(ctx, authz, grant).await;
+        };
+        // Hold the tenant's limit lock so a concurrent `removeMember` either finishes before these
+        // checks or waits until after this insert, and then ends the grant to the person or to
+        // their address (backlog S-53, card PEOPLE).
+        let _hold = tenants.hold_limits(ctx.tenant).await?;
+        if nodes.is_trashed(ctx, grant.app_id).await? {
+            return Err(Error::not_found("app"));
+        }
+        if let Some(u) = ctx.actor.effective_user()
+            && tenants.role_of(ctx.tenant, u).await?.is_none()
+        {
+            return Err(Error::not_found("tenant"));
+        }
+        if let Grantee::User { id } = &grant.grantee {
             match tenants.role_of(ctx.tenant, *id).await? {
                 None => return Err(crate::sharing::rules::no_such_user()),
                 Some(MemberRole::Guest) => {
@@ -142,12 +161,6 @@ impl RoleStore for MemoryRoleStore {
                 }
                 Some(_) => {}
             }
-            return self.add(ctx, authz, grant).await;
-        }
-        if let (Grantee::Email { .. }, Some(tenants)) = (&grant.grantee, self.tenants.get()) {
-            // A removal ends what waits for the person's address (card PEOPLE).
-            let _hold = tenants.hold_limits(ctx.tenant).await?;
-            return self.add(ctx, authz, grant).await;
         }
         self.add(ctx, authz, grant).await
     }
@@ -265,6 +278,12 @@ impl RoleStore for MemoryRoleStore {
         email_grants.sort_by_key(|g| g.id);
         let mut bound = BoundRoleGrants::default();
         for g in email_grants {
+            // A grant on an app in the trash waits for the restore (as in the Postgres store).
+            if let Some((_, nodes)) = self.stores.get()
+                && nodes.is_trashed(ctx, g.app_id).await.unwrap_or(true)
+            {
+                continue;
+            }
             bound.grant_ids.push(g.id);
             if !bound.granted_by.contains(&g.granted_by.actor) {
                 bound.granted_by.push(g.granted_by.actor);
