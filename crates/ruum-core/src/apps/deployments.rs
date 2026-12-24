@@ -1113,11 +1113,6 @@ impl AppService {
                 ));
             }
         };
-        // Card IMAGE-LIFE (decision 0011-2): refuse a rollback to a reclaimed version
-        // immediately, before requesting an agent approval or changing anything.
-        if dep.artifacts_reclaimed_at.is_some() {
-            return Err(super::image_gc::version_reclaimed(dep.id));
-        }
         // A person goes live at once, an agent asks a person (decision 0006-4); every other
         // principal (an app, a group) is refused, so a new kind never goes live by default
         // (review W-2s, 4).
@@ -1487,7 +1482,8 @@ impl AppService {
         // A trash after the person's decision ends the release too.
         let seen = approval.map_or(seen, |a| seen.min(a.trash_seq));
         // Card IMAGE-LIFE (decision 0011-2): refuse a reclaimed version immediately,
-        // before anything changes (secrets, migrations, live switch, or rebuild).
+        // before anything changes (secrets, migrations, live switch, or rebuild). The request of
+        // an agent is refused where it is written (`AppStore::request_app_approval`).
         if dep.artifacts_reclaimed_at.is_some() {
             return Err(super::image_gc::version_reclaimed(dep.id));
         }

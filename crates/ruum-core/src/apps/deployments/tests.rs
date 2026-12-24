@@ -1834,47 +1834,47 @@ impl object_store::ObjectStore for SlowDeletes {
     }
 }
 
-/// A collection that lost its lease in the middle of the files does not go through the rest of them,
-/// also when no file is to be deleted: it holds the tenant's site lock (card IMAGE-LIFE).
+/// A collection that lost its lease in the middle of a listing does not read the rest of it, also when
+/// nothing is to be deleted: it holds the tenant's site lock (card IMAGE-LIFE).
 #[tokio::test]
-async fn a_stopped_static_gc_leaves_the_rest_of_the_files() {
+async fn a_stopped_static_gc_leaves_the_rest_of_a_listing() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    const FILES: usize = 40;
+    const OBJECTS: u32 = 40;
+    let each = Duration::from_millis(100);
     let w = world().await;
-    let (svc, deletes, lists) = slow_store(&w, Duration::ZERO, Duration::from_millis(25));
-    let files: Vec<(String, bytes::Bytes)> = (0..FILES)
-        .map(|i| {
-            (
-                format!("{i}.html"),
-                bytes::Bytes::from(format!("<h1>{i}</h1>")),
-            )
-        })
-        .collect();
+    let (svc, deletes, lists) = slow_store(&w, Duration::ZERO, each);
     let t = w.team.id;
-    svc.sites()
-        .write_site(t, Uuid::now_v7(), &files, None)
-        .await
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let (keep, none) = (
-        |_| crate::apps::static_site::IndexFate::Keep,
-        std::collections::HashSet::new(),
-    );
-    let sweep = crate::apps::sweep_lease::with_stop(
-        stop.clone(),
-        svc.sites().collect(t, &keep, &none, crate::now()),
-    );
-    let lose = async {
-        // The first listing is of the indexes, the second of the files.
-        while lists.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        stop.store(true, Ordering::SeqCst);
-    };
-    let (report, ()) = tokio::join!(sweep, lose);
-    let report = report.unwrap();
-    assert_eq!(report.indexes_kept, 1);
-    assert!((report.files_kept as usize) < FILES, "{report:?}");
+    for i in 0..OBJECTS {
+        let page = bytes::Bytes::from(format!("<h1>{i}</h1>"));
+        let files = [("index.html".to_owned(), page)];
+        svc.sites()
+            .write_site(t, Uuid::now_v7(), &files, None)
+            .await
+            .unwrap();
+    }
+    let keep = |_| crate::apps::static_site::IndexFate::Keep;
+    let none = std::collections::HashSet::new();
+    // From here the time is exact.
+    tokio::time::pause();
+    // The first listing is of the indexes, the second of the files.
+    for listing in [1, 2] {
+        lists.store(0, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweep = crate::apps::sweep_lease::with_stop(stop.clone(), async {
+            let report = svc.sites().collect(t, &keep, &none, crate::now()).await;
+            (report, tokio::time::Instant::now())
+        });
+        let lose = async {
+            while lists.load(Ordering::SeqCst) < listing {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            stop.store(true, Ordering::SeqCst);
+            tokio::time::Instant::now()
+        };
+        let ((report, ended), lost) = tokio::join!(sweep, lose);
+        report.unwrap();
+        assert!(ended - lost <= each * 2, "listing {listing}");
+    }
     assert_eq!(deletes.load(Ordering::SeqCst), 0);
 }
 

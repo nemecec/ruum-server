@@ -839,6 +839,10 @@ impl StaticSites {
         let mut indexes = Vec::new();
         let mut list = self.store.list(Some(&sites_prefix(tenant)));
         while let Some(meta) = list.next().await {
+            // A stopped sweep only holds the lock.
+            if super::sweep_lease::must_stop() {
+                return Ok(report);
+            }
             let meta = meta?;
             let Some(id) = meta
                 .location
