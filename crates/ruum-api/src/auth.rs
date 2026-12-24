@@ -489,7 +489,9 @@ fn path_tenant(path: &str) -> Option<TenantId> {
 /// Set by a handler as an extension of its answer: the request wrote nothing, so the idempotency
 /// layer keeps no answer and gives the key up; a retry runs again. `queryDatabase` sets it for a
 /// read and for a refused or failed statement: its answer holds data of the tenant's own database,
-/// which must not enter the platform database (card IDEMP-1, WEB-2).
+/// which must not enter the platform database (card IDEMP-1, WEB-2). [`crate::error::render`] sets it
+/// for a refusal that the client repairs before it sends the same request again
+/// (`ruum_core::ApiError::send_again`, card REVIEW-46).
 #[derive(Clone, Copy, Debug)]
 pub struct NothingWritten;
 

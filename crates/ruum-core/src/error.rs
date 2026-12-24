@@ -190,6 +190,11 @@ pub struct ApiError {
     /// database_not_ready`). Not part of the body.
     #[serde(skip)]
     pub retry_after: Option<u64>,
+    /// The request wrote nothing, and the client can send the very same request again after it did
+    /// what the hint says (`chunk_missing`: send the chunk). So the answer is not kept for the
+    /// `Idempotency-Key` of the request (`ruum_api::auth::idempotency`). Not part of the body.
+    #[serde(skip)]
+    pub send_again: bool,
 }
 
 impl ApiError {
@@ -201,6 +206,7 @@ impl ApiError {
             sqlstate: None,
             details: None,
             retry_after: None,
+            send_again: false,
         }
     }
 
@@ -221,6 +227,13 @@ impl ApiError {
 
     pub fn with_retry_after(mut self, seconds: u64) -> Self {
         self.retry_after = Some(seconds);
+        self
+    }
+
+    /// Marks a refusal before the first write that the client repairs without another request
+    /// body ([`Self::send_again`]).
+    pub fn with_send_again(mut self) -> Self {
+        self.send_again = true;
         self
     }
 }
