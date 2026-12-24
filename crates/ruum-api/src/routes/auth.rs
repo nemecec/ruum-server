@@ -450,10 +450,24 @@ pub async fn login_start(
     headers: HeaderMap,
     QueryParams(q): QueryParams<LoginQuery>,
 ) -> ApiResult<Response> {
+    login_language(q.ui_locales.as_deref())?;
     if q.is_app() {
         return app_login(&state, &headers, q).await;
     }
     start_platform_login(&state, &headers, q).await
+}
+
+/// The language that a sign-in asks for in `ui_locales`: only the two of the contract.
+fn login_language(tag: Option<&str>) -> ApiResult<Option<PageLanguage>> {
+    match tag {
+        None => Ok(None),
+        Some("en") => Ok(Some(PageLanguage::En)),
+        Some("et") => Ok(Some(PageLanguage::Et)),
+        Some(_) => Err(bad_request(
+            "ui_locales must be en or et",
+            "leave ui_locales out to follow the browser",
+        )),
+    }
 }
 
 /// The sign-in to the platform (the OIDC flow), without the app branch.
@@ -477,17 +491,7 @@ async fn start_platform_login(
             "leave idp out to choose at the identity provider",
         ));
     }
-    let language = match q.ui_locales.as_deref() {
-        None => None,
-        Some("en") => Some(PageLanguage::En),
-        Some("et") => Some(PageLanguage::Et),
-        Some(_) => {
-            return Err(bad_request(
-                "ui_locales must be en or et",
-                "leave ui_locales out to follow the browser",
-            ));
-        }
-    };
+    let language = login_language(q.ui_locales.as_deref())?;
     let mut start = state
         .services
         .oidc

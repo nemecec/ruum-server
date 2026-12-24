@@ -33,9 +33,9 @@ fn accepts_html(item: &str) -> bool {
         .next()
         .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
         && !parts.any(|p| {
-            p.strip_prefix("q=")
-                .and_then(|q| q.trim().parse::<f32>().ok())
-                == Some(0.0)
+            p.split_once('=').is_some_and(|(name, q)| {
+                name.trim().eq_ignore_ascii_case("q") && q.trim().parse::<f32>() == Ok(0.0)
+            })
         })
 }
 
@@ -382,6 +382,7 @@ mod tests {
         for program in [
             vec![("sec-fetch-mode", "cors"), ("accept", "text/html")],
             vec![("accept", "application/json, text/html;q=0")],
+            vec![("accept", "application/json, text/html; Q=0.0")],
             vec![("accept", "*/*")],
         ] {
             let (_, _, json) = get(&app, "/v1/auth/callback?code=c&state=s", &program).await;
@@ -474,6 +475,9 @@ mod tests {
             let uri = format!("/v1/auth/login?ui_locales={bad}");
             let (status, _, _) = get(&app, &uri, &[]).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+            // An app sign-in says no for the language too, before it looks at the app.
+            let (_, _, json) = get(&app, &format!("{uri}&app_id=x"), &[]).await;
+            assert!(json.contains("ui_locales"), "{json}");
         }
     }
 
