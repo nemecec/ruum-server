@@ -1970,7 +1970,8 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   An image keeps its grace time of 1 hour after a sweep first saw it old.
 - **The clocks of servers.** The order is that of `created_at` of the releases, which a server writes from its own clock. A
   trigger in the database puts a new release after the newest one of its app, also for a server of the release before,
-  and a second migration puts the older releases in the order of the journal. It locks no table, so apps are served and
+  and a second migration puts the older releases in the order of the journal (a release whose entry the retention deleted
+  is older than those that have one). It locks no table, so apps are served and
   published meanwhile; only an app whose releases were out of order waits with its next publish until the migration ends.
 - **An agent's request against a sweep.** The mark and a request for the same version (also a person's yes to it)
   take turns on the version's row in the database: either the request keeps the version, or it is refused with

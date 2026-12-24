@@ -8722,11 +8722,21 @@ pub(crate) mod tests {
         let written = [0, 1_000_000, -7_200_000_000, 1_000_001, 5_000_000];
         let start = time::macros::datetime!(2026-12-01 10:00 UTC);
         let at = |us: i64| start + time::Duration::microseconds(us);
+        // The other app was published first by a server whose clock was hours ahead, and the retention has
+        // deleted the journal entries of its first two releases.
+        let pruned = h.app_node(a, ua).await;
+        s.insert_app(&c, app(pruned, &unique("pruned")))
+            .await
+            .unwrap()
+            .unwrap();
+        let written_pruned = [7_200_000_000, 7_200_000_001, 0, 1_000_000];
+        let both = written.map(|us| (n, us, true)).into_iter();
+        let both = both.chain((0..4).map(|i| (pruned, written_pruned[i], i > 1)));
         let mut releases = Vec::new();
-        for us in written {
+        for (n, us, journaled) in both {
             let d = deployment(n, Environment::Live, DeploymentState::Live);
             let id = s.insert_deployment(&c, d).await.unwrap().id;
-            releases.push(id);
+            releases.push((n, id));
             let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
                 .await
                 .unwrap();
@@ -8742,20 +8752,25 @@ pub(crate) mod tests {
                 event: crate::journal::EventType::AppDeployed,
                 data: serde_json::json!({ "deployment_id": id, "environment": "live" }),
             };
-            crate::journal::postgres::append(&mut tx, &c, entry)
-                .await
-                .unwrap();
+            if journaled {
+                crate::journal::postgres::append(&mut tx, &c, entry)
+                    .await
+                    .unwrap();
+            }
             tx.commit().await.unwrap();
         }
         let times = async || {
             let mut out = Vec::new();
-            for id in &releases {
-                let d = s.get_deployment(a, n, *id).await.unwrap().unwrap();
+            for (n, id) in &releases {
+                let d = s.get_deployment(a, *n, *id).await.unwrap().unwrap();
                 out.push(d.created_at);
             }
             out
         };
-        assert_eq!(times().await, written.map(at));
+        let all = |one: [i64; 5], other: [i64; 4]| -> Vec<time::OffsetDateTime> {
+            one.into_iter().chain(other).map(at).collect()
+        };
+        assert_eq!(times().await, all(written, written_pruned));
         // Another app, whose releases are in order, is published meanwhile: the migration does not wait
         // for it and locks no table, so apps are served and published while it runs.
         let busy = h.app_node(a, ua).await;
@@ -8787,12 +8802,17 @@ pub(crate) mod tests {
             .unwrap();
         sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
         // Before its commit: the other apps are read and published.
-        s.get_deployment(a, n, releases[0]).await.unwrap().unwrap();
+        s.get_deployment(a, n, releases[0].1)
+            .await
+            .unwrap()
+            .unwrap();
         publish.commit().await.unwrap();
         s.insert_deployment(&c, release()).await.unwrap();
         tx.commit().await.unwrap();
         let ordered = [0, 1_000_000, 1_000_001, 1_000_002, 5_000_000];
-        assert_eq!(times().await, ordered.map(at));
+        let hours = 7_200_000_000;
+        let ordered_pruned = [hours, hours + 1, hours + 2, hours + 3];
+        assert_eq!(times().await, all(ordered, ordered_pruned));
     }
 
     /// Card IMAGE-LIFE: the lease of a sweep belongs to the platform. A connection in the context of
