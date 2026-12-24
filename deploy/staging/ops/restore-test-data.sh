@@ -14,8 +14,9 @@
 # its time to the ConfigMap ruum-data/restore-test, which status.sh shows.
 #
 # It prints counts, no name of a customer's table and no row. It changes: one row of the table
-# ruum_ops.restore_marker in the database ruum_home, one WAL switch, and the temporary cluster, which
-# it deletes. The temporary cluster needs 384 MiB of memory and room on a local-path disk, which the
+# ruum_ops.restore_marker in the database ruum_home, one WAL switch, the Lease ruum-data/data-restore-test
+# (one run at a time: they share the marker and the name data-restore) and the temporary cluster. It
+# deletes the last two, and only those that carry the label of its own run. The temporary cluster needs 384 MiB of memory and room on a local-path disk, which the
 # platform's Postgres shares. So it goes to the node of the instance of data/pg whose disk has the most
 # free room, and only when the databases, 2 GiB of WAL and 4 GiB that must stay free fit there; over
 # RESTORE_TEST_MAX_GB (default 5) it refuses too.
@@ -40,6 +41,21 @@ gen="$(k get cluster data -o 'jsonpath={.spec.plugins[0].parameters.serverName}'
 image="$(k get cluster data -o jsonpath='{.spec.imageName}')"
 live="$(k get cluster data -o jsonpath='{.status.currentPrimary}')"
 [[ "$gen" =~ ^data-[0-9]{12}$ && -n "$image" && "$live" =~ ^data-[0-9]+$ ]] || die "cannot read the live data cluster"
+run="$(openssl rand -hex 8)"
+[[ "$run" =~ ^[0-9a-f]{16}$ ]] || die "cannot name this run"
+MINE="ruum.space/restore-run=$run"
+cleanup() {
+  k delete cluster -l "$MINE" --wait=false >/dev/null 2>&1 || log "look for a left cluster and delete it by hand: kubectl -n ruum-data delete cluster -l $MINE"
+  k delete lease -l "$MINE" >/dev/null 2>&1 || log "delete it by hand: kubectl -n ruum-data delete lease -l $MINE"
+}
+trap cleanup EXIT
+# `create` fails when the object is there, `apply` would take the other run's.
+k create -f - >/dev/null <<YAML || die "cannot take the Lease data-restore-test (held since $(k get lease data-restore-test --ignore-not-found -o 'jsonpath={.spec.acquireTime}' 2>/dev/null || true)): another run is active, or one was killed. When no run is active: kubectl -n ruum-data delete lease data-restore-test"
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata: { name: data-restore-test, namespace: ruum-data, labels: { ruum.space/restore-run: "$run" } }
+spec: { holderIdentity: "$run", acquireTime: "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)" }
+YAML
 left="$(k get cluster data-restore --ignore-not-found -o name)" || die "cannot look for an older data-restore"
 [[ -z "$left" ]] || die "a cluster data-restore exists (another run, or one that was killed). When no run is active: kubectl -n ruum-data delete cluster data-restore"
 size="$(q "$live" postgres "select (sum(pg_database_size(oid)) / 1048576)::int8 from pg_database")" || die "cannot read the size"
@@ -73,13 +89,9 @@ databases="$(q "$live" postgres "$DATABASES")" || die "cannot list the live data
 names_before="$(q "$live" postgres "$NAMES")" || die "cannot read the live roles"
 CHECK_BACKUP_CLUSTER=ruum-data/data bash "$HERE/check-backup.sh" --wal-only || die "the WAL with the marker was not archived"
 
-cleanup() {
-  k delete cluster data-restore --wait=false --ignore-not-found >/dev/null 2>&1 || log "delete it by hand: kubectl -n ruum-data delete cluster data-restore"
-}
-trap cleanup EXIT
 log "restoring $gen into ruum-data/data-restore ($size MiB) on $node ($room MiB free)"
-k get cluster data -o json | jq --arg gen "$gen" --arg node "$node" '{
-    apiVersion, kind, metadata: { name: "data-restore", namespace: "ruum-data" },
+k get cluster data -o json | jq --arg gen "$gen" --arg node "$node" --arg run "$run" '{
+    apiVersion, kind, metadata: { name: "data-restore", namespace: "ruum-data", labels: { "ruum.space/restore-run": $run } },
     spec: {
       instances: 1, enablePDB: false, imageName: .spec.imageName, enableSuperuserAccess: false,
       storage: { size: "10Gi", storageClass: "local-path" },
@@ -90,7 +102,7 @@ k get cluster data -o json | jq --arg gen "$gen" --arg node "$node" '{
       bootstrap: { recovery: { source: "origin", database: "ruum_home", owner: "ruum_dbhost", secret: { name: "data-dbhost" } } },
       externalClusters: [{ name: "origin", plugin: { name: "barman-cloud.cloudnative-pg.io",
         parameters: { barmanObjectName: "data-backup", serverName: $gen } } }] } }' |
-  k apply -f - >/dev/null || die "cannot make the temporary cluster"
+  k create -f - >/dev/null || die "cannot make the temporary cluster"
 k wait --for=condition=Ready cluster/data-restore --timeout=30m >/dev/null || die "data-restore did not become Ready in 30 minutes"
 restored="$(k get cluster data-restore -o jsonpath='{.status.currentPrimary}')"
 [[ "$restored" =~ ^data-restore-[0-9]+$ ]] || die "data-restore has no primary"

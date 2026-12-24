@@ -10,7 +10,8 @@
 #    NOTE (the hand step of card OPS-12 is not done on that node); FAIL when they cannot be read.
 # 2. With DATA_CLUSTER=on: the cluster is Ready, its WAL is archived, the newest base backup is younger
 #    than 26 hours, its disk is less than 80 % full, the pooler runs, ruum-server has the settings, and a
-#    Postgres process has its memory limit. A NOTE while no restore test has passed in 35 days, a FAIL
+#    Postgres process has its memory limit. A NOTE while no restore test of the
+#    backup generation of now has passed in 35 days, a FAIL
 #    when one left its copy of the customers' data behind (the cluster data-restore, older than 3 hours).
 # Prints PASS, NOTE, FAIL or SKIP lines; exit 1 on a FAIL. No name of a customer's database.
 set -uo pipefail
@@ -82,11 +83,14 @@ ready="$(kread kubectl -n ruum-data get deployment data-pooler -o 'jsonpath={.st
 keys="$(kread --nonempty kubectl -n ruum get secret ruum-data-cluster -o 'go-template={{range $k, $v := .data}}{{$k}} {{end}}')" || keys=""
 [[ " $keys " == *" RUUM_DBHOST_URL "* && " $keys " == *" RUUM_KUBE_POOLER "* ]] && pass "data cluster: ruum-server has its settings" ||
   bad "data cluster: the Secret ruum/ruum-data-cluster is missing or not whole: run the platform step"
-tested="$(kread kubectl -n ruum-data get configmap restore-test --ignore-not-found -o 'jsonpath={.data.passed}')" || tested=""
-tested="${tested//[[:space:]]/}"
-if [[ "$tested" =~ ^[0-9]{4}(-[0-9]{2}){2}T([0-9]{2}:){2}[0-9]{2}Z$ ]] && jq -en --arg t "$tested" 'now - ($t | fromdateiso8601) < 35 * 86400' >/dev/null; then
-  pass "data cluster: the restore test passed on $tested"
-else note "data cluster: no restore test passed in the last 35 days (ops/restore-test-data.sh)"; fi
+gen="$(jq -r '.spec.plugins[0].parameters.serverName // ""' <<<"$c")"
+result="$(kread kubectl -n ruum-data get configmap restore-test --ignore-not-found -o 'jsonpath={.data.passed}{" "}{.data.generation}')" || result=""
+read -r tested tested_gen <<<"$result"
+if ! [[ "$tested" =~ ^[0-9]{4}(-[0-9]{2}){2}T([0-9]{2}:){2}[0-9]{2}Z$ ]] || ! jq -en --arg t "$tested" 'now - ($t | fromdateiso8601) | . >= 0 and . < 35 * 86400' >/dev/null; then
+  note "data cluster: no restore test passed in the last 35 days (ops/restore-test-data.sh)"
+elif [[ -z "$gen" || "$tested_gen" != "$gen" ]]; then
+  note "data cluster: the restore test of $tested was for another generation of the backups (${tested_gen:-none}, now ${gen:-unknown}): run ops/restore-test-data.sh"
+else pass "data cluster: the restore test passed on $tested"; fi
 if ! copy="$(kread kubectl -n ruum-data get cluster data-restore --ignore-not-found -o 'jsonpath={.metadata.creationTimestamp}')"; then
   bad "data cluster: cannot look for a left data-restore: $(kread_err)"
 elif copy="${copy//[[:space:]]/}"; [[ -n "$copy" ]]; then

@@ -819,7 +819,8 @@ PersistentVolume `ruum-data-1`, then the volume with `check-plan.sh --allow-dele
 As the platform cluster: WAL all the time and a base backup each night, to the bucket with the compliance lock,
 under `data-<generation>`. Once a month `tool.sh bash deploy/staging/ops/restore-test-data.sh` restores the newest
 backup into a temporary cluster and compares every customer's tables with the live ones (all rows, inside the
-pods: `ops/table-digest.sh`). `up.sh --apply --restore-from <generation>` restores both clusters, each to its own
+pods: `ops/table-digest.sh`). One run at a time (the Lease `ruum-data/data-restore-test`); a run deletes only its
+own cluster. The status check counts a passed test only for the generation of now. `up.sh --apply --restore-from <generation>` restores both clusters, each to its own
 newest state. It needs a backup of the data cluster under that generation: when the switch was off then, the data
 cluster does not become Ready. Restore such a generation with `DATA_CLUSTER=off`.
 

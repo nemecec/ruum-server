@@ -176,7 +176,7 @@ pub fn render_with_cause(e: ApiError, cause: Option<ErrorCause>) -> Response {
 }
 
 fn render_status(status: StatusCode, mut e: ApiError, cause: Option<ErrorCause>) -> Response {
-    let retry_after = e.retry_after;
+    let (retry_after, send_again) = (e.retry_after, e.send_again);
     let reference = status.is_server_error().then(new_reference);
     if let Some(r) = &reference {
         log_server_error(status, &e, cause.as_ref(), r);
@@ -198,6 +198,9 @@ fn render_status(status: StatusCode, mut e: ApiError, cause: Option<ErrorCause>)
             axum::http::header::RETRY_AFTER,
             axum::http::HeaderValue::from(secs),
         );
+    }
+    if send_again {
+        res.extensions_mut().insert(crate::auth::NothingWritten);
     }
     if let Some(r) = reference {
         res.extensions_mut().insert(ErrorReference(r));
