@@ -2314,7 +2314,7 @@ async fn memory_requests_wait_for_a_removal_and_old_addresses_decide_nothing() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!grant.is_finished() && !role_grant.is_finished());
     drop(hold);
-    grant.await.unwrap().unwrap();
+    let others = grant.await.unwrap().unwrap().written.value.id;
     role_grant.await.unwrap().unwrap();
 
     // The member may share the app; the removal comes first, then the link.
@@ -2343,13 +2343,21 @@ async fn memory_requests_wait_for_a_removal_and_old_addresses_decide_nothing() {
         grantee: to(&own),
     };
     let own_role = tokio::spawn(async move { roles.add_checked(&c, &*authz, req).await });
+    // And for a change of another person's grant.
+    let (sharing, c) = (w.s.sharing.clone(), w.c(w.member));
+    let raise =
+        tokio::spawn(async move { sharing.update_grant(&c, app, others, Role::Edit).await });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!link.is_finished() && !own_grant.is_finished() && !own_role.is_finished());
+    assert!(!raise.is_finished());
     drop(hold);
     remove.await.unwrap().unwrap();
     assert!(link.await.unwrap().is_err(), "no link of a removed person");
     assert!(own_grant.await.unwrap().is_err(), "no grant to themselves");
     assert!(own_role.await.unwrap().is_err(), "no role for themselves");
+    // The answer of the Postgres store: the caller is not in the space, whatever the graph says.
+    let raised = raise.await.unwrap().unwrap_err().to_api();
+    assert_eq!(raised.message, "tenant not found");
 
     let mut moves = login("moves");
     moves.email_verified = true;

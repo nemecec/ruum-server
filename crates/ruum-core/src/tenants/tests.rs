@@ -3478,6 +3478,44 @@ mod email_grants {
         assert_eq!(code(back), ErrorCode::NotFound);
     }
 
+    /// The database dates an invitation, not the clock of the server: an accept compares the date
+    /// with the time of a removal, which the database gives too. Here the clock of the database is
+    /// an hour behind.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_database_dates_an_invitation(pool: sqlx::PgPool) {
+        for q in [
+            "create schema behind",
+            "create function behind.clock_timestamp() returns timestamptz language sql volatile \
+             as $$ select pg_catalog.clock_timestamp() - interval '1 hour' $$",
+        ] {
+            sqlx::query(q).execute(&pool).await.unwrap();
+        }
+        let t = team(&postgres(pool.clone())).await;
+        let path = [("search_path", "behind,public,pg_catalog")];
+        let slow = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with((*pool.connect_options()).clone().options(path))
+            .await
+            .unwrap();
+        let (inv, _) = postgres(slow.clone())
+            .tenants
+            .invite(
+                &ctx(t.tenant.id, t.owner.id),
+                "second@example.test".into(),
+                MemberRole::Member,
+                None,
+            )
+            .await
+            .unwrap();
+        slow.close().await;
+        let behind = crate::now() - inv.created_at;
+        assert!(behind > time::Duration::minutes(50), "{behind}");
+        assert_eq!(
+            inv.expires_at - inv.created_at,
+            time::Duration::days(crate::tenants::INVITATION_DAYS)
+        );
+    }
+
     /// Kimi's PEOPLE-R6-2: migration 0079 moves a removal of the previous release past the grants
     /// that a server with a clock ahead dated after it, and not past the new ones.
     #[sqlx::test(migrations = "../../migrations")]
