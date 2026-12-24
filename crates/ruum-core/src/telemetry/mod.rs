@@ -68,7 +68,7 @@ use crate::privacy::{
     HiddenValue, HmacPseudonymizer, Pseudonym, PseudonymKey, Pseudonymizer, SqlValue,
 };
 use crate::runtime::{Environment, SecretValue, WorkloadIdentity};
-use crate::usage::{Charged, Meter, UsageEvent, UsageSink};
+use crate::usage::{Charged, HeldUsage, Meter, UsageEvent, UsageSink};
 use async_trait::async_trait;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -1252,6 +1252,8 @@ impl PipelineIngest {
     ///   cannot be routed is not charged.
     /// - **Room for the charge before routing**: a full meter refuses the batch before any issue is
     ///   made, reopened or moved, because the routing cannot be undone.
+    /// - **A cancelled batch is charged** (the sender's timeout) once its routing has begun: it may
+    ///   have made issues ([`ChargeUnlessRefused`]).
     /// - **Charging before storing**: when metering fails, nothing is stored (no stored telemetry
     ///   without usage). A store failure after it charges bytes that were not stored, for the whole
     ///   batch or for one signal; that is the safe side for budgets and hard caps (design 21.5).
@@ -1288,14 +1290,26 @@ impl PipelineIngest {
                 let monitor = &s.telemetry.monitor;
                 // Queue space first, so a busy queue leaves no issue write behind.
                 let reserved = monitor.reserve(s, identity, &out.logs).await?;
-                let counts = monitor
+                let charge = ChargeUnlessRefused(Some(charge));
+                match monitor
                     .prepare(s, identity, &mut out.logs, matcher, pseudonymizer, visitor)
-                    .await?;
-                Some((monitor, counts, reserved))
+                    .await
+                {
+                    Ok(counts) => {
+                        drop(charge);
+                        Some((monitor, counts, reserved))
+                    }
+                    Err(e) => {
+                        charge.refuse();
+                        return Err(e);
+                    }
+                }
             }
-            None => None,
+            None => {
+                charge.commit();
+                None
+            }
         };
-        charge.commit();
         report.bytes = bytes as u64;
 
         let ClassifiedBatch {
@@ -1350,6 +1364,25 @@ impl PipelineIngest {
             }
         }
         Ok(())
+    }
+}
+
+/// The charge of a batch whose errors are being routed. It is recorded when this is dropped, also
+/// when the request is cancelled in the middle: a sender with a short timeout gets no issues for
+/// free. Only a batch that is refused is not charged ([`Self::refuse`]).
+struct ChargeUnlessRefused<'a>(Option<Box<dyn HeldUsage + 'a>>);
+
+impl ChargeUnlessRefused<'_> {
+    fn refuse(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ChargeUnlessRefused<'_> {
+    fn drop(&mut self) {
+        if let Some(charge) = self.0.take() {
+            charge.commit();
+        }
     }
 }
 
