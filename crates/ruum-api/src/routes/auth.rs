@@ -30,6 +30,10 @@ const LOGIN_SECONDS: i64 = 600;
 /// The most sign-in flows that one browser keeps at a time. The login route clears the oldest
 /// flow cookies above this number, so a browser does not collect them.
 const LOGIN_FLOWS_MAX: usize = 5;
+/// The most bytes of a sign-in flow cookie, name and value together. Browsers drop a cookie above
+/// 4,096 bytes without a word, and the sign-in then fails at the callback, each time (card MAIL-1,
+/// AUTH-11).
+const LOGIN_COOKIE_MAX: usize = 4000;
 /// The path of the sign-in state cookies.
 const LOGIN_COOKIE_PATH: &str = "/v1/auth";
 
@@ -108,6 +112,35 @@ struct LoginFlow {
     /// Unix time in milliseconds. It orders the flows for [`LOGIN_FLOWS_MAX`].
     #[serde(default)]
     issued_ms: i64,
+}
+
+/// Seals a sign-in flow for its cookie. `None` when the cookie would be longer than
+/// [`LOGIN_COOKIE_MAX`]: only a very long `return_to` makes it so.
+fn seal_login_flow(state: &AppState, name: &str, flow: &LoginFlow) -> ApiResult<Option<String>> {
+    let sealed = state.services.tokens.seal(
+        "login",
+        &serde_json::to_value(flow).map_err(|e| Error::Internal(e.to_string()))?,
+        LOGIN_SECONDS,
+    )?;
+    Ok((name.len() + 1 + sealed.len() <= LOGIN_COOKIE_MAX).then_some(sealed))
+}
+
+/// Whether a sign-in can come back to `return_to`: its flow cookie fits a browser. The OAuth
+/// authorization route asks before it sends the person to the sign-in (card MAIL-1, AUTH-11).
+pub(crate) fn sign_in_can_return_to(state: &AppState, return_to: &str) -> ApiResult<bool> {
+    // The random values of a flow have 43 characters each.
+    let random = "x".repeat(43);
+    let flow = LoginFlow {
+        start: LoginStart {
+            authorize_url: String::new(),
+            state: random.clone(),
+            nonce: random.clone(),
+            pkce_verifier: random.clone(),
+            return_to: return_to.to_string(),
+        },
+        issued_ms: i64::MAX,
+    };
+    Ok(seal_login_flow(state, &login_cookie_name(&random), &flow)?.is_some())
 }
 
 /// The name of the cookie of the sign-in flow with this `state`: the prefix and 16 hex of SHA-256
@@ -428,22 +461,25 @@ async fn start_platform_login(
             "leave idp out to choose at the identity provider",
         ));
     }
-    let start = state
+    let mut start = state
         .services
         .oidc
         .start_login(Some(return_to), q.idp)
         .await?;
+    // The callback does not read the URL, and it takes about 500 bytes of the cookie.
+    let authorize_url = std::mem::take(&mut start.authorize_url);
     let flow = LoginFlow {
         start,
         issued_ms: i64::try_from(ruum_core::now().unix_timestamp_nanos() / 1_000_000)
             .unwrap_or(i64::MAX),
     };
-    let sealed = state.services.tokens.seal(
-        "login",
-        &serde_json::to_value(&flow).map_err(|e| Error::Internal(e.to_string()))?,
-        LOGIN_SECONDS,
-    )?;
     let name = login_cookie_name(&flow.start.state);
+    let Some(sealed) = seal_login_flow(state, &name, &flow)? else {
+        return Err(bad_request(
+            "the address to return to after the sign-in is too long",
+            "sign in first at /v1/auth/login, then open the link again",
+        ));
+    };
     let mut cookies = login_cookies_to_clear(state, headers);
     cookies.push(set_cookie(
         state,
@@ -453,7 +489,7 @@ async fn start_platform_login(
         LOGIN_SECONDS,
         true,
     ));
-    redirect(&flow.start.authorize_url, &cookies)
+    redirect(&authorize_url, &cookies)
 }
 
 #[derive(Deserialize)]
@@ -700,11 +736,43 @@ pub(crate) async fn bind_for_session(
     }
 }
 
-/// The signed-in principal. `GET /v1/me` (operationId `getMe`).
+/// The cookies of the web session of this request with the time that the session has now. The
+/// server moves the end of a session at each use, but the browser drops the cookies at the time
+/// they were set with: without this, a person who uses Ruum every day is signed out 30 days
+/// after the sign-in (card MAIL-1, AUTH-6). Empty for a request without the session cookie.
+async fn renewed_cookies(
+    state: &AppState,
+    headers: &HeaderMap,
+    who: &ruum_core::identity::Authenticated,
+) -> ApiResult<Vec<String>> {
+    let (Some(id), Some(user)) = (who.session_id, who.user()) else {
+        return Ok(Vec::new());
+    };
+    let Some(secret) = cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let sessions = state.services.identity.sessions_of(user).await?;
+    let Some(session) = sessions.into_iter().find(|s| s.id == id) else {
+        return Ok(Vec::new());
+    };
+    let max_age = (session.expires_at - ruum_core::now()).whole_seconds();
+    if max_age <= 0 {
+        return Ok(Vec::new());
+    }
+    let csrf = ruum_core::identity::csrf_token(&secret);
+    Ok(vec![
+        set_cookie(state, SESSION_COOKIE, &secret, "/", max_age, true),
+        set_cookie(state, CSRF_COOKIE, &csrf, "/", max_age, false),
+    ])
+}
+
+/// The signed-in principal. `GET /v1/me` (operationId `getMe`). The web UI calls it when it
+/// opens, so this answer also renews the session cookies ([`renewed_cookies`]).
 pub async fn get_me(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Principal(who): Principal,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     refuse_share_link(&who)?;
     let user_id = who.user().ok_or_else(Error::user_required)?;
     bind_for_session(&state, &who, false).await;
@@ -730,7 +798,21 @@ pub async fn get_me(
     if let Ok(uid) = require_user(&who) {
         me["preferences"] = json!(state.services.identity.preferences_of(uid).await?);
     }
-    Ok(Json(me))
+    let cookies = renewed_cookies(&state, &headers, &who).await?;
+    let mut res = Json(me).into_response();
+    if !cookies.is_empty() {
+        // An answer with a session cookie stays out of every cache.
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    for c in &cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            res.headers_mut().append(SET_COOKIE, v);
+        }
+    }
+    Ok(res)
 }
 
 /// A field that may be absent (`None`), `null` (`Some(None)`) or a value.
@@ -1307,6 +1389,79 @@ pub(crate) mod tests {
         assert_eq!(res.status, StatusCode::FOUND);
         let res = finish_flow(&app, &oidc, &mut jar, "cap-old", &states[0]).await;
         assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// The bytes of the longest cookie that a response sets, name and value.
+    fn longest_cookie(res: &Res) -> usize {
+        res.headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Card MAIL-1, AUTH-11: every flow cookie that the login route sets fits a browser (4,096
+    /// bytes), and a return address that is too long is refused at once, not at the callback.
+    #[tokio::test]
+    async fn a_flow_cookie_always_fits_a_browser() {
+        let (app, _, state) = app();
+        let (mut fits, mut refused) = (0, 0);
+        for len in [10, 1000, 2000, 2200, 2400, 2600, 3000, 6000] {
+            let return_to = format!("/{}", "a".repeat(len));
+            let res = call(
+                &app,
+                Method::GET,
+                &format!("/v1/auth/login?return_to=%2F{}", "a".repeat(len)),
+                &[],
+                None,
+            )
+            .await;
+            let can = super::sign_in_can_return_to(&state, &return_to).unwrap_or(false);
+            if res.status == StatusCode::FOUND {
+                fits += 1;
+                assert!(can, "{len}");
+                assert!(
+                    longest_cookie(&res) <= 4096,
+                    "{len}: {}",
+                    longest_cookie(&res)
+                );
+            } else {
+                refused += 1;
+                assert!(!can, "{len}");
+                assert_eq!(res.status, StatusCode::BAD_REQUEST, "{len}");
+                assert_eq!(longest_cookie(&res), 0, "{len}");
+            }
+        }
+        assert!(fits >= 3 && refused >= 2, "{fits} fit, {refused} refused");
+    }
+
+    /// Card MAIL-1, AUTH-6: `getMe` sends the session and CSRF cookies again with the time that
+    /// the session has now, only to the holder of the session cookie.
+    #[tokio::test]
+    async fn get_me_renews_the_session_cookies() {
+        let (app, oidc, _) = app();
+        let (session, csrf) = sign_in(&app, &oidc, "renew@example.test").await;
+        let cookie = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let me = call(&app, Method::GET, "/v1/me", &[("cookie", &cookie)], None).await;
+        assert_eq!(me.status, StatusCode::OK);
+        assert_eq!(cookie_value(&me, "ruum_session"), session);
+        assert_eq!(cookie_value(&me, "ruum_csrf"), csrf);
+        assert_eq!(me.headers["cache-control"], "no-store");
+        for c in me.headers.get_all("set-cookie") {
+            let c = c.to_str().unwrap();
+            let age: i64 = c
+                .split("Max-Age=")
+                .nth(1)
+                .and_then(|r| r.split(';').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap();
+            let month = super::SESSION_DAYS * 24 * 3600;
+            assert!(age <= month && age > month - 600, "{c}");
+        }
+        let nobody = call(&app, Method::GET, "/v1/me", &[], None).await;
+        assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+        assert!(nobody.headers.get("set-cookie").is_none());
     }
 
     #[tokio::test]
@@ -1906,6 +2061,35 @@ pub(crate) mod tests {
             None,
         )
         .await;
+        // A `state` that the sign-in cookie cannot hold: the client hears it (card MAIL-1,
+        // AUTH-11). A long one that fits goes to a sign-in that works.
+        for (len, fits) in [(1000, true), (4000, false)] {
+            let res = call(
+                &app,
+                Method::GET,
+                &format!(
+                    "/v1/oauth/authorize?response_type=code&client_id={client}\
+                     &redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb\
+                     &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+                     &code_challenge_method=S256&state={}",
+                    "s".repeat(len)
+                ),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::FOUND, "{len}");
+            let loc = res.headers["location"].to_str().unwrap().to_string();
+            if fits {
+                assert!(loc.starts_with("/v1/auth/login?"), "{loc}");
+                let login = call(&app, Method::GET, &loc, &[], None).await;
+                assert_eq!(login.status, StatusCode::FOUND, "{:?}", login.body);
+                assert!(longest_cookie(&login) <= 4096);
+            } else {
+                assert!(loc.starts_with("http://127.0.0.1:9999/cb"), "{loc}");
+                assert!(loc.contains("error=invalid_request"), "{loc}");
+            }
+        }
         assert_eq!(plain.status, StatusCode::FOUND);
         assert!(
             plain.headers["location"]

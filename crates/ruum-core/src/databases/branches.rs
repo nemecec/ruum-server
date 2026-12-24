@@ -255,6 +255,9 @@ pub(super) async fn make_branch(
         .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
         .await?;
     let mut masked_from = None;
+    // What the data of a masked branch was masked with: a class that becomes stricter later
+    // shows against it (card MAIL-1, DATABASES-4).
+    let mut masked_as = None;
     let copy = match data {
         DataCopy::SchemaOnly => {
             // The classes, so the copy drops the defaults of the secret columns (Kimi review of
@@ -296,6 +299,7 @@ pub(super) async fn make_branch(
             )
             .await?;
             masked_from = Some((catalog, plan.columns.clone()));
+            masked_as = Some(super::classes::kept::masked_columns(&plan));
             CopyData::Masked(plan)
         }
     };
@@ -374,6 +378,7 @@ pub(super) async fn make_branch(
                 &super::BranchCreated {
                     by: actor_of(by),
                     constraints_left_out: created.left_out.len(),
+                    masked_as,
                 },
             )
             .await

@@ -1200,6 +1200,9 @@ impl DatabaseService {
             // Classes need manage, as confirmColumnClasses.
             authz::require(&*d.authz, &*d.nodes, ctx, node, Role::Manage).await?;
         }
+        // The migration lock of a restore point, until the grant and its point are written (card
+        // MAIL-1, DATABASES-5).
+        let mut _migrations = None;
         let now = crate::now();
         if a.status_at(now) != ApprovalStatus::Pending {
             return Err(not_pending());
@@ -1255,6 +1258,8 @@ impl DatabaseService {
                                 .with_hint("give the agent the scope edit first"),
                             ));
                         }
+                        // Until the decision is written, as in `create_grant`.
+                        _migrations = Some(self.lock_snapshot_source(ctx.tenant, node).await?);
                         Some(self.restore_point_before_approved_grant(&row).await?)
                     }
                 };

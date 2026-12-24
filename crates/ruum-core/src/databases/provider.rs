@@ -508,6 +508,14 @@ impl Inner {
         // through Q-4 and the engine installs it in the copy.
         let key_node_id = src.key_node_id;
         let key = self.deps.keys.engine_key(tenant, key_node_id).await?;
+        // The source's migration lock from before the engine copy until the rows are written, as
+        // for a branch (DB-2): the copied history names exactly the migrations whose schema is
+        // in the copy (card MAIL-1, DATABASES-5).
+        let _migrations = self
+            .deps
+            .store
+            .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
+            .await?;
         let mut masked_from = None;
         let copy = match data {
             DataCopy::Full => CopyData::Full,
@@ -617,7 +625,12 @@ impl Inner {
                 super::classes::first_rows(&source_rows, Some(&data_classes), &live, crate::now());
             self.deps
                 .store
-                .insert_with_columns(&row, &created.roles, &columns)
+                .insert_copy(
+                    &row,
+                    &created.roles,
+                    &columns,
+                    super::CopiedHistory::Of(source),
+                )
                 .await
         }
         .await;
@@ -1283,6 +1296,22 @@ mod tests {
         let w = world().await;
         let a = ctx(w.team.id, w.alice);
         let src = garden(&w, w.folder, "Source").await;
+        // A migration of the source: its row goes with the copy (card MAIL-1, DATABASES-5).
+        w.s.databases
+            .apply_migration(
+                &a,
+                src,
+                super::super::migrations::ApplyMigration {
+                    name: "0001_notes".into(),
+                    up: "create table notes (body text)".into(),
+                    approval_id: None,
+                    data_classes: None,
+                    dry_run: None,
+                },
+                "",
+            )
+            .await
+            .unwrap();
         let copy =
             w.s.nodes
                 .copy(&a, src, copy_to(w.folder))
@@ -1315,6 +1344,12 @@ mod tests {
         assert_eq!(c_row.key_node_id, s_row.key_node_id);
         assert_eq!(c_row.branch_of, None);
         assert_ne!(c_row.engine_name, s_row.engine_name);
+        let store = w.handles.databases.clone();
+        let applied = store
+            .applied_migration(w.team.id, copy.id, "0001_notes")
+            .await
+            .unwrap();
+        assert!(applied.is_some(), "the copy has the schema and its history");
         // The copy is its own database: a write to the source does not reach it.
         assert_eq!(emails(&w, src).await, vec!["alice@example.com"]);
 

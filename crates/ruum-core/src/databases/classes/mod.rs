@@ -75,6 +75,7 @@
 //! Every change of classes calls `MaskingRules::classes_changed`: a confirmation, and a sync
 //! that added, reset or dropped a column.
 
+pub mod kept;
 pub mod postgres;
 #[cfg(test)]
 mod tests;
@@ -916,6 +917,23 @@ pub trait ColumnStore: Send + Sync {
         self.sync_with(tenant, node, None, live, now).await
     }
 
+    /// Like [`ColumnStore::sync_with`] for a restored database (card MAIL-1, DATABASES-2): runs
+    /// [`plan_with_manifest`] and then gives the columns the `kept` classes ([`kept::apply_kept`]) as
+    /// confirmations of the manifest version `version`, in the same transaction (`restorer`: the
+    /// person who restores). Returns the columns whose class it raised.
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_classes(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
+        live: &[LiveColumn],
+        kept: &[kept::KeptClass],
+        restorer: UserId,
+        version: VersionId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(ColumnRef, DataClass)>>;
+
     /// Every row of the database (live and dropped), sorted by schema, table and column.
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>>;
 
@@ -1009,7 +1027,8 @@ impl MemoryColumnStore {
 
     /// Writes `rows` as the whole set of rows of a database that has none: the rows of a new
     /// branch, copy or restore. Only [`super::MemoryDatabaseStore`] calls it, under its own lock, in
-    /// `insert_branch` and `insert_with_columns`. `409 conflict` when the database has rows, and nothing is written.
+    /// `insert_branch` and `insert_with_columns` (which `insert_copy` uses). `409 conflict` when the
+    /// database has rows, and nothing is written.
     pub(crate) fn put_new(&self, tenant: TenantId, node: NodeId, rows: &[ColumnRow]) -> Result<()> {
         let mut all = self.lock();
         if all.get(&(tenant, node)).is_some_and(|r| !r.is_empty()) {
@@ -1039,6 +1058,26 @@ impl ColumnStore for MemoryColumnStore {
         let p = plan_with_manifest(&existing, manifest, live, now);
         all.insert((tenant, node), p.rows.clone());
         Ok((p.rows, p.outcome))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_classes(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
+        live: &[LiveColumn],
+        kept: &[kept::KeptClass],
+        restorer: UserId,
+        version: VersionId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(ColumnRef, DataClass)>> {
+        let mut all = self.lock();
+        let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
+        let (rows, raised, _) =
+            kept::plan_kept(&existing, manifest, live, kept, restorer, version, now);
+        all.insert((tenant, node), rows);
+        Ok(raised)
     }
 
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>> {
@@ -1344,6 +1383,10 @@ impl ColumnSync {
     /// the lens with this sync already).
     pub async fn finish(&self) -> Result<()> {
         if self.changed.swap(false, Ordering::SeqCst) {
+            // First: an error of the lens must not keep the roles.
+            self.service
+                .end_outdated_roles(self.tenant, self.node)
+                .await;
             self.service
                 .deps
                 .masking
@@ -1445,13 +1488,23 @@ impl DatabaseService {
             .get(row.engine)
             .cloned()
             .ok_or_else(|| super::engine_not_available(row.engine))?;
+        // A restore, a migration or a publish holds this lock. Without it, a catalog that was read
+        // before a restore could be written after it, and would clear the classes that the restore
+        // kept (card MAIL-1, DATABASES-2). A busy database is synced by what runs on it, or later.
+        let lock = self
+            .deps
+            .store
+            .lock_migrations(tenant, node, super::migrations::SWEEP_LOCK_WAIT)
+            .await?;
         let catalog = engine.catalog(&row.database_ref()).await.map_err(|e| {
             tracing::warn!(%tenant, %node, error = %e, "could not read the catalog");
             Error::Internal("could not read the catalog of the database".into())
         })?;
         let schema = user_schema(engine.kind());
         let (_, outcome) = self.sync_catalog(tenant, node, schema, &catalog).await?;
+        drop(lock);
         if outcome.classes_changed() {
+            self.end_outdated_roles(tenant, node).await;
             self.deps.masking.classes_changed(tenant, node).await?;
         }
         Ok(outcome)
@@ -1469,6 +1522,17 @@ impl DatabaseService {
                     error = %crate::providers::store::error_text(&e),
                     "the catalog sync of a database failed"
                 ),
+            }
+            // A class that became stricter reaches the masked branches of the database, also
+            // when the change came by the manifest or a try right after it failed (card MAIL-1,
+            // DATABASES-4).
+            if let Err(e) = self.raise_branches(tenant, node).await {
+                tracing::warn!(
+                    %tenant,
+                    %node,
+                    error = %crate::providers::store::error_text(&e),
+                    "the branches of a database could not be read"
+                );
             }
         }
         Ok(n)
@@ -1803,7 +1867,20 @@ impl DatabaseService {
             .await?
             .ok_or_else(|| Error::Internal("a confirmation wrote no manifest".into()))?;
         let (_, change) = d.columns.confirm(ctx, id, &columns, written.value).await?;
+        // Before the lens: a lens that cannot be rebuilt answers an error here, and the class is
+        // stored already.
+        self.end_outdated_roles(ctx.tenant, id).await;
         d.masking.classes_changed(ctx.tenant, id).await?;
+        // The confirmation is stored: a branch that cannot follow now follows with the scheduled
+        // sync (card MAIL-1, DATABASES-4).
+        if let Err(e) = self.raise_branches(ctx.tenant, id).await {
+            tracing::warn!(
+                tenant = %ctx.tenant,
+                node = %id,
+                error = %crate::providers::store::error_text(&e),
+                "the branches of a database could not be read"
+            );
+        }
         let node = d.nodes.get(ctx, id).await?;
         let db = self.view(ctx, node).await?;
         Ok(Written { value: db, change })

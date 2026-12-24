@@ -581,6 +581,16 @@ impl AppService {
                 .await
                 .map_err(|e| {
                     tracing::warn!(target: "ruum::apps", error = %e, "the binding environment of a node22 start");
+                    let e = e.to_api();
+                    // The author of the preview hears why, and that a new deployment helps (an
+                    // outdated masked branch, card MAIL-1).
+                    if e.hint.as_deref() == Some("database_branch_not_ready") {
+                        return StageError {
+                            code: e.code,
+                            hint: e.hint,
+                            ..StageError::new("start", "bindings_failed", e.message)
+                        };
+                    }
                     StageError::new(
                         "start",
                         "bindings_failed",

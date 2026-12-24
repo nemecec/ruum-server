@@ -2,6 +2,7 @@
 //! by `tenant_id` and runs in a transaction of the tenant (row-level security), except the scan
 //! of the scheduled sync, which runs as the system (`ruum.system = on`) and reads only IDs.
 
+use super::kept::{KeptClass, plan_kept};
 use super::{
     ColumnRow, ColumnStore, Confirmation, Confirmed, LiveColumn, Suggestion, SyncOutcome,
     UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class, plan_with_manifest,
@@ -122,7 +123,8 @@ fn row_from(r: &sqlx::postgres::PgRow) -> Result<ColumnRow> {
     })
 }
 
-async fn read_rows(
+/// Every row of a database, in the caller's transaction.
+pub(crate) async fn read_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     node: NodeId,
@@ -189,6 +191,26 @@ pub(crate) async fn insert_row(
     Ok(())
 }
 
+/// Writes the whole set of rows of a database again: a renamed column, a column of a name that
+/// comes back and a dropped row all change their primary key or take one over, so deleting first
+/// never collides (decision 0004-35).
+async fn replace_rows(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+    rows: &[ColumnRow],
+) -> Result<()> {
+    sqlx::query("delete from database_columns where tenant_id = $1 and node_id = $2")
+        .bind(tenant)
+        .bind(node)
+        .execute(&mut *conn)
+        .await?;
+    for r in rows {
+        insert_row(conn, tenant, node, r).await?;
+    }
+    Ok(())
+}
+
 /// Locks the `databases` row of the node (`404` without one), so the writes of one database's
 /// columns never interleave.
 async fn lock_database(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -> Result<()> {
@@ -216,20 +238,33 @@ impl ColumnStore for PgColumnStore {
         let existing = read_rows(&mut tx, tenant, node).await?;
         let p = plan_with_manifest(&existing, manifest, live, now);
         if p.outcome.rows_changed {
-            // The whole set of the database is written again: a renamed column, a column of a
-            // name that comes back and a dropped row all change their primary key or take one
-            // over, so deleting first never collides (decision 0004-35).
-            sqlx::query("delete from database_columns where tenant_id = $1 and node_id = $2")
-                .bind(tenant)
-                .bind(node)
-                .execute(&mut *tx)
-                .await?;
-            for r in &p.rows {
-                insert_row(&mut tx, tenant, node, r).await?;
-            }
+            replace_rows(&mut tx, tenant, node, &p.rows).await?;
         }
         tx.commit().await?;
         Ok((p.rows, p.outcome))
+    }
+
+    async fn keep_classes(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
+        live: &[LiveColumn],
+        kept: &[KeptClass],
+        restorer: UserId,
+        version: VersionId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(ColumnRef, DataClass)>> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        lock_database(&mut tx, tenant, node).await?;
+        let existing = read_rows(&mut tx, tenant, node).await?;
+        let (rows, raised, changed) =
+            plan_kept(&existing, manifest, live, kept, restorer, version, now);
+        if changed {
+            replace_rows(&mut tx, tenant, node, &rows).await?;
+        }
+        tx.commit().await?;
+        Ok(raised)
     }
 
     async fn list(&self, tenant: TenantId, node: NodeId) -> Result<Vec<ColumnRow>> {

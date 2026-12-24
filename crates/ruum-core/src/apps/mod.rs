@@ -868,7 +868,10 @@ impl AppService {
     }
 
     /// Turns on the database bindings (card B-1d; [`install_database_bindings`]).
+    /// The database area gets the app roles too: a class that becomes stricter ends the roles on the
+    /// masked branches that it makes outdated (card MAIL-1).
     pub fn set_database_bindings(&self, db: Arc<bindings::database::DatabaseBindings>) {
+        db.databases.set_app_roles(db.roles.clone());
         *self.db_bindings.write().unwrap_or_else(|e| e.into_inner()) = Some(db);
     }
 

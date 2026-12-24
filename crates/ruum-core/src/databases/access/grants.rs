@@ -664,7 +664,9 @@ impl GrantStore for MemoryGrantStore {
         {
             let mut st = self.lock();
             if let Some(p) = point {
+                let id = p.id;
                 self.databases.lock().restore_points.push(p);
+                self.databases.keep_point_facts(ctx.tenant, new.node, id);
             }
             st.grants.push(g.clone());
         }
@@ -1044,6 +1046,8 @@ impl GrantStore for PgGrantStore {
                 .bind(ctx.actor.on_behalf_of.map(|u| u.0))
                 .execute(&mut *tx)
                 .await?;
+                crate::databases::backups::pg_keep_point_facts(&mut tx, ctx.tenant, new.node, id)
+                    .await?;
                 Some(id)
             }
             None => None,
@@ -1456,6 +1460,9 @@ impl DatabaseService {
         // foreign key), so a database that is still provisioning, or whose create failed, gets
         // the same `409` on both backends instead of a `500` on Postgres (review A-1 R-3).
         self.ready_database(ctx.tenant, node).await?;
+        // Held until the grant and its restore point are written: a migration in between would be
+        // in the facts of the point, but not in its snapshot (card MAIL-1, DATABASES-5).
+        let mut _migrations = None;
         let restore_point = match req.kind {
             GrantKind::ReadPersonal => None,
             GrantKind::WriteLive => {
@@ -1469,6 +1476,7 @@ impl DatabaseService {
                         .with_hint("give the agent the scope edit first"),
                     ));
                 }
+                _migrations = Some(self.lock_snapshot_source(ctx.tenant, node).await?);
                 Some(self.restore_point_before_grant(ctx.tenant, node).await?)
             }
         };

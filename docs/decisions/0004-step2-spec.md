@@ -156,6 +156,13 @@ item 1 (no `anon`), cards I-1, E-2, Q-2, D-3, T-2 pseudonym cases; `DataCopy`, `
 `schema.zed` (`draft_branch` comment, a `full` branch case in `schema.test.yaml`), manifest
 `data_classes` text, cards K-1, D-2, D-3, A-2, T-2 write and rename cases.
 
+*Provisional addition (card MAIL-1, 2026-12-22):* the reset holds for a change of the schema, where
+the author or the approval gives the new class in the same step. A **restore** has no such step, so
+there the classes follow the data: a restore point keeps the confirmed classes, and after a restore
+each column has the stricter of its class then and its class now. A class that becomes stricter on a
+database also reaches its masked branches, and the previews of apps stop using a branch whose data
+is older than the class.
+
 ## 6. Step 1 operations on typed nodes
 
 **Decision.** `putContent` and `createUpload` with a `new_version` target on a typed node fail

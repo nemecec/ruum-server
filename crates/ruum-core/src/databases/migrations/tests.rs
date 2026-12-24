@@ -611,7 +611,9 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
         }
     };
     assert!(approvals_of(node).await.is_empty(), "403 made an approval");
-    // The dry run on live: 403 at once, also while the migration lock is held.
+    // The dry run on live: 403 at once, also while the migration lock is held. The grant comes
+    // first: it takes a restore point, which waits for the lock (card MAIL-1).
+    give_write_live(&w, node, &agent).await;
     let held = db
         .deps()
         .store
@@ -620,7 +622,6 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
         .unwrap();
     let mut dry = r.clone();
     dry.dry_run = Some(true);
-    give_write_live(&w, node, &agent).await;
     let refused = tokio::time::timeout(
         Duration::from_secs(2),
         db.apply_migration(&ac, node, dry, ""),
@@ -2233,4 +2234,150 @@ fn only_a_sure_rollback_of_up_is_clean() {
     assert!(!rolled_back_by_engine(&E::NotReady));
     assert!(!rolled_back_by_engine(&E::Internal("commit".into())));
     assert!(!rolled_back_by_engine(&E::TransactionEnded));
+}
+
+/// Card MAIL-1, DATABASES-2, on the Postgres engine: secret columns that a migration renamed,
+/// retyped or dropped after the restore point, and a partition of a secret column, stay hidden
+/// from a person with `view` after a restore into a new node and in place.
+#[tokio::test]
+async fn a_restore_on_the_postgres_engine_keeps_secret_columns_hidden() {
+    use crate::databases::backups::{CreatePoint, RestoreRequest, Target};
+    let Some((w, _engine)) = pg_world().await else {
+        return;
+    };
+    let node = pg_database(&w, "pg restore classes").await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let secret = DataClass::Secret;
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            with_classes(
+                req(
+                    "0001_users",
+                    "create table users (id integer, renamed text, retyped text, dropped text);\n\
+                     create table logs (id integer, token text) partition by range (id);\n\
+                     create table logs_1 partition of logs for values from (0) to (100)",
+                ),
+                &[
+                    ("public.users.renamed", secret),
+                    ("public.users.retyped", secret),
+                    ("public.users.dropped", secret),
+                    ("public.logs.token", secret),
+                ],
+            ),
+            "",
+        )
+        .await
+        .unwrap());
+    for sql in [
+        "insert into users values (1, 'hush', 'hush', 'hush')",
+        "insert into logs values (1, 'hush')",
+    ] {
+        pg_run(&w, node, RoleKind::Owner, sql).await;
+    }
+    let point = db
+        .create_restore_point(
+            &a,
+            node,
+            CreatePoint {
+                label: "Before".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            req(
+                "0002_change",
+                "alter table users rename column renamed to other;\n\
+                 alter table users alter column retyped type varchar(80);\n\
+                 alter table users drop column dropped",
+            ),
+            "",
+        )
+        .await
+        .unwrap());
+    let restore = async |target: Target| {
+        let made = db
+            .restore_database(
+                &a,
+                node,
+                RestoreRequest {
+                    at: None,
+                    restore_point_id: Some(point),
+                    target,
+                    name: Some(format!("Restored {}", Uuid::now_v7().simple())),
+                },
+                "",
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+        for _ in 0..600 {
+            if state(&w, made).await == ProviderState::Ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(state(&w, made).await, ProviderState::Ready);
+        made
+    };
+    let copy = restore(Target::NewNode).await;
+    assert_eq!(restore(Target::InPlace).await, node);
+    for id in [copy, node] {
+        for sql in [
+            "select renamed, retyped, dropped from users",
+            "select token from logs",
+            "select token from logs_1",
+        ] {
+            let real = pg_run(&w, id, RoleKind::Owner, sql).await;
+            assert_eq!(real.len(), 1, "{sql}");
+            assert!(real[0].iter().all(|c| *c == Cell::Text("hush".into())));
+            let seen = pg_run(&w, id, RoleKind::Read, sql).await;
+            assert_eq!(seen.len(), 1, "{sql}");
+            assert!(
+                seen[0].iter().all(|c| *c != Cell::Text("hush".into())),
+                "{sql}: {seen:?}"
+            );
+        }
+    }
+    pg_drop(&w, &[copy, node]).await;
+}
+
+/// Card MAIL-1, DATABASES-5: a write grant takes its restore point under the migration lock, so
+/// the point never names a migration that its snapshot does not have.
+#[tokio::test]
+async fn a_write_grant_waits_for_a_running_migration() {
+    let w = world().await;
+    let node = database(&w, "Busy", sqlite()).await;
+    let agent = agent_of(&w, w.alice, Role::Edit).await;
+    let db = &w.s.databases;
+    let lock = db
+        .deps()
+        .store
+        .lock_migrations(w.team.id, node, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let c = ctx(w.team.id, w.alice);
+    let request = || CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: agent.id,
+        duration_minutes: 60,
+        reason: None,
+    };
+    let waits = db.create_grant(&c, &*w.s.agents, node, request());
+    let waited = tokio::time::timeout(Duration::from_millis(300), waits).await;
+    assert!(waited.is_err(), "the grant waits for the migration");
+    drop(lock);
+    db.create_grant(&c, &*w.s.agents, node, request())
+        .await
+        .unwrap();
 }

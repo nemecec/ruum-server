@@ -19,6 +19,13 @@
 //! engine role is made on the branch (`view` -> `app_read`, `edit` -> `app_write`). A preview
 //! never gets a role on the live database.
 //!
+//! A branch holds the values as the classes of the live database allowed them when it was made.
+//! When a class there becomes stricter later (card MAIL-1, DATABASES-4), the branch is outdated: a
+//! new preview gets a new branch, the roles of the old previews end at once
+//! (`DatabaseService::end_outdated_roles`; the repair pass ends what that missed), and
+//! they get no credential any more. An app reads the tables of its branch itself, so the lens of
+//! the branch is not enough. The branch goes to the trash with its previews, as before.
+//!
 //! # Live
 //!
 //! A publish runs the deployer check with the publisher on the live database (the source of
@@ -248,6 +255,16 @@ impl DatabaseBindings {
     /// The `databases` row of a node of the tenant.
     pub(crate) async fn row(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
         self.databases.deps().store.get(tenant, node).await
+    }
+
+    /// Whether an app may read the masked branch `row`: no class of its source became stricter
+    /// since it was made. With `known`, a branch whose masking nobody knows does not count as
+    /// current either.
+    async fn is_current(&self, tenant: TenantId, row: &DatabaseRow, known: bool) -> Result<bool> {
+        Ok(match self.databases.outdated_columns(tenant, row).await? {
+            Some(columns) => columns.is_empty(),
+            None => !known,
+        })
     }
 
     /// The refusals of a database target after the deployer check (card B-1d): no row (not a
@@ -516,13 +533,17 @@ impl DatabaseBindings {
         tenant: TenantId,
         target: NodeId,
     ) -> Result<usize> {
-        match self.row(tenant, target).await? {
-            Some(r) if r.engine != EngineKind::Sqlite => {}
+        let current = match self.row(tenant, target).await? {
+            Some(r) if r.engine != EngineKind::Sqlite => self.is_current(tenant, &r, false).await?,
             _ => return Ok(0),
-        }
+        };
         // The role rows first, then the binding rows.
         let have = self.roles.rows_of_node(tenant, target).await?;
-        let active = Self::active_on(store, tenant, target).await?;
+        let mut active = Self::active_on(store, tenant, target).await?;
+        if !current {
+            // An outdated branch serves no app: every role on it goes (card MAIL-1).
+            active.clear();
+        }
         #[cfg(test)]
         Pause::hold(&self.pause_after_rows).await;
         let want: BTreeMap<Uuid, &BindingRow> = active
@@ -555,10 +576,17 @@ impl DatabaseBindings {
         // re-check, finding 1). So the role rows and then the binding rows once more: a role
         // row whose binding has no active row goes.
         let have = self.roles.rows_of_node(tenant, target).await?;
+        // Read again after the last role was made: a class that became stricter during this
+        // repair ended the roles that it found, not those made here after it.
+        let current = match self.row(tenant, target).await? {
+            Some(r) => self.is_current(tenant, &r, false).await?,
+            None => false,
+        };
         let active: BTreeSet<Uuid> = Self::active_on(store, tenant, target)
             .await?
             .into_iter()
-            .filter(|b| b.kind != BindingKind::Api && b.role.is_some())
+            // An outdated branch serves no app, also not one whose role came in between.
+            .filter(|b| current && b.kind != BindingKind::Api && b.role.is_some())
             .map(|b| b.id)
             .collect();
         let late: BTreeSet<Uuid> = have
@@ -601,6 +629,21 @@ pub fn branch_not_ready() -> Error {
         ApiError::new(
             ErrorCode::Conflict,
             "the masked branch of the bound database is not ready; deploy again",
+        )
+        .with_hint("database_branch_not_ready"),
+    )
+}
+
+/// `409 conflict`, hint `database_branch_not_ready`: the masked branch of a preview holds values
+/// that the classes of the bound database do not allow any more (card MAIL-1, DATABASES-4). The
+/// message tells the author of the preview what happened and what to do.
+pub fn branch_outdated() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "a column of the bound database got a stricter class (personal or secret) after the \
+             masked copy of this preview was made, so the preview may not read that copy any more; \
+             deploy the preview again to get a new masked copy",
         )
         .with_hint("database_branch_not_ready"),
     )
@@ -675,6 +718,7 @@ impl AppService {
                         && row.branch_of == Some(r.target)
                         && row.branch_data == Some(DataCopy::Masked)
                         && self.deployer_role(ctx, b.target_node_id).await? >= Some(Role::Edit)
+                        && db.is_current(ctx.tenant, &row, true).await?
                     {
                         reuse = Some(b.target_node_id);
                         break;
@@ -750,14 +794,25 @@ impl AppService {
             }
         };
         db.wait_ready(ctx, row.target_node_id).await?;
-        // Fail closed: the target is a masked branch of the bound database, nothing else.
+        // Fail closed: the target is a masked branch of the bound database, nothing else, and it
+        // was masked with the classes of now (card MAIL-1, DATABASES-4).
         match db.row(ctx.tenant, row.target_node_id).await? {
             Some(b) if b.branch_of == Some(r.target) && b.branch_data == Some(DataCopy::Masked) => {
+                if !db.is_current(ctx.tenant, &b, true).await? {
+                    return Err(branch_outdated());
+                }
             }
             _ => return Err(branch_not_ready()),
         }
         db.ensure_role(&*d.store, &row).await?;
-        Ok(row)
+        // A class that became stricter since the check above ended the roles of then, not this one.
+        match db.row(ctx.tenant, row.target_node_id).await? {
+            Some(b) if db.is_current(ctx.tenant, &b, true).await? => Ok(row),
+            _ => {
+                db.roles.revoke_binding(ctx.tenant, row.id).await?;
+                Err(branch_outdated())
+            }
+        }
     }
 
     /// The live targets of a preview's database rows: the source of each branch (the live
@@ -884,6 +939,12 @@ impl AppService {
             let role = b
                 .role
                 .ok_or_else(|| Error::Internal("a database binding without a role".into()))?;
+            if b.kind == BindingKind::DatabaseBranch
+                && let Some(row) = db.row(tenant, b.target_node_id).await?
+                && !db.is_current(tenant, &row, false).await?
+            {
+                return Err(branch_outdated());
+            }
             let creds = db
                 .roles
                 .issue_credentials_for(

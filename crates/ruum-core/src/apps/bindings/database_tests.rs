@@ -26,6 +26,7 @@ const INDEX: &[u8] = b"<!doctype html><title>x</title>";
 
 struct World {
     s: Services,
+    databases: Arc<crate::databases::MemoryDatabaseStore>,
     journal: Arc<MemoryJournal>,
     team: Tenant,
     /// The team's owner (`manage` on the team tree).
@@ -126,6 +127,7 @@ async fn world() -> World {
     enable(&s, store.clone());
     World {
         s,
+        databases: handles.databases,
         journal: handles.journal,
         team,
         alice: alice.id,
@@ -137,6 +139,26 @@ async fn world() -> World {
 }
 
 impl World {
+    /// A person makes the class of `customers.note` of `live` stricter: `personal`.
+    async fn note_is_personal(&self, live: NodeId) {
+        self.s
+            .databases
+            .update_manifest(
+                &self.a(),
+                live,
+                crate::databases::UpdateManifest {
+                    manifest: json!({
+                        "engine": "postgres", "version": "17", "plan": "shared-small",
+                        "data_classes": { "public.customers.note": "personal" },
+                    }),
+                    label: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     fn a(&self) -> Context {
         ctx(self.team.id, self.alice)
     }
@@ -549,6 +571,201 @@ async fn a_preview_gets_a_masked_branch_and_a_role_there() {
     assert_eq!(roles.len(), 1);
     assert_eq!(roles[0].kind, RoleKind::AppRead);
     assert_eq!(role_kind(Role::View), RoleKind::AppRead);
+}
+
+/// Card MAIL-1, DATABASES-4: when a class of the live database becomes stricter, the branch that a
+/// preview uses holds values that are too clear. The next preview of the draft gets a new branch;
+/// the old preview loses its role with the repair and gets no credential.
+#[tokio::test]
+async fn an_outdated_branch_serves_no_preview() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let yaml = bound("shop", live, "edit");
+    let first = w.ready(&w.a(), app, &yaml, Some("feature")).await;
+    let branch = w.active_of(first).await[0].target_node_id;
+    // The data of the branch was masked while `note` was normal.
+    w.databases
+        .set_masked_as(w.team.id, branch, vec![note_was_normal()]);
+    let repair = async || {
+        w.s.apps
+            .repair_bindings(w.team.id, None, REPAIR_TARGETS_PER_TENANT)
+            .await
+            .unwrap();
+        w.engine_roles(branch).await.len()
+    };
+    assert_eq!(
+        repair().await,
+        1,
+        "control: a current branch keeps its role"
+    );
+    // A person sees that the notes are personal.
+    w.note_is_personal(live).await;
+    w.ready_db(live).await;
+    assert_eq!(
+        w.engine_roles(branch).await.len(),
+        0,
+        "no app reads the outdated branch, before any repair"
+    );
+    assert_eq!(repair().await, 0, "the repair does not make the role again");
+    let e =
+        w.s.apps
+            .binding_env_for_start(w.team.id, app, first)
+            .await
+            .unwrap_err();
+    let e = e.to_api();
+    assert_eq!(e.hint.as_deref(), Some("database_branch_not_ready"));
+    assert!(e.message.contains("stricter class"), "{}", e.message);
+    let second = w.ready(&w.a(), app, &yaml, Some("feature")).await;
+    let fresh = w.active_of(second).await[0].target_node_id;
+    assert_ne!(fresh, branch, "the outdated branch is not reused");
+    assert_eq!(w.engine_roles(fresh).await.len(), 1);
+    // The change could not end the role (here: nothing told this branch): the repair does.
+    w.databases
+        .set_masked_as(w.team.id, fresh, vec![note_was_normal()]);
+    assert_eq!(w.engine_roles(fresh).await.len(), 1, "control");
+    repair().await;
+    assert_eq!(w.engine_roles(fresh).await.len(), 0);
+}
+
+/// `customers.note` as a branch has it that was masked while the column was normal.
+fn note_was_normal() -> crate::databases::classes::kept::MaskedColumn {
+    crate::databases::classes::kept::MaskedColumn {
+        schema: "public".into(),
+        table: "customers".into(),
+        column: "note".into(),
+        rel_oid: None,
+        attnum: None,
+        class: ruum_dbengine::DataClass::Normal,
+    }
+}
+
+/// Kimi re-check of MAIL-1: the lens of the live database cannot be rebuilt after a class became
+/// stricter. The caller gets the error, and the preview's role on the outdated branch is gone.
+#[tokio::test]
+async fn a_failed_lens_does_not_keep_the_role_on_an_outdated_branch() {
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest, LiveColumn};
+    use crate::databases::{DatabaseDeps, DatabaseService};
+    use ruum_dbengine::{ColumnRef, DataClass};
+    struct BrokenLens;
+    #[async_trait::async_trait]
+    impl crate::privacy::MaskingRules for BrokenLens {
+        async fn classes_changed(&self, _: TenantId, _: NodeId) -> crate::Result<()> {
+            Err(Error::Internal("test: no lens".into()))
+        }
+    }
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let dep = w
+        .ready(&w.a(), app, &bound("shop", live, "edit"), None)
+        .await;
+    let branch = w.active_of(dep).await[0].target_node_id;
+    w.databases
+        .set_masked_as(w.team.id, branch, vec![note_was_normal()]);
+    // The memory engine has no schema `public`: the column is written to the store, and this
+    // service has no engine, so its catalog sync leaves the column there.
+    let deps = w.s.databases.deps().clone();
+    let note = LiveColumn {
+        column: ColumnRef {
+            schema: "public".into(),
+            table: "customers".into(),
+            column: "note".into(),
+        },
+        data_type: "text".into(),
+        identity: None,
+        parents: Vec::new(),
+    };
+    deps.columns
+        .sync_with(w.team.id, live, None, &[note], crate::now())
+        .await
+        .unwrap();
+    let broken = DatabaseService::new(DatabaseDeps {
+        masking: Arc::new(BrokenLens),
+        engines: Default::default(),
+        ..deps
+    });
+    broken.set_app_roles(w.db().roles.clone());
+    assert_eq!(w.engine_roles(branch).await.len(), 1, "control");
+    let columns = vec![ConfirmItem {
+        schema: "public".into(),
+        table: "customers".into(),
+        column: "note".into(),
+        class: DataClass::Secret,
+    }];
+    let e = broken
+        .confirm_columns(&w.a(), "https://x", live, ConfirmRequest { columns }, None)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no lens"), "{e}");
+    assert!(w.engine_roles(branch).await.is_empty());
+}
+
+/// Kimi review of MAIL-1, finding 2: a class that becomes stricter while a preview gets its role,
+/// after the check of the branch. The change finds no role to end; the preview ends its own.
+#[tokio::test]
+async fn a_preview_during_a_stricter_class_gets_no_role() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let yaml = bound("shop", live, "edit");
+    let first = w.ready(&w.a(), app, &yaml, Some("feature")).await;
+    let row = w.active_of(first).await.remove(0);
+    let branch = row.target_node_id;
+    w.databases
+        .set_masked_as(w.team.id, branch, vec![note_was_normal()]);
+    let db = w.db();
+    db.roles.revoke_binding(w.team.id, row.id).await.unwrap();
+    // The next role waits before it is made (at most 2 s).
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    *db.roles.after_count.lock().unwrap() = Some(gate.clone());
+    let second = w.deploy(&w.a(), app, &yaml, Some("feature")).await.unwrap();
+    for _ in 0..200 {
+        if !w.active_of(second.id).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.note_is_personal(live).await;
+    *db.roles.after_count.lock().unwrap() = None;
+    let _ = tokio::time::timeout(Duration::from_secs(2), gate.wait()).await;
+    let d = w.settled(&w.a(), app, second.id).await;
+    assert_eq!(d.state, DeploymentState::Failed, "{:?}", d.stages);
+    let stage = d.stages.iter().find(|s| s["name"] == "bindings").unwrap();
+    assert_eq!(
+        stage["error"]["hint"], "database_branch_not_ready",
+        "{stage}"
+    );
+    assert!(w.engine_roles(branch).await.is_empty());
+}
+
+/// Kimi review of MAIL-1, finding 2: a class that becomes stricter while the repair runs, after the
+/// repair saw the branch as current. The role that the repair makes then goes again.
+#[tokio::test]
+async fn a_repair_during_a_stricter_class_leaves_no_role() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    let dep = w
+        .ready(&w.a(), app, &bound("shop", live, "edit"), None)
+        .await;
+    let row = w.active_of(dep).await.remove(0);
+    let branch = row.target_node_id;
+    w.databases
+        .set_masked_as(w.team.id, branch, vec![note_was_normal()]);
+    let db = w.db();
+    // The role is lost, so the repair makes it.
+    db.roles.revoke_binding(w.team.id, row.id).await.unwrap();
+    let read = Pause::arm(&db.pause_after_rows);
+    let store = w.s.apps.store().clone();
+    let (repaired, ()) = tokio::join!(db.repair_target(&*store, w.team.id, branch), async {
+        read.reached.notified().await;
+        w.note_is_personal(live).await;
+        read.go.notify_one();
+    });
+    assert!(repaired.unwrap() >= 2, "one role was made and ended");
+    assert!(w.engine_roles(branch).await.is_empty());
 }
 
 /// Provisional B1D-D1: the branch is made with the deployer's right. A view-only deployer
