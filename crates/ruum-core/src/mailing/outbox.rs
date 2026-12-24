@@ -32,7 +32,10 @@
 //! [`KEEP_DAYS`] days, the token rows of invitations that ended [`KEEP_DAYS`] days ago (the
 //! invitation row keeps its state), and rate counter windows older than a day.
 
-use super::{IdentityLinkedFields, InvitationFields, IssueRevealFields, ShareFields};
+use super::{
+    IdentityEmailChangedFields, IdentityLinkedFields, InvitationFields, IssueRevealFields,
+    ShareFields,
+};
 use crate::error::{Error, Result};
 use crate::identity::secret;
 use crate::ids::TenantId;
@@ -80,6 +83,9 @@ pub enum Queued {
     IdentityLinked {
         fields: IdentityLinkedFields,
     },
+    IdentityEmailChanged {
+        fields: IdentityEmailChangedFields,
+    },
 }
 
 /// Writes a mail row in the caller's transaction (which has set `ruum.tenant_id`). `sender` is
@@ -103,6 +109,9 @@ pub async fn queue(
             fields,
         } => ("issue_reveal", Some(*issue_node_id), None, json(fields)?),
         Queued::IdentityLinked { fields } => ("identity_linked", None, None, json(fields)?),
+        Queued::IdentityEmailChanged { fields } => {
+            ("identity_email_changed", None, None, json(fields)?)
+        }
     };
     sqlx::query(
         "insert into mail_outbox (tenant_id, id, kind, to_email, node_id, invitation_id, \
@@ -209,7 +218,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         // deleted, so it does not wait for ever (review of X-2, note N2).
         if !matches!(
             kind.as_str(),
-            "share" | "invitation" | "issue_reveal" | "identity_linked"
+            "share" | "invitation" | "issue_reveal" | "identity_linked" | "identity_email_changed"
         ) {
             set_aside(
                 &mut tx,
@@ -226,7 +235,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
             ("share", Some(n), _) => share_alive(&mut tx, tenant, n, &to).await?,
             ("invitation", _, Some(i)) => invitation_pending(&mut tx, i).await?,
             ("issue_reveal", Some(n), _) => issue_reveal_alive(&mut tx, tenant, n, &to).await?,
-            ("identity_linked", _, _) => match sender {
+            ("identity_linked" | "identity_email_changed", _, _) => match sender {
                 Some(user) => account_alive(&mut tx, user).await?,
                 None => false,
             },
@@ -257,6 +266,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
             Content::Share(n, fields) => fields.render(&to, public_url, tenant, n),
             Content::IssueReveal(fields) => fields.render(&to),
             Content::IdentityLinked(fields) => fields.render(&to, public_url),
+            Content::IdentityEmailChanged(fields) => fields.render(&to, public_url),
             Content::Invitation(i, fields) => {
                 let token = secret::random_secret(INVITATION_PREFIX);
                 sqlx::query(
@@ -323,6 +333,7 @@ enum Content {
     Invitation(Uuid, InvitationFields),
     IssueReveal(IssueRevealFields),
     IdentityLinked(IdentityLinkedFields),
+    IdentityEmailChanged(IdentityEmailChangedFields),
 }
 
 impl Content {
@@ -347,6 +358,9 @@ impl Content {
             ("identity_linked", _, _) => serde_json::from_value(payload)
                 .ok()
                 .map(Content::IdentityLinked),
+            ("identity_email_changed", _, _) => serde_json::from_value(payload)
+                .ok()
+                .map(Content::IdentityEmailChanged),
             _ => None,
         }
     }

@@ -392,6 +392,10 @@ impl BackupStore for MemoryDatabaseStore {
             .any(|p| (p.tenant_id, p.node_id, p.id) == (tenant, node, id))
         {
             inner.dropped_points.insert(id);
+            // The kept classes go with the snapshot, as in Postgres.
+            if let Some(f) = inner.point_facts.get_mut(&id) {
+                f.classes = None;
+            }
         }
         Ok(())
     }

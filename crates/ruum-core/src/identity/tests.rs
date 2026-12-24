@@ -872,6 +872,14 @@ async fn a_linked_identity_is_audited_and_noticed(a: Area) {
         1,
         "one entry for one change"
     );
+    // One notice to the address of until now, which can be another person's: it does not name the
+    // new one.
+    a.deliver().await;
+    let told = a.mailer.sent();
+    assert_eq!(told.len(), 1, "one notice for one change");
+    assert_eq!(told[0].to, old);
+    assert!(told[0].subject.contains("changed"), "{}", told[0].subject);
+    assert!(!told[0].body.contains(&new) && !told[0].html.as_ref().unwrap().contains(&new));
     assert!(
         a.identity
             .find_verified_email(&new)
@@ -892,7 +900,8 @@ async fn a_linked_identity_is_audited_and_noticed(a: Area) {
             .any(|i| entries[0].target_id == Some(i.id.to_string()) && i.email == Some(old.clone()))
     );
     a.deliver().await;
-    let mut to: Vec<String> = a.mailer.sent().into_iter().map(|m| m.to).collect();
+    let sent = a.mailer.sent().into_iter().skip(1);
+    let mut to: Vec<String> = sent.map(|m| m.to).collect();
     to.sort();
     assert_eq!(to, vec![new, old], "both addresses hear of it");
 }
@@ -924,6 +933,76 @@ fn aged(s: &mut Session, days: i64) {
     s.expires_at = now + time::Duration::days(20);
 }
 
+/// The Postgres text of the rule and [`SESSION_MAX_DAYS`] name the same last day.
+#[test]
+fn the_postgres_rule_has_the_same_last_day() {
+    let days = format!("interval '{SESSION_MAX_DAYS} days'");
+    assert!(postgres::SESSION_LIVES.contains(&days));
+}
+
+/// An app that `user` signed in to with the platform session `ps`.
+struct SignedInApp {
+    user: UserId,
+    ps: Uuid,
+    binding: app_sign_in::AppBinding,
+    secret: String,
+    pending: String,
+}
+
+impl SignedInApp {
+    async fn new(store: &dyn IdentityStore, u: &User, ps: Uuid) -> Self {
+        let binding = app_sign_in::AppBinding::live(u.home_tenant_id, crate::ids::NodeId::new());
+        let code = || app_sign_in::NewAppCode {
+            binding,
+            user: u.id,
+            platform_session: ps,
+            state: "state".into(),
+        };
+        let first = store.create_app_code(code()).await.unwrap();
+        let redeemed = store.redeem_app_code(&binding, &first, "state").await;
+        let (_, secret) = redeemed.unwrap().unwrap();
+        let pending = store.create_app_code(code()).await.unwrap();
+        Self {
+            user: u.id,
+            ps,
+            binding,
+            secret,
+            pending,
+        }
+    }
+
+    /// Kimi review of MAIL-1, finding 1: whether each read that depends on the platform session
+    /// still takes it: the app session, the sign-in identity, the list, a new code and (last,
+    /// because it spends the code) an open code.
+    async fn alive(&self, store: &dyn IdentityStore) -> [bool; 5] {
+        let app = store
+            .app_session(self.binding.tenant_id, &self.secret)
+            .await
+            .unwrap();
+        let identity = store.session_identity(self.ps).await.unwrap();
+        let listed = store.sessions_of(self.user).await.unwrap();
+        let code = store
+            .create_app_code(app_sign_in::NewAppCode {
+                binding: self.binding,
+                user: self.user,
+                platform_session: self.ps,
+                state: "state".into(),
+            })
+            .await;
+        let redeemed = store
+            .redeem_app_code(&self.binding, &self.pending, "state")
+            .await
+            .unwrap();
+        [
+            app.is_some(),
+            identity.is_some(),
+            !listed.is_empty(),
+            code.is_ok(),
+            redeemed.is_some(),
+        ]
+    }
+}
+
 #[tokio::test]
 async fn memory_sessions_end_on_their_last_day() {
     let area = Arc::new(memory::MemoryArea::new(memory::MemoryDeps::default()));
@@ -947,6 +1026,68 @@ async fn memory_sessions_end_on_their_last_day() {
         code(store.session_by_secret(&secret).await),
         ErrorCode::NotFound
     );
+}
+
+#[tokio::test]
+async fn memory_nothing_outlives_the_last_day_of_its_session() {
+    let area = Arc::new(memory::MemoryArea::new(memory::MemoryDeps::default()));
+    let store = memory::MemoryIdentityStore::new(area.clone());
+    let who = login("last-day-app@example.test");
+    let u = store.upsert_from_login(&who).await.unwrap();
+    for (days, alive) in [(80, true), (91, false)] {
+        let (s, _) = store
+            .create_session_signed_in(u.id, None, &who.issuer, &who.subject)
+            .await
+            .unwrap();
+        let app = SignedInApp::new(&store, &u, s.id).await;
+        aged(
+            &mut area.lock().sessions.get_mut(&s.id).unwrap().session,
+            days,
+        );
+        assert_eq!(app.alive(&store).await, [alive; 5], "day {days}");
+        store.end_session(u.id, s.id).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_nothing_outlives_the_last_day_of_its_session(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let who = login("last-day-app@example.test");
+    let u = a.identity.upsert_from_login(&who).await.unwrap();
+    for (days, alive) in [(80, true), (91, false)] {
+        let (mut s, _) = a
+            .identity
+            .create_session_signed_in(u.id, None, &who.issuer, &who.subject)
+            .await
+            .unwrap();
+        let app = SignedInApp::new(&*a.identity, &u, s.id).await;
+        aged(&mut s, days);
+        let mut c = system(&pool).await;
+        sqlx::query("update sessions set created_at = $2, expires_at = $3 where id = $1")
+            .bind(s.id)
+            .bind(s.created_at)
+            .bind(s.expires_at)
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        drop(c);
+        // The check for email grants marks the session only when it lives.
+        a.identity
+            .bind_email_grants(u.id, s.id, true)
+            .await
+            .unwrap();
+        let mut c = system(&pool).await;
+        let checked: bool =
+            sqlx::query_scalar("select bind_checked_at is not null from sessions where id = $1")
+                .bind(s.id)
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        drop(c);
+        assert_eq!(checked, alive, "day {days}");
+        assert_eq!(app.alive(&*a.identity).await, [alive; 5], "day {days}");
+        a.identity.end_session(u.id, s.id).await.unwrap();
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

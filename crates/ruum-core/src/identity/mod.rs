@@ -417,8 +417,8 @@ pub trait IdentityStore: Send + Sync {
     /// writes `auth.identity_linked` in the user's home tenant and mails a notice to every
     /// verified address of the account ([`notice_addresses`]), in the transaction of the link. A
     /// known identity whose address changed at the provider gets the new address on its own row,
-    /// with `auth.identity_email_changed`; the address of the user (`users.email`) does not move
-    /// (backlog A-33).
+    /// with `auth.identity_email_changed` and a notice to the verified addresses that the account
+    /// had until then; the address of the user (`users.email`) does not move (backlog A-33).
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User>;
     async fn get_user(&self, id: UserId) -> Result<User>;
     /// The user with this verified email, if any.
@@ -564,8 +564,8 @@ pub const IDENTITY_LINKED: &str = "auth.identity_linked";
 /// The audit action of a known identity whose address changed at the identity provider.
 pub const IDENTITY_EMAIL_CHANGED: &str = "auth.identity_email_changed";
 
-/// Where the notice of a new link goes: the account's verified address and the verified address
-/// of each identity that the account had before the link, each once. After an address moved to
+/// Where the notice of a new link or of a changed address goes: the account's verified address and
+/// the verified address of each identity that the account had before it, each once. After an address moved to
 /// another person, the account's stored address is that person's; the address that the owner's own
 /// identity has now still reaches the owner.
 pub(crate) fn notice_addresses(user: &User, before: &[Identity]) -> Vec<String> {
@@ -592,6 +592,12 @@ pub(crate) fn changed_address<'a>(
 ) -> Option<&'a str> {
     let email = login.email.as_deref().filter(|e| !e.is_empty())?;
     (stored != Some(email) || stored_verified != login.email_verified).then_some(email)
+}
+
+/// Whether an identity with the address `stored` got another one: then the account hears of it. A
+/// change of the case or of `email_verified` alone gets the audit entry only.
+pub(crate) fn address_moved(stored: Option<&str>, email: &str) -> bool {
+    !stored.is_some_and(|s| s.eq_ignore_ascii_case(email))
 }
 
 /// A web session checks for email grants to bind at most once in this many seconds

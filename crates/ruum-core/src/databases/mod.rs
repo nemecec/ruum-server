@@ -1919,6 +1919,9 @@ impl crate::providers::hooks::CopyAdmission for DatabaseService {
 #[derive(Clone)]
 pub struct DatabaseService {
     deps: DatabaseDeps,
+    /// The roles of apps, once the database bindings are on ([`Self::set_app_roles`]); shared by
+    /// the clones of the service.
+    app_roles: Arc<std::sync::RwLock<Option<Arc<app_roles::AppRoles>>>>,
 }
 
 /// `403 permission_denied` with the hint `guests_create_resources` (decision 0004-10).
@@ -1956,7 +1959,16 @@ fn refuse_share_link(ctx: &Context) -> Result<()> {
 
 impl DatabaseService {
     pub fn new(deps: DatabaseDeps) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            app_roles: Arc::default(),
+        }
+    }
+
+    /// Lets a stricter class end the app roles on the branches that it makes outdated
+    /// ([`Self::end_outdated_roles`]; `AppService::set_database_bindings` calls it).
+    pub(crate) fn set_app_roles(&self, roles: Arc<app_roles::AppRoles>) {
+        *self.app_roles.write().unwrap_or_else(|e| e.into_inner()) = Some(roles);
     }
 
     pub fn deps(&self) -> &DatabaseDeps {
@@ -2114,6 +2126,16 @@ impl DatabaseService {
                 error = %crate::providers::store::error_text(&e),
                 "applyManifest failed; the reconciler tries again"
             ),
+        }
+        // A class that is stricter in this version reaches the branches now, as after
+        // `confirmColumnClasses`; what fails follows with the scheduled sync (card MAIL-1).
+        if let Err(e) = self.raise_branches(ctx.tenant, id).await {
+            tracing::warn!(
+                tenant = %ctx.tenant,
+                node = %id,
+                error = %crate::providers::store::error_text(&e),
+                "the branches of a database could not be read"
+            );
         }
         let node = d.nodes.get(ctx, id).await?;
         let db = self.view(ctx, node).await?;

@@ -1388,6 +1388,9 @@ impl ColumnSync {
                 .masking
                 .classes_changed(self.tenant, self.node)
                 .await?;
+            self.service
+                .end_outdated_roles(self.tenant, self.node)
+                .await;
         }
         Ok(())
     }
@@ -1501,6 +1504,7 @@ impl DatabaseService {
         drop(lock);
         if outcome.classes_changed() {
             self.deps.masking.classes_changed(tenant, node).await?;
+            self.end_outdated_roles(tenant, node).await;
         }
         Ok(outcome)
     }

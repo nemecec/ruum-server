@@ -553,6 +553,451 @@ pub(crate) async fn bind_email_grants_on_sign_in(
     Ok(total)
 }
 
+/// Runs a change of members again (3 tries) when Postgres ended it to break a deadlock (`40P01`):
+/// nothing of it was stored then. During a rolling deploy `accept_invitation` of the previous
+/// release locks the invitation before the limit lock, and the changes here take the two the other
+/// way round (card MAIL-1). Nothing after the commit of such a change gives this error.
+async fn without_deadlock<T, F>(change: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut tries = 1;
+    loop {
+        match change().await {
+            Err(Error::Database(sqlx::Error::Database(d)))
+                if tries < 3 && d.code().as_deref() == Some("40P01") =>
+            {
+                tracing::info!(tries, "a change of members met a deadlock; it runs again");
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// One try of the changes that [`without_deadlock`] runs.
+impl PgTenantStore {
+    async fn update_member_once(
+        &self,
+        ctx: &Context,
+        user: UserId,
+        role: MemberRole,
+        content_role: Option<Role>,
+    ) -> Result<Member> {
+        let caller = require_user_actor(ctx)?;
+        let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first, before any role is read: two changes of one membership, a
+        // new member and a plan change wait for each other, so the count check below sees
+        // the current roles (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4).
+        let plan = hold::lock_for_count(&mut tx, ctx.tenant).await?;
+        let caller_role = require_role(
+            role_in(&mut tx, ctx.tenant, caller).await?,
+            MemberRole::Admin,
+        )?;
+        let (old, old_content) = access_in(&mut tx, ctx.tenant, user)
+            .await?
+            .ok_or_else(|| Error::not_found("member"))?;
+        check_role_change(
+            caller_role,
+            old,
+            role,
+            owner_count(&mut tx, ctx.tenant).await?,
+        )?;
+        let content = content_role_after(old, old_content, role, content_role)?;
+        if old == MemberRole::Guest && role != MemberRole::Guest {
+            let members = member_count(&mut tx, ctx.tenant).await?;
+            check_member_limit(tenant_limits(plan, members).members, members)?;
+        }
+        if old != MemberRole::Guest && role == MemberRole::Guest {
+            // The person's agents move from the tenant's limit to the guest's own (T-333). The
+            // limit lock is held: a registration and a re-enable wait for this change.
+            let live: i64 = sqlx::query_scalar(
+                "select count(*) from agents where tenant_id = $1 and owner_id = $2 \
+                 and disabled_at is null",
+            )
+            .bind(ctx.tenant)
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+            check_guest_agents(plan, u32::try_from(live).unwrap_or(u32::MAX))?;
+        }
+        let mut outbox = None;
+        let (old, new) = ((old, old_content), (role, content));
+        if old != new {
+            // Every change of the role or the content role dates the membership anew
+            // (decision 0002-6 with 0003-1).
+            sqlx::query(
+                "update memberships set role = $3, content_role = $4, updated_at = now() \
+                 where tenant_id = $1 and user_id = $2",
+            )
+            .bind(ctx.tenant)
+            .bind(user)
+            .bind(role)
+            .bind(content)
+            .execute(&mut *tx)
+            .await?;
+            // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
+            // AUTH-3).
+            let ended = if rules::ends_invitations(old.0, Some(new.0)) {
+                revoke_invitations_of(&mut tx, ctx.tenant, user).await?
+            } else {
+                0
+            };
+            outbox = enqueue(
+                &mut tx,
+                ctx.tenant,
+                &relations::membership(ctx.tenant, user, Some(old), Some(new)),
+            )
+            .await?;
+            audit(
+                &mut tx,
+                ctx.tenant,
+                &ctx.actor,
+                "member.role_changed",
+                "member",
+                user,
+                serde_json::json!({
+                    "old_role": old.0,
+                    "new_role": new.0,
+                    "old_content_role": old.1,
+                    "new_content_role": new.1,
+                    "invitations_revoked": ended,
+                }),
+            )
+            .await?;
+        }
+        let m = member(&mut tx, ctx.tenant, user).await?;
+        tx.commit().await?;
+        self.area.apply(outbox).await?;
+        Ok(m)
+    }
+
+    async fn remove_member_once(&self, ctx: &Context, user: UserId) -> Result<()> {
+        let caller = require_user_actor(ctx)?;
+        let t = ctx.tenant;
+        let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first, before any role is read, as in `update_member`: a role change, a
+        // second removal and a new agent of this person wait, so the owner count is right and no
+        // tuple of a newer role stays (card TREE-1: AUTHZ-3, AUTH-4).
+        hold::lock_for_count(&mut tx, t).await?;
+        let caller_role = role_in(&mut tx, t, caller)
+            .await?
+            .ok_or_else(|| Error::not_found("tenant"))?;
+        if caller != user {
+            require_role(Some(caller_role), MemberRole::Admin)?;
+        }
+        let (target_role, _) = access_in(&mut tx, t, user)
+            .await?
+            .ok_or_else(|| Error::not_found("member"))?;
+        check_removal(
+            caller,
+            caller_role,
+            user,
+            target_role,
+            owner_count(&mut tx, t).await?,
+        )?;
+
+        let mut tuples = relations::removed(t, user);
+        // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
+        // before the membership goes: then the user is no longer visible here.
+        sqlx::query(
+            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name) \
+             select $1, u.id, 'user', u.display_name from users u where u.id = $2 \
+             on conflict (tenant_id, principal_id) do update \
+             set display_name = excluded.display_name, updated_at = now()",
+        )
+        .bind(t)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")
+            .bind(t)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+
+        // Direct grants to the user (share_index rows go with them).
+        let grants = sqlx::query(
+            "delete from grants where tenant_id = $1 and grantee_kind = 'user' \
+             and grantee_user_id = $2 returning id, node_id, role::text as role",
+        )
+        .bind(t)
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
+        for g in &grants {
+            let id: Uuid = g.try_get("id")?;
+            let node: Uuid = g.try_get("node_id")?;
+            let role = role_from_text(&g.try_get::<String, _>("role")?)?;
+            tuples.push(RelationshipUpdate::Delete(node_tuple(
+                node,
+                role.relation(),
+                "user",
+                user.0,
+            )));
+            let revision = node_revision(&mut tx, t, node).await?;
+            crate::journal::postgres::append(
+                &mut tx,
+                ctx,
+                NewEntry {
+                    node_id: Some(crate::ids::NodeId(node)),
+                    revision,
+                    event: EventType::GrantRemoved,
+                    data: serde_json::json!({
+                        "grant_id": id,
+                        "grantee": { "type": "user", "id": user },
+                        "role": role,
+                    }),
+                },
+            )
+            .await?;
+        }
+
+        // Share links the user or the user's agents made.
+        let (kind, by, obo) = crate::identity::postgres::actor_cols(&ctx.actor);
+        let links = sqlx::query(
+            "update share_links set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
+             revoked_obo = $5 where tenant_id = $1 and revoked_at is null \
+             and coalesce(created_obo, created_by) = $2 returning id, node_id, role::text as role",
+        )
+        .bind(t)
+        .bind(user)
+        .bind(kind)
+        .bind(by)
+        .bind(obo)
+        .fetch_all(&mut *tx)
+        .await?;
+        for l in &links {
+            let id: Uuid = l.try_get("id")?;
+            let node: Uuid = l.try_get("node_id")?;
+            let role: String = l.try_get("role")?;
+            tuples.push(RelationshipUpdate::Delete(node_tuple(
+                node,
+                &format!(
+                    "link_{}",
+                    match role.as_str() {
+                        "view" => "viewer",
+                        "comment" => "commenter",
+                        _ => "editor",
+                    }
+                ),
+                "share_link",
+                id,
+            )));
+            let revision = node_revision(&mut tx, t, node).await?;
+            crate::journal::postgres::append(
+                &mut tx,
+                ctx,
+                NewEntry {
+                    node_id: Some(crate::ids::NodeId(node)),
+                    revision,
+                    event: EventType::ShareLinkRevoked,
+                    data: serde_json::json!({ "share_link_id": id }),
+                },
+            )
+            .await?;
+        }
+
+        // The user's agents: disabled for good, OAuth grants ended.
+        let agents: Vec<Uuid> = sqlx::query_scalar(
+            "update agents set disabled_at = coalesce(disabled_at, now()), \
+             disabled_reason = 'owner_left', updated_at = now() \
+             where tenant_id = $1 and owner_id = $2 returning id",
+        )
+        .bind(t)
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update agent_oauth_grants set ended_at = now(), ended_kind = $3, ended_by = $4 \
+             where tenant_id = $1 and agent_id = any($2) and ended_at is null",
+        )
+        .bind(t)
+        .bind(&agents)
+        .bind(kind)
+        .bind(by)
+        .execute(&mut *tx)
+        .await?;
+        // App passwords for this tenant.
+        sqlx::query(
+            "update app_passwords set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
+             revoked_obo = $5 where tenant_id = $1 and user_id = $2 and revoked_at is null",
+        )
+        .bind(t)
+        .bind(user)
+        .bind(kind)
+        .bind(by)
+        .bind(obo)
+        .execute(&mut *tx)
+        .await?;
+        // App role grants to the user, with their `holder` tuples (backlog S-43): a person who
+        // left keeps no `use` of an app through an app role (nor do the user's agents, which
+        // act only for the user).
+        let (roles_removed, role_tuples) =
+            crate::apps::roles::postgres::remove_user_grants(&mut tx, ctx, user).await?;
+        tuples.extend(role_tuples);
+
+        // The open invitations that the person made: with one of them they could come back, also
+        // as an admin (card MAIL-1, AUTH-3).
+        let invitations = revoke_invitations_of(&mut tx, t, user).await?;
+
+        let outbox = enqueue(&mut tx, t, &tuples).await?;
+        audit(
+            &mut tx,
+            t,
+            &ctx.actor,
+            "member.removed",
+            "member",
+            user,
+            serde_json::json!({
+                "role": target_role,
+                "grants_removed": grants.len(),
+                "share_links_revoked": links.len(),
+                "app_role_grants_removed": roles_removed,
+                "agents_disabled": agents,
+                "invitations_revoked": invitations,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.area.apply(outbox).await
+    }
+
+    async fn accept_invitation_once(&self, actor: &Actor, token: &str) -> Result<Member> {
+        if !actor.is_user() || actor.actor.kind != PrincipalKind::User {
+            return Err(Error::user_required());
+        }
+        let user = UserId(actor.actor.id.0);
+        // The token lookup is a system lookup (the tenant is not known yet); every write after
+        // it runs under the row-level security of the invitation's tenant.
+        let mut tx = self.area.system().await?;
+        // A token works only while its invitation is pending: revoked, expired (and accepted
+        // by someone else, below) invitations end all their tokens (decision 0003-3).
+        let hash = secret::sha256(token.trim());
+        let t: TenantId = sqlx::query_scalar(
+            "select tenant_id from invitations where id = \
+             (select invitation_id from invitation_tokens where token_hash = $1) \
+             and revoked_at is null and expires_at > now()",
+        )
+        .bind(&hash[..])
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::not_found("invitation"))?;
+        leave_system(&mut tx, t, user).await?;
+        // The limit lock before the membership is read: a change of this membership, another
+        // new member or a plan change waits, so the count check below sees the current role
+        // (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4). It also comes before the lock
+        // of the invitation row: `update_member` holds the limit lock when it ends the
+        // invitations of a demoted admin, and the other order is a deadlock (card MAIL-1).
+        let plan = hold::lock_for_count(&mut tx, t).await?;
+        // Read under both locks: the invitation may have ended during the wait.
+        let r = sqlx::query(crate::sql!(
+            "select {INVITATION_COLS}, accepted_by from invitations where tenant_id = $2 \
+             and id = (select invitation_id from invitation_tokens where token_hash = $1) \
+             and revoked_at is null and expires_at > now() for update"
+        ))
+        .bind(&hash[..])
+        .bind(t)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::not_found("invitation"))?;
+        let inv = invitation_from(&r)?;
+        let accepted_by: Option<UserId> = r.try_get("accepted_by")?;
+        if inv.accepted_at.is_some() {
+            if accepted_by != Some(user) {
+                return Err(Error::Api(
+                    ApiError::new(ErrorCode::Conflict, "the invitation was already accepted")
+                        .with_hint("ask the tenant admin for a new invitation"),
+                ));
+            }
+            let m = member(&mut tx, t, user)
+                .await
+                .map_err(|_| Error::not_found("invitation"))?;
+            tx.commit().await?;
+            return Ok(m);
+        }
+        // The inviter must still be allowed to invite (card MAIL-1, AUTH-3): an invitation that
+        // was committed while its inviter was removed or demoted, or that a server of the
+        // previous release left open, does not work. A removal that runs at the same time waits
+        // for the invitation row, or this call waits for it and finds the invitation ended.
+        let inviter = match inv.invited_by.effective_user() {
+            Some(u) => role_in(&mut tx, t, u).await?,
+            None => None,
+        };
+        if !rules::may_invite(inviter) {
+            return Err(Error::not_found("invitation"));
+        }
+        let current = access_in(&mut tx, t, user).await?;
+        let old = current.map(|c| c.0);
+        let new = accepted_role(old, inv.role);
+        let new_content = accepted_content_role(current, new, inv.content_role);
+        let tenant = tenant_row(&mut tx, t).await?;
+        // The policy may have changed since the invitation was sent.
+        if new == MemberRole::Guest && !tenant.policy.allow_guests {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "the tenant policy does not allow guests",
+                )
+                .with_hint(
+                    "ask the tenant admin to turn on allow_guests, or to invite you as a member",
+                ),
+            ));
+        }
+        if new != MemberRole::Guest && old.is_none_or(|o| o == MemberRole::Guest) {
+            let members = member_count(&mut tx, t).await?;
+            check_member_limit(tenant_limits(plan, members).members, members)?;
+        }
+        sqlx::query(
+            "insert into memberships (tenant_id, user_id, role, content_role, created_kind, \
+             created_by) values ($1, $2, $3, $4, 'user', $2) on conflict (tenant_id, user_id) \
+             do update set role = excluded.role, content_role = excluded.content_role, \
+             updated_at = now()",
+        )
+        .bind(t)
+        .bind(user)
+        .bind(new)
+        .bind(new_content)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("update invitations set accepted_at = now(), accepted_by = $2 where id = $1")
+            .bind(inv.id)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        let mut tuples = relations::membership(t, user, current, Some((new, new_content)));
+        // Email grants to the invitation's email become grants to the user.
+        let ctx = Context {
+            tenant: t,
+            actor: *actor,
+            scope: None,
+            idempotency_key: None,
+        };
+        let (bound_tuples, bound) = bind_email_grants(&mut tx, &ctx, &inv.email, user).await?;
+        let bound = bound.count();
+        tuples.extend(bound_tuples);
+        let outbox = enqueue(&mut tx, t, &tuples).await?;
+        audit(
+            &mut tx,
+            t,
+            actor,
+            "invitation.accepted",
+            "member",
+            user,
+            serde_json::json!({
+                "role": new,
+                "content_role": new_content,
+                "email_grants_bound": bound,
+            }),
+        )
+        .await?;
+        let m = member(&mut tx, t, user).await?;
+        tx.commit().await?;
+        self.area.apply(outbox).await?;
+        Ok(m)
+    }
+}
+
 #[async_trait]
 impl TenantStore for PgTenantStore {
     async fn list_for_user(&self, user: UserId) -> Result<Vec<(Tenant, MemberRole)>> {
@@ -939,283 +1384,11 @@ impl TenantStore for PgTenantStore {
         role: MemberRole,
         content_role: Option<Role>,
     ) -> Result<Member> {
-        let caller = require_user_actor(ctx)?;
-        let mut tx = self.area.ctx(ctx).await?;
-        // The limit lock first, before any role is read: two changes of one membership, a
-        // new member and a plan change wait for each other, so the count check below sees
-        // the current roles (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4).
-        let plan = hold::lock_for_count(&mut tx, ctx.tenant).await?;
-        let caller_role = require_role(
-            role_in(&mut tx, ctx.tenant, caller).await?,
-            MemberRole::Admin,
-        )?;
-        let (old, old_content) = access_in(&mut tx, ctx.tenant, user)
-            .await?
-            .ok_or_else(|| Error::not_found("member"))?;
-        check_role_change(
-            caller_role,
-            old,
-            role,
-            owner_count(&mut tx, ctx.tenant).await?,
-        )?;
-        let content = content_role_after(old, old_content, role, content_role)?;
-        if old == MemberRole::Guest && role != MemberRole::Guest {
-            let members = member_count(&mut tx, ctx.tenant).await?;
-            check_member_limit(tenant_limits(plan, members).members, members)?;
-        }
-        if old != MemberRole::Guest && role == MemberRole::Guest {
-            // The person's agents move from the tenant's limit to the guest's own (T-333). The
-            // limit lock is held: a registration and a re-enable wait for this change.
-            let live: i64 = sqlx::query_scalar(
-                "select count(*) from agents where tenant_id = $1 and owner_id = $2 \
-                 and disabled_at is null",
-            )
-            .bind(ctx.tenant)
-            .bind(user)
-            .fetch_one(&mut *tx)
-            .await?;
-            check_guest_agents(plan, u32::try_from(live).unwrap_or(u32::MAX))?;
-        }
-        let mut outbox = None;
-        let (old, new) = ((old, old_content), (role, content));
-        if old != new {
-            // Every change of the role or the content role dates the membership anew
-            // (decision 0002-6 with 0003-1).
-            sqlx::query(
-                "update memberships set role = $3, content_role = $4, updated_at = now() \
-                 where tenant_id = $1 and user_id = $2",
-            )
-            .bind(ctx.tenant)
-            .bind(user)
-            .bind(role)
-            .bind(content)
-            .execute(&mut *tx)
-            .await?;
-            // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
-            // AUTH-3).
-            let ended = if rules::ends_invitations(old.0, Some(new.0)) {
-                revoke_invitations_of(&mut tx, ctx.tenant, user).await?
-            } else {
-                0
-            };
-            outbox = enqueue(
-                &mut tx,
-                ctx.tenant,
-                &relations::membership(ctx.tenant, user, Some(old), Some(new)),
-            )
-            .await?;
-            audit(
-                &mut tx,
-                ctx.tenant,
-                &ctx.actor,
-                "member.role_changed",
-                "member",
-                user,
-                serde_json::json!({
-                    "old_role": old.0,
-                    "new_role": new.0,
-                    "old_content_role": old.1,
-                    "new_content_role": new.1,
-                    "invitations_revoked": ended,
-                }),
-            )
-            .await?;
-        }
-        let m = member(&mut tx, ctx.tenant, user).await?;
-        tx.commit().await?;
-        self.area.apply(outbox).await?;
-        Ok(m)
+        without_deadlock(|| self.update_member_once(ctx, user, role, content_role)).await
     }
 
     async fn remove_member(&self, ctx: &Context, user: UserId) -> Result<()> {
-        let caller = require_user_actor(ctx)?;
-        let t = ctx.tenant;
-        let mut tx = self.area.ctx(ctx).await?;
-        // The limit lock first, before any role is read, as in `update_member`: a role change, a
-        // second removal and a new agent of this person wait, so the owner count is right and no
-        // tuple of a newer role stays (card TREE-1: AUTHZ-3, AUTH-4).
-        hold::lock_for_count(&mut tx, t).await?;
-        let caller_role = role_in(&mut tx, t, caller)
-            .await?
-            .ok_or_else(|| Error::not_found("tenant"))?;
-        if caller != user {
-            require_role(Some(caller_role), MemberRole::Admin)?;
-        }
-        let (target_role, _) = access_in(&mut tx, t, user)
-            .await?
-            .ok_or_else(|| Error::not_found("member"))?;
-        check_removal(
-            caller,
-            caller_role,
-            user,
-            target_role,
-            owner_count(&mut tx, t).await?,
-        )?;
-
-        let mut tuples = relations::removed(t, user);
-        // Keep the name for the activity log of this tenant (decision 0003-5). It must be read
-        // before the membership goes: then the user is no longer visible here.
-        sqlx::query(
-            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name) \
-             select $1, u.id, 'user', u.display_name from users u where u.id = $2 \
-             on conflict (tenant_id, principal_id) do update \
-             set display_name = excluded.display_name, updated_at = now()",
-        )
-        .bind(t)
-        .bind(user)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")
-            .bind(t)
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
-
-        // Direct grants to the user (share_index rows go with them).
-        let grants = sqlx::query(
-            "delete from grants where tenant_id = $1 and grantee_kind = 'user' \
-             and grantee_user_id = $2 returning id, node_id, role::text as role",
-        )
-        .bind(t)
-        .bind(user)
-        .fetch_all(&mut *tx)
-        .await?;
-        for g in &grants {
-            let id: Uuid = g.try_get("id")?;
-            let node: Uuid = g.try_get("node_id")?;
-            let role = role_from_text(&g.try_get::<String, _>("role")?)?;
-            tuples.push(RelationshipUpdate::Delete(node_tuple(
-                node,
-                role.relation(),
-                "user",
-                user.0,
-            )));
-            let revision = node_revision(&mut tx, t, node).await?;
-            crate::journal::postgres::append(
-                &mut tx,
-                ctx,
-                NewEntry {
-                    node_id: Some(crate::ids::NodeId(node)),
-                    revision,
-                    event: EventType::GrantRemoved,
-                    data: serde_json::json!({
-                        "grant_id": id,
-                        "grantee": { "type": "user", "id": user },
-                        "role": role,
-                    }),
-                },
-            )
-            .await?;
-        }
-
-        // Share links the user or the user's agents made.
-        let (kind, by, obo) = crate::identity::postgres::actor_cols(&ctx.actor);
-        let links = sqlx::query(
-            "update share_links set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
-             revoked_obo = $5 where tenant_id = $1 and revoked_at is null \
-             and coalesce(created_obo, created_by) = $2 returning id, node_id, role::text as role",
-        )
-        .bind(t)
-        .bind(user)
-        .bind(kind)
-        .bind(by)
-        .bind(obo)
-        .fetch_all(&mut *tx)
-        .await?;
-        for l in &links {
-            let id: Uuid = l.try_get("id")?;
-            let node: Uuid = l.try_get("node_id")?;
-            let role: String = l.try_get("role")?;
-            tuples.push(RelationshipUpdate::Delete(node_tuple(
-                node,
-                &format!(
-                    "link_{}",
-                    match role.as_str() {
-                        "view" => "viewer",
-                        "comment" => "commenter",
-                        _ => "editor",
-                    }
-                ),
-                "share_link",
-                id,
-            )));
-            let revision = node_revision(&mut tx, t, node).await?;
-            crate::journal::postgres::append(
-                &mut tx,
-                ctx,
-                NewEntry {
-                    node_id: Some(crate::ids::NodeId(node)),
-                    revision,
-                    event: EventType::ShareLinkRevoked,
-                    data: serde_json::json!({ "share_link_id": id }),
-                },
-            )
-            .await?;
-        }
-
-        // The user's agents: disabled for good, OAuth grants ended.
-        let agents: Vec<Uuid> = sqlx::query_scalar(
-            "update agents set disabled_at = coalesce(disabled_at, now()), \
-             disabled_reason = 'owner_left', updated_at = now() \
-             where tenant_id = $1 and owner_id = $2 returning id",
-        )
-        .bind(t)
-        .bind(user)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query(
-            "update agent_oauth_grants set ended_at = now(), ended_kind = $3, ended_by = $4 \
-             where tenant_id = $1 and agent_id = any($2) and ended_at is null",
-        )
-        .bind(t)
-        .bind(&agents)
-        .bind(kind)
-        .bind(by)
-        .execute(&mut *tx)
-        .await?;
-        // App passwords for this tenant.
-        sqlx::query(
-            "update app_passwords set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
-             revoked_obo = $5 where tenant_id = $1 and user_id = $2 and revoked_at is null",
-        )
-        .bind(t)
-        .bind(user)
-        .bind(kind)
-        .bind(by)
-        .bind(obo)
-        .execute(&mut *tx)
-        .await?;
-        // App role grants to the user, with their `holder` tuples (backlog S-43): a person who
-        // left keeps no `use` of an app through an app role (nor do the user's agents, which
-        // act only for the user).
-        let (roles_removed, role_tuples) =
-            crate::apps::roles::postgres::remove_user_grants(&mut tx, ctx, user).await?;
-        tuples.extend(role_tuples);
-
-        // The open invitations that the person made: with one of them they could come back, also
-        // as an admin (card MAIL-1, AUTH-3).
-        let invitations = revoke_invitations_of(&mut tx, t, user).await?;
-
-        let outbox = enqueue(&mut tx, t, &tuples).await?;
-        audit(
-            &mut tx,
-            t,
-            &ctx.actor,
-            "member.removed",
-            "member",
-            user,
-            serde_json::json!({
-                "role": target_role,
-                "grants_removed": grants.len(),
-                "share_links_revoked": links.len(),
-                "app_role_grants_removed": roles_removed,
-                "agents_disabled": agents,
-                "invitations_revoked": invitations,
-            }),
-        )
-        .await?;
-        tx.commit().await?;
-        self.area.apply(outbox).await
+        without_deadlock(|| self.remove_member_once(ctx, user)).await
     }
 
     async fn invite_as(
@@ -1411,137 +1584,7 @@ impl TenantStore for PgTenantStore {
     }
 
     async fn accept_invitation(&self, actor: &Actor, token: &str) -> Result<Member> {
-        if !actor.is_user() || actor.actor.kind != PrincipalKind::User {
-            return Err(Error::user_required());
-        }
-        let user = UserId(actor.actor.id.0);
-        // The token lookup is a system lookup (the tenant is not known yet); every write after
-        // it runs under the row-level security of the invitation's tenant.
-        let mut tx = self.area.system().await?;
-        // A token works only while its invitation is pending: revoked, expired (and accepted
-        // by someone else, below) invitations end all their tokens (decision 0003-3).
-        let hash = secret::sha256(token.trim());
-        let t: TenantId = sqlx::query_scalar(
-            "select tenant_id from invitations where id = \
-             (select invitation_id from invitation_tokens where token_hash = $1) \
-             and revoked_at is null and expires_at > now()",
-        )
-        .bind(&hash[..])
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Error::not_found("invitation"))?;
-        leave_system(&mut tx, t, user).await?;
-        // The limit lock before the membership is read: a change of this membership, another
-        // new member or a plan change waits, so the count check below sees the current role
-        // (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4). It also comes before the lock
-        // of the invitation row: `update_member` holds the limit lock when it ends the
-        // invitations of a demoted admin, and the other order is a deadlock (card MAIL-1).
-        let plan = hold::lock_for_count(&mut tx, t).await?;
-        // Read under both locks: the invitation may have ended during the wait.
-        let r = sqlx::query(crate::sql!(
-            "select {INVITATION_COLS}, accepted_by from invitations where tenant_id = $2 \
-             and id = (select invitation_id from invitation_tokens where token_hash = $1) \
-             and revoked_at is null and expires_at > now() for update"
-        ))
-        .bind(&hash[..])
-        .bind(t)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Error::not_found("invitation"))?;
-        let inv = invitation_from(&r)?;
-        let accepted_by: Option<UserId> = r.try_get("accepted_by")?;
-        if inv.accepted_at.is_some() {
-            if accepted_by != Some(user) {
-                return Err(Error::Api(
-                    ApiError::new(ErrorCode::Conflict, "the invitation was already accepted")
-                        .with_hint("ask the tenant admin for a new invitation"),
-                ));
-            }
-            let m = member(&mut tx, t, user)
-                .await
-                .map_err(|_| Error::not_found("invitation"))?;
-            tx.commit().await?;
-            return Ok(m);
-        }
-        // The inviter must still be allowed to invite (card MAIL-1, AUTH-3): an invitation that
-        // was committed while its inviter was removed or demoted, or that a server of the
-        // previous release left open, does not work. A removal that runs at the same time waits
-        // for the invitation row, or this call waits for it and finds the invitation ended.
-        let inviter = match inv.invited_by.effective_user() {
-            Some(u) => role_in(&mut tx, t, u).await?,
-            None => None,
-        };
-        if !rules::may_invite(inviter) {
-            return Err(Error::not_found("invitation"));
-        }
-        let current = access_in(&mut tx, t, user).await?;
-        let old = current.map(|c| c.0);
-        let new = accepted_role(old, inv.role);
-        let new_content = accepted_content_role(current, new, inv.content_role);
-        let tenant = tenant_row(&mut tx, t).await?;
-        // The policy may have changed since the invitation was sent.
-        if new == MemberRole::Guest && !tenant.policy.allow_guests {
-            return Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::PermissionDenied,
-                    "the tenant policy does not allow guests",
-                )
-                .with_hint(
-                    "ask the tenant admin to turn on allow_guests, or to invite you as a member",
-                ),
-            ));
-        }
-        if new != MemberRole::Guest && old.is_none_or(|o| o == MemberRole::Guest) {
-            let members = member_count(&mut tx, t).await?;
-            check_member_limit(tenant_limits(plan, members).members, members)?;
-        }
-        sqlx::query(
-            "insert into memberships (tenant_id, user_id, role, content_role, created_kind, \
-             created_by) values ($1, $2, $3, $4, 'user', $2) on conflict (tenant_id, user_id) \
-             do update set role = excluded.role, content_role = excluded.content_role, \
-             updated_at = now()",
-        )
-        .bind(t)
-        .bind(user)
-        .bind(new)
-        .bind(new_content)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("update invitations set accepted_at = now(), accepted_by = $2 where id = $1")
-            .bind(inv.id)
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
-        let mut tuples = relations::membership(t, user, current, Some((new, new_content)));
-        // Email grants to the invitation's email become grants to the user.
-        let ctx = Context {
-            tenant: t,
-            actor: *actor,
-            scope: None,
-            idempotency_key: None,
-        };
-        let (bound_tuples, bound) = bind_email_grants(&mut tx, &ctx, &inv.email, user).await?;
-        let bound = bound.count();
-        tuples.extend(bound_tuples);
-        let outbox = enqueue(&mut tx, t, &tuples).await?;
-        audit(
-            &mut tx,
-            t,
-            actor,
-            "invitation.accepted",
-            "member",
-            user,
-            serde_json::json!({
-                "role": new,
-                "content_role": new_content,
-                "email_grants_bound": bound,
-            }),
-        )
-        .await?;
-        let m = member(&mut tx, t, user).await?;
-        tx.commit().await?;
-        self.area.apply(outbox).await?;
-        Ok(m)
+        without_deadlock(|| self.accept_invitation_once(actor, token)).await
     }
 
     async fn preview_invitation(&self, token: &str) -> Result<InvitationPreview> {

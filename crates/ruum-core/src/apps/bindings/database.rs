@@ -21,7 +21,8 @@
 //!
 //! A branch holds the values as the classes of the live database allowed them when it was made.
 //! When a class there becomes stricter later (card MAIL-1, DATABASES-4), the branch is outdated: a
-//! new preview gets a new branch, the repair pass takes the roles of the old previews away, and
+//! new preview gets a new branch, the roles of the old previews end at once
+//! (`DatabaseService::end_outdated_roles`; the repair pass ends what that missed), and
 //! they get no credential any more. An app reads the tables of its branch itself, so the lens of
 //! the branch is not enough. The branch goes to the trash with its previews, as before.
 //!
@@ -545,6 +546,12 @@ impl DatabaseBindings {
         // re-check, finding 1). So the role rows and then the binding rows once more: a role
         // row whose binding has no active row goes.
         let have = self.roles.rows_of_node(tenant, target).await?;
+        // Read again after the last role was made: a class that became stricter during this
+        // repair ended the roles that it found, not those made here after it.
+        let current = match self.row(tenant, target).await? {
+            Some(r) => self.is_current(tenant, &r, false).await?,
+            None => false,
+        };
         let active: BTreeSet<Uuid> = Self::active_on(store, tenant, target)
             .await?
             .into_iter()
@@ -768,7 +775,14 @@ impl AppService {
             _ => return Err(branch_not_ready()),
         }
         db.ensure_role(&*d.store, &row).await?;
-        Ok(row)
+        // A class that became stricter since the check above ended the roles of then, not this one.
+        match db.row(ctx.tenant, row.target_node_id).await? {
+            Some(b) if db.is_current(ctx.tenant, &b, true).await? => Ok(row),
+            _ => {
+                db.roles.revoke_binding(ctx.tenant, row.id).await?;
+                Err(branch_outdated())
+            }
+        }
     }
 
     /// The live targets of a preview's database rows: the source of each branch (the live

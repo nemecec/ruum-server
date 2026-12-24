@@ -1100,6 +1100,7 @@ impl DatabaseService {
             .sync_lens(&target, key, &sync)
             .await
             .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
+        self.end_outdated_roles(ctx.tenant, job.target).await;
         Ok(())
     }
 

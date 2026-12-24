@@ -426,9 +426,73 @@ impl DatabaseService {
         Ok(Some(masked_by_manifest(&rows, &then)))
     }
 
+    /// Ends the app roles (and with them the sessions) on the masked branches of `source` that are
+    /// outdated: an app reads the tables of its branch itself, so the lens does not stop it (card
+    /// MAIL-1, DATABASES-4). Every change that can make a class stricter calls this or
+    /// [`Self::raise_branches`] after it is stored. What fails is logged; the binding repair of
+    /// the apps ends the role then.
+    pub(in crate::databases) async fn end_outdated_roles(&self, tenant: TenantId, source: NodeId) {
+        let ended = async {
+            for row in self.deps.store.list_tenant(tenant).await? {
+                if row.branch_of != Some(source) {
+                    continue;
+                }
+                match self.outdated_columns(tenant, &row).await {
+                    Ok(Some(c)) if !c.is_empty() => self.end_app_roles(tenant, row.node_id).await,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        %tenant,
+                        branch = %row.node_id,
+                        error = %crate::providers::store::error_text(&e),
+                        "a branch could not be compared with its source"
+                    ),
+                }
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(e) = ended {
+            tracing::warn!(
+                %tenant,
+                node = %source,
+                error = %crate::providers::store::error_text(&e),
+                "the branches of a database could not be read"
+            );
+        }
+    }
+
+    /// Ends every app role on the outdated branch `branch`. A role that cannot be ended does not
+    /// keep the others.
+    async fn end_app_roles(&self, tenant: TenantId, branch: NodeId) {
+        let roles = self
+            .app_roles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(roles) = roles else { return };
+        let failed = |e: Error| {
+            tracing::warn!(
+                %tenant,
+                %branch,
+                error = %crate::providers::store::error_text(&e),
+                "an app role on an outdated branch was not ended; the binding repair will"
+            )
+        };
+        match roles.rows_of_node(tenant, branch).await {
+            Ok(rows) => {
+                for r in rows {
+                    if let Err(e) = roles.revoke_binding(tenant, r.binding_id).await {
+                        failed(e);
+                    }
+                }
+            }
+            Err(e) => failed(e),
+        }
+    }
+
     /// Raises the classes of the masked branches of `source` to those of `source` where they
     /// became stricter after the branch was made ([`Self::outdated_columns`]), and rebuilds their
-    /// lens. A branch that fails is logged; the scheduled sync ([`run_scheduled_sync`]) tries
+    /// lens. The app roles on such a branch end first ([`Self::end_outdated_roles`]). A branch that fails is logged; the scheduled sync ([`run_scheduled_sync`]) tries
     /// again. Returns how many branches changed.
     pub async fn raise_branches(&self, tenant: TenantId, source: NodeId) -> Result<usize> {
         let mut raised = 0;
@@ -458,6 +522,7 @@ impl DatabaseService {
             Some(c) if !c.is_empty() => c,
             _ => return Ok(false),
         };
+        self.end_app_roles(tenant, branch.node_id).await;
         // Only the columns that the branch still has with their class. The catalog sync removes
         // the manifest key of any other column ([`stale_keys`]), so a key for it would be
         // written and removed again in every round, each time with a manifest version.

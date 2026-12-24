@@ -181,6 +181,9 @@ export interface paths {
          *     With the session cookie of the web UI, the call also binds the pending email grants of
          *     the user's verified email (see `addGrant`), at most once per session per 60 seconds.
          *     No other credential binds.
+         *
+         *     The session cookie of the web UI gets its new end with this answer (Set-Cookie): 30 days
+         *     after the last use, at most 90 days after the sign-in (provisional).
          */
         get: operations["getMe"];
         put?: never;

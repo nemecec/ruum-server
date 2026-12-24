@@ -284,8 +284,9 @@ alternative, but thousands of realms are hard to run; its newer "organizations" 
   A link by a verified email is never silent: it writes `auth.identity_linked` in the person's
   activity log and mails every verified address that the account is known by. When a provider
   reports another address for a known identity, Ruum notes it on that identity
-  (`auth.identity_email_changed`); the address of the account moves only by the person's own action
-  (4.2.1).
+  (`auth.identity_email_changed`) and mails the verified addresses that the account had until then;
+  the mail does not name the new address. The address of the account moves only by the person's own
+  action (4.2.1).
 - A web session ends 30 days after its last use, and 90 days after the sign-in at the latest
   (provisional); then the person signs in again. The browser's cookies follow the server's end.
 - **Enterprise SSO per tenant**: the tenant admin adds their IdP (Entra ID, Okta, Google Workspace,

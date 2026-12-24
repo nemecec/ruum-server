@@ -124,6 +124,24 @@ impl IdentityLinkedFields {
     }
 }
 
+/// The fields of the notice that the address of a known identity changed (card MAIL-1, AUTH-1).
+/// They do not hold the new address: an address of until now can belong to another person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityEmailChangedFields {
+    #[serde(with = "time::serde::rfc3339")]
+    pub changed_at: OffsetDateTime,
+}
+
+impl IdentityEmailChangedFields {
+    pub fn render(&self, to: &str, public_url: &str) -> Mail {
+        mail::identity_email_changed_mail(
+            to,
+            self.changed_at,
+            &format!("{}/account", public_url.trim_end_matches('/')),
+        )
+    }
+}
+
 /// `addGrant` calls per caller user (agents count against their user) and tenant, per window
 /// (decision 0003-2).
 pub const ADD_GRANT_PER_USER: i64 = 60;

@@ -73,6 +73,15 @@ pub(crate) struct SessionRow {
     pub identity_id: Option<Uuid>,
 }
 
+impl SessionRow {
+    /// Whether the session lives at `now`: the rule of `SESSION_LIVES` of the Postgres store.
+    fn lives(&self, now: OffsetDateTime) -> bool {
+        self.ended_at.is_none()
+            && self.session.expires_at > now
+            && session_last_day(self.session.created_at) > now
+    }
+}
+
 pub(crate) struct AppPasswordRow {
     pub pw: AppPassword,
     pub user_id: UserId,
@@ -508,6 +517,20 @@ impl MemoryIdentityStore {
         );
         Ok((session, secret))
     }
+
+    /// Sends a notice about an identity to each address at once (no outbox in memory).
+    async fn send_notices(
+        &self,
+        to: Vec<String>,
+        render: impl Fn(&str, &str) -> crate::tenants::mail::Mail,
+    ) {
+        for to in to {
+            let mail = render(&to, &self.area.deps.public_url);
+            if let Err(e) = self.area.deps.mailer.send(mail).await {
+                tracing::warn!(error = %e, "the notice about an identity was not sent");
+            }
+        }
+    }
 }
 
 fn not_found_user() -> Error {
@@ -522,28 +545,50 @@ impl IdentityStore for MemoryIdentityStore {
         let known = {
             let mut guard = self.area.lock();
             let st = &mut *guard;
-            match st
+            let known = match st
                 .identities
-                .iter_mut()
+                .iter()
                 .find(|i| i.issuer == login.issuer && i.subject == login.subject)
             {
                 Some(id) => {
                     let row = st.users.get(&id.user_id).ok_or_else(not_found_user)?;
                     // Only the identity's own row follows the provider: the address of the user
                     // stays (backlog A-33; card MAIL-1, AUTH-1).
-                    let changed = changed_address(login, id.email.as_deref(), id.email_verified)
-                        .map(|email| {
-                            id.email = Some(email.to_string());
-                            id.email_verified = login.email_verified;
-                            id.id
-                        });
-                    Some((row.user.clone(), changed))
+                    changed_address(login, id.email.as_deref(), id.email_verified).map_or_else(
+                        || Some((row.user.clone(), None)),
+                        |email| {
+                            let moved = address_moved(id.email.as_deref(), email);
+                            Some((row.user.clone(), Some((id.id, email.to_string(), moved))))
+                        },
+                    )
                 }
                 None => None,
-            }
+            };
+            // The notice goes to the addresses of until now, so they are read before the change.
+            known.map(|(user, changed)| {
+                let changed = changed.map(|(identity, email, moved)| {
+                    let before: Vec<Identity> = st
+                        .identities
+                        .iter()
+                        .filter(|i| moved && i.user_id == user.id)
+                        .cloned()
+                        .collect();
+                    let to = if moved {
+                        notice_addresses(&user, &before)
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(i) = st.identities.iter_mut().find(|i| i.id == identity) {
+                        i.email = Some(email);
+                        i.email_verified = login.email_verified;
+                    }
+                    (identity, to)
+                });
+                (user, changed)
+            })
         };
         if let Some((user, changed)) = known {
-            if let Some(identity) = changed {
+            if let Some((identity, notices)) = changed {
                 self.area
                     .audit(
                         &ctx_of(user.home_tenant_id, user.id),
@@ -553,6 +598,9 @@ impl IdentityStore for MemoryIdentityStore {
                         serde_json::json!({ "email_verified": login.email_verified }),
                     )
                     .await?;
+                let fields = crate::mailing::IdentityEmailChangedFields { changed_at: now };
+                self.send_notices(notices, |to, url| fields.render(to, url))
+                    .await;
             }
             return Ok(user);
         }
@@ -656,13 +704,8 @@ impl IdentityStore for MemoryIdentityStore {
                 account_email: user.email.clone(),
                 linked_at: now,
             };
-            for to in notices {
-                // The in-memory store sends at once (no outbox in memory).
-                let mail = fields.render(&to, &self.area.deps.public_url);
-                if let Err(e) = self.area.deps.mailer.send(mail).await {
-                    tracing::warn!(error = %e, "the notice of a linked identity was not sent");
-                }
-            }
+            self.send_notices(notices, |to, url| fields.render(to, url))
+                .await;
         }
         self.area.relate(tuples).await?;
         if let (Some(t), Some(hook)) = (&new_tenant, self.area.root_hook()) {
@@ -759,11 +802,7 @@ impl IdentityStore for MemoryIdentityStore {
     async fn session_identity(&self, session: Uuid) -> Result<Option<(Identity, OffsetDateTime)>> {
         let now = crate::now();
         let st = self.area.lock();
-        let Some(row) = st
-            .sessions
-            .get(&session)
-            .filter(|r| r.ended_at.is_none() && r.session.expires_at > now)
-        else {
+        let Some(row) = st.sessions.get(&session).filter(|r| r.lives(now)) else {
             return Ok(None);
         };
         Ok(row.identity_id.and_then(|id| {
@@ -782,11 +821,7 @@ impl IdentityStore for MemoryIdentityStore {
             .sessions
             .values_mut()
             .find(|r| r.secret_hash == hash)
-            .filter(|r| {
-                r.ended_at.is_none()
-                    && r.session.expires_at > now
-                    && session_last_day(r.session.created_at) > now
-            })
+            .filter(|r| r.lives(now))
             .ok_or_else(|| Error::not_found("session"))?;
         // Sliding expiry: a session lives SESSION_DAYS after its last use, and SESSION_MAX_DAYS
         // after its sign-in at most (card MAIL-1, AUTH-6). The row is touched
@@ -804,9 +839,7 @@ impl IdentityStore for MemoryIdentityStore {
         let mut v: Vec<Session> = st
             .sessions
             .values()
-            .filter(|r| {
-                r.session.user_id == user && r.ended_at.is_none() && r.session.expires_at > now
-            })
+            .filter(|r| r.session.user_id == user && r.lives(now))
             .map(|r| r.session.clone())
             .collect();
         v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
@@ -828,9 +861,10 @@ impl IdentityStore for MemoryIdentityStore {
         let now = crate::now();
         let secret = secret::random_secret("");
         let mut st = self.area.lock();
-        let live = st.sessions.get(&code.platform_session).is_some_and(|r| {
-            r.session.user_id == code.user && r.ended_at.is_none() && r.session.expires_at > now
-        });
+        let live = st
+            .sessions
+            .get(&code.platform_session)
+            .is_some_and(|r| r.session.user_id == code.user && r.lives(now));
         if !live {
             return Err(Error::not_found("session"));
         }
@@ -871,9 +905,10 @@ impl IdentityStore for MemoryIdentityStore {
             return Ok(None);
         }
         let (user, platform_session) = (row.user, row.platform_session);
-        let live = st.sessions.get(&platform_session).is_some_and(|r| {
-            r.session.user_id == user && r.ended_at.is_none() && r.session.expires_at > now
-        });
+        let live = st
+            .sessions
+            .get(&platform_session)
+            .is_some_and(|r| r.session.user_id == user && r.lives(now));
         if !live {
             return Ok(None);
         }
@@ -917,11 +952,7 @@ impl IdentityStore for MemoryIdentityStore {
         let live = st
             .sessions
             .get(&row.session.platform_session_id)
-            .is_some_and(|r| {
-                r.session.user_id == row.session.user_id
-                    && r.ended_at.is_none()
-                    && r.session.expires_at > now
-            });
+            .is_some_and(|r| r.session.user_id == row.session.user_id && r.lives(now));
         Ok(live.then(|| row.session.clone()))
     }
 
@@ -941,12 +972,10 @@ impl IdentityStore for MemoryIdentityStore {
         let now = crate::now();
         let email = {
             let st = self.area.lock();
-            let live = st.sessions.values().any(|r| {
-                r.session.id == session
-                    && r.session.user_id == user
-                    && r.ended_at.is_none()
-                    && r.session.expires_at > now
-            });
+            let live = st
+                .sessions
+                .values()
+                .any(|r| r.session.id == session && r.session.user_id == user && r.lives(now));
             if !live {
                 return Ok(0);
             }

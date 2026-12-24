@@ -1845,6 +1845,65 @@ async fn postgres_an_accept_holds_no_invitation_while_it_waits(pool: sqlx::PgPoo
     assert_eq!(a.tenants.role_of(tid, guest.id).await.unwrap(), None);
 }
 
+/// Kimi review of MAIL-1, finding 5: a server of the previous release accepts an invitation (it
+/// locks the invitation, then the limit lock) while this one demotes or removes the person who
+/// made it. Postgres ends one of the two; the change here runs again and is stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_accept_of_the_previous_release_does_not_fail_a_removal(pool: sqlx::PgPool) {
+    use std::time::Duration;
+    let a = crate::identity::tests::postgres(pool.clone());
+    for remove in [false, true] {
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let eve = t.member.id;
+        a.tenants
+            .update_member(&oc, eve, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let guest = user(&a, "crossing").await;
+        let (inv, _) = a
+            .tenants
+            .invite(&ctx(tid, eve), guest.email, MemberRole::Member, None)
+            .await
+            .unwrap();
+        // The first lock of the old accept.
+        let mut old = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *old)
+            .await
+            .unwrap();
+        sqlx::query("select id from invitations where id = $1 for update")
+            .bind(inv.id)
+            .execute(&mut *old)
+            .await
+            .unwrap();
+        let tenants = a.tenants.clone();
+        let change = tokio::spawn(async move {
+            if remove {
+                tenants.remove_member(&oc, eve).await
+            } else {
+                let to = MemberRole::Member;
+                tenants.update_member(&oc, eve, to, None).await.map(|_| ())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!change.is_finished(), "the change waits for the invitation");
+        // Its second lock closes the circle. The change waits longer, so its check for a deadlock
+        // (after 1 s) comes first and it is the one that Postgres ends.
+        hold::lock_for_count(&mut old, tid)
+            .await
+            .expect("the old accept goes on");
+        old.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), change)
+            .await
+            .expect("the change goes on")
+            .unwrap()
+            .expect("the change runs again after the deadlock");
+        let role = (!remove).then_some(MemberRole::Member);
+        assert_eq!(a.tenants.role_of(tid, eve).await.unwrap(), role);
+    }
+}
+
 crate::conformance!(
     a_paused_agent_of_a_removed_person_stays_off,
     a_removed_person_keeps_no_role_in_the_graph,

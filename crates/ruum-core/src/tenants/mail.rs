@@ -284,7 +284,9 @@ fn encode_header(value: &str) -> String {
         .join("\r\n ")
 }
 
-/// Reads one (possibly multi-line) SMTP reply and checks its code.
+/// Reads one (possibly multi-line) SMTP reply and checks its code. The error has the codes only,
+/// never the text of the reply: a relay repeats the recipient there, and the outbox stores and
+/// logs the error (card MAIL-1).
 async fn expect<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R, code: u16) -> std::io::Result<()> {
     loop {
         let mut line = String::new();
@@ -296,8 +298,7 @@ async fn expect<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R, code: u16) -> std
         let got: u16 = line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0);
         if got != code {
             return Err(std::io::Error::other(format!(
-                "SMTP: expected {code}, got {}",
-                line.trim_end()
+                "SMTP: expected {code}, got {got}"
             )));
         }
         if line.as_bytes().get(3) != Some(&b'-') {
@@ -693,6 +694,36 @@ pub fn identity_linked_mail(m: &IdentityLinkedMail<'_>) -> Mail {
     }
 }
 
+/// The notice to the owner of an account that the identity provider reports another address for one
+/// of its identities (design 4.2.1). It does not name the new address and holds no token.
+pub fn identity_email_changed_mail(to: &str, at: OffsetDateTime, account_url: &str) -> Mail {
+    let day = date_words(at);
+    let text = format!(
+        "The email address of a sign-in of your Ruum account changed on {day}. The service that \
+         you sign in with reported another address. The address of your Ruum account stays as it \
+         was.\n\n\
+         If this was you, you have nothing to do.\n\n\
+         If this was not you, open your account page, end the sessions you do not know, and tell \
+         the people who run this Ruum server:\n{account_url}\n"
+    );
+    let html = format!(
+        "<p>The email address of a sign-in of your Ruum account changed on {day}. The service \
+         that you sign in with reported another address. The address of your Ruum account stays \
+         as it was.</p>\n\
+         <p>If this was you, you have nothing to do.</p>\n\
+         <p>If this was not you, open your <a href=\"{url}\">account page</a>, end the sessions \
+         you do not know, and tell the people who run this Ruum server.</p>\n",
+        url = html_escape(account_url),
+    );
+    Mail {
+        to: to.to_string(),
+        subject: "The address of a sign-in of your Ruum account changed".into(),
+        body: text,
+        html: Some(html),
+        reply_to: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,6 +951,36 @@ mod tests {
         .expect("the send ends by its own limit");
         let e = sent.unwrap_err().to_string();
         assert!(e.contains("took longer than"), "{e}");
+    }
+
+    /// Kimi review of MAIL-1, finding 4: a relay that repeats the recipient in its refusal does not
+    /// get it into the error, which the outbox stores and logs.
+    #[tokio::test]
+    async fn a_refusal_of_the_relay_gives_its_code_only() {
+        let mailer = relay(|stream| async move {
+            let mut s = BufReader::new(stream);
+            s.write_all(b"220 hi\r\n").await.unwrap();
+            let mut line = String::new();
+            while s.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let answer: &[u8] = if line.starts_with("RCPT") {
+                    b"550 <person@example.test> token-123 recipient rejected\r\n"
+                } else {
+                    b"250 ok\r\n"
+                };
+                if s.write_all(answer).await.is_err() {
+                    return;
+                }
+                line.clear();
+            }
+        })
+        .await;
+        let e = mailer
+            .send(invitation("https://x/", None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("expected 250, got 550"), "{e}");
+        assert!(!e.contains("person@") && !e.contains("token-123"), "{e}");
     }
 
     /// The relay resets the connection right after its last `250`: the mail is sent, whatever
