@@ -2094,7 +2094,10 @@ fn relation_places(ts: &[T]) -> Vec<bool> {
             T::LParen => open.push(here),
             T::RParen => here = open.pop().unwrap_or(false),
             t => match t.kw() {
-                Some("FROM") if i > 0 && ts[i - 1].is_kw("DISTINCT") => {}
+                Some("FROM")
+                    if i > 1
+                        && ts[i - 1].is_kw("DISTINCT")
+                        && (ts[i - 2].is_kw("IS") || ts[i - 2].is_kw("NOT")) => {}
                 Some("FROM" | "JOIN" | "TABLE" | "USING") => here = true,
                 Some("SELECT" | "WHERE" | "ON" | "HAVING" | "BY" | "VALUES") => here = false,
                 _ => {}
@@ -2173,10 +2176,12 @@ fn takes_every_row(ts: &[T], target: &Target, is_column: &dyn Fn(&T) -> bool) ->
         !in_subquery[i] || !is_target(&ts[i]) || (ts.get(i + 1) == Some(&T::Period) && !relation[i])
     });
     let of_target = |i: usize| match qualifier(i) {
-        // `t.x` or `schema.t.x`, not a field of a value: `(...).t.x`.
+        // `t.x`, not a field of a value: `(...).t.x`. `s.t.x` only where no other table can be `s`
+        // (`other_table.column.field`).
         Some(q) => {
             let period = |n: usize| i >= n && ts[i - n] == T::Period;
-            let field = period(3) && (i < 4 || !ts[i - 4].is_name() || period(5));
+            let schema = target.alone && !in_subquery[i] && i >= 4 && ts[i - 4].is_name();
+            let field = period(3) && (!schema || period(5));
             is_target(q) && !field && (!in_subquery[i] || correlated)
         }
         None => target.alone && !in_subquery[i] && !is_phrase(ts, i),
@@ -2829,6 +2834,8 @@ mod tests {
         for sql in [
             "delete from orders using people where people.id = 1",
             "delete from orders using people where score = 1",
+            "delete from orders using people where people.orders.id is not null",
+            "delete from orders where exists (select 1 from people where people.orders.id = 1)",
             "delete from orders where ('((1,2))'::orders).orders.id is not null",
             "delete from orders where ('(((1)),0)'::orders).label.orders.id is not null",
             "update orders set amount = 0 where (array['((1,2))'::orders])[1].orders.id is not null",
@@ -2846,6 +2853,7 @@ mod tests {
             ("from information_schema.tables", true),
             ("from people, information_schema.tables", true),
             ("from (people cross join information_schema.tables)", true),
+            ("union select distinct from information_schema.tables", true),
             ("from people where id = information_schema.tables", false),
             (
                 "from people where id is not distinct from information_schema.tables",
@@ -2878,7 +2886,8 @@ mod tests {
         assert!(!lite("update or fail orders set amount = 0 where id = 1"));
         for sql in [
             "delete from orders using people where orders.id = people.id and people.id = 1",
-            "delete from public.orders using people where public.orders.id = 1",
+            "delete from public.orders using people where orders.id = 1",
+            "delete from public.orders where public.orders.id = 1",
             "update orders o set amount = 0 from people p where p.id = o.id",
         ] {
             assert!(!d(sql), "{sql}");
