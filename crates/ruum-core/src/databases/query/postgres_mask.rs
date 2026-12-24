@@ -1082,7 +1082,8 @@ impl Footprint {
         f.all = f.refs_in(&ts, tables);
         f.items = f.select_list(&ts, tables);
         f.explain = ts.first().is_some_and(|t| t.is_kw("EXPLAIN"));
-        f.destructive_reasons = destructive_reasons(&ts);
+        let is_column = |t: &T| t.name(f.fold).is_some_and(|n| tables.has_column(&n));
+        f.destructive_reasons = destructive_reasons(&ts, &is_column);
         f.destructive = !f.destructive_reasons.is_empty();
         f.writes = writes(&ts);
         f.insert_all = insert_all(&ts, fold);
@@ -1794,7 +1795,10 @@ fn alias_name(t: &T, fold: bool) -> Option<Name> {
 /// Why the statement is destructive: `TRUNCATE`, or a `DELETE` or `UPDATE` without a `WHERE` at
 /// its own depth (not `DO UPDATE` of `ON CONFLICT`, `FOR UPDATE`, `THEN UPDATE` / `THEN DELETE`
 /// of `MERGE`).
-fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::ApprovalReason> {
+fn destructive_reasons(
+    ts: &[T],
+    is_column: &dyn Fn(&T) -> bool,
+) -> Vec<crate::databases::access::approvals::ApprovalReason> {
     use crate::databases::access::approvals::ApprovalReason;
     let depth = depths(ts);
     let mut out = Vec::new();
@@ -1833,7 +1837,7 @@ fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::App
         let at = |k: &str, from: usize| (from..end).find(|&j| depth[j] == d && ts[j].is_kw(k));
         let has_where = at("WHERE", i + 1).is_some_and(|w| {
             let stop = at("RETURNING", w).unwrap_or(end);
-            !takes_every_row(&ts[w + 1..stop])
+            !takes_every_row(&ts[w + 1..stop], is_column)
         });
         if !has_where {
             push(if is_delete {
@@ -1847,37 +1851,11 @@ fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::App
 }
 
 /// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
-/// an `OR` where no part names a column (`true`, `1 = 1`, `$1`) or each part compares a column with
-/// itself. Not a proof: `id > 0` names a column and counts as a condition.
-fn takes_every_row(ts: &[T]) -> bool {
-    /// The words of a condition that are no column.
-    const WORDS: &[&str] = &[
-        "AND",
-        "BETWEEN",
-        "CASE",
-        "CAST",
-        "CURRENT_DATE",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_USER",
-        "DISTINCT",
-        "ELSE",
-        "END",
-        "EXISTS",
-        "FALSE",
-        "FROM",
-        "ILIKE",
-        "IN",
-        "IS",
-        "LIKE",
-        "NOT",
-        "NULL",
-        "OR",
-        "SELECT",
-        "THEN",
-        "TRUE",
-        "UNKNOWN",
-        "WHEN",
-    ];
+/// an `OR` that names no known column (`true`, `1 = 1`, `$1`, `cast(true as boolean)`), or that
+/// compares one column with itself and nothing else (`id = id`, `id is not distinct from id`).
+/// A name that no table has (also a column that the server does not know yet) is no column, so
+/// such a statement asks a person. Not a proof: `id > 0` and `id = 1 or id <> 1` count as conditions.
+fn takes_every_row(ts: &[T], is_column: &dyn Fn(&T) -> bool) -> bool {
     fn parts<'a>(ts: &'a [T], by: &str) -> Vec<&'a [T]> {
         let depth = depths(ts);
         let mut out = Vec::new();
@@ -1891,35 +1869,41 @@ fn takes_every_row(ts: &[T]) -> bool {
         out.push(&ts[start..]);
         out
     }
+    let text = |t: &T| match t {
+        T::Word(_, text) | T::Quoted(text) => text.to_lowercase(),
+        _ => String::new(),
+    };
     let mut ts = ts;
-    while let [rest @ .., T::SemiColon] = ts {
-        ts = rest;
-    }
     while ts.first() == Some(&T::LParen) && skip_group(ts, 0) == ts.len() && ts.len() > 2 {
         ts = &ts[1..ts.len() - 1];
     }
-    let or = parts(ts, "OR");
-    if or.len() > 1 {
-        return or.into_iter().any(takes_every_row);
-    }
-    let and = parts(ts, "AND");
-    // `BETWEEN 1 AND 5`: its first part names the column.
-    if and.len() > 1 {
-        return and.into_iter().all(takes_every_row);
-    }
-    if let Some(half) = ts.len().checked_sub(1).map(|n| n / 2)
-        && half > 0
-        && ts.len() == 2 * half + 1
-        && ts[half] == T::Other
-        && ts[..half] == ts[half + 1..]
-    {
+    let columns: Vec<usize> = (0..ts.len())
+        .filter(|&i| {
+            let next = ts.get(i + 1);
+            is_column(&ts[i]) && next != Some(&T::LParen) && next != Some(&T::Period)
+        })
+        .collect();
+    if columns.is_empty() {
         return true;
     }
-    !ts.iter().enumerate().any(|(i, t)| match t {
-        T::Quoted(_) => true,
-        T::Word(up, _) => !WORDS.contains(&up.as_str()) && ts.get(i + 1) != Some(&T::LParen),
-        _ => false,
-    })
+    // One column, more than once, and no value next to it (`a.id = b.id` is a join).
+    let names: HashSet<String> = columns.iter().map(|&i| text(&ts[i])).collect();
+    let tables: HashSet<String> = columns
+        .iter()
+        .filter(|&&i| i >= 2 && ts[i - 1] == T::Period)
+        .map(|&i| text(&ts[i - 2]))
+        .collect();
+    let value = ts.iter().any(|t| *t == T::Lit || t.is_kw("SELECT"));
+    if columns.len() > 1 && names.len() == 1 && tables.len() < 2 && !value {
+        return true;
+    }
+    let or = parts(ts, "OR");
+    if or.len() > 1 {
+        return or.into_iter().any(|p| takes_every_row(p, is_column));
+    }
+    // `BETWEEN 1 AND 5`: its first part names the column.
+    let and = parts(ts, "AND");
+    and.len() > 1 && and.into_iter().all(|p| takes_every_row(p, is_column))
 }
 
 /// Whether a statement changes rows (see [`Footprint::writes`]): a DML keyword that is not part
@@ -2409,6 +2393,12 @@ mod tests {
             "id = id",
             "orders.id = orders.id",
             "true returning id",
+            "cast(true as boolean)",
+            "true::boolean",
+            "id is not distinct from id",
+            "id::integer = orders.id",
+            "id is null or id is not null",
+            "no_such_column = 1",
             "true;",
         ] {
             assert!(d(&format!("delete from orders where {all}")), "{all}");
@@ -2425,6 +2415,9 @@ mod tests {
             "id = 1 or amount = 2",
             "\"id\" = 1",
             "lower(label) = 'a'",
+            "id is null",
+            "id in (select id from people)",
+            "orders.id = people.id",
             "exists (select 1 from people where people.id = orders.id)",
         ] {
             assert!(!d(&format!("delete from orders where {some}")), "{some}");

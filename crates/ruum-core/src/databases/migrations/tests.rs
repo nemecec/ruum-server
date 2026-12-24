@@ -2415,7 +2415,8 @@ async fn an_agents_migration_never_moves_a_secret_on_postgres() {
             "0001_init",
             "create table keys (id integer primary key, k text);\n\
              create table plants (id integer primary key, name text);\n\
-             create view shown as select id, upper(k) as u from keys",
+             create view shown as select id, upper(k) as u from keys;\n\
+             create materialized view kept as select id, k as u from keys",
         ),
         &[
             ("public.keys.id", DataClass::Normal),
@@ -2432,6 +2433,7 @@ async fn an_agents_migration_never_moves_a_secret_on_postgres() {
         "alter table keys rename to old_keys",
         "insert into plants select id, k from keys",
         "insert into plants select id, u from shown",
+        "create table sink (id integer, u text); insert into sink select id, u from kept",
         "create view w as select id, k as x from keys; insert into plants select id, x from w",
     ] {
         let (status, name, text) = code(
