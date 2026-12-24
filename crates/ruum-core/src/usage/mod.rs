@@ -190,6 +190,23 @@ pub struct UsageEvent {
 pub trait UsageSink: Send + Sync {
     /// Records one event. A negative quantity is refused.
     async fn record(&self, event: UsageEvent) -> Result<()>;
+
+    /// Takes the room for one event before work that must not happen without its usage and that
+    /// cannot be undone (the ingest files issues before it charges, card TELE-KEEP). After this the
+    /// event can always be recorded ([`HeldUsage::commit`]); without the commit nothing is
+    /// recorded and the room is free again. A sink that cannot promise this refuses, as this
+    /// default does.
+    async fn hold(&self, event: UsageEvent) -> Result<Box<dyn HeldUsage + '_>> {
+        Err(Error::Internal(format!(
+            "this usage sink holds no room ({:?})",
+            event.meter
+        )))
+    }
+}
+
+/// An event that [`UsageSink::hold`] accepted. Dropped without a commit, it is not recorded.
+pub trait HeldUsage: Send {
+    fn commit(self: Box<Self>);
 }
 
 /// The key of one counter of [`MemoryUsageSink`].
@@ -212,6 +229,17 @@ pub struct MemoryUsageSink {
 impl MemoryUsageSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn add(&self, event: &UsageEvent) {
+        let key = key_of(event.tenant, event.app, event.charged, event.meter);
+        *self
+            .counters
+            .lock()
+            .expect("usage lock")
+            .entry(key)
+            .or_insert(0) += event.quantity;
+        *self.events.lock().expect("usage lock") += 1;
     }
 
     /// The sum of one counter.
@@ -267,14 +295,22 @@ impl UsageSink for MemoryUsageSink {
                 event.meter, event.quantity
             )));
         }
-        let key = key_of(event.tenant, event.app, event.charged, event.meter);
-        *self
-            .counters
-            .lock()
-            .expect("usage lock")
-            .entry(key)
-            .or_insert(0) += event.quantity;
-        *self.events.lock().expect("usage lock") += 1;
+        self.add(&event);
         Ok(())
+    }
+
+    async fn hold(&self, event: UsageEvent) -> Result<Box<dyn HeldUsage + '_>> {
+        Ok(Box::new(HeldInMemory { sink: self, event }))
+    }
+}
+
+struct HeldInMemory<'a> {
+    sink: &'a MemoryUsageSink,
+    event: UsageEvent,
+}
+
+impl HeldUsage for HeldInMemory<'_> {
+    fn commit(self: Box<Self>) {
+        self.sink.add(&self.event);
     }
 }

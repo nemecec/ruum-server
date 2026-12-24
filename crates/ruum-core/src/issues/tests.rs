@@ -3420,6 +3420,58 @@ mod monitoring {
         }
     }
 
+    /// Kimi review of TELE-KEEP, round 2, finding 3: a batch that the meter refuses leaves no issue,
+    /// node, version or journal entry behind, because the room for the charge comes first.
+    #[tokio::test]
+    async fn a_full_meter_leaves_no_issue_behind() {
+        use crate::usage::buffer::BufferedSink;
+        use crate::usage::memory::MemoryUsageStore;
+        use crate::usage::quota::Room;
+        use crate::usage::{MemoryUsageSink, UsageSink};
+
+        let mut w = world().await;
+        let telemetry = |w: &World, usage: Arc<dyn UsageSink>| {
+            let keys = (*w.s.tenant_keys).clone();
+            Arc::new(t::query::TelemetryService::memory(keys, usage, None))
+        };
+        let full = Room {
+            all: 0,
+            shared: 0,
+            tenant: 0,
+            reserved: 0,
+        };
+        let usage = BufferedSink::with_room(Arc::new(MemoryUsageStore::new()), full);
+        w.s.telemetry = telemetry(&w, Arc::new(usage));
+        let id = source(&w).await;
+        let batch = || Batch {
+            logs: (0..3)
+                .map(|i| {
+                    let mut r = exception("o-1");
+                    r.attributes[0] = Attribute::new("exception.type", format!("Kind{i}Error"));
+                    r
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let journal = || async {
+            let page = w.s.journal.read(&w.o(), None, 1000).await.unwrap();
+            page.items.len()
+        };
+        let before = journal().await;
+        let refused = w.s.telemetry.ingest(&w.s, &id, batch()).await;
+        assert!(refused.is_err(), "a full meter must refuse the batch");
+        assert!(groups(&w, id.app).await.is_empty());
+        assert_eq!(journal().await, before);
+        let filter = t::TelemetryFilter::app(id.app);
+        let stored = w.s.telemetry.store().read(id.tenant, &filter).await;
+        assert!(stored.unwrap().is_empty());
+
+        // With room the same batch files its issues.
+        w.s.telemetry = telemetry(&w, Arc::new(MemoryUsageSink::new()));
+        w.s.telemetry.ingest(&w.s, &id, batch()).await.unwrap();
+        assert_eq!(groups(&w, id.app).await.len(), 3);
+    }
+
     /// Backlog T-202: a batch refused during monitoring preparation is not charged to
     /// `Meter::TelemetryBytes`.
     #[tokio::test]

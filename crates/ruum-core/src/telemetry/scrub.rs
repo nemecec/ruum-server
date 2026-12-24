@@ -1291,8 +1291,8 @@ fn runs(b: &[u8], out: &mut Vec<Match>) {
 }
 
 /// Whether an IPv6 address of the public internet or of a private network can start with this
-/// group: the ranges in use (`2001`, `2400` to `2fff`, `3ffe`), private, link-local and multicast
-/// addresses. `a256` of `Sha256::default` and `2048` are none.
+/// group: the ranges in use (`2001`, `2400` to `2fff`, `3ffe`), private, link-local, site-local and
+/// multicast addresses. `a256` of `Sha256::default` and `2048` are none.
 fn starts_an_address(group: &str) -> bool {
     let g = group.to_ascii_lowercase();
     let b = g.as_bytes();
@@ -1305,20 +1305,12 @@ fn starts_an_address(group: &str) -> bool {
         }
 }
 
-/// Whether a private (`fc00::/7`) or link-local address (`fe80::/10`) starts with this group.
-fn is_private(group: &str) -> bool {
-    let g = group.to_ascii_lowercase();
-    let b = g.as_bytes();
-    b.len() == 4
-        && b[0] == b'f'
-        && (matches!(b[1], b'c' | b'd')
-            || (b[1] == b'e' && matches!(b[2], b'8' | b'9' | b'a' | b'b')))
-}
-
-/// Whether a group that an address starts with ([`starts_an_address`]), as a whole word, is no name
-/// that code uses. `Feed::face` is a path; `ffAe::caFe` is an address in any mix of cases.
-fn is_no_name(group: &str) -> bool {
-    starts_an_address(group) && !group.eq_ignore_ascii_case("feed")
+/// Whether an English word can end with this group, so that a piece of a name such as
+/// `NewsFeed::default`, `Buffed::default` or `Coffee::decode` starts like an address in use.
+fn ends_a_word(group: &str) -> bool {
+    ["feed", "ffed", "ffee"]
+        .iter()
+        .any(|w| group.eq_ignore_ascii_case(w))
 }
 
 /// Whether `cand` (bounded by `prev` and `next` in the surrounding text) is an IPv6 address and
@@ -1326,8 +1318,10 @@ fn is_no_name(group: &str) -> bool {
 /// `Vec::new` (backlog T-176, T-180).
 ///
 /// A path of two names is the hard case: `name::name`, where the second name starts with a letter
-/// (no name starts with a digit). Such a run is an address only when its first group is one that
-/// addresses in use start with, or when it stands alone with two groups of four.
+/// (no name starts with a digit). Such a run is an address when its first group is one that
+/// addresses in use start with ([`starts_an_address`]), in any mix of cases and also inside a longer
+/// word, except inside a word with one of the endings of [`ends_a_word`]. With another first group it
+/// is an address only when it stands alone with two groups of four.
 fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool {
     let colons = cand.matches(':').count();
     if colons < 2 || !cand.bytes().any(|b| b.is_ascii_hexdigit()) {
@@ -1348,12 +1342,10 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
         colons == 2 && !a.is_empty() && b.starts_with(|c: char| c.is_alphabetic())
     });
     if let Some((first, second)) = path {
-        let alone = !touched && first.len() == 4 && second.len() == 4;
-        let shape = starts_an_address(first) || alone;
-        // Without a digit a word like `Buffed::default` holds such a group too (`ffed`); no word ends
-        // like a private address (`fdab`, `feab`), so there any mix of cases is an address too.
-        return shape
-            && (has_digit || is_private(first) || (!touched && (one_case || is_no_name(first))));
+        if starts_an_address(first) {
+            return !touched || has_digit || !ends_a_word(first);
+        }
+        return !touched && first.len() == 4 && second.len() == 4 && (has_digit || one_case);
     }
     if lettered && touched {
         // A run that a letter or digit touches (`x2001:db8::1`, `ec::` of `Vec::new`).
@@ -1364,9 +1356,7 @@ fn is_ipv6_candidate(cand: &str, prev: Option<char>, next: Option<char>) -> bool
     has_digit
         || groups.len() > 2
         || colons > 2
-        || (!cand.starts_with(':')
-            && starts_an_address(groups[0])
-            && (one_case || is_no_name(groups[0])))
+        || (!cand.starts_with(':') && starts_an_address(groups[0]))
 }
 
 /// Scans maximal ASCII runs matching `in_run` and invokes `on_match(start, end)` for the first
@@ -1449,7 +1439,7 @@ fn scan_ip_runs(
 
 /// The IPv6 addresses in `text`, in order, without the code paths that only look like one
 /// ([`is_ipv6_candidate`]; backlog T-176, T-180).
-pub fn ipv6_addresses(text: &str) -> Vec<std::ops::Range<usize>> {
+fn ipv6_addresses(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     scan_ip_runs(
         text,

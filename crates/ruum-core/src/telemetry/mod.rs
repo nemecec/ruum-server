@@ -1250,6 +1250,8 @@ impl PipelineIngest {
     ///
     /// - **Routing before charging** (backlog T-202): a batch that is refused because its errors
     ///   cannot be routed is not charged.
+    /// - **Room for the charge before routing**: a full meter refuses the batch before any issue is
+    ///   made, reopened or moved, because the routing cannot be undone.
     /// - **Charging before storing**: when metering fails, nothing is stored (no stored telemetry
     ///   without usage). A store failure after it charges bytes that were not stored, for the whole
     ///   batch or for one signal; that is the safe side for budgets and hard caps (design 21.5).
@@ -1270,6 +1272,17 @@ impl PipelineIngest {
         visitor: errors::Visitor<'_>,
     ) -> Result<()> {
         let bytes = out.byte_size();
+        let event = UsageEvent {
+            tenant: identity.tenant,
+            app: identity.app,
+            deployment: None,
+            // Charged to the app, never a visitor (decision 0006-18, card G-2).
+            charged: Charged::App,
+            meter: Meter::TelemetryBytes,
+            quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
+            at: crate::now(),
+        };
+        let charge = self.usage.hold(event).await?;
         let mut routed = match &self.services {
             Some(s) => {
                 let monitor = &s.telemetry.monitor;
@@ -1282,18 +1295,7 @@ impl PipelineIngest {
             }
             None => None,
         };
-        self.usage
-            .record(UsageEvent {
-                tenant: identity.tenant,
-                app: identity.app,
-                deployment: None,
-                // Charged to the app, never a visitor (decision 0006-18, card G-2).
-                charged: Charged::App,
-                meter: Meter::TelemetryBytes,
-                quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
-                at: crate::now(),
-            })
-            .await?;
+        charge.commit();
         report.bytes = bytes as u64;
 
         let ClassifiedBatch {
