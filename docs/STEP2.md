@@ -1163,7 +1163,7 @@ Goal:        Statement approvals in `queryDatabase` (split from A-2; run 51, car
              agent answers `202` with a `DatabaseApproval` (`tables`, `estimated_rows`), and runs
              once with `approval_id` after a person approves.
 May change:  crates/ruum-core/src/databases/query/, crates/ruum-core/src/databases/access/,
-             crates/ruum-dbengine/ (`truncate_tables`), migration 0084,
+             crates/ruum-dbengine/ (`truncate_tables`), migration 0089,
              crates/ruum-api/src/routes/databases/query.rs, contracts/openapi.yaml (additive),
              web/src/pages/databases/, crates/ruum-testkit/.
 Done when:   nothing of these runs without an approval; an approval works once, within 15 minutes,
