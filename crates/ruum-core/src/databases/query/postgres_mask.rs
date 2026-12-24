@@ -2037,6 +2037,28 @@ fn is_phrase(ts: &[T], i: usize) -> bool {
         || ["NFC", "NFD", "NFKC", "NFKD"].iter().any(|k| is(k))
 }
 
+/// Whether the name at `i` stands where a subquery names its tables, so that it can be a schema
+/// (`from s.t`): the last clause word before it, out of closed parentheses, is `FROM`, `JOIN`,
+/// `USING` or `TABLE`. An expression after a `FROM` (`extract(year from t.x)`) counts as such a
+/// place too.
+fn is_relation(ts: &[T], i: usize) -> bool {
+    let mut closed = 0;
+    for j in (0..i).rev() {
+        match &ts[j] {
+            T::RParen => closed += 1,
+            T::LParen if closed > 0 => closed -= 1,
+            t if closed == 0 => match t.kw() {
+                Some("FROM") if j > 0 && ts[j - 1].is_kw("DISTINCT") => {}
+                Some("FROM" | "JOIN" | "TABLE" | "USING") => return true,
+                Some("SELECT" | "WHERE" | "ON" | "HAVING" | "BY" | "VALUES") => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
 /// an `OR` that names no known column (`true`, `1 = 1`, `$1`, `cast(true as boolean)`), or that
 /// compares one column with itself and nothing else (`id = id`, `id is not distinct from id`).
@@ -2102,8 +2124,11 @@ fn takes_every_row(ts: &[T], target: &Target, is_column: &dyn Fn(&T) -> bool) ->
     let is_target = |t: &T| target.name.is_some() && exact(t, target.fold) == target.name;
     // The target, used only as `t.x` in the subqueries.
     let correlated = || {
-        (0..ts.len())
-            .all(|i| !in_subquery[i] || !is_target(&ts[i]) || ts.get(i + 1) == Some(&T::Period))
+        (0..ts.len()).all(|i| {
+            !in_subquery[i]
+                || !is_target(&ts[i])
+                || (ts.get(i + 1) == Some(&T::Period) && !is_relation(ts, i))
+        })
     };
     let of_target = |i: usize| match qualifier(i) {
         Some(q) => is_target(q) && (!in_subquery[i] || correlated()),
@@ -2744,6 +2769,28 @@ mod tests {
             "delete from public.orders using other.orders where other.orders.id = 1",
         ] {
             assert!(d(sql), "{sql}");
+        }
+        // The changed table has the name of a schema.
+        let mut schema = map();
+        schema.add("information_schema", "tables", DataClass::Normal);
+        for (rest, all) in [
+            ("from information_schema.tables", true),
+            ("from people, information_schema.tables", true),
+            ("from (people cross join information_schema.tables)", true),
+            ("from people where id = information_schema.tables", false),
+            (
+                "from people where id is not distinct from information_schema.tables",
+                false,
+            ),
+        ] {
+            for head in [
+                "delete from information_schema",
+                "update information_schema set tables = 0",
+            ] {
+                let sql = format!("{head} where exists (select 1 {rest})");
+                let f = Footprint::of(EngineKind::Postgres, &sql, &schema);
+                assert_eq!(f.destructive(), all, "{sql}");
+            }
         }
         let lite = |sql: &str| Footprint::of(EngineKind::Sqlite, sql, &m).destructive();
         assert!(lite(
