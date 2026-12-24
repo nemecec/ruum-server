@@ -71,6 +71,7 @@
 //! # Destructive statements ([`Footprint::destructive`])
 //!
 //! `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` (also inside a `WITH`), and schema changes
+//! (a `WHERE` that holds for every row by its form, like `WHERE true`, counts as none)
 //! of an agent never run at once (contract: `202` with an approval, card A-2).
 
 use super::own_schema;
@@ -140,6 +141,15 @@ impl ClassMap {
         } else {
             self.exact_names.get(&name.text).copied()
         }
+    }
+
+    /// Whether a column is `secret`: of any table, or of the tables that `words` can name (in
+    /// lower case, [`super::rules::statement_words`]).
+    pub fn has_secret(&self, words: Option<&BTreeSet<String>>) -> bool {
+        self.tables.iter().any(|(t, cols)| {
+            words.is_none_or(|w| w.contains(&t.to_lowercase()))
+                && cols.values().any(|c| *c == DataClass::Secret)
+        })
     }
 
     /// The class of a column, if the map has it.
@@ -1817,16 +1827,14 @@ fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::App
             continue;
         }
         let d = depth[i];
-        let mut has_where = false;
-        for j in i + 1..ts.len() {
-            if depth[j] < d || (ts[j] == T::RParen && depth[j] == d) {
-                break;
-            }
-            if depth[j] == d && ts[j].is_kw("WHERE") {
-                has_where = true;
-                break;
-            }
-        }
+        let end = (i + 1..ts.len())
+            .find(|&j| depth[j] < d || (ts[j] == T::RParen && depth[j] == d))
+            .unwrap_or(ts.len());
+        let at = |k: &str, from: usize| (from..end).find(|&j| depth[j] == d && ts[j].is_kw(k));
+        let has_where = at("WHERE", i + 1).is_some_and(|w| {
+            let stop = at("RETURNING", w).unwrap_or(end);
+            !takes_every_row(&ts[w + 1..stop])
+        });
         if !has_where {
             push(if is_delete {
                 ApprovalReason::DeleteWithoutWhere
@@ -1836,6 +1844,82 @@ fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::App
         }
     }
     out
+}
+
+/// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
+/// an `OR` where no part names a column (`true`, `1 = 1`, `$1`) or each part compares a column with
+/// itself. Not a proof: `id > 0` names a column and counts as a condition.
+fn takes_every_row(ts: &[T]) -> bool {
+    /// The words of a condition that are no column.
+    const WORDS: &[&str] = &[
+        "AND",
+        "BETWEEN",
+        "CASE",
+        "CAST",
+        "CURRENT_DATE",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_USER",
+        "DISTINCT",
+        "ELSE",
+        "END",
+        "EXISTS",
+        "FALSE",
+        "FROM",
+        "ILIKE",
+        "IN",
+        "IS",
+        "LIKE",
+        "NOT",
+        "NULL",
+        "OR",
+        "SELECT",
+        "THEN",
+        "TRUE",
+        "UNKNOWN",
+        "WHEN",
+    ];
+    fn parts<'a>(ts: &'a [T], by: &str) -> Vec<&'a [T]> {
+        let depth = depths(ts);
+        let mut out = Vec::new();
+        let mut start = 0;
+        for i in 0..ts.len() {
+            if depth[i] == 0 && ts[i].is_kw(by) {
+                out.push(&ts[start..i]);
+                start = i + 1;
+            }
+        }
+        out.push(&ts[start..]);
+        out
+    }
+    let mut ts = ts;
+    while let [rest @ .., T::SemiColon] = ts {
+        ts = rest;
+    }
+    while ts.first() == Some(&T::LParen) && skip_group(ts, 0) == ts.len() && ts.len() > 2 {
+        ts = &ts[1..ts.len() - 1];
+    }
+    let or = parts(ts, "OR");
+    if or.len() > 1 {
+        return or.into_iter().any(takes_every_row);
+    }
+    let and = parts(ts, "AND");
+    // `BETWEEN 1 AND 5`: its first part names the column.
+    if and.len() > 1 {
+        return and.into_iter().all(takes_every_row);
+    }
+    if let Some(half) = ts.len().checked_sub(1).map(|n| n / 2)
+        && half > 0
+        && ts.len() == 2 * half + 1
+        && ts[half] == T::Other
+        && ts[..half] == ts[half + 1..]
+    {
+        return true;
+    }
+    !ts.iter().enumerate().any(|(i, t)| match t {
+        T::Quoted(_) => true,
+        T::Word(up, _) => !WORDS.contains(&up.as_str()) && ts.get(i + 1) != Some(&T::LParen),
+        _ => false,
+    })
 }
 
 /// Whether a statement changes rows (see [`Footprint::writes`]): a DML keyword that is not part
@@ -2312,6 +2396,39 @@ mod tests {
         assert!(d(
             "update orders set amount = (select max(score) from people where id = 1)"
         ));
+        for all in [
+            "true",
+            "1 = 1",
+            "(true)",
+            "not false",
+            "$1",
+            "now() is not null",
+            "exists (select 1)",
+            "id = 1 or true",
+            "(id = 1 or (1 = 1 and true))",
+            "id = id",
+            "orders.id = orders.id",
+            "true returning id",
+            "true;",
+        ] {
+            assert!(d(&format!("delete from orders where {all}")), "{all}");
+            assert!(
+                d(&format!("update orders set amount = 0 where {all}")),
+                "{all}"
+            );
+        }
+        for some in [
+            "id between 1 and 5",
+            "id = 1 and true",
+            "id = $1",
+            "(id = 1)",
+            "id = 1 or amount = 2",
+            "\"id\" = 1",
+            "lower(label) = 'a'",
+            "exists (select 1 from people where people.id = orders.id)",
+        ] {
+            assert!(!d(&format!("delete from orders where {some}")), "{some}");
+        }
         assert!(!d("delete from orders where id = 1"));
         assert!(!d("update orders set amount = 0 where id = 1"));
         assert!(!d(

@@ -1114,7 +1114,16 @@ pub async fn query_at(
     let elapsed = started.elapsed();
     let query_id = Uuid::now_v7();
     if t.row.is_some() {
-        write_log(svc, ctx, id, query_id, draft, &result, trace, elapsed).await?;
+        let logged = write_log(svc, ctx, id, query_id, draft, &result, trace, elapsed).await;
+        match logged {
+            Err(e) if trace.spent => {
+                tracing::error!(error = %e, approval = ?trace.approval_id, "no log entry of an approved statement");
+                // The answer of the run is not lost with its log entry: the approval is used up.
+                result?;
+                return Err(agent_statements::ran_without_log());
+            }
+            other => other?,
+        }
     }
     match result? {
         RunOutcome::Approval(approval) => Ok(QueryAnswer::Approval(approval)),
@@ -1265,6 +1274,8 @@ async fn run(
     let schema_change = statement == rules::StatementKind::SchemaChange;
     let mut needs_approval = is_agent && schema_change;
     if needs_approval {
+        // First, so that no other hint sends the agent on to `applyDatabaseMigration`.
+        agent_statements::check_secret_reach(engine, &req.sql, &classes, None).await?;
         agent_statements::check_schema_change(engine, &req.sql, hides_literal).await?;
     }
     // A `TRUNCATE` of an agent: the engine empties the tables as their owner, so the statement
@@ -1378,7 +1389,15 @@ async fn run(
             .catalog(&row.database_ref())
             .await
             .map_err(|e| engine_problem(e, manage))?;
-        let schema = agent_statements::schema_fingerprint(engine, &req.sql, &catalog);
+        let views = agent_statements::named_views(
+            &**engine_impl,
+            engine,
+            &row.database_ref(),
+            &req.sql,
+            &catalog,
+        )
+        .await?;
+        let schema = agent_statements::schema_fingerprint(engine, &req.sql, &catalog, &views);
         let Some(approval_id) = req.approval_id else {
             let reasons = agent_statements::approval_reasons(
                 schema_change,
@@ -1432,6 +1451,10 @@ async fn run(
             return Err(agent_statements::access_changed());
         }
         trace.grant_id = now.grant_id;
+        if schema_change {
+            let classes = agent_statements::classes_now(svc, ctx.tenant, id, engine).await?;
+            agent_statements::check_secret_reach(engine, &req.sql, &classes, None).await?;
+        }
         let taken = svc
             .take_statement(
                 ctx,

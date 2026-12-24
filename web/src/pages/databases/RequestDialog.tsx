@@ -250,7 +250,8 @@ function RequestBody(props: {
       {pending && decide.ok === false && <Note>{t(decide.key, decide.values)}</Note>}
       <ErrorNote
         error={error}
-        text={error instanceof RuumApiError && error.status === 409 ? t('database.review.conflict') : undefined}
+        // Another 409 (the limit of restore points, a database that is not ready) leaves the request pending.
+        text={!pending && error instanceof RuumApiError && error.status === 409 ? t('database.review.conflict') : undefined}
       />
 
       {pending && decide.ok ? (
