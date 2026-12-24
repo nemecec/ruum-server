@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { databaseState, dbIds } from '../../mocks/databases'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
+import { tableNames } from '../../pages/databases/helpers'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests, type Seen } from '../requests'
 
@@ -625,6 +626,17 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     const d = await dialog('Review the change from Claude Desktop')
     expect(within(d).getByText(/wants to delete every row of "plants\u27E8U\+200B\u27E9", "a, b", beds in garden\./)).toBeInTheDocument()
     expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
+  })
+
+  it('writes table names as in SQL, each part in quotes once (A2W)', () => {
+    expect(tableNames(['plants', 'extensions.t', 'a, b', 'My schema.t', '"a.b"', 'x."a""b"', 'Täht_1$'])).toBe(
+      'plants, extensions.t, "a, b", "My schema".t, "a.b", x."a""b", Täht_1$',
+    )
+  })
+
+  it('marks a letter that nobody sees in a table name (A2W)', () => {
+    expect(tableNames(['a\u3164'])).not.toBe(tableNames(['a']))
+    expect(tableNames(['a\u3164'])).toContain('3164')
   })
 
   it('shows the grant restore point time and use count when the server sends them (U2A-4)', async () => {

@@ -708,7 +708,7 @@ fn stored_length(engine: EngineKind, name: &str) -> &str {
 
 /// An identifier as the engine stores it: Postgres cuts a long name and folds an unquoted one to
 /// lower case (ASCII letters only). The parser made one quote of a doubled one already.
-fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
+pub fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
     let name = stored_length(engine, &i.value);
     if engine == EngineKind::Postgres && i.quote_style.is_none() {
         name.to_ascii_lowercase()

@@ -137,9 +137,14 @@ export function mainReason(a: Approval): string {
   return order.find((r) => a.reasons.includes(r as Approval['reasons'][number])) ?? 'other'
 }
 
-/** Table names as a list. A name with other characters than letters, digits, `_`, `$` and `.` is quoted, so `a, b` is one table. */
+/**
+ * Table names as a list, written as in SQL, so `a, b` is one table. The server gives `schema.name`
+ * and puts a part with a dot or a quote in it in quotes; here every other part that is not only
+ * letters, digits, `_` and `$` gets them too.
+ */
 export function tableNames(names: string[]): string {
-  return names.map((n) => (/^[\p{L}\p{N}_$.]+$/u.test(n) ? n : `"${shownName(n).replaceAll('"', '""')}"`)).join(', ')
+  const part = (p: string) => (p.startsWith('"') || /^[\p{L}\p{N}_$]+$/u.test(p) ? p : `"${p}"`)
+  return names.map((n) => shownName((n.match(/"(?:[^"]|"")*"|[^."]+/g) ?? [n]).map(part).join('.'))).join(', ')
 }
 
 /** "delete every row of plants in garden" or "delete every row of a table in garden" (copy.md 3.8, U2A-2). */

@@ -184,6 +184,10 @@ fn planned_columns_of_a_postgres_migration() {
     assert_eq!(p[3].suggested_class, Some(DataClass::Normal));
     assert_eq!(p[0].suggested_class, None);
     assert!(p.iter().all(|c| c.decided_class.is_none()));
+    // The names that Postgres stores: ASCII letters fold, 63 bytes stay.
+    let up = format!("alter table ÄB add column {} text", "c".repeat(64));
+    let p = planned_columns(EngineKind::Postgres, &up, &HashMap::new()).unwrap();
+    assert_eq!((p[0].table.as_str(), p[0].column.len()), ("Äb", 63));
     // A statement that makes no column gives none.
     assert!(
         planned_columns(

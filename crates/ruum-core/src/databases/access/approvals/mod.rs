@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use ruum_dbengine::{DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, ObjectName, Statement};
+use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ObjectName, Statement};
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -486,21 +486,16 @@ fn unparsed_migration() -> Error {
     )
 }
 
-/// A name as the engine stores it: Postgres folds an unquoted name to lower case.
-fn ident(engine: EngineKind, i: &Ident) -> String {
-    if engine == EngineKind::Postgres && i.quote_style.is_none() {
-        i.value.to_lowercase()
-    } else {
-        i.value.clone()
-    }
-}
-
 /// The schema and the table of a name; the database's own schema when the name has none.
 fn schema_and_table(engine: EngineKind, name: &ObjectName) -> (String, String) {
     let parts: Vec<String> = name
         .0
         .iter()
-        .map(|p| p.as_ident().map(|i| ident(engine, i)).unwrap_or_default())
+        .map(|p| {
+            p.as_ident()
+                .map(|i| rules::ident_text(engine, i))
+                .unwrap_or_default()
+        })
         .collect();
     match parts.as_slice() {
         [.., schema, table] => (schema.clone(), table.clone()),
@@ -540,7 +535,7 @@ fn parse_planned(
                     push(
                         &schema,
                         &table,
-                        ident(engine, &col.name),
+                        rules::ident_text(engine, &col.name),
                         ColumnChange::Added,
                         Some(col.data_type.to_string()),
                     );
@@ -553,7 +548,7 @@ fn parse_planned(
                         AlterTableOperation::AddColumn { column_def, .. } => push(
                             &schema,
                             &table,
-                            ident(engine, &column_def.name),
+                            rules::ident_text(engine, &column_def.name),
                             ColumnChange::Added,
                             Some(column_def.data_type.to_string()),
                         ),
@@ -562,7 +557,7 @@ fn parse_planned(
                         } => push(
                             &schema,
                             &table,
-                            ident(engine, new_column_name),
+                            rules::ident_text(engine, new_column_name),
                             ColumnChange::Renamed,
                             None,
                         ),
@@ -573,7 +568,7 @@ fn parse_planned(
                         } => push(
                             &schema,
                             &table,
-                            ident(engine, column_name),
+                            rules::ident_text(engine, column_name),
                             ColumnChange::Retyped,
                             Some(data_type.to_string()),
                         ),
