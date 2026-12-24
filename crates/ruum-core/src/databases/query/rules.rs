@@ -364,9 +364,11 @@ fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
         && cascade.is_none()
         && on_cluster.is_none()
         && !table_names.is_empty()
-        && table_names
-            .iter()
-            .all(|t| !t.has_asterisk && t.name.0.len() == 1 && t.name.0[0].as_ident().is_some());
+        && table_names.iter().all(|t| {
+            // A name with a dot or a quote in it is written another way in `Analysis::tables`.
+            let simple = |i: &sqlparser::ast::Ident| !i.value.contains(['.', '"']);
+            !t.has_asterisk && t.name.0.len() == 1 && t.name.0[0].as_ident().is_some_and(simple)
+        });
     if plain {
         Truncate::Plain
     } else {
@@ -375,16 +377,21 @@ fn truncate_form(t: &sqlparser::ast::Truncate) -> Truncate {
 }
 
 /// The words of a statement in lower case (names and keywords; no literal, no comment), for the
-/// tables that it can mean (card A2W: an approval binds their form).
+/// tables that it can mean (card A2W: an approval binds their form). A name is as the catalog has
+/// it: a doubled quote inside a quoted name is one quote, and Postgres cuts a name after 63 bytes.
 pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTreeSet<String> {
+    let stored = |name: &str| match engine {
+        EngineKind::Postgres => name[..name.floor_char_boundary(63)].to_lowercase(),
+        EngineKind::Sqlite => name.to_lowercase(),
+    };
     Tokenizer::new(&*dialect(engine), sql)
-        .with_unescape(false)
+        .with_unescape(true)
         .tokenize()
         .unwrap_or_default()
         .iter()
         .filter_map(|t| match t {
-            Token::Word(w) => Some(w.value.to_lowercase()),
-            Token::DoubleQuotedString(s) => Some(s.to_lowercase()),
+            Token::Word(w) => Some(stored(&w.value)),
+            Token::DoubleQuotedString(s) => Some(stored(s)),
             _ => None,
         })
         .collect()
@@ -694,12 +701,13 @@ fn modifying_statements(q: &Query) -> Vec<&Statement> {
     out
 }
 
-/// An identifier as the engine stores it: Postgres folds an unquoted name to lower case.
+/// An identifier as the engine stores it: Postgres folds an unquoted name to lower case, and a
+/// doubled quote in a quoted name (the tokenizer keeps both) is one.
 fn ident_text(engine: EngineKind, i: &sqlparser::ast::Ident) -> String {
     if engine == EngineKind::Postgres && i.quote_style.is_none() {
         i.value.to_lowercase()
     } else {
-        i.value.clone()
+        i.value.replace("\"\"", "\"")
     }
 }
 
@@ -3211,6 +3219,7 @@ mod tests {
         // A schema stays visible, and a dot inside a name cannot look like one.
         assert_eq!(names(PG, "drop table extensions.t"), ["extensions.t"]);
         assert_eq!(names(PG, r#"drop table "a.b""#), [r#""a.b""#]);
+        assert_eq!(names(PG, r#"drop table "a""b""#), [r#""a""b""#]);
         assert_eq!(names(PG, "comment on column t.c is null"), ["t"]);
         assert_eq!(names(PG, "create index i on t (c)"), ["t"]);
         assert_eq!(names(PG, "select 1 as x into made"), ["made"]);
@@ -3262,6 +3271,8 @@ mod tests {
             "truncate a restart identity",
             "truncate a *",
             "truncate extensions.a",
+            r#"truncate "a.b""#,
+            r#"truncate "a""b""#,
         ] {
             let a = analyze(PG, sql);
             assert!(

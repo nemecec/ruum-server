@@ -412,6 +412,18 @@ mod tests {
         ] {
             assert_ne!(base, of(sql, &tables), "{what}");
         }
+        // Names as the catalog has them: one quote, and 63 bytes (`õ` has two).
+        for (text, name) in [
+            (
+                r#"truncate "odd""name""#.to_string(),
+                r#"odd"name"#.to_string(),
+            ),
+            (format!("truncate {}", "a".repeat(70)), "a".repeat(63)),
+            (format!("truncate {}", "õ".repeat(40)), "õ".repeat(31)),
+        ] {
+            let at = |oid| [table(oid, &name, &["id"], &[])];
+            assert_ne!(of(&text, &at(1)), of(&text, &at(9)), "{text}");
+        }
         let no_column = |oid| [table(oid, "plants", &[], &[])];
         assert_ne!(of(sql, &no_column(1)), of(sql, &no_column(9)), "no column");
     }
