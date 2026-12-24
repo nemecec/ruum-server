@@ -925,8 +925,9 @@ impl SandboxDirectory {
             return Ok(false);
         }
         // The place first: an instance whose place cannot be recorded is not kept awake, or it would
-        // run on when the workspace limit no longer counts it.
-        if !inner.mark_active(&key, id).await? {
+        // run on when the workspace limit no longer counts it. The shared slot decides, also when
+        // this process moved its time on a moment ago: another replica can clear it meanwhile.
+        if !inner.holds_place(&key, id).await? {
             // Cleared or replaced since the slot was read, or its place is taken.
             return Ok(false);
         }
@@ -1345,6 +1346,26 @@ impl Inner {
             }
             None => Ok(false),
         }
+    }
+
+    /// [`Self::mark_active`] for a report (card REVIEW-46): within the refresh time it reads the shared
+    /// slot instead of writing it. Another replica may have cleared or replaced the instance since the
+    /// mark of this process. A slot without a running time is marked again, and the store decides.
+    async fn holds_place(&self, key: &Key, id: InstanceId) -> Result<bool> {
+        let recent = self
+            .limit
+            .is_some_and(|limit| self.marked_within(key, limit.refresh));
+        if recent {
+            let (tenant, deployment, env) = (key.0, key.1, record_env_of(key.2));
+            let slot = self.store.sandbox_slot(tenant, deployment, env).await?;
+            if !slot
+                .as_ref()
+                .is_some_and(|s| s.instance == Some(id.0) && s.activity.is_some())
+            {
+                self.set_marked(key, None);
+            }
+        }
+        self.mark_active(key, id).await
     }
 
     /// [`Self::mark_active`] for a request, which is answered all the same: at most one try in
@@ -4682,6 +4703,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((slot.instance, slot.activity), (None, None));
+        // The same at a replica that moved the time of the slot on a moment ago (card REVIEW-46): what
+        // it remembers does not stand in for the slot.
+        r.stores[0]
+            .put_sandbox_instance(r.tenant, other.id, RecordEnv::Preview, third.0, None)
+            .await
+            .unwrap();
+        let d4 = r.replica(1, idle).with_limit(SandboxLimit {
+            refresh: Duration::from_secs(600),
+            ..limit
+        });
+        assert!(d4.active(&qo).await.unwrap());
+        let (store, tenant, dep) = (r.stores[0].clone(), r.tenant, other.id);
+        *r.driver.after_status.lock().unwrap() = Some(Box::pin(async move {
+            store
+                .clear_sandbox_instance(tenant, dep, RecordEnv::Preview, third.0)
+                .await
+                .unwrap();
+        }));
+        assert!(!d4.active(&qo).await.unwrap());
         // The slot names the instance again, for the next part.
         r.stores[0]
             .put_sandbox_instance(r.tenant, other.id, RecordEnv::Preview, third.0, None)
