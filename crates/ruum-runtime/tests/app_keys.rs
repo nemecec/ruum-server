@@ -476,6 +476,45 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
         .await
         .expect("the listener");
 
+    // The supervisor waits until its pod's node answers nothing (card SBX-3). No policy agent runs
+    // here, so the "node" of this pod is an address of the network that nobody has: a container
+    // that keeps the network namespace, as a pod's first one does, points the default route there.
+    let (subnet, _) = gateway.rsplit_once('.').expect("an IPv4 gateway");
+    let node = format!("{subnet}.250");
+    let netns = format!("ruum-appenv-net-{run}");
+    let script = format!(
+        "arp -s {node} 02:00:00:00:00:fa && ip route replace default via {node} \
+         && echo routed && exec sleep 900"
+    );
+    docker(&[
+        "run",
+        "-d",
+        "--name",
+        &netns,
+        "--label",
+        LABEL,
+        "--network",
+        &net,
+        "--cap-add",
+        "NET_ADMIN",
+        "--user",
+        "0",
+        "--entrypoint",
+        "sh",
+        &sdk,
+        "-c",
+        &script,
+    ])
+    .expect("the pod's network");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !docker(&["logs", &netns])
+        .unwrap_or_default()
+        .contains("routed")
+    {
+        assert!(Instant::now() < deadline, "the pod's network has no route");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
     let (fake, url) = kube_fake::Fake::start(NS).await;
     let dir = std::env::temp_dir().join(format!("ruum-appenv-{run}"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -573,9 +612,10 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
 
         let app = &pod["spec"]["containers"][0];
         let name = format!("ruum-appenv-{}-{run}", environment.as_str());
+        let pod_net = format!("container:{netns}");
         let mut args: Vec<String> = ["run", "-d", "--name", &name, "--label", LABEL]
             .into_iter()
-            .chain(["--runtime", runtime, "--network", &net, "--read-only"])
+            .chain(["--runtime", runtime, "--network", &pod_net, "--read-only"])
             .chain(["--cap-drop", "ALL", "--security-opt", "no-new-privileges"])
             .chain(["--user", "10001:10001", "--tmpfs", "/tmp"])
             .chain(["--tmpfs", "/var/run/ruum:rw,uid=10001,gid=10001,mode=0700"])
@@ -622,6 +662,11 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
             assert!(Instant::now() < deadline, "not healthy: {}", logs());
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        assert!(
+            logs().contains("the network policies hold after"),
+            "{}",
+            logs()
+        );
         tokens.check(&name, environment);
         assert_eq!(get(&name, "/log", None).0, 200);
         assert!(
@@ -632,6 +677,7 @@ async fn an_app_with_the_sdk_needs_no_setting_in_a_pod() {
         docker(&["rm", "-f", "-v", &name]).expect("remove");
         d.stop(id.tenant, s.id).await.expect("stop");
     }
+    let _ = docker(&["rm", "-f", "-v", &netns]);
     let _ = docker(&["network", "rm", &net]);
     let _ = std::fs::remove_dir_all(&dir);
 }
