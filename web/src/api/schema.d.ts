@@ -137,6 +137,12 @@ export interface paths {
          * @description Exchanges the code, verifies the ID token, finds or makes the user (a new user gets a
          *     personal tenant) and starts a session. Identities are linked only by an explicit action or
          *     by a verified email from a trusted provider.
+         *
+         *     A sign-in has 20 minutes from `loginStart` to here. When it does not work, a browser that opens
+         *     this address as a page (`Sec-Fetch-Mode: navigate`, or `Accept: text/html`) gets an HTML page
+         *     with the same status, which says what happened and starts the sign-in again with one click.
+         *     `loginStart` does so too for a `return_to` that is too long. Every other caller gets
+         *     the error JSON.
          */
         get: operations["loginCallback"];
         put?: never;
@@ -8141,6 +8147,8 @@ export interface operations {
                 return_to?: string;
                 /** @description A hint for the identity provider (decision 6). */
                 idp?: "google" | "microsoft" | "passkey";
+                /** @description The language of the person, for the pages of the identity provider (`ui_locales` of OIDC, when it has the language) and for the page of a sign-in that does not work. Without it, both follow the browser. */
+                ui_locales?: "en" | "et";
                 /** @description The app audience: the tenant of the app (with `app_id`, `app_deployment` and `app_state`). */
                 app_tenant?: string;
                 /** @description The app audience: the app node. */
@@ -8177,7 +8185,16 @@ export interface operations {
                 };
                 content?: never;
             };
-            400: components["responses"]["BadRequest"];
+            /** @description The request is malformed. The error JSON, but a page for a browser when `return_to` is too long (see `loginCallback`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
         };
     };
     loginCallback: {
@@ -8204,8 +8221,26 @@ export interface operations {
                 };
                 content?: never;
             };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthenticated"];
+            /** @description The request is malformed. A page for a browser (see `loginCallback`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
+            /** @description The sign-in was refused (`unauthenticated`). A page for a browser. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
         };
     };
     logout: {

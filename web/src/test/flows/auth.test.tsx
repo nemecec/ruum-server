@@ -2,7 +2,7 @@ import { screen, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it, vi } from 'vitest'
 import { client, unwrap } from '../../api/client'
-import { loginUrl, safeReturnTo } from '../../app/auth'
+import { loginLanguage, loginUrl, safeReturnTo } from '../../app/auth'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
 import { personal, renderApp } from '../render'
@@ -26,6 +26,26 @@ describe('sign-in', () => {
   it('shows an error that the callback passed back', async () => {
     renderApp('/signin?error=access_denied')
     expect(await screen.findByRole('alert')).toHaveTextContent('Sign-in was cancelled.')
+  })
+
+  it('asks the identity provider for the language of the person (ET1-6)', async () => {
+    const browser = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['et-EE', 'en'])
+    try {
+      db.signedIn = false
+      renderApp('/signin?return_to=%2Ffiles')
+      const google = await screen.findByRole('link', { name: "Jätka Google'iga" })
+      expect(google).toHaveAttribute('href', '/v1/auth/login?return_to=%2Ffiles&idp=google&ui_locales=et')
+      // English picked in an Estonian browser is said too; the pseudo-locale of the tests never is.
+      expect(loginLanguage('en', 'en-GB')).toBe('en')
+      expect(loginLanguage('en-XA', 'en-XA')).toBeUndefined()
+      // A language that the UI does not have: the provider may have it, unless the person picked.
+      browser.mockReturnValue(['de-DE', 'en'])
+      expect(loginLanguage('en', null)).toBeUndefined()
+      expect(loginLanguage('en', 'en')).toBe('en')
+    } finally {
+      browser.mockRestore()
+    }
+    expect(loginLanguage('en', 'en')).toBeUndefined()
   })
 
   it('never puts an absolute URL in return_to', () => {

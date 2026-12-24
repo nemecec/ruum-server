@@ -118,6 +118,7 @@ impl SpiceDbAuthz {
     pub fn new(config: SpiceDbConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| engine_error("client", e))?;
         Ok(Self {

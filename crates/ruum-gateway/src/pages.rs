@@ -5,6 +5,7 @@ use crate::proxy::{Frame, security_headers};
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use ruum_core::identity::page_language::PageLanguage;
 
 /// How a page looks: the `frame-ancestors` of the environment and the Ruum UI origin.
 pub type Look<'a> = (Frame, &'a str);
@@ -43,6 +44,52 @@ pub fn bad_request(look: Look) -> Response {
         look.0,
         look.1,
     )
+}
+
+/// Why a sign-in on an app origin stops at a page (card SIGN-IN).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInStop {
+    /// It ran out of time, was finished already (the back button) or began in another browser.
+    Expired,
+    /// The address to come back to is too long to keep (backlog S-52).
+    TooLong,
+}
+
+/// The page of a sign-in that stops: what happened, and a link that starts the sign-in again and
+/// ends at the start page of the app. `400`, no script, nothing of the request in it.
+pub fn sign_in_again(look: Look, stop: SignInStop, language: PageLanguage) -> Response {
+    let (title, message, link) = match (stop, language) {
+        (SignInStop::Expired, PageLanguage::En) => (
+            "Sign-in expired",
+            "This sign-in has expired or was already used.",
+            "Sign in again",
+        ),
+        (SignInStop::Expired, PageLanguage::Et) => (
+            "Sisselogimine aegus",
+            "See sisselogimine on aegunud või juba kasutatud.",
+            "Logi uuesti sisse",
+        ),
+        (SignInStop::TooLong, PageLanguage::En) => (
+            "This link is too long",
+            "The link you opened is too long to keep during sign-in. Sign in first, then open the link again.",
+            "Sign in",
+        ),
+        (SignInStop::TooLong, PageLanguage::Et) => (
+            "See link on liiga pikk",
+            "Avatud link on liiga pikk, et seda sisselogimise ajal meeles pidada. Logi kõigepealt sisse ja ava siis link uuesti.",
+            "Logi sisse",
+        ),
+    };
+    let body = format!(
+        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title><h1>{title}</h1><p>{message}</p>\
+         <p><a href=\"/.ruum/v1/auth/start?return_to=%2F\">{link}</a></p></html>",
+        lang = language.tag(),
+    );
+    let mut r = page(StatusCode::BAD_REQUEST, "", look.0, look.1);
+    *r.body_mut() = Body::from(body);
+    r
 }
 
 pub fn forbidden(look: Look) -> Response {

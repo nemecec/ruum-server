@@ -578,3 +578,164 @@ async fn an_app_with_reports_off_takes_no_report() {
     set_reports(&w, &a, true).await;
     session(&w).await;
 }
+
+/// Backlog S-52: every sign-in that starts gets through the platform, with and without a session
+/// there; an address that is too long to keep gets a page that says so and signs in without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_return_address_never_breaks_a_sign_in() {
+    let w = World::new().await.unwrap();
+    let (_, _, u, host) = app_scene(&w).await;
+    let secret = w
+        .platform_session(World::user_id(&u).unwrap())
+        .await
+        .unwrap();
+    let start = async |return_to: &str| {
+        let q: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("return_to", return_to)
+            .finish();
+        let req = Req::get(&host, &format!("/.ruum/v1/auth/start?{q}"))
+            .header("Accept-Language", "et-EE,et;q=0.9");
+        send(&w, req).await
+    };
+    for bad in [
+        "//evil.example/x",
+        "https://evil.example/",
+        "/\\evil.example",
+    ] {
+        assert_eq!(start(bad).await.status, 400, "{bad}");
+    }
+    let (mut kept, mut told) = (0, 0);
+    // Across the limit in small steps, and quotes, which JSON makes twice as long.
+    let paths = (100..2048)
+        .step_by(150)
+        .map(|n| format!("/{}", "a".repeat(n)))
+        .chain(
+            (100..1000)
+                .step_by(150)
+                .map(|n| format!("/{}", "\"".repeat(n))),
+        );
+    for path in paths {
+        let r = start(&path).await;
+        if r.status == 400 {
+            told += 1;
+            let page = r.text();
+            assert!(page.contains("<html lang=\"et\">"), "{page}");
+            assert!(page.contains("See link on liiga pikk"), "{page}");
+            assert!(
+                page.contains("href=\"/.ruum/v1/auth/start?return_to=%2F\""),
+                "{page}"
+            );
+            assert!(r.set_cookies().is_empty());
+            continue;
+        }
+        kept += 1;
+        assert_eq!(r.status, 302);
+        let to = r.header("location").unwrap();
+        let platform = w.http.get(to).send().await.unwrap();
+        assert_eq!(
+            platform.status().as_u16(),
+            302,
+            "no session, {}",
+            path.len()
+        );
+        let platform = w
+            .http
+            .get(to)
+            .header("Cookie", format!("ruum_session={secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(platform.status().as_u16(), 200, "{}", path.len());
+    }
+    assert!(kept >= 6 && told >= 6, "{kept} kept, {told} told");
+}
+
+/// Backlog A-32: the back button or an old link ends on a page that starts the sign-in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_app_callback_offers_a_new_sign_in() {
+    let w = World::new().await.unwrap();
+    let (_, _, _, host) = app_scene(&w).await;
+    for (accept, text) in [("en", "Sign in again</a>"), ("et", "Logi uuesti sisse</a>")] {
+        let req = Req::get(&host, "/.ruum/v1/auth/callback").header("Accept-Language", accept);
+        let r = send(&w, req).await;
+        assert_eq!(r.status, 400);
+        let page = r.text();
+        assert!(page.contains(text), "{page}");
+        assert!(
+            page.contains("href=\"/.ruum/v1/auth/start?return_to=%2F\""),
+            "{page}"
+        );
+        assert!(!page.contains("<script"), "{page}");
+    }
+}
+
+/// Backlog A-32: an app sign-in has 20 minutes, in its state and in its nonce cookie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_sign_in_has_twenty_minutes() {
+    use base64::Engine as _;
+    let w = World::new().await.unwrap();
+    let (_, _, _, host) = app_scene(&w).await;
+    let start = w
+        .gateway_get(&host, "/.ruum/v1/auth/start?return_to=/", None)
+        .await
+        .unwrap();
+    let cookies = start.set_cookies().join("\n");
+    assert!(cookies.contains("__Host-ruum_auth="), "{cookies}");
+    assert!(cookies.ends_with("; Max-Age=1200"), "{cookies}");
+    let login = url::Url::parse(start.header("location").unwrap()).unwrap();
+    let (_, state) = login.query_pairs().find(|(k, _)| k == "app_state").unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(state.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+    let time = |name: &str| claims[name].as_i64().unwrap();
+    assert_eq!(time("exp") - time("iat"), 1200);
+}
+
+/// Two tabs share the one nonce cookie, and any site can open the callback. Neither the older
+/// tab nor a callback without a sign-in ends the sign-in that started last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_callback_leaves_another_sign_in_alone() {
+    let w = World::new().await.unwrap();
+    let (_, _, u, host) = app_scene(&w).await;
+    let (old, _) = code_for(&w, &u, &host).await;
+    let (new, nonce) = code_for(&w, &u, &host).await;
+    let nonce = format!("__Host-ruum_auth={nonce}");
+    let callback = "/.ruum/v1/auth/callback";
+    let code = post_code(&w, &host, &new).await;
+    let cookies = format!("{code}; {nonce}");
+    for (target, cookies) in [
+        (old.as_str(), &cookies),
+        ("/.ruum/v1/auth/callback?code=x&state=y", &cookies),
+        (callback, &nonce),
+    ] {
+        let r = w.gateway_get(&host, target, Some(cookies)).await.unwrap();
+        assert_eq!(r.status, 400, "{target}");
+        assert!(!has_session(&r));
+        assert_eq!(cookie_value(&r, "__Host-ruum_auth"), None, "{target}");
+        if target != callback {
+            assert_eq!(cookie_value(&r, "__Host-ruum_code"), None, "{target}");
+        }
+    }
+    let r = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 302, "{}", r.text());
+    assert!(has_session(&r));
+    // The nonce ends with its own sign-in, also when the code was used already.
+    assert_eq!(cookie_value(&r, "__Host-ruum_auth").as_deref(), Some(""));
+    let again = w
+        .gateway_get(&host, callback, Some(&cookies))
+        .await
+        .unwrap();
+    assert_eq!(again.status, 400);
+    assert_eq!(
+        cookie_value(&again, "__Host-ruum_code").as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        cookie_value(&again, "__Host-ruum_auth").as_deref(),
+        Some("")
+    );
+}
