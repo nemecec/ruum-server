@@ -177,7 +177,8 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
 /// The order of `created_at` is the order in which the releases went live, also when the clocks of the
 /// servers differ: the trigger `ruum_release_comes_last` (migration 0077) keeps it.
 ///
-/// The hour after the end of a request is [`REQUEST_CLOCK_MARGIN`].
+/// A request keeps its version until `kept_until`, which the database's clock wrote, or until
+/// `expires_at`, whichever is later (a server of the release before writes `expires_at` only).
 const RETAINED_RELEASES: &str = "with releases as ( \
       select app_node_id, id, created_at, \
        coalesce(image_digest, encode(archive_hash, 'hex')) as content \
@@ -193,7 +194,7 @@ const RETAINED_RELEASES: &str = "with releases as ( \
        select q.app_node_id, q.content from releases q join app_approvals a \
        on a.tenant_id = $1 and a.deployment_id = q.id \
        where a.status in ('pending', 'approved') \
-       and a.expires_at > now() - interval '1 hour'))";
+       and greatest(a.expires_at, a.kept_until) > now()))";
 
 /// Refuses an approval request that names a release a sweep gave up, and holds the release's row until
 /// the transaction ends: no sweep gives it up while the request is written, and the next one sees the
@@ -2819,8 +2820,9 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_approvals (tenant_id, id, app_node_id, deployment_id, changes, \
              bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
-             requested_by, requested_obo, expires_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             requested_by, requested_obo, expires_at, kept_until) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+              clock_timestamp() + make_interval(secs => $13)) \
              returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
@@ -2835,6 +2837,7 @@ impl AppStore for PgAppStore {
         .bind(ctx.actor.actor.id.0)
         .bind(ctx.actor.on_behalf_of.map(|u| u.0))
         .bind(a.expires_at)
+        .bind((a.expires_at - at).as_seconds_f64())
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2936,7 +2939,8 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_approvals set status = $3::text::approval_status, decided_by = $4, \
              decided_at = $5, comment = $6, telemetry_fields = $7, classes = $8, \
-             expires_at = $9, trash_seq = $10 \
+             expires_at = $9, trash_seq = $10, \
+             kept_until = clock_timestamp() + make_interval(secs => $11) \
              where tenant_id = $1 and id = $2 returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
@@ -2949,6 +2953,7 @@ impl AppStore for PgAppStore {
         .bind(&a.classes)
         .bind(a.expires_at)
         .bind(a.trash_seq)
+        .bind((a.expires_at - at).as_seconds_f64())
         .fetch_one(&mut *tx)
         .await?;
         let a = approval_row(&row)?;
@@ -3523,7 +3528,7 @@ impl AppStore for PgAppStore {
               and q.environment = 'live' and q.version_id is not null \
               where a.tenant_id = $1 and a.app_node_id = d.app_node_id \
               and a.status in ('pending', 'approved') \
-              and a.expires_at > now() - interval '1 hour' \
+              and greatest(a.expires_at, a.kept_until) > now() \
               and coalesce(q.image_digest, encode(q.archive_hash, 'hex')) \
                = coalesce(d.image_digest, encode(d.archive_hash, 'hex'))) \
              returning d.id",

@@ -20,6 +20,8 @@ struct Inner {
     /// The release versions of each app node, oldest first, with their deployment.
     versions: HashMap<(TenantId, NodeId), Vec<(Version, Uuid)>>,
     approvals: HashMap<(TenantId, Uuid), ApprovalRow>,
+    /// Until when each request keeps its version (`app_approvals.kept_until`).
+    approvals_kept: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// What [`MemoryAppStore::set_storage_usage`] stored (tests).
     storage: HashMap<TenantId, StorageUsage>,
     /// The deployments whose images the sweep deleted (`app_deployments.image_swept_at`).
@@ -280,10 +282,14 @@ fn refuse_reclaimed(st: &Inner, tenant: TenantId, deployment: Uuid) -> Result<()
 /// The app and the content of every release that an open approval request names (a preview keeps its
 /// own image and files).
 fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(NodeId, String)> {
-    let since = crate::now() - super::REQUEST_CLOCK_MARGIN;
+    let now = crate::now();
     st.approvals
         .values()
-        .filter(|a| a.tenant_id == tenant && a.expires_at > since)
+        .filter(|a| a.tenant_id == tenant)
+        .filter(|a| {
+            let kept = st.approvals_kept.get(&(tenant, a.id));
+            a.expires_at > now || kept.is_some_and(|t| *t > now)
+        })
         .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
         .filter_map(|a| st.deployments.get(&(tenant, a.deployment_id)))
         .filter(|d| d.environment == Environment::Live && d.version_id.is_some())
@@ -1986,7 +1992,10 @@ impl AppStore for MemoryAppStore {
                 return Err(super::super::approvals::too_many_pending());
             }
         }
-        Ok((insert_approval_in(&mut st, ctx, a)?, true))
+        let row = insert_approval_in(&mut st, ctx, a)?;
+        let kept = crate::now() + (row.expires_at - at);
+        st.approvals_kept.insert((tenant, row.id), kept);
+        Ok((row, true))
     }
 
     async fn get_approval(
@@ -2068,6 +2077,8 @@ impl AppStore for MemoryAppStore {
             at,
         )?;
         st.approvals.insert((ctx.tenant, id), decided.clone());
+        let kept = crate::now() + (decided.expires_at - at);
+        st.approvals_kept.insert((ctx.tenant, id), kept);
         Ok(crate::journal::Written {
             value: decided,
             change,

@@ -806,14 +806,9 @@ pub struct NewReleaseRun {
 /// which they last went live. Going back to a version makes it the newest one again (a rollback is
 /// a release of its own), and releases with the same content (the same image, or for a static app
 /// the same archive) count once and stay or go together. A release that an open approval request
-/// names stays too.
+/// names stays too: for the whole time of the request, or of its approval, also when the clock of the
+/// server that wrote its end (`expires_at`) is behind (`app_approvals.kept_until`, the store's clock).
 pub const KEPT_RELEASES: usize = 10;
-
-/// How long after its end an approval request still keeps the version it names (card IMAGE-LIFE). A
-/// server writes the end from its own clock, and the sweep reads it with the database's: a server
-/// that is behind by up to this much still finds the version while it takes the request for open.
-/// `RETAINED_RELEASES` and `mark_versions_reclaimed` of the Postgres store have the same hour.
-pub const REQUEST_CLOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Which periodic sweep holds a row in `app_sweep_leases` (card IMAGE-LIFE, backlog T-303).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2215,8 +2210,7 @@ pub trait AppStore: Send + Sync {
     /// Marks old live releases of `tenant` as reclaimed (`artifacts_reclaimed_at = now()`)
     /// BEFORE their image or static site files are deleted (card IMAGE-LIFE, decision 0011-2).
     /// Never marks a currently `live` deployment, rows of another tenant, or a release whose
-    /// content an open approval request names, or one that ended less than
-    /// [`REQUEST_CLOCK_MARGIN`] ago (also one made since the caller read the rows: a
+    /// content an open approval request names (also one made since the caller read the rows: a
     /// request and this mark take turns on the row, and [`AppStore::request_app_approval`]
     /// refuses a marked release). Returns the newly marked rows; the caller deletes nothing of the
     /// others. No permission check.

@@ -138,6 +138,10 @@ where
     }
 }
 
+/// How long a rebuild waits at its end for a release of the app that runs (card IMAGE-LIFE). After
+/// that it fails, and the next rebuild adopts the image that it pushed.
+pub const ADOPT_SWITCH_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// The bounds of every rebuild ([`AppStore::begin_image_heal`]).
 pub fn heal_bound() -> HealBound {
     HealBound {
@@ -951,6 +955,22 @@ impl AppService {
         digest: OciDigest,
     ) -> HealOutcome {
         let tenant = row.tenant_id;
+        // A release that runs may have found the lost image still there and commits its digest later.
+        // Under the live switch it commits first, so its row moves too and the version stays one
+        // (`KEPT_RELEASES`).
+        let _switch = match self
+            .lock_live_switch_within(tenant, row.app_node_id, ADOPT_SWITCH_WAIT)
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", %tenant, deployment = %row.id, error = %e,
+                    "a release of the app runs too long: the next rebuild adopts the image");
+                return HealOutcome::Failed {
+                    reason: "release_running",
+                };
+            }
+        };
         // The same digest checks as a publish: the registry holds what the build reported.
         match self.image_held(row, &digest).await {
             Some(true) => {}

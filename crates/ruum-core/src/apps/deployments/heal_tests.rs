@@ -518,6 +518,52 @@ async fn an_image_a_stopped_rebuild_pushed_is_adopted() {
     );
 }
 
+/// Card IMAGE-LIFE (Kimi review of the fixes, 1): a release found the image there, and commits after the
+/// image was lost and rebuilt. The rebuild waits for it, so the new release moves too and the version
+/// does not count twice.
+#[tokio::test]
+async fn a_rebuild_waits_for_a_release_that_runs() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let v1 = w.server_preview(app, "v1").await;
+    w.publish(&w.m(), app, v1.id).await.unwrap();
+    let live = w.live_row(app).await;
+    let release = w.s.apps.lock_live_switch(t, app).await.unwrap();
+    let lost = lose(&registry, &live).await;
+    let pushed = OciDigest::of(b"rebuilt while a release runs");
+    registry.push(
+        &WorkloadIdentity {
+            tenant: t,
+            app,
+            deployment: live.id,
+            environment: crate::runtime::Environment::Live,
+        },
+        &pushed,
+    );
+    let (apps, row) = (w.s.apps.clone(), live.clone());
+    let heal = tokio::spawn(async move { apps.heal_image_now(&row, HealTrigger::Start).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!heal.is_finished(), "the rebuild waits for the release");
+    let mut next =
+        crate::apps::store::conformance::deployment(app, Environment::Live, DeploymentState::Live);
+    next.manifest = live.manifest.clone();
+    next.image_digest = Some(lost.to_string());
+    w.s.apps
+        .store()
+        .insert_deployment(&w.m(), next)
+        .await
+        .unwrap();
+    drop(release);
+    let done = HealOutcome::Done {
+        digest: pushed.to_string(),
+    };
+    assert_eq!(heal.await.unwrap().expect("a rebuild begins"), done);
+    let now = w.live_row(app).await;
+    assert_ne!(now.id, live.id);
+    assert_eq!(now.image_digest.as_deref(), Some(pushed.as_str()));
+}
+
 /// No image outlives its app: the purge waits while a rebuild of the app runs, and a rebuild
 /// whose release is gone at its end deletes what it pushed (Kimi review of APP-HEAL).
 #[tokio::test]

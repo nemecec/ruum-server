@@ -4695,10 +4695,8 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
         all.push(publish(content).await);
     }
     assert_eq!(old(all.clone()).await, (vec![0, 2], vec![0, 2]));
-    // An open request of an agent to go back keeps its version, also one that ended a moment ago (the
-    // clock of the server that wrote its end may be behind); one that ran out long ago does not.
+    // An open request of an agent to go back keeps its version; one that ran out does not.
     let at = crate::now();
-    let long_ago = at - 2 * REQUEST_CLOCK_MARGIN;
     for (node, d) in [(server, all[0].0), (still, all[0].1)] {
         s.request_app_approval(&c, new_approval(node, d), 10, at)
             .await
@@ -4707,10 +4705,11 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
     let mut ran_out = Vec::new();
     for (node, d) in [(server, all[2].0), (still, all[2].1)] {
         let mut a = new_approval(node, d);
-        a.expires_at = long_ago + time::Duration::milliseconds(1);
+        a.expires_at = at + time::Duration::milliseconds(1);
         ran_out.push(a.id);
-        s.request_app_approval(&c, a, 10, long_ago).await.unwrap();
+        s.request_app_approval(&c, a, 10, at).await.unwrap();
     }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     assert_eq!(old(all.clone()).await, (vec![2], vec![2]));
     // A run that still uses the version (a scheduled job, or a visitor) keeps its image, also when
     // the platform gave the version up already.
@@ -4740,10 +4739,10 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
     }
     // Nobody can ask for a version that was given up, also not again with a request that a server
     // whose clock is behind takes for open. A yes there does not open it again; a no is fine.
-    let again = s.request_app_approval(&c, new_approval(server, all[2].0), 10, long_ago);
+    let again = s.request_app_approval(&c, new_approval(server, all[2].0), 10, at);
     let e = again.await.unwrap_err().to_api();
     assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
-    let late = |yes| s.decide_approval(&c, server, ran_out[0], decision(yes), long_ago);
+    let late = |yes| s.decide_approval(&c, server, ran_out[0], decision(yes), at);
     let e = late(true).await.unwrap_err().to_api();
     assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
     assert_eq!(late(false).await.unwrap().value.status, "denied");
@@ -4757,8 +4756,8 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
 }
 
 /// Card IMAGE-LIFE (decision 0011-2): the end of a request is written with the clock of a server. A
-/// request whose end is less than [`REQUEST_CLOCK_MARGIN`] ago keeps its version for both sweeps and
-/// for the mark.
+/// request that a server whose clock is behind wrote or approved keeps its version for its whole time,
+/// for the sweep and for the mark.
 pub(crate) async fn a_request_of_a_server_that_is_behind_keeps_its_version(h: &dyn Harness) {
     let s = h.store();
     let (t, u) = h.tenant().await;
@@ -4774,19 +4773,21 @@ pub(crate) async fn a_request_of_a_server_that_is_behind_keeps_its_version(h: &d
         d.archive.content_hash = [content; 32];
         releases.push(s.insert_deployment(&c, d).await.unwrap().id);
     }
-    // Both are old. The first one is asked for by a server that is 30 minutes behind, and a person says
-    // yes there: the 15 minutes of the yes are over by the clock of the sweep.
-    let ends = [
-        (releases[0], std::time::Duration::from_secs(30 * 60)),
-        (releases[1], 2 * REQUEST_CLOCK_MARGIN),
-    ];
-    for (d, behind) in ends {
-        let there = crate::now() - behind;
-        let a = new_approval(n, d);
+    // Both are old. By the clock of the sweep, the 15 minutes of the yes to the first one and the 24
+    // hours of the request for the second one are over when they begin.
+    let behind = [(releases[0], 3, true), (releases[1], 48, false)];
+    for (d, hours, yes) in behind {
+        let there = crate::now() - time::Duration::hours(hours);
+        let mut a = new_approval(n, d);
+        a.expires_at = there + time::Duration::hours(24);
         let id = a.id;
+        let mut end = a.expires_at;
         s.request_app_approval(&c, a, 10, there).await.unwrap();
-        let yes = s.decide_approval(&c, n, id, decision(true), there).await;
-        assert!(yes.unwrap().value.expires_at < crate::now());
+        if yes {
+            let w = s.decide_approval(&c, n, id, decision(true), there).await;
+            end = w.unwrap().value.expires_at;
+        }
+        assert!(end < crate::now());
     }
     let old: Vec<Uuid> = s
         .static_deployments(t)
@@ -4796,9 +4797,9 @@ pub(crate) async fn a_request_of_a_server_that_is_behind_keeps_its_version(h: &d
         .filter(|d| d.old_release)
         .map(|d| d.id)
         .collect();
-    assert_eq!(old, vec![releases[1]]);
+    assert_eq!(old, Vec::<Uuid>::new());
     let marked = s.mark_versions_reclaimed(t, &releases[..2]).await.unwrap();
-    assert_eq!(marked, vec![releases[1]]);
+    assert_eq!(marked, Vec::<Uuid>::new());
 }
 
 /// Card IMAGE-LIFE (review, 1): a rebuild gives a version a new image. Every release of that version
@@ -8439,10 +8440,10 @@ pub(crate) mod tests {
         }
         let old = releases[0];
         let mut asked = new_approval(n, old);
-        // It ran out so long ago that it keeps nothing.
-        let then = crate::now() - 2 * REQUEST_CLOCK_MARGIN;
-        asked.expires_at = then + time::Duration::milliseconds(1);
-        let (row, _) = s.request_app_approval(&c, asked, 10, then).await.unwrap();
+        let now = crate::now();
+        asked.expires_at = now + time::Duration::milliseconds(1);
+        let (row, _) = s.request_app_approval(&c, asked, 10, now).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         // The request as `request_app_approval` writes it, before its commit: the row of the version,
         // then the approval.
         let mut tx = crate::journal::postgres::begin_tenant(&pool, a)

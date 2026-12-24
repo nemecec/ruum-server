@@ -1,8 +1,8 @@
 -- App version lifecycle, sweep leases and durable purge tombstones (card IMAGE-LIFE;
 -- decision 0011-2; backlogs T-304, W2S-4 of 2026-11-13, T-303, T-311, T-301).
 --
--- Expand only (design 12.7, decision 42): two new nullable columns on `app_deployments` and
--- two new tables. The previous release does not read or write them; its inserts leave the new
+-- Expand only (design 12.7, decision 42): new nullable columns on `app_deployments` and
+-- `app_approvals`, and two new tables. The previous release does not read or write them; its inserts leave the new
 -- columns null, and a rollback to the previous release ignores them.
 --
 -- 1. `app_deployments.artifacts_reclaimed_at`:
@@ -38,9 +38,15 @@
 --    when the deletion is turned on later. The releases of one app take turns (the app's row).
 --    The next migration puts the releases that are there already in order. It is a file of its own,
 --    so that the locks on `app_deployments` that this one takes end at once.
+--
+-- 6. `app_approvals.kept_until`:
+--    Until when a request keeps the version it names, written with the database's clock. The sweep
+--    also uses that clock, and `expires_at` comes from the clock of a server, which may be behind.
+--    Null in the rows of the previous release: `expires_at` alone counts then.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
+alter table app_approvals add column kept_until timestamptz;
 
 create table app_sweep_leases (
     kind            text primary key check (kind in ('image_gc', 'static_gc')),

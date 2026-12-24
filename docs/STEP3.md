@@ -1824,9 +1824,10 @@ I6-3D-3. The code is `apps/image_gc.rs`, `apps/static_gc.rs`, `apps/sweep_lease.
   they last went live. Going back to a version is a new release, so that version is the newest again.
   Releases with the same content (the same image; for a static app the same archive) count once and stay
   or go together, so going back and forth pushes nothing out. When a lost image is rebuilt, every release that named it
-  moves to the new one, so the version still counts once. A release also stays while an open request of an
-  agent names it (24 hours, or 15 minutes after a yes) and for 1 hour more, because a server writes the end of a request
-  from its own clock (`REQUEST_CLOCK_MARGIN`), and its image while a sandbox still runs on it (a
+  moves to the new one, so the version still counts once. The rebuild waits for a release that runs (the live switch, at
+  most 10 minutes), so that one moves too. A release also stays while an open request of an
+  agent names it (24 hours, or 15 minutes after a yes), counted with the database's clock (`app_approvals.kept_until`), so
+  also when the server that wrote the request is behind, and its image while a sandbox still runs on it (a
   visitor, a scheduled job). A digest that anything kept names is never deleted. `KEPT_RELEASES` holds the 10.
   A preview that was published keeps an image of its own until it ends (7 days without a visit), so a space
   that publishes very often in one week still has to delete previews when its images reach the quota.
