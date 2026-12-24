@@ -1992,6 +1992,79 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
     assert_eq!(rows.unwrap().rows, vec![vec![json!(0)]]);
 }
 
+/// Card A2W (review): a column that became `secret` while an approved schema change waited for the
+/// database is not renamed, and the approval stays unused.
+#[tokio::test]
+async fn an_approved_rename_stops_when_the_column_becomes_secret_while_it_waits() {
+    use crate::databases::access::approvals::{ApprovalStatus, DecideRequest, DecisionKind};
+    use crate::databases::access::grants::{CreateGrant, GrantKind};
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest};
+    use crate::providers::store::TypedNodeStore;
+    let q = setup().await;
+    let alice = q.alice();
+    let pots = write("create table pots (id integer primary key, name text)");
+    q.run(&alice, pots).await.unwrap();
+    let db = &q.w.s.databases;
+    let agents = &*q.w.s.agents;
+    let bot = agent(&q.w, q.w.alice, Role::Manage).await;
+    let req = CreateGrant {
+        kind: GrantKind::WriteLive,
+        agent_id: crate::ids::AgentId(bot.actor.actor.id.0),
+        duration_minutes: 60,
+        reason: None,
+    };
+    db.create_grant(&alice, agents, q.db, req).await.unwrap();
+    let mut rename = write("alter table pots rename column name to title");
+    let QueryAnswer::Approval(a) = q.run_answer(&bot, rename.clone()).await.unwrap() else {
+        panic!("it ran");
+    };
+    let req = DecideRequest {
+        decision: DecisionKind::Approve,
+        comment: None,
+        classes: None,
+    };
+    db.decide_approval(&alice, agents, q.db, a.id, req)
+        .await
+        .unwrap();
+    rename.approval_id = Some(a.id);
+
+    let typed = &q.w.handles.typed;
+    let was = typed.get(q.w.team.id, q.db).await.unwrap().unwrap();
+    let report = async |state: ProviderState, more: i64| {
+        let status = crate::providers::ProviderStatus {
+            node_id: q.db,
+            state,
+            generation: was.generation + more,
+            observed_version_id: was.observed_version,
+            reason: None,
+            message: None,
+            detail: None,
+            export: None,
+            at: crate::now(),
+        };
+        typed.report(q.w.team.id, &status).await.unwrap();
+    };
+    report(ProviderState::Updating, 10).await;
+    let (r, ()) = tokio::join!(q.run_answer(&bot, rename), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let req = ConfirmRequest {
+            columns: vec![ConfirmItem {
+                schema: "main".into(),
+                table: "pots".into(),
+                column: "name".into(),
+                class: DataClass::Secret,
+            }],
+        };
+        db.confirm_columns(&alice, "", q.db, req, None)
+            .await
+            .unwrap();
+        report(ProviderState::Ready, 11).await;
+    });
+    assert_eq!(r.unwrap_err().to_api().code, ErrorCode::ClassReadRequired);
+    let now = db.get_approval(&alice, q.db, a.id).await.unwrap();
+    assert_eq!(now.status, ApprovalStatus::Approved);
+}
+
 /// What an agent never gets a request for (card A2W): a `TRUNCATE` on SQLite, a schema change
 /// with a text that the dialog cannot show, and a NUL character (also for a person: Postgres
 /// takes none, not in the log either).
