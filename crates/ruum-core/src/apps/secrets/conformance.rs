@@ -375,6 +375,7 @@ pub(crate) async fn tenants_and_apps_stay_apart(h: &dyn Harness) {
     assert!(s.rows(b, app_a).await.unwrap().is_empty());
     assert!(s.values(b, app_a).await.unwrap().is_empty());
     assert_eq!(s.revision(b, app_a).await.unwrap(), 0);
+    assert_eq!(s.values_revision(b, app_a).await.unwrap(), (0, 0));
     let due = s.due(crate::now(), 100).await.unwrap();
     for app in [(a, app_a), (a, other_a), (b, app_b)] {
         assert!(
@@ -584,8 +585,11 @@ pub(crate) async fn versions_claims_and_combined_writes(h: &dyn Harness) {
         "a preview write cleared the live schedule"
     );
     assert_eq!(row.rotate_days, Some(30));
-    // A preview value changes no revision (no running instance holds a new value).
+    // A preview value changes no revision (no running instance holds a new value), but the
+    // redaction must learn of it.
     let rev = s.revision(t, app).await.unwrap();
+    let both = s.values_revision(t, app).await.unwrap();
+    assert_eq!(both.0, rev);
     s.write(
         &c,
         app,
@@ -598,6 +602,7 @@ pub(crate) async fn versions_claims_and_combined_writes(h: &dyn Harness) {
     .await
     .unwrap();
     assert_eq!(s.revision(t, app).await.unwrap(), rev);
+    assert_ne!(s.values_revision(t, app).await.unwrap(), both);
     assert_eq!(
         s.values(t, app)
             .await

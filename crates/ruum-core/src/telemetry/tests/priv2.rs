@@ -480,7 +480,12 @@ fn false_matches_are_bounded() {
     let mut wrong: std::collections::BTreeMap<Pattern, u32> = Default::default();
     for _ in 0..lines {
         let line = ordinary_line(&mut r);
+        let access_ip = line.starts_with("10.0.");
         for m in scrub::find(&line) {
+            // Case 0 starts with a real IPv4 address, which T-180 intentionally scrubs.
+            if access_ip && m.pattern == Pattern::Ip && m.start == 0 {
+                continue;
+            }
             *wrong.entry(m.pattern).or_default() += 1;
         }
     }

@@ -109,6 +109,11 @@ pub struct TelemetrySettings {
     /// `RUUM_TELEMETRY_SHIPPER_STATE`: the shipper's position file. Without it the positions
     /// live in memory (a restart reads the driver's buffer again).
     pub shipper_state: Option<PathBuf>,
+    /// `RUUM_METRICS_TRACES_RETENTION_DELETE` (`on` or `off`, default `off`): the daily sweep
+    /// deletes metrics and traces past the plan's days where the store can do that for one tenant
+    /// (Mimir and Tempo cannot yet, T-512). Off: it only counts them. Logs always go
+    /// (`ruum_core::telemetry::retention`).
+    pub metrics_traces_retention_delete: bool,
 }
 
 impl Default for TelemetrySettings {
@@ -123,6 +128,7 @@ impl Default for TelemetrySettings {
             mimir_url: "http://127.0.0.1:9009".into(),
             tempo_url: "http://127.0.0.1:3200".into(),
             shipper_state: None,
+            metrics_traces_retention_delete: false,
         }
     }
 }
@@ -132,16 +138,21 @@ pub fn starts_with_server(settings: &TelemetrySettings) -> bool {
     settings.enabled
 }
 
-/// Reads `RUUM_TELEMETRY` (`on`/`off`, also `true`/`false`).
-pub fn parse_switch(value: Option<&str>) -> anyhow::Result<bool> {
+/// Reads a named `on`/`off` (or `true`/`false`) switch, defaulting to `false`.
+pub fn parse_named_switch(name: &str, value: Option<&str>) -> anyhow::Result<bool> {
     match value {
         None => Ok(false),
         Some(v) => match v.to_ascii_lowercase().as_str() {
             "on" | "true" => Ok(true),
             "off" | "false" => Ok(false),
-            _ => anyhow::bail!("RUUM_TELEMETRY must be on or off"),
+            _ => anyhow::bail!("{name} must be on or off"),
         },
     }
+}
+
+/// Reads `RUUM_TELEMETRY` (`on`/`off`, also `true`/`false`).
+pub fn parse_switch(value: Option<&str>) -> anyhow::Result<bool> {
+    parse_named_switch("RUUM_TELEMETRY", value)
 }
 
 // ---------------------------------------------------------------------------- receiver

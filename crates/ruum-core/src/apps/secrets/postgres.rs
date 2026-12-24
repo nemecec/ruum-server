@@ -488,6 +488,22 @@ impl SecretStore for PgSecretStore {
         Ok(rev)
     }
 
+    async fn values_revision(&self, tenant: TenantId, app: NodeId) -> Result<(i64, i64)> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let both: (i64, i64) = sqlx::query_as(
+            "select (coalesce(sum(revision), 0) + coalesce((select revision from \
+             app_secret_floors where tenant_id = $1 and app_node_id = $2), 0))::bigint, \
+             coalesce(sum(max_version), 0)::bigint \
+             from app_secrets where tenant_id = $1 and app_node_id = $2",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(both)
+    }
+
     async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let floor: Option<i32> = sqlx::query_scalar(
