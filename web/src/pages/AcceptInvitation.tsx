@@ -91,7 +91,7 @@ export function AcceptInvitationPage() {
           {t('invitation.preview.otherAddress', { email: p.email_masked ?? '' })}
         </Note>
       )}
-      <ErrorNote error={error} />
+      <ErrorNote error={error} context={{ limit: 'members' }} />
       <Actions align="start">
         <Button variant="primary" disabled={busy} busy={busy} onClick={join}>
           {p?.tenant_name ? t('invitation.join.named', { space: p.tenant_name, personal: personalOf(p) }) : t('invitation.join')}

@@ -8,6 +8,16 @@ import { ErrorNote } from '../../ui'
 import { t } from '../../i18n'
 
 /**
+ * The place in app.yaml that a problem names, when the sentence can say it. Names in app.yaml are
+ * free text of its author (a header name, for example), so only a short path of plain names
+ * passes; "/" and "" are the whole file and name no place. Details always have the full answer.
+ */
+function manifestPlace(pointer: unknown): string | null {
+  if (typeof pointer !== 'string' || pointer.length > 80) return null
+  return /^(\/[A-Za-z0-9_]{1,64}){1,6}$/.test(pointer) ? pointer : null
+}
+
+/**
  * The copy for an app error, or `null` when the shared error note says it best. The server's
  * `message` never goes into the sentence (rule R7); the error note shows it under "Details".
  * `folder`: the name of the folder of a new preview, for the copy of a folder without app.yaml.
@@ -40,10 +50,10 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
     if (e.hint === 'manifest_not_utf8') return t('apps.error.manifestEncoding')
     const invalid = e.hint === 'manifest_invalid' || (e.details?.stage === 'validate' &&
       (typeof e.details.code === 'string' || typeof e.details.line === 'number'))
-    if (invalid && typeof e.details?.pointer === 'string' && e.details.pointer) {
-      return t('apps.error.manifestAt', { pointer: e.details.pointer })
+    if (invalid) {
+      const pointer = manifestPlace(e.details?.pointer)
+      return pointer ? t('apps.error.manifestAt', { pointer }) : t('apps.error.manifestInvalid')
     }
-    if (invalid) return t('apps.error.manifestInvalid')
     return t('apps.error.manifest')
   }
   return null

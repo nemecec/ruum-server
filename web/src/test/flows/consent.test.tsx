@@ -1,7 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { clientIdOfRequest, redirectUriOfRequest } from '../../app/oauth'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { ids, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -103,6 +105,19 @@ describe('OAuth consent screen', () => {
       tenant_id: ids.personal,
       agent_id: ids.agentClaude,
     })
+  })
+
+  it('names the agent limit when the plan has no room for a new agent', async () => {
+    server.use(
+      http.post('*/v1/oauth/consent', () =>
+        HttpResponse.json({ error: { code: 'plan_limit_reached', message: 'the limit is reached' } }, { status: 403 }),
+      ),
+    )
+    const { user, assign } = renderApp(`/oauth/consent?request=${request}`)
+    await user.click(await screen.findByRole('radio', { name: /^Everywhere you have access in / }))
+    await user.click(screen.getByRole('button', { name: 'Allow' }))
+    expect(await screen.findByText(/You've reached the agent limit of your plan/)).toBeInTheDocument()
+    expect(assign).not.toHaveBeenCalled()
   })
 
   it('denies', async () => {

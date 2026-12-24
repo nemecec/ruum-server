@@ -118,9 +118,9 @@ the action noun in -mine.
 
 | Hint or code | Copy for people |
 |---|---|
-| `validation_failed`, invalid manifest | Ask the person to check app.yaml. Name the location when the server supplies a structured pointer. |
+| `validation_failed`, invalid manifest | Ask the person to check app.yaml. Name the place only when the server's structured pointer is a short path of plain names (`/runtime`). The names in app.yaml are free text of its author, so any other pointer, and `/` for the whole file, gets the copy without a place; Details have the full answer (rule R7). |
 | `manifest_too_large` / `manifest_not_utf8` | Ask the person to make app.yaml smaller or save it as UTF-8. |
-| `quota_exceeded`, scope `app_images` | End unused previews and try again after the next image cleanup. |
+| `quota_exceeded`, scope `app_images` | Delete unused apps for good from the trash, or try again when old previews have ended. (People can't end a preview themselves, so the copy never asks for it. An app in the trash keeps its images.) |
 | `conflict`, reason `registry_full` / `registry_unavailable` | Explain the delay in storing app images and when to try again. |
 | `conflict`, reason `image_gone` | Make a new preview and publish it. |
 | `conflict`, hint `force_rollback` | Explain that the tables stay as they are and ask for a separate confirmation. |

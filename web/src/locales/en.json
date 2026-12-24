@@ -872,7 +872,7 @@
     "error.details.code": "Code: {code} ({status})",
     "error.idempotency_key_reused": "Ruum is still working on your last request. Wait a moment.",
     "error.imageGone": "This app image is no longer available. Make a new preview and publish it.",
-    "error.imageQuota": "This space has reached its storage limit for app images. End previews you no longer need, then try again in 15 minutes.",
+    "error.imageQuota": "This space has reached its storage limit for app images. Delete unused apps for good from the trash, or try again when old previews have ended.",
     "error.internal": "Ruum couldn't do this just now. Try again in a moment. If it keeps happening, contact support with the code below.",
     "error.migration_failed": "The migration failed. Nothing changed.",
     "error.name_taken": "There's already {itemKind, select, file {a file} folder {a folder} other {an item}} with this name here. Pick another name.",

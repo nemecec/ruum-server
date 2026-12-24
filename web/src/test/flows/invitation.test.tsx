@@ -1,10 +1,23 @@
 import { screen, waitFor } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { renderApp } from '../render'
 import { recordRequests } from '../requests'
 
 describe('accept an invitation (/invitations/accept)', () => {
+  it('names the member limit when the plan of the space is full', async () => {
+    server.use(
+      http.post('*/v1/invitations/accept', () =>
+        HttpResponse.json({ error: { code: 'plan_limit_reached', message: 'the limit is reached' } }, { status: 403 }),
+      ),
+    )
+    const { user } = renderApp('/invitations/accept?token=demo-invite')
+    await user.click(await screen.findByRole('button', { name: 'Join Lovelace Lab' }))
+    expect(await screen.findByText(/You've reached the member limit of your plan/)).toBeInTheDocument()
+  })
+
   it('names the space, the inviter and the role, and joins with one click (C-9)', async () => {
     const seen = recordRequests()
     const { user, router } = renderApp('/invitations/accept?token=demo-invite')

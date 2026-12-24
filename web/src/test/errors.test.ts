@@ -43,8 +43,29 @@ describe('error copy (copy.md section 4)', () => {
     const e = (hint: string, details: Record<string, unknown>) => new RuumApiError(422, { code: 'validation_failed', message: 'x', hint, details })
     expect(appErrorText(e('/runtime', { stage: 'validate', pointer: '/runtime', code: 'enum' }), '', true)).toContain('Check /runtime')
     expect(appErrorText(e('', { stage: 'validate', pointer: '', line: 3 }), '', true)).toContain('Check the contents of the app.yaml')
+    // "/" is the whole file (a missing `runtime`): no place to name.
+    expect(appErrorText(e('/', { stage: 'validate', pointer: '/', code: 'schema' }), '', true)).toBe('Check the contents of the app.yaml file, then make a new preview.')
     // No stable hint for a missing file yet (ET1-2): general copy, and the answer is under Details.
     expect(appErrorText(e('put app.yaml at the root of the archive or folder', { stage: 'validate', pointer: '' }), '', true)).toContain('Details say where')
+  })
+
+  it.each([
+    '/static/headers/Your account is locked. Call 555 0100 to unlock it',
+    '/static/headers/~1index.html',
+    '/static/headers/www.evil.example',
+    `/static/headers/${'a'.repeat(65)}`,
+    `/static/headers/${'a'.repeat(60)}/${'b'.repeat(60)}`,
+    '/a/b/c/d/e/f/g',
+    '/runtime\nCall us',
+    'runtime',
+  ])('never puts free text of app.yaml into the sentence: %s', (pointer) => {
+    const e = new RuumApiError(422, { code: 'validation_failed', message: 'x', hint: pointer, details: { stage: 'validate', pointer, code: 'schema' } })
+    expect(appErrorText(e, '', true)).toBe('Check the contents of the app.yaml file, then make a new preview.')
+  })
+
+  it('asks only for steps that exist when the app images are full', () => {
+    const e = new RuumApiError(403, { code: 'quota_exceeded', message: 'x', details: { scope: 'app_images' } })
+    expect(errorText(e)).toBe('This space has reached its storage limit for app images. Delete unused apps for good from the trash, or try again when old previews have ended.')
   })
 
   it('uses structured image, secret and manifest refusals after a server wording change', () => {

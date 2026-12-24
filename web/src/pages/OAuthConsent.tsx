@@ -208,7 +208,7 @@ export function OAuthConsentPage() {
             </Indent>
           )}
         </Fieldset>
-        <ErrorNote error={error} />
+        <ErrorNote error={error} context={{ limit: 'agents' }} />
         <Actions>
           <Button disabled={busy} onClick={() => answer(false)}>
             {t('consent.deny')}

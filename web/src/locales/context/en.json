@@ -4340,7 +4340,7 @@
       "maxLength": 110
     },
     "error.imageQuota": {
-      "description": "Preview or build refused because this space has filled its image storage.",
+      "description": "Preview or build refused because this space has filled its image storage. The web app can't end a preview: it ends by itself after some days without a visit, or when a newer one replaces it. An app in the trash keeps its images until it is deleted for good.",
       "tone": "calm",
       "maxLength": 160
     },
