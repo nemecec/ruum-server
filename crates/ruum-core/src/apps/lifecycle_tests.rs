@@ -956,6 +956,35 @@ async fn crash_mid_sweep_leaves_no_version_that_looks_usable() {
     assert!(!has_image(&registry, t, app, &old_digest).await);
 }
 
+/// Card IMAGE-LIFE (Kimi review, 3): an image that a build pushes after the purge of its app counts
+/// for the space's quota until the sweep erases it.
+#[tokio::test]
+async fn a_late_image_of_a_purged_app_counts_for_the_quota() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Purged").await;
+    let preview = w.server_preview(app, "purged").await;
+    let digest = w.digest(app, preview.id).await;
+    let repo = ImageRepo { tenant: t, app };
+    registry.delete(repo, &digest).await.unwrap();
+    w.s.apps.store().remove_app(t, app).await.unwrap();
+    assert_eq!(w.s.apps.image_bytes(t).await.unwrap(), 0);
+    let late = push_into(&registry, t, app, b"late");
+    let used = w.s.apps.image_bytes(t).await.unwrap();
+    assert!(used > 0);
+    let full = ImageRoom {
+        tenant_quota: used,
+        ..roomy()
+    };
+    w.s.apps.set_image_registry(registry.clone(), full);
+    let e = w.s.apps.check_image_room(t, true).await.unwrap_err();
+    assert_eq!(api_reason(e).0, ErrorCode::QuotaExceeded);
+    // Another space pays nothing for it.
+    assert_eq!(w.s.apps.image_bytes(TenantId::new()).await.unwrap(), 0);
+    registry.delete(repo, &late).await.unwrap();
+    w.s.apps.check_image_room(t, true).await.unwrap();
+}
+
 /// backlog T-301 (erasure half): durable purge tombstones are recorded when apps are
 /// purged; while `RUUM_APP_TOMBSTONE_ERASE` is off, tombstoned repos still obey the ghost brake
 /// and count `would_erase_tombstoned`; when enabled, tombstoned repos are erased immediately

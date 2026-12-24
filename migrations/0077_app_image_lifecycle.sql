@@ -36,8 +36,8 @@
 --    from its own clock. A release always comes after the newest one of its app that is there. In
 --    the database, so that it holds for a server of the previous release too, whose rows are there
 --    when the deletion is turned on later. The releases of one app take turns (the app's row).
---    The releases that are there already get the same order from the journal, which has one number
---    after the other: only a release whose time is not after the one before it changes.
+--    The next migration puts the releases that are there already in order. It is a file of its own,
+--    so that the locks on `app_deployments` that this one takes end at once.
 
 alter table app_deployments add column artifacts_reclaimed_at timestamptz;
 alter table app_deployments add column image_delete_failed_at timestamptz;
@@ -89,39 +89,3 @@ create trigger app_deployments_release_comes_last
     before insert on app_deployments
     for each row when (new.environment = 'live' and new.version_id is not null)
     execute function ruum_release_comes_last();
-
--- Two servers must not insert between the order of the old releases and the trigger's first row: the
--- trigger above holds the table until this migration ends.
--- `app_deployments` and `journal` force row-level security; the migration works on all tenants.
-select set_config('ruum.system', 'on', true);
-
--- order of the old releases: begin
-with releases as (
-    select d.tenant_id, d.app_node_id, d.id, d.created_at, j.seq
-    from app_deployments d
-    join lateral (
-        select min(e.seq) as seq from journal e
-        where e.tenant_id = d.tenant_id and e.node_id = d.app_node_id
-        and e.type = 'app.deployed' and e.data->>'deployment_id' = d.id::text
-        and e.data->>'environment' = 'live'
-    ) j on j.seq is not null
-    where d.environment = 'live' and d.version_id is not null
-), placed as (
-    select *, row_number() over (partition by tenant_id, app_node_id order by seq)
-        * interval '1 microsecond' as place
-    from releases
-), ordered as (
-    -- Each release at its own time, or 1 microsecond after the (new) time of the one before it:
-    -- t(i) = max(created_at(i), t(i-1) + 1), which is the running maximum of created_at(k) - k, plus i.
-    select *, place + max(created_at - place) over (
-        partition by tenant_id, app_node_id order by seq
-        rows between unbounded preceding and current row) as went_live
-    from placed
-)
-update app_deployments d
-set created_at = o.went_live, published_at = o.went_live
-from ordered o
-where d.tenant_id = o.tenant_id and d.id = o.id and o.went_live <> o.created_at;
--- order of the old releases: end
-
-select set_config('ruum.system', '', true);

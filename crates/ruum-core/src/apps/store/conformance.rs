@@ -4436,6 +4436,8 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     only_live_deployments_have_jobs(h).await;
     version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h).await;
     the_last_versions_are_the_last_ones_that_were_live(h).await;
+    a_request_of_a_server_that_is_behind_keeps_its_version(h).await;
+    a_rebuilt_version_still_counts_once(h).await;
     sweep_leases_prevent_duplicate_runs_and_allow_takeover(h).await;
     purge_tombstones_stay_in_their_tenant_and_clear(h).await;
 }
@@ -4693,8 +4695,10 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
         all.push(publish(content).await);
     }
     assert_eq!(old(all.clone()).await, (vec![0, 2], vec![0, 2]));
-    // An open request of an agent to go back keeps its version; one that ran out does not.
+    // An open request of an agent to go back keeps its version, also one that ended a moment ago (the
+    // clock of the server that wrote its end may be behind); one that ran out long ago does not.
     let at = crate::now();
+    let long_ago = at - 2 * REQUEST_CLOCK_MARGIN;
     for (node, d) in [(server, all[0].0), (still, all[0].1)] {
         s.request_app_approval(&c, new_approval(node, d), 10, at)
             .await
@@ -4703,11 +4707,10 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
     let mut ran_out = Vec::new();
     for (node, d) in [(server, all[2].0), (still, all[2].1)] {
         let mut a = new_approval(node, d);
-        a.expires_at = at + time::Duration::milliseconds(1);
+        a.expires_at = long_ago + time::Duration::milliseconds(1);
         ran_out.push(a.id);
-        s.request_app_approval(&c, a, 10, at).await.unwrap();
+        s.request_app_approval(&c, a, 10, long_ago).await.unwrap();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     assert_eq!(old(all.clone()).await, (vec![2], vec![2]));
     // A run that still uses the version (a scheduled job, or a visitor) keeps its image, also when
     // the platform gave the version up already.
@@ -4735,9 +4738,12 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
         let marked = s.mark_versions_reclaimed(t, &[id]).await.unwrap();
         assert_eq!(marked, Vec::<Uuid>::new());
     }
-    // Nobody can ask for a version that was given up, and a yes that began before the request ran
-    // out does not open it again. A no is fine.
-    let late = |yes| s.decide_approval(&c, server, ran_out[0], decision(yes), at);
+    // Nobody can ask for a version that was given up, also not again with a request that a server
+    // whose clock is behind takes for open. A yes there does not open it again; a no is fine.
+    let again = s.request_app_approval(&c, new_approval(server, all[2].0), 10, long_ago);
+    let e = again.await.unwrap_err().to_api();
+    assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
+    let late = |yes| s.decide_approval(&c, server, ran_out[0], decision(yes), long_ago);
     let e = late(true).await.unwrap_err().to_api();
     assert_eq!(e.details.unwrap()["reason"], "version_reclaimed");
     assert_eq!(late(false).await.unwrap().value.status, "denied");
@@ -4748,6 +4754,124 @@ pub(crate) async fn the_last_versions_are_the_last_ones_that_were_live(h: &dyn H
     s.mark_versions_reclaimed(t, &[all[2].1]).await.unwrap();
     all.push(publish(3).await);
     assert_eq!(old(all.clone()).await.1, vec![2, 3, 4]);
+}
+
+/// Card IMAGE-LIFE (decision 0011-2): the end of a request is written with the clock of a server. A
+/// request whose end is less than [`REQUEST_CLOCK_MARGIN`] ago keeps its version for both sweeps and
+/// for the mark.
+pub(crate) async fn a_request_of_a_server_that_is_behind_keeps_its_version(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let c = ctx(t, u);
+    let n = h.app_node(t, u).await;
+    s.insert_app(&c, app(n, &unique("behind")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut releases = Vec::new();
+    for content in 1..=KEPT_RELEASES as u8 + 3 {
+        let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+        d.archive.content_hash = [content; 32];
+        releases.push(s.insert_deployment(&c, d).await.unwrap().id);
+    }
+    // Both are old. The first one is asked for by a server that is 30 minutes behind, and a person says
+    // yes there: the 15 minutes of the yes are over by the clock of the sweep.
+    let ends = [
+        (releases[0], std::time::Duration::from_secs(30 * 60)),
+        (releases[1], 2 * REQUEST_CLOCK_MARGIN),
+    ];
+    for (d, behind) in ends {
+        let there = crate::now() - behind;
+        let a = new_approval(n, d);
+        let id = a.id;
+        s.request_app_approval(&c, a, 10, there).await.unwrap();
+        let yes = s.decide_approval(&c, n, id, decision(true), there).await;
+        assert!(yes.unwrap().value.expires_at < crate::now());
+    }
+    let old: Vec<Uuid> = s
+        .static_deployments(t)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.old_release)
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(old, vec![releases[1]]);
+    let marked = s.mark_versions_reclaimed(t, &releases[..2]).await.unwrap();
+    assert_eq!(marked, vec![releases[1]]);
+}
+
+/// Card IMAGE-LIFE (review, 1): a rebuild gives a version a new image. Every release of that version
+/// moves to it, so the version still counts once and none of the last 10 falls out. A release of
+/// another app that names the same digest stays as it is.
+pub(crate) async fn a_rebuilt_version_still_counts_once(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let c = ctx(t, u);
+    let (n, other) = (h.app_node(t, u).await, h.app_node(t, u).await);
+    for (n, slug) in [(n, "once"), (other, "once-other")] {
+        s.insert_app(&c, app(n, &unique(slug)))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let digest = |i: usize| format!("sha256:{i:064x}");
+    let publish = |n: NodeId, content: usize| async move {
+        let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+        d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+        d.image_digest = Some(digest(content));
+        s.insert_deployment(&ctx(t, u), d).await.unwrap().id
+    };
+    let newest = KEPT_RELEASES + 1;
+    let mut releases = Vec::new();
+    // The live version and the last 10; then the person goes back and forth between the newest two.
+    for content in (1..=newest).chain([newest - 1, newest, newest - 1, newest]) {
+        releases.push((publish(n, content).await, content));
+    }
+    let elsewhere = publish(other, newest).await;
+    let hour = std::time::Duration::from_secs(3600);
+    let clock = ImageClock {
+        grace: hour,
+        drain: hour,
+    };
+    let old = || async move {
+        let rows = s.image_deployments(t, Some(n), clock).await.unwrap();
+        assert_eq!(rows.len(), KEPT_RELEASES + 5);
+        rows.into_iter().filter(|r| r.old_release).count()
+    };
+    assert_eq!(old().await, 0);
+    // The images of the newest two are lost; one release of each is rebuilt.
+    let log = crate::audit::memory::MemoryAuditLog::default();
+    for (at, content, new) in [(newest - 1, newest, 901), (newest - 2, newest - 1, 902)] {
+        let bound = crate::apps::image_heal::heal_bound();
+        let HealBegin::Started(heal) = s
+            .begin_image_heal(
+                t,
+                n,
+                releases[at].0,
+                HealTrigger::Sweep,
+                &digest(content),
+                bound,
+                5,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a rebuild begins");
+        };
+        assert!(
+            s.replace_image_digest(&heal, &digest(new), &log)
+                .await
+                .unwrap()
+        );
+        assert_eq!(old().await, 0, "version {content} still counts once");
+        for (id, _) in releases.iter().filter(|(_, c)| *c == content) {
+            let d = s.get_deployment(t, n, *id).await.unwrap().unwrap();
+            assert_eq!(d.image_digest, Some(digest(new)));
+        }
+    }
+    let d = s.get_deployment(t, other, elsewhere).await.unwrap();
+    assert_eq!(d.unwrap().image_digest, Some(digest(newest)));
 }
 
 /// Card IMAGE-LIFE (backlog T-303): platform-wide sweep leases ensure two replicas never
@@ -4862,6 +4986,8 @@ pub(crate) async fn purge_tombstones_stay_in_their_tenant_and_clear(h: &dyn Harn
         .expect("remove_app writes a purge tombstone");
     // Another tenant sees nothing and cannot clear tenant a's tombstone.
     assert!(s.purge_tombstone(b, n).await.unwrap().is_none());
+    assert_eq!(s.purged_apps(a).await.unwrap(), vec![n]);
+    assert!(s.purged_apps(b).await.unwrap().is_empty());
     s.clear_purge_tombstone(b, n).await.unwrap();
     assert_eq!(s.purge_tombstone(a, n).await.unwrap(), Some(purged_at));
     // The clean-up sees only old ones.
@@ -5763,6 +5889,30 @@ pub(crate) async fn a_rebuilt_image_is_in_the_audit_log(
         })
     );
     assert!(entries(b, ub).await.is_empty());
+    // A second release of the version (the person went back to it) moves too, and the entry names it.
+    let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+    d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+    d.image_digest = Some(digest(2));
+    let twin = s.insert_deployment(&ctx(a, ua), d).await.unwrap().id;
+    let HealBegin::Started(heal) = s
+        .begin_image_heal(a, n, twin, HealTrigger::Start, &digest(2), held, 5)
+        .await
+        .unwrap()
+    else {
+        panic!("a rebuild begins");
+    };
+    assert!(
+        s.replace_image_digest(&heal, &digest(3), audit)
+            .await
+            .unwrap()
+    );
+    let got = entries(a, ua).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    let e = got
+        .iter()
+        .find(|e| e.data["deployment_id"] == twin.to_string());
+    let others = &e.unwrap().data["other_deployment_ids"];
+    assert_eq!(*others, serde_json::json!([dep]));
 }
 
 /// The release of `app` of the tenant (its live deployment).
@@ -6424,7 +6574,10 @@ pub(crate) mod tests {
         let digest = |i: &str| format!("sha256:{}", i.repeat(64));
         let mut d = deployment(n, Environment::Live, DeploymentState::Live);
         d.image_digest = Some(digest("1"));
-        let dep = s.insert_deployment(&c, d).await.unwrap().id;
+        let dep = s.insert_deployment(&c, d.clone()).await.unwrap().id;
+        d.id = Uuid::now_v7();
+        d.short_id = crate::apps::slugs::short_id();
+        let twin = s.insert_deployment(&c, d).await.unwrap().id;
         let bound = crate::apps::image_heal::heal_bound();
         let HealBegin::Started(heal) = s
             .begin_image_heal(t, n, dep, HealTrigger::Start, &digest("1"), bound, 5)
@@ -6438,8 +6591,10 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
-        let now = s.get_deployment(t, n, dep).await.unwrap().unwrap();
-        assert_eq!(now.image_digest, Some(digest("1")));
+        for id in [dep, twin] {
+            let now = s.get_deployment(t, n, id).await.unwrap().unwrap();
+            assert_eq!(now.image_digest, Some(digest("1")));
+        }
     }
 
     pub(crate) struct Pg {
@@ -8284,10 +8439,10 @@ pub(crate) mod tests {
         }
         let old = releases[0];
         let mut asked = new_approval(n, old);
-        let now = crate::now();
-        asked.expires_at = now + time::Duration::milliseconds(1);
-        let (row, _) = s.request_app_approval(&c, asked, 10, now).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // It ran out so long ago that it keeps nothing.
+        let then = crate::now() - 2 * REQUEST_CLOCK_MARGIN;
+        asked.expires_at = then + time::Duration::milliseconds(1);
+        let (row, _) = s.request_app_approval(&c, asked, 10, then).await.unwrap();
         // The request as `request_app_approval` writes it, before its commit: the row of the version,
         // then the approval.
         let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
@@ -8448,24 +8603,41 @@ pub(crate) mod tests {
             out
         };
         assert_eq!(times().await, written.map(at));
-        let migration = include_str!("../../../../../migrations/0077_app_image_lifecycle.sql");
-        let (_, rest) = migration
-            .split_once("-- order of the old releases: begin")
+        // Another app, whose releases are in order, is published meanwhile: the migration does not wait
+        // for it and locks no table, so apps are served and published while it runs.
+        let busy = h.app_node(a, ua).await;
+        s.insert_app(&c, app(busy, &unique("busy")))
+            .await
+            .unwrap()
             .unwrap();
-        let (order, _) = rest
-            .split_once("-- order of the old releases: end")
+        let release = || deployment(busy, Environment::Live, DeploymentState::Live);
+        s.insert_deployment(&c, release()).await.unwrap();
+        let mut publish = crate::journal::postgres::begin_tenant(&pool, a)
+            .await
             .unwrap();
+        for sql in [
+            "select 1 from apps where tenant_id = $1 and node_id = $2 for update",
+            "update app_deployments set label = label where tenant_id = $1 and app_node_id = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(a)
+                .bind(busy)
+                .execute(&mut *publish)
+                .await
+                .unwrap();
+        }
+        let migration = include_str!("../../../../../migrations/0078_app_release_order.sql");
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("select set_config('ruum.system', 'on', true)")
+        sqlx::query("set local lock_timeout = '5s'")
             .execute(&mut *tx)
             .await
             .unwrap();
-        let done = sqlx::query(sqlx::AssertSqlSafe(order.to_owned()))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
+        // Before its commit: the other apps are read and published.
+        s.get_deployment(a, n, releases[0]).await.unwrap().unwrap();
+        publish.commit().await.unwrap();
+        s.insert_deployment(&c, release()).await.unwrap();
         tx.commit().await.unwrap();
-        assert_eq!(done.rows_affected(), 2);
         let ordered = [0, 1_000_000, 1_000_001, 1_000_002, 5_000_000];
         assert_eq!(times().await, ordered.map(at));
     }
@@ -8701,5 +8873,6 @@ pub(crate) mod tests {
         version_retention_keeps_live_and_last_ten_and_marks_reclaimed(&h).await;
         purge_tombstones_stay_in_their_tenant_and_clear(&h).await;
         the_last_versions_are_the_last_ones_that_were_live(&h).await;
+        a_rebuilt_version_still_counts_once(&h).await;
     }
 }

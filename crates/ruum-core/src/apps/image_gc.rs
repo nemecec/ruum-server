@@ -495,7 +495,8 @@ impl AppService {
     }
 
     /// The known app repositories of `tenant` derived from its app rows (backlog T-303: avoids
-    /// paging the global `_catalog` of every tenant on each `createAppDeployment`).
+    /// paging the global `_catalog` of every tenant on each `createAppDeployment`), and those of
+    /// its purged apps while their tombstone is there: a build may push after the purge.
     async fn tenant_app_repos(
         store: &dyn super::store::AppStore,
         tenant: TenantId,
@@ -511,6 +512,9 @@ impl AppService {
                 repos.push(ImageRepo { tenant, app });
             }
             after = Some(last);
+        }
+        for app in store.purged_apps(tenant).await? {
+            repos.push(ImageRepo { tenant, app });
         }
         Ok(repos)
     }

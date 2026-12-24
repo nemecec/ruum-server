@@ -280,10 +280,10 @@ fn refuse_reclaimed(st: &Inner, tenant: TenantId, deployment: Uuid) -> Result<()
 /// The app and the content of every release that an open approval request names (a preview keeps its
 /// own image and files).
 fn asked_contents(st: &Inner, tenant: TenantId) -> std::collections::HashSet<(NodeId, String)> {
-    let now = crate::now();
+    let since = crate::now() - super::REQUEST_CLOCK_MARGIN;
     st.approvals
         .values()
-        .filter(|a| a.tenant_id == tenant && a.expires_at > now)
+        .filter(|a| a.tenant_id == tenant && a.expires_at > since)
         .filter(|a| matches!(a.status.as_str(), "pending" | "approved"))
         .filter_map(|a| st.deployments.get(&(tenant, a.deployment_id)))
         .filter(|d| d.environment == Environment::Live && d.version_id.is_some())
@@ -1958,6 +1958,7 @@ impl AppStore for MemoryAppStore {
         let tenant = ctx.tenant;
         // One lock over the check and the insert: two requests at once make one row.
         let mut st = self.st();
+        refuse_reclaimed(&st, tenant, a.deployment_id)?;
         {
             let pending = |r: &&ApprovalRow| {
                 r.tenant_id == tenant
@@ -1985,7 +1986,6 @@ impl AppStore for MemoryAppStore {
                 return Err(super::super::approvals::too_many_pending());
             }
         }
-        refuse_reclaimed(&st, tenant, a.deployment_id)?;
         Ok((insert_approval_in(&mut st, ctx, a)?, true))
     }
 
@@ -2581,6 +2581,14 @@ impl AppStore for MemoryAppStore {
         app: NodeId,
     ) -> Result<Option<OffsetDateTime>> {
         Ok(self.st().purge_tombstones.get(&(tenant, app)).copied())
+    }
+
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
+        let st = self.st();
+        let of = st.purge_tombstones.keys().filter(|(t, _)| *t == tenant);
+        let mut apps: Vec<NodeId> = of.map(|(_, a)| *a).collect();
+        apps.sort();
+        Ok(apps)
     }
 
     async fn old_purge_tombstones(
@@ -3463,8 +3471,8 @@ impl AppStore for MemoryAppStore {
     ) -> Result<bool> {
         super::check_image_digest(new)?;
         let now = crate::now();
-        let key = (heal.tenant_id, heal.deployment_id);
-        let (swept, unkept) = {
+        let tenant = heal.tenant_id;
+        let same: Vec<(Uuid, bool, Option<OffsetDateTime>)> = {
             let mut st = self.st();
             let held = st
                 .image_heals
@@ -3477,36 +3485,52 @@ impl AppStore for MemoryAppStore {
             if !held {
                 return Ok(false);
             }
-            match st.deployments.get_mut(&key) {
-                Some(d)
-                    if d.version_id.is_some()
-                        && d.image_digest.as_deref() == Some(heal.old_digest.as_str()) =>
-                {
-                    d.image_digest = Some(new.to_owned());
-                }
-                _ => return Ok(false),
+            let mut ids: Vec<Uuid> = st
+                .deployments
+                .values()
+                .filter(|d| d.tenant_id == tenant && d.app_node_id == heal.app_node_id)
+                .filter(|d| d.version_id.is_some())
+                .filter(|d| d.image_digest.as_deref() == Some(heal.old_digest.as_str()))
+                .map(|d| d.id)
+                .collect();
+            if !ids.contains(&heal.deployment_id) {
+                return Ok(false);
             }
-            (st.images_swept.remove(&key), st.images_unkept.remove(&key))
+            ids.sort();
+            ids.into_iter()
+                .map(|id| {
+                    let key = (tenant, id);
+                    if let Some(d) = st.deployments.get_mut(&key) {
+                        d.image_digest = Some(new.to_owned());
+                    }
+                    let swept = st.images_swept.remove(&key);
+                    (id, swept, st.images_unkept.remove(&key))
+                })
+                .collect()
         };
-        // As the rollback of the Postgres transaction: a failed audit record puts the release
-        // back, while it still names what this call wrote.
+        let moved: Vec<Uuid> = same.iter().map(|(id, ..)| *id).collect();
+        // As the rollback of the Postgres transaction: a failed audit record puts the releases
+        // back, while they still name what this call wrote.
         let (old, named) = (heal.old_digest.clone(), new.to_owned());
         let undo = Undo::new(self, move |st: &mut Inner| {
-            if let Some(d) = st.deployments.get_mut(&key)
-                && d.image_digest.as_deref() == Some(named.as_str())
-            {
-                d.image_digest = Some(old);
-                if swept {
-                    st.images_swept.insert(key);
-                }
-                if let Some(at) = unkept {
-                    st.images_unkept.insert(key, at);
+            for (id, swept, unkept) in same {
+                let key = (tenant, id);
+                if let Some(d) = st.deployments.get_mut(&key)
+                    && d.image_digest.as_deref() == Some(named.as_str())
+                {
+                    d.image_digest = Some(old.clone());
+                    if swept {
+                        st.images_swept.insert(key);
+                    }
+                    if let Some(at) = unkept {
+                        st.images_unkept.insert(key, at);
+                    }
                 }
             }
         });
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
         audit
-            .record(&ctx, super::image_rebuilt_entry(heal, new))
+            .record(&ctx, super::image_rebuilt_entry(heal, new, &moved))
             .await?;
         undo.disarm();
         Ok(true)

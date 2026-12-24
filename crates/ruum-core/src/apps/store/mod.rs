@@ -809,6 +809,12 @@ pub struct NewReleaseRun {
 /// names stays too.
 pub const KEPT_RELEASES: usize = 10;
 
+/// How long after its end an approval request still keeps the version it names (card IMAGE-LIFE). A
+/// server writes the end from its own clock, and the sweep reads it with the database's: a server
+/// that is behind by up to this much still finds the version while it takes the request for open.
+/// `RETAINED_RELEASES` and `mark_versions_reclaimed` of the Postgres store have the same hour.
+pub const REQUEST_CLOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Which periodic sweep holds a row in `app_sweep_leases` (card IMAGE-LIFE, backlog T-303).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SweepKind {
@@ -2004,7 +2010,7 @@ pub trait AppStore: Send + Sync {
     /// `false` and nothing is written; else, when the app has fewer than `max_pending` pending
     /// requests at `at`, a new one is inserted (`true`); else `409 conflict`. Requests of one
     /// app are serialized, so two at once make one row. A release that a sweep gave up is refused
-    /// (`409`, reason `version_reclaimed`).
+    /// first, also when an equal request is there (`409`, reason `version_reclaimed`).
     async fn request_app_approval(
         &self,
         ctx: &Context,
@@ -2209,7 +2215,8 @@ pub trait AppStore: Send + Sync {
     /// Marks old live releases of `tenant` as reclaimed (`artifacts_reclaimed_at = now()`)
     /// BEFORE their image or static site files are deleted (card IMAGE-LIFE, decision 0011-2).
     /// Never marks a currently `live` deployment, rows of another tenant, or a release whose
-    /// content an open approval request names (also one made since the caller read the rows: a
+    /// content an open approval request names, or one that ended less than
+    /// [`REQUEST_CLOCK_MARGIN`] ago (also one made since the caller read the rows: a
     /// request and this mark take turns on the row, and [`AppStore::request_app_approval`]
     /// refuses a marked release). Returns the newly marked rows; the caller deletes nothing of the
     /// others. No permission check.
@@ -2255,6 +2262,10 @@ pub trait AppStore: Send + Sync {
         tenant: TenantId,
         app: NodeId,
     ) -> Result<Option<OffsetDateTime>>;
+
+    /// The apps of `tenant` that have a purge tombstone: their repositories may still hold images
+    /// (a build that pushed after the purge), which count for the tenant's quota.
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>>;
 
     /// At most `limit` purge tombstones of every tenant that are older than `age`, the oldest
     /// first (the platform's own clean-up; the store's clock).
@@ -2682,9 +2693,10 @@ pub trait AppStore: Send + Sync {
 
     /// Moves the release of the rebuild `heal` (a row with an app version) from its lost image
     /// `heal.old_digest` to the rebuilt image `new` (card APP-HEAL): only while it still names
-    /// the lost one and while `heal` runs under its live claim, in one unit. Its sweep marks are
-    /// cleared (the new image is kept as the row is). False otherwise. `new` is checked as
-    /// [`check_image_digest`].
+    /// the lost one and while `heal` runs under its live claim, in one unit. Every other release
+    /// of the app that names the lost image moves with it: they are one version, and stay one
+    /// ([`KEPT_RELEASES`], card IMAGE-LIFE). Their sweep marks are cleared (the new image is kept
+    /// as the rows are). False otherwise. `new` is checked as [`check_image_digest`].
     ///
     /// The change is in the tenant's audit log, in the same unit ([`image_rebuilt_entry`], actor:
     /// the app): Postgres writes the entry in its transaction and ignores `audit`; the in-memory
@@ -2699,17 +2711,27 @@ pub trait AppStore: Send + Sync {
 
 /// The audit entry of [`AppStore::replace_image_digest`]: the release of `heal` names the image
 /// `new` instead of the lost one. IDs, digests and the trigger only (`command`: an operator
-/// asked).
-pub(crate) fn image_rebuilt_entry(heal: &ImageHeal, new: &str) -> crate::audit::NewAuditEntry {
+/// asked). `moved`: every release that moved; those besides the one of `heal`, if any, are in
+/// `other_deployment_ids`.
+pub(crate) fn image_rebuilt_entry(
+    heal: &ImageHeal,
+    new: &str,
+    moved: &[Uuid],
+) -> crate::audit::NewAuditEntry {
+    let mut data = serde_json::json!({
+        "deployment_id": heal.deployment_id,
+        "rebuild_id": heal.id,
+        "old_digest": heal.old_digest,
+        "new_digest": new,
+        "trigger": heal.trigger.as_str(),
+    });
+    let others: Vec<&Uuid> = moved.iter().filter(|d| **d != heal.deployment_id).collect();
+    if !others.is_empty() {
+        data["other_deployment_ids"] = serde_json::json!(others);
+    }
     crate::audit::NewAuditEntry::new(crate::audit::events::actions::APP_IMAGE_REBUILT)
         .target("node", heal.app_node_id)
-        .data(serde_json::json!({
-            "deployment_id": heal.deployment_id,
-            "rebuild_id": heal.id,
-            "old_digest": heal.old_digest,
-            "new_digest": new,
-            "trigger": heal.trigger.as_str(),
-        }))
+        .data(data)
 }
 
 /// The name of the migration that brings `app_release_starts`, as sqlx records it (the file name

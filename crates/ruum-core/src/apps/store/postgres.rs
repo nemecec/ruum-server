@@ -176,6 +176,8 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
 ///
 /// The order of `created_at` is the order in which the releases went live, also when the clocks of the
 /// servers differ: the trigger `ruum_release_comes_last` (migration 0077) keeps it.
+///
+/// The hour after the end of a request is [`REQUEST_CLOCK_MARGIN`].
 const RETAINED_RELEASES: &str = "with releases as ( \
       select app_node_id, id, created_at, \
        coalesce(image_digest, encode(archive_hash, 'hex')) as content \
@@ -190,7 +192,8 @@ const RETAINED_RELEASES: &str = "with releases as ( \
       union select r.id from releases r where (r.app_node_id, r.content) in ( \
        select q.app_node_id, q.content from releases q join app_approvals a \
        on a.tenant_id = $1 and a.deployment_id = q.id \
-       where a.status in ('pending', 'approved') and a.expires_at > now()))";
+       where a.status in ('pending', 'approved') \
+       and a.expires_at > now() - interval '1 hour'))";
 
 /// Refuses an approval request that names a release a sweep gave up, and holds the release's row until
 /// the transaction ends: no sweep gives it up while the request is written, and the next one sees the
@@ -2774,6 +2777,8 @@ impl AppStore for PgAppStore {
             .bind(format!("app_approvals {tenant} {}", a.app_node_id))
             .execute(&mut *tx)
             .await?;
+        // Before the look for an equal request: that one may have run out by the database's clock.
+        refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
         let same = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {APPROVAL_COLUMNS} from app_approvals where tenant_id = $1 \
              and app_node_id = $2 and deployment_id = $3 and status = 'pending' \
@@ -2811,7 +2816,6 @@ impl AppStore for PgAppStore {
         if pending >= max_pending as i64 {
             return Err(crate::apps::approvals::too_many_pending());
         }
-        refuse_reclaimed(&mut tx, tenant, a.deployment_id).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_approvals (tenant_id, id, app_node_id, deployment_id, changes, \
              bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
@@ -3518,7 +3522,8 @@ impl AppStore for PgAppStore {
               on q.tenant_id = $1 and q.id = a.deployment_id \
               and q.environment = 'live' and q.version_id is not null \
               where a.tenant_id = $1 and a.app_node_id = d.app_node_id \
-              and a.status in ('pending', 'approved') and a.expires_at > now() \
+              and a.status in ('pending', 'approved') \
+              and a.expires_at > now() - interval '1 hour' \
               and coalesce(q.image_digest, encode(q.archive_hash, 'hex')) \
                = coalesce(d.image_digest, encode(d.archive_hash, 'hex'))) \
              returning d.id",
@@ -3642,6 +3647,19 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         Ok(at)
+    }
+
+    async fn purged_apps(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let apps: Vec<Uuid> = sqlx::query_scalar(
+            "select app_node_id from app_image_purge_tombstones \
+             where tenant_id = $1 order by app_node_id",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(apps.into_iter().map(NodeId).collect())
     }
 
     async fn old_purge_tombstones(
@@ -4874,17 +4892,18 @@ impl AppStore for PgAppStore {
     ) -> Result<bool> {
         super::check_image_digest(new)?;
         let mut tx = begin_tenant(&self.pool, heal.tenant_id).await?;
-        // The deployment first, then its rebuild: the lock order of `begin_image_heal`.
-        let names: Option<bool> = sqlx::query_scalar(
-            "select true from app_deployments where tenant_id = $1 and id = $2 \
-             and version_id is not null and image_digest = $3 for update",
+        // The deployments first (in the order of `mark_versions_reclaimed`), then the rebuild: the
+        // lock order of `begin_image_heal`.
+        let same: Vec<Uuid> = sqlx::query_scalar(
+            "select id from app_deployments where tenant_id = $1 and app_node_id = $2 \
+             and version_id is not null and image_digest = $3 order by id for update",
         )
         .bind(heal.tenant_id)
-        .bind(heal.deployment_id)
+        .bind(heal.app_node_id)
         .bind(&heal.old_digest)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if names.is_none() {
+        if !same.contains(&heal.deployment_id) {
             return Ok(false);
         }
         // The claim is locked with the write: a takeover or an end waits for this commit.
@@ -4901,23 +4920,18 @@ impl AppStore for PgAppStore {
         if held.is_none() {
             return Ok(false);
         }
-        let done = sqlx::query(
-            "update app_deployments set image_digest = $4, image_swept_at = null, \
-             image_unkept_at = null \
-             where tenant_id = $1 and id = $2 and version_id is not null and image_digest = $3",
+        sqlx::query(
+            "update app_deployments set image_digest = $3, image_swept_at = null, \
+             image_unkept_at = null where tenant_id = $1 and id = any($2)",
         )
         .bind(heal.tenant_id)
-        .bind(heal.deployment_id)
-        .bind(&heal.old_digest)
+        .bind(&same)
         .bind(new)
         .execute(&mut *tx)
         .await?;
-        if done.rows_affected() != 1 {
-            return Ok(false);
-        }
         let ctx = crate::apps::rollback::app_actor_context(heal.tenant_id, heal.app_node_id);
-        crate::audit::postgres::record_in(&mut tx, &ctx, super::image_rebuilt_entry(heal, new))
-            .await?;
+        let entry = super::image_rebuilt_entry(heal, new, &same);
+        crate::audit::postgres::record_in(&mut tx, &ctx, entry).await?;
         tx.commit().await?;
         Ok(true)
     }
