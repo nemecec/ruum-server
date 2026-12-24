@@ -292,7 +292,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
       // An older server does not send `confirmable_classes`.
       server.use(
         http.get('*/v1/apps/:id/telemetry-fields', () =>
-          HttpResponse.json({ items: [newField('password', 'log_field', 'normal')], next_cursor: null }),
+          HttpResponse.json({ items: appState(appIds.app).telemetryFields, next_cursor: null }),
         ),
       )
     }
@@ -304,11 +304,25 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(row).getAllByRole('radio')).toHaveLength(1)
     expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
     expect(within(row).getByText('Ruum always keeps a field with this name Secret.')).toBeInTheDocument()
-    if (named) expect(within(d).getByText('Metric label. Ruum never records a label with this name.')).toBeInTheDocument()
+    expect(within(d).getByText('Metric label. Ruum never records a label with this name.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText(/^Approved\. Claude Code can publish it/)).toBeInTheDocument()
     const body = seen.find((r) => r.path.endsWith('/decision'))?.body as { telemetry_fields: unknown }
     expect(body.telemetry_fields).toEqual([{ field: 'password', kind: 'log_field', class: 'secret' }])
+  })
+
+  it('offers only Secret for a secret field when an older server does not name the classes (Kimi)', async () => {
+    server.use(
+      http.get('*/v1/apps/:id/telemetry-fields', () =>
+        HttpResponse.json({ items: [newField('password', 'log_field', 'secret')], next_cursor: null }),
+      ),
+    )
+    const approval = addMockAppApproval(appIds.app)
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    const row = await within(d).findByRole('group', { name: 'password' })
+    expect(within(row).getAllByRole('radio')).toHaveLength(1)
+    expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
   })
 
   it('reads the fields of now, not the count of the request (review 2, N1)', async () => {

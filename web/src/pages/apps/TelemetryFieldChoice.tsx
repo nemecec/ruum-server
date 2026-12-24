@@ -18,9 +18,10 @@ const isLabel = (f: TelemetryField) => f.kind === 'metric_label'
 /** The classes that the server takes for `f`; worked out here for an answer of an older server. */
 function confirmable(f: TelemetryField): readonly DataClass[] {
   if (f.confirmable_classes) return f.confirmable_classes
-  if (isLabel(f)) return ['normal']
-  // Secret without such a suggestion: the name is on the deny-list.
-  if (f.class === 'secret' && f.suggested_class !== 'secret') return ['secret']
+  // Secret is a name on the deny-list or a suggestion, and such an answer does not say which: offer
+  // only what works for both.
+  if (isLabel(f)) return f.class === 'secret' ? [] : ['normal']
+  if (f.class === 'secret') return ['secret']
   return ['normal', 'personal', 'secret']
 }
 
