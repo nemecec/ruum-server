@@ -845,6 +845,8 @@ enum T {
     SemiColon,
     /// A literal or a parameter.
     Lit,
+    /// `=>` or `:=` after the name of an argument.
+    Arg,
     /// Any other token (operators).
     Other,
 }
@@ -910,6 +912,7 @@ fn tokens(engine: EngineKind, sql: &str) -> Option<Vec<T>> {
                 | Token::HexStringLiteral(_)
                 | Token::SingleQuotedByteStringLiteral(_)
                 | Token::Placeholder(_) => T::Lit,
+                Token::RArrow | Token::Assignment => T::Arg,
                 _ => T::Other,
             })
             .collect(),
@@ -1837,7 +1840,13 @@ fn destructive_reasons(
         let at = |k: &str, from: usize| (from..end).find(|&j| depth[j] == d && ts[j].is_kw(k));
         let has_where = at("WHERE", i + 1).is_some_and(|w| {
             let stop = at("RETURNING", w).unwrap_or(end);
-            !takes_every_row(&ts[w + 1..stop], &target_names(ts, i), is_column)
+            // Other tables of the statement: `DELETE ... USING`, `UPDATE ... FROM`.
+            let more = if is_delete { "USING" } else { "FROM" };
+            let target = Target {
+                name: target_name(ts, i),
+                alone: at(more, i + 1).is_none_or(|m| m > w),
+            };
+            !takes_every_row(&ts[w + 1..stop], &target, is_column)
         });
         if !has_where {
             push(if is_delete {
@@ -1850,9 +1859,17 @@ fn destructive_reasons(
     out
 }
 
-/// The names of the table that the `UPDATE` or `DELETE` at `i` changes, in lower case: its name, and
-/// its alias when there is one.
-fn target_names(ts: &[T], i: usize) -> Vec<String> {
+/// The table that an `UPDATE` or `DELETE` changes, as its condition sees it.
+struct Target {
+    /// The name that a column can carry (`t.x`), in lower case.
+    name: Option<String>,
+    /// The statement reads no other table beside it: a bare name is a column of this table.
+    alone: bool,
+}
+
+/// The name of the table that the `UPDATE` or `DELETE` at `i` changes, in lower case: its alias, or
+/// its own name when it has none.
+fn target_name(ts: &[T], i: usize) -> Option<String> {
     let text = |t: &T| match t {
         T::Word(_, text) | T::Quoted(text) => Some(text.to_lowercase()),
         _ => None,
@@ -1882,69 +1899,73 @@ fn target_names(ts: &[T], i: usize) -> Vec<String> {
                 .any(|k| t.is_kw(k))
     });
     // With an alias the name of the table is hidden.
-    match alias.and_then(text) {
-        Some(a) => vec![a],
-        None => table.into_iter().collect(),
-    }
+    alias.and_then(text).or(table)
 }
+
+/// The words of an expression that are no column.
+const CONDITION_WORDS: &[&str] = &[
+    "ALL",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "AT",
+    "BETWEEN",
+    "CASE",
+    "CAST",
+    "COLLATE",
+    "CURRENT_CATALOG",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_SCHEMA",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DISTINCT",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXISTS",
+    "FALSE",
+    "FROM",
+    "ILIKE",
+    "IN",
+    "INTERVAL",
+    "IS",
+    "ISNULL",
+    "LIKE",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "NOT",
+    "NOTNULL",
+    "NULL",
+    "OPERATOR",
+    "OR",
+    "ROW",
+    "SELECT",
+    "SESSION_USER",
+    "SIMILAR",
+    "SOME",
+    "SYMMETRIC",
+    "SYSTEM_USER",
+    "THEN",
+    "TO",
+    "TRUE",
+    "UNKNOWN",
+    "USER",
+    "WHEN",
+];
 
 /// Whether the name at `i` of a condition is a word of the grammar, a type or a field, although a
 /// column can have the same name (`where true` in a database with a column `"true"`). An unquoted
 /// column with such a name is not seen as one, so the statement asks a person.
 fn is_grammar(ts: &[T], i: usize) -> bool {
-    const WORDS: &[&str] = &[
-        "ALL",
-        "AND",
-        "ANY",
-        "ARRAY",
-        "AS",
-        "AT",
-        "BETWEEN",
-        "CASE",
-        "CAST",
-        "COLLATE",
-        "CURRENT_CATALOG",
-        "CURRENT_DATE",
-        "CURRENT_ROLE",
-        "CURRENT_SCHEMA",
-        "CURRENT_TIME",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_USER",
-        "DISTINCT",
-        "ELSE",
-        "END",
-        "ESCAPE",
-        "EXISTS",
-        "FALSE",
-        "FROM",
-        "ILIKE",
-        "IN",
-        "INTERVAL",
-        "IS",
-        "ISNULL",
-        "LIKE",
-        "LOCALTIME",
-        "LOCALTIMESTAMP",
-        "NOT",
-        "NOTNULL",
-        "NULL",
-        "OPERATOR",
-        "OR",
-        "ROW",
-        "SELECT",
-        "SESSION_USER",
-        "SIMILAR",
-        "SOME",
-        "SYMMETRIC",
-        "SYSTEM_USER",
-        "THEN",
-        "TO",
-        "TRUE",
-        "UNKNOWN",
-        "USER",
-        "WHEN",
-    ];
-    let word = |t: &T| t.kw().is_some_and(|k| WORDS.contains(&k));
+    is_grammar_in_query(ts, i) || is_phrase(ts, i)
+}
+
+/// [`is_grammar`] in a subquery, where a clause can follow a column (`t.id limit 1`).
+fn is_grammar_in_query(ts: &[T], i: usize) -> bool {
+    let word = |t: &T| t.kw().is_some_and(|k| CONDITION_WORDS.contains(&k));
     // `at time zone x`, `extract(year from x)`, `collate "C"`.
     let before = |n: usize| i.checked_sub(n).map(|p| &ts[p]);
     let after = |n: usize, k: &str| before(n).is_some_and(|t| t.is_kw(k));
@@ -1956,12 +1977,13 @@ fn is_grammar(ts: &[T], i: usize) -> bool {
     {
         return true;
     }
-    // A type, also of more words: `true::double precision`, `cast(x as "t")`.
+    // A type, also of more words: `true::double precision`, `cast(x as "t")`; the table of
+    // `x in t` (SQLite).
     let mut j = i;
     while let Some(p) = j.checked_sub(1) {
         match &ts[p] {
             T::DoubleColon => return true,
-            t if t.is_kw("AS") => return true,
+            t if t.is_kw("AS") || t.is_kw("IN") => return true,
             t if t.is_name() && !word(t) => j = p,
             T::Period => j = p,
             _ => return false,
@@ -1970,16 +1992,43 @@ fn is_grammar(ts: &[T], i: usize) -> bool {
     false
 }
 
+/// Whether the place of the name at `i` shows that it is no column: two names in a row (`timestamp
+/// with time zone '...'`, `is json object`), a name after a literal (`interval '1' year`), the
+/// name of an argument (`days => 1`).
+fn is_phrase(ts: &[T], i: usize) -> bool {
+    let word = |t: &T| t.kw().is_some_and(|k| CONDITION_WORDS.contains(&k));
+    // An operator that is a word, beside those of the grammar.
+    let operator = |t: &T| {
+        ["AT", "GLOB", "MATCH", "OVERLAPS", "REGEXP", "ZONE"]
+            .iter()
+            .any(|k| t.is_kw(k))
+    };
+    let other_name = |t: Option<&T>| t.is_some_and(|t| t.is_name() && !word(t) && !operator(t));
+    let before = |n: usize| i.checked_sub(n).map(|p| &ts[p]);
+    let after = |n: usize, k: &str| before(n).is_some_and(|t| t.is_kw(k));
+    let is = |k: &str| ts[i].is_kw(k);
+    other_name(before(1))
+        || other_name(ts.get(i + 1))
+        || matches!(before(1), Some(T::Lit))
+        || ts.get(i + 1) == Some(&T::Arg)
+        || after(1, "IS")
+        || (after(1, "NOT") && after(2, "IS"))
+        || (after(1, "TO") && !after(2, "SIMILAR"))
+        || (after(2, "TRIM") && (is("BOTH") || is("LEADING") || is("TRAILING")))
+        || ["NFC", "NFD", "NFKC", "NFKD"].iter().any(|k| is(k))
+}
+
 /// Whether the condition of a `WHERE` can hold for every row by its form (backlog S-25): a side of
 /// an `OR` that names no known column (`true`, `1 = 1`, `$1`, `cast(true as boolean)`), or that
 /// compares one column with itself and nothing else (`id = id`, `id is not distinct from id`).
 /// A name that no table has (also a column that the server does not know yet) is no column, so
 /// such a statement asks a person. Not a proof: `id > 0` and `id = 1 or id <> 1` count as conditions.
 ///
-/// In a subquery only `t.x` counts, where `t` is a name of `target` (the changed table, or its alias)
-/// that the subquery does not use for something else: every other name there can be an alias
+/// Only a column of the changed table counts. A bare name is one when the statement reads no other
+/// table (`USING`, `FROM`). In a subquery only `t.x` counts, where `t` is the name of the target and
+/// the subquery does not use it for something else: every other name there can be an alias
 /// (`where (select true x)`) or a column of another table.
-fn takes_every_row(ts: &[T], target: &[String], is_column: &dyn Fn(&T) -> bool) -> bool {
+fn takes_every_row(ts: &[T], target: &Target, is_column: &dyn Fn(&T) -> bool) -> bool {
     fn parts<'a>(ts: &'a [T], by: &str) -> Vec<&'a [T]> {
         let depth = depths(ts);
         let mut out = Vec::new();
@@ -1996,7 +2045,11 @@ fn takes_every_row(ts: &[T], target: &[String], is_column: &dyn Fn(&T) -> bool) 
     // At a `(`: also `((select ...))`.
     let starts_query = |ts: &[T], i: usize| {
         let first = ts[i.min(ts.len())..].iter().find(|t| **t != T::LParen);
-        first.is_some_and(|t| t.is_kw("SELECT") || t.is_kw("WITH") || t.is_kw("VALUES"))
+        first.is_some_and(|t| {
+            ["SELECT", "TABLE", "VALUES", "WITH"]
+                .iter()
+                .any(|k| t.is_kw(k))
+        })
     };
     let text = |t: &T| match t {
         T::Word(_, text) | T::Quoted(text) => text.to_lowercase(),
@@ -2017,37 +2070,41 @@ fn takes_every_row(ts: &[T], target: &[String], is_column: &dyn Fn(&T) -> bool) 
             in_subquery[i..skip_group(ts, i)].fill(true);
         }
     }
-    // The name of the changed table, used only as `t.x` in the subqueries.
-    let correlated = |name: &str| {
-        target.iter().any(|t| t == name)
-            && (0..ts.len()).all(|i| {
-                !in_subquery[i] || text(&ts[i]) != name || ts.get(i + 1) == Some(&T::Period)
-            })
-    };
-    let columns: Vec<usize> = (0..ts.len())
-        .filter(|&i| {
-            let qualifier = (i >= 2 && ts[i - 1] == T::Period).then(|| text(&ts[i - 2]));
-            !in_subquery[i] || qualifier.is_some_and(|q| correlated(&q))
-        })
+    // The names that can be a column of any table.
+    let known: Vec<usize> = (0..ts.len())
         .filter(|&i| {
             let next = ts.get(i + 1);
             is_column(&ts[i])
                 && !matches!(next, Some(T::LParen | T::Period | T::Lit))
-                && !is_grammar(ts, i)
+                && !(if in_subquery[i] {
+                    is_grammar_in_query(ts, i)
+                } else {
+                    is_grammar(ts, i)
+                })
         })
         .collect();
-    if columns.is_empty() {
+    let qualifier = |i: usize| (i >= 2 && ts[i - 1] == T::Period).then(|| text(&ts[i - 2]));
+    // The target, used only as `t.x` in the subqueries.
+    let correlated = || {
+        (0..ts.len()).all(|i| {
+            !in_subquery[i]
+                || Some(text(&ts[i])) != target.name
+                || ts.get(i + 1) == Some(&T::Period)
+        })
+    };
+    let of_target = |i: usize| match qualifier(i) {
+        Some(q) => Some(q) == target.name && (!in_subquery[i] || correlated()),
+        None => target.alone && !in_subquery[i],
+    };
+    if !known.iter().any(|&i| of_target(i)) {
         return true;
     }
-    // One column, more than once, and no value next to it (`a.id = b.id` is a join).
-    let names: HashSet<String> = columns.iter().map(|&i| text(&ts[i])).collect();
-    let tables: HashSet<String> = columns
-        .iter()
-        .filter(|&&i| i >= 2 && ts[i - 1] == T::Period)
-        .map(|&i| text(&ts[i - 2]))
-        .collect();
+    // One column, more than once, and no value next to it (`a.id = b.id` is a join). This looks at
+    // every name, so that a subquery hides no comparison (`(values (id = t.id))`).
+    let names: HashSet<String> = known.iter().map(|&i| text(&ts[i])).collect();
+    let tables: HashSet<String> = known.iter().filter_map(|&i| qualifier(i)).collect();
     let value = ts.iter().any(|t| *t == T::Lit || t.is_kw("SELECT"));
-    if columns.len() > 1 && names.len() == 1 && tables.len() < 2 && !value {
+    if known.len() > 1 && names.len() == 1 && tables.len() < 2 && !value {
         return true;
     }
     let or = parts(ts, "OR");
@@ -2558,6 +2615,8 @@ mod tests {
             "id is null or id is not null",
             "no_such_column = 1",
             "true;",
+            "(values (id is not distinct from orders.id))",
+            "exists (table people)",
         ] {
             assert!(d(&format!("delete from orders where {all}")), "{all}");
             assert!(
@@ -2591,6 +2650,12 @@ mod tests {
             "C",
             "between",
             "system_user",
+            "timestamp",
+            "time",
+            "object",
+            "days",
+            "odd",
+            "both",
         ] {
             odd.add("odd", c, DataClass::Normal);
         }
@@ -2610,6 +2675,13 @@ mod tests {
             "exists (select 1 from (select 1) year)",
             "exists (select year from odd)",
             "exists (select odd.year from (select 1 year) odd)",
+            "exists (table odd)",
+            "timestamp with time zone '2020-01-01' is not null",
+            "interval '1' year is not null",
+            "'{}' is json object",
+            "make_interval(days => 1) is not null",
+            "trim(both from ' a ') = 'a'",
+            "1 in odd",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
@@ -2625,6 +2697,10 @@ mod tests {
             "boolean",
             "year in (select year from odd)",
             "exists (select 1 from people p where p.id = odd.year)",
+            "exists (select 1 from people p where p.id = odd.year limit 1)",
+            "year is distinct from 1",
+            "\"C\" similar to 'a'",
+            "days at time zone 'utc' is null",
         ] {
             let f = Footprint::of(
                 EngineKind::Postgres,
@@ -2636,6 +2712,22 @@ mod tests {
         for sql in [
             "delete from only orders as o where exists (select 1 from people where id = o.id)",
             "update orders o set amount = 0 where exists (select 1 from people p where p.id = o.id)",
+        ] {
+            assert!(!d(sql), "{sql}");
+        }
+        // Another table of the statement: only a column of the changed table is a condition.
+        for sql in [
+            "delete from orders using people where people.id = 1",
+            "delete from orders using people where score = 1",
+            "delete from orders using people where orders.id = people.id or people.id = 1",
+            "update orders o set amount = 0 from people p where p.id = 1",
+        ] {
+            assert!(d(sql), "{sql}");
+        }
+        for sql in [
+            "delete from orders using people where orders.id = people.id and people.id = 1",
+            "delete from public.orders using people where public.orders.id = 1",
+            "update orders o set amount = 0 from people p where p.id = o.id",
         ] {
             assert!(!d(sql), "{sql}");
         }
