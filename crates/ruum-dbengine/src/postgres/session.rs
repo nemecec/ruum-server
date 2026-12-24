@@ -667,6 +667,38 @@ async fn cancel_backend(engine: &PostgresEngine, state: &DbState, kind: RoleKind
     let _ = sqlx::Connection::close(conn).await;
 }
 
+/// Remove grants to PUBLIC before publishing a migration. Run as the tenant owner,
+/// after deferred triggers, in the same transaction as the schema change.
+const REVOKE_PUBLIC_ACCESS: &str = "
+set constraints all immediate;
+set local search_path = pg_catalog, pg_temp;
+do $acl$
+declare target record;
+begin
+  for target in
+    select c.oid::regclass as relation, c.relkind
+      from pg_class c
+     where c.relnamespace = 'public'::regnamespace
+       and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+       and (exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0)
+         or exists (select 1 from pg_attribute t, aclexplode(t.attacl) a
+                     where t.attrelid = c.oid and a.grantee = 0))
+  loop
+    execute format('revoke all privileges on %s %s from public',
+                   case when target.relkind = 'S' then 'sequence' else 'table' end,
+                   target.relation);
+  end loop;
+  for target in
+    select p.oid::regprocedure as routine
+      from pg_proc p
+     where p.pronamespace = 'public'::regnamespace and p.prosecdef
+       and exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                    where a.grantee = 0)
+  loop
+    execute format('revoke execute on routine %s from public', target.routine);
+  end loop;
+end $acl$";
+
 /// Runs `up` as `owner` in one transaction; returns the catalog it left (read inside the
 /// transaction). Rolls back on any failure and for a dry run.
 ///
@@ -757,13 +789,21 @@ async fn run_up(
             return Err(e);
         }
     };
+    // The ACL pass forces deferred triggers before it removes grants.
+    lease.conn().set_max_message_len(Some(message_limit(None)));
+    if !request.dry_run
+        && let Err(e) = sqlx::raw_sql(REVOKE_PUBLIC_ACCESS)
+            .execute(lease.conn())
+            .await
+    {
+        lease.close().await;
+        return Err(errors::untrusted(e));
+    }
     let end = if request.dry_run {
         "rollback"
     } else {
         "commit"
     };
-    // Deferred triggers of the migration run at `COMMIT`.
-    lease.conn().set_max_message_len(Some(message_limit(None)));
     match sqlx::raw_sql(end).execute(lease.conn()).await {
         Ok(_) => {
             lease.conn().set_max_message_len(None);

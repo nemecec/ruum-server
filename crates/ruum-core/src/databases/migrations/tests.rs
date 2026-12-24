@@ -705,6 +705,12 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
     assert_eq!(tables(&w, node).await, vec!["beds", "plants"]);
     let e = migration_entries(&w, node).pop().unwrap();
     assert_eq!(e.data["approval_id"], json!(pending.id));
+    let confirmation = journal(&w)
+        .into_iter()
+        .rev()
+        .find(|e| e.node_id == Some(node) && e.event == EventType::DatabaseColumnsConfirmed)
+        .unwrap();
+    assert_eq!(confirmation.data["approval_id"], json!(pending.id));
     // The decision's class is confirmed (by the person); the agent's class is a suggestion.
     let owner = column(&w, node, "beds", "owner").await.unwrap();
     assert_eq!(

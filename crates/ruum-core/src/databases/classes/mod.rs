@@ -957,6 +957,18 @@ pub trait ColumnStore: Send + Sync {
         node: NodeId,
         columns: &[(ColumnRef, DataClass)],
         version: VersionId,
+    ) -> Result<(Vec<Confirmed>, ChangeInfo)> {
+        self.confirm_with_approval(ctx, node, columns, version, None)
+            .await
+    }
+
+    async fn confirm_with_approval(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        columns: &[(ColumnRef, DataClass)],
+        version: VersionId,
+        approval_id: Option<uuid::Uuid>,
     ) -> Result<(Vec<Confirmed>, ChangeInfo)>;
 
     /// The live columns that wait for a person (`Database.unconfirmed_columns`).
@@ -987,10 +999,14 @@ pub fn no_such_column(c: &ColumnRef, pointer: &str) -> Error {
 }
 
 /// The data of a `database.columns_confirmed` journal entry.
-pub fn confirmed_data(version: VersionId, columns: &[Confirmed]) -> Value {
+pub fn confirmed_data(
+    version: VersionId,
+    columns: &[Confirmed],
+    approval_id: Option<uuid::Uuid>,
+) -> Value {
     json!({
         "version_id": version,
-        "approval_id": null,
+        "approval_id": approval_id,
         "columns": columns.iter().map(|c| json!({
             "schema": c.column.schema,
             "table": c.column.table,
@@ -1112,12 +1128,13 @@ impl ColumnStore for MemoryColumnStore {
         Ok(())
     }
 
-    async fn confirm(
+    async fn confirm_with_approval(
         &self,
         ctx: &Context,
         node: NodeId,
         columns: &[(ColumnRef, DataClass)],
         version: VersionId,
+        approval_id: Option<uuid::Uuid>,
     ) -> Result<(Vec<Confirmed>, ChangeInfo)> {
         let by = crate::actor::require_user_actor(ctx)?;
         let revision = self
@@ -1152,7 +1169,7 @@ impl ColumnStore for MemoryColumnStore {
                 node_id: Some(node),
                 revision: Some(revision),
                 event: EventType::DatabaseColumnsConfirmed,
-                data: confirmed_data(version, &done),
+                data: confirmed_data(version, &done, approval_id),
             },
         )?;
         all.insert((ctx.tenant, node), rows);
@@ -1820,21 +1837,25 @@ impl DatabaseService {
         req: ConfirmRequest,
         if_revision: Option<i64>,
     ) -> Result<Written<super::Database>> {
-        self.confirm_all(ctx, public_url, id, req, if_revision, true)
+        self.confirm_all(ctx, public_url, id, req, if_revision, None, true)
             .await
     }
 
     /// [`Self::confirm_columns`] for a migration that holds the migration lock of the database and has
-    /// synced its columns: a sync here would wait for that same lock until it gives up.
+    /// synced its columns: a sync here would wait for that same lock until it gives up. `approval_id`
+    /// is the approval whose decision these classes are.
     pub(in crate::databases) async fn confirm_columns_locked(
         &self,
         ctx: &Context,
         id: NodeId,
         req: ConfirmRequest,
+        approval_id: Option<uuid::Uuid>,
     ) -> Result<Written<super::Database>> {
-        self.confirm_all(ctx, "", id, req, None, false).await
+        self.confirm_all(ctx, "", id, req, None, approval_id, false)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn confirm_all(
         &self,
         ctx: &Context,
@@ -1842,6 +1863,7 @@ impl DatabaseService {
         id: NodeId,
         req: ConfirmRequest,
         if_revision: Option<i64>,
+        approval_id: Option<uuid::Uuid>,
         sync: bool,
     ) -> Result<Written<super::Database>> {
         refuse_share_link(ctx)?;
@@ -1892,7 +1914,10 @@ impl DatabaseService {
             })
             .await?
             .ok_or_else(|| Error::Internal("a confirmation wrote no manifest".into()))?;
-        let (_, change) = d.columns.confirm(ctx, id, &columns, written.value).await?;
+        let (_, change) = d
+            .columns
+            .confirm_with_approval(ctx, id, &columns, written.value, approval_id)
+            .await?;
         // Before the lens: a lens that cannot be rebuilt answers an error here, and the class is
         // stored already.
         self.end_outdated_roles(ctx.tenant, id).await;

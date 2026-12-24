@@ -467,9 +467,6 @@ async fn hand_over(
         )
         .await?;
         setup::install_functions(&mut conn, new_roles, first_key).await?;
-        if masked {
-            make_copy_entry_points(&mut conn, &new_mask, &new_owner).await?;
-        }
         run(&mut conn, "commit", "commit".to_string()).await
     }
     .await;
@@ -621,6 +618,7 @@ async fn make_copy_entry_points(
     conn: &mut PgConnection,
     mask: &str,
     owner: &str,
+    masking_xid: &str,
 ) -> Result<(), EngineError> {
     let (mask_id, owner_id) = (ident(mask), ident(owner));
     run(
@@ -659,7 +657,8 @@ async fn make_copy_entry_points(
             format!(
                 "create function {COPY_SCHEMA}.{name}({args}) returns text language sql stable strict \
                    security definer set search_path = pg_catalog, pg_temp \
-                   as $f$ select ruum_mask.{name}($1) $f$;\n\
+                   as $f$ select case when pg_catalog.pg_current_xact_id_if_assigned() operator(pg_catalog.=) '{masking_xid}'::pg_catalog.xid8 \
+                     then ruum_mask.{name}($1) end $f$;\n\
                  revoke all on function {COPY_SCHEMA}.{name}({args}) from public;\n\
                  grant execute on function {COPY_SCHEMA}.{name}({args}) to {owner_id};"
             ),
@@ -718,7 +717,32 @@ async fn change_data(
     );
     let (mut conn, _) = engine.pool(&state, RoleKind::Owner).open(engine).await?;
     let result = async {
-        run(&mut conn, "begin", "begin".to_string()).await?;
+        run(
+            &mut conn,
+            "begin",
+            "begin isolation level read committed".to_string(),
+        )
+        .await?;
+        if matches!(data, Data::Masked(..)) {
+            // Only this transaction may use the source key. ANALYZE runs as the same
+            // owner in a different transaction, even before step 3 removes the wrappers.
+            let xid: String =
+                sqlx::query_scalar("select pg_catalog.pg_current_xact_id()::pg_catalog.text")
+                    .fetch_one(&mut conn)
+                    .await
+                    .map_err(|e| internal("identify the masking transaction", e))?;
+            let mut host = engine.dbhost(name).await?;
+            run(&mut host, "begin", "begin".to_string()).await?;
+            make_copy_entry_points(
+                &mut host,
+                state.meta.role(RoleKind::Mask),
+                state.meta.role(RoleKind::Owner),
+                &xid,
+            )
+            .await?;
+            run(&mut host, "commit", "commit".to_string()).await?;
+            let _ = host.close().await;
+        }
         let parked = park_tenant_code(&mut conn).await?;
         if !matches!(data, Data::Keep) {
             refuse_foreign_data(&mut conn).await?;

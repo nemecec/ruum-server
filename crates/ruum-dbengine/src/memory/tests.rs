@@ -340,6 +340,19 @@ async fn a_masked_copy_masks_the_rows() {
         .await
         .unwrap();
     assert!(copy.left_out.is_empty());
+    for (db, contains_source) in [(f.db(), true), (&copy.database, false)] {
+        let dump = engine
+            .export(db, ExportFormat::Sql)
+            .await
+            .unwrap()
+            .into_bytes()
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&dump).unwrap();
+        for marker in ["ann@example.com", "s3cret"] {
+            assert_eq!(text.contains(marker), contains_source, "marker in SQL dump");
+        }
+    }
     let read = |db: DatabaseRef, sql: &'static str| {
         let engine = &engine;
         let key = key.clone();
@@ -664,4 +677,40 @@ async fn ddl_reports_no_changed_rows() {
         .await
         .unwrap();
     assert_eq!(out.rows_affected, Some(1));
+}
+
+#[tokio::test]
+async fn a_masked_memory_copy_refuses_a_protected_column_default() {
+    let engine = MemoryEngine::new();
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE contacts (id integer, contact text DEFAULT 'source_marker')")
+        .await
+        .unwrap();
+    for how in [MaskAs::Null, MaskAs::Pseudonym] {
+        let plan = MaskPlan {
+            columns: vec![(
+                ColumnRef {
+                    schema: "main".into(),
+                    table: "contacts".into(),
+                    column: "contact".into(),
+                },
+                how,
+            )],
+            planned_from: None,
+        };
+        let (key, _) = conformance::test_key();
+        let err = engine
+            .copy_database(
+                f.db(),
+                &f.key,
+                &conformance::new_database(f.db().tenant_id),
+                &CopyData::Masked(plan),
+                &key,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Unsupported(ref reason) if reason.contains("default of contacts.contact"))
+        );
+    }
 }

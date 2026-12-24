@@ -1950,6 +1950,34 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     tx.commit().await.unwrap();
     assert_eq!(data["columns"][0]["column"], "a");
     assert_eq!(data["approval_id"], Value::Null);
+
+    let approval_id = uuid::Uuid::now_v7();
+    let live = store.list(t, node).await.unwrap();
+    let col = live.iter().find(|r| r.is_live()).unwrap().column.clone();
+    let (_, change) = store
+        .confirm_with_approval(
+            &ctx(t, user),
+            node,
+            &[(col, DataClass::Secret)],
+            v,
+            Some(approval_id),
+        )
+        .await
+        .unwrap();
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+        .await
+        .unwrap();
+    let data: Value = sqlx::query_scalar(
+        "select data from journal where tenant_id = $1 and node_id = $2 and seq = $3",
+    )
+    .bind(t)
+    .bind(node)
+    .bind(change.seq.unwrap())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(data["approval_id"], json!(approval_id));
 }
 
 /// With row-level security off, only the tenant filters of the statements keep tenant B away
@@ -2230,4 +2258,53 @@ async fn postgres_engine_resets_by_identity() {
             .all(|c| c.data_class == DataClass::Personal)
     );
     let _ = engine.drop_database(&dbrow.database_ref()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_restore_reinstates_a_dropped_secret(pool: sqlx::PgPool) {
+    use crate::databases::{PgDatabaseStore, backups::BackupStore};
+    let (tenant, node, user, version) = seed_pg(&pool).await;
+    let ctx = ctx(tenant, user);
+    let columns = postgres::PgColumnStore::new(pool.clone());
+    let points = PgDatabaseStore::new(pool);
+    let live = [pg_col("people", "token", 13, 2, 25)];
+    columns.sync(tenant, node, &live, T0).await.unwrap();
+    columns
+        .confirm(
+            &ctx,
+            node,
+            &[(live[0].column.clone(), DataClass::Secret)],
+            version,
+        )
+        .await
+        .unwrap();
+    let mark = ruum_dbengine::RestorePointMark {
+        at: T0,
+        wal_lsn: None,
+    };
+    let point = points
+        .save_point(&ctx, node, "before_migration", None, &mark)
+        .await
+        .unwrap();
+    columns.sync(tenant, node, &[], T1).await.unwrap();
+    let facts = points.point_facts(tenant, node, point).await.unwrap();
+    columns
+        .keep_classes(
+            tenant,
+            node,
+            None,
+            &live,
+            &facts.classes.unwrap(),
+            user,
+            version,
+            T2,
+        )
+        .await
+        .unwrap();
+    let restored = columns.list(tenant, node).await.unwrap();
+    let token = restored
+        .iter()
+        .find(|r| r.is_live() && r.column == live[0].column)
+        .unwrap();
+    assert_eq!(effective_class(token), DataClass::Secret);
 }

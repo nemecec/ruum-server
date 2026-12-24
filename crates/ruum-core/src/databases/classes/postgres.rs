@@ -314,12 +314,13 @@ impl ColumnStore for PgColumnStore {
         Ok(())
     }
 
-    async fn confirm(
+    async fn confirm_with_approval(
         &self,
         ctx: &Context,
         node: NodeId,
         columns: &[(ColumnRef, DataClass)],
         version: VersionId,
+        approval_id: Option<uuid::Uuid>,
     ) -> Result<(Vec<Confirmed>, ChangeInfo)> {
         let by = crate::actor::require_user_actor(ctx)?;
         let tenant = ctx.tenant;
@@ -381,7 +382,7 @@ impl ColumnStore for PgColumnStore {
                 node_id: Some(node),
                 revision: Some(revision),
                 event: EventType::DatabaseColumnsConfirmed,
-                data: confirmed_data(version, &done),
+                data: confirmed_data(version, &done, approval_id),
             },
         )
         .await?;

@@ -89,6 +89,26 @@ pub(crate) async fn definitions(
 ) -> Result<HashMap<(u32, i16), i64>, EngineError> {
     let sql = format!(
         r#"{REACH},
+-- String bodies have no dependency edges for the names they resolve at run time.
+-- Include the tenant namespace once for roots that reach an opaque function.
+opaque_namespace as (
+  select pg_catalog.md5(pg_catalog.string_agg(item, ',' order by item)) as def
+    from (
+      select pg_catalog.jsonb_build_array('function', p.oid, p.proname, p.proargtypes,
+               p.prosrc, p.prosqlbody::pg_catalog.text, p.prosecdef, p.provolatile,
+               p.proconfig, p.prolang, p.prokind, p.probin, p.proargnames,
+               p.proargdefaults::pg_catalog.text)::pg_catalog.text as item
+        from pg_catalog.pg_proc p
+       where p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+      union all
+      select pg_catalog.jsonb_build_array('column', c.oid, c.relname, a.attnum, a.attname,
+               a.atttypid)::pg_catalog.text
+        from pg_catalog.pg_class c
+        join pg_catalog.pg_attribute a on a.attrelid operator(pg_catalog.=) c.oid
+       where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+         and a.attnum operator(pg_catalog.>) 0 and not a.attisdropped
+    ) items
+),
 defs as (
   select reach.rel, reach.att,
          case
@@ -109,6 +129,13 @@ defs as (
                     where ad.oid operator(pg_catalog.=) reach.objid)
          end as def
     from reach
+  union all
+  select distinct reach.rel, reach.att, (select def from opaque_namespace)
+    from reach
+    join pg_catalog.pg_proc p on p.oid operator(pg_catalog.=) reach.objid
+   where reach.classid operator(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid
+     and p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+     and p.prosqlbody is null
 )
 select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
        ('x' operator(pg_catalog.||) pg_catalog.left(pg_catalog.md5(

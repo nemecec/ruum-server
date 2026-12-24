@@ -2086,7 +2086,7 @@ impl DatabaseService {
         author.sort_by(|a, b| a.0.cmp(&b.0));
         if !author.is_empty() {
             if run.author_confirms {
-                self.confirm_as(run.ctx, node, &author).await;
+                self.confirm_as(run.ctx, node, &author, None).await;
             } else {
                 let reason = format!("the author's class in migration {}", run.name);
                 let items: Vec<(ColumnRef, DataClass, String)> = author
@@ -2109,14 +2109,25 @@ impl DatabaseService {
         if let Some(user) = decider
             && !decided.is_empty()
         {
-            self.confirm_as(&person_ctx(tenant, user), node, &decided)
+            let approval_id = run
+                .approval
+                .as_ref()
+                .map(|a| a.id)
+                .or_else(|| run.decided.as_ref().map(|d| d.approval_id));
+            self.confirm_as(&person_ctx(tenant, user), node, &decided, approval_id)
                 .await;
         }
     }
 
     /// Confirms `columns` as the person in `ctx` (card K-1's `confirmColumnClasses`, with its
     /// checks: a user with `manage`).
-    async fn confirm_as(&self, ctx: &Context, node: NodeId, columns: &[(ColumnRef, DataClass)]) {
+    async fn confirm_as(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        columns: &[(ColumnRef, DataClass)],
+        approval_id: Option<Uuid>,
+    ) {
         let req = ConfirmRequest {
             columns: columns
                 .iter()
@@ -2132,7 +2143,10 @@ impl DatabaseService {
         // person confirms them again (backlog D2-4).
         let mut last = None;
         for _ in 0..2 {
-            match self.confirm_columns_locked(ctx, node, req.clone()).await {
+            match self
+                .confirm_columns_locked(ctx, node, req.clone(), approval_id)
+                .await
+            {
                 Ok(_) => return,
                 Err(e) => last = Some(e),
             }

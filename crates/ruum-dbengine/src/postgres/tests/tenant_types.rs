@@ -1020,3 +1020,70 @@ async fn step_3_refuses_an_object_that_step_2_made_over_ruum_copy() {
         "{err:?}"
     );
 }
+
+/// An owner transaction after the masking commit cannot use the source key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_entry_points_only_work_in_the_masking_transaction() {
+    let Some(engine) = engine().await else { return };
+    let copy = probed_copy(
+        &engine,
+        "CREATE TABLE public.probe AS SELECT ruum_copy.pseudonym('control'::text) IS NOT NULL AS allowed;
+         COMMIT; BEGIN;
+         ANALYZE public.t;
+         INSERT INTO public.probe SELECT ruum_copy.pseudonym('control'::text) IS NOT NULL",
+    )
+    .await
+    .expect("copy completes");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select allowed::text from public.probe order by allowed"
+        )
+        .await
+        .unwrap(),
+        "false\ntrue"
+    );
+    close(owner).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opaque_function_tracks_changes_in_its_namespace() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE labels (caption text);
+         CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
+         CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT public.label_text() $$;
+         CREATE VIEW label_view AS SELECT read_label() AS label;
+         CREATE VIEW plain_view AS SELECT 1 AS label;",
+    )
+    .await
+    .unwrap();
+    let definitions = async || {
+        let catalog = engine.catalog(f.db()).await.unwrap();
+        let hash = |view| {
+            catalog
+                .table("public", view)
+                .unwrap()
+                .column("label")
+                .unwrap()
+                .identity
+                .unwrap()
+                .definition
+                .unwrap()
+        };
+        (hash("label_view"), hash("plain_view"))
+    };
+    let initial = definitions().await;
+    f.migrate("CREATE OR REPLACE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'two'::text $$")
+        .await.unwrap();
+    let changed = definitions().await;
+    assert_ne!(initial.0, changed.0);
+    f.migrate("ALTER TABLE labels RENAME COLUMN caption TO title")
+        .await
+        .unwrap();
+    let renamed = definitions().await;
+    assert_ne!(changed.0, renamed.0);
+    assert_eq!(initial.1, renamed.1);
+}

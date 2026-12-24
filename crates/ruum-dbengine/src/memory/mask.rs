@@ -180,6 +180,24 @@ fn mask_columns(
     if columns.is_empty() {
         return Ok(Vec::new());
     }
+    // SQLite keeps defaults in the table definition. It cannot drop a default
+    // without rebuilding the table, so refuse before publishing a copy of it.
+    for (column, _) in &columns {
+        let has_default: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'main') \
+                 WHERE name = ?2 AND upper(trim(dflt_value)) NOT IN ('NULL', ?3))",
+                [column.table.as_str(), column.column.as_str(), "''"],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if has_default {
+            return Err(EngineError::Unsupported(format!(
+                "the memory engine cannot remove the default of {}.{}",
+                column.table, column.column
+            )));
+        }
+    }
     let key = *source_key.expose();
     conn.create_scalar_function(
         FUNCTION,
