@@ -2633,8 +2633,7 @@ mod tests {
         tx.commit().await.unwrap();
     }
 
-    /// The state of a row read by SQL (`delivery` does not read a row whose payload does
-    /// not read): delivered_at, last_error, attempts, next_attempt_at.
+    /// The state of a row read by SQL: delivered_at, last_error, attempts, next_attempt_at.
     async fn pg_row(
         pool: &PgPool,
         t: TenantId,
