@@ -45,7 +45,7 @@ pub use memory::MemoryApprovalStore;
 pub use postgres::PgApprovalStore;
 
 use super::super::{DatabaseRow, DatabaseService, in_trash, refuse_share_link};
-use super::grants::{GrantKind, NewGrant, not_committed};
+use super::grants::{GrantKind, NewGrant};
 use crate::actor::{Actor, Context};
 use crate::agents::AgentStore;
 use crate::authz::{self, Authz, Role};
@@ -1288,10 +1288,8 @@ impl DatabaseService {
         {
             Ok(w) => w,
             Err(e) => {
-                if let Some((row, mark)) = orphan_restore
-                    && not_committed(&e)
-                {
-                    self.drop_orphaned_restore_point(&row, &mark).await;
+                if let Some((row, mark)) = orphan_restore {
+                    self.drop_orphaned_restore_point(&row, &mark, &e).await;
                 }
                 return Err(e);
             }

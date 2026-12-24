@@ -545,19 +545,19 @@ fn table(conn: &Connection, name: &str, kind: &str) -> Result<CatalogTable, Engi
 fn foreign_keys(conn: &Connection, table: &str) -> Result<Vec<ForeignKey>, EngineError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main') \
+            "SELECT id, \"table\", \"from\", \"to\", on_delete || '/' || on_update FROM pragma_foreign_key_list(?1, 'main') \
              ORDER BY id, seq",
         )
         .map_err(internal)?;
-    let rows: Vec<(i64, String, String, Option<String>)> = stmt
+    let rows: Vec<(i64, String, String, Option<String>, String)> = stmt
         .query_map([table], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .map_err(internal)?
         .collect::<Result<_, _>>()
         .map_err(internal)?;
     let mut out: Vec<(i64, ForeignKey, bool)> = Vec::new();
-    for (id, target, from, to) in rows {
+    for (id, target, from, to, actions) in rows {
         if out.last().map(|(i, _, _)| *i) != Some(id) {
             out.push((
                 id,
@@ -566,6 +566,7 @@ fn foreign_keys(conn: &Connection, table: &str) -> Result<Vec<ForeignKey>, Engin
                     references_schema: "main".to_string(),
                     references_table: target,
                     references_columns: Vec::new(),
+                    actions,
                 },
                 false,
             ));

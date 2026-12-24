@@ -1190,7 +1190,7 @@ async fn run(
         tables,
         is_drop,
         truncate,
-        hides_text,
+        hides_literal,
         ..
     } = analysis;
     // 2. The right for the mode (and `manage` for an agent's schema change on live / full branch,
@@ -1265,7 +1265,7 @@ async fn run(
     let schema_change = statement == rules::StatementKind::SchemaChange;
     let mut needs_approval = is_agent && schema_change;
     if needs_approval {
-        agent_statements::check_schema_change(engine, &req.sql, hides_text).await?;
+        agent_statements::check_schema_change(engine, &req.sql, hides_literal).await?;
     }
     // A `TRUNCATE` of an agent: the engine empties the tables as their owner, so the statement
     // names plain tables and nothing else (card A2W; step 7d checks the tables).
@@ -1432,10 +1432,16 @@ async fn run(
             return Err(agent_statements::access_changed());
         }
         trace.grant_id = now.grant_id;
-        svc.take_statement(ctx, &row, approval_id, &req.sql, &req.params, &schema)
-            .await?;
-        trace.approval_id = Some(approval_id);
-        trace.spent = true;
+        let taken = svc
+            .take_statement(ctx, &row, approval_id, &req.sql, &req.params, &schema)
+            .await;
+        // After an error that is no refusal the approval may be used up: the log and the agent
+        // learn it like after a run that failed.
+        if !matches!(&taken, Err(e) if super::access::grants::not_committed(e)) {
+            trace.approval_id = Some(approval_id);
+            trace.spent = true;
+        }
+        taken?;
     }
     // 8. A schema change by a person with manage, or the approved one of an agent: the migration
     // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W).

@@ -234,7 +234,7 @@ function RequestBody(props: {
             {t('database.review.grantEffect', {
               agent,
               kind: a.grant_request.kind,
-              db: db.node.name,
+              db: shownName(db.node.name),
               duration: durationText(a.grant_request.duration_minutes),
             })}
           </Text>

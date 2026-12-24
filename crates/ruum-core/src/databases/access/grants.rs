@@ -1526,10 +1526,8 @@ impl DatabaseService {
         let mut w = match d.grants.create(ctx, &*d.authz, new).await {
             Ok(w) => w,
             Err(e) => {
-                if let Some(mark) = cleanup_mark
-                    && not_committed(&e)
-                {
-                    self.drop_orphaned_restore_point(&row, &mark).await;
+                if let Some(mark) = cleanup_mark {
+                    self.drop_orphaned_restore_point(&row, &mark, &e).await;
                 }
                 return Err(e);
             }
@@ -1546,8 +1544,10 @@ impl DatabaseService {
         &self,
         row: &DatabaseRow,
         mark: &RestorePointMark,
+        failure: &Error,
     ) {
-        if let Some(engine) = self.deps().engines.get(row.engine)
+        if not_committed(failure)
+            && let Some(engine) = self.deps().engines.get(row.engine)
             && let Err(e) = engine.drop_restore_point(&row.database_ref(), mark).await
         {
             tracing::warn!(

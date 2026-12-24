@@ -54,7 +54,8 @@ select c.conrelid::int8 as rel, c.conname::text as name,
        rn.nspname::text as ref_schema, r.relname::text as ref_table,
        (select pg_catalog.array_agg(a.attname::text order by k.ord)
           from pg_catalog.unnest(c.confkey) with ordinality k(attnum, ord)
-          join pg_catalog.pg_attribute a on a.attrelid = c.confrelid and a.attnum = k.attnum) as ref_cols
+          join pg_catalog.pg_attribute a on a.attrelid = c.confrelid and a.attnum = k.attnum) as ref_cols,
+       c.confdeltype::text || c.confupdtype::text as actions
   from pg_catalog.pg_constraint c
   join pg_catalog.pg_class r on r.oid = c.confrelid
   join pg_catalog.pg_namespace rn on rn.oid = r.relnamespace
@@ -154,6 +155,7 @@ pub(crate) async fn read(conn: &mut PgConnection) -> Result<Catalog, EngineError
         let rel: i64 = r.get("rel");
         if let Some(t) = tables.get_mut(&rel) {
             t.foreign_keys.push(ForeignKey {
+                actions: r.get("actions"),
                 columns: r.get("cols"),
                 references_schema: r.get("ref_schema"),
                 references_table: r.get("ref_table"),

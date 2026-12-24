@@ -259,6 +259,9 @@ pub struct ForeignKey {
     pub references_schema: String,
     pub references_table: String,
     pub references_columns: Vec<String>,
+    /// What happens to the rows here on a delete and on an update there, as the engine stores it
+    /// (Postgres `confdeltype` and `confupdtype`; SQLite `on_delete/on_update`). For comparing.
+    pub actions: String,
 }
 
 /// What a view of the database computes ([`crate::DatabaseEngine::view_definitions`]).

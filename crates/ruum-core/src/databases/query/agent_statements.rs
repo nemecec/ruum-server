@@ -62,14 +62,14 @@ pub fn truncate_refusal() -> Refusal {
 }
 
 /// The checks of an agent's schema change that the person could not judge from the dialog: the
-/// dialog shows the statement without its literals (decision 0004-24), so a statement with a
-/// text in it (a default, a function body, a view that filters on a value) goes through
+/// dialog shows the statement without its literals (decision 0004-24), so a statement with a text
+/// or a number in it (a default, the length of a type, a view that filters on a value) goes through
 /// `applyDatabaseMigration`, where a person with `manage` reads it as sent. The rule for catalog
 /// text is the one of an agent's migration.
 ///
 /// `CASCADE` is refused: it takes objects along that the statement does not name, so the person
 /// would not see what the statement touches.
-pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_text: bool) -> Result<()> {
+pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_literal: bool) -> Result<()> {
     if rules::drops_with_cascade(engine, sql) {
         return Err(refusal_error(Refusal {
             code: RefusalCode::StatementNotAllowed,
@@ -80,10 +80,10 @@ pub async fn check_schema_change(engine: EngineKind, sql: &str, hides_text: bool
         })
         .into());
     }
-    if hides_text {
+    if hides_literal {
         return Err(refusal_error(Refusal {
             code: RefusalCode::StatementNotAllowed,
-            message: "this schema change holds a text (or, on SQLite, a name in double quotes) \
+            message: "this schema change holds a text or a number (or, on SQLite, a name in double quotes) \
                       that the approval cannot show to a person; nothing ran"
                 .into(),
             hint: Some("send it as a migration (applyDatabaseMigration)".into()),
@@ -373,7 +373,15 @@ mod tests {
             references_schema: "public".into(),
             references_table: "plants".into(),
             references_columns: vec!["id".into()],
+            actions: "aa".into(),
         });
+        let mut cascades = refers.clone();
+        cascades.foreign_keys[0].actions = "ca".into();
+        assert_ne!(
+            of(sql, &[plants.clone(), refers.clone()]),
+            of(sql, &[plants.clone(), cascades]),
+            "a foreign key that now deletes rows too"
+        );
         for (what, tables) in [
             ("a view in its place", vec![view, beds.clone()]),
             ("another definition", vec![other_definition, beds.clone()]),

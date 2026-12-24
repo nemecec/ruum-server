@@ -3792,8 +3792,8 @@ paths:
         A `TRUNCATE` of an agent takes plain table names only: with an option (`CASCADE`,
         `RESTART IDENTITY`) or on a table with triggers, partitions, child tables or a reference
         from a table outside the list it is `422 statement_not_allowed` (use `DELETE FROM`). A
-        schema change of an agent that holds a text literal (or, on SQLite, a name in double
-        quotes) is `422 statement_not_allowed`, because the approval shows no literals: send it
+        schema change of an agent that holds a literal (a text or a number, also the length of
+        a type; on SQLite also a name in double quotes) is `422 statement_not_allowed`, because the approval shows no literals: send it
         with `applyDatabaseMigration`. A schema change of an agent with `CASCADE` (outside a
         foreign key) is refused too, because the approval would not show what else it drops.
 

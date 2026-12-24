@@ -1939,6 +1939,7 @@ async fn statements_that_no_person_is_asked_about() {
         "alter table plants add column note text default 'Mari Tamm'",
         "drop table \"plants\"",
         "drop table plants cascade",
+        "alter table plants add column size integer default 0",
     ] {
         let e = q.run_answer(&bot, write(text)).await.unwrap_err().to_api();
         assert_eq!(e.code, ErrorCode::StatementNotAllowed, "{text}: {e:?}");

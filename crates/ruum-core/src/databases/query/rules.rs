@@ -173,7 +173,7 @@ pub struct Analysis {
     pub truncate: Option<Truncate>,
     /// The normalized text hides a literal that is no plain number (a text, or on SQLite a name
     /// in double quotes).
-    pub hides_text: bool,
+    pub hides_literal: bool,
 }
 
 /// The two forms of a `TRUNCATE` for an agent (card A2W).
@@ -194,7 +194,7 @@ impl Analysis {
             tables: Vec::new(),
             is_drop: false,
             truncate: None,
-            hides_text: false,
+            hides_literal: false,
         }
     }
 }
@@ -326,9 +326,7 @@ fn analyze_here(engine: EngineKind, sql: &str) -> Analysis {
         tables: Vec::new(),
         is_drop: false,
         truncate: None,
-        hides_text: tokens
-            .iter()
-            .any(|t| is_literal(engine, t) && !matches!(t, Token::Number(..))),
+        hides_literal: tokens.iter().any(|t| is_literal(engine, t)),
     };
     if analysis.verdict.is_ok()
         && let Some([statement]) = parsed.as_deref()
@@ -3227,10 +3225,11 @@ mod tests {
 
         assert!(analyze(PG, "DROP TABLE orders").is_drop);
         assert!(!analyze(PG, "ALTER TABLE orders ADD x int").is_drop);
-        assert!(!analyze(PG, "ALTER TABLE t ADD x numeric(4, 2)").hides_text);
-        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT 'a'").hides_text);
-        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT $$a$$").hides_text);
-        assert!(analyze(LITE, r#"drop table "My plants""#).hides_text);
+        assert!(!analyze(PG, "ALTER TABLE t ADD x numeric").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x integer DEFAULT 0").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT 'a'").hides_literal);
+        assert!(analyze(PG, "ALTER TABLE t ADD x text DEFAULT $$a$$").hides_literal);
+        assert!(analyze(LITE, r#"drop table "My plants""#).hides_literal);
     }
 
     /// Only a `TRUNCATE` of plain names is one that the engine may run for an agent.
