@@ -596,6 +596,7 @@ pub struct Footprint {
     insert_all: Option<Name>,
     explain: bool,
     destructive: bool,
+    destructive_reasons: Vec<crate::databases::access::approvals::ApprovalReason>,
     writes: bool,
     /// A view definition ([`Footprint::of_view`]) whose columns may come from another select list
     /// than the first: a subquery, a `WITH` or a set operation.
@@ -1071,7 +1072,8 @@ impl Footprint {
         f.all = f.refs_in(&ts, tables);
         f.items = f.select_list(&ts, tables);
         f.explain = ts.first().is_some_and(|t| t.is_kw("EXPLAIN"));
-        f.destructive = destructive(&ts);
+        f.destructive_reasons = destructive_reasons(&ts);
+        f.destructive = !f.destructive_reasons.is_empty();
         f.writes = writes(&ts);
         f.insert_all = insert_all(&ts, fold);
         f
@@ -1589,6 +1591,12 @@ impl Footprint {
         self.destructive
     }
 
+    /// Why [`Self::destructive`] is true (`truncate`, `delete_without_where`,
+    /// `update_without_where`), in order of appearance without duplicates (card A-2W).
+    pub fn destructive_reasons(&self) -> &[crate::databases::access::approvals::ApprovalReason] {
+        &self.destructive_reasons
+    }
+
     /// Whether the statement changes rows anywhere: `INSERT`, `UPDATE`, `DELETE`, `MERGE` or
     /// `TRUNCATE`, also inside a `WITH` (the statement rules classify a query with a
     /// data-modifying `WITH` as a read).
@@ -1773,18 +1781,27 @@ fn alias_name(t: &T, fold: bool) -> Option<Name> {
     }
 }
 
-/// Whether the statement has a `TRUNCATE`, or a `DELETE` or `UPDATE` without a `WHERE` at its
-/// own depth (not `DO UPDATE` of `ON CONFLICT`, `FOR UPDATE`, `THEN UPDATE` / `THEN DELETE` of
-/// `MERGE`).
-fn destructive(ts: &[T]) -> bool {
+/// Why the statement is destructive: `TRUNCATE`, or a `DELETE` or `UPDATE` without a `WHERE` at
+/// its own depth (not `DO UPDATE` of `ON CONFLICT`, `FOR UPDATE`, `THEN UPDATE` / `THEN DELETE`
+/// of `MERGE`).
+fn destructive_reasons(ts: &[T]) -> Vec<crate::databases::access::approvals::ApprovalReason> {
+    use crate::databases::access::approvals::ApprovalReason;
     let depth = depths(ts);
+    let mut out = Vec::new();
+    let mut push = |r: ApprovalReason| {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    };
     for (i, t) in ts.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &ts[p]);
         if t.is_kw("TRUNCATE") {
-            return true;
+            push(ApprovalReason::Truncate);
+            continue;
         }
-        let is_dml = t.is_kw("DELETE") || t.is_kw("UPDATE");
-        if !is_dml
+        let is_delete = t.is_kw("DELETE");
+        let is_update = t.is_kw("UPDATE");
+        if (!is_delete && !is_update)
             || prev.is_some_and(|p| {
                 p.is_kw("DO")
                     || p.is_kw("FOR")
@@ -1811,10 +1828,14 @@ fn destructive(ts: &[T]) -> bool {
             }
         }
         if !has_where {
-            return true;
+            push(if is_delete {
+                ApprovalReason::DeleteWithoutWhere
+            } else {
+                ApprovalReason::UpdateWithoutWhere
+            });
         }
     }
-    false
+    out
 }
 
 /// Whether a statement changes rows (see [`Footprint::writes`]): a DML keyword that is not part

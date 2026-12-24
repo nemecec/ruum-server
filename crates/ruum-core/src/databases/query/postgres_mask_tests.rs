@@ -13,6 +13,9 @@
 use super::super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
+use crate::databases::access::approvals::{
+    ApprovalReason, ApprovalStatus, DecideRequest, DecisionKind,
+};
 use crate::databases::access::grants::{CreateGrant, GrantKind};
 use crate::databases::branches::CreateBranch;
 use crate::databases::classes::{ConfirmItem, ConfirmRequest};
@@ -102,8 +105,27 @@ impl Pg {
         }
     }
 
-    async fn run(&self, c: &Context, r: QueryRequest) -> std::result::Result<QueryResult, Error> {
+    async fn run_answer(
+        &self,
+        c: &Context,
+        r: QueryRequest,
+    ) -> std::result::Result<QueryAnswer, Error> {
         query_at(&self.w.s.databases, c, self.db, r, "https://ruum.test").await
+    }
+
+    async fn run(&self, c: &Context, r: QueryRequest) -> std::result::Result<QueryResult, Error> {
+        match self.run_answer(c, r).await? {
+            QueryAnswer::Ran(res) => Ok(res),
+            QueryAnswer::Approval(a) => panic!("unexpected approval {}", a.id),
+        }
+    }
+
+    async fn pending_approval(&self, c: &Context, r: QueryRequest) -> DatabaseApproval {
+        let text = r.sql.clone();
+        match self.run_answer(c, r).await {
+            Ok(QueryAnswer::Approval(a)) => *a,
+            other => panic!("{text}: expected pending approval, got {other:?}"),
+        }
     }
 
     async fn ok(&self, c: &Context, r: QueryRequest) -> QueryResult {
@@ -122,6 +144,16 @@ impl Pg {
             Err(Error::Api(p)) => (p.code.http_status(), p.code.as_str().to_string(), p.hint),
             Err(e) => (e.http_status(), e.to_api().code.as_str().into(), None),
         }
+    }
+
+    /// How many approvals the database has.
+    async fn approvals(&self) -> usize {
+        let s = &self.w.s.databases;
+        s.list_approvals(&self.alice(), self.db, None, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .len()
     }
 
     async fn count(&self, c: &Context, text: &str) -> Value {
@@ -703,16 +735,41 @@ async fn agent_writes_need_a_grant_and_never_touch_a_restricted_column() {
         .refused(&agent, write("update people set nick = email where id = 1"))
         .await;
     assert!(hint.unwrap().contains("give=read_personal"));
-    // Destructive statements never run at once (approvals are card A-2).
-    for text in [
-        "delete from orders",
-        "update orders set amount = 0",
-        "truncate orders",
-        "drop table orders",
-        "alter table orders add column extra text",
+    // Destructive statements and schema changes never run at once (card A-2W: pending approval,
+    // nothing runs).
+    for (text, want_reason, want_rows) in [
+        (
+            "delete from orders",
+            ApprovalReason::DeleteWithoutWhere,
+            Some((PEOPLE + 1) as i64),
+        ),
+        (
+            "update orders set amount = 0",
+            ApprovalReason::UpdateWithoutWhere,
+            Some((PEOPLE + 1) as i64),
+        ),
+        (
+            "truncate orders",
+            ApprovalReason::Truncate,
+            Some((PEOPLE + 1) as i64),
+        ),
+        ("drop table orders", ApprovalReason::Drop, None),
+        (
+            "alter table orders add column extra text",
+            ApprovalReason::SchemaChange,
+            None,
+        ),
     ] {
-        let (status, code, _) = pg.refused(&agent, write(text)).await;
-        assert_eq!((status, code.as_str()), (501, "not_implemented"), "{text}");
+        let a = pg.pending_approval(&agent, write(text)).await;
+        assert_eq!(
+            a.subject,
+            crate::databases::access::approvals::ApprovalSubject::Statement,
+            "{text}"
+        );
+        assert_eq!(a.status, ApprovalStatus::Pending, "{text}");
+        assert_eq!(a.reasons, vec![want_reason], "{text}");
+        assert_eq!(a.tables, vec!["orders".to_string()], "{text}");
+        assert_eq!(a.estimated_rows, want_rows, "{text}");
     }
     assert_eq!(
         pg.count(&pg.alice(), "select count(*) from orders").await,
@@ -2692,7 +2749,7 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             DataClass::Personal
         };
         assert_eq!(class("office"), office, "{what}");
-        let r = query_at(
+        let QueryAnswer::Ran(r) = query_at(
             s,
             &pg.agent(),
             node,
@@ -2700,7 +2757,9 @@ async fn a_copy_or_restore_knows_which_table_was_attached_later() {
             "https://ruum.test",
         )
         .await
-        .unwrap();
+        .unwrap() else {
+            panic!("expected query result");
+        };
         assert_eq!(r.rows.len(), 1, "{what}");
         let all = serde_json::to_string(&r.rows).unwrap();
         assert!(!all.contains("carol"), "{what}: {all}");
@@ -3044,5 +3103,319 @@ async fn a_full_branch_or_copy_never_starts_with_a_weaker_class_of_the_manifest(
         );
         engine.drop_database(&row.database_ref()).await.unwrap();
     }
+    pg.drop().await;
+}
+
+/// Card A-2W on the Postgres data cluster: destructive DML (`UPDATE`/`DELETE` without `WHERE`,
+/// `TRUNCATE`) and schema changes (`ALTER TABLE`, `DROP TABLE`) by an agent wait for a person's
+/// approval (`202`, nothing runs), bind the exact statement, parameters, agent and database,
+/// work once, and never bypass `write_live`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_statement_approvals_end_to_end_on_postgres() {
+    use crate::databases::access::approvals::ApprovalSubject;
+    let Some(pg) = setup().await else { return };
+    let alice = pg.alice();
+    let agent = pg.agent();
+    let other_agent = register_agent(&pg.w, pg.w.alice).await;
+    let other_scope = other_agent.scope.as_scope();
+    let other_ctx = pg.agent_ctx(other_agent.id, &other_scope);
+    pg.grant(GrantKind::WriteLive).await;
+    pg.grant_to(other_agent.id, GrantKind::WriteLive).await;
+
+    let approve = |id: Uuid| {
+        let s = pg.w.s.databases.clone();
+        let agents = pg.w.s.agents.clone();
+        let a = alice.clone();
+        let db = pg.db;
+        async move {
+            s.decide_approval(
+                &a,
+                &*agents,
+                db,
+                id,
+                DecideRequest {
+                    decision: DecisionKind::Approve,
+                    comment: Some("approved in A-2W test".into()),
+                    classes: None,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+        }
+    };
+
+    // 1. UPDATE without WHERE with a bound parameter: 202 with hidden parameter, nothing ran.
+    let mut upd = write("update orders set label = $1");
+    upd.params = vec![json!("batch-a")];
+    let pending = pg.pending_approval(&agent, upd.clone()).await;
+    assert_eq!(pending.subject, ApprovalSubject::Statement);
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    assert_eq!(pending.reasons, vec![ApprovalReason::UpdateWithoutWhere]);
+    assert_eq!(pending.tables, vec!["orders".to_string()]);
+    assert_eq!(pending.estimated_rows, Some(PEOPLE as i64));
+    assert_eq!(
+        pending.params,
+        vec![json!({ "$ruum": "hidden", "class": "personal" })]
+    );
+    assert_eq!(
+        pg.count(
+            &alice,
+            "select count(*) from orders where label = 'batch-a'"
+        )
+        .await,
+        json!(0)
+    );
+
+    // Pending approval does not run.
+    let mut with_id = upd.clone();
+    with_id.approval_id = Some(pending.id);
+    assert_eq!(pg.refused(&agent, with_id.clone()).await.0, 409);
+
+    approve(pending.id).await;
+
+    // Different parameter, different SQL, different agent all fail and do not spend it.
+    let mut bad_param = with_id.clone();
+    bad_param.params = vec![json!("batch-b")];
+    assert_eq!(pg.refused(&agent, bad_param).await.0, 409);
+    let mut bad_sql = write("update orders set amount = 0");
+    bad_sql.approval_id = Some(pending.id);
+    assert_eq!(pg.refused(&agent, bad_sql).await.0, 409);
+    assert_eq!(pg.refused(&other_ctx, with_id.clone()).await.0, 404);
+
+    // Exact statement + exact params + exact agent runs once.
+    let ran = pg.ok(&agent, with_id.clone()).await;
+    assert_eq!(ran.rows_affected, Some(PEOPLE as u64));
+    assert_eq!(
+        pg.count(
+            &alice,
+            "select count(*) from orders where label = 'batch-a'"
+        )
+        .await,
+        json!(PEOPLE)
+    );
+    // Second use fails with 409.
+    assert_eq!(pg.refused(&agent, with_id).await.0, 409);
+
+    // 2. Schema change (ALTER TABLE): 202, approved -> runs through owner migration path and
+    // syncs the new column as unconfirmed (`personal`).
+    let alter = write("alter table orders add column extra text");
+    let a = pg.pending_approval(&agent, alter.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::SchemaChange]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, None);
+    approve(a.id).await;
+    let mut alter_ok = alter;
+    alter_ok.approval_id = Some(a.id);
+    pg.ok(&agent, alter_ok).await;
+    let cols =
+        pg.w.s
+            .databases
+            .deps()
+            .columns
+            .list(pg.w.team.id, pg.db)
+            .await
+            .unwrap();
+    let extra = cols
+        .iter()
+        .find(|c| c.column.table == "orders" && c.column.column == "extra")
+        .expect("new column synced");
+    assert!(extra.confirmed.is_none());
+
+    // 3. TRUNCATE: 202 with row estimate, approved -> runs and empties table.
+    let trunc = write("truncate orders");
+    let a = pg.pending_approval(&agent, trunc.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::Truncate]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, Some(PEOPLE as i64));
+    approve(a.id).await;
+    let mut trunc_ok = trunc;
+    trunc_ok.approval_id = Some(a.id);
+    pg.ok(&agent, trunc_ok).await;
+    assert_eq!(
+        pg.count(&alice, "select count(*) from orders").await,
+        json!(0)
+    );
+
+    // 4. DROP TABLE: 202, approved -> drops the table.
+    let drop_tbl = write("drop table orders");
+    let a = pg.pending_approval(&agent, drop_tbl.clone()).await;
+    assert_eq!(a.reasons, vec![ApprovalReason::Drop]);
+    assert_eq!(a.tables, vec!["orders".to_string()]);
+    assert_eq!(a.estimated_rows, None);
+    approve(a.id).await;
+    let mut drop_ok = drop_tbl;
+    drop_ok.approval_id = Some(a.id);
+    pg.ok(&agent, drop_ok).await;
+    let s = schema(&pg.w.s.databases, &alice, pg.db).await.unwrap();
+    assert!(!s.tables.iter().any(|t| t.name == "orders"));
+
+    pg.drop().await;
+}
+
+/// Card A2W: what an agent's `TRUNCATE` may empty, that the person's decision is about the tables
+/// as they were, and that the count reads through the agent's lens.
+#[tokio::test]
+async fn an_agents_truncate_and_the_tables_of_an_approval_on_postgres() {
+    let Some(pg) = setup().await else { return };
+    let alice = pg.alice();
+    let agent = pg.agent();
+    pg.grant(GrantKind::WriteLive).await;
+    let approve = |id: Uuid| {
+        let (s, agents, a, db) = (
+            pg.w.s.databases.clone(),
+            pg.w.s.agents.clone(),
+            alice.clone(),
+            pg.db,
+        );
+        async move {
+            let req = DecideRequest {
+                decision: DecisionKind::Approve,
+                comment: None,
+                classes: None,
+            };
+            s.decide_approval(&a, &*agents, db, id, req).await.unwrap();
+        }
+    };
+    let status = async |id: Uuid| {
+        let s = &pg.w.s.databases;
+        s.get_approval(&alice, pg.db, id).await.unwrap().status
+    };
+    for s in [
+        "create table beds (id integer primary key)",
+        "create table notes (id integer, bed integer references beds (id))",
+        "create table old (id integer)",
+        "create table older () inherits (old)",
+        "create table parts (id integer) partition by range (id)",
+        "create table part1 partition of parts for values from (0) to (10)",
+        "insert into beds values (1), (2)",
+        "insert into notes values (1, 1)",
+        "insert into older values (1)",
+        "insert into part1 values (1)",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+
+    // Refused with a clear answer before a person is asked.
+    let before = pg.approvals().await;
+    for text in [
+        "truncate beds",
+        "truncate beds cascade",
+        "truncate notes restart identity",
+        "truncate old",
+        "truncate older",
+        "truncate parts",
+        "truncate part1",
+        "truncate safe",
+        "truncate notes, part1",
+        "truncate extensions.x",
+    ] {
+        let (code, name, hint) = pg.refused(&agent, write(text)).await;
+        assert_eq!(
+            (code, name.as_str()),
+            (422, "statement_not_allowed"),
+            "{text}"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some(agent_statements::HINT_DELETE_FROM),
+            "{text}"
+        );
+    }
+    assert_eq!(pg.approvals().await, before, "no request was made");
+
+    // A table that refers to another one of the list is fine, and each table is named and counted.
+    let both = write("truncate notes, beds");
+    let a = pg.pending_approval(&agent, both.clone()).await;
+    assert_eq!(a.tables, ["notes", "beds"]);
+    assert_eq!(a.estimated_rows, Some(3));
+    approve(a.id).await;
+
+    // A trigger made after the approval: nothing runs, and the approval is not used up.
+    pg.ok(
+        &alice,
+        write(
+            "create trigger spy before truncate on beds for each statement \
+             execute function suppress_redundant_updates_trigger()",
+        ),
+    )
+    .await;
+    let mut run = both.clone();
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run.clone()).await.0, 501);
+    assert_eq!(status(a.id).await, ApprovalStatus::Approved);
+    assert_eq!(
+        pg.count(&alice, "select count(*) from beds").await,
+        json!(2)
+    );
+    pg.ok(&alice, write("drop trigger spy on beds")).await;
+    // It says that it is committed, so a failure after it keeps the idempotency key (IDEMP-1).
+    let mark = crate::identity::idempotency::CommitMark::default();
+    mark.watch(pg.ok(&agent, run)).await;
+    assert!(mark.is_set());
+    for t in ["beds", "notes"] {
+        let n = pg.count(&alice, &format!("select count(*) from {t}")).await;
+        assert_eq!(n, json!(0), "{t}");
+    }
+
+    // A foreign key that deletes more rows after the approval than before it.
+    for s in [
+        "create table twigs (id integer, bed integer constraint of_bed references beds (id))",
+        "insert into beds values (3)",
+        "insert into twigs values (1, 3)",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let del = write("delete from beds");
+    let a = pg.pending_approval(&agent, del.clone()).await;
+    approve(a.id).await;
+    for s in [
+        "alter table twigs drop constraint of_bed",
+        "alter table twigs add constraint of_bed foreign key (bed) references beds (id) \
+         on delete cascade",
+    ] {
+        pg.ok(&alice, write(s)).await;
+    }
+    let mut run = del;
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run).await.0, 409);
+    assert_eq!(
+        pg.count(&alice, "select count(*) from twigs").await,
+        json!(1)
+    );
+
+    // The table is replaced by a view of the same name after the approval.
+    let del = write("delete from notes");
+    let a = pg.pending_approval(&agent, del.clone()).await;
+    approve(a.id).await;
+    pg.ok(&alice, write("drop table notes")).await;
+    pg.ok(&alice, write("create view notes as select id from orders"))
+        .await;
+    let mut run = del.clone();
+    run.approval_id = Some(a.id);
+    assert_eq!(pg.refused(&agent, run).await.0, 409);
+    assert_eq!(status(a.id).await, ApprovalStatus::Approved);
+    assert_eq!(
+        pg.count(&alice, "select count(*) from orders").await,
+        json!(PEOPLE)
+    );
+    let again = pg.pending_approval(&agent, del).await;
+    assert_ne!(again.id, a.id, "the changed table is a new request");
+
+    // The count reads as the agent, never as the owner: this view is empty for the owner.
+    let owner = pg.ok(&alice, write("select current_user::text")).await.rows[0][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    pg.ok(
+        &alice,
+        write(&format!(
+            "create view mine as select id from orders where current_user <> '{owner}'"
+        )),
+    )
+    .await;
+    let a = pg.pending_approval(&agent, write("delete from mine")).await;
+    assert_eq!(a.estimated_rows, Some(PEOPLE as i64));
+
     pg.drop().await;
 }

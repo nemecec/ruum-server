@@ -132,16 +132,8 @@ test('an agent asks to delete every row; Ann reviews it from the review_url and 
   await expect(page.getByRole('region', { name: 'Access now' })).toContainText(agentName)
   await expect(page.getByRole('region', { name: 'Access now' })).toContainText('Restore point')
 
-  // The agent's DELETE without WHERE waits for a person. The statement path of queryDatabase is
-  // card A-2w: until it lands the server answers 501 and nothing ran (backlog U2A-9).
+  // The agent's DELETE without WHERE waits for a person (card A-2W).
   const asked = await asAgent('POST', `/v1/databases/${dbId}/query`, { sql: 'DELETE FROM plants', mode: 'write' })
-  if (asked.status === 501) {
-    const rows = await api<{ rows: unknown[][] }>(page, 'POST', `/v1/databases/${dbId}/query`, { tenant, body: { sql: 'SELECT count(*) FROM plants' } })
-    expect(String(rows.body.rows[0][0])).toBe('12')
-    // The statement review is not tested yet: the run reports this test as skipped, not passed
-    // (review U-2a). The steps above ran and passed; the rest runs once the server answers 202.
-    test.skip(true, 'agent statement approvals wait for card A-2w (the server answers 501); backlog U2A-9')
-  }
   expect(asked.status).toBe(202)
   const approval = ((await asked.json()) as { approval: { id: string; review_url: string; status: string } }).approval
   expect(approval.status).toBe('pending')

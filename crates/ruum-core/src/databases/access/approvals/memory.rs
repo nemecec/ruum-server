@@ -12,7 +12,7 @@ use super::{
 use crate::actor::Context;
 use crate::authz::Authz;
 use crate::databases::access::grants::GrantStore;
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};
 use crate::journal::{ChangeInfo, EventType, NewEntry, Written};
 use crate::paging::{Page, PageRequest};
@@ -121,6 +121,7 @@ impl ApprovalStore for MemoryApprovalStore {
             status: ApprovalStatus::Pending,
             migration_name: new.migration_name,
             statement: new.statement,
+            tables: new.tables,
             planned_columns: new.planned_columns,
             grant_kind: new.grant_kind,
             grant_minutes: new.grant_minutes,
@@ -193,22 +194,22 @@ impl ApprovalStore for MemoryApprovalStore {
         if a.status_at(at) != ApprovalStatus::Pending {
             return Err(not_pending());
         }
-        // The checks of the row (the constraints of `database_approvals`) before any write, so
-        // a refused decision writes no grant.
-        if decision
-            .comment
-            .as_ref()
-            .is_some_and(|c| c.chars().count() > TEXT_MAX_CHARS)
-        {
-            return Err(Error::api(
-                ErrorCode::ValidationFailed,
-                "comment has at most 500 characters",
-            ));
-        }
+        // The checks of the row (the constraints of `database_approvals` and Postgres `text`
+        // refusing NUL) before any write, so a refused decision writes no grant.
+        crate::text::check_optional_free_text(
+            decision.comment.as_deref(),
+            "comment",
+            "/comment",
+            TEXT_MAX_CHARS,
+        )?;
         let revision = self.revision(ctx.tenant, node)?;
         let grant_id = match (&decision.grant, decision.approve, a.subject) {
             (Some(g), true, ApprovalSubject::Grant) => {
-                Some(self.grants.create(ctx, authz, g.clone()).await?.value.id)
+                let mut grant = g.clone();
+                if grant.approval_id.is_none() {
+                    grant.approval_id = Some(a.id);
+                }
+                Some(self.grants.create(ctx, authz, grant).await?.value.id)
             }
             (None, true, ApprovalSubject::Grant) => {
                 return Err(Error::Internal(

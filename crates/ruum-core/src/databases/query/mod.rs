@@ -23,7 +23,11 @@
 //!    `write`, `manage` reads as `secret_read` and writes as `owner`.
 //! 7. While the database is not ready, every kind but `owner` waits up to 10 seconds, then gets
 //!    `503 database_not_ready` (hint `retry`, `Retry-After`).
-//! 8. A schema change by a person with `manage` runs through the engine's migration path
+//!    Then the statements of an agent that wait for a person ([`agent_statements`], card A2W): a
+//!    `TRUNCATE`, a `DELETE` or `UPDATE` without `WHERE` and a schema change (which needs `manage`
+//!    on a live database, before step 3) make a request (`202`), or use an approval up
+//!    (`approval_id`).
+//! 8. A schema change by a person with `manage`, or the approved one of an agent, runs through the engine's migration path
 //!    ([`run_schema_change`], wave decision 3); every other statement runs through
 //!    `DatabaseEngine::execute` with the timeout and the caps.
 //!
@@ -65,6 +69,7 @@
 //!    ([`crate::privacy::postgres::StrictSync`]); [`interim_catalog_sync`] stays for
 //!    [`run_schema_change`] alone.
 
+pub mod agent_statements;
 pub mod limits;
 pub mod log;
 pub mod postgres_mask;
@@ -90,6 +95,7 @@ pub use public::{
     PublicQueryConfig, PublicQueryRequest, authorize_public, query_public, query_public_authorized,
 };
 
+use super::access::approvals::DatabaseApproval;
 use super::{DatabaseRow, DatabaseService, DatabaseStatus, in_trash, refuse_share_link};
 use crate::actor::{Actor, Context};
 use crate::authz::{self, Role};
@@ -279,6 +285,14 @@ pub struct QueryResult {
     pub elapsed_ms: u64,
     pub content_trust: &'static str,
     pub restore_point_id: Option<Uuid>,
+}
+
+/// The answer of `queryDatabase`: the result (`200`), or a pending approval that a destructive
+/// statement or schema change of an agent waits for (`202`, card A-2W).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueryAnswer {
+    Ran(QueryResult),
+    Approval(Box<DatabaseApproval>),
 }
 
 /// One column of `DatabaseTable.columns`.
@@ -517,17 +531,14 @@ pub fn class_read_required(class: DataClass, hint: String) -> Problem {
     .with_hint(hint)
 }
 
-/// `501 not_implemented` for a destructive statement of an agent: it needs a person's approval
-/// (`202` with a `DatabaseApproval`, card A-2), which this server does not build yet. Nothing
-/// ran.
-pub fn approval_not_available() -> Problem {
-    ApiError::new(
-        ErrorCode::NotImplemented,
-        "a destructive statement of an agent (DROP, TRUNCATE, DELETE or UPDATE without WHERE, a \
-         schema change) needs a person's approval, which this server does not offer yet; nothing \
-         ran",
-    )
-    .with_hint("add a WHERE clause, or ask your user to run the statement")
+/// Whether a database row is a draft branch (`masked` or `schema_only`).
+fn is_draft(row: Option<&DatabaseRow>) -> bool {
+    row.is_some_and(|r| {
+        matches!(
+            r.branch_data,
+            Some(crate::providers::DataCopy::Masked | crate::providers::DataCopy::SchemaOnly)
+        )
+    })
 }
 
 /// The hint code of [`tenant_code_on_live`] (decision 0004-38; hints are fixed codes, 0004-35).
@@ -545,8 +556,8 @@ pub const TENANT_CODE_ON_LIVE: &str = "tenant_code_on_live";
 pub fn tenant_code_on_live(is_agent: bool) -> Problem {
     let message = if is_agent {
         "this live database runs its own code (functions, triggers, rules or policies) on the \
-         real rows of a write; an agent's write here needs a person's approval, which this server \
-         does not offer yet; ask your user to make the change; nothing ran"
+         real rows of a write, so an agent does not write here; ask your user to make the change; \
+         nothing ran"
     } else {
         "this live database runs its own code (functions, triggers, rules or policies) on the \
          real rows of a write, and that code can see values hidden from you; a person with manage \
@@ -807,6 +818,9 @@ pub(crate) fn engine_problem(e: EngineError, manage: bool) -> Error {
         )
         .with_hint(TENANT_CODE_ON_LIVE)
         .into(),
+        EngineError::StatementNotAllowed(rule) if rule == ruum_dbengine::TRUNCATE_PLAIN_TABLES => {
+            refusal_error(agent_statements::truncate_refusal()).into()
+        }
         EngineError::StatementNotAllowed(rule) => ApiError::new(
             ErrorCode::StatementNotAllowed,
             format!("the engine refused the statement: {rule}"),
@@ -1040,7 +1054,7 @@ pub async fn query(
     ctx: &Context,
     id: NodeId,
     req: QueryRequest,
-) -> Result<QueryResult> {
+) -> Result<QueryAnswer> {
     query_at(svc, ctx, id, req, "").await
 }
 
@@ -1052,20 +1066,28 @@ pub async fn query_at(
     id: NodeId,
     req: QueryRequest,
     public_url: &str,
-) -> Result<QueryResult> {
+) -> Result<QueryAnswer> {
     let t = target(svc, ctx, id).await?;
     let mode = req.mode.unwrap_or(StatementMode::Read);
     let engine = engine_kind(&t);
-    let too_long = req.sql.chars().count() > MAX_SQL_CHARS;
-    let analysis = if too_long {
-        rules::Analysis {
-            verdict: Err(rules::Refusal {
-                code: rules::RefusalCode::ValidationFailed,
-                message: format!("the statement is longer than {MAX_SQL_CHARS} characters"),
-                hint: Some("/sql: send a shorter statement".into()),
-            }),
-            normalized: rules::UNPARSED.to_string(),
-        }
+    let refused = |message: String, hint: &str| {
+        rules::Analysis::refused(rules::Refusal {
+            code: rules::RefusalCode::ValidationFailed,
+            message,
+            hint: Some(hint.into()),
+        })
+    };
+    let analysis = if req.sql.chars().count() > MAX_SQL_CHARS {
+        refused(
+            format!("the statement is longer than {MAX_SQL_CHARS} characters"),
+            "/sql: send a shorter statement",
+        )
+    } else if req.sql.contains('\0') {
+        // Postgres takes no NUL character in a text: not in the query log either (backlog P-123).
+        refused(
+            "the statement holds a NUL character".into(),
+            "/sql: remove the NUL character",
+        )
     } else {
         let sql = req.sql.clone();
         tokio::task::spawn_blocking(move || rules::analyze(engine, &sql))
@@ -1079,66 +1101,72 @@ pub async fn query_at(
         params: QueryLogEntry::hide_params(&req.params),
     };
     let started = Instant::now();
+    let mut trace = Trace::default();
     let result = run(
-        svc,
-        ctx,
-        id,
-        &t,
-        engine,
-        mode,
-        &req,
-        analysis.verdict,
-        public_url,
+        svc, ctx, id, &t, engine, mode, &req, analysis, public_url, &mut trace,
     )
     .await;
+    // An approval allows one run, also one that fails: the agent learns that it has to ask again.
+    let result = match result {
+        Err(e) if trace.spent => Err(agent_statements::after_spent_approval(e)),
+        other => other,
+    };
     let elapsed = started.elapsed();
     let query_id = Uuid::now_v7();
     if t.row.is_some() {
-        write_log(svc, ctx, id, query_id, draft, &result, elapsed).await?;
+        write_log(svc, ctx, id, query_id, draft, &result, trace, elapsed).await?;
     }
-    let Ran {
-        columns,
-        rows,
-        truncated_reason,
-        rows_affected,
-        ..
-    } = result?;
-    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    Ok(QueryResult {
-        query_id,
-        mode,
-        row_count: rows.len(),
-        truncated: truncated_reason.is_some(),
-        truncated_reason,
-        rows_affected,
-        elapsed_ms,
-        content_trust: "untrusted",
-        restore_point_id: None,
-        columns,
-        rows,
-    })
+    match result? {
+        RunOutcome::Approval(approval) => Ok(QueryAnswer::Approval(approval)),
+        RunOutcome::Ran(Ran {
+            columns,
+            rows,
+            truncated_reason,
+            rows_affected,
+            ..
+        }) => {
+            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            Ok(QueryAnswer::Ran(QueryResult {
+                query_id,
+                mode,
+                row_count: rows.len(),
+                truncated: truncated_reason.is_some(),
+                truncated_reason,
+                rows_affected,
+                elapsed_ms,
+                content_trust: "untrusted",
+                restore_point_id: None,
+                columns,
+                rows,
+            }))
+        }
+    }
 }
 
 /// What a call that ran gives back.
+#[derive(Default)]
 struct Ran {
     columns: Vec<QueryColumn>,
     rows: Vec<Vec<serde_json::Value>>,
     truncated_reason: Option<&'static str>,
     rows_affected: Option<u64>,
-    /// The grant that allowed an agent's call (the query log).
-    grant_id: Option<Uuid>,
 }
 
-impl Ran {
-    fn empty(grant_id: Option<Uuid>) -> Ran {
-        Ran {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            truncated_reason: None,
-            rows_affected: None,
-            grant_id,
-        }
-    }
+/// The outcome of [`run`]: the statement ran, or it waits for a person (`202`, card A2W).
+enum RunOutcome {
+    Ran(Ran),
+    Approval(Box<DatabaseApproval>),
+}
+
+/// What a call used, for the query log: also of a call that failed after it (card A2W).
+#[derive(Clone, Copy, Default)]
+struct Trace {
+    /// The grant that allows the agent's call.
+    grant_id: Option<Uuid>,
+    /// The approval that the call made, or used up.
+    approval_id: Option<Uuid>,
+    /// The call used the approval up.
+    spent: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,25 +1178,39 @@ async fn run(
     engine: EngineKind,
     mode: StatementMode,
     req: &QueryRequest,
-    verdict: std::result::Result<rules::StatementKind, rules::Refusal>,
+    analysis: rules::Analysis,
     public_url: &str,
-) -> Result<Ran> {
+    trace: &mut Trace,
+) -> Result<RunOutcome> {
     let d = svc.deps();
     let is_agent = ctx.actor.is_agent();
     let manage = !is_agent && t.role >= Some(Role::Manage);
-    // 2. The right for the mode.
+    let rules::Analysis {
+        verdict,
+        tables,
+        is_drop,
+        truncate,
+        hides_literal,
+        ..
+    } = analysis;
+    // 2. The right for the mode (and `manage` for an agent's schema change on live / full branch,
+    // before `write_live`: decision 0004-12 a).
     if mode == StatementMode::Write {
         authz::require(&*d.authz, &*d.nodes, ctx, id, Role::Edit).await?;
+        if is_agent
+            && matches!(verdict, Ok(rules::StatementKind::SchemaChange))
+            && !is_draft(t.row.as_ref())
+        {
+            authz::require(&*d.authz, &*d.nodes, ctx, id, Role::Manage).await?;
+        }
     }
     // 3. Agents: the grants (card Q-2).
-    let (kind, grant_id) = if is_agent {
+    let kind = if is_agent {
         let a = agent_access(svc, ctx, id, t.row.as_ref(), mode, public_url).await?;
-        (a.kind, a.grant_id)
+        trace.grant_id = a.grant_id;
+        a.kind
     } else {
-        (
-            person_kind(t.role, mode).ok_or_else(Error::permission_denied)?,
-            None,
-        )
+        person_kind(t.role, mode).ok_or_else(Error::permission_denied)?
     };
     // 4. The request limits, then the statement rules.
     if req.params.len() > MAX_PARAMS {
@@ -1188,9 +1230,9 @@ async fn run(
         )
         .into());
     }
-    if req.approval_id.is_some() {
+    if !is_agent && req.approval_id.is_some() {
         return Err(validation_error(
-            "approvals of statements are not available yet",
+            "approval_id is only for agents",
             "/approval_id: leave it out",
         )
         .into());
@@ -1218,10 +1260,18 @@ async fn run(
         tokio::task::spawn_blocking(move || postgres_mask::Footprint::of(engine, &sql, &map))
             .await
             .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
-    // 6a. Writes that read or write a column the caller may not see; then the destructive
-    // statements of agents.
-    if is_agent && statement == rules::StatementKind::SchemaChange {
-        return Err(approval_not_available().into());
+    // 6a. Writes that read or write a column the caller may not see; then whether an agent's
+    // statement needs a person's approval (card A-2W).
+    let schema_change = statement == rules::StatementKind::SchemaChange;
+    let mut needs_approval = is_agent && schema_change;
+    if needs_approval {
+        agent_statements::check_schema_change(engine, &req.sql, hides_literal).await?;
+    }
+    // A `TRUNCATE` of an agent: the engine empties the tables as their owner, so the statement
+    // names plain tables and nothing else (card A2W; step 7d checks the tables).
+    let agent_truncate = is_agent && truncate.is_some();
+    if agent_truncate && (truncate != Some(rules::Truncate::Plain) || !req.params.is_empty()) {
+        return Err(refusal_error(agent_statements::truncate_refusal()).into());
     }
     // A query with a data-modifying `WITH` is classified as a read by the rules; the footprint
     // finds its writes.
@@ -1229,6 +1279,8 @@ async fn run(
         || (mode == StatementMode::Write && footprint.writes());
     if row_write {
         let limit = match kind {
+            // Plain table names only (above): it reads and writes no column.
+            _ if agent_truncate => None,
             RoleKind::MaskedWrite => Some(DataClass::Normal),
             RoleKind::Write => Some(DataClass::Personal),
             _ => None,
@@ -1254,8 +1306,15 @@ async fn run(
             return Err(class_read_required(class, hint).into());
         }
         if is_agent && footprint.destructive() {
-            return Err(approval_not_available().into());
+            needs_approval = true;
         }
+    }
+    if is_agent && !needs_approval && req.approval_id.is_some() {
+        return Err(validation_error(
+            "this statement does not need an approval",
+            "/approval_id: leave it out",
+        )
+        .into());
     }
     // 7. Ready.
     let row = wait_ready(svc, ctx.tenant, id, t.trashed, kind == RoleKind::Owner).await?;
@@ -1295,16 +1354,103 @@ async fn run(
     if d.store.restoring(ctx.tenant, id).await? {
         return Err(not_ready_error().into());
     }
-    // 8. A schema change by a person with manage: the migration path, with card K-1's sync and
-    // the manifest's classes on top (card Q-2).
-    if statement == rules::StatementKind::SchemaChange && kind == RoleKind::Owner {
-        if !req.params.is_empty() {
-            return Err(validation_error(
-                "a schema change takes no parameters",
-                "/params: leave them out",
-            )
-            .into());
+    // 7c. Schema changes take no parameters: refuse before an approval is made or used.
+    if schema_change && (kind == RoleKind::Owner || needs_approval) && !req.params.is_empty() {
+        return Err(validation_error(
+            "a schema change takes no parameters",
+            "/params: leave them out",
+        )
+        .into());
+    }
+    // 7d. The tables of an agent's `TRUNCATE`: checked before a person is asked, and by the engine
+    // again when it runs.
+    if agent_truncate {
+        engine_impl
+            .truncate_tables(&row.database_ref(), &tables, timeout, true)
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+    }
+    // 7e. The approval (card A2W, [`agent_statements`]): without `approval_id` the call makes a
+    // request (or finds the one that waits) and nothing runs; with it, the approval is used up
+    // for exactly this statement, its parameters, its tables, this agent and this database.
+    if needs_approval {
+        let catalog = engine_impl
+            .catalog(&row.database_ref())
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+        let schema = agent_statements::schema_fingerprint(engine, &req.sql, &catalog);
+        let Some(approval_id) = req.approval_id else {
+            let reasons = agent_statements::approval_reasons(
+                schema_change,
+                is_drop,
+                footprint.destructive_reasons(),
+            );
+            let estimated_rows = if schema_change {
+                None
+            } else {
+                let read_kind = match kind {
+                    RoleKind::Write => RoleKind::Read,
+                    _ => RoleKind::MaskedRead,
+                };
+                let touched = agent_statements::Touched {
+                    tables: &tables,
+                    reasons: &reasons,
+                    truncate: agent_truncate,
+                };
+                agent_statements::estimate_rows(
+                    &**engine_impl,
+                    &row.database_ref(),
+                    &key,
+                    read_kind,
+                    &touched,
+                    timeout,
+                )
+                .await
+            };
+            let (approval, _) = svc
+                .request_statement(
+                    ctx,
+                    &row,
+                    &req.sql,
+                    &req.params,
+                    &schema,
+                    &reasons,
+                    estimated_rows,
+                )
+                .await?;
+            trace.approval_id = Some(approval.id);
+            return Ok(RunOutcome::Approval(Box::new(approval)));
+        };
+        // The rights again: the wait for a ready database can take a while.
+        let role = if schema_change && !is_draft(Some(&row)) {
+            Role::Manage
+        } else {
+            Role::Edit
+        };
+        let now = agent_statements::access_now(svc, ctx, &row, role, public_url).await?;
+        if now.kind != kind {
+            return Err(agent_statements::access_changed());
         }
+        trace.grant_id = now.grant_id;
+        let taken = svc
+            .take_statement(
+                ctx,
+                &row,
+                approval_id,
+                &req.sql,
+                &req.params,
+                &schema,
+                &mut trace.spent,
+            )
+            .await;
+        if trace.spent {
+            trace.approval_id = Some(approval_id);
+        }
+        taken?;
+    }
+    // 8. A schema change by a person with manage, or the approved one of an agent: the migration
+    // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W).
+    if schema_change && (kind == RoleKind::Owner || trace.spent) {
         let sync = crate::privacy::postgres::strict_sync(svc, ctx.tenant, id, row.engine).await?;
         run_schema_change_with(
             &**engine_impl,
@@ -1319,7 +1465,16 @@ async fn run(
         // What follows can fail; a retry with the same key must not run the change again.
         crate::identity::idempotency::write_committed();
         sync.columns().finish().await?;
-        return Ok(Ran::empty(grant_id));
+        return Ok(RunOutcome::Ran(Ran::default()));
+    }
+    if agent_truncate {
+        engine_impl
+            .truncate_tables(&row.database_ref(), &tables, timeout, false)
+            .await
+            .map_err(|e| engine_problem(e, manage))?;
+        // The query log comes after it and can fail (card IDEMP-1, WEB-4).
+        crate::identity::idempotency::write_committed();
+        return Ok(RunOutcome::Ran(Ran::default()));
     }
     let role = RoleRef::new(row.database_ref(), kind)
         .map_err(|e| Error::Internal(format!("role: {e}")))?;
@@ -1353,9 +1508,9 @@ async fn run(
         engine_masks: engine_impl.has_lens(),
         is_agent,
     };
-    let mut ran = shape(out, max_rows, &classes, &footprint, view);
-    ran.grant_id = grant_id;
-    Ok(ran)
+    Ok(RunOutcome::Ran(shape(
+        out, max_rows, &classes, &footprint, view,
+    )))
 }
 
 /// The lens a role kind reads through.
@@ -1509,40 +1664,46 @@ fn shape(
         rows,
         truncated_reason,
         rows_affected: out.rows_affected,
-        grant_id: None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_log(
     svc: &DatabaseService,
     ctx: &Context,
     id: NodeId,
     query_id: Uuid,
     draft: LogDraft,
-    result: &Result<Ran>,
+    result: &Result<RunOutcome>,
+    trace: Trace,
     elapsed: Duration,
 ) -> Result<()> {
-    let (outcome, error_code, sqlstate, row_count, rows_affected, truncated, grant_id) =
-        match result {
-            Ok(r) => (
-                QueryOutcome::Ok,
-                None,
-                None,
-                i32::try_from(r.rows.len()).ok(),
-                r.rows_affected.and_then(|n| i64::try_from(n).ok()),
-                r.truncated_reason.is_some(),
-                r.grant_id,
-            ),
-            Err(e) => (
-                log_outcome(e),
-                Some(log_code(e)),
-                log_sqlstate(e),
-                None,
-                None,
-                false,
-                None,
-            ),
-        };
+    let (outcome, error_code, sqlstate, row_count, rows_affected, truncated) = match result {
+        Ok(RunOutcome::Ran(r)) => (
+            QueryOutcome::Ok,
+            None,
+            None,
+            i32::try_from(r.rows.len()).ok(),
+            r.rows_affected.and_then(|n| i64::try_from(n).ok()),
+            r.truncated_reason.is_some(),
+        ),
+        Ok(RunOutcome::Approval(_)) => (
+            QueryOutcome::ApprovalRequired,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        Err(e) => (
+            log_outcome(e),
+            Some(log_code(e)),
+            log_sqlstate(e),
+            None,
+            None,
+            false,
+        ),
+    };
     let entry = QueryLogEntry {
         id: query_id,
         tenant_id: ctx.tenant,
@@ -1558,8 +1719,8 @@ async fn write_log(
         rows_affected,
         truncated,
         elapsed_ms: i32::try_from(elapsed.as_millis()).ok(),
-        grant_id,
-        approval_id: None,
+        grant_id: trace.grant_id,
+        approval_id: trace.approval_id,
         by: ctx.actor,
         at: crate::now(),
     };
