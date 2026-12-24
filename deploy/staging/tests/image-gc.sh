@@ -49,7 +49,9 @@ cat >"$TMP/bin/curl" <<'EOF'
 a="$*"
 [[ -z "${NET_FAIL:-}" ]] || { echo "curl: (28) timed out" >&2; exit 28; }
 if [[ "$a" == *"-K -"* ]]; then
-  cfg="$(cat)"
+  cfg="$(cat)" fmt="$(sed -E 's/.* -w ([^ ]*( %\{url\})?).*/\1/; s/\\n$//' <<<"$a")"
+  # say STATUS EXITCODE/SIZE URL: the line in the format that -w asks for, as curl does.
+  say() { local l="$fmt"; l="${l//%\{http_code\}/$1}" l="${l//%\{exitcode\}/${2%/*}}" l="${l//%\{size_download\}/${2#*/}}"; echo "${l//%\{url\}/$3}"; }
   grep -q '^header = "Authorization: Bearer tok"$' <<<"$cfg" || { echo 401; exit; }
   # Each url with its output, in order. Digest 2 is a list whose child for the nodes is digest 22; every
   # other manifest has config 30 and layer 31. A blob counts by its first byte (206).
@@ -59,12 +61,12 @@ if [[ "$a" == *"-K -"* ]]; then
     if [[ "$u" == */blobs/* ]]; then
       [[ "$a" == *"-r 0-0"* ]] || code=999
       [[ $code != 200 ]] || code=206
-      echo "$code/${CUT:-0/1} $u"; continue
+      say "$code" "${CUT:-0/1}" "$u"; continue
     fi
     if [[ $code != 200 ]]; then echo '{"errors":[]}' >"$o"
     elif [[ "$n" == "$(printf 'sha256:%064d' 2)" ]]; then sed "s/^{/{\"is\":\"$n\",/" "$S/list-manifest" >"$o"
     else sed "s/^{/{\"is\":\"$n\",/" "$S/manifest" >"$o"; fi
-    echo "$code/${MCUT:-0}"
+    say "$code" "${MCUT:-0}/1" "$u"
   done
 elif [[ "$a" == *"https://auth.test/token"* ]]; then
   while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && echo '{"token":"tok"}' >"$2"; shift; done
