@@ -429,7 +429,7 @@ pub fn ran_without_log() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruum_dbengine::{CatalogColumn, ColumnIdentity, RelationKind};
+    use ruum_dbengine::{CatalogColumn, ColumnIdentity, DataClass, RelationKind};
 
     fn table(oid: u32, name: &str, columns: &[&str], parents: &[u32]) -> CatalogTable {
         CatalogTable {
@@ -576,7 +576,7 @@ mod tests {
             references_columns: vec!["id".into()],
             actions: "aa".into(),
         });
-        let of = |actions: &str, text: &str| {
+        let of_engine = |engine: EngineKind, actions: &str, text: &str| {
             let mut audit = audit.clone();
             audit.foreign_keys[0].actions = actions.into();
             let views = [ViewDefinition {
@@ -584,15 +584,37 @@ mod tests {
                 columns: vec!["id".into()],
                 sql: text.into(),
             }];
-            let catalog = Catalog {
-                tables: vec![view.clone(), audit, table(1, "orders", &["id"], &[])],
-            };
-            schema_fingerprint(EngineKind::Postgres, "delete from v", &catalog, &views)
+            let mut tables = vec![view.clone(), audit, table(1, "orders", &["id"], &[])];
+            for t in &mut tables {
+                t.schema = own_schema(engine).into();
+                for f in &mut t.foreign_keys {
+                    f.references_schema = own_schema(engine).into();
+                }
+            }
+            schema_fingerprint(engine, "delete from v", &Catalog { tables }, &views)
         };
+        let of = |actions: &str, text: &str| of_engine(EngineKind::Postgres, actions, text);
         let text = "SELECT orders.id FROM orders";
         assert_eq!(of("aa", text), of("aa", text));
         assert_ne!(of("aa", text), of("ca", text), "a foreign key below it");
         assert_ne!(of("aa", ""), of("ca", ""), "a view that was not read");
+        // SQLite takes a text as the name of a table.
+        let lite = |actions: &str| {
+            let text = "CREATE VIEW v AS SELECT id FROM 'Orders'";
+            of_engine(EngineKind::Sqlite, actions, text)
+        };
+        assert_ne!(lite("aa"), lite("ca"), "a name in single quotes");
+    }
+
+    /// A migration on SQLite that copies a secret from a table in single quotes.
+    #[test]
+    fn a_name_in_single_quotes_reaches_the_secret_on_sqlite() {
+        let mut classes = ClassMap::default();
+        classes.add("keys", "k", DataClass::Secret);
+        let words =
+            |engine| rules::statement_words(engine, "insert into sink select k from 'Keys'");
+        assert!(classes.has_secret(Some(&words(EngineKind::Sqlite))));
+        assert!(!classes.has_secret(Some(&words(EngineKind::Postgres))));
     }
 
     /// The limit of the count holds for all tables together, not for each.
