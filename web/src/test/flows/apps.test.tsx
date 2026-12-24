@@ -5,6 +5,7 @@ import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
 import { newId } from '../../mocks/handlers'
 import { listRoleGrants } from '../../pages/apps/api'
+import { MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT } from '../../pages/apps/useAppData'
 import { addFormerAddress, appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
 import { server } from '../../mocks/node'
@@ -307,6 +308,29 @@ describe('apps (card UI-APPS)', () => {
     renderApp(app)
     expect(await screen.findByRole('link', { name: 'Sortable plant list' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Past expiry' })).not.toBeInTheDocument()
+  })
+
+  it('looks for older previews only where previews are listed, and only so far', async () => {
+    const s = appState(appIds.app)
+    const open = s.deployments.find((d) => d.id === appIds.preview)!
+    s.deployments.unshift(...Array.from({ length: PREVIEW_LIMIT * (MAX_OLDER_PREVIEW_PAGES + 1) }, () => ({
+      ...open, id: crypto.randomUUID(), label: 'Ended', state: 'expired' as const,
+    })))
+    const reads: string[] = []
+    server.use(http.get('*/v1/apps/:app/deployments', ({ request }) => {
+      const query = new URL(request.url).searchParams
+      if (query.get('environment') === 'preview') reads.push(query.get('cursor') ?? 'first')
+      return undefined
+    }))
+    const settings = renderApp(`${app}/settings`)
+    await screen.findByRole('link', { name: 'Settings' })
+    await waitFor(() => expect(reads).toEqual(['first']))
+    settings.unmount()
+    reads.length = 0
+    renderApp(app)
+    expect(await screen.findByText('Ruum looked through the newest 1,200 previews. An older one may still be open.')).toBeInTheDocument()
+    expect(reads).toHaveLength(1 + MAX_OLDER_PREVIEW_PAGES)
+    expect(screen.queryByRole('link', { name: 'Sortable plant list' })).not.toBeInTheDocument()
   })
 
   it('requires a separate force confirmation only for the rollback hint', async () => {
@@ -724,7 +748,7 @@ describe('former app addresses (card ADDR-1)', () => {
     const { user } = renderApp(`${team}/apps`)
     const d = await newApp(user, 'Plant shop site', 'Plant shop')
     expect(await within(d).findByText('This address was used by Old plant shop. Old links and bookmarks will open the new app.')).toBeInTheDocument()
-    expect(within(d).getByText(/what the old app stored in visitors’ browsers/)).toBeInTheDocument()
+    expect(within(d).getByText(/what the old app stored in visitors' browsers/)).toBeInTheDocument()
     // Nothing was made yet, and the plain submit waits for the choice.
     expect(seen.filter((r) => r.method === 'POST' && r.path === '/v1/apps')).toHaveLength(1)
     expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/deployments'))).toBe(false)

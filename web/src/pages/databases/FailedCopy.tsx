@@ -2,10 +2,13 @@ import { useNavigate } from 'react-router'
 import { tenantPath } from '../../app/tenant'
 import { t } from '../../i18n'
 import { ConfirmButton, Note } from '../../ui'
-import { trashNodes, type Node } from './api'
+import { trashNodes, type Node } from '../files/api'
 
-/** Failed typed items count until purged. Use the usual trash and delete-for-good flow. */
-export function FailedItem({ node }: { node: Node }) {
+/**
+ * A database copy that failed. It counts toward the plan until it is deleted for good (T-337), so
+ * the note offers the usual way: the trash, and there Delete for good.
+ */
+export function FailedCopy({ node }: { node: Node }) {
   const navigate = useNavigate()
   return (
     <Note
@@ -24,7 +27,7 @@ export function FailedItem({ node }: { node: Node }) {
         />
       )}
     >
-      {t(node.type === 'database' ? 'files.failed.databaseCopy' : 'files.failed.app')}
+      {t('files.failed.databaseCopy')}
     </Note>
   )
 }

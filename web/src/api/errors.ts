@@ -23,6 +23,8 @@ export type ErrorContext = {
   space?: string
   /** The person shared an item (`addGrant`): `rate_limited` then has the sharing copy. */
   share?: boolean
+  /** What the person tried to add, for `plan_limit_reached`: the server does not name the limit yet. */
+  limit?: 'members' | 'agents'
 }
 
 type Code = ApiError['code']
@@ -81,8 +83,8 @@ export const errorCopy: Record<Code, (e: ErrorFields, ctx: ErrorContext) => stri
   range_not_satisfiable: simple('error.try_again'),
   cursor_expired: simple('error.try_again'),
   quota_exceeded: simple('error.quota_exceeded'),
-  plan_limit_reached: (e) => {
-    const what = e.details?.limit_kind ?? e.details?.limit
+  plan_limit_reached: (e, ctx) => {
+    const what = e.details?.limit_kind ?? ctx.limit
     return t('error.plan_limit_reached', { limit: typeof what === 'string' && knownLimits.has(what) ? what : 'other' })
   },
   rate_limited: (e, ctx) => (ctx.share ? t('share.rateLimited') : simple('error.rate_limited')(e, ctx)),

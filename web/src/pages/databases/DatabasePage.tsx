@@ -10,9 +10,9 @@ import { formatBytes, formatTime } from '../../components/format'
 import { t, tr } from '../../i18n'
 import { Badge, Breadcrumbs, Crumb, CurrentCrumb, EmptyState, ErrorNote, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
 import { NotFoundPage } from '../NotFound'
-import { FailedItem } from '../files/FailedItem'
 import { loadAncestors } from '../files/api'
 import { AgentAccess } from './AgentAccess'
+import { FailedCopy } from './FailedCopy'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
 import { BackupsTab } from './BackupsTab'
 import { GiveAccessDialog } from './GiveAccessDialog'
@@ -120,7 +120,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
         ]}
       />
       {db.status.state === 'failed' && db.status.reason === 'copy_failed'
-        ? <FailedItem node={db.node} />
+        ? <FailedCopy node={db.node} />
         : <StatusLine db={db} />}
       {db.branch_of && <BranchBanner db={db} tenantId={tenantId} />}
       {tab === 'overview' ? (

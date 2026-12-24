@@ -33,6 +33,20 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorText(e)).toBe("You've reached the member limit of your plan. Remove a member, or an admin can change the plan.")
   })
 
+  it('names the limit that the screen knows while the server names none', () => {
+    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the limit of 5 members' })
+    expect(errorText(e, { limit: 'agents' })).toMatch(/agent limit/)
+    expect(errorText(e)).toBe("You've reached a limit of your plan. An admin can change the plan.")
+  })
+
+  it('reads the answers that the server gives today about app.yaml', () => {
+    const e = (hint: string, details: Record<string, unknown>) => new RuumApiError(422, { code: 'validation_failed', message: 'x', hint, details })
+    expect(appErrorText(e('/runtime', { stage: 'validate', pointer: '/runtime', code: 'enum' }), '', true)).toContain('Check /runtime')
+    expect(appErrorText(e('', { stage: 'validate', pointer: '', line: 3 }), '', true)).toContain('Check the contents of the app.yaml')
+    // No stable hint for a missing file yet (ET1-2): general copy, and the answer is under Details.
+    expect(appErrorText(e('put app.yaml at the root of the archive or folder', { stage: 'validate', pointer: '' }), '', true)).toContain('Details say where')
+  })
+
   it('uses structured image, secret and manifest refusals after a server wording change', () => {
     for (const message of ['Original refusal', 'Completely different wording']) {
       const error = (code: RuumApiError['code'], hint: string, details?: Record<string, unknown>) =>

@@ -456,7 +456,6 @@ export function FilesPage() {
                       onFiles={onUpload}
                       onFolder={onUploadFolder}
                       onNewFolder={() => setNewFolder(true)}
-                      onNewIssue={() => setNewIssue(true)}
                       onNewProject={role !== 'guest' || tenant.policy.guests_create_resources
                         ? () => navigate(templatesPath(tenant.id, folder.id))
                         : undefined}

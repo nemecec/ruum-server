@@ -13,12 +13,14 @@
 // |----------|--------------------------------|---------------------------------------------------|------------------|
 // | build    | build_failed                   | validation_failed                                 | buildFailed      |
 // | build    | build_timed_out                | internal, runtime_error build_timed_out           | buildTimedOut    |
-// | build    | build_unavailable (no slot)    | internal,      | buildUnavailable |
-// |          |                                | runtime_error runtime_unavailable                 |                  |
+// | build    | build_unavailable (no slot)    | internal, runtime_error runtime_unavailable       | buildUnavailable |
 // | build    | build_unavailable (other)      | internal, another runtime_error, or none          | ourSide          |
 // | build    | runtime_not_ready              | internal                                          | ourSide          |
 // | build    | build_slots_busy (card LIM-1:  | workspace_limit_reached, hint builds,             | buildSlotsBusy   |
 // |          | waited too long for a slot)    | details.limit, details.waiting false              |                  |
+// | build    | quota_exceeded (card REG-CAP)  | quota_exceeded, details.scope app_images          | error.imageQuota |
+// | build    | registry_full                  | conflict, details.reason registry_full            | error.registryFull |
+// | build    | registry_unavailable           | conflict, details.reason registry_unavailable     | error.registryUnavailable |
 // | bindings | binding_not_allowed            | permission_denied, hint binding_not_allowed       | bindingNotAllowed|
 // | bindings | bindings_not_ready             | conflict, hint bindings_not_ready                 | bindingsNotReady |
 // | bindings | (database branch)              | conflict, hint database_branch_not_ready          | databaseNotReady |

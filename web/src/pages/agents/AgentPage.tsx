@@ -200,7 +200,7 @@ export function AgentPage() {
             </Text>
             {a.disabled_at && <Note>{t('agent.pausedNote')}</Note>}
             {justCreated && <Note>{t('agent.created')}</Note>}
-            <ErrorNote error={error} />
+            <ErrorNote error={error} context={{ limit: 'agents' }} />
             <Columns>
               <AccessSection agent={a} onSaved={agent.reload} />
               <KeysSection agent={a} />

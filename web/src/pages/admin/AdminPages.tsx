@@ -171,7 +171,7 @@ export function MembersPage() {
           {t('members.toGuest.agents', { name: failed, ...agentsOver })}
         </Note>
       ) : (
-        <ErrorNote error={error} />
+        <ErrorNote error={error} context={{ limit: 'members' }} />
       )}
       {toGuest && (
         <ConfirmDialog
@@ -514,7 +514,7 @@ export function InvitationsPage() {
         {!tenant.policy.allow_guests && effectiveRole === 'guest' && (
           <Text tone="danger">{t('invitations.guestsOff')}</Text>
         )}
-        <ErrorNote error={error} context={{ space: tenant.name }} />
+        <ErrorNote error={error} context={{ space: tenant.name, limit: 'members' }} />
         {badEmail && (
           <Note tone="danger" role="alert">
             {t('invitations.badEmail', { email: badEmail })}
@@ -788,23 +788,31 @@ export function LimitsPage() {
   )
 }
 
+/** The action of a call from one app to another (design 9.10). */
+const APP_CALL = 'app.api_call'
+
 export function AuditPage() {
   const { tenant } = useTenant()
   const [filter, setFilter] = useState('')
   // The activity log also comes as NDJSON (for export); the UI asks for JSON pages.
   const audit = usePagedApi(
-    async (cursor) => {
-      const page = await unwrap(client.GET('/v1/tenants/{tenant_id}/audit', {
-        params: { path: { tenant_id: tenant.id }, query: { ...(filter ? { action: filter } : {}), ...(cursor ? { cursor } : {}) } },
-      })) as Schemas['AuditPage']
-      return filter ? page : { ...page, items: page.items.filter((a) => a.action !== 'app.api_call') }
-    },
+    async (cursor) =>
+      (await unwrap(
+        client.GET('/v1/tenants/{tenant_id}/audit', {
+          params: { path: { tenant_id: tenant.id }, query: { ...(filter ? { action: filter } : {}), ...(cursor ? { cursor } : {}) } },
+        }),
+      )) as Schemas['AuditPage'],
     [tenant.id, filter],
   )
+  // Calls between apps can fill the log, so the general view leaves them out and says how many
+  // (P-216). A page can hold nothing else: the note then stands alone.
+  const loaded = audit.data?.items ?? []
+  const shown = filter ? loaded : loaded.filter((a) => a.action !== APP_CALL)
+  const hiddenCalls = loaded.length - shown.length
   // The items that entries name, by ID: their name and whether they are a folder. An item the
   // admin can't open any more (trashed for good) stays "an item".
   const nodeIds = [
-    ...new Set((audit.data?.items ?? []).filter((a) => a.target_type === 'node' && a.target_id).map((a) => a.target_id as string)),
+    ...new Set(shown.filter((a) => a.target_type === 'node' && a.target_id).map((a) => a.target_id as string)),
   ]
   const items_ = useApi(async () => {
     const out: Record<string, AuditItem> = {}
@@ -826,7 +834,7 @@ export function AuditPage() {
       <Field label={t('audit.show')} hint={filter === 'auth.' ? t('audit.signIns.help') : undefined} hintId="audit-filter-help">
         <Select width="auto" value={filter} onChange={(e) => setFilter(e.target.value)} aria-describedby={filter === 'auth.' ? 'audit-filter-help' : undefined}>
             <option value="">{t('audit.filter.general')}</option>
-            <option value="app.api_call">{t('audit.filter.appCalls')}</option>
+            <option value={APP_CALL}>{t('audit.filter.appCalls')}</option>
             <option value="auth.">{t('audit.filter.auth')}</option>
             <option value="member.">{t('admin.members')}</option>
             <option value="invitation.">{t('admin.invitations')}</option>
@@ -838,13 +846,21 @@ export function AuditPage() {
         </Select>
       </Field>
       <Loaded state={audit} skeleton={6} label={t('admin.audit')}>
-        {({ items }) => (
+        {() => (
           <>
-            {items.length === 0 && !audit.data?.nextCursor ? (
+            {hiddenCalls > 0 && (
+              <Note role="status">
+                {t('audit.hiddenCalls', { n: hiddenCalls })}{' '}
+                <Button variant="link" onClick={() => setFilter(APP_CALL)}>
+                  {t('audit.hiddenCalls.show')}
+                </Button>
+              </Note>
+            )}
+            {loaded.length === 0 ? (
               <EmptyState title={t('audit.none.title')} text={t('audit.none.text', { space: tenant.name })} />
-            ) : (
+            ) : shown.length === 0 ? null : (
               <List>
-                {items.map((a) => (
+                {shown.map((a) => (
                   <ListRow key={a.id}>
                     <Grow>
                       <Actor pair={a} /> <AuditWhat entry={a} items={items_.data ?? {}} />

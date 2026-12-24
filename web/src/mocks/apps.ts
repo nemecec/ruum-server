@@ -729,6 +729,7 @@ export const appHandlers: HttpHandler[] = [
       if (source.kind !== body.source.kind) throw new Fail(422, 'validation_failed', `the source is not a ${body.source.kind}`, '/source/kind')
       const files = body.source.kind === 'folder' ? childrenOf(source.id, tenant).filter((n) => n.kind === 'file') : [source]
       if (body.source.kind === 'folder' && !files.some((n) => n.name === 'app.yaml')) {
+        // The hint that ET1-2 asks of the server; today's server sends a sentence there.
         throw new Fail(422, 'validation_failed', 'the archive has no app.yaml at its root', 'manifest_missing')
       }
       // A folder with package.json is a node22 app in the mock: its build step runs.

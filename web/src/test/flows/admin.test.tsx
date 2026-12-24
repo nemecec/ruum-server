@@ -203,8 +203,24 @@ describe('tenant admin', () => {
     const { user } = renderApp(`${team}/admin/audit`)
     await screen.findByText('signed in')
     expect(screen.queryByText(/called an app/)).not.toBeInTheDocument()
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Show' }), 'app.api_call')
+    expect(screen.getByText(/1 call between apps is hidden\./)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Show calls between apps' }))
     expect(await screen.findByText(/called an app/)).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Show' })).toHaveValue('app.api_call')
+    expect(screen.queryByText(/is hidden/)).not.toBeInTheDocument()
+  })
+
+  it('says so when a page of the activity log holds only calls between apps, and goes on to the next page', async () => {
+    const at = new Date(Date.now() + 60_000).toISOString()
+    db.audit.unshift(...Array.from({ length: 100 }, () => (
+      { ...db.audit[0], tenant_id: ids.team, id: crypto.randomUUID(), action: 'app.api_call', target_type: 'app', target_id: crypto.randomUUID(), at, data: {} }
+    )))
+    const { user } = renderApp(`${team}/admin/audit`)
+    expect(await screen.findByText(/100 calls between apps are hidden\./)).toBeInTheDocument()
+    expect(screen.queryByText('signed in')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /more/i }))
+    expect(await screen.findByText('signed in')).toBeInTheDocument()
+    expect(screen.getByText(/100 calls between apps are hidden\./)).toBeInTheDocument()
   })
 
   it('shows sign-ins in the activity log, with where they came from (0003-4)', async () => {

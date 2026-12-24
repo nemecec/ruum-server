@@ -124,7 +124,7 @@ the action noun in -mine.
 | `conflict`, reason `registry_full` / `registry_unavailable` | Explain the delay in storing app images and when to try again. |
 | `conflict`, reason `image_gone` | Make a new preview and publish it. |
 | `conflict`, hint `force_rollback` | Explain that the tables stay as they are and ask for a separate confirmation. |
-| `manifest_missing` | The folder “*Garden site*” has no app.yaml at its top level. |
+| `manifest_missing` | The folder “*Garden site*” has no app.yaml at its top level. (The server does not send the `manifest_…` hints yet, backlog ET1-2: until then these cases get the general copy, and Details say more.) |
 | archive too large (`payload_too_large`) | The code is larger than *50 MB*, the most your plan allows. Leave out what the app doesn't need, like node_modules. |
 | `binding_not_allowed` | You can't give the app *Can change data* on *tracker*: you can only read it. Ask *owner name*, or give the app *Can read*. |
 | a binding target not found (`not_found`) | app.yaml names *../garden*, which isn't there or which you can't see. |

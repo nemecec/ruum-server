@@ -1024,6 +1024,26 @@
       "tone": "calm",
       "maxLength": 200
     },
+    "apps.error.manifestAt": {
+      "description": "Preview validation. {pointer} is the machine-readable location of the invalid manifest field.",
+      "tone": "calm",
+      "maxLength": 125
+    },
+    "apps.error.manifestEncoding": {
+      "description": "Preview validation could not read app.yaml as UTF-8 text.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.error.manifestInvalid": {
+      "description": "Preview validation refused the manifest without identifying a specific field.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "apps.error.manifestLarge": {
+      "description": "Preview validation refused the size of the app manifest.",
+      "tone": "calm",
+      "maxLength": 90
+    },
     "apps.error.noManifest": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error when a preview is made from a folder without app.yaml at its top. {folder} is the folder name when known.",
       "tone": "neutral",
@@ -1048,6 +1068,11 @@
       "description": "Publish or deployment step refused when a required secret is missing and its name is unavailable.",
       "tone": "calm",
       "maxLength": 110
+    },
+    "apps.error.secretMissingNamed": {
+      "description": "Publish refusal. {name} is the declared secret name, never its value.",
+      "tone": "calm",
+      "maxLength": 100
     },
     "apps.error.slugRetired": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the app address was used before.",
@@ -1324,6 +1349,11 @@
       "tone": "calm",
       "maxLength": 260
     },
+    "apps.new.reuse.browserData": {
+      "description": "Additional warning before the person reuses a former app address.",
+      "tone": "calm",
+      "maxLength": 125
+    },
     "apps.new.reuse.confirm": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: button that confirms reusing the address of a deleted app.",
       "tone": "calm",
@@ -1458,6 +1488,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading.",
       "tone": "neutral",
       "maxLength": 30
+    },
+    "apps.previews.notAll": {
+      "description": "App page, under the list of previews, when the app has made more previews than the page looks through. {n} is the number of previews it looked through.",
+      "tone": "neutral",
+      "maxLength": 120
     },
     "apps.publish": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a preview live.",
@@ -2594,6 +2629,11 @@
       "tone": "calm",
       "maxLength": 80
     },
+    "audit.action.appCall": {
+      "description": "Activity log verb after the actor for a call to another app.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
     "audit.action.app_address_moved": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase before the list of changes: a person added or removed the small \"moved\" pages at old app addresses (Old addresses in App settings).",
       "tone": "calm",
@@ -2869,15 +2909,20 @@
       "tone": "calm",
       "maxLength": 80
     },
-    "audit.filter.all": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Filter option: show every event.",
+    "audit.filter.appCalls": {
+      "description": "Activity log filter showing calls made by one app to another.",
       "tone": "neutral",
-      "maxLength": 20
+      "maxLength": 58
     },
     "audit.filter.auth": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Filter option: show only sign-ins.",
       "tone": "neutral",
       "maxLength": 20
+    },
+    "audit.filter.general": {
+      "description": "Default activity log filter. Calls between apps have their own filter.",
+      "tone": "neutral",
+      "maxLength": 80
     },
     "audit.filter.links": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Filter option: show only events about links.",
@@ -2903,6 +2948,16 @@
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the access of {who} to {item} from {old} to {new} (inline role words). {itemKind} is file or folder when the admin can open the item ({item} is then a link to it), other when not: then the sentence says \"a file or folder\" without a name. {whoKind} says what {who} is: email (an email address), someone (a person whose name is unknown; {who} is \"a person\"), everyone (everyone in the space; {who} is \"everyone in <space>\") or other (a named person). English uses {who} and {item} in every branch.",
       "tone": "calm",
       "maxLength": 120
+    },
+    "audit.hiddenCalls": {
+      "description": "Activity log, note above the list: the general view leaves out calls from one app to another. {n} counts those in the loaded part of the log. A button to show them follows.",
+      "tone": "neutral",
+      "maxLength": 70
+    },
+    "audit.hiddenCalls.show": {
+      "description": "Activity log, button after the note about hidden calls between apps. It changes the filter to those calls.",
+      "tone": "neutral",
+      "maxLength": 45
     },
     "audit.link.created": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: created a link to {item}.",
@@ -4279,6 +4334,16 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "error.imageGone": {
+      "description": "Publish failed because the selected deployment image has gone.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "error.imageQuota": {
+      "description": "Preview or build refused because this space has filled its image storage.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "error.internal": {
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. Unknown server error; the code below helps support.",
       "tone": "calm",
@@ -4348,6 +4413,16 @@
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The query changes data but the console is in read-only mode. \"Can change data\" is the name of the mode switch: use its translation.",
       "tone": "calm",
       "maxLength": 160
+    },
+    "error.registryFull": {
+      "description": "Build or preview refused because shared image storage is full.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "error.registryUnavailable": {
+      "description": "Build or publish could not reach the image registry.",
+      "tone": "calm",
+      "maxLength": 110
     },
     "error.scope_exceeded": {
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The agent does not have access to do this.",
@@ -4474,6 +4549,11 @@
       "tone": "neutral",
       "maxLength": 30
     },
+    "fileType.project": {
+      "description": "Item details for a folder whose type is project.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "fileType.spreadsheet": {
       "description": "Type of a file, in the Type column and the details panel. A noun phrase, sentence case. A spreadsheet.",
       "tone": "neutral",
@@ -4554,6 +4634,16 @@
       "tone": "playful",
       "maxLength": 40
     },
+    "files.failed.databaseCopy": {
+      "description": "Database page when the provider marks the copy as failed.",
+      "tone": "calm",
+      "maxLength": 105
+    },
+    "files.failed.delete": {
+      "description": "Confirmation for the first of two steps to remove a failed database copy.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "files.guest.none": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Guest home when nothing is shared yet.",
       "tone": "playful",
@@ -4624,6 +4714,11 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "files.newMenu": {
+      "description": "Folder toolbar menu with actions to start work in the selected folder.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
     "files.restored": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after Undo of a move to the trash, several items. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
@@ -4676,6 +4771,11 @@
     },
     "files.trashApp.folder": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog text, first sentence: the folder {folder} holds web apps; {apps} lists their names.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "files.trashApp.more": {
+      "description": "Trash confirmation. {names} lists the first three apps and {n} counts the rest.",
       "tone": "calm",
       "maxLength": 120
     },
@@ -6613,6 +6713,16 @@
       "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Helper: an agent never gets more access than you.",
       "tone": "calm",
       "maxLength": 80
+    },
+    "scope.picker.everywhere": {
+      "description": "Scope picker root row and confirm button. {space} is the space name.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "scope.picker.everywhereHere": {
+      "description": "Scope picker root row and confirm button when the name is unavailable.",
+      "tone": "calm",
+      "maxLength": 45
     },
     "scope.picker.title": {
       "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Dialog title: choose a folder for the agent.",
@@ -9779,6 +9889,11 @@
       "tone": "calm",
       "maxLength": 25
     },
+    "report.sendUnavailable": {
+      "description": "Shown inside the report form after a temporary gateway refusal on Send.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "report.sending": {
       "description": "Report page: submit button label while createAppReport is in flight.",
       "tone": "calm",
@@ -9818,116 +9933,6 @@
       "description": "Report page: main heading naming the app ({app}) the reporter came from.",
       "tone": "calm",
       "maxLength": 45
-    },
-    "scope.picker.everywhere": {
-      "description": "Scope picker root row and confirm button. {space} is the space name.",
-      "tone": "calm",
-      "maxLength": 70
-    },
-    "scope.picker.everywhereHere": {
-      "description": "Scope picker root row and confirm button when the name is unavailable.",
-      "tone": "calm",
-      "maxLength": 45
-    },
-    "error.imageQuota": {
-      "description": "Preview or build refused because this space has filled its image storage.",
-      "tone": "calm",
-      "maxLength": 160
-    },
-    "error.registryFull": {
-      "description": "Build or preview refused because shared image storage is full.",
-      "tone": "calm",
-      "maxLength": 100
-    },
-    "error.registryUnavailable": {
-      "description": "Build or publish could not reach the image registry.",
-      "tone": "calm",
-      "maxLength": 110
-    },
-    "error.imageGone": {
-      "description": "Publish failed because the selected deployment image has gone.",
-      "tone": "calm",
-      "maxLength": 110
-    },
-    "apps.error.secretMissingNamed": {
-      "description": "Publish refusal. {name} is the declared secret name, never its value.",
-      "tone": "calm",
-      "maxLength": 100
-    },
-    "apps.error.manifestLarge": {
-      "description": "Preview validation refused the size of the app manifest.",
-      "tone": "calm",
-      "maxLength": 90
-    },
-    "apps.error.manifestEncoding": {
-      "description": "Preview validation could not read app.yaml as UTF-8 text.",
-      "tone": "calm",
-      "maxLength": 90
-    },
-    "apps.error.manifestAt": {
-      "description": "Preview validation. {pointer} is the machine-readable location of the invalid manifest field.",
-      "tone": "calm",
-      "maxLength": 125
-    },
-    "files.trashApp.more": {
-      "description": "Trash confirmation. {names} lists the first three apps and {n} counts the rest.",
-      "tone": "calm",
-      "maxLength": 120
-    },
-    "files.failed.delete": {
-      "description": "Confirmation for the first of two steps to remove a failed app or database copy.",
-      "tone": "calm",
-      "maxLength": 130
-    },
-    "report.sendUnavailable": {
-      "description": "Shown inside the report form after a temporary gateway refusal on Send.",
-      "tone": "calm",
-      "maxLength": 130
-    },
-    "apps.new.reuse.browserData": {
-      "description": "Additional warning before the person reuses a former app address.",
-      "tone": "calm",
-      "maxLength": 125
-    },
-    "files.newMenu": {
-      "description": "Folder toolbar menu with actions to start work in the selected folder.",
-      "tone": "neutral",
-      "maxLength": 25
-    },
-    "fileType.project": {
-      "description": "Item details for a folder whose type is project.",
-      "tone": "neutral",
-      "maxLength": 40
-    },
-    "audit.filter.general": {
-      "description": "Default activity log filter. Calls between apps have their own filter.",
-      "tone": "neutral",
-      "maxLength": 80
-    },
-    "audit.filter.appCalls": {
-      "description": "Activity log filter showing calls made by one app to another.",
-      "tone": "neutral",
-      "maxLength": 58
-    },
-    "audit.action.appCall": {
-      "description": "Activity log verb after the actor for a call to another app.",
-      "tone": "neutral",
-      "maxLength": 48
-    },
-    "files.failed.databaseCopy": {
-      "description": "Database page when the provider marks the copy as failed.",
-      "tone": "calm",
-      "maxLength": 105
-    },
-    "files.failed.app": {
-      "description": "App page for a failed app, including a failed copy.",
-      "tone": "calm",
-      "maxLength": 105
-    },
-    "apps.error.manifestInvalid": {
-      "description": "Preview validation refused the manifest without identifying a specific field.",
-      "tone": "calm",
-      "maxLength": 95
     }
   }
 }
