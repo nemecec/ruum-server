@@ -21,6 +21,9 @@
 {{- if not (has .Values.server.planDowngrades (list "on" "paused")) }}
 {{- fail "server.planDowngrades must be the string \"on\" or \"paused\" (RUUM_PLAN_DOWNGRADES)" }}
 {{- end }}
+{{- if not (has .Values.server.retention (list "on" "dry-run")) }}
+{{- fail "server.retention must be the string \"on\" or \"dry-run\" (RUUM_RETENTION)" }}
+{{- end }}
 {{- /* The ask limit is counted in each process (review of O-25, change 4; backlog O-28): each
        replica gets its share, so all of them together allow about tlsAskNewHostsPerHour. */}}
 {{- $askPerReplica := max 1 (div (int .Values.server.tlsAskNewHostsPerHour) (int .Values.server.replicas)) }}
@@ -203,6 +206,8 @@ spec:
             # LIMITS-3, backlog T-331): server.planDowngrades. The chart sets it, so a deploy
             # never drops a value that `kubectl set env` gave (unset in the code is `paused`).
             - { name: RUUM_PLAN_DOWNGRADES, value: {{ .Values.server.planDowngrades | quote }} }
+            # The deletion of old records (card ERASE-1): server.retention.
+            - { name: RUUM_RETENTION, value: {{ .Values.server.retention | quote }} }
             {{- if include "ruum.apps" . }}
             # The gateway's credential (card REPORT-5, backlog O-65): the internal listener
             # accepts browser telemetry and the report calls only with it (Secret

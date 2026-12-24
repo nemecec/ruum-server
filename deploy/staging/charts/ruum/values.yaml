@@ -90,6 +90,12 @@ server:
   # space over a count by a copy with the gate on or paused, so the gate does not change that
   # gap of a mixed rollout. Set "paused" before any deploy whose target is older than run 38.
   planDowngrades: "on"
+  # RUUM_RETENTION (card ERASE-1, decision 0011-1): "dry-run" counts the records that are too
+  # old (audit log, journal, database query log) every hour, writes the counts to the log and
+  # deletes nothing; "on" deletes them. A string, quoted: YAML reads a bare on as true, and the
+  # chart refuses anything else. It starts as "dry-run": read the counts first (README "Old
+  # records"). Deleted records come back only from a database backup.
+  retention: "dry-run"
 
 edge:
   # A DaemonSet: one edge on every node (design 12.7, backlog O-26; see edge.yaml).

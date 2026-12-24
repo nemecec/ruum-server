@@ -91,6 +91,14 @@ impl AuditLog for MemoryAuditLog {
         } else {
             None
         };
+        if let Some(j) = &self.journal {
+            let mut open: Vec<_> = all
+                .iter_mut()
+                .filter_map(|e| crate::journal::email_grant_id(&e.data).map(|id| (id, &mut e.data)))
+                .collect();
+            let ids: Vec<Uuid> = open.iter().map(|(id, _)| *id).collect();
+            crate::journal::put_addresses(&j.addresses(ctx.tenant, &ids), &mut open);
+        }
         Ok(Page {
             items: all,
             next_cursor,

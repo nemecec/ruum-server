@@ -163,7 +163,6 @@ impl AuditLog for PgAuditLog {
         .bind(take)
         .fetch_all(&mut *tx)
         .await?;
-        tx.commit().await?;
         // A journal row of a type this release does not know goes out in the generic shape
         // (backlog P-57, [`generic_if_unknown_journal`]).
         let mut items = audit_rows
@@ -186,6 +185,18 @@ impl AuditLog for PgAuditLog {
         } else {
             None
         };
+        // Journal entries name an email grant by its ID (card ERASE-1); the audit log shows the
+        // address while it is kept.
+        let mut open: Vec<_> = items
+            .iter_mut()
+            .filter_map(|e| crate::journal::email_grant_id(&e.data).map(|id| (id, &mut e.data)))
+            .collect();
+        if !open.is_empty() {
+            let ids: Vec<Uuid> = open.iter().map(|(id, _)| *id).collect();
+            let known = crate::journal::postgres::addresses(&mut tx, ctx.tenant, &ids).await?;
+            crate::journal::put_addresses(&known, &mut open);
+        }
+        tx.commit().await?;
         Ok(Page { items, next_cursor })
     }
 }

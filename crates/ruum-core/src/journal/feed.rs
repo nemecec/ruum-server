@@ -272,7 +272,8 @@ pub async fn latest_cursor(journal: &dyn Journal, ctx: &Context) -> Result<Lates
 }
 
 /// `entry` without the address of an email grantee, unless the caller may see the emails on its
-/// node. `known` keeps the answers per node.
+/// node. `known` keeps the answers per node. An entry that names only the grant gets its address
+/// from [`add_addresses`].
 async fn shown_entry(
     access: &dyn FeedAccess,
     known: &mut HashMap<NodeId, bool>,
@@ -298,9 +299,23 @@ async fn shown_entry(
     Ok(entry)
 }
 
+/// Adds the kept addresses to entries that name only the grant (card ERASE-1), on the nodes where
+/// the caller may see them: `known` holds the answers of [`shown_entry`] for the same entries.
+async fn add_addresses(
+    journal: &dyn Journal,
+    ctx: &Context,
+    known: &HashMap<NodeId, bool>,
+    entries: &mut [JournalEntry],
+) -> Result<()> {
+    let allowed = entries
+        .iter_mut()
+        .filter(|e| e.node_id.is_some_and(|n| known.get(&n) == Some(&true)))
+        .map(|e| &mut e.data);
+    super::fill_addresses(journal, ctx, allowed).await
+}
+
 /// The journal entries of another answer than the feed (`listAgentActivity`) as the caller gets
-/// them: the rule of the feed for the address of an email grantee (review of PRIV-1). The journal
-/// keeps the address, because the undo of a removed grant needs it.
+/// them: the rule of the feed for the address of an email grantee (review of PRIV-1).
 pub async fn entries_for_caller(
     services: &Services,
     ctx: &Context,
@@ -312,6 +327,7 @@ pub async fn entries_for_caller(
     for entry in entries {
         out.push(shown_entry(&access, &mut known, entry).await?);
     }
+    add_addresses(&*services.journal, ctx, &known, &mut out).await?;
     Ok(out)
 }
 
@@ -553,8 +569,9 @@ impl Memo<'_> {
             if e.event == EventType::GrantRemoved || !mine {
                 continue;
             }
-            // An unknown role counts as the lowest one.
-            let role = serde_json::from_value(e.data["role"].clone()).unwrap_or(Role::View);
+            // `grant.updated` names the role `new_role`. An unknown role counts as the lowest one.
+            let role = e.data.get("new_role").unwrap_or(&e.data["role"]);
+            let role = serde_json::from_value(role.clone()).unwrap_or(Role::View);
             out.push((e.seq, at_since, role));
         }
         Ok(out)
@@ -1119,6 +1136,7 @@ pub async fn list_changes_filtered(
                 continue;
             }
         }
+        add_addresses(journal, ctx, &memo.emails, &mut items).await?;
         return Ok(ChangesPage {
             items,
             resync,

@@ -1028,6 +1028,7 @@ impl IssueStore for PgIssueStore {
              join nodes n on n.tenant_id = i.tenant_id and n.id = i.node_id \
              where i.source = 'report' and i.app_node_id is not null \
              and (n.trashed_at is null or n.trash_root = n.id) and n.created_at < $1 \
+             and n.created_at > $3 \
              and n.created_kind = 'app' and n.created_by = i.app_node_id \
              and n.updated_kind = 'app' and n.updated_by = i.app_node_id \
              and not exists (select 1 from issue_reports r \
@@ -1040,6 +1041,8 @@ impl IssueStore for PgIssueStore {
         )
         .bind(before)
         .bind(limit)
+        // Older: the journal no longer proves that nobody touched the issue (card ERASE-1).
+        .bind(before - crate::retention::JOURNAL_PROOF)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2397,6 +2400,21 @@ mod tests {
             store.unfinished_reports(before, 10).await.unwrap(),
             vec![(tenant, issues[1], app)]
         );
+        // An issue as old as the journal's retention is none: the entry of a person who touched
+        // it can be gone (card ERASE-1).
+        for (age, found) in [("80 days", 1), ("90 days", 0), ("1 hour", 1)] {
+            system_exec(
+                &pool,
+                &format!(
+                    "update nodes set created_at = now() - interval '{age}' \
+                     where tenant_id = $1 and id = $2"
+                ),
+                &[tenant.0, issues[1].0],
+            )
+            .await;
+            let got = store.unfinished_reports(before, 10).await.unwrap();
+            assert_eq!(got.len(), found, "{age}");
+        }
         // The app's own trash (a discard that stopped before its purge) is still one; a node
         // in the trash under another root (a purged tombstone, a folder's trash) is not.
         system_exec(

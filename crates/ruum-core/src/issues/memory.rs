@@ -595,6 +595,7 @@ impl IssueStore for MemoryIssueStore {
                 // the app's own trash: `updated_by`); the discard goes on with the purge.
                 (node.tenant_id == t
                     && node.created_at < before
+                    && node.created_at > before - crate::retention::JOURNAL_PROOF
                     && node.created_by == app_actor
                     && node.updated_by == app_actor
                     && !touched)

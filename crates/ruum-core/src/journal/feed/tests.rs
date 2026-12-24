@@ -363,6 +363,12 @@ fn purged() -> Value {
     json!({ "name": "f", "subtree_count": 1, "reason": "by_request" })
 }
 
+/// The data of `grant.updated` for the grant of `added` (the schema has no `role` there).
+fn updated(added: Value, role: &str) -> Value {
+    json!({ "grant_id": added["grant_id"], "grantee": added["grantee"],
+            "old_role": added["role"], "new_role": role })
+}
+
 fn grant(grantee: Value) -> Value {
     json!({ "grant_id": Uuid::now_v7(), "grantee": grantee, "role": "view" })
 }
@@ -724,7 +730,7 @@ async fn an_agent_gets_no_grant_entries_outside_its_scope() {
     w.add(
         Some(w.secret),
         EventType::GrantUpdated,
-        json!({ "grant_id": g, "grantee": me, "role": "edit", "old_role": "view" }),
+        json!({ "grant_id": g, "grantee": me, "new_role": "edit", "old_role": "view" }),
     );
     w.add(
         Some(w.secret),
@@ -1114,7 +1120,7 @@ async fn a_manage_grant_counts_with_the_tree_of_its_time() {
         w.add(
             Some(w.root),
             EventType::GrantUpdated,
-            json!({ "grant_id": gid, "grantee": me, "role": "view", "old_role": "manage" }),
+            json!({ "grant_id": gid, "grantee": me, "new_role": "view", "old_role": "manage" }),
         );
         if !move_first {
             w.add(Some(b), EventType::NodeMoved, moved);
@@ -1219,4 +1225,133 @@ async fn a_move_out_of_a_gone_folder_shows_its_id_and_never_its_name() {
     assert_eq!(page.items[1].data["old_parent_id"], json!(x));
     let text = serde_json::to_string(&page).unwrap();
     assert!(!text.contains("Hidden plans"), "{text}");
+}
+
+/// An entry that a release before card ERASE-1 wrote holds the address itself. It is in the journal
+/// for up to 90 days more, and goes out without the address as before.
+#[tokio::test]
+async fn an_older_entry_with_an_address_goes_out_without_it() {
+    struct Emails(bool);
+    #[async_trait]
+    impl FeedAccess for Emails {
+        async fn can_view(&self, _: NodeId) -> Result<bool> {
+            Ok(true)
+        }
+        async fn may_see_emails(&self, _: NodeId) -> Result<bool> {
+            Ok(self.0)
+        }
+        async fn ancestors(&self, _: NodeId) -> Result<Option<Vec<NodeId>>> {
+            Ok(None)
+        }
+        async fn is_member(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn member_since(&self) -> Result<Option<OffsetDateTime>> {
+            Ok(None)
+        }
+        async fn manager_since(&self) -> Result<Option<OffsetDateTime>> {
+            Ok(None)
+        }
+    }
+    let entry = JournalEntry {
+        tenant_id: TenantId::new(),
+        seq: 1,
+        node_id: Some(NodeId::new()),
+        revision: Some(1),
+        event: EventType::GrantAdded,
+        actor: Actor::user(UserId::new()),
+        at: crate::now(),
+        data: json!({ "grant_id": Uuid::now_v7(), "role": "view",
+            "grantee": { "type": "email", "email": "guest@example.test" } }),
+    };
+    for allowed in [false, true] {
+        let shown = shown_entry(&Emails(allowed), &mut HashMap::new(), entry.clone())
+            .await
+            .unwrap();
+        assert_eq!(shown.data["grantee"].get("email").is_some(), allowed);
+    }
+}
+
+/// Kimi's independent review of ERASE-1: a guest who saw a node before its trash gets the entry of
+/// the purge, also when the retention deleted the entries before it and a sign-in changed the
+/// guest's grant while the node was in the trash.
+#[tokio::test]
+async fn a_purge_reaches_who_had_access_before_the_trash_after_the_retention() {
+    for on_folder in [false, true] {
+        for changed in [
+            None,
+            Some(EventType::GrantUpdated),
+            Some(EventType::GrantRemoved),
+        ] {
+            // A change on the folder above, during the trash of the node, is the stated limit.
+            if on_folder && changed.is_some() {
+                continue;
+            }
+            let fake = Fake::default();
+            let w = world(&fake);
+            let (folder, node) = (NodeId::new(), NodeId::new());
+            w.created(folder, w.secret);
+            w.created(node, folder);
+            let g = grant(json!({ "type": "user", "id": w.user }));
+            let on = if on_folder { folder } else { node };
+            w.add(Some(on), EventType::GrantAdded, g.clone());
+            let theirs = NodeId::new();
+            w.created(theirs, w.secret);
+            w.add(Some(theirs), EventType::NodeTrashed, trashed(w.secret));
+            let mut cut = w.add(Some(node), EventType::NodeTrashed, trashed(folder));
+            if let Some(event) = changed {
+                let mut data = g;
+                if event == EventType::GrantUpdated {
+                    data = updated(data, "edit");
+                }
+                cut = w.add(Some(node), event, data);
+            }
+            // Access that begins after the trash still shows nothing.
+            let late = grant(json!({ "type": "user", "id": w.user }));
+            cut = cut.max(w.add(Some(theirs), EventType::GrantAdded, late));
+            w.add(Some(theirs), EventType::NodePurged, purged());
+            let purge = w.add(Some(node), EventType::NodePurged, purged());
+            let query = ChangesQuery {
+                after: Some(cut),
+                ..Default::default()
+            };
+            assert_eq!(seqs(&w.feed(&fake, query.clone()).await), [purge]);
+            w.journal.prune_before(w.ctx.tenant, cut + 1);
+            assert_eq!(
+                seqs(&w.feed(&fake, query).await),
+                [purge],
+                "{on_folder} {changed:?}"
+            );
+        }
+    }
+}
+
+/// Kimi's re-check of ERASE-1: a grant that begins after the trash and becomes `manage` later lets
+/// the guest restore the node, so the guest gets the purge, before and after the retention.
+#[tokio::test]
+async fn a_grant_raised_to_manage_in_the_trash_shows_the_purge() {
+    for (role, sent) in [("edit", false), ("manage", true)] {
+        let fake = Fake::default();
+        let w = world(&fake);
+        let node = NodeId::new();
+        w.created(node, w.secret);
+        w.add(Some(node), EventType::NodeTrashed, trashed(w.secret));
+        let g = grant(json!({ "type": "user", "id": w.user }));
+        w.add(Some(node), EventType::GrantAdded, g.clone());
+        w.add(
+            Some(node),
+            EventType::GrantUpdated,
+            updated(g.clone(), role),
+        );
+        let cut = w.add(Some(node), EventType::GrantRemoved, g);
+        let purge = w.add(Some(node), EventType::NodePurged, purged());
+        let want = if sent { vec![purge] } else { vec![] };
+        let query = ChangesQuery {
+            after: Some(cut),
+            ..Default::default()
+        };
+        assert_eq!(seqs(&w.feed(&fake, query.clone()).await), want, "{role}");
+        w.journal.prune_before(w.ctx.tenant, cut + 1);
+        assert_eq!(seqs(&w.feed(&fake, query).await), want, "{role}");
+    }
 }

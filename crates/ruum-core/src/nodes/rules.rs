@@ -96,6 +96,8 @@ pub fn check_discard(node: &Node, ctx: &Context, has_children: bool) -> Result<(
         || node.created_by != ctx.actor
         || node.updated_by != ctx.actor
         || has_children
+        // Older: the journal no longer proves that nobody else touched it (card ERASE-1).
+        || node.created_at < crate::now() - crate::retention::JOURNAL_PROOF
     {
         return Err(not_discardable());
     }
@@ -671,6 +673,44 @@ mod tests {
             pick_name("other", NodeKind::File, OnConflict::Fail, &taken).unwrap(),
             "other"
         );
+    }
+
+    /// Card ERASE-1: a service removes its unfinished node only while the journal still holds
+    /// every entry of it.
+    #[test]
+    fn a_node_as_old_as_the_journal_is_not_discarded() {
+        let ctx = Context {
+            tenant: crate::ids::TenantId::new(),
+            actor: crate::actor::Actor::user(UserId::new()),
+            scope: None,
+            idempotency_key: None,
+        };
+        let made = |days: i64| Node {
+            id: NodeId::new(),
+            tenant_id: ctx.tenant,
+            parent_id: Some(NodeId::new()),
+            name: "Unfinished".into(),
+            kind: NodeKind::Typed,
+            node_type: Some("issue".into()),
+            link_kind: None,
+            link_target: None,
+            head_version: None,
+            owner_id: UserId::new(),
+            size_bytes: 0,
+            revision: 1,
+            trashed_at: None,
+            created_at: crate::now() - time::Duration::days(days),
+            updated_at: crate::now(),
+            created_by: ctx.actor,
+            updated_by: ctx.actor,
+            my_role: None,
+            my_can_share: None,
+            editors_can_share: None,
+            editors_can_share_effective: None,
+        };
+        assert!(check_discard(&made(0), &ctx, false).is_ok());
+        assert!(check_discard(&made(88), &ctx, false).is_ok());
+        assert!(check_discard(&made(90), &ctx, false).is_err());
     }
 
     #[test]

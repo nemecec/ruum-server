@@ -92,6 +92,10 @@ pub struct Config {
     /// (card ADMIN-1), `<issuer>#<subject>` entries separated by commas or spaces. Empty: none.
     /// A value that does not parse stops the server at start.
     pub platform_admins: ruum_core::admin::PlatformAdmins,
+    /// `RUUM_RETENTION` (card ERASE-1): `on` deletes old records (audit, journal, query log);
+    /// unset or `dry-run` counts them and writes the counts to the log. Another value stops the
+    /// server at start.
+    pub retention: ruum_core::retention::Mode,
     /// The telemetry role (card O-1b): `RUUM_TELEMETRY` and the `RUUM_TELEMETRY_*` settings.
     pub telemetry: crate::telemetry::TelemetrySettings,
     /// `RUUM_TRASH_PURGE` (card FILES-SAFE): `off` (default), `count` or `on`: the purge of trash
@@ -170,6 +174,7 @@ impl Config {
                 var("RUUM_PLATFORM_ADMINS").as_deref(),
             )
             .map_err(anyhow::Error::msg)?,
+            retention: ruum_core::retention::Mode::from_setting(var("RUUM_RETENTION").as_deref())?,
             telemetry: telemetry_settings()?,
             trash_purge: ruum_core::nodes::trash_sweep::TrashPurge::parse(
                 var("RUUM_TRASH_PURGE").as_deref(),
