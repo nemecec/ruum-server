@@ -1813,7 +1813,8 @@ export interface paths {
          * Compare two versions
          * @description Needs `view`. Runs the best matching diff plugin (or `plugin`) and returns the one change
          *     model of design section 5.4. The fallback chain ends with the binary plugin, so a diff
-         *     always has a result. Results are cached by `(plugin, hash of from, hash of to)`.
+         *     always has a result. Results are cached by `(plugin, hash of from, hash of to)`
+         *     in each workspace. A file that changes again and again while it is compared gives `409`.
          *     Each plugin has a limit of size: over it, the next plugin of the chain runs. The text, JSON
          *     and XML plugins also have a limit of time: after it, the result has what was found. An image
          *     with too many pixels gets no pixel diff. All set `truncated`. With `plugin`, versions
@@ -10540,6 +10541,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
         };
     };
@@ -10573,6 +10575,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     listTags: {

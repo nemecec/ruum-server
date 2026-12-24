@@ -2739,7 +2739,8 @@ paths:
       description: |
         Needs `view`. Runs the best matching diff plugin (or `plugin`) and returns the one change
         model of design section 5.4. The fallback chain ends with the binary plugin, so a diff
-        always has a result. Results are cached by `(plugin, hash of from, hash of to)`.
+        always has a result. Results are cached by `(plugin, hash of from, hash of to)`
+        in each workspace. A file that changes again and again while it is compared gives `409`.
         Each plugin has a limit of size: over it, the next plugin of the chain runs. The text, JSON
         and XML plugins also have a limit of time: after it, the result has what was found. An image
         with too many pixels gets no pixel diff. All set `truncated`. With `plugin`, versions
@@ -2771,6 +2772,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/ValidationFailed'
 
@@ -2800,6 +2803,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   # ---------------------------------------------------------------- tags
   /v1/tags:
