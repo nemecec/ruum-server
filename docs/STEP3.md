@@ -1929,8 +1929,8 @@ the owner does nothing. `crates/ruum-core/src/apps/image_heal.rs` is the full de
   The task may run 10 more minutes; after that it is stopped and the key stays taken. A caller
   has at most 32 such tasks and a server 256; a write over that stops when its client goes away,
   and its key stays taken (all provisional). At shutdown the server waits for these tasks within its grace time.
-- **When a key is given up.** After a panic, a server error or an answer marked as "nothing
-  written". Not when the write is known to be committed (`idempotency::write_committed`): then a
+- **When a key is given up.** After a panic, a server error, a `429`, a refusal with `Retry-After` (a
+  busy tree; the integration of run 46) or an answer marked as "nothing written". Not when the write is known to be committed (`idempotency::write_committed`): then a
   retry gets `409 conflict`. `queryDatabase` says so, because its query log comes after
   the commit in the tenant's database. The operations that are one write of a store say so with
   `idempotency::single_write` (items, content, sharing, spaces, new databases and issues): their
@@ -3661,6 +3661,27 @@ Milestones after run 45: M1 and M2 are done. **M3**: an app in a sandbox can che
 sign-in needed (P-97); the benchmark is open (M-2b, P-173). **M4 "reports and more"**: reports 8 of 8 built and without a
 cookie; the widget waits for the rest of T-235, for T-492 and for the person (P-202 to P-204, P-237). Scheduled
 jobs (R-5) go on with the next release. R-6 and R-4 are not built.
+
+Choices of run 46 (APP-ENV, SBX-3, IDEMP-1, FILES-SAFE, ERASE-1, DB-RENEW with LR-2, DATA-STG; provisional, `docs/digests/2026-12-30-run46.md`):
+
+- **Migrations 0076 to 0083** (the numbers on the branches were 0072 to 0077). **0076** (a trigger on `idempotency_keys`) and **0077** (one new table
+  and two triggers): IDEMP-1. **0078** (drops the foreign key from an agent's scope to `nodes`; short tries, about 7 minutes at most): FILES-SAFE. **0079** (what the
+  feed keeps of a shorter journal), **0080**, **0081** and **0083** (one index each, built `CONCURRENTLY`) and **0082** (drops the foreign key from a hook
+  delivery to its journal entry; gives up after 5 s for each table): ERASE-1. The release before (run 45) works with all of them.
+- **APP-ENV**: every sandbox gets `RUUM_ISSUER`, `RUUM_AUDIENCE` and `RUUM_ENV` at its next start (`contracts/apps/runtime.openapi.yaml`).
+- **SBX-3**: see "How an app runs" (P-266). In the network probe an open path of a pod **without** the wait, in its first moment, is a warning; the strict
+  proof is the row of the supervisor's own wait.
+- **IDEMP-1**: see "Idempotency keys and refresh tokens" (P-267).
+- **FILES-SAFE**: limits of diffs, and the final deletion of expired trash, which stays off (`RUUM_TRASH_PURGE`; P-268, T-530).
+- **ERASE-1**: decision 0011-1 as a dry run that counts (P-269, O-99); `deploy/staging/README.md` "Old records".
+- **DB-RENEW and LR-2**: see "The database password of an instance" and "Open connections keep an app awake" (DBR-1, LR2-1).
+- **DATA-STG**: the data cluster is off on staging (`DATA_CLUSTER=off`), in this release and the next one (DS-1 to DS-11).
+- **The integration** (P-270): the comment of an app role has one form for DB-RENEW and DATA-STG (`ruum: app of <tag>`, then ` second`, ` for <holder> <issued>` and
+  `, dropped with <database>` when they apply), and the pooler's login reads it; a busy tree is no "done already" for the clean-up of expired trash.
+- **Not taken**: PUBLISH-2 and MAIL-1 (run 43; see the digest).
+
+Milestones after run 46: unchanged from run 45. M1 and M2 are done. **M3**: an app with sign-in needs no setting of its own any more; the benchmark is open
+(M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are not built.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

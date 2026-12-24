@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 
 /// The key of Ruum's advisory lock for migrations ("ruum-mig" in ASCII).
 pub const LOCK_KEY: i64 = 0x7275_756d_2d6d_6967;
-/// How long a migration step waits for another one that holds the lock.
-pub const LOCK_WAIT: Duration = Duration::from_secs(600);
+/// How long a migration step waits for another one that holds the lock. The Job in a cluster ends
+/// after 900 s, and this wait, the longest wait inside a migration (0078: 7 minutes) and the work
+/// itself must fit (`the_waits_fit_the_deadline_of_the_job`).
+pub const LOCK_WAIT: Duration = Duration::from_secs(120);
 /// How often a waiting step asks for the lock again.
 const LOCK_POLL: Duration = Duration::from_millis(500);
 
@@ -262,6 +264,27 @@ mod tests {
         }
         std::fs::write(dir.path().join("9999_next_release.sql"), extra_sql).unwrap();
         dir
+    }
+
+    /// Kimi's review of run 46's integration: the wait for another step, the longest wait inside a
+    /// migration and five minutes for the work itself fit into the deadline of the Job. A Job that is
+    /// killed while it builds an index leaves an invalid one.
+    #[test]
+    fn the_waits_fit_the_deadline_of_the_job() {
+        const JOB: &str =
+            include_str!("../../../deploy/staging/charts/ruum/templates/migrate-job.yaml");
+        const SCOPE: &str = include_str!("../../../migrations/0078_agents_scope_subtree_fk.sql");
+        let deadline: u64 = JOB
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("activeDeadlineSeconds: "))
+            .and_then(|v| v.parse().ok())
+            .expect("the deadline of the Job");
+        // 60 tries: two locks of 2 s each at most, and a pause of 3 s.
+        for part in ["1..60 loop", "'lock_timeout', '2s'", "pg_sleep(3)"] {
+            assert!(SCOPE.contains(part), "{part}");
+        }
+        let waits = LOCK_WAIT.as_secs() + 60 * (2 * 2 + 3);
+        assert!(waits + 300 <= deadline, "{waits} s of waits, {deadline} s");
     }
 
     #[sqlx::test(migrations = false)]

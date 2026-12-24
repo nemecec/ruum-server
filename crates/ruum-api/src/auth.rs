@@ -847,7 +847,11 @@ async fn run_claimed(
     let nothing_written = rparts.extensions.get::<NothingWritten>().is_some();
     // `nothing_written` also marks each refusal of `queryDatabase`; a known commit wins over it.
     let failed_late = commit.is_set() && !rparts.status.is_success();
-    if rparts.status.is_server_error() || nothing_written || failed_late {
+    // "Try again later" (a busy tree, a limit) is no answer to keep: the client comes back with the
+    // same key, and its retry must run (backlog T-421).
+    let try_again = rparts.status == axum::http::StatusCode::TOO_MANY_REQUESTS
+        || (rparts.status.is_client_error() && rparts.headers.contains_key(header::RETRY_AFTER));
+    if rparts.status.is_server_error() || nothing_written || failed_late || try_again {
         end_failed(&*store, &key, commit.is_set(), rparts.status.as_u16()).await;
     } else {
         let stored = StoredResponse {
@@ -1142,6 +1146,64 @@ mod tests {
         assert_eq!(third.status.as_u16(), 200);
         assert!(third.headers.get("idempotent-replayed").is_none());
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// A refusal with a time to wait (a busy tree, a limit) gives the key up: the retry runs. When
+    /// the write is known to be committed, the key stays taken.
+    #[tokio::test]
+    async fn an_answer_to_try_again_gives_the_key_up() {
+        use crate::routes::auth::tests::{app, call, sign_in};
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (full, oidc, state) = app();
+        let (session, csrf) = sign_in(&full, &oidc, "busy@example.test").await;
+        let cookies = format!("ruum_session={session}; ruum_csrf={csrf}");
+        for (name, status, wait, commits, want) in [
+            ("busy", StatusCode::CONFLICT, true, false, 200),
+            ("limit", StatusCode::TOO_MANY_REQUESTS, false, false, 200),
+            ("refused", StatusCode::CONFLICT, false, false, 409),
+            ("committed", StatusCode::CONFLICT, true, true, 409),
+        ] {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let handler = {
+                let runs = runs.clone();
+                move || async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return "done".into_response();
+                    }
+                    if commits {
+                        ruum_core::identity::idempotency::write_committed();
+                    }
+                    let mut res = status.into_response();
+                    if wait {
+                        res.headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+                    }
+                    res
+                }
+            };
+            let things: axum::Router = axum::Router::new()
+                .route("/v1/things", axum::routing::post(handler))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    idempotency,
+                ))
+                .with_state(state.clone());
+            let key = format!("try-again-{name}");
+            let headers = [
+                ("cookie", cookies.as_str()),
+                ("ruum-csrf", csrf.as_str()),
+                ("idempotency-key", key.as_str()),
+            ];
+            let first = call(&things, Method::POST, "/v1/things", &headers, None).await;
+            assert_eq!(first.status, status, "{name}");
+            let retry = call(&things, Method::POST, "/v1/things", &headers, None).await;
+            assert_eq!(retry.status.as_u16(), want, "{name}: {}", retry.body);
+            let ran = if want == 200 { 2 } else { 1 };
+            assert_eq!(runs.load(Ordering::SeqCst), ran, "{name}");
+        }
     }
 
     /// A server error and a panic after a known commit keep the key: the retry gets `409` and
