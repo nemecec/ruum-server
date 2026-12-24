@@ -7189,6 +7189,17 @@ export interface components {
                     from: components["schemas"]["Uuid"];
                     to: components["schemas"]["Uuid"];
                 } | null;
+                /** @description Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it. */
+                egress?: {
+                    from: components["schemas"]["AppEgressReach"] | null;
+                    to: components["schemas"]["AppEgressReach"];
+                } | null;
+                /** @description The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change. */
+                jobs_changed?: {
+                    job: string;
+                    from: components["schemas"]["AppJobTerms"] | null;
+                    to: components["schemas"]["AppJobTerms"] | null;
+                }[];
                 secrets_missing: components["schemas"]["AppSecretName"][];
                 migrations: components["schemas"]["AppMigrationRun"][];
                 /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
@@ -7217,6 +7228,21 @@ export interface components {
             review_url: string;
             expires_at: components["schemas"]["Timestamp"];
             created_at: components["schemas"]["Timestamp"];
+        };
+        /** @description The internet addresses that the server of an app may reach (`egress.allow` of app.yaml). */
+        AppEgressReach: {
+            /** @description Every address; app.yaml has no `egress.allow`. */
+            any: boolean;
+            /** @description The hosts of `egress.allow`, sorted. With `any` false and no host the server reaches no address. */
+            hosts: string[];
+        };
+        /** @description What a scheduled job of app.yaml does. */
+        AppJobTerms: {
+            /** @description A cron expression, in UTC. */
+            schedule: string;
+            path: string;
+            /** @description The time limit of one run, also when app.yaml names none. */
+            timeout_seconds: number;
         };
         FlagChange: {
             from: boolean;

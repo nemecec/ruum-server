@@ -572,6 +572,7 @@ fn insert_approval_in(st: &mut Inner, ctx: &Context, a: NewApproval) -> Result<A
         used_at: None,
         telemetry_fields: Value::Array(Vec::new()),
         classes: Value::Array(Vec::new()),
+        trash_seq: 0,
         created_at: crate::now(),
     };
     st.approvals.insert((tenant, row.id), row.clone());

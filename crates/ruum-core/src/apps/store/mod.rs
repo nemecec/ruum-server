@@ -643,6 +643,11 @@ pub struct ApprovalRow {
     /// The column classes the decider confirmed (`DecideAppApprovalRequest.classes`), stored
     /// for the migrations of the publish (card W-3a-m).
     pub classes: Value,
+    /// The last trash of the app when the person decided (its journal entry, 0: none;
+    /// [`crate::providers::store::TypedNodeStore::last_trash`]). A later one ends the approval (card
+    /// PUBLISH-2). A decision that a server of the release before wrote has none and reads as 0: it
+    /// ends for an app that ever was in the trash, and the agent asks again.
+    pub trash_seq: i64,
     pub created_at: OffsetDateTime,
 }
 
@@ -666,6 +671,8 @@ pub struct ApprovalDecision {
     pub telemetry_fields: Value,
     /// Stored on the row (approve only).
     pub classes: Value,
+    /// See [`ApprovalRow::trash_seq`]. Read before the decision reads anything of the app.
+    pub trash_seq: i64,
     /// The `data` of `app.approval_decided`.
     pub event: Value,
 }

@@ -502,26 +502,6 @@ impl TypedNodeStore for PgTypedNodeStore {
         Ok(found)
     }
 
-    async fn trashed_since(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        since: OffsetDateTime,
-    ) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let found: bool = sqlx::query_scalar(
-            "select exists (select 1 from provider_deliveries where tenant_id = $1 \
-             and hook = 'trashed' and node_id = $2 and created_at > $3)",
-        )
-        .bind(tenant)
-        .bind(node)
-        .bind(since)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(found)
-    }
-
     async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let seq: i64 = sqlx::query_scalar(

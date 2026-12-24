@@ -845,7 +845,7 @@
       "maxLength": 90
     },
     "apps.changes.egress.any": {
-      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml no longer limits which internet addresses the app's server can reach.",
+      "description": "App page: publish or Go back dialog and an agent's publish request, the change summary (\"What changes\", components.md 4.31). app.yaml does not limit which internet addresses the app's server can reach. Shown at a first publish too, not only when a limit goes away.",
       "tone": "calm",
       "maxLength": 60
     },

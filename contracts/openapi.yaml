@@ -11305,6 +11305,36 @@ components:
                     to:
                       $ref: '#/components/schemas/Uuid'
                 - type: 'null'
+            egress:
+              description: Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it.
+              oneOf:
+                - type: object
+                  required: [from, to]
+                  properties:
+                    from:
+                      oneOf:
+                        - $ref: '#/components/schemas/AppEgressReach'
+                        - type: 'null'
+                    to:
+                      $ref: '#/components/schemas/AppEgressReach'
+                - type: 'null'
+            jobs_changed:
+              type: array
+              description: The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change.
+              items:
+                type: object
+                required: [job, from, to]
+                properties:
+                  job:
+                    type: string
+                  from:
+                    oneOf:
+                      - $ref: '#/components/schemas/AppJobTerms'
+                      - type: 'null'
+                  to:
+                    oneOf:
+                      - $ref: '#/components/schemas/AppJobTerms'
+                      - type: 'null'
             secrets_missing:
               type: array
               items:
@@ -11364,6 +11394,32 @@ components:
           $ref: '#/components/schemas/Timestamp'
         created_at:
           $ref: '#/components/schemas/Timestamp'
+    AppEgressReach:
+      type: object
+      description: The internet addresses that the server of an app may reach (`egress.allow` of app.yaml).
+      required: [any, hosts]
+      properties:
+        any:
+          type: boolean
+          description: Every address; app.yaml has no `egress.allow`.
+        hosts:
+          type: array
+          description: The hosts of `egress.allow`, sorted. With `any` false and no host the server reaches no address.
+          items:
+            type: string
+    AppJobTerms:
+      type: object
+      description: What a scheduled job of app.yaml does.
+      required: [schedule, path, timeout_seconds]
+      properties:
+        schedule:
+          type: string
+          description: A cron expression, in UTC.
+        path:
+          type: string
+        timeout_seconds:
+          type: integer
+          description: The time limit of one run, also when app.yaml names none.
     FlagChange:
       type: object
       required: [from, to]

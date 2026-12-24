@@ -1763,6 +1763,7 @@ fn decision(approve: bool) -> ApprovalDecision {
         telemetry_fields: serde_json::json!([]),
         classes: serde_json::json!([{ "database_id": Uuid::nil(), "schema": "main",
             "table": "plants", "column": "owner_email", "class": "secret" }]),
+        trash_seq: 7,
         event: serde_json::json!({ "decision": if approve { "approve" } else { "deny" } }),
     }
 }
@@ -1871,6 +1872,7 @@ pub(crate) async fn approvals_follow_their_rules(h: &dyn Harness) {
     assert_eq!(w.value.decided_by, Some(ua.0));
     assert_eq!(w.value.comment.as_deref(), Some("fine"));
     assert_eq!(w.value.classes, decision(true).classes);
+    assert_eq!((r1.trash_seq, w.value.trash_seq), (0, 7));
     let decided_at = w.value.decided_at.unwrap();
     assert_eq!(w.value.expires_at, decided_at + time::Duration::minutes(15));
     assert_eq!(w.change.actor, c.actor);

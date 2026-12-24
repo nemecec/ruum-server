@@ -667,6 +667,10 @@ pub struct AppService {
     /// Stops the next stage `bindings` before it writes anything (card PUBLISH-2).
     #[cfg(test)]
     pub(crate) pause_bindings_stage: std::sync::Mutex<Option<Arc<bindings::database::Pause>>>,
+    /// Stops the next deploy, publish, restore of a version or decision after its first read of the app (card
+    /// PUBLISH-2).
+    #[cfg(test)]
+    pub(crate) pause_after_entry: std::sync::Mutex<Option<Arc<bindings::database::Pause>>>,
 }
 
 /// Share-link bearers call no app operation (`403 user_required`).
@@ -783,6 +787,8 @@ impl AppService {
             lease_times_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             pause_bindings_stage: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            pause_after_entry: std::sync::Mutex::new(None),
         }
     }
 

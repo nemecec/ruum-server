@@ -352,18 +352,9 @@ pub trait TypedNodeStore: Send + Sync {
     /// copy, and its content comes with that hook, never with `createTypedNode` (card P-3).
     async fn is_copy_target(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 
-    /// True when `node` went to the trash after `since` (also with a folder above it), whether it
-    /// was restored or not. The `trashed` delivery is written with the trash itself, by every
-    /// release of the platform (card PUBLISH-2).
-    async fn trashed_since(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        since: OffsetDateTime,
-    ) -> Result<bool>;
-
-    /// The journal entry of the last trash of `node` (as [`Self::trashed_since`]), 0 when it never
-    /// was there. A caller that reads it again and finds a greater one knows that the node went
+    /// The journal entry of the last trash of `node` (also with a folder above it), 0 when it never
+    /// was there. The `trashed` delivery is written with the trash itself, by every release of the
+    /// platform (card PUBLISH-2). A caller that reads it again and finds a greater one knows that the node went
     /// to the trash in between, whatever the clocks say.
     async fn last_trash(&self, tenant: TenantId, node: NodeId) -> Result<i64>;
 
@@ -780,20 +771,6 @@ impl TypedNodeStore for MemoryTypedNodeStore {
     async fn is_copy_target(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
         Ok(self.lock().deliveries.iter().any(|((t, _), d)| {
             *t == tenant && d.hook.hook == HookKind::Copied && d.hook.target_node_id == Some(node)
-        }))
-    }
-
-    async fn trashed_since(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        since: OffsetDateTime,
-    ) -> Result<bool> {
-        Ok(self.lock().deliveries.iter().any(|((t, _), d)| {
-            *t == tenant
-                && d.hook.hook == HookKind::Trashed
-                && d.hook.node_id == Some(node)
-                && d.written_at > since
         }))
     }
 
@@ -2168,18 +2145,13 @@ mod tests {
         assert!(!s.is_copy_target(a, source).await.unwrap());
         assert!(!s.is_copy_target(a, lost).await.unwrap());
         assert!(!s.is_copy_target(b, target).await.unwrap());
-        // A trash after a time (card PUBLISH-2).
+        // The last trash (card PUBLISH-2).
         let hour = time::Duration::hours(1);
         let (before, after) = (crate::now() - hour, crate::now() + hour);
-        assert!(!s.trashed_since(a, source, before).await.unwrap());
         assert_eq!(s.last_trash(a, source).await.unwrap(), 0);
         let (_, first) = h
             .enqueue(delivery(HookKind::Trashed, a, Some(source)))
             .await;
-        assert!(s.trashed_since(a, source, before).await.unwrap());
-        assert!(!s.trashed_since(a, source, after).await.unwrap());
-        assert!(!s.trashed_since(a, target, before).await.unwrap());
-        assert!(!s.trashed_since(b, source, before).await.unwrap());
         let (_, second) = h
             .enqueue(delivery(HookKind::Trashed, a, Some(source)))
             .await;

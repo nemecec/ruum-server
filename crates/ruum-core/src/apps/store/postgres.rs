@@ -554,7 +554,7 @@ fn version_row(tenant: TenantId, node: NodeId, r: &PgRow) -> Result<Version> {
 const APPROVAL_COLUMNS: &str = "tenant_id, id, app_node_id, deployment_id, status::text as status, \
     changes, bound_archive_hash, bound_manifest_hash, bound_bindings, requested_kind, \
     requested_by, requested_obo, decided_by, decided_at, comment, expires_at, used_at, \
-    telemetry_fields, classes, created_at";
+    telemetry_fields, classes, trash_seq, created_at";
 
 fn approval_row(r: &PgRow) -> Result<ApprovalRow> {
     let h32 = |v: Vec<u8>| -> Result<[u8; 32]> {
@@ -587,6 +587,7 @@ fn approval_row(r: &PgRow) -> Result<ApprovalRow> {
         used_at: r.try_get("used_at")?,
         telemetry_fields: r.try_get("telemetry_fields")?,
         classes: r.try_get("classes")?,
+        trash_seq: r.try_get::<Option<i64>, _>("trash_seq")?.unwrap_or(0),
         created_at: r.try_get("created_at")?,
     })
 }
@@ -2867,7 +2868,8 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_approvals set status = $3::text::approval_status, decided_by = $4, \
              decided_at = $5, comment = $6, telemetry_fields = $7, classes = $8, \
-             expires_at = $9 where tenant_id = $1 and id = $2 returning {APPROVAL_COLUMNS}"
+             expires_at = $9, trash_seq = $10 \
+             where tenant_id = $1 and id = $2 returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
         .bind(id)
@@ -2878,6 +2880,7 @@ impl AppStore for PgAppStore {
         .bind(&a.telemetry_fields)
         .bind(&a.classes)
         .bind(a.expires_at)
+        .bind(a.trash_seq)
         .fetch_one(&mut *tx)
         .await?;
         let a = approval_row(&row)?;

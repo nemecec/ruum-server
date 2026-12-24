@@ -383,6 +383,7 @@ fn row(actor: Actor, dep: Uuid, status: &str, decided: Option<OffsetDateTime>) -
         used_at: None,
         telemetry_fields: json!([]),
         classes: json!([]),
+        trash_seq: 0,
         created_at: now,
     }
 }
@@ -639,6 +640,61 @@ async fn an_approval_from_before_a_trash_is_not_used_after_the_restore() {
     assert!(matches!(done, Published::Live(_)));
 }
 
+/// Card PUBLISH-2 (Kimi, third review, 2): the order in the journal decides, not the clocks. A server
+/// whose clock is ahead wrote the decision, or the whole trash passed while the person decided.
+#[tokio::test]
+async fn a_trash_ends_a_decision_whatever_its_time_says() {
+    for clock_ahead in [true, false] {
+        let w = world().await;
+        let app = w.app("Skewed").await;
+        let site = w
+            .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+            .await;
+        let agent = w.agent(w.editor).await;
+        let dep = w.preview(&agent, app, site).await;
+        let id = w.ask(&agent, app, dep).await;
+        let yes = json!({ "decision": "approve" });
+        let trash_and_restore = async || {
+            w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+            w.s.nodes
+                .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+                .await
+                .unwrap();
+        };
+        if clock_ahead {
+            let yes = ApprovalDecision {
+                approve: true,
+                comment: None,
+                telemetry_fields: json!([]),
+                classes: json!([]),
+                trash_seq: 0,
+                event: json!({}),
+            };
+            let ahead = crate::now() + time::Duration::minutes(5);
+            w.s.apps
+                .store()
+                .decide_approval(&w.e(), app, id, yes, ahead)
+                .await
+                .unwrap();
+            trash_and_restore().await;
+        } else {
+            let pause = crate::apps::bindings::database::Pause::arm(&w.s.apps.pause_after_entry);
+            let e = w.e();
+            let (decided, ()) = tokio::join!(w.decide(&e, app, id, yes), async {
+                pause.reached.notified().await;
+                trash_and_restore().await;
+                pause.go.notify_one();
+            });
+            decided.unwrap();
+        }
+        let e = w.publish(&agent, app, dep, Some(id)).await.unwrap_err();
+        assert_eq!(e.http_status(), 409, "{e:?}");
+        assert!(e.to_string().contains("in the trash"), "{e:?}");
+        assert_eq!(w.live(app).await, None, "clock ahead: {clock_ahead}");
+        assert_eq!(w.row(app, id).await.status, "approved", "not spent");
+    }
+}
+
 /// Two publishes at the same time with one approval.
 #[tokio::test]
 async fn two_publishes_with_one_approval_make_one_release() {
@@ -809,6 +865,7 @@ async fn every_stale_approval_is_refused_and_nothing_goes_live() {
                 comment: None,
                 telemetry_fields: json!([]),
                 classes: json!([]),
+                trash_seq: 0,
                 event: json!({}),
             },
             crate::now() - time::Duration::minutes(16),
@@ -1860,7 +1917,7 @@ async fn the_release_grants_only_the_approved_binding_plan() {
             id: Uuid::nil(),
             bound_bindings: bound,
             migrations: None,
-            decided_at: None,
+            trash_seq: 0,
         }
     }
     // The approved plan passes.
@@ -2043,6 +2100,61 @@ fn powers_and_the_runtime_are_compared() {
     let new = json!({ "roles_added": [], "roles_changed": [], "runtime": null, "source": null });
     assert!(!same_changes(&old, &new));
     assert!(same_changes(&new, &new));
+}
+
+/// Where the server may connect: no list is every address, an empty list is none, and a site
+/// without a server says nothing.
+#[test]
+fn addresses_are_compared() {
+    let server = |egress: Value| json!({ "runtime": "node22", "egress": egress });
+    let any = json!({ "any": true, "hosts": [] });
+    let none = json!({ "any": false, "hosts": [] });
+    let two = json!({ "any": false, "hosts": ["a.example", "b.example"] });
+    let list = server(json!({ "allow": ["b.example", "a.example", "b.example"] }));
+    let site = json!({ "runtime": "static" });
+    let free = json!({ "runtime": "node22" });
+    let changed = |new: &Value, live: Option<&Value>| egress_changed(new, live);
+    assert_eq!(changed(&free, None), json!({ "from": null, "to": any }));
+    assert_eq!(
+        changed(&free, Some(&site)),
+        json!({ "from": null, "to": any })
+    );
+    assert_eq!(
+        changed(&free, Some(&list)),
+        json!({ "from": two, "to": any })
+    );
+    assert_eq!(
+        changed(&server(json!({ "allow": [] })), Some(&list)),
+        json!({ "from": two, "to": none })
+    );
+    let sorted = server(json!({ "allow": ["a.example", "b.example"] }));
+    assert_eq!(changed(&sorted, Some(&list)), Value::Null);
+    assert_eq!(changed(&server(json!({})), Some(&free)), Value::Null);
+    assert_eq!(changed(&site, Some(&list)), Value::Null);
+    let (a, b) = (
+        json!({ "egress": null }),
+        json!({ "egress": { "to": any } }),
+    );
+    assert!(!same_changes(&a, &b));
+}
+
+/// A job counts as changed by its schedule, path or time limit; without one the limit is that of a run.
+#[test]
+fn jobs_are_compared() {
+    let job = |path: &str| json!({ "schedule": "0 3 * * *", "path": path });
+    let terms = |path: &str, limit: u32| json!({ "schedule": "0 3 * * *", "path": path, "timeout_seconds": limit });
+    let live = json!({ "jobs": { "gone": job("/g"), "kept": job("/k"), "slow": job("/s") } });
+    let next =
+        json!({ "jobs": { "new": job("/n"), "kept": terms("/k", 60), "slow": terms("/s", 900) } });
+    assert_eq!(
+        json!(jobs_changed(&next, Some(&live))),
+        json!([
+            { "job": "gone", "from": terms("/g", 60), "to": null },
+            { "job": "new", "from": null, "to": terms("/n", 60) },
+            { "job": "slow", "from": terms("/s", 60), "to": terms("/s", 900) },
+        ])
+    );
+    assert_eq!(jobs_changed(&next, None).len(), 3);
 }
 
 /// Blocks the live change until it is opened.

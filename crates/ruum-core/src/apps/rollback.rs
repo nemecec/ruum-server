@@ -687,6 +687,8 @@ struct Release {
     trigger: RollbackTrigger,
     plan: IssuePlan,
     details: RollbackDetails,
+    /// The last trash of the app before this evaluation read it (card PUBLISH-2).
+    seen: i64,
 }
 
 /// Evaluates the signals of one watch and decides: an outcome, or a release that is due.
@@ -700,6 +702,8 @@ async fn decide(
     let store = services.apps.store();
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
 
+    // Before the first read of the app: a trash after this ends the release.
+    let seen = services.typed_nodes.last_trash(tenant, app).await?;
     let Some(app_row) = store.get_app(tenant, app).await? else {
         return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
     };
@@ -869,6 +873,7 @@ async fn decide(
         trigger,
         plan: rolled_back_plan,
         details,
+        seen,
     })))
 }
 
@@ -888,6 +893,7 @@ impl Release {
             trigger,
             plan: rolled_back_plan,
             details,
+            seen,
         } = self;
         let store = services.apps.store();
         let (tenant, app) = (watch.tenant_id, watch.app_node_id);
@@ -905,6 +911,7 @@ impl Release {
                         None,
                         false,
                         Some(details),
+                        seen,
                     )
                     .await
             }

@@ -113,33 +113,34 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 
-  it.each([true, false])('names the internet addresses and the jobs of the version, listed with the app: %s (card PUBLISH-2)', async (listed) => {
-    const s = appState(appIds.app)
-    const preview = s.deployments.find((d) => d.id === appIds.preview)!
-    const asked = {
-      ...preview,
-      id: listed ? preview.id : '0190a000-0000-7000-8000-000000000699',
-      environment: listed ? preview.environment : ('live' as const),
-      state: listed ? preview.state : ('superseded' as const),
-      manifest: { runtime: 'node22', egress: { allow: ['api.example.com'] }, jobs: { nightly: { schedule: '0 3 * * *', path: '/tasks/clean' } } },
+  it('names the internet addresses and the jobs that the request names, also after the decision (card PUBLISH-2)', async () => {
+    const terms = { schedule: '0 3 * * *', path: '/tasks/clean', timeout_seconds: 60 }
+    const changes = {
+      ...addMockAppApproval(appIds.app).changes,
+      egress: { from: null, to: { any: false, hosts: ['api.example.com'] } },
+      jobs_changed: [
+        { job: 'nightly', from: null, to: terms },
+        { job: 'weekly', from: terms, to: null },
+      ],
     }
-    s.deployments = listed ? s.deployments.map((d) => (d === preview ? asked : d)) : [...s.deployments, asked]
-    const approval = addMockAppApproval(appIds.app, { deployment_id: asked.id })
-    renderApp(`${app}/approvals/${approval.id}`)
-    const d = await dialog('Publish request from Claude Code')
-    expect(await within(d).findByText('Can reach only these internet addresses: api.example.com')).toBeInTheDocument()
-    expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
-    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
-    expect(within(d).getByRole('button', { name: 'Approve' })).toBeEnabled()
+    for (const status of ['pending', 'used'] as const) {
+      const approval = addMockAppApproval(appIds.app, { status, changes })
+      const { unmount } = renderApp(`${app}/approvals/${approval.id}`)
+      const d = await dialog('Publish request from Claude Code')
+      expect(within(d).getByText('Can reach only these internet addresses: api.example.com')).toBeInTheDocument()
+      expect(within(d).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
+      expect(within(d).getByText(/weekly/)).toBeInTheDocument()
+      expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+      unmount()
+    }
   })
 
-  it('cannot be approved while the app.yaml of the version is not read, only denied', async () => {
-    const approval = addMockAppApproval(appIds.app, { deployment_id: '0190a000-0000-7000-8000-000000000698' })
+  it.each(['egress', 'jobs_changed'] as const)('does not claim that nothing changes when the request does not name %s', async (key) => {
+    const approval = addMockAppApproval(appIds.app)
+    delete approval.changes[key]
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
-    expect(await within(d).findByRole('alert')).toBeInTheDocument()
-    expect(within(d).getByRole('button', { name: 'Approve' })).toBeDisabled()
-    expect(within(d).getByRole('button', { name: 'Deny' })).toBeEnabled()
+    expect(within(d).getByText(/^This request does not say whether roles/)).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 

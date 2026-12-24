@@ -43,7 +43,8 @@
 //! 1. the deployment can go live (a ready preview, or an older live deployment);
 //! 2. the approval is of this app in the tenant, of exactly this deployment, requested by the
 //!    same agent acting for the same user (provisional W3B-D2: any API key of that agent),
-//!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]);
+//!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]),
+//!    and the app did not go to the trash since the decision ([`ApprovalRow::trash_seq`]);
 //! 3. what the request computes now is what the approval is bound to: the archive hash, the
 //!    manifest hash, the binding targets and `changes` ([`check_bound`]);
 //! 4. the store takes the approval (`used`, with `used_at`) in one statement that checks 2
@@ -172,6 +173,7 @@ pub(crate) fn decided(
     a.decided_by = Some(user.0);
     a.decided_at = Some(at);
     a.comment = d.comment.clone();
+    a.trash_seq = d.trash_seq;
     a
 }
 
@@ -294,6 +296,10 @@ const CHANGE_KEYS: &[&str] = &[
     "roles_changed",
     "runtime",
     "source",
+    // What the server may reach and the scheduled jobs (Kimi, third review, 1): the live version can
+    // lose a job or an address between the decision and the use. As above for an older request.
+    "egress",
+    "jobs_changed",
     "secrets_missing",
     "migrations",
     "planned_columns",
@@ -330,6 +336,66 @@ fn roles_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
                 })
             })
         })
+        .collect()
+}
+
+/// Where the server of a manifest may connect: `{any: true, hosts: []}` without `egress.allow`, else
+/// `any: false` and the hosts, sorted. `null` for a site without a server, or without a version.
+fn egress_of(manifest: Option<&Value>) -> Value {
+    let Some(m) = manifest.filter(|m| super::deployments::node22::is_server(m)) else {
+        return Value::Null;
+    };
+    let allow = m
+        .get("egress")
+        .and_then(|e| e.get("allow"))
+        .and_then(Value::as_array);
+    let hosts: std::collections::BTreeSet<&str> = allow
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    json!({ "any": allow.is_none(), "hosts": hosts })
+}
+
+/// `{from, to}` ([`egress_of`]; `from` is `null` at a first publish and after a site without a
+/// server) when the publish changes where the app's server may connect, else `null`; also for a
+/// version without a server.
+fn egress_changed(new: &Value, live: Option<&Value>) -> Value {
+    let (from, to) = (egress_of(live), egress_of(Some(new)));
+    if to.is_null() || from == to {
+        return Value::Null;
+    }
+    json!({ "from": from, "to": to })
+}
+
+/// The scheduled jobs that the publish adds, changes or ends, by name, before and after (`null`:
+/// not there), with the time limit that a run gets.
+fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let jobs = |m: Option<&Value>| -> BTreeMap<String, Value> {
+        m.and_then(|m| m.get("jobs"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, j)| {
+                let limit = j
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(super::jobs::DEFAULT_TIMEOUT.as_secs());
+                let job = json!({
+                    "schedule": j.get("schedule"),
+                    "path": j.get("path"),
+                    "timeout_seconds": limit,
+                });
+                (name.clone(), job)
+            })
+            .collect()
+    };
+    let (was, now) = (jobs(live), jobs(Some(new)));
+    let names: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    names
+        .into_iter()
+        .filter(|n| was.get(*n) != now.get(*n))
+        .map(|n| json!({ "job": n, "from": was.get(n), "to": now.get(n) }))
         .collect()
 }
 
@@ -724,8 +790,8 @@ pub(crate) struct ApprovedRelease<'a> {
     pub id: Uuid,
     pub bound_bindings: &'a Value,
     pub migrations: Option<&'a ApprovedMigrations>,
-    /// When the person decided: a trash after that ends the approval too (card PUBLISH-2).
-    pub decided_at: Option<time::OffsetDateTime>,
+    /// [`ApprovalRow::trash_seq`]: a later trash ends the approval too (card PUBLISH-2).
+    pub trash_seq: i64,
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -897,6 +963,8 @@ impl AppService {
                 manifest.get("runtime"),
             ),
             "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
+            "egress": egress_changed(&manifest, live_manifest.as_ref()),
+            "jobs_changed": jobs_changed(&manifest, live_manifest.as_ref()),
             "secrets_missing": [],
             "migrations": migrations_json,
             "planned_columns": planned_columns_json,
@@ -915,7 +983,8 @@ impl AppService {
     }
 
     /// The publish of `dep` by the agent of `ctx` with the approval `id` (steps 1 to 5 of the
-    /// module docs). `app` is the app row the publish read first.
+    /// module docs). `app` is the app row the publish read first, `seen` the last trash of the app
+    /// before that ([`Self::go_live`]).
     pub(crate) async fn publish_approved(
         &self,
         ctx: &Context,
@@ -923,6 +992,7 @@ impl AppService {
         dep: &DeploymentRow,
         id: Uuid,
         force: bool,
+        seen: i64,
     ) -> Result<super::store::Released> {
         let kind = release_kind(dep)?;
         let a = self
@@ -933,7 +1003,8 @@ impl AppService {
             .ok_or_else(unusable)?;
         check_use(&a, &ctx.actor, dep.id, crate::now())?;
         // A restore gives no access back, and neither does a decision from before the trash.
-        self.refuse_old_decision(ctx.tenant, app.node_id, a.decided_at)
+        // The journal says what came first, not the clocks of two machines.
+        self.refuse_trashed(ctx.tenant, app.node_id, a.trash_seq)
             .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
@@ -973,10 +1044,11 @@ impl AppService {
                 id: taken.id,
                 bound_bindings: &taken.bound_bindings,
                 migrations: approved_migs.as_ref(),
-                decided_at: taken.decided_at,
+                trash_seq: taken.trash_seq,
             }),
             force,
             None,
+            seen,
         )
         .await
     }
@@ -1097,7 +1169,12 @@ impl AppService {
     ) -> Result<Written<Value>> {
         let user = crate::actor::require_user_actor(ctx)?;
         let d = &self.deps;
+        // Before anything is read: a trash after this ends the decision, also one that commits
+        // while the person decides.
+        let trash_seq = d.typed.last_trash(ctx.tenant, app).await?;
         let node = self.app_node(ctx, app).await?;
+        #[cfg(test)]
+        super::bindings::database::Pause::hold(&self.pause_after_entry).await;
         let a = d
             .store
             .get_approval(ctx.tenant, app, id)
@@ -1235,6 +1312,7 @@ impl AppService {
             comment: req.comment,
             telemetry_fields: json_of(&telemetry)?,
             classes: json_of(&classes)?,
+            trash_seq,
             event,
         };
         let w = d

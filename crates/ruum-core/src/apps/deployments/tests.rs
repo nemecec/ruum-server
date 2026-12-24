@@ -3135,6 +3135,98 @@ mod node22_pipeline {
         assert!(page.items.is_empty());
     }
 
+    /// Card PUBLISH-2 (Kimi, third review, 1): an agent's request names the internet addresses and the
+    /// scheduled jobs that change, and is bound to them. The live version loses a job, or addresses,
+    /// after the person approved a version that changed neither: the approval does not bring them back.
+    #[tokio::test]
+    async fn a_request_names_the_addresses_and_jobs_and_binds_them() {
+        const BOTH: &str = "runtime: node22\nstart: node s.js\negress:\n  allow: [api.example.com]\njobs:\n  nightly:\n    schedule: \"0 3 * * *\"\n    path: /tasks/clean\n";
+        let no_job = BOTH.split("jobs:").next().unwrap().to_owned();
+        let no_host = BOTH.replace("[api.example.com]", "[]");
+        let host = json!({ "any": false, "hosts": ["api.example.com"] });
+        let nightly =
+            json!({ "schedule": "0 3 * * *", "path": "/tasks/clean", "timeout_seconds": 60 });
+        for (less, egress, jobs) in [
+            (
+                no_job,
+                Value::Null,
+                json!([{ "job": "nightly", "from": null, "to": nightly }]),
+            ),
+            (
+                no_host,
+                json!({ "from": { "any": false, "hosts": [] }, "to": host }),
+                json!([]),
+            ),
+        ] {
+            let (w, driver) = node22_world().await;
+            driver
+                .narrows
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            w.s.apps.enable_jobs();
+            let app = w.app("Ties").await;
+            let src = w.folder("bound", &[("s.js", b"//\n")]).await;
+            let yaml = w.file(src, "app.yaml", BOTH.as_bytes()).await;
+            let first = w.preview(app, src, None).await;
+            assert_eq!(first.state, DeploymentState::Ready, "{:?}", first.stages);
+            w.publish_live(&w.o(), app, first.id).await;
+            let agent = w.owners_agent().await;
+            let asked = w.deploy(&agent, app, src, None).await.unwrap();
+            let asked = w.settled(app, asked.id).await.id;
+            let ask = async || {
+                let Published::ApprovalRequired(v) = w.publish(&agent, app, asked).await.unwrap()
+                else {
+                    panic!("an agent's publish waits for a person");
+                };
+                v["approval"].clone()
+            };
+            let a = ask().await;
+            assert_eq!(a["changes"]["egress"], Value::Null);
+            assert_eq!(a["changes"]["jobs_changed"], json!([]));
+            let id: Uuid = a["id"].as_str().unwrap().parse().unwrap();
+            let yes = serde_json::from_value(json!({ "decision": "approve" })).unwrap();
+            w.s.apps
+                .decide_approval(&w.s, &w.o(), app, id, yes, "https://ruum.test")
+                .await
+                .unwrap();
+            // The same folder, so nothing but the key of this case differs from what was approved.
+            w.s.transfers
+                .put_content(
+                    &w.m(),
+                    yaml,
+                    bytes::Bytes::from(less.into_bytes()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let other = w.preview(app, src, None).await;
+            assert_eq!(other.state, DeploymentState::Ready, "{:?}", other.stages);
+            w.publish_live(&w.o(), app, other.id).await;
+            let live = w.live(app).await;
+            let e =
+                w.s.apps
+                    .publish_deployment(
+                        &agent,
+                        app,
+                        asked,
+                        PublishDeployment {
+                            approval_id: Some(id),
+                            ..Default::default()
+                        },
+                        "https://ruum.test",
+                    )
+                    .await
+                    .unwrap_err();
+            let Error::Api(e) = e else { panic!("{e:?}") };
+            assert_eq!(e.hint.as_deref(), Some("approval_stale"), "{e:?}");
+            assert_eq!(w.live(app).await, live);
+            // Asked again, the request names what comes back.
+            let changes = ask().await["changes"].clone();
+            assert_eq!(changes["egress"], egress);
+            assert_eq!(changes["jobs_changed"], jobs);
+        }
+    }
+
     /// Card EGRESS-1: an app with an `egress.allow` list deploys only on a driver that keeps it
     /// to the list, and the list reaches the driver as it is, also an empty one.
     #[tokio::test]

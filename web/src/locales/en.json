@@ -1658,7 +1658,7 @@
     "apps.approvals.asksPublish": "asks to publish {app}",
     "apps.approvals.asksRollback": "asks to go back to an older version of {app}",
     "apps.approvals.cannotDecide": "Only {person} or people who can manage {app} can decide this.",
-    "apps.approvals.changesUnknown": "This request does not say whether roles, the runtime or the folder of the code change. Open the preview and compare it with the live version before you approve.",
+    "apps.approvals.changesUnknown": "This request does not say whether roles, the runtime, the folder of the code, internet addresses or scheduled jobs change. Open the preview and compare it with the live version before you approve.",
     "apps.approvals.classLabel": "{cls, select, normal {Normal} personal {Personal} secret {Secret} other {{cls}}}",
     "apps.approvals.classesHelp": "Normal: agents see the real value. Personal: agents see a stand-in. Secret: hidden from agents.",
     "apps.approvals.columnsTitle": "Who can see the new columns",

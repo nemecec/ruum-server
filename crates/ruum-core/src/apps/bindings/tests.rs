@@ -2442,6 +2442,7 @@ async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_li
                         error_rate_after: Some(0.5),
                         claim: None,
                     }),
+                    0,
                 )
                 .await
         })
@@ -2853,6 +2854,7 @@ async fn a_failed_release_gives_back_the_live_grants_that_it_ended() {
             None,
             false,
             None,
+            0,
         )
         .await
         .unwrap_err();
@@ -3402,5 +3404,89 @@ async fn a_preview_from_before_a_trash_gets_no_grant_after_the_restore() {
         // A new preview gets it.
         let next = w.ready(&w.m(), app, &yaml, w.projects).await;
         assert!(w.sees(next, w.docs).await);
+    }
+}
+
+/// Card PUBLISH-2 (Kimi, third review, 3): the whole trash passes right after the first read of the app,
+/// before anything else of the request ran. A publish, a publish of the live version again, a rollback, a
+/// restored version and a deploy all give nothing: nobody asked for them after the restore.
+#[tokio::test]
+async fn a_trash_right_after_the_first_read_ends_the_request() {
+    use crate::apps::provider::LifecycleHook;
+    for way in ["publish", "again", "rollback", "restore", "deploy"] {
+        let w = world().await;
+        let app = w.app_in(&w.m(), w.projects, "Planner").await;
+        let yaml = named_binding("docs", w.docs);
+        let first = w.ready(&w.m(), app, &yaml, w.projects).await;
+        let first = w.publish(&w.m(), app, first).await;
+        let next = w.ready(&w.m(), app, &yaml, w.projects).await;
+        let dep = match way {
+            "publish" => next,
+            "again" => {
+                // The live version misses its grant, so publishing it again would give it.
+                w.s.apps
+                    .binding_hooks()
+                    .app_trashed(w.team.id, app)
+                    .await
+                    .unwrap();
+                first
+            }
+            _ => {
+                w.publish(&w.m(), app, next).await;
+                first
+            }
+        };
+        let version =
+            w.s.apps
+                .store()
+                .get_deployment(w.team.id, app, first)
+                .await
+                .unwrap()
+                .unwrap()
+                .version_id
+                .unwrap();
+        let pause = database::Pause::arm(&w.s.apps.pause_after_entry);
+        let m = w.m();
+        let asked = async {
+            match way {
+                "deploy" => w.deploy(&m, app, &yaml, w.projects).await.map(|d| d.id),
+                "restore" => {
+                    let r = w.s.apps.restore_version(&m, app, version).await;
+                    r.map(|_| Uuid::nil())
+                }
+                _ => {
+                    let req = PublishDeployment::default();
+                    let url = "https://ruum.test";
+                    let r = w.s.apps.publish_deployment(&m, app, dep, req, url).await;
+                    r.map(|_| Uuid::nil())
+                }
+            }
+        };
+        let (done, ()) = tokio::join!(asked, async {
+            soon("the first read", pause.reached.notified()).await;
+            w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+            w.s.nodes
+                .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+                .await
+                .unwrap();
+            // The hook of the trash, late or not, ended what was there before.
+            w.s.apps
+                .binding_hooks()
+                .app_trashed(w.team.id, app)
+                .await
+                .unwrap();
+            pause.go.notify_one();
+        });
+        if way == "deploy" {
+            let dep = done.unwrap();
+            let d = w.settled(&w.m(), app, dep).await;
+            assert_eq!(d.state, DeploymentState::Failed);
+            assert!(!w.sees(dep, w.docs).await);
+        } else {
+            let e = done.unwrap_err();
+            assert!(e.to_string().contains("in the trash"), "{way}: {e:?}");
+        }
+        assert!(!w.sees(app.0, w.docs).await, "{way}");
+        assert!(w.s.apps.store().release_runs(10).await.unwrap().is_empty());
     }
 }

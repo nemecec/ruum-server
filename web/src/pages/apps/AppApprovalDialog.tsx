@@ -41,7 +41,6 @@ import { shownName } from '../databases/helpers'
 import {
   decideAppApproval,
   getAppApproval,
-  getDeployment,
   listTelemetryFields,
   type App,
   type AppApproval,
@@ -49,7 +48,7 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
-import { approvalPowerChanges, egressAndJobChanges } from './changes'
+import { approvalPowerChanges } from './changes'
 import { changeText } from './ChangeSummary'
 import { SourceFolder } from './DeploymentPage'
 
@@ -213,21 +212,8 @@ function ApprovalBody({
   // `null`: the request does not say, so the dialog says that instead of "nothing changes".
   const powers = approvalPowerChanges(a.changes)
   const previewUrl = app.previews.find((p) => p.id === a.deployment_id)?.url
-  // The request does not name the internet addresses and the scheduled jobs, so they come from the
-  // app.yaml of its deployment (it never changes). A decided request has no live version to compare
-  // with any more.
-  const known = [...app.previews, app.live_deployment].find((d) => d?.id === a.deployment_id)
-  const readDeployment = pending && !known
-  const deployment = useApi(
-    () => (readDeployment ? getDeployment(app.node.id, a.deployment_id) : Promise.resolve(null)),
-    [app.node.id, a.deployment_id, readDeployment],
-  )
-  const asked = known ?? deployment.data
-  const reach = !pending ? [] : asked ? egressAndJobChanges(asked, app.live_deployment) : null
   const hasChanges =
     powers === null ||
-    reach === null ||
-    reach.length > 0 ||
     powers.length > 0 ||
     Boolean(a.changes.source) ||
     a.changes.bindings_added.length > 0 ||
@@ -367,7 +353,7 @@ function ApprovalBody({
                 <Text as="span">{t('apps.changes.role.new', { role })}</Text>
               </ListRow>
             ))}
-            {[...(powers ?? []), ...(reach ?? [])].map((c, i) => (
+            {(powers ?? []).map((c, i) => (
               <ListRow key={`power-${i}`}>
                 <Text as="span" tone={c.warn ? 'warning' : 'default'}>
                   {changeText(c)}
@@ -457,7 +443,6 @@ function ApprovalBody({
 
       <AppErrorNote error={error} space={tenant.name} />
       {Boolean(unconfirmedTf.error) && <ErrorNote error={unconfirmedTf.error} />}
-      {readDeployment && Boolean(deployment.error) && <ErrorNote error={deployment.error} onRetry={deployment.reload} />}
 
       <Actions>
         {previewUrl && (
@@ -479,7 +464,7 @@ function ApprovalBody({
             </Button>
             <Button
               variant="primary"
-              disabled={busy || reach === null}
+              disabled={busy}
               busy={busy && clicked === 'approve'}
               onClick={() => void decide('approve')}
             >

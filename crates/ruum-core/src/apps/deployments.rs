@@ -765,21 +765,6 @@ impl AppService {
         Ok(())
     }
 
-    /// Refuses an approval that a person gave before the app went to the trash.
-    pub(super) async fn refuse_old_decision(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        decided_at: Option<time::OffsetDateTime>,
-    ) -> Result<()> {
-        match decided_at {
-            Some(at) if self.deps.typed.trashed_since(tenant, app, at).await? => {
-                Err(app_was_in_trash())
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// `createAppDeployment`: a preview (see the module docs).
     pub async fn create_deployment(
         self: &Arc<Self>,
@@ -787,8 +772,11 @@ impl AppService {
         app: NodeId,
         req: CreateDeployment,
     ) -> Result<AppDeployment> {
-        let (node, _) = self.editable_app(ctx, app).await?;
+        // Before the first read of the app: a trash after this ends the preview's right to grants.
         let trash_seq = self.deps.typed.last_trash(ctx.tenant, app).await?;
+        let (node, _) = self.editable_app(ctx, app).await?;
+        #[cfg(test)]
+        super::bindings::database::Pause::hold(&self.pause_after_entry).await;
         // The shape of the request, before anything is read.
         if req.source.kind != "file" && req.source.kind != "folder" {
             return Err(validation(
@@ -1038,7 +1026,12 @@ impl AppService {
         req: PublishDeployment,
         public_url: &str,
     ) -> Result<Published> {
+        // Before the first read of the app, for every way below: a trash after this ends the publish,
+        // also when the app is back by then.
+        let seen = self.deps.typed.last_trash(ctx.tenant, app).await?;
         let (node, row) = self.editable_app(ctx, app).await?;
+        #[cfg(test)]
+        super::bindings::database::Pause::hold(&self.pause_after_entry).await;
         // Classes are a person's word (design 8.5); an agent's are decided with its approval.
         if req.classes.is_some() && !ctx.actor.is_user() {
             return Err(validation(
@@ -1058,7 +1051,7 @@ impl AppService {
             && let Some(id) = req.approval_id
         {
             let released = self
-                .publish_approved(ctx, &row, &dep, id, req.force)
+                .publish_approved(ctx, &row, &dep, id, req.force, seen)
                 .await?;
             let urls = self.urls(ctx.tenant, &node).await?;
             return Ok(Published::Live(Box::new(deployment_view(
@@ -1077,7 +1070,6 @@ impl AppService {
                 && let Some(m) = dep.manifest.as_ref()
                 && !self.live_bindings_complete(ctx.tenant, app, m).await?
             {
-                let seen = self.deps.typed.last_trash(ctx.tenant, app).await?;
                 let _switch = self.lock_live_switch(ctx.tenant, app).await?;
                 // A release that ran while this one waited (Kimi re-check of the run 13 B-1
                 // fixes): this deployment is no longer live, and syncing its manifest would
@@ -1158,6 +1150,7 @@ impl AppService {
                 None,
                 req.force,
                 req.classes.as_deref(),
+                seen,
             )
             .await?;
         Ok(Published::Live(Box::new(deployment_view(
@@ -1186,7 +1179,11 @@ impl AppService {
         app: NodeId,
         version: VersionId,
     ) -> Result<Written<Version>> {
+        // As in `publish_here`.
+        let seen = self.deps.typed.last_trash(ctx.tenant, app).await?;
         let (_, row) = self.editable_app(ctx, app).await?;
+        #[cfg(test)]
+        super::bindings::database::Pause::hold(&self.pause_after_entry).await;
         let (release, deployment) = self
             .deps
             .store
@@ -1235,6 +1232,7 @@ impl AppService {
                 None,
                 false,
                 None,
+                seen,
             )
             .await?;
         Ok(Written {
@@ -1387,6 +1385,8 @@ impl AppService {
     /// `approval` is the approval an agent's publish took (card W-3b): its bindings are compared
     /// with this release's plan under the live switch, and its ID is recorded on the release.
     /// `classes`: what a person confirms with the publish ([`PublishDeployment::classes`]).
+    /// `seen`: the last trash of the app (its journal entry) when the publish was asked for, read
+    /// before the app was; a later one ends the release ([`Self::refuse_trashed`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn go_live(
         &self,
@@ -1398,6 +1398,7 @@ impl AppService {
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
         classes: Option<&[super::approvals::ClassItem]>,
+        seen: i64,
     ) -> Result<store::Released> {
         self.release_as(
             ctx,
@@ -1409,6 +1410,7 @@ impl AppService {
             force,
             None,
             classes,
+            seen,
         )
         .await
     }
@@ -1429,6 +1431,7 @@ impl AppService {
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
         auto: Option<store::RollbackDetails>,
+        seen: i64,
     ) -> Result<store::Released> {
         self.release_as(
             ctx,
@@ -1440,6 +1443,7 @@ impl AppService {
             force,
             auto,
             None,
+            seen,
         )
         .await
     }
@@ -1456,13 +1460,13 @@ impl AppService {
         force: bool,
         auto: Option<store::RollbackDetails>,
         classes: Option<&[super::approvals::ClassItem]>,
+        seen: i64,
     ) -> Result<store::Released> {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
         // that shuts down waits for it too (card PUBLISH-2).
         let _working = self.background.begin();
-        let seen = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
-        self.refuse_old_decision(ctx.tenant, app.node_id, approval.and_then(|a| a.decided_at))
-            .await?;
+        // A trash after the person's decision ends the release too.
+        let seen = approval.map_or(seen, |a| seen.min(a.trash_seq));
         let manifest = dep
             .manifest
             .clone()

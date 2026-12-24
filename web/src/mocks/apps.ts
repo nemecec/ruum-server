@@ -402,6 +402,8 @@ export function addMockAppApproval(
       roles_changed: [],
       runtime: null,
       source: null,
+      egress: null,
+      jobs_changed: [],
       secrets_missing: [],
       migrations: [],
       planned_columns: [],

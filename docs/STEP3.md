@@ -833,7 +833,9 @@ before it answers. When that fails, its record stays for the sweeper.
 An app in the trash gets nothing back; the migrations of its cut release are told
 after the restore. An app that was in the trash since the
 release began gets nothing back either, also when a server of an earlier release ran the trash hook, and a
-publish that waited meanwhile is refused (`409`). A trash ends the approvals that a person gave before it. The trash ends the grants at once, and
+publish that waited meanwhile is refused (`409`). A trash ends the approvals that a person gave before it
+(`app_approvals.trash_seq`: the order in the journal decides, not the clocks), and a publish or a deploy that
+was asked for before it. The trash ends the grants at once, and
 again under the live switch, so a release or a repair that runs at that moment leaves no grant. When
 the switch stays busy for 5 seconds, the hook answers `503` and is delivered again.
 
@@ -870,7 +872,8 @@ leaves the columns unconfirmed, so `personal`. A column that is there already an
 only names with `IF NOT EXISTS` is not in the list, and no decision changes its class.
 
 **What an approval says (PUBLISH-2)**: `AppApproval.changes` also has `roles_changed` (the powers
-`default` and `grants_roles` of a role, before and after), `runtime` and `source` (another folder).
+`default` and `grants_roles` of a role, before and after), `runtime`, `source` (another folder),
+`egress` (the internet addresses that the server may reach) and `jobs_changed` (scheduled jobs).
 The approval is bound to them. A request that was made before the server knew these keys is stale,
 and the agent asks again.
 

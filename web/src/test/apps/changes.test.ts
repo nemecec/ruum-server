@@ -157,6 +157,8 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
         })),
       runtime: next.runtime === live.runtime ? null : { from: live.runtime, to: next.runtime },
       source: null,
+      egress: null,
+      jobs_changed: [],
     } as unknown as AppApproval['changes']
   }
   const live = { runtime: 'static', roles: { member: { default: true }, admin: { grants_roles: true } } as Roles }
@@ -171,6 +173,33 @@ describe('approvalPowerChanges (WEB-1): an agent\'s request says what a person\'
     const person = deploymentChanges(dep({ manifest: next, bindings: [] }), dep({ environment: 'live', manifest: live, bindings: [] }))!
     const powers = person.filter((c) => c.kind === 'runtime' || /^role\.(grants|default)/.test(c.kind))
     expect(approvalPowerChanges(requested(next, live))).toEqual(powers)
+  })
+
+  it('says the same about addresses and jobs', () => {
+    const job = (path: string, timeout_seconds?: number) => ({ schedule: '0 3 * * *', path, ...(timeout_seconds ? { timeout_seconds } : {}) })
+    const before = { runtime: 'node22', egress: { allow: ['a.example'] }, jobs: { gone: job('/g'), slow: job('/s') } }
+    const after = { runtime: 'node22', egress: { allow: ['b.example', 'a.example'] }, jobs: { fresh: job('/f'), slow: job('/s', 900) } }
+    const terms = (path: string, timeout_seconds: number) => ({ schedule: '0 3 * * *', path, timeout_seconds })
+    // As ruum-core `egress_changed` and `jobs_changed` answer for these two (`jobs_are_compared`).
+    const c = {
+      roles_changed: [],
+      runtime: null,
+      source: null,
+      egress: { from: { any: false, hosts: ['a.example'] }, to: { any: false, hosts: ['a.example', 'b.example'] } },
+      jobs_changed: [
+        { job: 'fresh', from: null, to: terms('/f', 60) },
+        { job: 'gone', from: terms('/g', 60), to: null },
+        { job: 'slow', from: terms('/s', 60), to: terms('/s', 900) },
+      ],
+    } as unknown as AppApproval['changes']
+    const person = deploymentChanges(dep({ manifest: after, bindings: [] }), dep({ environment: 'live', manifest: before, bindings: [] }))!
+    const lines = approvalPowerChanges(c)!
+    expect(lines).toHaveLength(4)
+    expect(lines).toEqual(expect.arrayContaining(person))
+    expect(person).toHaveLength(4)
+    const reach = (egress: unknown) => approvalPowerChanges({ ...c, jobs_changed: [], egress } as unknown as AppApproval['changes'])
+    expect(reach({ from: null, to: { any: true, hosts: [] } })).toEqual([{ sign: 'changed', warn: true, kind: 'egress.any' }])
+    expect(reach({ from: { any: true, hosts: [] }, to: { any: false, hosts: [] } })).toEqual([{ sign: 'changed', kind: 'egress.none' }])
   })
 
   it('says that it does not know when the request has no such fields', () => {

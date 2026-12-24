@@ -1377,6 +1377,7 @@ async fn turning_the_setting_off_before_the_release_wins() {
                     error_rate_after: Some(0.5),
                     claim: None,
                 }),
+                0,
             )
             .await
             .unwrap_err();
@@ -1802,6 +1803,7 @@ async fn the_release_refuses_a_tick_whose_claim_ran_out() {
                         error_rate_after: None,
                         claim,
                     }),
+                    0,
                 )
                 .await
         }
@@ -1899,6 +1901,7 @@ async fn the_release_takes_the_holder_of_the_claim() {
                         error_rate_after: None,
                         claim: token,
                     }),
+                    0,
                 )
                 .await
                 .unwrap();
@@ -2006,6 +2009,7 @@ async fn no_tick_takes_a_watch_while_its_automatic_release_runs() {
                         error_rate_after: None,
                         claim: token,
                     }),
+                    0,
                 )
                 .await
         })
@@ -2115,6 +2119,7 @@ async fn a_failed_automatic_release_hands_the_claim_back() {
                     error_rate_after: None,
                     claim: deciding.claim_token,
                 }),
+                0,
             )
             .await;
     assert!(e.is_err());

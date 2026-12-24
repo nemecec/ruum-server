@@ -90,13 +90,14 @@ function scopesOf(spec: Obj): string[] {
 }
 
 /**
- * The new powers of roles and the other runtime that an agent's publish request names, as the lines
- * that a person's own publish shows for them ({@link deploymentChanges}): the dialog for the less
- * trusted publisher never says less (WEB-1). `null` when the request does not say (a server from
- * before these fields): then the dialog must not claim that nothing changes.
+ * The new powers of roles, the other runtime, the internet addresses and the scheduled jobs that an
+ * agent's publish request names, as the lines that a person's own publish shows for them
+ * ({@link deploymentChanges}): the dialog for the less trusted publisher never says less (WEB-1). They
+ * come from the request, because the approval is bound to what it names. `null` when the request does
+ * not say (a server from before these fields): then the dialog must not claim that nothing changes.
  */
 export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null {
-  if (!c.roles_changed || c.runtime === undefined || c.source === undefined) return null
+  if (!c.roles_changed || c.runtime === undefined || c.source === undefined || c.egress === undefined || !c.jobs_changed) return null
   const out: Change[] = []
   if (c.runtime) out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
   for (const r of c.roles_changed) {
@@ -105,14 +106,33 @@ export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null
     if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
     if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
   }
+  // The request has no word for a first publish; the sign is not shown.
+  if (c.egress) out.push(egressChange(reachOf(c.egress.to), c.egress.from ? reachOf(c.egress.from) : null, 'changed'))
+  for (const { job, from, to } of c.jobs_changed) {
+    if (to) out.push({ sign: from ? 'changed' : 'added', kind: from ? 'job.changed' : 'job.new', job, schedule: to.schedule, path: to.path, seconds: to.timeout_seconds })
+    else out.push({ sign: 'removed', kind: 'job.removed', job })
+  }
   return out
+}
+
+type Reach = string[] | 'any'
+
+function reachOf(r: Schemas['AppEgressReach']): Reach {
+  return r.any ? 'any' : r.hosts
+}
+
+/** The line for a server that may connect to `now`, and before to `was` (`null`: no server). */
+function egressChange(now: Reach, was: Reach | null, sign: ChangeSign): Change {
+  if (now === 'any') return { sign, warn: true, kind: 'egress.any' }
+  if (now.length) return { sign, warn: Array.isArray(was), kind: 'egress.only', hosts: now }
+  return { sign, kind: 'egress.none' }
 }
 
 /**
  * Where the server of `m` may connect: the hosts of `egress.allow` (sorted), or `'any'` without that
  * list. `null` for a site without a server, or without a version.
  */
-function serverReach(m: Obj | null): string[] | 'any' | null {
+function serverReach(m: Obj | null): Reach | null {
   if (!m || m.runtime === 'static') return null
   const allow = isObj(m.egress) ? m.egress.allow : undefined
   return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : 'any'
@@ -125,9 +145,8 @@ function jobSeconds(spec: Obj): number {
 
 /**
  * The internet addresses that the app's server may reach and its scheduled jobs, compared with the
- * live version. Both dialogs show them: a person's own publish as part of {@link deploymentChanges},
- * and an agent's request, whose `changes` do not name them, from its deployment. `null` without a
- * parsed app.yaml.
+ * live version, for a person's own publish. An agent's request names them itself
+ * ({@link approvalPowerChanges}). `null` without a parsed app.yaml.
  */
 export function egressAndJobChanges(next: Deployment, live: Deployment | null): Change[] | null {
   if (!next.manifest) return null
@@ -137,12 +156,7 @@ export function egressAndJobChanges(next: Deployment, live: Deployment | null): 
 
   const reach = serverReach(now)
   const oldReach = serverReach(live ? before : null)
-  if (reach && !same(reach, oldReach)) {
-    const sign = live ? 'changed' : 'added'
-    if (reach === 'any') out.push({ sign, warn: true, kind: 'egress.any' })
-    else if (reach.length) out.push({ sign, warn: Array.isArray(oldReach), kind: 'egress.only', hosts: reach })
-    else out.push({ sign, kind: 'egress.none' })
-  }
+  if (reach && !same(reach, oldReach)) out.push(egressChange(reach, oldReach, live ? 'changed' : 'added'))
 
   const oldJobs = new Map(entries(before.jobs))
   const newJobs = new Map(entries(now.jobs))

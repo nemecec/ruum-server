@@ -1,7 +1,7 @@
 -- A publish and a preview that outlive their request and their server (card PUBLISH-2;
 -- RELIABILITY-1 and RELIABILITY-3; docs/STEP3.md "A publish ends whole").
 --
--- Expand only (design 12.7, decision 42): one nullable column, one index and one tenant-scoped table
+-- Expand only (design 12.7, decision 42): two nullable columns, indexes and one tenant-scoped table
 -- with forced row-level security. The previous release does not read or write either: its inserts
 -- leave the column null, and the sweeper only counts a preview without a lease unless the
 -- operator says that it may end them (RUUM_APPS_END_OLD_PREVIEWS).
@@ -29,7 +29,13 @@
 -- `trash_seq`: the journal entry of the last trash of the app when the release was asked for (0: none).
 -- A later one ends the right to write too: after a restore a person publishes again.
 
+--
+-- `app_approvals.trash_seq`: the same for the decision of a person: the last trash of the app when the
+-- person decided. A later one ends the approval, whatever the clocks of the servers say. Null (a
+-- decision that the previous release wrote) counts as 0.
+
 alter table app_deployments add column run_lease_until timestamptz;
+alter table app_approvals add column trash_seq bigint;
 
 create table app_release_runs (
     tenant_id      uuid not null references tenants (id),
