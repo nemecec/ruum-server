@@ -883,6 +883,8 @@ interfaces of `apis` in app.yaml with all their terms, before and after), `secre
 `secrets_removed`. The approval names and binds them, and both publish dialogs show them.
 `unconfirmed_telemetry_fields` is the real number of log fields that nobody confirmed. It is not bound,
 because a field can come in at any time; an unconfirmed field stays at least `personal`.
+A decision to approve changes the bound hash too, so an approval works only when the server that
+made the request, the one that took the decision and the one that publishes know the same rules.
 
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`

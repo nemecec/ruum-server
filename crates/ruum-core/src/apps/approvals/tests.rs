@@ -2114,6 +2114,9 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     let agent = w.agent(w.owner).await;
     let dep = w.preview(&agent, app, site).await;
     let id = w.ask(&agent, app, dep).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
     let a = w.row(app, id).await;
     let store = w.s.apps.store();
     let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
@@ -2141,10 +2144,46 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     assert!(said.contains("Ruum was updated"), "{said}");
     assert!(said.contains("without approval_id"), "{said}");
     let now = Requested {
-        manifest_hash: a.bound_manifest_hash,
+        manifest_hash: manifest_hash(d.manifest.as_ref().unwrap()),
         ..before
     };
     check_bound(&a, &d.archive.content_hash, &now).unwrap();
+}
+
+/// Kimi, card APPROVER, 1: a server of the release before takes the decision on a new request. It
+/// shows not all that the request names, and leaves the hash of the request as it is.
+#[tokio::test]
+async fn a_decision_of_a_server_of_the_release_before_is_refused() {
+    let w = world().await;
+    let app = w.app("Rollout decision").await;
+    let site = w
+        .site("site", &[("app.yaml", MANIFEST), ("index.html", INDEX)])
+        .await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, site).await;
+    let id = w.ask(&agent, app, dep).await;
+    let asked = w.row(app, id).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    let decided = w.row(app, id).await;
+    assert_ne!(decided.bound_manifest_hash, asked.bound_manifest_hash);
+    let store = w.s.apps.store();
+    let d = store.get_deployment(w.team.id, app, dep).await.unwrap();
+    let d = d.unwrap();
+    let now = Requested {
+        changes: asked.changes.clone(),
+        bound_bindings: asked.bound_bindings.clone(),
+        manifest_hash: asked.bound_manifest_hash,
+    };
+    let old = ApprovalRow {
+        bound_manifest_hash: asked.bound_manifest_hash,
+        ..decided.clone()
+    };
+    let e = check_bound(&old, &d.archive.content_hash, &now).unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    check_bound(&decided, &d.archive.content_hash, &now).unwrap();
+    w.publish(&agent, app, dep, Some(id)).await.unwrap();
 }
 
 /// Where the server may connect: no list is every address, an empty list is none, and a site
@@ -2338,6 +2377,18 @@ async fn a_request_counts_unconfirmed_telemetry_fields() {
         w.row(app, id1).await.changes["unconfirmed_telemetry_fields"],
         1
     );
+    // Another field comes in, and the agent sends the same call again: still one request.
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "customer_city".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.ask(&agent, app, dep).await, id1);
     // Approving and confirming the field in the same decision lets the publish succeed (the
     // unconfirmed field count is intentionally not in CHANGE_KEYS).
     w.decide(
@@ -2367,12 +2418,12 @@ async fn a_request_counts_unconfirmed_telemetry_fields() {
         .await
         .unwrap();
     w.publish(&agent, app, dep, Some(id1)).await.unwrap();
-    // The next request counts only the later field.
+    // The next request counts the two that nobody confirmed.
     let dep2 = w.preview(&agent, app, site).await;
     let id2 = w.ask(&agent, app, dep2).await;
     assert_eq!(
         w.row(app, id2).await.changes["unconfirmed_telemetry_fields"],
-        1
+        2
     );
 }
 

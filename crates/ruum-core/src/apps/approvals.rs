@@ -10,7 +10,7 @@
 //! canonical JSON), the binding targets the preview resolved (card B-1) and `changes`, what the publish
 //! changes against the live deployment ([`AppService::requested`]). A second publish call of
 //! the same agent (and the same user it acts for) for the same deployment, while its request is
-//! pending and all of that still matches, returns that request; no second row is made. An app
+//! pending and all of that still matches (`changes` by [`CHANGE_KEYS`]), returns that request; no second row is made. An app
 //! has at most [`MAX_PENDING_PER_APP`] pending requests; past that the publish is `409
 //! conflict` (provisional W3B-D4).
 //!
@@ -46,7 +46,8 @@
 //!    `approved`, not used, and decided less than [`USE_WITHIN_MINUTES`] ago ([`check_use`]),
 //!    and the app did not go to the trash since the decision ([`ApprovalRow::trash_seq`]);
 //! 3. what the request computes now is what the approval is bound to: the archive hash, the
-//!    manifest hash, the binding targets and `changes` ([`check_bound`]);
+//!    manifest hash as the decision left it ([`decided_hash`]), the binding targets and `changes`
+//!    ([`check_bound`]);
 //! 4. the store takes the approval (`used`, with `used_at`) in one statement that checks 2
 //!    again, so of two publishes with one approval exactly one gets it;
 //! 5. the release runs as the person's publish does ([`AppService::go_live`]), with the agent as
@@ -164,6 +165,7 @@ pub(crate) fn decided(
     let at = micros(at);
     if d.approve {
         a.status = "approved".into();
+        a.bound_manifest_hash = decided_hash(&a.bound_manifest_hash);
         a.expires_at = at + time::Duration::minutes(USE_WITHIN_MINUTES);
         a.telemetry_fields = d.telemetry_fields.clone();
         a.classes = d.classes.clone();
@@ -299,6 +301,19 @@ fn manifest_hash(manifest: &Value) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// What a decision to approve makes of the hash of the request (`bound_manifest_hash`), and what a
+/// use expects: so an approval works only when the server that made the request, the one that took
+/// the decision and the one that publishes know the same [`BOUND_VERSION`]. During a rollout an older
+/// server can decide a new request without showing all that it names; it leaves the hash as it was,
+/// and the use refuses it (Kimi, card APPROVER, 1).
+fn decided_hash(requested: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(BOUND_VERSION);
+    h.update(b"approved\n");
+    h.update(requested);
+    *h.finalize().as_bytes()
+}
+
 /// The parts of `changes` that say what the publish does. The counts of unconfirmed fields are
 /// left out: they change when telemetry comes in, not when the publish changes.
 const CHANGE_KEYS: &[&str] = &[
@@ -330,7 +345,9 @@ const CHANGE_KEYS: &[&str] = &[
     "force_across",
 ];
 
-fn same_changes(a: &Value, b: &Value) -> bool {
+/// Both `changes` name the same publish (also for a repeated request, in both stores: a log field
+/// that comes in between two calls makes no second request).
+pub(crate) fn same_changes(a: &Value, b: &Value) -> bool {
     CHANGE_KEYS.iter().all(|k| a.get(k) == b.get(k))
 }
 
@@ -525,7 +542,7 @@ pub fn check_bound(a: &ApprovalRow, archive_hash: &[u8; 32], now: &Requested) ->
              approval_id to ask again",
         ));
     }
-    if a.bound_manifest_hash != now.manifest_hash {
+    if a.bound_manifest_hash != decided_hash(&now.manifest_hash) {
         return Err(stale(
             "the deployment's app.yaml is not the one the person approved, or Ruum was updated \
              since the request; publish without approval_id to ask again",

@@ -352,8 +352,8 @@ function ApprovalBody({
         {a.changes.source && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {
-              folder: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.to} />,
-              live: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.from} />,
+              folder: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.to} explainHidden />,
+              live: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.from} explainHidden />,
             })}
           </Note>
         )}

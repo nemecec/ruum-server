@@ -2716,13 +2716,14 @@ impl AppStore for PgAppStore {
             .bind(format!("app_approvals {tenant} {}", a.app_node_id))
             .execute(&mut *tx)
             .await?;
+        // At most `max_pending` rows; `changes` are compared as the use compares them.
         let same = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {APPROVAL_COLUMNS} from app_approvals where tenant_id = $1 \
              and app_node_id = $2 and deployment_id = $3 and status = 'pending' \
              and expires_at > $4 and requested_kind = $5 and requested_by = $6 \
              and requested_obo is not distinct from $7 and bound_archive_hash = $8 \
-             and bound_manifest_hash = $9 and bound_bindings = $10 and changes = $11 \
-             order by id desc limit 1"
+             and bound_manifest_hash = $9 and bound_bindings = $10 \
+             order by id desc"
         )))
         .bind(tenant)
         .bind(a.app_node_id)
@@ -2734,12 +2735,14 @@ impl AppStore for PgAppStore {
         .bind(a.bound_archive_hash.to_vec())
         .bind(a.bound_manifest_hash.to_vec())
         .bind(&a.bound_bindings)
-        .bind(&a.changes)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if let Some(row) = same {
-            tx.commit().await?;
-            return Ok((approval_row(&row)?, false));
+        for row in &same {
+            let row = approval_row(row)?;
+            if crate::apps::approvals::same_changes(&row.changes, &a.changes) {
+                tx.commit().await?;
+                return Ok((row, false));
+            }
         }
         let pending: i64 = sqlx::query_scalar(
             "select count(*) from app_approvals where tenant_id = $1 and app_node_id = $2 \
@@ -2868,7 +2871,7 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update app_approvals set status = $3::text::approval_status, decided_by = $4, \
              decided_at = $5, comment = $6, telemetry_fields = $7, classes = $8, \
-             expires_at = $9, trash_seq = $10 \
+             expires_at = $9, trash_seq = $10, bound_manifest_hash = $11 \
              where tenant_id = $1 and id = $2 returning {APPROVAL_COLUMNS}"
         )))
         .bind(tenant)
@@ -2881,6 +2884,7 @@ impl AppStore for PgAppStore {
         .bind(&a.classes)
         .bind(a.expires_at)
         .bind(a.trash_seq)
+        .bind(a.bound_manifest_hash.to_vec())
         .fetch_one(&mut *tx)
         .await?;
         let a = approval_row(&row)?;

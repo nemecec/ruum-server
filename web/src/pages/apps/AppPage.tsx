@@ -636,8 +636,8 @@ export function PublishDialog(props: {
         {folderChanged && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {
-              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} />,
-              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} />,
+              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} explainHidden />,
+              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} explainHidden />,
             })}
           </Note>
         )}
@@ -734,7 +734,7 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
       >
         <Text>{t('apps.preview.make.text')}</Text>
         {/* Which folder it packs (card APP-2): after "Use another folder", the newest preview's. */}
-        {fromFolder && <Text>{tr('apps.preview.make.from', { folder: <SourceFolder tenantId={tenant.id} folderId={fromFolder} /> })}</Text>}
+        {fromFolder && <Text>{tr('apps.preview.make.from', { folder: <SourceFolder tenantId={tenant.id} folderId={fromFolder} explainHidden /> })}</Text>}
         <Field label={t('apps.preview.label')} hint={t('apps.preview.labelHint')}>
           <TextInput maxLength={200} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('apps.preview.labelPlaceholder')} />
         </Field>

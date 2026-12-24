@@ -1880,7 +1880,7 @@ impl AppStore for MemoryAppStore {
                         && r.bound_archive_hash == a.bound_archive_hash
                         && r.bound_manifest_hash == a.bound_manifest_hash
                         && r.bound_bindings == a.bound_bindings
-                        && r.changes == a.changes
+                        && super::super::approvals::same_changes(&r.changes, &a.changes)
                 })
                 .max_by_key(|r| r.id)
             {
