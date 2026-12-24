@@ -508,6 +508,7 @@ impl LgtmStore {
     pub fn new(cfg: LgtmConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(cfg.timeout)
+            .no_proxy()
             .build()
             .map_err(|_| store_error("cannot build the HTTP client"))?;
         Ok(LgtmStore {

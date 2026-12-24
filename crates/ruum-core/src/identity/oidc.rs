@@ -16,6 +16,7 @@
 //! (`deploy/staging/ops/zitadel-bootstrap.sh`), so no organization scope is needed. Without an ID,
 //! and for `passkey`, Zitadel shows its own choice on its login page.
 
+use super::page_language::PageLanguage;
 use super::{LoginStart, OidcClient, OidcSettings, VerifiedLogin, secret, unauthenticated};
 use crate::error::{Error, Result};
 use async_trait::async_trait;
@@ -122,6 +123,7 @@ impl HttpOidcClient {
     pub fn new(settings: OidcSettings, post_logout_redirect_uri: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .no_proxy()
             .build()
             .map_err(|e| Error::Internal(format!("http client: {e}")))?;
         Ok(Self {
@@ -246,6 +248,7 @@ impl OidcClient for HttpOidcClient {
         &self,
         return_to: Option<String>,
         idp_hint: Option<String>,
+        language: Option<PageLanguage>,
     ) -> Result<LoginStart> {
         let d = self.discovery().await?;
         let state = secret::random_secret("");
@@ -263,6 +266,9 @@ impl OidcClient for HttpOidcClient {
             .append_pair("nonce", &nonce)
             .append_pair("code_challenge", &secret::pkce_challenge(&pkce_verifier))
             .append_pair("code_challenge_method", "S256");
+        if let Some(l) = language {
+            url.query_pairs_mut().append_pair("ui_locales", l.tag());
+        }
         Ok(LoginStart {
             authorize_url: url.to_string(),
             state,
@@ -290,7 +296,12 @@ impl OidcClient for HttpOidcClient {
             .send()
             .await
             .map_err(|e| unavailable(&format!("OIDC token endpoint: {e}")))?;
-        if !res.status().is_success() {
+        // A provider that is down or busy did not judge the code.
+        let status = res.status();
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(unavailable(&format!("OIDC token endpoint: {status}")));
+        }
+        if !status.is_success() {
             return Err(unauthenticated(
                 "the identity provider refused the sign-in code",
                 "start the sign-in again",
@@ -409,23 +420,33 @@ mod login_url_tests {
         }
     }
 
-    /// Starts a login against a stub discovery document and returns the `scope` parameter of the
-    /// authorization URL, with the URL's checked host and path.
-    async fn scope_of(s: OidcSettings, hint: Option<&str>) -> String {
+    /// A client that has read a stub discovery document.
+    fn stub_client(s: OidcSettings) -> HttpOidcClient {
+        stub_client_at(s, "https://auth.example/oauth/v2/token")
+    }
+
+    fn stub_client_at(s: OidcSettings, token_endpoint: &str) -> HttpOidcClient {
         let client = HttpOidcClient::new(s, None).unwrap();
         client
             .discovery
             .set(Discovery {
                 issuer: "https://auth.example".into(),
                 authorization_endpoint: "https://auth.example/oauth/v2/authorize".into(),
-                token_endpoint: "https://auth.example/oauth/v2/token".into(),
+                token_endpoint: token_endpoint.into(),
                 jwks_uri: "https://auth.example/oauth/v2/keys".into(),
                 end_session_endpoint: None,
                 id_token_signing_alg_values_supported: vec![],
             })
             .unwrap();
+        client
+    }
+
+    /// Starts a login against a stub discovery document and returns the `scope` parameter of the
+    /// authorization URL, with the URL's checked host and path.
+    async fn scope_of(s: OidcSettings, hint: Option<&str>) -> String {
+        let client = stub_client(s);
         let start = client
-            .start_login(None, hint.map(str::to_string))
+            .start_login(None, hint.map(str::to_string), None)
             .await
             .unwrap();
         let url = url::Url::parse(&start.authorize_url).unwrap();
@@ -438,6 +459,52 @@ mod login_url_tests {
             .collect();
         assert_eq!(scopes.len(), 1, "one scope parameter");
         scopes.into_iter().next().unwrap()
+    }
+
+    /// Backlog ET1-6: the provider's pages speak the person's language when it has it.
+    #[tokio::test]
+    async fn the_language_becomes_ui_locales() {
+        for (language, sent) in [(Some(PageLanguage::Et), Some("et")), (None, None)] {
+            let client = stub_client(settings(&[]));
+            let start = client.start_login(None, None, language).await.unwrap();
+            let url = url::Url::parse(&start.authorize_url).unwrap();
+            let found = url.query_pairs().find(|(k, _)| k == "ui_locales");
+            assert_eq!(found.map(|(_, v)| v.into_owned()).as_deref(), sent);
+        }
+    }
+
+    /// A provider that is down is not a refused code: the person reads "didn't work", not "expired".
+    #[tokio::test]
+    async fn only_an_answer_about_the_code_refuses_it() {
+        use crate::error::ErrorCode;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, code) in [
+            ("400 Bad Request", ErrorCode::Unauthenticated),
+            ("401 Unauthorized", ErrorCode::Unauthenticated),
+            ("429 Too Many Requests", ErrorCode::Unavailable),
+            ("500 Internal Server Error", ErrorCode::Unavailable),
+            ("503 Service Unavailable", ErrorCode::Unavailable),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/token", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 16 * 1024];
+                let _ = s.read(&mut request).await.unwrap();
+                let answer =
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                s.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let client = stub_client_at(settings(&[]), &url);
+            let start = client.start_login(None, None, None).await.unwrap();
+            let refused = client.finish_login("code", &start).await;
+            server.await.unwrap();
+            assert!(
+                matches!(&refused, Err(Error::Api(e)) if e.code == code),
+                "{status}: {:?}",
+                refused.err()
+            );
+        }
     }
 
     #[tokio::test]

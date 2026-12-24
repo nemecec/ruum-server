@@ -4,8 +4,9 @@
 //! - `GET /.ruum/v1/auth/start?return_to=<path>`: `return_to` must be a path on this origin
 //!   ([`valid_return_to`]; `//host`, a scheme, a backslash or a control byte is `400`). The gateway
 //!   seals a state (the host, `return_to`, the hash of a nonce, the tenant, the app and the deployment the
-//!   host resolves to; 10 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
-//!   the platform's `loginStart` with the app audience.
+//!   host resolves to; 20 minutes), puts the nonce in `__Host-ruum_auth`, and sends the browser to
+//!   the platform's `loginStart` with the app audience. A `return_to` that makes the state too
+//!   long ([`STATE_MAX`]) gets a page that says so and signs in without it (backlog S-52).
 //! - `POST /.ruum/v1/auth/callback` with `code` and `state` in the body: the platform's page sends
 //!   the browser here. App code runs on this origin, so the code is never in an address, which a
 //!   window's opener or the page after it could read (card GATEWAY-3); `crate::paths` keeps service
@@ -16,8 +17,10 @@
 //!   (and the preview) the host resolves to now, and carry the hash of the nonce of the browser's
 //!   `__Host-ruum_auth`; then the core redeems the code once. The answer sets `__Host-ruum_app`
 //!   (a random session secret, never a token; 12 hours) and redirects to `return_to`. Anything
-//!   else is `400`, sets no session and **spends the code**. `code` and `state` may still come in
-//!   the query, from a platform of the release before; no platform of this release sends them so.
+//!   else is `400`, sets no session and **spends the code**. A callback that does not carry the hash of
+//!   this browser's nonce leaves the nonce alone: it can be of another tab, or of another site.
+//!   `code` and `state` may still come in the query, from a platform of the release before; no
+//!   platform of this release sends them so.
 //! - `POST /.ruum/v1/auth/logout`: ends the session in the core (`204`).
 //!
 //! Every cookie of the gateway is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
@@ -33,6 +36,7 @@
 
 use crate::core_api::credential_key;
 use crate::lookup_limits::Value;
+use crate::pages::SignInStop;
 use crate::proxy::gateway_cookie;
 use crate::{Gateway, Site, pages};
 use axum::body::Body;
@@ -42,6 +46,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ruum_core::identity::app_sign_in::wire::RedeemRequest;
 use ruum_core::identity::app_sign_in::{APP_CODE_SECONDS, AppEnv, valid_state};
+use ruum_core::identity::page_language::PageLanguage;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -57,8 +62,14 @@ pub const OLD_VISIT_COOKIE: &str = "__Host-ruum_visit";
 pub const AUTH_COOKIE: &str = "__Host-ruum_auth";
 /// The cookie with the code and the state between the two requests to the callback.
 pub const CODE_COOKIE: &str = "__Host-ruum_code";
-/// How long a sign-in may take from start to callback.
-pub const STATE_SECONDS: i64 = 600;
+/// How long a sign-in may take from start to callback: as long as the sign-in at the platform,
+/// which runs inside it (backlog A-32).
+pub const STATE_SECONDS: i64 = 1200;
+/// The longest sealed state (backlog S-52). The platform takes up to `APP_STATE_MAX`, but for a visitor
+/// without a session it also keeps the whole request, with this state in it, in its own flow cookie
+/// (4000 bytes, in base64), so the state must stay well under that.
+pub const STATE_MAX: usize = 1800;
+const _: () = assert!(STATE_MAX <= ruum_core::identity::app_sign_in::APP_STATE_MAX);
 
 /// A `Set-Cookie` value of the gateway: `__Host-` rules, `HttpOnly`, `SameSite=Lax`.
 pub fn set_cookie(name: &str, value: &str, max_age: Option<i64>) -> String {
@@ -137,7 +148,7 @@ pub async fn gateway_path(
     headers: &HeaderMap,
 ) -> Response {
     match (method.as_str(), uri.path()) {
-        ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri),
+        ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri, headers),
         // The `POST` has a body and is routed before this ([`take_code`]).
         ("GET", CALLBACK_PATH) => callback(gw, site, uri, headers).await,
         ("POST", "/.ruum/v1/auth/logout") => logout(gw, site, headers).await,
@@ -153,7 +164,16 @@ fn nonce_hash(nonce: &str) -> String {
     URL_SAFE_NO_PAD.encode(credential_key(&format!("ruum-auth-nonce\0{nonce}")))
 }
 
-fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
+/// The language of a page for this browser.
+fn language(headers: &HeaderMap) -> PageLanguage {
+    PageLanguage::of_accept_language(
+        headers
+            .get(header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
+fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri, headers: &HeaderMap) -> Response {
     let q = query(uri);
     let return_to = q.get("return_to").map(String::as_str).unwrap_or("/");
     if !valid_return_to(return_to) {
@@ -171,6 +191,10 @@ fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     let Ok(sealed) = gw.tokens.seal(&state, STATE_SECONDS) else {
         return pages::unavailable(site.look());
     };
+    if sealed.len() > STATE_MAX {
+        // The link of the page asks for `/`, whose state always fits.
+        return pages::sign_in_again(site.look(), SignInStop::TooLong, language(headers));
+    }
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     serializer
         .append_pair("app_tenant", &site.resolved.tenant_id.to_string())
@@ -267,20 +291,28 @@ async fn callback(
     uri: &axum::http::Uri,
     headers: &HeaderMap,
 ) -> Response {
-    let refuse = || {
-        let mut r = pages::bad_request(site.look());
-        add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
-        add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
+    let q = query(uri);
+    // The nonce goes only with its own sign-in: one browser has one, so a callback of an older tab
+    // must not end the sign-in that runs in a newer one. The code cookie goes when its code was
+    // used, not for a code in the address.
+    let code_of_cookie = !q.contains_key("code");
+    let refuse = |own_nonce: bool| {
+        let mut r = pages::sign_in_again(site.look(), SignInStop::Expired, language(headers));
+        if own_nonce {
+            add_cookie(&mut r, &set_cookie(AUTH_COOKIE, "", Some(0)));
+        }
+        if code_of_cookie {
+            add_cookie(&mut r, &set_cookie(CODE_COOKIE, "", Some(0)));
+        }
         r
     };
-    let q = query(uri);
     let (code, state) = match (q.get("code"), gateway_cookie(headers, CODE_COOKIE)) {
         (Some(code), _) => (code.clone(), q.get("state").cloned().unwrap_or_default()),
         (None, Some(both)) => match both.split_once('.') {
             Some((code, state)) => (code.to_string(), state.to_string()),
-            None => return refuse(),
+            None => return refuse(false),
         },
-        (None, None) => return refuse(),
+        (None, None) => return refuse(false),
     };
     // Before the state is read: a code that is not looked up stays good for the visitor's next try.
     let lookup = match gw.lookup_limits.enter(Value::code(&code)).await {
@@ -290,7 +322,7 @@ async fn callback(
     let Some(return_to) = checked_state(gw, site, &state, headers) else {
         spend_code(gw, site, &code).await;
         lookup.answered(Some(false));
-        return refuse();
+        return refuse(false);
     };
     let redeemed = gw
         .core
@@ -304,7 +336,7 @@ async fn callback(
         Ok(Some(s)) if is_random_value(&s.session) => s,
         Ok(_) => {
             lookup.answered(Some(false));
-            return refuse();
+            return refuse(true);
         }
         Err(e) => {
             lookup.answered(None);
