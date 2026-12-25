@@ -8245,6 +8245,16 @@ export interface operations {
                     "text/html": string;
                 };
             };
+            /** @description The identity provider does not answer (`unavailable`): nobody refused the sign-in, so try again. A page for a browser (see `loginCallback`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
         };
     };
     loginCallback: {
@@ -8283,6 +8293,16 @@ export interface operations {
             };
             /** @description The sign-in was refused (`unauthenticated`). A page for a browser. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
+            /** @description The identity provider does not answer (`unavailable`): nobody refused the sign-in, so try again. A page for a browser (see `loginCallback`). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

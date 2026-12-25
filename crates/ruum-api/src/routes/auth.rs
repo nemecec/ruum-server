@@ -544,6 +544,16 @@ fn login_refused(reason: &'static str, problem: Problem, error: HttpError) -> Ca
     CallbackError { problem, error }
 }
 
+/// The reason code and the page of a code that gave no login. A provider that did not answer did not
+/// judge the code: that is no refusal (backlog T-561), and the sign-in itself may be fine.
+fn code_failure(e: &Error) -> (&'static str, Problem) {
+    if e.http_status() >= 500 {
+        ("provider_unavailable", Problem::Failed)
+    } else {
+        ("code_refused", Problem::Expired)
+    }
+}
+
 /// Why a callback failed: the answer, and what the page says to a person in a browser.
 struct CallbackError {
     problem: Problem,
@@ -569,8 +579,6 @@ async fn callback_page(
 ) -> Response {
     let answer = failed.error.into_response();
     let problem = match failed.problem {
-        // The provider could not be asked: the sign-in itself may be fine.
-        Problem::Expired if answer.status().is_server_error() => Problem::Failed,
         Problem::Expired => match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
             Some(secret)
                 if ruum_core::identity::auth::authenticate_session(&state.services, &secret)
@@ -716,7 +724,10 @@ async fn finish_callback(
         .oidc
         .finish_login(&code, &start)
         .await
-        .map_err(|e| login_refused("code_refused", Problem::Expired, HttpError(e)))?;
+        .map_err(|e| {
+            let (reason, problem) = code_failure(&e);
+            login_refused(reason, problem, HttpError(e))
+        })?;
     // The allow-list of a closed server (staging, review 1 B-5): an address that is not on it
     // gets no user, no personal tenant and no session. The check runs before the upsert, so
     // nothing is written for a refused address.

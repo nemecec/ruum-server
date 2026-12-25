@@ -348,6 +348,17 @@ paths:
             text/html:
               schema:
                 type: string
+        '503':
+          description: >-
+            The identity provider does not answer (`unavailable`): nobody refused the sign-in, so
+            try again. A page for a browser (see `loginCallback`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
 
   /v1/auth/callback:
     get:
@@ -402,6 +413,17 @@ paths:
                 type: string
         '401':
           description: The sign-in was refused (`unauthenticated`). A page for a browser.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
+        '503':
+          description: >-
+            The identity provider does not answer (`unavailable`): nobody refused the sign-in, so
+            try again. A page for a browser (see `loginCallback`).
           content:
             application/json:
               schema:
