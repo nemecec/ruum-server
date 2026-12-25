@@ -855,8 +855,8 @@ async fn a_purge_waits_for_the_job_and_leaves_no_copy() {
         t.take_over(&t.other_server(), node).await;
         gone(node).await;
     }
-    // The source, which the dead servers may have left closed, was opened each time.
-    assert_eq!(t.engine.reopened(), 2);
+    // The source, which a server may have left closed, was opened each time.
+    assert_eq!(t.engine.reopened(), 4);
 
     // The same for a deleted tenant: a job that runs does not keep the other databases.
     let node = t
@@ -1607,6 +1607,59 @@ async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx
         }
         let left = store.get_copy_job(t, n).await.unwrap();
         assert_eq!(left.is_none(), ended);
+        if ended {
+            continue;
+        }
+        // A server of this release ends the job. While the hook still waits, its delivery ends
+        // the purge; when the previous release answered it already, the end of the job does.
+        let nodes = async || -> i64 {
+            let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+                .await
+                .unwrap();
+            sqlx::query_scalar("select count(*) from nodes where tenant_id = $1 and id = $2")
+                .bind(t)
+                .bind(n)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        };
+        let hook = Uuid::now_v7();
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into provider_deliveries (tenant_id, delivery_id, provider, hook, node_id, \
+             payload) values ($1, $2, 'ruum.databases', 'purged', $3, '{}')",
+        )
+        .bind(t)
+        .bind(hook)
+        .bind(n)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let token = Some(claim_token);
+        assert!(store.delete_copy_job(t, n, token).await.unwrap());
+        assert_eq!(nodes().await, 1);
+        let ClaimOutcome::Claimed { claim_token, .. } = store
+            .start_or_claim_copy_job(&empty_job(t, n, v, user), MINUTE)
+            .await
+            .unwrap()
+        else {
+            panic!("not claimed");
+        };
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        sqlx::query("update provider_deliveries set delivered_at = now() where tenant_id = $1")
+            .bind(t)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let token = Some(claim_token);
+        assert!(store.delete_copy_job(t, n, token).await.unwrap());
+        assert_eq!(nodes().await, 0);
     }
 }
 

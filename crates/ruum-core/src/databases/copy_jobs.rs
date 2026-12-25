@@ -935,6 +935,9 @@ pub(super) async fn pg_expired_copy_jobs(
         .collect())
 }
 
+/// With `claim_token` it also ends the purge of the node, when the `purged` hook was delivered
+/// already: a server of the previous release answers it while the job runs, and then only this
+/// job kept the hidden tombstone. The lock of a hook that waits comes first, as in its delivery.
 pub(super) async fn pg_delete_copy_job(
     s: &PgDatabaseStore,
     tenant: TenantId,
@@ -942,7 +945,20 @@ pub(super) async fn pg_delete_copy_job(
     claim_token: Option<Uuid>,
 ) -> Result<bool> {
     let mut tx = crate::journal::postgres::begin_tenant(&s.pool, tenant).await?;
-    sqlx::query(
+    let hook_waits: Option<i32> = match claim_token {
+        None => None,
+        Some(_) => {
+            sqlx::query_scalar(
+                "select 1 from provider_deliveries where tenant_id = $1 and node_id = $2 \
+                 and hook = 'purged' and delivered_at is null order by seq limit 1 for update",
+            )
+            .bind(tenant)
+            .bind(node)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
+    let done = sqlx::query(
         "delete from database_copy_jobs where tenant_id = $1 and node_id = $2 \
          and ((state <> 'running' and $3::uuid is null) \
               or (state = 'running' and claim_token = $3 and lease_until > clock_timestamp()))",
@@ -952,6 +968,9 @@ pub(super) async fn pg_delete_copy_job(
     .bind(claim_token)
     .execute(&mut *tx)
     .await?;
+    if claim_token.is_some() && done.rows_affected() == 1 && hook_waits.is_none() {
+        crate::providers::postgres::finish_purge(&mut tx, tenant, node).await?;
+    }
     let left: bool = sqlx::query_scalar(
         "select exists (select 1 from database_copy_jobs where tenant_id = $1 and node_id = $2)",
     )

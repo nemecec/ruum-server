@@ -895,12 +895,13 @@ impl Inner {
     }
 
     /// The node of the job was purged: its databases go, the source is opened, and then the job
-    /// goes, so that the `purged` hook can end. The job stays until every name is dropped.
+    /// goes, so that the `purged` hook can end. The job stays until every name is dropped and the
+    /// source is open, however often that takes: nothing else knows either.
     async fn end_purged(&self, attempt: &Attempt<'_>, own: Option<&DatabaseRef>) -> Result<()> {
         let job = attempt.job;
         let (tenant, target) = (job.tenant_id, job.node_id);
         let mut cleaned = self.discard_all(job, own).await;
-        if cleaned.is_ok() && job.attempts > 1 && job.attempts < MAX_CLEANUP_ATTEMPTS {
+        if cleaned.is_ok() {
             cleaned = self.reopen_source_of(job).await;
         }
         if let Err(e) = cleaned {

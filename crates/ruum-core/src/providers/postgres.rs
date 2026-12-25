@@ -104,7 +104,11 @@ pub async fn enqueue(conn: &mut PgConnection, d: &NewDelivery) -> Result<bool> {
 /// the manifest versions and the node, in the transaction that records the delivery. When a
 /// row of the provider still refers to the node, nothing is deleted (a savepoint), a warning
 /// is logged, and the tombstone stays hidden.
-async fn finish_purge(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -> Result<()> {
+pub(crate) async fn finish_purge(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<()> {
     let tombstone: bool = sqlx::query_scalar(
         "select exists (select 1 from nodes where tenant_id = $1 and id = $2 \
          and kind = 'typed' and trashed_at is not null)",

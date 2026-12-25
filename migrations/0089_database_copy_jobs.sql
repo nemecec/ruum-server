@@ -5,7 +5,7 @@
 -- rollback. A purge by such a server deletes the `typed_nodes` row: the trigger below deletes an
 -- ended job with it. A running job may name a half-made copy that only this row knows, so it keeps
 -- the row: the older server then keeps the hidden tombstone of the node, as it does for every row
--- of a provider that is left, and a server of this release drops the copy.
+-- of a provider that is left, and a server of this release drops the copy and then the tombstone.
 --
 -- One row per database node being created, branched or copied (`primary key (tenant_id, node_id)`).
 -- A lease with the database's clock (`claim_token`, `lease_until`, checked with `clock_timestamp()`)
