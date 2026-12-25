@@ -66,7 +66,9 @@ on the data cluster as `ruum_dbhost`. Never copy a label or engine text into a t
   a node that is gone. The owner decides about `drop`.
   **Set it to `report` before you restore the platform database to an earlier time**, and keep it
   so until the list is empty or a person has checked it: every database that was made after that
-  time looks unknown. The mark protects only the ones that were made since card DBCOPY. When several
+  time looks unknown. The mark protects a database only once it is set: at its creation, copy or
+  restore, or by the first hourly look of a release with card DBCOPY (also for older databases). A
+  log line "has no mark" names one that is not protected yet. When several
   platforms use one data cluster, each lists the databases of the others.
 
 ### A restore that does not end

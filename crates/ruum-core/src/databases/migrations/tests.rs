@@ -2500,5 +2500,10 @@ async fn a_run_that_goes_on_is_not_listed_as_failed() {
     };
     assert_eq!(listed().await, [done.value.id]);
     lock.release().await;
+    // The lock broke while the run goes on: the status still says so.
+    let marked = db.mark_updating(w.team.id, node, REASON_MIGRATION).await;
+    assert!(marked.is_some());
+    assert_eq!(listed().await, [done.value.id]);
+    db.unmark(w.team.id, node, marked).await;
     assert_eq!(listed().await, [done.value.id, intent.id]);
 }

@@ -641,6 +641,10 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
     /// (system scan of names only): what the sweep of unknown engine databases compares with.
     async fn known_engine_names(&self) -> Result<Vec<String>>;
 
+    /// The engine database of every `databases` row, of every tenant (system scan of IDs and
+    /// names only): what gets the mark of a database that was handed out.
+    async fn database_refs(&self) -> Result<Vec<DatabaseRef>>;
+
     /// Deletes the job of a purged node: an ended one, or with `claim_token` the one that the
     /// caller holds. False: a running job is there, which may still make a database.
     async fn delete_copy_job(
@@ -754,6 +758,9 @@ struct MemDbInner {
     restore_claims: std::collections::HashSet<uuid::Uuid>,
     /// Durable provisioning and copy jobs (`database_copy_jobs`, card DB-COPY).
     copy_jobs: HashMap<(TenantId, NodeId), copy_jobs::MemCopyJob>,
+    /// The calls of `start_or_claim_copy_job` that fail next (tests).
+    #[cfg(test)]
+    fail_job_starts: usize,
 }
 
 impl MemoryDatabaseStore {
@@ -1132,7 +1139,9 @@ impl DatabaseStore for MemoryDatabaseStore {
             }
         });
         inner.restores.retain(|(j, _)| !j.references(tenant, node));
-        inner.copy_jobs.remove(&(tenant, node));
+        if (inner.copy_jobs.get(&(tenant, node))).is_some_and(|j| !j.is_running()) {
+            inner.copy_jobs.remove(&(tenant, node));
+        }
         inner.nodes.remove(&(tenant, node));
         inner.branches.remove(&(tenant, node));
         Ok(inner.rows.remove(&(tenant, node)).map(|(r, _)| r))
@@ -1270,7 +1279,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         new: &copy_jobs::NewCopyJob,
         lease: std::time::Duration,
     ) -> Result<copy_jobs::ClaimOutcome> {
-        Ok(copy_jobs::mem_start_or_claim_copy_job(self, new, lease))
+        copy_jobs::mem_start_or_claim_copy_job(self, new, lease)
     }
 
     async fn claim_expired_copy_job(
@@ -1327,7 +1336,7 @@ impl DatabaseStore for MemoryDatabaseStore {
         finish: copy_jobs::CopyFinish<'_>,
         made: copy_jobs::CopyMade<'_>,
     ) -> Result<copy_jobs::FinishOutcome> {
-        copy_jobs::mem_finish_copy_job(self, claim_token, row, roles, columns, finish, made)
+        copy_jobs::mem_finish_copy_job(self, claim_token, row, roles, columns, finish, made).await
     }
 
     async fn stop_copy_job(
@@ -1360,6 +1369,10 @@ impl DatabaseStore for MemoryDatabaseStore {
 
     async fn known_engine_names(&self) -> Result<Vec<String>> {
         Ok(copy_jobs::mem_known_engine_names(self))
+    }
+
+    async fn database_refs(&self) -> Result<Vec<DatabaseRef>> {
+        Ok(copy_jobs::mem_database_refs(self))
     }
 
     async fn delete_copy_job(
@@ -2006,7 +2019,8 @@ impl DatabaseStore for PgDatabaseStore {
             "delete from database_restore_points where tenant_id = $1 and node_id = $2",
             "delete from database_columns where tenant_id = $1 and node_id = $2",
             "delete from database_roles where tenant_id = $1 and node_id = $2",
-            "delete from database_copy_jobs where tenant_id = $1 and node_id = $2",
+            "delete from database_copy_jobs where tenant_id = $1 and node_id = $2 \
+             and state <> 'running'",
         ] {
             sqlx::query(stmt)
                 .bind(tenant)
@@ -2213,6 +2227,10 @@ impl DatabaseStore for PgDatabaseStore {
 
     async fn known_engine_names(&self) -> Result<Vec<String>> {
         copy_jobs::pg_known_engine_names(self).await
+    }
+
+    async fn database_refs(&self) -> Result<Vec<DatabaseRef>> {
+        copy_jobs::pg_database_refs(self).await
     }
 
     async fn delete_copy_job(

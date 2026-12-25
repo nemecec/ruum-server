@@ -1084,6 +1084,9 @@ impl DatabaseService {
                     .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
                 return Err(InstallFailure::changed(e));
             }
+            if let Err(e) = engine.mark_in_use(&made.database).await {
+                tracing::warn!(tenant = %ctx.tenant, node = %job.target, error = %e, "a restored database has no mark; the hourly look sets it");
+            }
             made.database
         };
         let sync = RestoredSync {

@@ -4,9 +4,10 @@
 use super::*;
 use crate::databases::branches::CreateBranch;
 use crate::databases::provider::{
-    COPY_LEASE, CopyKillPoint, DatabaseProvider, MAX_COPY_ATTEMPTS, MESSAGE_BRANCH_FAILED,
-    MESSAGE_BRANCH_TOO_LARGE, MESSAGE_COPY_FAILED, NO_JOB_GRACE, NoPlatformCalls, OrphanRound,
-    OrphanSweep, Orphans, ProviderDeps, REASON_BRANCH_FAILED, REASON_COPY_FAILED, REASON_IN_TRASH,
+    COPY_LEASE, CopyKillPoint, DatabaseProvider, MAX_CLEANUP_ATTEMPTS, MAX_COPY_ATTEMPTS,
+    MESSAGE_BRANCH_FAILED, MESSAGE_BRANCH_TOO_LARGE, MESSAGE_COPY_FAILED, NO_JOB_GRACE,
+    NoPlatformCalls, OrphanRound, OrphanSweep, Orphans, ProviderDeps, REASON_BRANCH_FAILED,
+    REASON_COPY_FAILED, REASON_IN_TRASH,
 };
 use crate::databases::tests::{World, ctx, row, seed_pg_database, settled};
 use crate::databases::{
@@ -970,6 +971,99 @@ async fn unknown_engine_databases_are_reported_and_dropped_only_when_sure() {
     assert_eq!(t.emails(t.src).await.len(), 1);
 }
 
+/// Only the mark protects a database when the platform's database went back to a time without its
+/// row and its node. So a restore into a new node sets it, and the hourly look sets it where a
+/// server stopped before it did, or where an earlier release made the database.
+#[tokio::test]
+async fn a_database_that_was_handed_out_is_never_dropped_as_unknown() {
+    use crate::databases::backups::{CreatePoint, RestoreRequest, Target};
+    let t = T::new().await;
+    let db = &t.w.s.databases;
+    let unmarked = async |node| {
+        let name = t.made(node).await.unwrap().engine_name;
+        !t.engine.unmarked(&[name]).await.unwrap().is_empty()
+    };
+    let point = CreatePoint {
+        label: "Now".into(),
+    };
+    let point = db.create_restore_point(&t.a, t.src, point).await.unwrap();
+    let request = RestoreRequest {
+        at: None,
+        restore_point_id: Some(point.value.id),
+        target: Target::NewNode,
+        name: None,
+    };
+    let restored = db.restore_database(&t.a, t.src, request, "").await.unwrap();
+    let restored = restored.value.node.id;
+    until("the restore", async || {
+        t.state(restored).await == ProviderState::Ready
+    })
+    .await;
+    assert!(!unmarked(restored).await);
+
+    let killed = t
+        .killed(CopyJobKind::Copy, CopyKillPoint::AfterFinishBeforeMark)
+        .await;
+    assert!(unmarked(killed).await);
+    let mut sweep = OrphanSweep::new(Orphans::Report);
+    let round = db.sweep_orphan_databases(&mut sweep).await.unwrap();
+    assert_eq!(round, OrphanRound::default());
+    assert!(!unmarked(killed).await);
+
+    let mut lost = Vec::new();
+    for node in [restored, killed] {
+        lost.push(t.made(node).await.unwrap().engine_name);
+        // Without the row, the purge of the node leaves the engine database.
+        t.store().delete(t.tenant(), node).await.unwrap();
+        t.w.s.nodes.trash(&t.a, node, None).await.unwrap();
+        t.w.s.nodes.purge(&t.a, node).await.unwrap();
+        t.deliver().await;
+        assert!(
+            t.w.s
+                .typed_nodes
+                .get(t.tenant(), node)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    lost.sort();
+    let mut sweep = OrphanSweep::new(Orphans::Drop);
+    sweep.min_age = Duration::ZERO;
+    for _ in 0..3 {
+        let round = db.sweep_orphan_databases(&mut sweep).await.unwrap();
+        assert!(round.dropped.is_empty());
+        let mut found: Vec<_> = round.found.into_iter().map(|d| d.engine_name).collect();
+        found.sort();
+        assert_eq!(found, lost);
+    }
+}
+
+/// During a rolling release a server of the previous one answers the `purged` hook and writes its
+/// row after it: the running job keeps the hidden tombstone, so the row fits. The end of the job
+/// drops that database too.
+#[tokio::test]
+async fn a_late_row_of_the_previous_release_does_not_outlive_the_purge() {
+    let t = T::new().await;
+    let node = t
+        .killed(CopyJobKind::Copy, CopyKillPoint::AfterEngineBeforeFinish)
+        .await;
+    let old = t.stray(node).await;
+    t.w.s.nodes.trash(&t.a, node, None).await.unwrap();
+    t.w.s.nodes.purge(&t.a, node).await.unwrap();
+    let late = DatabaseRow {
+        engine_name: old.engine_name,
+        ..row(t.tenant(), node, EngineKind::Sqlite)
+    };
+    t.store().insert(&late, &[]).await.unwrap();
+    assert_eq!(t.engine_names(node).await.len(), 2);
+    t.take_over(&t.other_server(), node).await;
+    assert!(t.engine_names(node).await.is_empty());
+    assert!(t.made(node).await.is_none());
+    let job = t.store().get_copy_job(t.tenant(), node).await.unwrap();
+    assert!(job.is_none());
+}
+
 // ------------------------------------------------------------------------------ the source
 
 /// DB-5: the next try opens the source again (a server that died during the copy left it closed
@@ -1070,6 +1164,43 @@ async fn a_failed_job_ends_after_its_source_is_open() {
     t.take_over(&other, node).await;
     assert_eq!(t.engine.reopened(), 1);
     assert_eq!(t.state(node).await, ProviderState::Failed);
+}
+
+/// The person hears `failed` after the last try of the clean-up, and the job goes on until the
+/// half copy is gone and the source is open: nothing else knows about them.
+#[tokio::test]
+async fn a_clean_up_that_fails_goes_on_after_the_failed_report() {
+    let t = T::new().await;
+    let node = t
+        .killed(CopyJobKind::Copy, CopyKillPoint::BeforeEngine)
+        .await;
+    let other = t.other_server();
+    t.store().set_restoring(t.tenant(), t.src, true);
+    for _ in 2..MAX_CLEANUP_ATTEMPTS {
+        t.take_over(&other, node).await;
+        assert_eq!(t.state(node).await, ProviderState::Provisioning);
+    }
+    for _ in 0..2 {
+        t.take_over(&other, node).await;
+        assert_eq!(t.state(node).await, ProviderState::Failed);
+        let job = t.job(node).await;
+        assert_eq!(job.state, CopyJobState::Running);
+        assert!(t.store().copy_wait(t.tenant(), node) > 20 * MINUTE);
+        // Also when the report was lost.
+        let status = t
+            .other_server()
+            .get_typed_node_status(t.tenant(), node)
+            .await
+            .unwrap();
+        assert_eq!(status.state, ProviderState::Failed);
+        assert_eq!(status.reason.as_deref(), Some(REASON_COPY_FAILED));
+    }
+    t.store().set_restoring(t.tenant(), t.src, false);
+    t.take_over(&other, node).await;
+    assert_eq!(t.engine.reopened(), 1);
+    assert_eq!(t.job(node).await.state, CopyJobState::Failed);
+    assert_eq!(t.state(node).await, ProviderState::Failed);
+    assert!(t.made(node).await.is_none());
 }
 
 // ------------------------------------------------------------------------------- the trash
@@ -1210,6 +1341,83 @@ async fn a_new_database_reports_the_version_it_was_made_from() {
         .unwrap();
     t.reconcile(&t.other_server()).await;
     assert_eq!(t.typed(node).await.observed_version, Some(v1));
+}
+
+/// Counts the lens rebuilds after a manifest change; the first one fails.
+#[derive(Default)]
+struct Rebuilds(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::privacy::MaskingRules for Rebuilds {
+    async fn classes_changed(&self, _: TenantId, _: NodeId) -> Result<()> {
+        Ok(())
+    }
+
+    async fn manifest_changed(&self, _: TenantId, _: NodeId) -> Result<()> {
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Err(Error::Internal("no lens".into())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A server of the previous release made the database and died before its report: nobody knows
+/// from which manifest. The lens is built from the newest one before that version is reported,
+/// so a class that became `secret` meanwhile hides its column.
+#[tokio::test]
+async fn a_database_of_an_unknown_version_gets_the_newest_lens_first() {
+    let t = T::new().await;
+    let node = t.copy().await;
+    let db = t.stray(node).await;
+    let made = DatabaseRow {
+        engine_name: db.engine_name,
+        ..row(t.tenant(), node, EngineKind::Sqlite)
+    };
+    t.store().insert(&made, &[]).await.unwrap();
+    let v1 = t.typed(node).await.desired_version;
+    let mut m = t.store().manifest(t.tenant(), v1).await.unwrap().unwrap();
+    m["data_classes"] = json!({ "main.people.email": "secret" });
+    let v2 = t
+        .store()
+        .put_manifest(&t.a, node, &m, None, v1, None)
+        .await
+        .unwrap()
+        .value;
+    let rules = Arc::new(Rebuilds::default());
+    let server = Arc::new(DatabaseProvider::new(ProviderDeps {
+        masking: rules.clone(),
+        ..t.deps(i64::MAX)
+    }));
+    assert_eq!(t.reconcile(&server).await.stored, 0);
+    assert_eq!(t.state(node).await, ProviderState::Provisioning);
+    assert_eq!(t.reconcile(&server).await.stored, 1);
+    let typed = t.typed(node).await;
+    assert_eq!(typed.state, ProviderState::Ready);
+    assert_eq!(typed.observed_version, Some(v2));
+    assert_eq!(rules.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A short failure of the platform's database when a branch starts costs nothing. A longer one
+/// ends the branch as failed at once: nobody makes it, and it must not wait for a day.
+#[tokio::test]
+async fn a_branch_whose_job_was_not_written_does_not_wait_for_a_day() {
+    let t = T::new().await;
+    t.store().fail_job_starts(1);
+    let node = t.branch("short").await;
+    until("the branch", async || {
+        t.state(node).await == ProviderState::Ready
+    })
+    .await;
+    t.assert_ready(node).await;
+
+    t.store().fail_job_starts(usize::MAX);
+    let node = t.branch("long").await;
+    let typed = t.typed(node).await;
+    assert_eq!(typed.state, ProviderState::Failed);
+    assert_eq!(typed.reason.as_deref(), Some(REASON_BRANCH_FAILED));
+    assert_eq!(typed.message.as_deref(), Some(MESSAGE_BRANCH_FAILED));
+    let job = t.store().get_copy_job(t.tenant(), node).await.unwrap();
+    assert!(job.is_none());
 }
 
 /// DB-4: the size of the source counts again under its lock, right before the copy. DB-10: the
@@ -1675,6 +1883,16 @@ async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx
             .unwrap();
         tx.commit().await.unwrap();
         let token = Some(claim_token);
+        // The previous release writes the row of its own copy after the hook ended. The end of the
+        // purge fails then and keeps the job, which alone leads to that row; the delete of the row
+        // keeps a running job too.
+        store
+            .insert(&row(t, n, EngineKind::Postgres), &[])
+            .await
+            .unwrap();
+        assert!(store.delete_copy_job(t, n, token).await.is_err());
+        assert!(store.delete(t, n).await.unwrap().is_some());
+        assert!(store.get_copy_job(t, n).await.unwrap().is_some());
         // An error that may go away keeps the job, so that its next holder ends the purge.
         for stmt in [
             "create function refuse() returns trigger language plpgsql as \
@@ -1693,6 +1911,64 @@ async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx
         assert!(store.delete_copy_job(t, n, token).await.unwrap());
         assert_eq!(nodes().await, 0);
     }
+}
+
+/// The connection that holds the source's lock breaks during the commit: another server could
+/// apply a migration, and the copy would list it without having its schema. Nothing is committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_copy_commits_only_while_its_source_is_locked(pool: sqlx::PgPool) {
+    let store = PgDatabaseStore::new(pool.clone());
+    let (t, n, v) = seed_pg_database(&pool, "postgres").await;
+    let user = owner(&pool, t, n).await;
+    let source = NodeId::new();
+    let new = NewCopyJob {
+        kind: CopyJobKind::Copy,
+        source_node_id: Some(source),
+        data: Some(DataCopy::Full),
+        ..empty_job(t, n, v, user)
+    };
+    let ClaimOutcome::Claimed { claim_token, .. } =
+        store.start_or_claim_copy_job(&new, MINUTE).await.unwrap()
+    else {
+        panic!("not claimed");
+    };
+    let db = row(t, n, EngineKind::Postgres);
+    let finish = async || {
+        let mut lock = store.lock_migrations(t, source, MINUTE).await.unwrap();
+        let made = CopyMade {
+            version: v,
+            message: None,
+        };
+        let history = CopiedHistory::Of(source);
+        let finish = CopyFinish::Copy {
+            history,
+            lock: &mut lock,
+        };
+        store
+            .finish_copy_job(claim_token, &db, &[], &[], finish, made)
+            .await
+    };
+    for stmt in [
+        "create function cut() returns trigger language plpgsql as $$ begin \
+         perform pg_terminate_backend(pid, 5000) from pg_locks \
+         where locktype = 'advisory' and granted and pid <> pg_backend_pid() \
+         and database = (select oid from pg_database where datname = current_database()); \
+         return new; end $$",
+        "create trigger cut before insert on databases for each row execute function cut()",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+    }
+    assert!(finish().await.is_err());
+    assert!(store.get(t, n).await.unwrap().is_none());
+    let job = store.get_copy_job(t, n).await.unwrap().unwrap();
+    assert_eq!(job.state, CopyJobState::Running);
+    sqlx::query("drop trigger cut on databases")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(finish().await.unwrap(), FinishOutcome::Committed);
+    let refs = store.database_refs().await.unwrap();
+    assert_eq!(refs, [db.database_ref()]);
 }
 
 /// The tenant filter of every query on the jobs, with row-level security off.

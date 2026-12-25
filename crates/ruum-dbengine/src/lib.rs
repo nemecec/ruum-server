@@ -93,6 +93,9 @@ pub trait DatabaseEngine: Send + Sync {
     /// database went back to an earlier time.
     async fn mark_in_use(&self, db: &DatabaseRef) -> Result<(), EngineError>;
 
+    /// Which of these databases exist and have no mark of [`DatabaseEngine::mark_in_use`].
+    async fn unmarked(&self, names: &[String]) -> Result<Vec<String>, EngineError>;
+
     /// The open databases of the engine whose names are not in `known`. Snapshots of restore
     /// points are not databases and are left out.
     async fn unknown_databases(

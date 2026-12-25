@@ -103,8 +103,8 @@ pub async fn enqueue(conn: &mut PgConnection, d: &NewDelivery) -> Result<bool> {
 /// provider deletes its rows when it takes the hook; then this deletes the `typed_nodes` row,
 /// the manifest versions and the node, in the transaction that records the delivery. When a
 /// row of the provider still refers to the node, nothing is deleted (a savepoint), a warning
-/// is logged, and the tombstone stays hidden. False: something else stopped it, and another try
-/// can end it (a caller that nobody calls again for this node must not commit then).
+/// is logged, and the tombstone stays hidden: false. A caller that nobody calls again for this
+/// node must not commit then.
 pub(crate) async fn finish_purge(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -161,7 +161,7 @@ pub(crate) async fn finish_purge(
                 sqlstate = ?code,
                 "the purged typed node keeps its tombstone: a row still refers to it"
             );
-            return Ok(code.as_deref() == Some("23503"));
+            return Ok(false);
         }
     }
     Ok(true)

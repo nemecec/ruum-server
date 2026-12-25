@@ -15,6 +15,7 @@
 //!
 //! Between two attempts the job has no holder, and its lease is the time of the next one.
 
+use super::migrations::MigrationLock;
 use super::{
     BranchCreated, CopiedHistory, DatabaseRow, MemoryDatabaseStore, PgDatabaseStore, classes,
     data_copy_from, data_copy_name, insert_branch_rows, insert_copy_rows, insert_database_row,
@@ -23,7 +24,7 @@ use crate::actor::{Actor, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::providers::{DataCopy, DeliveryId};
-use ruum_dbengine::EngineRole;
+use ruum_dbengine::{DatabaseRef, EngineRole};
 use sqlx::Row;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -136,12 +137,36 @@ pub enum ClaimOutcome {
     Missing,
 }
 
-/// What a leased copy job writes alongside the `databases` row when it commits.
-#[derive(Clone, Debug)]
+/// What a leased copy job writes alongside the `databases` row when it commits. `lock`: the
+/// migration lock of the source, held since before the engine's copy.
+#[derive(Debug)]
 pub enum CopyFinish<'a> {
     Empty,
-    Branch(&'a BranchCreated),
-    Copy(CopiedHistory),
+    Branch {
+        created: &'a BranchCreated,
+        lock: &'a mut MigrationLock,
+    },
+    Copy {
+        history: CopiedHistory,
+        lock: &'a mut MigrationLock,
+    },
+}
+
+impl CopyFinish<'_> {
+    /// Asked after the applied migrations of the source were read for the new database, and
+    /// before the commit: a lock that is still held now was held during that read, so they are
+    /// exactly the ones whose schema is in the copy. An error: nothing is committed.
+    async fn source_was_locked(&mut self) -> Result<()> {
+        let held = match self {
+            CopyFinish::Empty => true,
+            CopyFinish::Branch { lock, .. } | CopyFinish::Copy { lock, .. } => lock.held().await,
+        };
+        if held {
+            Ok(())
+        } else {
+            Err(super::provider::source_lock_lost())
+        }
+    }
 }
 
 /// Outcome of [`super::DatabaseStore::finish_copy_job`].
@@ -220,6 +245,10 @@ impl MemCopyJob {
         }
     }
 
+    pub(super) fn is_running(&self) -> bool {
+        self.state == CopyJobState::Running
+    }
+
     fn holds_lease(&self, token: Uuid, now: OffsetDateTime) -> bool {
         self.state == CopyJobState::Running
             && self.claim_token == Some(token)
@@ -238,6 +267,13 @@ impl MemoryDatabaseStore {
         if let Some(j) = self.lock().copy_jobs.get_mut(&(tenant, node)) {
             j.lease_until = Some(crate::now() - time::Duration::seconds(1));
         }
+    }
+
+    /// The next `n` calls of `start_or_claim_copy_job` fail, as a store that does not answer
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn fail_job_starts(&self, n: usize) {
+        self.lock().fail_job_starts = n;
     }
 
     /// The time until the next try of a job (tests).
@@ -285,7 +321,19 @@ pub(super) fn mem_start_or_claim_copy_job(
     s: &MemoryDatabaseStore,
     new: &NewCopyJob,
     lease: Duration,
-) -> ClaimOutcome {
+) -> Result<ClaimOutcome> {
+    #[cfg(test)]
+    {
+        let mut inner = s.lock();
+        if inner.fail_job_starts > 0 {
+            inner.fail_job_starts -= 1;
+            return Err(Error::Internal("injected store failure".into()));
+        }
+    }
+    Ok(mem_start_or_claim(s, new, lease))
+}
+
+fn mem_start_or_claim(s: &MemoryDatabaseStore, new: &NewCopyJob, lease: Duration) -> ClaimOutcome {
     let now = crate::now();
     let until = now + time_duration(lease);
     if s.nodes
@@ -408,15 +456,16 @@ pub(super) fn mem_add_copy_engine_name(
     true
 }
 
-pub(super) fn mem_finish_copy_job(
+pub(super) async fn mem_finish_copy_job(
     s: &MemoryDatabaseStore,
     claim_token: Uuid,
     row: &DatabaseRow,
     roles: &[EngineRole],
     columns: &[classes::ColumnRow],
-    finish: CopyFinish<'_>,
+    mut finish: CopyFinish<'_>,
     made: CopyMade<'_>,
 ) -> Result<FinishOutcome> {
+    finish.source_was_locked().await?;
     let now = crate::now();
     let tenant = row.tenant_id;
     let node = row.node_id;
@@ -424,7 +473,7 @@ pub(super) fn mem_finish_copy_job(
         return Ok(FinishOutcome::LeaseLost);
     }
     let source_revision = match finish {
-        CopyFinish::Branch(_) => {
+        CopyFinish::Branch { .. } => {
             let Some(source) = row.branch_of else {
                 return Err(Error::Internal(
                     "finish_copy_job(Branch) of a row without branch_of".into(),
@@ -450,7 +499,7 @@ pub(super) fn mem_finish_copy_job(
     }
     match finish {
         CopyFinish::Empty => s.put_rows(&mut inner, row, roles, columns)?,
-        CopyFinish::Branch(created) => s.put_branch(
+        CopyFinish::Branch { created, .. } => s.put_branch(
             &mut inner,
             row,
             roles,
@@ -458,7 +507,7 @@ pub(super) fn mem_finish_copy_job(
             created,
             source_revision.unwrap_or(1),
         )?,
-        CopyFinish::Copy(history) => s.put_copy(&mut inner, row, roles, columns, history)?,
+        CopyFinish::Copy { history, .. } => s.put_copy(&mut inner, row, roles, columns, history)?,
     }
     if let Some(job) = inner.copy_jobs.get_mut(&key) {
         job.state = CopyJobState::Ready;
@@ -535,6 +584,14 @@ pub(super) fn mem_known_engine_names(s: &MemoryDatabaseStore) -> Vec<String> {
         .filter(|j| j.state == CopyJobState::Running)
         .flat_map(|j| j.engine_names.clone());
     rows.chain(running).collect()
+}
+
+pub(super) fn mem_database_refs(s: &MemoryDatabaseStore) -> Vec<DatabaseRef> {
+    s.lock()
+        .rows
+        .values()
+        .map(|(r, _)| r.database_ref())
+        .collect()
 }
 
 pub(super) fn mem_delete_copy_job(
@@ -788,7 +845,7 @@ pub(super) async fn pg_finish_copy_job(
     row: &DatabaseRow,
     roles: &[EngineRole],
     columns: &[classes::ColumnRow],
-    finish: CopyFinish<'_>,
+    mut finish: CopyFinish<'_>,
     made: CopyMade<'_>,
 ) -> Result<FinishOutcome> {
     let tenant = row.tenant_id;
@@ -825,20 +882,21 @@ pub(super) async fn pg_finish_copy_job(
         tx.rollback().await?;
         return Ok(FinishOutcome::LeaseLost);
     }
-    match finish {
+    match &finish {
         CopyFinish::Empty => {
             insert_database_row(&mut tx, row, roles).await?;
             for c in columns {
                 classes::postgres::insert_row(&mut tx, tenant, node, c).await?;
             }
         }
-        CopyFinish::Branch(created) => {
+        CopyFinish::Branch { created, .. } => {
             insert_branch_rows(&mut tx, row, roles, columns, created).await?;
         }
-        CopyFinish::Copy(history) => {
-            insert_copy_rows(&mut tx, row, roles, columns, history).await?;
+        CopyFinish::Copy { history, .. } => {
+            insert_copy_rows(&mut tx, row, roles, columns, *history).await?;
         }
     }
+    finish.source_was_locked().await?;
     tx.commit().await?;
     Ok(FinishOutcome::Committed)
 }
@@ -923,6 +981,25 @@ pub(super) async fn pg_known_engine_names(s: &PgDatabaseStore) -> Result<Vec<Str
     Ok(names)
 }
 
+/// The engine database of every `databases` row, of every tenant.
+pub(super) async fn pg_database_refs(s: &PgDatabaseStore) -> Result<Vec<DatabaseRef>> {
+    let mut tx = begin_system(s).await?;
+    let rows: Vec<(Uuid, Uuid, String, String)> =
+        sqlx::query_as("select tenant_id, node_id, cluster, engine_name from databases")
+            .fetch_all(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(tenant_id, node_id, cluster, engine_name)| DatabaseRef {
+            tenant_id,
+            node_id,
+            cluster,
+            engine_name,
+        })
+        .collect())
+}
+
 pub(super) async fn pg_expired_copy_jobs(
     s: &PgDatabaseStore,
     limit: usize,
@@ -979,7 +1056,8 @@ pub(super) async fn pg_delete_copy_job(
         && hook_waits.is_none()
         && !crate::providers::postgres::finish_purge(&mut tx, tenant, node).await?
     {
-        // The job stays, and its next holder tries again.
+        // The job stays, and its next holder tries again: a server of the previous release may
+        // have written the row of the node a moment ago, and only this job leads to it.
         return Err(Error::Internal("the purge of a node did not end".into()));
     }
     let left: bool = sqlx::query_scalar(

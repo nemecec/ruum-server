@@ -418,6 +418,12 @@ impl DatabaseEngine for MemoryEngine {
         Ok(())
     }
 
+    async fn unmarked(&self, names: &[String]) -> Result<Vec<String>, EngineError> {
+        let dbs = self.dbs.lock();
+        let unmarked = |n: &&String| dbs.get(*n).is_some_and(|e| !e.in_use);
+        Ok(names.iter().filter(unmarked).cloned().collect())
+    }
+
     async fn unknown_databases(
         &self,
         known: &[String],

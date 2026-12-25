@@ -556,6 +556,10 @@ impl DatabaseEngine for PostgresEngine {
         unfinished::mark_in_use(self, db).await
     }
 
+    async fn unmarked(&self, names: &[String]) -> Result<Vec<String>, EngineError> {
+        unfinished::unmarked(self, names).await
+    }
+
     async fn unknown_databases(
         &self,
         known: &[String],

@@ -918,7 +918,8 @@ impl DatabaseService {
     /// server that stops leaves a trace (D2-5). Nobody may read `failed` of a run that goes on: a
     /// run holds the migration lock of the database, so while that lock is busy every intent row is
     /// left out (the clocks of the servers differ, so it need not be the newest row). The status
-    /// of the database says `updating` meanwhile.
+    /// of the database says `updating` meanwhile; a run whose lock broke goes on without it, so
+    /// that status counts too.
     pub async fn list_migrations(
         &self,
         ctx: &Context,
@@ -932,7 +933,7 @@ impl DatabaseService {
         let mut rows = d.store.list_migrations(ctx.tenant, id, &page).await?;
         let intent = |r: &MigrationRow| r.error.as_deref() == Some(RUN_STARTED);
         if rows.items.iter().any(intent) {
-            match d
+            let goes_on = match d
                 .store
                 .lock_migrations(ctx.tenant, id, LIST_LOCK_WAIT)
                 .await
@@ -942,11 +943,15 @@ impl DatabaseService {
                     let again = d.store.list_migrations(ctx.tenant, id, &page).await;
                     lock.release().await;
                     rows = again?;
+                    let typed = self.typed_row(ctx.tenant, id).await?;
+                    typed.state == ProviderState::Updating
+                        && typed.reason.as_deref() == Some(REASON_MIGRATION)
                 }
-                Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => {
-                    rows.items.retain(|r| !intent(r));
-                }
+                Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => true,
                 Err(e) => return Err(e),
+            };
+            if goes_on {
+                rows.items.retain(|r| !intent(r));
             }
         }
         Ok(Page {

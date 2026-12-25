@@ -561,6 +561,60 @@ async fn a_half_made_copy_goes_by_its_name_and_the_source_stays() {
     }
 }
 
+/// `unmarked` names the databases that exist and have no mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_and_handed_out_databases_differ_by_the_mark() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let name = f.db().engine_name.clone();
+    let names = [name.clone(), "d_00000000000000ff".to_string()];
+    assert_eq!(engine.unmarked(&names).await.unwrap(), [name]);
+    engine.mark_in_use(f.db()).await.unwrap();
+    assert!(engine.unmarked(&names).await.unwrap().is_empty());
+    assert!(!engine.drop_unfinished(f.db(), true).await.unwrap());
+    engine.drop_database(f.db()).await.unwrap();
+}
+
+/// A drop that stopped after the database was gone leaves marked roles: the next one ends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_drop_that_was_cut_off_leaves_no_roles() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let db = f.db().clone();
+    let state = engine.resolve(&db).await.unwrap();
+    let roles = state.meta.roles.clone();
+    super::app_roles::mark_for_drop(&engine, &db.engine_name, state.meta.tenant_id, &[], &roles)
+        .await
+        .unwrap();
+    drop(state);
+    engine.forget(&db.engine_name);
+    let count = async || -> i64 {
+        let mut admin = engine.admin().await.unwrap();
+        sqlx::query_scalar(
+            "select count(*) from pg_catalog.pg_roles r \
+             where pg_catalog.shobj_description(r.oid, 'pg_authid') like '%' || $1 || '%'",
+        )
+        .persistent(false)
+        .bind(&db.engine_name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    };
+    {
+        let mut admin = engine.admin().await.unwrap();
+        setup::run(
+            &mut admin,
+            "drop",
+            format!("drop database {} with (force)", db.engine_name),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(count().await > 0);
+    assert!(engine.drop_unfinished(&db, true).await.unwrap());
+    assert_eq!(count().await, 0);
+}
+
 /// The drop of a copy that was handed over ends its roles too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handed_over_copy_goes_with_its_roles() {

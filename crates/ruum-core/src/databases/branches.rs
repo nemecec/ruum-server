@@ -390,7 +390,7 @@ pub(super) async fn make_branch(attempt: &Attempt<'_>) -> Result<MadeOutcome> {
     let columns = branch_columns(&source_rows, &live, version, crate::now());
     // One transaction: verify the lease, mark the job ready, and write the `databases` row,
     // roles, copied migration rows, column rows and `database.branch_created` journal entry.
-    if !attempt.may_commit(Some(&mut lock)).await? {
+    if !attempt.may_commit().await? {
         return Ok(MadeOutcome::LeaseLost);
     }
     let done = deps
@@ -400,11 +400,14 @@ pub(super) async fn make_branch(attempt: &Attempt<'_>) -> Result<MadeOutcome> {
             &row,
             &created.roles,
             &columns,
-            CopyFinish::Branch(&super::BranchCreated {
-                by: job.actor,
-                constraints_left_out: created.left_out.len(),
-                masked_as,
-            }),
+            CopyFinish::Branch {
+                created: &super::BranchCreated {
+                    by: job.actor,
+                    constraints_left_out: created.left_out.len(),
+                    masked_as,
+                },
+                lock: &mut lock,
+            },
             CopyMade {
                 version,
                 message: message.as_deref(),
@@ -530,9 +533,9 @@ impl DatabaseService {
         d.store.created(&written.value, version, &manifest);
         // The branch counts now: another new branch or a plan change may go on.
         drop(limits_hold);
-        // Start the copy. A failure here leaves the row `provisioning`; after a restart the
-        // reconciler's create of the node is refused (`branch_source_lost`), so it ends
-        // `failed`.
+        // Start the copy. The same create goes again when the platform's database did not answer
+        // (the job is written once); a branch that still has no job ends `failed` now, because
+        // nothing else would start it.
         let create = CreateTypedNodeRequest {
             tenant_id: ctx.tenant,
             node_id: node,
@@ -547,15 +550,8 @@ impl DatabaseService {
             by: ctx.actor.into(),
         };
         let delivery = crate::providers::reconciler::create_delivery_id(ctx.tenant, node, version);
-        use crate::providers::Provider;
-        match d.provider.create_typed_node(delivery, create).await {
-            Ok(reply) => self.store_status(ctx.tenant, reply.into_inner()).await,
-            Err(e) => tracing::warn!(
-                tenant = %ctx.tenant,
-                node = %node,
-                error = %crate::providers::store::error_text(&e),
-                "createTypedNode of a branch failed"
-            ),
+        if let Some(status) = d.provider.start_branch(delivery, create).await {
+            self.store_status(ctx.tenant, status).await;
         }
         let db = self.view(ctx, written.value).await?;
         Ok(Written {

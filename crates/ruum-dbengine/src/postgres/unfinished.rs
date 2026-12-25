@@ -7,7 +7,7 @@
 use super::errors::internal;
 use super::lens::ident;
 use super::setup::{self, run};
-use super::{PostgresEngine, copy, is_db_name};
+use super::{PostgresEngine, app_roles, copy, is_db_name};
 use crate::{DatabaseRef, EngineError, UnknownDatabase};
 use sqlx::{Connection, Row};
 
@@ -42,6 +42,8 @@ pub(super) async fn drop_unfinished(
     let (open, in_use) = match look(engine, name).await? {
         None => {
             engine.forget(name);
+            // An earlier try may have stopped between the database and its roles.
+            app_roles::drop_marked(engine, name).await?;
             return Ok(true);
         }
         Some(found) => found,
@@ -65,6 +67,9 @@ pub(super) async fn drop_unfinished(
         format!("drop database if exists {} with (force)", ident(name)),
     )
     .await?;
+    drop(admin);
+    // The roles that the ordinary drop marked before it failed.
+    app_roles::drop_marked(engine, name).await?;
     Ok(true)
 }
 
@@ -88,6 +93,25 @@ pub(super) async fn mark_again(engine: &PostgresEngine, db: &DatabaseRef) {
     if mark_in_use(engine, db).await.is_err() {
         tracing::warn!(database = %db.engine_name, "a restored database has no mark");
     }
+}
+
+pub(super) async fn unmarked(
+    engine: &PostgresEngine,
+    names: &[String],
+) -> Result<Vec<String>, EngineError> {
+    let mut admin = engine.admin().await?;
+    sqlx::query_scalar(
+        "select datname::text from pg_catalog.pg_database \
+         where datname::text = any($1::text[]) \
+         and pg_catalog.shobj_description(oid, 'pg_database') is distinct from $2 \
+         order by datname",
+    )
+    .persistent(false)
+    .bind(names)
+    .bind(IN_USE)
+    .fetch_all(&mut *admin)
+    .await
+    .map_err(|e| internal("list the databases without a mark", e))
 }
 
 pub(super) async fn unknown(
