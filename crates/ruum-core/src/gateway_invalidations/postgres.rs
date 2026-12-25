@@ -58,6 +58,22 @@ pub(crate) async fn record_about(
     Ok(())
 }
 
+/// The custom domains of a workspace whose apps may be back from the trash. A gateway keeps "no such
+/// domain" by the host only, so no other row reaches it. More domains than this wait for the time
+/// limit of the cache.
+pub(crate) async fn record_domains(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+    sqlx::query(
+        "insert into gateway_invalidations (tenant_id, kind, app_id, host) \
+         select tenant_id, $2, app_node_id, host from app_domains \
+         where tenant_id = $1 and state = 'active' limit 200 on conflict do nothing",
+    )
+    .bind(tenant.0)
+    .bind(InvalidationKind::DomainChanged.as_i16())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub struct PgGatewayInvalidations {
     pool: PgPool,
     max_items: usize,

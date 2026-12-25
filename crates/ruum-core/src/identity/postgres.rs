@@ -901,8 +901,11 @@ impl IdentityStore for PgIdentityStore {
             && app_sign_in::AppEnv::parse(&env) == Some(binding.environment)
             && deployment == binding.deployment_id
             && secret::constant_time_eq(&stored_state, &app_sign_in::state_hash(state));
+        // The lock puts this and a sign-out in one order: the sign-out finds the new app session
+        // and tells the gateways, or this waits for it and finds no session (card GW-FEED).
         let live: Option<Uuid> = sqlx::query_scalar(crate::sql!(
-            "select s.id from sessions s where s.id = $1 and s.user_id = $2 and {SESSION_LIVES}"
+            "select s.id from sessions s where s.id = $1 and s.user_id = $2 and {SESSION_LIVES} \
+             for share of s"
         ))
         .bind(platform_session)
         .bind(user)

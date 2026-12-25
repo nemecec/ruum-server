@@ -1116,6 +1116,13 @@ impl PgAppStore {
             )
             .await?;
         }
+        if release.is_some() || row.state == DeploymentState::Ready {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::app_changed(tenant, d.app_node_id),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(Some(row))
     }

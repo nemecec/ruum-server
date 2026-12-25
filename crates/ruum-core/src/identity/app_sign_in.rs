@@ -1186,9 +1186,36 @@ mod conformance {
         );
     }
 
+    /// A code that is redeemed while the person signs out: it waits, and gets no session that the
+    /// gateways would not hear the end of (card GW-FEED). Only Postgres has two at once.
+    async fn a_code_waits_for_a_sign_out(a: Area) {
+        let Some(pool) = a.pool.clone() else { return };
+        let (u, t, ps) = person(&a, "race").await;
+        let b = AppBinding::live(t, NodeId::new());
+        let c = code(&a, b, u, ps).await;
+        let mut sign_out = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *sign_out)
+            .await
+            .unwrap();
+        sqlx::query("update sessions set ended_at = now() where id = $1")
+            .bind(ps)
+            .execute(&mut *sign_out)
+            .await
+            .unwrap();
+        let identity = a.identity.clone();
+        let redeem =
+            tokio::spawn(async move { identity.redeem_app_code(&b, &c, "the-state").await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!redeem.is_finished(), "it does not wait for the sign-out");
+        sign_out.commit().await.unwrap();
+        assert!(redeem.await.unwrap().unwrap().is_none());
+    }
+
     crate::conformance!(
         codes_are_bound_and_used_once,
         app_sessions_end_with_the_platform_session,
+        a_code_waits_for_a_sign_out,
         an_expired_code_is_refused,
     );
 }

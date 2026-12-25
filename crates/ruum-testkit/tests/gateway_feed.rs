@@ -189,6 +189,17 @@ async fn steps(cx: &Ctx, postgres: bool) -> Result<(), Fail> {
             .await;
         assert_eq!(items[0].host.as_deref(), Some(row.host.as_str()));
     }
+    // An app that comes back: a gateway knows "no such domain" only by the host.
+    for (step, back) in [("trash", false), ("restore", true)] {
+        let req = post(cx, format!("/v1/nodes/{app}/{step}")).json(json!({}));
+        cx.ok(Who::Owner, req, &[200]).await?;
+        let items = feed.news().await;
+        assert!(items.iter().any(|i| i.kind == "tenant_apps_changed"));
+        if postgres {
+            let host = |i: &InvalidationItem| i.host.as_deref() == Some(row.host.as_str());
+            assert_eq!(items.iter().any(host), back, "{step}: {items:?}");
+        }
+    }
     let now = next();
     let lost = CheckUpdate::ActiveCnameLost {
         now,
