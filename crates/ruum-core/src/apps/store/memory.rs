@@ -726,6 +726,15 @@ impl AppStore for MemoryAppStore {
         Ok(self.st().tenants.get(&tenant).cloned())
     }
 
+    async fn settings_of_tenants(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<HashMap<TenantId, TenantAppSettings>> {
+        let st = self.st();
+        let found = tenants.iter().filter_map(|t| st.tenants.get(t));
+        Ok(found.map(|s| (s.tenant_id, s.clone())).collect())
+    }
+
     async fn ensure_tenant_settings(
         &self,
         tenant: TenantId,

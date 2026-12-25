@@ -78,13 +78,19 @@ pub async fn list_tenants(
     if who.actor.actor.kind == PrincipalKind::Agent {
         list.retain(|(t, _)| Some(t.id) == who.bound_tenant);
     }
-    let mut items = Vec::with_capacity(list.len());
-    for (tenant, role) in list {
-        items.push(json!({
-            "tenant": with_app_approval(&state, &tenant).await?,
-            "role": role,
-        }));
-    }
+    let ids: Vec<ruum_core::TenantId> = list.iter().map(|(t, _)| t.id).collect();
+    let settings = state
+        .services
+        .apps
+        .store()
+        .settings_of_tenants(&ids)
+        .await?;
+    let items: Vec<Value> = list
+        .iter()
+        .map(|(tenant, role)| {
+            json!({ "tenant": tenant_json(tenant, settings.get(&tenant.id)), "role": role })
+        })
+        .collect();
     Ok(Json(json!({ "items": items })))
 }
 
@@ -122,21 +128,29 @@ pub async fn create_tenant(
     ))
 }
 
-/// The `Tenant` JSON with `app_approval` (read-only, what a Ruum platform admin approved for
-/// the tenant: card W-1, decision 0006-12; both off until the admin console turns them on) and
-/// `app_slug` (the tenant part of app addresses once it is fixed, else `null`; card S-35).
+/// [`tenant_json`] with the settings of the tenant.
 async fn with_app_approval(
     state: &AppState,
     t: &ruum_core::tenants::Tenant,
 ) -> Result<Value, HttpError> {
-    let a = state.services.apps.store().tenant_settings(t.id).await?;
+    let settings = state.services.apps.store().tenant_settings(t.id).await?;
+    Ok(tenant_json(t, settings.as_ref()))
+}
+
+/// The `Tenant` JSON with `app_approval` (read-only, what a Ruum platform admin approved for
+/// the tenant: card W-1, decision 0006-12; both off until the admin console turns them on) and
+/// `app_slug` (the tenant part of app addresses once it is fixed, else `null`; card S-35).
+fn tenant_json(
+    t: &ruum_core::tenants::Tenant,
+    a: Option<&ruum_core::apps::store::TenantAppSettings>,
+) -> Value {
     let mut v = json!(t);
     v["app_approval"] = json!({
-        "public_apps": a.as_ref().is_some_and(|a| a.public_apps_approved),
-        "custom_domains": a.as_ref().is_some_and(|a| a.custom_domains_approved),
+        "public_apps": a.is_some_and(|a| a.public_apps_approved),
+        "custom_domains": a.is_some_and(|a| a.custom_domains_approved),
     });
-    v["app_slug"] = json!(a.as_ref().map(|a| a.slug.as_str()));
-    Ok(v)
+    v["app_slug"] = json!(a.map(|a| a.slug.as_str()));
+    v
 }
 
 /// Get a tenant. `GET /v1/tenants/{tenant_id}` (operationId `getTenant`).
