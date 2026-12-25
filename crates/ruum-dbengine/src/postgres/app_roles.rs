@@ -62,8 +62,8 @@
 //! read fresh for each use. A role is recorded before it is made, so a crash leaves a row
 //! without a role (made on the next `create_app_role`) and never a role that no list names.
 //!
-//! **Ending a role.** Suspend: `NOLOGIN` and its sessions end; the call fails while one still
-//! runs ([`end_sessions`]). A database in the trash suspends all its app roles and keeps a flag
+//! **Ending a role.** Suspend: `NOLOGIN` and its sessions end, also one that is still logging in;
+//! the call fails while one still runs ([`end_sessions`]). A database in the trash suspends all its app roles and keeps a flag
 //! (`ruum_meta.app_access`, [`set_access`]): a role made while it is set is made `NOLOGIN`, and
 //! no password is issued. Drop: `NOLOGIN`, sessions end, what it owns goes to the owner and
 //! every right and default privilege it holds or owns in the database goes ([`strip_in_tx`]),
@@ -1506,9 +1506,129 @@ async fn live_sessions(
     Ok(row.get(0))
 }
 
+/// The backends that are logging in: they hold locks (each one the lock of its own start) and
+/// `pg_stat_activity` does not show their user. The locks are read first: a login that ends between
+/// the two reads is then in `pg_stat_activity`. `true` next to a backend: it is past the check of
+/// its role (Postgres asks for the lock of the database after that check, and keeps it to the end of
+/// the login).
+async fn logins(engine: &PostgresEngine) -> Result<Vec<(i32, bool)>, EngineError> {
+    let mut admin = engine.admin().await?;
+    let locks = sqlx::query(
+        "select pid, coalesce(pg_catalog.bool_or(locktype = 'object'
+                    and classid = 'pg_catalog.pg_database'::pg_catalog.regclass), false)
+           from pg_catalog.pg_locks
+          where pid is not null and pid <> pg_catalog.pg_backend_pid() group by pid",
+    )
+    .persistent(false)
+    .fetch_all(&mut *admin)
+    .await
+    .map_err(|e| internal("read the logins in progress", e))?;
+    let shown: Vec<i32> = sqlx::query(
+        "select pid from pg_catalog.pg_stat_activity where usename is not null and pid is not null",
+    )
+    .persistent(false)
+    .fetch_all(&mut *admin)
+    .await
+    .map_err(|e| internal("read the sessions", e))?
+    .into_iter()
+    .map(|r| r.get(0))
+    .collect();
+    Ok(locks
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .filter(|(pid, _)| !shown.contains(pid))
+        .collect())
+}
+
+/// Ends the backends of `pids` that log in as one of `names`, and returns them. Whose login it is
+/// shows only in Postgres's own check: a role without other memberships may signal its own
+/// backends and nobody else's. So the call acts as each role in turn (`SET ROLE`, inside the one
+/// transaction that also takes the membership), and a refusal (42501) means another role's login.
+async fn end_logins(
+    engine: &PostgresEngine,
+    names: &[String],
+    pids: &[i32],
+) -> Result<Vec<i32>, EngineError> {
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _membership = engine.membership.lock().await;
+    let mut admin = engine.admin().await?;
+    let list = names
+        .iter()
+        .map(|n| ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = async {
+        run(
+            &mut admin,
+            "take the app roles' logins",
+            format!("begin; grant {list} to ruum_dbhost with inherit false, set true"),
+        )
+        .await?;
+        let mut ours = Vec::new();
+        for name in names {
+            run(
+                &mut admin,
+                "act as the app role",
+                format!("set local role {}; savepoint login", ident(name)),
+            )
+            .await?;
+            for pid in pids {
+                let ended = sqlx::query("select pg_catalog.pg_terminate_backend($1)")
+                    .persistent(false)
+                    .bind(pid)
+                    .fetch_one(&mut *admin)
+                    .await;
+                match ended {
+                    Ok(row) if row.get::<bool, _>(0) => ours.push(*pid),
+                    Ok(_) => {}
+                    Err(e) if sqlstate(&e).as_deref() == Some("42501") => {
+                        run(
+                            &mut admin,
+                            "go on after another role's login",
+                            "rollback to savepoint login".to_string(),
+                        )
+                        .await?;
+                    }
+                    Err(e) => return Err(internal("end a login of the app role", e)),
+                }
+            }
+            run(&mut admin, "act as ruum_dbhost", "reset role".to_string()).await?;
+        }
+        run(
+            &mut admin,
+            "give the app roles' logins back",
+            format!("revoke {list} from ruum_dbhost; commit"),
+        )
+        .await?;
+        Ok(ours)
+    }
+    .await;
+    if result.is_err() {
+        let _ = run(&mut admin, "rollback", "rollback".to_string()).await;
+    }
+    result
+}
+
+/// How long [`end_sessions`] goes on before it fails.
+const END_WAIT: Duration = Duration::from_secs(12);
+
+/// How long [`end_sessions`] looks at a login that is not yet past the check of its role. Such a
+/// login reads the role after `NOLOGIN` and is refused by Postgres, however slow its client is; the
+/// time is for one that read the role just before and has not taken its name yet (a few
+/// instructions in the server).
+const CHECK_WAIT: Duration = Duration::from_millis(500);
+
 /// Ends the sessions of `names` and checks that none is left (a new transaction each time:
-/// `pg_stat_activity` is a snapshot per transaction). Tries twice, then fails, so a caller never
-/// reports an app role suspended or dropped while one of its sessions still runs.
+/// `pg_stat_activity` is a snapshot per transaction), again and again until none is, or fails after
+/// [`END_WAIT`]: a caller never reports an app role suspended or dropped while one of its
+/// sessions still runs. The caller has committed `NOLOGIN` before (card T-508).
+///
+/// `pg_stat_activity` shows a session at the end of its login only. A login that passed the check of
+/// its role before `NOLOGIN` is in no list until then, and its client can make that take long
+/// (`post_auth_delay`). So the logins in progress at the start count as sessions until each one is
+/// gone, shown, or known to be another role's. A login that begins later finds `NOLOGIN`.
 pub(crate) async fn end_sessions(
     engine: &PostgresEngine,
     names: &[String],
@@ -1517,18 +1637,40 @@ pub(crate) async fn end_sessions(
     if names.is_empty() {
         return Ok(());
     }
-    for _ in 0..2 {
-        signal(engine, names, database, true).await?;
-        for _ in 0..10 {
-            if live_sessions(engine, names, database).await? == 0 {
-                return Ok(());
+    let start = std::time::Instant::now();
+    let mut open: Option<Vec<i32>> = None;
+    loop {
+        let now = logins(engine).await?;
+        let mut pending: Vec<i32> = Vec::new();
+        match &open {
+            // Most logins end by themselves before the second look.
+            None => pending.extend(now.into_iter().map(|(p, _)| p)),
+            Some(open) => {
+                let last = start.elapsed() >= CHECK_WAIT;
+                let (ready, waiting): (Vec<_>, Vec<_>) = now
+                    .into_iter()
+                    .filter(|(p, _)| open.contains(p))
+                    .partition(|(_, checked)| *checked || last);
+                let ready: Vec<i32> = ready.into_iter().map(|(p, _)| p).collect();
+                // What is not ours here is the login of another role.
+                pending.extend(end_logins(engine, names, &ready).await?);
+                pending.extend(waiting.into_iter().map(|(p, _)| p));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Counted after the logins: one that ended meanwhile is a session now.
+        if live_sessions(engine, names, database).await? > 0 {
+            signal(engine, names, database, true).await?;
+        } else if pending.is_empty() {
+            return Ok(());
+        }
+        if start.elapsed() >= END_WAIT {
+            return Err(EngineError::Internal(
+                "a session of an app role did not end".to_string(),
+            ));
+        }
+        open = Some(pending);
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(EngineError::Internal(
-        "a session of an app role did not end".to_string(),
-    ))
 }
 
 /// `suspend_app_role` and `resume_app_role`. A role of a database whose apps are suspended

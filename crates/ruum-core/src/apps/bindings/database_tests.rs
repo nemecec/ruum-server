@@ -1710,7 +1710,7 @@ async fn pg_world(engine: Arc<dyn ruum_dbengine::DatabaseEngine>) -> World {
 /// Done when 4 and 6 on the data cluster: the credentials of a preview on its masked branch
 /// and of the live app on the live database, each reaching only its own database; the
 /// `ruum_mask` functions refused; `app_read` cannot write; the password in no journal entry,
-/// answer or `Debug` output; after the end of the binding the credentials fail within 5 s.
+/// answer or `Debug` output; once the end of the binding returned, no session and no credentials work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn database_bindings_on_the_data_cluster() {
     let Some(engine) = pg_engine().await else {
@@ -1861,29 +1861,32 @@ async fn database_bindings_on_the_data_cluster() {
         .await
         .unwrap();
     assert_eq!(emails, ["a@example.test", "b@example.test"]);
-    // The end of the bindings (the app goes to the trash): the open sessions end and the
-    // credentials fail within 5 seconds.
+    // The end of the bindings (the app goes to the trash): when it has returned, no open session
+    // runs one more statement and no login works. The rule is the order and not a time (card
+    // T-508): the whole end (four roles on two databases, twice) takes 2 s on an idle machine and
+    // more than 5 s on a busy one, so the limit here only stops a test that hangs.
     use crate::apps::provider::LifecycleHook;
-    let start = std::time::Instant::now();
-    w.s.apps
-        .binding_hooks()
-        .app_trashed(w.team.id, app)
-        .await
-        .unwrap();
-    for conn in [&mut l, &mut s] {
-        let mut ended = false;
-        while start.elapsed() < Duration::from_secs(5) {
-            if sqlx::query("select 1").execute(&mut *conn).await.is_err() {
-                ended = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(ended, "a session outlived the end of its binding");
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        w.s.apps.binding_hooks().app_trashed(w.team.id, app),
+    )
+    .await
+    .expect("the end of the bindings returns")
+    .unwrap();
+    for (what, conn) in [
+        ("the live app", &mut l),
+        ("the preview", &mut s),
+        ("the preview's reader", &mut r),
+    ] {
+        assert!(
+            sqlx::query("select 1").execute(&mut *conn).await.is_err(),
+            "a session of {what} outlived the end of its binding"
+        );
     }
-    assert!(connect(&live_url).await.is_err());
-    assert!(connect(&shop).await.is_err());
-    assert!(start.elapsed() < Duration::from_secs(5) + Duration::from_secs(2));
+    for url in [&live_url, &shop, &stats] {
+        let e = connect(url).await.expect_err("the credentials are ended");
+        assert_eq!(state_of(&e), "28P01", "{e}");
+    }
 }
 
 /// Card DB-RENEW: a release gives the new version a password of its own; the version before it
