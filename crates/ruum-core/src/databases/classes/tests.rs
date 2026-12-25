@@ -273,6 +273,20 @@ fn a_redefined_secret_column_stays_secret() {
     let manifest = HashMap::from([(data_class_key(&n), DataClass::Normal)]);
     let reset = plan_with_manifest(&rows, Some(&manifest), &live, T1);
     assert_eq!(reset.outcome.reset.len(), 1, "{:?}", reset.outcome);
+    // A person marks the column that was reset: the key stays over the next sync and definition.
+    let key = data_class_key(&n);
+    let live = [computed_col("x", "n", 30, 2, 9)];
+    for (class, stays) in [(DataClass::Secret, true), (DataClass::Normal, false)] {
+        let manifest = HashMap::from([(key.clone(), class)]);
+        let next = plan_with_manifest(&reset.rows, Some(&manifest), &live, T2).rows;
+        let head = json!({ key.as_str(): class_name(class) });
+        assert_eq!(
+            stale_keys(head.as_object().unwrap(), &next).is_empty(),
+            stays
+        );
+        let lens = resolved_classes(&next, Some(&manifest));
+        assert!(!stays || lens[0].1 == DataClass::Secret);
+    }
 }
 
 #[test]

@@ -1233,6 +1233,36 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
     }
 }
 
+/// The digest holds where a foreign table reads: its options and the options of its columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_body_function_tracks_a_foreign_table() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
+         CREATE VIEW label_view AS SELECT read_label() AS label;",
+    )
+    .await
+    .unwrap();
+    let db = f.db().engine_name.clone();
+    let hash = async || label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
+    let mut before = hash().await;
+    for up in [
+        "CREATE FOREIGN DATA WRAPPER ruum_test_fdw;
+         CREATE SERVER ruum_test_srv FOREIGN DATA WRAPPER ruum_test_fdw;
+         CREATE FOREIGN TABLE public.remote (value text OPTIONS (column_name 'one'))
+           SERVER ruum_test_srv OPTIONS (table_name 'one');",
+        "ALTER FOREIGN TABLE public.remote ALTER COLUMN value OPTIONS (SET column_name 'two')",
+        "ALTER FOREIGN TABLE public.remote OPTIONS (SET table_name 'two')",
+        "ALTER SERVER ruum_test_srv OPTIONS (ADD host 'elsewhere')",
+    ] {
+        let Some(_) = superuser(&db, up) else { return };
+        let after = hash().await;
+        assert_ne!(after, before, "{up}");
+        before = after;
+    }
+}
+
 /// S-20: a release that changes the hash of a column ends its confirmation once. So a column that
 /// reaches no string body has the hash that the release before S-20 gave it (its query, word for
 /// word), and only a column that reaches one has another.
@@ -1326,9 +1356,25 @@ async fn the_digest_of_a_schema_is_the_same_everywhere() {
              CREATE AGGREGATE joined(text) (sfunc = textcat, stype = text);
              CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
              CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
+             CREATE TABLE constants (at timestamptz DEFAULT '2026-02-01 10:00+02'::timestamptz,
+               took interval DEFAULT '1 day 02:03'::interval, raw bytea DEFAULT '\\x01ff'::bytea,
+               price money DEFAULT 12::money, part float8 DEFAULT 0.1::float8);
              CREATE VIEW label_view AS SELECT read_label() AS label;"
     );
-    let made = f.migrate(&schema).await.unwrap();
+    // What a constant looks like depends on settings, which an author can change.
+    let made = f
+        .migrate(&format!(
+            "{schema} DO $$ BEGIN
+               PERFORM set_config('TimeZone', 'Asia/Tokyo', true);
+               PERFORM set_config('DateStyle', 'German, DMY', true);
+               PERFORM set_config('IntervalStyle', 'iso_8601', true);
+               PERFORM set_config('bytea_output', 'escape', true);
+               PERFORM set_config('extra_float_digits', '-10', true);
+               PERFORM set_config('quote_all_identifiers', 'on', true);
+             END $$;"
+        ))
+        .await
+        .unwrap();
     let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
     assert_eq!(
         label_hash(&made.catalog, "label_view"),

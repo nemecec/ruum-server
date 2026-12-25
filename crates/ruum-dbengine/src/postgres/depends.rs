@@ -128,7 +128,7 @@ const PUBLIC_DIGEST: &str = r#"
       select jsonb_build_array('column', c.relname, c.relkind,
                row_number() over (partition by c.oid order by a.attnum), a.attname,
                format_type(a.atttypid, a.atttypmod), a.attcollation::regcollation::text,
-               a.attgenerated, a.attidentity,
+               a.attgenerated, a.attidentity, to_jsonb(a.attfdwoptions),
                (select pg_get_expr(ad.adbin, ad.adrelid) from pg_attrdef ad
                  where ad.adrelid = a.attrelid and ad.adnum = a.attnum))
         from pg_class c join pg_attribute a on a.attrelid = c.oid
@@ -238,25 +238,14 @@ select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
  where def is not null
  group by rel, att"#
     );
-    // `pg_get_functiondef` and the like leave out a schema that is on the search path. A session of
-    // `ruum_dbhost` has `pg_catalog` only; one of the `owner` (a migration, a copy, an import) has
-    // `public` too and is in a transaction, so its path changes for this read.
-    let path: String = sqlx::query_scalar("show search_path")
-        .persistent(false)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| internal("read the search path", e))?;
-    let old = match path == super::DBHOST_SEARCH_PATH {
-        true => None,
-        false => Some(super::copy::enter_catalog_path(conn).await?),
-    };
+    let before = pin(conn).await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .persistent(false)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| internal("read the definitions of the computed columns", e))?;
-    if let Some(old) = old {
-        super::copy::leave_catalog_path(conn, &old).await?;
+    for (name, value) in &before {
+        set_local(conn, name, value).await?;
     }
     Ok(rows
         .into_iter()
@@ -268,6 +257,53 @@ select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
             )
         })
         .collect())
+}
+
+/// The settings that change what `pg_get_functiondef` and the like print, with the values that a
+/// session of the engine starts with. They leave out a schema that is on the search path, and print
+/// a constant as its type does. A session of `ruum_dbhost` has these from its connection
+/// (`PostgresEngine::dbhost_options`), so no default of a server, a database or a role counts.
+pub(super) const PINNED: [(&str, &str); 9] = [
+    ("search_path", super::DBHOST_SEARCH_PATH),
+    ("DateStyle", "ISO, MDY"),
+    ("TimeZone", "UTC"),
+    ("IntervalStyle", "postgres"),
+    ("extra_float_digits", "2"),
+    ("bytea_output", "hex"),
+    ("lc_monetary", "C"),
+    ("standard_conforming_strings", "on"),
+    ("quote_all_identifiers", "off"),
+];
+
+/// Sets [`PINNED`] in the transaction of `conn` and returns what each changed one was. A session of
+/// the `owner` (a migration, a copy, an import) is in a transaction, and a `DO` block of the author
+/// may have changed them. One of `ruum_dbhost` may be in none, and has nothing to change.
+async fn pin(conn: &mut PgConnection) -> Result<Vec<(&'static str, String)>, EngineError> {
+    let mut before = Vec::new();
+    for (name, value) in PINNED {
+        let old: String = sqlx::query_scalar("select pg_catalog.current_setting($1)")
+            .persistent(false)
+            .bind(name)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| internal("read a setting", e))?;
+        if old != value {
+            set_local(conn, name, value).await?;
+            before.push((name, old));
+        }
+    }
+    Ok(before)
+}
+
+async fn set_local(conn: &mut PgConnection, name: &str, value: &str) -> Result<(), EngineError> {
+    sqlx::query("select pg_catalog.set_config($1, $2, true)")
+        .persistent(false)
+        .bind(name)
+        .bind(value)
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|e| internal("set a setting", e))
 }
 
 /// What one root reads (see the module docs).

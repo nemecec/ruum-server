@@ -872,7 +872,9 @@ pub fn lens_spec(rows: &[ColumnRow]) -> LensSpec {
 /// column, or a live column whose confirmation was reset. The sync removes them (a new
 /// manifest version by the system). A `personal` or `secret` key of a reset column that follows its
 /// parent stays for one more sync: a person wrote it after this sync read the manifest, and the next
-/// one sees it and ends the following ([`plan_with_manifest`]).
+/// one sees it and ends the following ([`plan_with_manifest`]). A `secret` key of a `redefined`
+/// column stays until a person confirms the column: it did not end with the class ([`is_secret`]),
+/// so a person wrote it later, and without it the column would be `personal`.
 pub fn stale_keys(data_classes: &Map<String, Value>, rows: &[ColumnRow]) -> Vec<String> {
     let live: HashMap<String, &ColumnRow> = rows
         .iter()
@@ -884,8 +886,11 @@ pub fn stale_keys(data_classes: &Map<String, Value>, rows: &[ColumnRow]) -> Vec<
         .filter(|k| match live.get(k.as_str()) {
             None => true,
             Some(r) => {
+                let class = data_classes[k.as_str()].as_str();
                 let written_since = r.follows_parent
-                    && data_classes[k.as_str()].as_str() != Some(class_name(DataClass::Normal));
+                    && class != Some(class_name(DataClass::Normal))
+                    || r.unconfirmed_reason == Some(UnconfirmedReason::Redefined)
+                        && class == Some(class_name(DataClass::Secret));
                 r.unconfirmed_reason
                     .is_some_and(UnconfirmedReason::is_reset)
                     && !written_since

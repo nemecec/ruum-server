@@ -8,7 +8,7 @@
 # RUUM_DBHOST_URL (eval "$(scripts/dev.sh env)"; in CI the nightly job starts the cluster).
 DESCRIPTION="ruum_dbhost sessions keep the default search_path (\"\$user\", public)"
 FILE="crates/ruum-dbengine/src/postgres/mod.rs"
-PERL='s/\s*\.options\(\[\("search_path", DBHOST_SEARCH_PATH\)\]\)//'
+PERL='s/\.options\(depends::PINNED\)/.options(depends::PINNED.into_iter().filter(|(name, _)| *name != \"search_path\"))/'
 TESTS="-p ruum-dbengine --lib hostile_copy"
 ENV="RUUM_DBENGINE_REQUIRE_POSTGRES=1"
 PLACEHOLDER=0

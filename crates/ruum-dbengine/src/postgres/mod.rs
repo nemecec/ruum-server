@@ -213,8 +213,7 @@ impl PostgresConfig {
     /// database (re-review of E-2). The sessions of the per-database roles keep the path of
     /// their kind ([`pool::search_path`]).
     pub(crate) fn dbhost_options(&self) -> PgConnectOptions {
-        self.connect_options()
-            .options([("search_path", DBHOST_SEARCH_PATH)])
+        self.connect_options().options(depends::PINNED)
     }
 }
 

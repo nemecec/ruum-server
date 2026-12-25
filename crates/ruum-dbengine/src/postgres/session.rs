@@ -751,8 +751,8 @@ async fn close_to_public(
 /// can grant again. In this transaction no code of the tenant runs. Tried [`CLOSE_AGAIN_TRIES`]
 /// times. The migration is committed, so a failure must not say that it failed: it is logged, and
 /// the next migration closes the schema. Until then a right that such a trigger gave reaches only the
-/// apps that are bound to this database; no other role with a login has `USAGE` on `public` but
-/// `secret_read`, which reads everything there.
+/// apps that are bound to this database: the others with `USAGE` on `public` are `owner`, whose rights
+/// it has anyway, and `secret_read`, which reads everything there.
 async fn close_after_commit(
     engine: &PostgresEngine,
     conn: &mut PgConnection,
