@@ -600,16 +600,9 @@ async fn an_unfinished_drop_that_was_cut_off_leaves_no_roles() {
         .await
         .unwrap()
     };
-    {
-        let mut admin = engine.admin().await.unwrap();
-        setup::run(
-            &mut admin,
-            "drop",
-            format!("drop database {} with (force)", db.engine_name),
-        )
+    unfinished::drop_by_name(&engine, &db.engine_name)
         .await
         .unwrap();
-    }
     assert!(count().await > 0);
     assert!(engine.drop_unfinished(&db, true).await.unwrap());
     assert_eq!(count().await, 0);

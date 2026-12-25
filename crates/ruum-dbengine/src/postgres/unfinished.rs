@@ -60,17 +60,26 @@ pub(super) async fn drop_unfinished(
         }
     }
     engine.forget(name);
-    let mut admin = engine.admin().await?;
-    run(
-        &mut admin,
-        "drop the unfinished database",
-        format!("drop database if exists {} with (force)", ident(name)),
-    )
-    .await?;
-    drop(admin);
+    drop_by_name(engine, name).await?;
     // The roles that the ordinary drop marked before it failed.
     app_roles::drop_marked(engine, name).await?;
     Ok(true)
+}
+
+/// Ends the sessions of the database and drops it. `FORCE` is refused while an autovacuum worker
+/// is in there (it belongs to a superuser), which is likely right after a copy; the plain drop
+/// stops such a worker itself.
+pub(super) async fn drop_by_name(engine: &PostgresEngine, name: &str) -> Result<(), EngineError> {
+    let mut admin = engine.admin().await?;
+    let what = "drop the unfinished database";
+    let plain = format!("drop database if exists {}", ident(name));
+    if run(&mut admin, what, format!("{plain} with (force)"))
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    run(&mut admin, what, plain).await
 }
 
 pub(super) async fn mark_in_use(

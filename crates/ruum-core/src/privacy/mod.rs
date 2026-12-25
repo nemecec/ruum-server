@@ -639,6 +639,14 @@ pub trait MaskingRules: Send + Sync {
         let _ = (tenant, node);
         Ok(())
     }
+
+    /// As [`MaskingRules::manifest_changed`], but `Ok` says that the rebuild is done: a database
+    /// that is not ready is an error, never a rebuild for later. For a caller that then reports
+    /// the manifest as applied and is not called again (card DBCOPY). An implementation that
+    /// puts a rebuild off must write its own.
+    async fn manifest_applied(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        self.manifest_changed(tenant, node).await
+    }
 }
 
 /// Calls each implementation in order and stops at the first error.
@@ -665,6 +673,13 @@ impl MaskingRules for AllMaskingRules {
     async fn manifest_changed(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         for rules in &self.rules {
             rules.manifest_changed(tenant, node).await?;
+        }
+        Ok(())
+    }
+
+    async fn manifest_applied(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        for rules in &self.rules {
+            rules.manifest_applied(tenant, node).await?;
         }
         Ok(())
     }

@@ -1113,7 +1113,7 @@ impl Inner {
     /// The version that a made database matches: the one that was reported, else the one that
     /// its job made it from. A server of the previous release leaves neither: its database may be
     /// from an older manifest than the newest one, so the lens is built from the newest manifest
-    /// first (an error: no report, and the reconciler asks again).
+    /// first (an error, also of a busy database: no report, and the reconciler asks again).
     async fn version_made(
         &self,
         tenant: TenantId,
@@ -1131,7 +1131,7 @@ impl Inner {
         {
             return Ok(job.made_version);
         }
-        self.deps.masking.manifest_changed(tenant, node).await?;
+        self.deps.masking.manifest_applied(tenant, node).await?;
         Ok(Some(typed.desired_version))
     }
 

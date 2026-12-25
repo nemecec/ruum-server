@@ -281,6 +281,30 @@ pub async fn rebuild_lens(svc: &DatabaseService, tenant: TenantId, node: NodeId)
     rebuild_lens_from(svc, tenant, node, Classes::Synced).await
 }
 
+/// Whether the node has a Postgres database whose engine keeps a lens.
+async fn has_engine_lens(svc: &DatabaseService, tenant: TenantId, node: NodeId) -> Result<bool> {
+    let d = svc.deps();
+    let Some(row) = d.store.get(tenant, node).await? else {
+        return Ok(false);
+    };
+    let engine = d.engines.get(row.engine);
+    Ok(row.engine == EngineKind::Postgres && engine.is_some_and(|e| e.has_lens()))
+}
+
+/// The answer of a rebuild that must be done now ([`MaskingRules::manifest_applied`]).
+fn done_now(out: std::result::Result<(), EngineError>) -> Result<()> {
+    match out {
+        Ok(()) | Err(EngineError::NotFound) => Ok(()),
+        Err(EngineError::NotReady) => Err(Error::api(
+            crate::error::ErrorCode::Unavailable,
+            "the database is busy; its lens is not rebuilt yet",
+        )),
+        Err(e) => Err(Error::Internal(format!(
+            "the lens of the database was not rebuilt: {e}"
+        ))),
+    }
+}
+
 /// [`rebuild_lens`] with the classes from `classes`.
 pub async fn rebuild_lens_from(
     svc: &DatabaseService,
@@ -288,17 +312,7 @@ pub async fn rebuild_lens_from(
     node: NodeId,
     classes: Classes,
 ) -> Result<()> {
-    let d = svc.deps();
-    let Some(row) = d.store.get(tenant, node).await? else {
-        return Ok(());
-    };
-    if row.engine != EngineKind::Postgres {
-        return Ok(());
-    }
-    let Some(engine) = d.engines.get(row.engine).cloned() else {
-        return Ok(());
-    };
-    if !engine.has_lens() {
+    if !has_engine_lens(svc, tenant, node).await? {
         return Ok(());
     }
     let mut last = None;
@@ -369,6 +383,16 @@ impl MaskingRules for PostgresMaskingRules {
         };
         rebuild_lens_from(&svc, tenant, node, Classes::Stored).await
     }
+
+    async fn manifest_applied(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        let Some(svc) = self.service.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        if !has_engine_lens(&svc, tenant, node).await? {
+            return Ok(());
+        }
+        done_now(rebuild_once(&svc, tenant, node, Classes::Stored).await)
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +444,16 @@ mod tests {
         assert_eq!(out.class_of(&r("c")), DataClass::Secret);
         assert_eq!(out.class_of(&r("d")), DataClass::Secret);
         assert!(out.columns.iter().all(|(c, _)| c.column != "gone"));
+    }
+
+    /// A rebuild that must be done now does not count as done while the database is busy.
+    #[test]
+    fn a_busy_database_is_not_rebuilt_now() {
+        assert!(done_now(Ok(())).is_ok());
+        assert!(done_now(Err(EngineError::NotFound)).is_ok());
+        let busy = done_now(Err(EngineError::NotReady)).unwrap_err();
+        assert_eq!(busy.http_status(), 503);
+        assert!(done_now(Err(EngineError::Timeout)).is_err());
     }
 
     /// Review-Q-2-1 F-7: a rebuild that meets a running change tries again until the database is

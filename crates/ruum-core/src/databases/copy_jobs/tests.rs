@@ -1343,7 +1343,8 @@ async fn a_new_database_reports_the_version_it_was_made_from() {
     assert_eq!(t.typed(node).await.observed_version, Some(v1));
 }
 
-/// Counts the lens rebuilds after a manifest change; the first one fails.
+/// Counts the lens rebuilds that must be done now; at the first one the database is busy. A
+/// rebuild that may come later always says `Ok`.
 #[derive(Default)]
 struct Rebuilds(std::sync::atomic::AtomicUsize);
 
@@ -1354,6 +1355,10 @@ impl crate::privacy::MaskingRules for Rebuilds {
     }
 
     async fn manifest_changed(&self, _: TenantId, _: NodeId) -> Result<()> {
+        Ok(())
+    }
+
+    async fn manifest_applied(&self, _: TenantId, _: NodeId) -> Result<()> {
         match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
             0 => Err(Error::Internal("no lens".into())),
             _ => Ok(()),
@@ -1385,7 +1390,7 @@ async fn a_database_of_an_unknown_version_gets_the_newest_lens_first() {
         .value;
     let rules = Arc::new(Rebuilds::default());
     let server = Arc::new(DatabaseProvider::new(ProviderDeps {
-        masking: rules.clone(),
+        masking: Arc::new(crate::privacy::AllMaskingRules::new(vec![rules.clone()])),
         ..t.deps(i64::MAX)
     }));
     assert_eq!(t.reconcile(&server).await.stored, 0);
