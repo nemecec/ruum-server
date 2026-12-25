@@ -197,6 +197,11 @@ paths:
           schema:
             type: string
             pattern: '^/[^/].*$|^/$'
+        - name: too_long
+          in: query
+          description: The gateway sets it in place of a `return_to` that is too long to keep. The answer is the `400` page that says so.
+          schema:
+            type: string
       responses:
         '302':
           description: Redirect to the platform sign-in with a signed state.

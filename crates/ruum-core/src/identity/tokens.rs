@@ -200,22 +200,24 @@ impl TokenIssuer for JwtTokenIssuer {
     }
 
     fn open(&self, purpose: &str, sealed: &str) -> Result<Value> {
-        decode::<Sealed>(
-            sealed,
-            &self.decoding,
-            &self.validation(&[format!("ruum:{purpose}")]),
-        )
-        .map(|d| d.claims.v)
-        .map_err(|e| match e.kind() {
-            jsonwebtoken::errors::ErrorKind::ExpiredSignature => Error::api(
-                ErrorCode::ValidationFailed,
-                format!("the {purpose} has expired"),
-            ),
-            _ => Error::api(
-                ErrorCode::ValidationFailed,
-                format!("the {purpose} is not valid"),
-            ),
-        })
+        self.open_late(purpose, sealed, 0)
+    }
+
+    fn open_late(&self, purpose: &str, sealed: &str, late: i64) -> Result<Value> {
+        let mut v = self.validation(&[format!("ruum:{purpose}")]);
+        v.leeway = v.leeway.saturating_add(u64::try_from(late).unwrap_or(0));
+        decode::<Sealed>(sealed, &self.decoding, &v)
+            .map(|d| d.claims.v)
+            .map_err(|e| match e.kind() {
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => Error::api(
+                    ErrorCode::ValidationFailed,
+                    format!("the {purpose} has expired"),
+                ),
+                _ => Error::api(
+                    ErrorCode::ValidationFailed,
+                    format!("the {purpose} is not valid"),
+                ),
+            })
     }
 }
 
@@ -291,6 +293,14 @@ mod tests {
         assert_eq!(i.open("oauth_request", &s).unwrap()["a"], 1);
         assert!(i.open("login", &s).is_err());
         assert!(i.verify(&s).is_err());
+        // A value that ended opens only when the caller asks for a late one, and not for ever.
+        let ended = i
+            .seal("login", &serde_json::json!({ "a": 1 }), -100)
+            .unwrap();
+        assert!(i.open("login", &ended).is_err());
+        assert_eq!(i.open_late("login", &ended, 100).unwrap()["a"], 1);
+        assert!(i.open_late("login", &ended, 20).is_err());
+        assert!(i.open_late("oauth_request", &ended, 100).is_err());
     }
 
     #[test]

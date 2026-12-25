@@ -93,11 +93,14 @@ fn is_random_value(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The longest `return_to`.
+const RETURN_TO_MAX: usize = 2048;
+
 /// Whether `r` is a path on this origin for `return_to`: `/`, or `/` followed by anything but
 /// `/` or `\`, with printable ASCII only and no `\` anywhere (a browser reads `/\host` as
 /// `//host`).
 pub fn valid_return_to(r: &str) -> bool {
-    if !r.starts_with('/') || r.len() > 2048 {
+    if !r.starts_with('/') || r.len() > RETURN_TO_MAX {
         return false;
     }
     if !r.bytes().all(|b| (0x21..=0x7e).contains(&b)) || r.contains('\\') {
@@ -130,14 +133,42 @@ fn add_cookie(r: &mut Response, c: &str) {
     }
 }
 
-/// The location of the gateway's sign-in start for a request target.
+/// `target` with each byte that [`valid_return_to`] refuses in percent form, which names the same
+/// address. A browser sends most of them so already, but not a `\` in a query.
+fn ascii_target(target: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(target.len());
+    for b in target.bytes() {
+        if (0x21..=0x7e).contains(&b) && b != b'\\' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The location of the gateway's sign-in start for a request target. A target that is too long to
+/// keep is not sent on; [`start`] then says so, and the person does not end on the start page
+/// without a word (backlog T-562).
 pub fn sign_in_location(target: &str) -> String {
-    let rt = if valid_return_to(target) { target } else { "/" };
+    let target = ascii_target(target);
+    if target.len() > RETURN_TO_MAX {
+        return format!("/.ruum/v1/auth/start?{TOO_LONG}=1");
+    }
+    let rt = if valid_return_to(&target) {
+        target.as_str()
+    } else {
+        "/"
+    };
     let q: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("return_to", rt)
         .finish();
     format!("/.ruum/v1/auth/start?{q}")
 }
+
+/// The parameter of [`start`] for an address that is too long to keep.
+const TOO_LONG: &str = "too_long";
 
 /// A path under `/.ruum/` (they all belong to the gateway).
 pub async fn gateway_path(
@@ -175,6 +206,9 @@ fn language(headers: &HeaderMap) -> PageLanguage {
 
 fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri, headers: &HeaderMap) -> Response {
     let q = query(uri);
+    if q.contains_key(TOO_LONG) {
+        return pages::sign_in_again(site.look(), SignInStop::TooLong, language(headers));
+    }
     let return_to = q.get("return_to").map(String::as_str).unwrap_or("/");
     if !valid_return_to(return_to) {
         return pages::bad_request(site.look());
@@ -1004,6 +1038,23 @@ mod tests {
             sign_in_location("//evil"),
             "/.ruum/v1/auth/start?return_to=%2F"
         );
+        // Backlog T-562: the same address in ASCII, not the start page.
+        for (target, sent) in [
+            ("/\u{fc}ks?q=a\\b", "%2F%25C3%25BCks%3Fq%3Da%255Cb"),
+            ("/\\evil.example", "%2F%255Cevil.example"),
+        ] {
+            assert_eq!(
+                sign_in_location(target),
+                format!("/.ruum/v1/auth/start?return_to={sent}")
+            );
+        }
+        // Too long to keep, also when only the percent form is too long: said, not dropped.
+        for long in ["a".repeat(2048), "\u{fc}".repeat(400)] {
+            assert_eq!(
+                sign_in_location(&format!("/{long}")),
+                "/.ruum/v1/auth/start?too_long=1"
+            );
+        }
     }
 
     #[test]

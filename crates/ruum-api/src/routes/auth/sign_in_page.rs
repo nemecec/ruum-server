@@ -267,7 +267,9 @@ pub(super) fn page(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{app, sign_in};
-    use super::super::{LOGIN_SECONDS, LoginFlow, login_cookie_name};
+    use super::super::{
+        LOGIN_KEEP_SECONDS, LOGIN_SECONDS, LoginFlow, Problem, code_failure, login_cookie_name,
+    };
     use crate::{AppState, router};
     use axum::body::Body;
     use axum::http::{HeaderMap, Request, StatusCode};
@@ -303,7 +305,7 @@ mod tests {
         )
     }
 
-    /// A flow cookie that is good for `seconds` more.
+    /// A flow cookie of a sign-in that has `seconds` more.
     fn flow_cookie(
         state: &AppState,
         name: &str,
@@ -419,7 +421,9 @@ mod tests {
     #[tokio::test]
     async fn an_expired_or_unknown_sign_in_starts_again_with_one_click() {
         let (app, _, state) = app();
-        let old = flow_cookie(&state, "s1", "/files", None, -60);
+        // After the time that the browser keeps the cookie.
+        let gone = LOGIN_SECONDS - LOGIN_KEEP_SECONDS - 120;
+        let old = flow_cookie(&state, "s1", "/files", None, gone);
         for cookies in [old.as_str(), "x=1"] {
             let uri = "/v1/auth/callback?code=secret-code&state=s1";
             let (json_status, _, json) = get(&app, uri, &[("cookie", cookies)]).await;
@@ -443,6 +447,99 @@ mod tests {
             let (_, _, json) = get(&app, "/v1/auth/callback?code=c&state=s", &program).await;
             assert!(json.starts_with("{\"error\""), "{program:?}: {json}");
         }
+    }
+
+    /// Backlog T-562: a sign-in that took more than 20 minutes signs nobody in, also with a good code,
+    /// but the new one still goes where the person was going, in the same language.
+    #[tokio::test]
+    async fn a_late_sign_in_keeps_the_way_back() {
+        let (app, oidc, state) = app();
+        oidc.add_login("late", verified("late@example.test"));
+        let fc = flow_cookie(&state, "s1", "/files", Some(PageLanguage::Et), -60);
+        let uri = "/v1/auth/callback?code=late&state=s1";
+        let (status, headers, html) = get(&app, uri, &[("cookie", &fc), BROWSER]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        is_page(&headers, &html);
+        assert!(html.contains("Sisselogimine aegus"), "{html}");
+        assert!(
+            html.contains("href=\"/v1/auth/login?return_to=%2Ffiles&amp;ui_locales=et\""),
+            "{html}"
+        );
+        for cookie in headers.get_all("set-cookie") {
+            let cookie = cookie.to_str().unwrap();
+            assert!(cookie.starts_with("ruum_login_"), "no session: {cookie}");
+            assert!(cookie.contains("Max-Age=0"), "{cookie}");
+        }
+        // The code was not used: the flow ended before it.
+        let fc = flow_cookie(&state, "s1", "/files", None, 60);
+        let (status, _, _) = get(&app, uri, &[("cookie", &fc), BROWSER]).await;
+        assert_eq!(status, StatusCode::FOUND);
+    }
+
+    /// An identity provider that does not answer.
+    struct Down;
+
+    fn no_answer() -> ruum_core::Error {
+        ruum_core::Error::api(ruum_core::ErrorCode::Unavailable, "a detail of the network")
+    }
+
+    #[async_trait::async_trait]
+    impl ruum_core::identity::OidcClient for Down {
+        async fn start_login(
+            &self,
+            _: Option<String>,
+            _: Option<String>,
+            _: Option<PageLanguage>,
+        ) -> ruum_core::Result<LoginStart> {
+            Err(no_answer())
+        }
+        async fn finish_login(&self, _: &str, _: &LoginStart) -> ruum_core::Result<VerifiedLogin> {
+            Err(no_answer())
+        }
+        async fn logout_url(&self, _: Option<String>) -> ruum_core::Result<String> {
+            Err(no_answer())
+        }
+    }
+
+    /// Backlog T-561 and T-562: a provider that does not answer is no refused code. At the start and
+    /// at the end of a sign-in a person gets a page that keeps the way back, a program the JSON.
+    #[tokio::test]
+    async fn a_provider_that_does_not_answer_refuses_nobody() {
+        let (_, _, state) = app();
+        let mut services = state.services.clone();
+        services.oidc = Arc::new(Down);
+        let down = router(AppState::new(services, crate::ApiConfig::default()));
+        let fc = flow_cookie(&state, "s1", "/files", None, 60);
+        for uri in [
+            "/v1/auth/login?return_to=%2Ffiles",
+            "/v1/auth/callback?code=c&state=s1",
+        ] {
+            let (status, _, json) = get(&down, uri, &[("cookie", &fc)]).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(json.contains("\"code\":\"unavailable\""), "{json}");
+            let (status, headers, html) = get(&down, uri, &[("cookie", &fc), BROWSER]).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            is_page(&headers, &html);
+            assert!(html.contains("Sign-in didn&#39;t work"), "{html}");
+            assert!(html.contains("Reference: "), "{html}");
+            assert!(!html.contains("detail of the network"), "{html}");
+            assert!(
+                html.contains("href=\"/v1/auth/login?return_to=%2Ffiles\""),
+                "{html}"
+            );
+        }
+        // An address of another site is refused before the provider is asked.
+        let uri = "/v1/auth/login?return_to=https%3A%2F%2Fevil.example%2F";
+        let (status, _, _) = get(&down, uri, &[BROWSER]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The security log names the two cases apart.
+        let refused = ruum_core::Error::api(ruum_core::ErrorCode::Unauthenticated, "no");
+        assert_eq!(code_failure(&refused), ("code_refused", Problem::Expired));
+        assert_eq!(
+            code_failure(&no_answer()),
+            ("provider_unavailable", Problem::Failed)
+        );
     }
 
     /// The back button and a second tab after the sign-in: the page says that the person is

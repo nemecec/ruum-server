@@ -407,6 +407,9 @@ pub trait TokenIssuer: Send + Sync {
     fn seal(&self, purpose: &str, value: &serde_json::Value, seconds: i64) -> Result<String>;
     /// Checks a value of [`TokenIssuer::seal`] for `purpose` and returns it.
     fn open(&self, purpose: &str, sealed: &str) -> Result<serde_json::Value>;
+    /// The same for a value that may have ended up to `late` seconds ago. It proves only that the
+    /// server made the value: use it for text and links, never to let somebody in.
+    fn open_late(&self, purpose: &str, sealed: &str, late: i64) -> Result<serde_json::Value>;
     /// A 32-byte secret key for `purpose`, derived from the signing key: the same on every
     /// replica that has the same key. [`TokenIssuer::seal`] signs but does not hide its value;
     /// this key encrypts values the client carries but must not read, such as list cursors
