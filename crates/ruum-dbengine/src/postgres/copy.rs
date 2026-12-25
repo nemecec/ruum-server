@@ -706,7 +706,8 @@ async fn drop_copy_entry_points(conn: &mut PgConnection) -> Result<(), EngineErr
 /// owner, who may still call the wrappers then: with tenant code there, that would be an oracle of
 /// the source's pseudonyms. So `ruum_dbhost` makes the wrappers only now, for the ID of this
 /// transaction, and they answer `NULL` in every other one. A step 2 that fails ends in
-/// [`setup::discard`], which drops the copy with them; each copy is a new database, so a second try
+/// [`setup::discard`], which drops the copy with them (one that cannot be dropped stays in the
+/// registry of the source, and the sweep drops it later); each copy is a new database, so a second try
 /// meets no wrapper of the first.
 ///
 /// The pseudonym of a fixed text is asked before a row changes: a wrapper that does not answer
@@ -2194,13 +2195,23 @@ pub(crate) async fn copy_database(
         let lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
         let drained = async {
             let _ops = state.ops.lock().await;
-            let guard = drain(engine, &state).await?;
-            let copied =
-                setup::create_closed_database(engine, &name, Some(&state.name), true).await;
-            let resumed = resume(engine, &state.name).await;
-            drop(guard);
-            copied?;
-            resumed
+            // Registered in the source until the copy is handed out, as in `restore_into_new`: the
+            // copy holds the rows of its source, so one that cannot be dropped must not be lost.
+            register_staging(engine, &state.name, &name).await?;
+            let made = async {
+                let guard = drain(engine, &state).await?;
+                let copied =
+                    setup::create_closed_database(engine, &name, Some(&state.name), true).await;
+                let resumed = resume(engine, &state.name).await;
+                drop(guard);
+                copied?;
+                resumed
+            }
+            .await;
+            if made.is_err() {
+                forget_copy(engine, &state.name, &name).await;
+            }
+            made
         }
         .await;
         app_roles::unlock(lifecycle).await;
@@ -2216,9 +2227,22 @@ pub(crate) async fn copy_database(
             Ok(left_out) => left_out,
             Err(e) => {
                 setup::discard(engine, &name, &new_roles).await;
+                forget_copy(engine, &state.name, &name).await;
                 return Err(e);
             }
         };
+    // Under the lock again: a restore of the source moves its registry to another database.
+    let lifecycle = match app_roles::lifecycle_lock(engine, &state.name).await {
+        Ok(lock) => lock,
+        Err(e) => {
+            setup::discard(engine, &name, &new_roles).await;
+            forget_copy(engine, &state.name, &name).await;
+            return Err(e);
+        }
+    };
+    let out = hand_out(engine, &state.name, &name, &new_roles).await;
+    app_roles::unlock(lifecycle).await;
+    out?;
     finish(engine, name, new, new_roles, left_out)
 }
 
@@ -2536,6 +2560,10 @@ pub(crate) async fn drop_restore_point(
 
 /// Drops the copy `name` if it exists; true when it is gone.
 async fn drop_snapshot(engine: &PostgresEngine, name: &str) -> bool {
+    #[cfg(test)]
+    if engine.fail_discard.load(Ordering::SeqCst) {
+        return false;
+    }
     match engine.admin().await {
         Ok(mut admin) => run(
             &mut admin,
@@ -2555,6 +2583,60 @@ async fn forget_copy(engine: &PostgresEngine, live: &str, name: &str) {
     if drop_snapshot(engine, name).await {
         unregister_staging(engine, live, name).await;
     }
+}
+
+/// The last step of a copy: takes `name` out of the registry of `live`. The caller holds the
+/// lifecycle lock of `live`.
+async fn hand_out(
+    engine: &PostgresEngine,
+    live: &str,
+    name: &str,
+    new_roles: &[EngineRole],
+) -> Result<(), EngineError> {
+    // The registration must go before the copy is handed to the caller: a name left in the
+    // registry is dropped by the sweep. So a failure here discards the copy.
+    let unregistered = async {
+        let mut conn = engine.dbhost(live).await?;
+        let r = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
+            .persistent(false)
+            .bind(name)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| internal("take the staging copy out of the registry", e));
+        let _ = conn.close().await;
+        r.map(|_| ())
+    }
+    .await;
+    if let Err(e) = unregistered {
+        // The delete may have committed although its answer was lost: register the copy again
+        // before the discard, so a copy that cannot be dropped stays registered (review D-4
+        // re-check 2, Kimi finding 5).
+        let registered = async {
+            let mut conn = engine.dbhost(live).await?;
+            let present: bool = sqlx::query_scalar(
+                "select exists(select 1 from ruum_meta.restore_points where snapshot = $1)",
+            )
+            .persistent(false)
+            .bind(name)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| internal("look for the staging copy", e))?;
+            let r = if present {
+                Ok(())
+            } else {
+                staging_row(&mut conn, name).await.map(|_| ())
+            };
+            let _ = conn.close().await;
+            r
+        }
+        .await;
+        setup::discard(engine, name, new_roles).await;
+        if registered.is_ok() {
+            forget_copy(engine, live, name).await;
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `restore_into_new`: a copy of the snapshot of the restore point, handed over to new roles.
@@ -2615,49 +2697,7 @@ pub(crate) async fn restore_into_new(
         forget_copy(engine, &state.name, &name).await;
         return Err(e);
     }
-    // The registration must go before the copy is handed to the caller: a name left in the
-    // registry is dropped by the sweep. So a failure here discards the copy.
-    let unregistered = async {
-        let mut conn = engine.dbhost(&state.name).await?;
-        let r = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
-            .persistent(false)
-            .bind(&name)
-            .execute(&mut conn)
-            .await
-            .map_err(|e| internal("take the staging copy out of the registry", e));
-        let _ = conn.close().await;
-        r.map(|_| ())
-    }
-    .await;
-    if let Err(e) = unregistered {
-        // The delete may have committed although its answer was lost: register the copy again
-        // before the discard, so a copy that cannot be dropped stays registered (review D-4
-        // re-check 2, Kimi finding 5).
-        let registered = async {
-            let mut conn = engine.dbhost(&state.name).await?;
-            let present: bool = sqlx::query_scalar(
-                "select exists(select 1 from ruum_meta.restore_points where snapshot = $1)",
-            )
-            .persistent(false)
-            .bind(&name)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| internal("look for the staging copy", e))?;
-            let r = if present {
-                Ok(())
-            } else {
-                staging_row(&mut conn, &name).await.map(|_| ())
-            };
-            let _ = conn.close().await;
-            r
-        }
-        .await;
-        setup::discard(engine, &name, &new_roles).await;
-        if registered.is_ok() {
-            forget_copy(engine, &state.name, &name).await;
-        }
-        return Err(e);
-    }
+    hand_out(engine, &state.name, &name, &new_roles).await?;
     finish(engine, name, new, new_roles, Vec::new())
 }
 

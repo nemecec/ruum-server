@@ -37,6 +37,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppLogRecord.message",
     "AppLogRecord.route",
     "AppLogRecord.template",
+    "AppMigrationRun.closed_to_public",
     "AppRole.description",
     "AppStageError.details", // binding names and pointers from the archive
     "AppTrace.spans.app_name",
@@ -57,7 +58,8 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "DatabaseColumn.type", // can be a tenant-defined type name
     "DatabaseManifest.data_classes.propertyNames", // column names (backlog 2026-11-09 S-15)
     "DatabaseManifest.migrations",
-    "DatabaseMigration.error", // quotes identifiers
+    "DatabaseMigration.closed_to_public", // names of tables and routines
+    "DatabaseMigration.error",            // quotes identifiers
     "DatabaseMigration.name",
     "DatabaseQueryLogEntry.statement",
     "DatabaseTable.columns.name",

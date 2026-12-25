@@ -942,9 +942,17 @@ pub(crate) async fn create_database(
 /// Drops a database that was never handed out, and its roles (best effort). A copy whose masking
 /// failed still holds the rows of its source, so this must not miss. Without `FORCE`: that ends
 /// only sessions that `ruum_dbhost` may signal, which those of the copy's roles are not, and it
-/// refuses at once. The plain statement waits some seconds for a session that is just ending.
+/// refuses at once. The plain statement waits some seconds for a session that is just ending. A copy
+/// that is still there then is in the registry of its source (`copy::forget_copy`).
 pub(crate) async fn discard(engine: &PostgresEngine, name: &str, roles: &[EngineRole]) {
     engine.forget(name);
+    #[cfg(test)]
+    if engine
+        .fail_discard
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     for left in (0..DISCARD_ATTEMPTS).rev() {
         let dropped = async {
             let mut admin = engine.admin().await?;

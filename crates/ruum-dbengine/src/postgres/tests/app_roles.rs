@@ -2379,3 +2379,39 @@ async fn a_grant_of_a_deferred_trigger_does_not_outlive_the_migration() {
         .expect("migration");
     assert_eq!(out.closed_to_public, ["table public.t"]);
 }
+
+/// A deferred trigger can put off the triggers of its own changes: they run at `COMMIT`, after the
+/// rights were taken away, and grant again. The engine looks once more after the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let out = f
+        .migrate(
+            "CREATE TABLE t (id int); CREATE TABLE u (id int);
+             CREATE FUNCTION put_off() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN EXECUTE 'set constraints all deferred'; INSERT INTO public.u VALUES (1);
+                  RETURN NULL; END $$;
+             CREATE FUNCTION open_it() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN EXECUTE 'gr' || 'ant select on public.t to public'; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER first AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION put_off();
+             CREATE CONSTRAINT TRIGGER second AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION open_it();
+             INSERT INTO t VALUES (1);",
+        )
+        .await
+        .expect("migration");
+    assert_eq!(out.closed_to_public, ["table public.t"]);
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    assert_eq!(
+        ok(
+            &mut owner,
+            "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
+              WHERE c.oid = 'public.t'::regclass AND a.grantee = 0"
+        )
+        .await,
+        "0"
+    );
+    close(owner).await;
+}

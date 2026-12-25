@@ -673,8 +673,8 @@ async fn cancel_backend(engine: &PostgresEngine, state: &DbState, kind: RoleKind
     let _ = sqlx::Connection::close(conn).await;
 }
 
-/// Ends the deferred triggers of a migration, so none of them grants anything after
-/// [`close_to_public`], and resolves the names of that step in `pg_catalog` only.
+/// Runs the deferred triggers of a migration before [`close_to_public`] looks, and resolves the
+/// names of that step in `pg_catalog` only.
 const BEFORE_CLOSE: &str = "set constraints all immediate; \
      set local search_path = pg_catalog, pg_temp";
 
@@ -741,6 +741,30 @@ async fn close_to_public(
     closed.sort();
     Ok(closed)
 }
+
+/// [`close_to_public`] again in a transaction of its own. A deferred trigger that runs there can put
+/// off the triggers of its own changes (`SET CONSTRAINTS ... DEFERRED`), so they run at `COMMIT` and
+/// can grant again. In this transaction no code of the tenant runs. The lens is still down.
+async fn close_after_commit(
+    conn: &mut PgConnection,
+    state: &DbState,
+    apps: &[String],
+) -> Result<Vec<String>, EngineError> {
+    sqlx::raw_sql("begin")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| internal("begin to close the schema", e))?;
+    limit(&mut *conn, CLOSE_AGAIN_TIMEOUT).await?;
+    let late = close_to_public(&mut *conn, state, apps).await?;
+    sqlx::raw_sql("commit")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| internal("commit the closed schema", e))?;
+    Ok(late)
+}
+
+/// The time limit of each statement of [`close_after_commit`].
+const CLOSE_AGAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs `up` as `owner` in one transaction; returns the catalog it left (read inside the
 /// transaction) and what [`close_to_public`] took away. Rolls back on any failure and for a dry run.
@@ -835,7 +859,7 @@ async fn run_up(
     };
     // Deferred triggers of the migration run in `close_to_public`, else at `COMMIT`.
     lease.conn().set_max_message_len(Some(message_limit(None)));
-    let closed = if request.dry_run {
+    let mut closed = if request.dry_run {
         Vec::new()
     } else {
         match close_to_public(lease.conn(), state, apps).await {
@@ -852,9 +876,27 @@ async fn run_up(
         "commit"
     };
     match sqlx::raw_sql(end).execute(lease.conn()).await {
-        Ok(_) => {
+        Ok(_) if request.dry_run => {
             lease.conn().set_max_message_len(None);
             lease.release(engine).await;
+            Ok((catalog, closed))
+        }
+        Ok(_) => {
+            // The migration is committed: a failure here must not say that it failed.
+            match close_after_commit(lease.conn(), state, apps).await {
+                Ok(late) => {
+                    closed.extend(late);
+                    closed.sort();
+                    closed.dedup();
+                    lease.conn().set_max_message_len(None);
+                    lease.release(engine).await;
+                }
+                Err(e) => {
+                    tracing::error!(database = %state.name, error = %e,
+                        "the rights of PUBLIC were not looked at again after a migration");
+                    lease.close().await;
+                }
+            }
             Ok((catalog, closed))
         }
         Err(e) => {

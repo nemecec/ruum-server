@@ -701,6 +701,21 @@ pub fn plan_with_manifest(
                     .is_none_or(|p| **p == l.parents && new_in_parents(l)),
             }
     };
+    // Whether the name of a table column stands for another column than before (two tables that
+    // swapped their names, a column dropped and added again). A function with a string body finds
+    // its tables by name, and the definition hash of a column that reaches one holds names only
+    // (it is the same after a restore): so this does not change the hash, but the column computes
+    // from other data. The hash does not say which columns reach such a function: all reset.
+    let name_moved = live.iter().any(|l| {
+        l.identity.is_some_and(|id| {
+            id.definition.is_none()
+                && existing.iter().any(|r| {
+                    r.is_live()
+                        && r.column == l.column
+                        && r.identity.is_some_and(|before| !same_place(&before, &id))
+                })
+        })
+    });
     let mut outcome = SyncOutcome::default();
     let mut rows: Vec<ColumnRow> = Vec::with_capacity(existing.len().max(live.len()));
     for (l, m) in live.iter().zip(&matched) {
@@ -749,6 +764,11 @@ pub fn plan_with_manifest(
             Some((j, by_identity)) => {
                 let old = &existing[*j];
                 let reason = reset_reason(old, l, *by_identity)
+                    .or_else(|| {
+                        let computed = l.identity.is_some_and(|i| i.definition.is_some());
+                        (name_moved && computed && old.confirmed.is_some())
+                            .then_some(UnconfirmedReason::Redefined)
+                    })
                     .filter(|r| *r != UnconfirmedReason::Redefined || !is_secret(old, manifest));
                 match reason {
                     None => {

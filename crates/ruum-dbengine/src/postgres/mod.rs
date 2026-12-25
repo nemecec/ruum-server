@@ -325,6 +325,9 @@ pub struct PostgresEngine {
     /// Tests only: the read of a database's app roles fails (`app_roles::names`).
     #[cfg(test)]
     pub(crate) fail_app_names: AtomicBool,
+    /// Tests only: a copy that failed cannot be dropped (`setup::discard`, `copy::drop_snapshot`).
+    #[cfg(test)]
+    pub(crate) fail_discard: AtomicBool,
     /// Tests only: `create_app_role` signals the first `Notify` once it holds the database's
     /// lifecycle lock and waits for the second (a create racing a purge of another process).
     #[cfg(test)]
@@ -380,6 +383,8 @@ impl PostgresEngine {
             fail_second_grant: AtomicBool::new(false),
             #[cfg(test)]
             fail_app_names: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_discard: AtomicBool::new(false),
             #[cfg(test)]
             create_pause: Default::default(),
             #[cfg(test)]

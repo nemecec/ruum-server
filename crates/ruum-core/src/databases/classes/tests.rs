@@ -214,6 +214,40 @@ fn a_redefined_computed_column_resets_the_class() {
     );
 }
 
+/// Backlog S-20: a view over a string-body function reads its tables by name. When two tables swap
+/// their names, or a column is dropped and added again, no name and no definition changes, and the
+/// view still computes from other data: its confirmation ends. A new column alone ends nothing.
+#[test]
+fn a_name_that_moved_resets_the_computed_columns() {
+    let n = cref("public", "x", "n");
+    let live = |t, u, attnum| {
+        [
+            pg_col("t", "a", t, attnum, 25),
+            pg_col("u", "a", u, 1, 25),
+            computed_col("x", "n", 30, 1, 7),
+        ]
+    };
+    let mut rows = plan(&[], &live(10, 11, 1), T0).rows;
+    confirm_row(&mut rows, &n, DataClass::Normal);
+    for (what, now) in [
+        ("two tables swapped", live(11, 10, 1)),
+        ("a table made again", live(12, 11, 1)),
+        ("a column made again", live(10, 11, 2)),
+    ] {
+        let p = plan(&rows, &now, T1);
+        let r = row(&p.rows, &n);
+        assert_eq!(
+            (r.confirmed.is_none(), r.unconfirmed_reason),
+            (true, Some(UnconfirmedReason::Redefined)),
+            "{what}"
+        );
+    }
+    let mut more = live(10, 11, 1).to_vec();
+    more.push(pg_col("t", "b", 10, 2, 25));
+    let p = plan(&rows, &more, T1);
+    assert!(p.outcome.reset.is_empty(), "{:?}", p.outcome);
+}
+
 /// Backlog S-20: unconfirmed is `personal`, which people with `view` read; so a computed column
 /// that somebody made `secret` (in the store or in the manifest) stays `secret` when only its
 /// definition changed. Another type is another column: that resets.

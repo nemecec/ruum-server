@@ -942,7 +942,14 @@ async fn the_guards_hide_a_domain_over_a_built_in_type_on_their_own() {
 
 /// A source with one secret column, and the plan that masks it (backlog T-90).
 async fn probed_copy(engine: &PostgresEngine, probe: &str) -> Result<CreatedDatabase, EngineError> {
-    let f = Fixture::new(engine).await;
+    probed_copy_of(engine, &Fixture::new(engine).await, probe).await
+}
+
+async fn probed_copy_of(
+    engine: &PostgresEngine,
+    f: &Fixture<'_>,
+    probe: &str,
+) -> Result<CreatedDatabase, EngineError> {
     f.migrate("CREATE TABLE t (id integer PRIMARY KEY, sec text);")
         .await
         .expect("migration");
@@ -1092,6 +1099,48 @@ async fn a_failed_masking_leaves_no_entry_point_and_a_second_try_works() {
     close(owner).await;
 }
 
+/// A copy that failed and cannot be dropped holds the rows of its source: it stays in the registry
+/// of the source, so the sweep of the restore points drops it later. A copy that is handed out is
+/// not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_copy_that_stays_is_dropped_by_the_sweep() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let is_there = async |name: &str| -> bool {
+        let mut admin = engine.admin().await.unwrap();
+        sqlx::query_scalar(
+            "select exists (select 1 from pg_catalog.pg_database where datname = $1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    };
+    engine.fail_discard.store(true, Ordering::SeqCst);
+    probed_copy_of(&engine, &f, "DO $$ BEGIN RAISE EXCEPTION 'no'; END $$")
+        .await
+        .expect_err("the copy fails");
+    engine.fail_discard.store(false, Ordering::SeqCst);
+    let source = &f.db().engine_name;
+    let left = copy::restore_points(&engine, source).await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(is_there(&left[0].2).await);
+    // What the sweep does with a mark that no restore point has.
+    let marks = engine.restore_point_marks(f.db()).await.unwrap();
+    engine.drop_restore_point(f.db(), &marks[0]).await.unwrap();
+    assert!(!is_there(&left[0].2).await, "the copy is still there");
+    f.migrate("DROP TABLE t").await.unwrap();
+    probed_copy_of(&engine, &f, "SELECT 1")
+        .await
+        .expect("a copy");
+    assert!(
+        copy::restore_points(&engine, source)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// The definition hash of the column `label` of the view `view`.
 fn label_hash(catalog: &Catalog, view: &str) -> i64 {
     catalog
@@ -1111,6 +1160,13 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
     let f = Fixture::new(&engine).await;
     f.migrate(
         "CREATE TABLE labels (caption text, other text);
+         CREATE TABLE pair (a text, b text);
+         CREATE TABLE kid (a text, b text);
+         CREATE TYPE mood AS ENUM ('sad', 'ok');
+         CREATE FUNCTION safe_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'a mood' $$;
+         CREATE FUNCTION other_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'other' $$;
+         CREATE CAST (mood AS text) WITH FUNCTION safe_cast(mood);
+         CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
          CREATE VIEW hop AS SELECT caption AS c FROM labels;
          CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
          CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS
@@ -1136,6 +1192,25 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
             "ALTER TABLE labels RENAME COLUMN caption TO title",
         ),
         (
+            "two columns that swap their names",
+            "ALTER TABLE pair RENAME COLUMN a TO x; ALTER TABLE pair RENAME COLUMN b TO a;
+             ALTER TABLE pair RENAME COLUMN x TO b",
+        ),
+        (
+            "the function of a cast",
+            "DROP CAST (mood AS text);
+             CREATE CAST (mood AS text) WITH FUNCTION other_cast(mood)",
+        ),
+        (
+            "a trigger",
+            "CREATE TRIGGER stop BEFORE INSERT ON pair FOR EACH ROW EXECUTE FUNCTION stop()",
+        ),
+        ("a child of a table", "ALTER TABLE kid INHERIT pair"),
+        (
+            "the default of a column",
+            "ALTER TABLE labels ALTER COLUMN other SET DEFAULT 'x'",
+        ),
+        (
             "the default of an argument",
             "CREATE FUNCTION with_default(a int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT a $$",
         ),
@@ -1152,6 +1227,81 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
     }
 }
 
+/// S-20: a release that changes the hash of a column ends its confirmation once. So a column that
+/// reaches no string body has the hash that the release before S-20 gave it (its query, word for
+/// word), and only a column that reaches one has another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_column_that_reaches_a_string_body_has_a_new_hash() {
+    const BEFORE: &str = r#",
+defs as (
+  select reach.rel, reach.att,
+         case
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid
+             then (select r.ev_action::pg_catalog.text from pg_catalog.pg_rewrite r
+                    where r.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid
+             then (select pg_catalog.concat_ws('|', p.prosrc, p.prosqlbody::pg_catalog.text,
+                          p.prosecdef::pg_catalog.text, p.provolatile::pg_catalog.text,
+                          p.proconfig::pg_catalog.text, p.prolang::pg_catalog.text,
+                          p.prokind::pg_catalog.text, p.probin)
+                     from pg_catalog.pg_proc p where p.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid
+             then (select o.oprcode::pg_catalog.oid::pg_catalog.text from pg_catalog.pg_operator o
+                    where o.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass::pg_catalog.oid
+             then (select ad.adbin::pg_catalog.text from pg_catalog.pg_attrdef ad
+                    where ad.oid operator(pg_catalog.=) reach.objid)
+         end as def
+    from reach
+)
+select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
+       ('x' operator(pg_catalog.||) pg_catalog.left(pg_catalog.md5(
+          pg_catalog.string_agg(def, ',' order by def)), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
+  from defs
+ where def is not null
+ group by rel, att"#;
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE t (id int, name text, up text GENERATED ALWAYS AS (upper(name)) STORED);
+         CREATE FUNCTION twice(i int) RETURNS int LANGUAGE sql IMMUTABLE RETURN i * 2;
+         CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
+         CREATE VIEW plain AS SELECT id, twice(id) AS n, name ## up AS both_names FROM t;
+         CREATE MATERIALIZED VIEW kept AS SELECT * FROM plain;
+         CREATE FUNCTION body() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+         CREATE VIEW opaque AS SELECT body() AS n;",
+    )
+    .await
+    .unwrap();
+    let mut conn = engine.dbhost(&f.db().engine_name).await.unwrap();
+    let before: std::collections::HashMap<(u32, i16), i64> = sqlx::query(sqlx::AssertSqlSafe(
+        format!("{}{BEFORE}", super::super::depends::REACH),
+    ))
+    .persistent(false)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| ((r.get::<i64, _>("rel") as u32, r.get("att")), r.get("hash")))
+    .collect();
+    let _ = conn.close().await;
+    let now = engine.catalog(f.db()).await.unwrap();
+    let mut seen = 0;
+    for table in &now.tables {
+        for column in &table.columns {
+            let id = column.identity.unwrap();
+            let Some(hash) = id.definition else { continue };
+            let old = before
+                .get(&(id.rel_oid, 0))
+                .or_else(|| before.get(&(id.rel_oid, id.attnum)))
+                .unwrap();
+            assert_eq!(*old == hash, table.name != "opaque", "{}", table.name);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 8, "one generated, 3 + 3 of the views, 1 opaque");
+}
+
 /// S-20, no repeated reset: the hash is the same in each session that reads it, after an
 /// `ANALYZE`, after rights that a role got, for functions that were made in another order with
 /// other OIDs, and in a copy, whose roles have other names.
@@ -1162,18 +1312,17 @@ async fn the_digest_of_a_schema_is_the_same_everywhere() {
     let a = "CREATE FUNCTION a(p text DEFAULT 'x', q labels DEFAULT NULL) RETURNS text
                LANGUAGE sql AS $$ SELECT p $$";
     let b = "CREATE FUNCTION \"B\"(m mood) RETURNS mood LANGUAGE sql AS $$ SELECT m $$";
-    let made = f
-        .migrate(&format!(
+    let schema = format!(
             "CREATE TYPE mood AS ENUM ('sad', 'ok');
              CREATE TABLE labels (caption text, m mood, up text GENERATED ALWAYS AS (upper(caption)) STORED);
+             CREATE TABLE gaps (x text, y text);
              {a}; {b};
              CREATE AGGREGATE joined(text) (sfunc = textcat, stype = text);
              CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
              CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
              CREATE VIEW label_view AS SELECT read_label() AS label;"
-        ))
-        .await
-        .unwrap();
+    );
+    let made = f.migrate(&schema).await.unwrap();
     let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
     assert_eq!(
         label_hash(&made.catalog, "label_view"),
@@ -1196,10 +1345,30 @@ async fn the_digest_of_a_schema_is_the_same_everywhere() {
     .await
     .unwrap();
     close(owner).await;
+    // The same table with a gap that a dropped column left, which a dump does not have.
+    f.migrate(
+        "DROP TABLE gaps; CREATE TABLE gaps (x text, gone int, y text);
+         ALTER TABLE gaps DROP COLUMN gone;",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view"),
         hash,
         "after ANALYZE, a grant and new OIDs"
+    );
+    // The whole schema made again in another database, as a dump that is read back does: every OID
+    // is another one, also of the view and of the function that it calls.
+    let again = Fixture::new(&engine).await;
+    again
+        .migrate("CREATE TABLE earlier (id int); DROP TABLE earlier;")
+        .await
+        .unwrap();
+    again.migrate(&schema).await.unwrap();
+    assert_eq!(
+        label_hash(&engine.catalog(again.db()).await.unwrap(), "label_view"),
+        hash,
+        "made again in another database"
     );
     let (key, _) = conformance::test_key();
     let copy = engine
