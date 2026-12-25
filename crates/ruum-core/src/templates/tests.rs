@@ -2405,6 +2405,34 @@ async fn a_caller_with_edit_only_frees_the_name_of_a_failed_copy() {
     assert!(p.items.is_empty());
 }
 
+/// Backlog T-575: the refusal of a full plan gives the idempotency key up, but not when a partial copy
+/// stays: the same request would make one more.
+#[tokio::test]
+async fn a_partial_copy_that_stays_keeps_the_key_of_a_full_plan() {
+    use crate::error::{ApiError, Error, ErrorCode};
+    use crate::identity::idempotency::CommitMark;
+    let w = world().await;
+    let edit = Grantee::User { id: w.guest };
+    w.s.sharing
+        .add_grant(&w.o(), w.projects, edit, Role::Edit)
+        .await
+        .unwrap();
+    let guest = ctx(w.team.id, w.guest);
+    for (name, c, code, kept) in [
+        ("guest full", &guest, ErrorCode::QuotaExceeded, true),
+        ("guest busy", &guest, ErrorCode::Unavailable, false),
+        ("member full", &w.m(), ErrorCode::QuotaExceeded, false),
+    ] {
+        let root = w.mkdir(w.projects, name, None).await;
+        let root = w.s.nodes.get(&w.m(), root).await.unwrap();
+        let failed = Err(Error::Api(ApiError::new(code, "no")));
+        let mark = CommitMark::default();
+        let done = mark.watch(super::create::finish(&w.s, c, root, Value::Null, failed));
+        assert_eq!(done.await.unwrap_err().to_api().code, code);
+        assert_eq!(mark.is_set(), kept, "{name}");
+    }
+}
+
 /// Review fix 2 (card L-1): an issue schema that passes the request's checks but whose
 /// template.yaml the reader would refuse (more than 20 000 values, nesting deeper than 32) is
 /// refused with `422` before anything is written.

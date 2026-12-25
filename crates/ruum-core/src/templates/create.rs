@@ -998,6 +998,11 @@ pub(super) async fn finish(
                         None,
                     )
                     .await;
+                // The refusal of a full plan gives the idempotency key up (backlog T-575). Here the
+                // partial copy stays, so the same request must not make one more.
+                if e.to_api().code.is_full_plan() {
+                    crate::identity::idempotency::write_committed();
+                }
                 tracing::warn!(
                     tenant = %ctx.tenant,
                     node = %root.id,

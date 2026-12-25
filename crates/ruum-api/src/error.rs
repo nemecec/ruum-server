@@ -176,7 +176,10 @@ pub fn render_with_cause(e: ApiError, cause: Option<ErrorCause>) -> Response {
 }
 
 fn render_status(status: StatusCode, mut e: ApiError, cause: Option<ErrorCause>) -> Response {
-    let (retry_after, send_again) = (e.retry_after, e.send_again);
+    let retry_after = e.retry_after;
+    // After a full plan the client makes room and sends the same request with the same key; a kept
+    // refusal would answer it for a day (backlog T-575). A known commit keeps the key all the same.
+    let send_again = e.send_again || e.code.is_full_plan();
     let reference = status.is_server_error().then(new_reference);
     if let Some(r) = &reference {
         log_server_error(status, &e, cause.as_ref(), r);

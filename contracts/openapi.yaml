@@ -94,11 +94,11 @@ info:
     no statement ran, and a retry finds the same pending approval), and a request that ended with
     a server error, with `429`, or with a refusal that has `Retry-After`, keep no key: a retry
     runs again. The same holds for a refusal that a client repairs before it sends the same
-    request again: `chunk_missing` or a damaged chunk of `completeUpload`, and a file that changed
-    during `copyNode`. When the server knows that the write was committed before the error, it
-    keeps the key, and a retry gets `409 conflict`. Operations without sign-in (`security: []`)
-    ignore the key. A write goes on when its client disconnects; a retry gets `409 conflict` until
-    it ends, then its response.
+    request again: `chunk_missing` or a damaged chunk of `completeUpload`, a file that changed
+    during `copyNode`, and a full plan (`quota_exceeded`, `plan_limit_reached`). When the server
+    knows that the write was committed before the error, it keeps the key, and a retry gets
+    `409 conflict`. Operations without sign-in (`security: []`) ignore the key. A write goes on
+    when its client disconnects; a retry gets `409 conflict` until it ends, then its response.
 
     ## Paging
     Lists take `cursor` and `limit` and return `{ "items": [...], "next_cursor": "..." }`.

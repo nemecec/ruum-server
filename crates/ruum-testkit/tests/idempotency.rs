@@ -51,6 +51,59 @@ async fn a_missing_chunk_gives_the_key_of_the_completion_up() {
     backend.finish().await;
 }
 
+/// A request that the plan refuses gives its key up (backlog T-575): when there is room, the same
+/// request with the same key runs. The free plan allows two agents.
+#[tokio::test]
+async fn a_request_refused_for_a_full_plan_gives_its_key_up() {
+    let backend = Backend::start().await;
+    let (state, db) = backend.world().await;
+    let w = fixtures::seed(&state).await;
+    assert!(w.seeded, "the fixture world must seed");
+    let app = client::app(state.clone());
+    let who = w.a.principal(Who::Owner);
+    let mine = client::send(&app, &RequestSpec::get("/v1/tenants"), who).await;
+    let mine = mine.json().unwrap();
+    let home = mine["items"].as_array().unwrap().iter();
+    let mut home = home.filter(|i| i["tenant"]["kind"] == "personal");
+    let home = home.next().unwrap()["tenant"]["id"].as_str().unwrap();
+    let home: ruum_core::TenantId = home.parse().unwrap();
+    let register = |name: &str| {
+        RequestSpec::post("/v1/agents")
+            .tenant(home)
+            .header("idempotency-key", format!("full-plan-{name}"))
+            .json(json!({ "name": name, "scope": { "max_role": "view" } }))
+    };
+
+    let first = client::send(&app, &register("one"), who).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let second = client::send(&app, &register("two"), who).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
+    let refused = client::send(&app, &register("three"), who).await;
+    assert_eq!(
+        refused.error_code().as_deref(),
+        Some("plan_limit_reached"),
+        "{}",
+        refused.text()
+    );
+    // Room for one agent.
+    let id = first.json().unwrap()["id"].as_str().unwrap().to_string();
+    let disable = RequestSpec::post(format!("/v1/agents/{id}/disable")).tenant(home);
+    let disabled = client::send(&app, &disable, who).await;
+    assert!(disabled.status.is_success(), "{}", disabled.text());
+    let done = client::send(&app, &register("three"), who).await;
+    assert_eq!(done.status, StatusCode::CREATED, "{}", done.text());
+    assert!(!done.headers.contains_key("idempotent-replayed"));
+    // Now the key holds the answer: no fourth agent.
+    let again = client::send(&app, &register("three"), who).await;
+    assert_eq!(again.headers["idempotent-replayed"], "true");
+    assert_eq!(again.json(), done.json());
+
+    if let Some(db) = db {
+        db.finish().await;
+    }
+    backend.finish().await;
+}
+
 /// `copyNode` refuses a file that changed during the copy and says "copy again". The same request with
 /// the same key then makes the copy, once. Only the Postgres store has this refusal.
 #[tokio::test]

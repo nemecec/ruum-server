@@ -61,6 +61,11 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Whether the plan of the space has no room for what the request asked.
+    pub fn is_full_plan(self) -> bool {
+        matches!(self, ErrorCode::QuotaExceeded | ErrorCode::PlanLimitReached)
+    }
+
     /// All codes, for contract tests.
     pub const ALL: &'static [ErrorCode] = &[
         ErrorCode::BadRequest,
