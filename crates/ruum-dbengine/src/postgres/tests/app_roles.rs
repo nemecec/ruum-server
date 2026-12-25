@@ -472,6 +472,154 @@ async fn suspend_ends_sessions_and_refuses_logins() {
     close(s).await;
 }
 
+/// The backends that log in to `database` and that `pg_stat_activity` does not show yet: past the
+/// check of the role (Postgres locks the database after it), before the end of the login.
+async fn logging_in(engine: &PostgresEngine, database: &str) -> Vec<i32> {
+    let mut admin = engine.admin().await.unwrap();
+    sqlx::query_scalar(
+        "select l.pid from pg_catalog.pg_locks l
+          where l.locktype = 'object' and l.granted
+            and l.classid = 'pg_catalog.pg_database'::pg_catalog.regclass
+            and l.objid = (select oid from pg_catalog.pg_database where datname = $1)
+            and not exists (select 1 from pg_catalog.pg_stat_activity a where a.pid = l.pid)",
+    )
+    .persistent(false)
+    .bind(database)
+    .fetch_all(&mut *admin)
+    .await
+    .unwrap()
+}
+
+/// A login that waits `seconds` after the check of its role (`post_auth_delay`; any client may set
+/// it), and its task, once it is there. The wait ends early on any signal to the backend (another
+/// test's `CREATE DATABASE` sends one), so a login that came through meanwhile is started again.
+async fn login_in_progress(
+    engine: &PostgresEngine,
+    c: &AppCredentials,
+    seconds: &str,
+) -> tokio::task::JoinHandle<Result<PgConnection, sqlx::Error>> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let before = logging_in(engine, &c.database).await;
+        let options = engine
+            .config
+            .connect_options()
+            .username(&c.role_name)
+            .password(c.expose_password())
+            .database(&c.database)
+            .options([("post_auth_delay", seconds)]);
+        let task = tokio::spawn(async move { PgConnection::connect_with(&options).await });
+        while !task.is_finished() && start.elapsed() < Duration::from_secs(60) {
+            let now = logging_in(engine, &c.database).await;
+            if now.iter().any(|p| !before.contains(p)) {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        close(task.await.unwrap().expect("the app logs in")).await;
+    }
+    panic!("no login stayed in progress");
+}
+
+/// Card T-508: a login that passed the check of its role before the role lost its login ends too.
+/// Postgres shows a session in `pg_stat_activity` at the end of the login only, so such a session
+/// was in no list. Neither a suspend nor a drop leaves a session that works; another app's login in
+/// progress goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_in_progress_does_not_outlive_the_end_of_its_role() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    for drop_it in [false, true] {
+        let other = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+        let other_creds = creds(&engine, &other, Duration::from_secs(300)).await;
+        let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+        let c = creds(&engine, &role, Duration::from_secs(300)).await;
+        let bystander = login_in_progress(&engine, &other_creds, "20").await;
+        let late = login_in_progress(&engine, &c, "20").await;
+        let r = role.role_ref().unwrap();
+        if drop_it {
+            engine.drop_app_role(&r).await.unwrap();
+        } else {
+            engine.suspend_app_role(&r).await.unwrap();
+        }
+        // The login may still answer, but no statement works on it.
+        if let Ok(mut conn) = late.await.unwrap() {
+            assert!(
+                psql(&mut conn, "SELECT 1").await.is_err(),
+                "a login in progress outlived the end of its role (drop: {drop_it})"
+            );
+        }
+        let mut b = bystander.await.unwrap().expect("the other app logs in");
+        assert_eq!(ok(&mut b, "SELECT count(*) FROM notes").await, "2");
+        close(b).await;
+    }
+}
+
+/// Card T-508: a login whose password check runs while the role loses its login is refused at its
+/// end, and it does not hold the end of the role up. The proxy holds the client's last answer back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_that_waits_in_its_password_check_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let c = creds(&engine, &role, Duration::from_secs(300)).await;
+    let target = engine.config.connect_options();
+    let upstream = format!("{}:{}", target.get_host(), target.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (at, open) = (reached.clone(), go.clone());
+    let proxy = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+        let mut buf = vec![0u8; 8192];
+        // Without TLS: the startup message, the first SCRAM message, then the proof.
+        for message in 0.. {
+            let n = from_client.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            if message == 2 {
+                at.notify_one();
+                open.notified().await;
+            }
+            if to_server.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    });
+    let options = target
+        .host("127.0.0.1")
+        .port(port)
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable)
+        .username(&c.role_name)
+        .password(c.expose_password())
+        .database(&c.database);
+    let late = tokio::spawn(async move { PgConnection::connect_with(&options).await });
+    tokio::time::timeout(Duration::from_secs(60), reached.notified())
+        .await
+        .expect("the login reached its last answer");
+    engine
+        .suspend_app_role(&role.role_ref().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !late.is_finished(),
+        "the login ended before its last answer"
+    );
+    go.notify_one();
+    match late.await.unwrap() {
+        Ok(_) => panic!("a login that waited in its password check came in"),
+        Err(e) => assert_eq!(code(&e), "28000", "{e}"),
+    }
+    proxy.abort();
+}
+
 /// Tables of a later schema change reach the app role through the default privileges (an
 /// `owner` statement, no migration), and a migration that drops or revokes keeps the grants
 /// (the engine grants again after it).
