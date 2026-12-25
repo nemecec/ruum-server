@@ -74,6 +74,12 @@ pub const LOGIN_COOKIE: &str = "ruum_login";
 /// flow, named by a hash of the flow's `state`, so parallel sign-ins in two tabs do not replace
 /// each other's state.
 pub const LOGIN_COOKIE_PREFIX: &str = "ruum_login_";
+/// How long a sign-in may take: 20 minutes, because a first sign-in also makes an account and
+/// waits for a code by email at the identity provider (backlog A-32). A stolen flow cookie is of
+/// use for as long, but only together with the `code` of the same flow: that works once, at the
+/// identity provider, and only with the PKCE verifier and the nonce of this cookie. The cookie
+/// alone signs nobody in, and the callback clears it in the browser at the first use.
+pub const LOGIN_SECONDS: i64 = 1200;
 /// How long a web session lives without use.
 pub const SESSION_DAYS: i64 = 30;
 /// How long a web session lives at most, counted from its sign-in, however often it is used (card

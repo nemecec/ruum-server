@@ -17,8 +17,8 @@ use axum::routing::{delete, get, patch, post};
 use ruum_core::audit::events;
 use ruum_core::identity::page_language::PageLanguage;
 use ruum_core::identity::{
-    CSRF_COOKIE, LOGIN_COOKIE, LOGIN_COOKIE_PREFIX, LoginStart, SESSION_COOKIE, SESSION_DAYS,
-    secret,
+    CSRF_COOKIE, LOGIN_COOKIE, LOGIN_COOKIE_PREFIX, LOGIN_SECONDS, LoginStart, SESSION_COOKIE,
+    SESSION_DAYS, secret,
 };
 use ruum_core::{ApiError, AppPasswordId, Error, ErrorCode, PrincipalKind};
 use serde::{Deserialize, Serialize};
@@ -30,12 +30,6 @@ mod sign_in_page;
 
 use sign_in_page::Problem;
 
-/// How long a sign-in may take: 20 minutes, because a first sign-in also makes an account and
-/// waits for a code by email at the identity provider (backlog A-32). A stolen flow cookie is of
-/// use for as long, but only together with the `code` of the same flow: that works once, at the
-/// identity provider, and only with the PKCE verifier and the nonce of this cookie. The cookie
-/// alone signs nobody in, and the callback clears it in the browser at the first use.
-const LOGIN_SECONDS: i64 = 1200;
 /// The most sign-in flows that one browser keeps at a time. The login route clears the oldest
 /// flow cookies above this number, so a browser does not collect them.
 const LOGIN_FLOWS_MAX: usize = 5;

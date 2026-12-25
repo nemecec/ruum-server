@@ -3899,7 +3899,7 @@ Choices of run 48 (APPROVER, SIGN-IN, PEOPLE, IMAGE-LIFE, A2W, REVIEW-46; provis
 - **Migrations 0089 and 0090** (PEOPLE: an index, built `CONCURRENTLY`; the times of recent removals) and **0091 and 0092** (IMAGE-LIFE: nullable columns, two tables, two triggers; the order of older
   releases) and **0093** (A2W: a column with a constant default). The release before (run 47) works with all of them.
 - **APPROVER**: an approval names and binds the interfaces and the secrets that a publish changes (P-276). `BOUND_VERSION` is 3, so approvals from before the release are stale.
-- **SIGN-IN**: a sign-in has 20 minutes, at the platform and at the gateway, and one that fails ends on a page (P-277). The request of an agent to connect still lives 10 minutes (T-556).
+- **SIGN-IN**: a sign-in has 20 minutes, at the platform and at the gateway, and one that fails ends on a page (P-277). The request of an agent to connect lives as long (SMALL-48, T-556).
 - **PEOPLE**: a removal also ends the grants and the invitations that wait for the person's verified address (P-278).
 - **IMAGE-LIFE**: see "Old versions make room" (P-280). Its three switches are off.
 - **A2W**: see `docs/STEP2.md` (P-281). An agent's destructive statement or schema change answers `202` and waits for a person.

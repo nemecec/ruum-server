@@ -969,10 +969,10 @@ export interface paths {
          *     `redirect_uri` (an exact match with a registered URI) and the PKCE challenge (`S256`
          *     only). Then it redirects to the consent screen of the web UI,
          *     `/oauth/consent?request=<request>`, through sign-in when there is no session. `request`
-         *     is a signed, short-lived (10 minutes) value that holds the checked parameters; the server
-         *     keeps no row for it. An unknown client or a wrong redirect URI is a `400` page, never a
-         *     redirect. Other errors redirect to `redirect_uri` with `error` and `state` (RFC 6749,
-         *     section 4.1.2.1).
+         *     is a signed, short-lived (20 minutes, as long as a sign-in) value that holds the checked
+         *     parameters; the server keeps no row for it. An unknown client or a wrong redirect URI is a
+         *     `400` page, never a redirect. Other errors redirect to `redirect_uri` with `error` and
+         *     `state` (RFC 6749, section 4.1.2.1).
          */
         get: operations["oauthAuthorize"];
         put?: never;
