@@ -147,8 +147,30 @@ impl DomainStore for MemoryDomainStore {
     }
 
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
-        let mut rows = self.rows();
-        rows.retain(|_, r| !(r.tenant_id == tenant && r.app_node_id == app));
+        let hosts: Vec<String> = {
+            let mut rows = self.rows();
+            let mut removed = Vec::new();
+            rows.retain(|_, r| {
+                if r.tenant_id == tenant && r.app_node_id == app {
+                    removed.push(r.host.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        if let Some(j) = &self.journal {
+            for host in hosts {
+                j.record_invalidation(
+                    crate::gateway_invalidations::NewInvalidation::domain_changed(
+                        tenant,
+                        Some(app),
+                        Some(&host),
+                    ),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -239,6 +261,16 @@ impl DomainStore for MemoryDomainStore {
                 other.pending_expires_at = None;
                 other.error = Some(DOMAIN_IN_USE_ERROR.into());
             }
+        }
+        drop(rows);
+        if let Some(j) = &self.journal {
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::domain_changed(
+                    held.0,
+                    Some(held.1),
+                    Some(host),
+                ),
+            );
         }
         Ok(Some(Activation {
             tenant_id: held.0,
@@ -332,7 +364,7 @@ impl DomainStore for MemoryDomainStore {
         {
             // No answered check for the grace period (T-196): back to `pending_dns`, unless an
             // answer arrived meanwhile (as in Postgres).
-            if let Some(row) = rows.get_mut(&(tenant, id))
+            let invalidated = if let Some(row) = rows.get_mut(&(tenant, id))
                 && row.state == DomainState::Active
                 && row.last_checked_at.is_none_or(|t| t <= answered_before)
             {
@@ -341,6 +373,21 @@ impl DomainStore for MemoryDomainStore {
                 row.txt_missing_since = None;
                 row.last_attempt_at = row.last_attempt_at.max(Some(now));
                 row.error = Some(NO_ANSWER_REVOKED_ERROR.into());
+                Some((row.app_node_id, row.host.clone()))
+            } else {
+                None
+            };
+            drop(rows);
+            if let Some((app, host)) = invalidated
+                && let Some(j) = &self.journal
+            {
+                j.record_invalidation(
+                    crate::gateway_invalidations::NewInvalidation::domain_changed(
+                        tenant,
+                        Some(app),
+                        Some(&host),
+                    ),
+                );
             }
             return Ok(());
         }
@@ -392,6 +439,7 @@ impl DomainStore for MemoryDomainStore {
         let Some(row) = rows.get_mut(&(tenant, id)) else {
             return Ok(());
         };
+        let mut invalidated: Option<(NodeId, String)> = None;
         match update {
             CheckUpdate::PendingVerified { now } => {
                 if row.state != DomainState::PendingDns {
@@ -425,6 +473,7 @@ impl DomainStore for MemoryDomainStore {
                     .pending_expires_at
                     .or(Some(now + time::Duration::days(PENDING_EXPIRY_DAYS)));
                 row.txt_missing_since = None;
+                invalidated = Some((row.app_node_id, row.host.clone()));
             }
             CheckUpdate::CertificateStillVerified { now } => {
                 if row.state != DomainState::PendingCertificate {
@@ -461,6 +510,7 @@ impl DomainStore for MemoryDomainStore {
                 row.txt_missing_since = None;
                 row.last_checked_at = Some(now);
                 row.error = Some(TXT_MISSING_REVOKED_ERROR.into());
+                invalidated = Some((row.app_node_id, row.host.clone()));
             }
             CheckUpdate::ActiveCnameLost {
                 now,
@@ -474,10 +524,23 @@ impl DomainStore for MemoryDomainStore {
                 row.txt_missing_since = None;
                 row.last_checked_at = Some(now);
                 row.error = Some(CNAME_LOST_ERROR.into());
+                invalidated = Some((row.app_node_id, row.host.clone()));
             }
             CheckUpdate::Unreachable { .. } | CheckUpdate::ActiveUnanswered { .. } => {
                 unreachable!("handled above")
             }
+        }
+        drop(rows);
+        if let Some((app, host)) = invalidated
+            && let Some(j) = &self.journal
+        {
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::domain_changed(
+                    tenant,
+                    Some(app),
+                    Some(&host),
+                ),
+            );
         }
         Ok(())
     }

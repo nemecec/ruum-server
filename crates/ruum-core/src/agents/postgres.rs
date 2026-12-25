@@ -419,6 +419,7 @@ impl AgentStore for PgAgentStore {
         if let Some(d) = description {
             agent.description = d;
         }
+        let scope_changed = change.scope.is_some();
         if let Some(s) = change.scope {
             agent.scope = s;
         }
@@ -452,6 +453,13 @@ impl AgentStore for PgAgentStore {
             serde_json::json!({ "name": agent.name, "scope": agent.scope }),
         )
         .await?;
+        if scope_changed {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(agent)
     }
@@ -503,6 +511,13 @@ impl AgentStore for PgAgentStore {
                     serde_json::json!({ "reason": reason }),
                 )
                 .await?;
+                crate::gateway_invalidations::postgres::record_in(
+                    &mut tx,
+                    &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(
+                        ctx.tenant,
+                    ),
+                )
+                .await?;
                 agent_from(&r)?
             }
         } else {
@@ -541,6 +556,13 @@ impl AgentStore for PgAgentStore {
                         "agent",
                         id,
                         serde_json::json!({}),
+                    )
+                    .await?;
+                    crate::gateway_invalidations::postgres::record_in(
+                        &mut tx,
+                        &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(
+                            ctx.tenant,
+                        ),
                     )
                     .await?;
                     agent_from(&r)?
@@ -1324,6 +1346,7 @@ impl OAuthServer for PgOAuthServer {
                     .fetch_all(&mut *tx)
                     .await
                     .map_err(Error::from)?;
+                    let mut tenants_affected = std::collections::BTreeSet::new();
                     for g in &ended {
                         use crate::audit::events;
                         let tenant: TenantId = g.try_get("tenant_id").map_err(Error::from)?;
@@ -1337,6 +1360,16 @@ impl OAuthServer for PgOAuthServer {
                                 agent_id,
                                 &oauth_client,
                                 client,
+                            ),
+                        )
+                        .await?;
+                        tenants_affected.insert(tenant);
+                    }
+                    for tenant in tenants_affected {
+                        crate::gateway_invalidations::postgres::record_in(
+                            &mut tx,
+                            &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(
+                                tenant,
                             ),
                         )
                         .await?;
@@ -1401,6 +1434,13 @@ impl OAuthServer for PgOAuthServer {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n > 0 {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(tenant),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(n as u32)
     }

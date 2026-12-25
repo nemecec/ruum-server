@@ -156,16 +156,35 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 }
 
-/// Thread-safe bounded LRU+TTL cache.
+struct EpochLru<K, V> {
+    epoch: u64,
+    lru: Lru<K, (Instant, V)>,
+}
+
+/// Thread-safe bounded LRU+TTL cache with an invalidation epoch (card GW-FEED, backlog PR1-4).
+///
+/// Every invalidation (`remove`, `retain`, `clear`) increments `epoch` under the map lock.
+/// Callers capture `(Instant::now(), cache.epoch())` before issuing an async lookup and store
+/// the answer with [`Self::put_checked`]: if an invalidation arrived while the lookup was in
+/// flight (or a newer lookup already stored an answer), the stale answer is dropped instead of
+/// repopulating the cache. Entry TTLs age from when the lookup started (`asked`).
 pub(crate) struct LruTtlMap<K, V> {
-    inner: Mutex<Lru<K, V>>,
+    inner: Mutex<EpochLru<K, V>>,
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     pub(crate) fn new(max: usize) -> Self {
         Self {
-            inner: Mutex::new(Lru::new(max)),
+            inner: Mutex::new(EpochLru {
+                epoch: 0,
+                lru: Lru::new(max),
+            }),
         }
+    }
+
+    /// Current invalidation epoch to pass to [`Self::put_checked`] when a lookup finishes.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).epoch
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<V> {
@@ -176,8 +195,30 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .lru
             .get(key, now)
-            .cloned()
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Stores `value` only if `epoch` matches the current invalidation epoch and no newer lookup
+    /// (`at > asked`) has already populated `key`. The entry's TTL ages from `asked`.
+    pub(crate) fn put_checked(
+        &self,
+        key: K,
+        value: V,
+        ttl: Duration,
+        asked: Instant,
+        epoch: u64,
+    ) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.epoch != epoch {
+            return false;
+        }
+        if s.lru.peek(&key).is_some_and(|(at, _)| *at > asked) {
+            return false;
+        }
+        s.lru.put(key, (asked, value), ttl, asked);
+        true
     }
 
     pub(crate) fn put(&self, key: K, value: V, ttl: Duration) {
@@ -185,33 +226,35 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     }
 
     pub(crate) fn put_at(&self, key: K, value: V, ttl: Duration, now: Instant) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(key, value, ttl, now);
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.lru.put(key, (now, value), ttl, now);
     }
 
     pub(crate) fn remove(&self, key: &K) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.epoch = s.epoch.wrapping_add(1);
+        s.lru.remove(key);
     }
 
-    pub(crate) fn retain(&self, f: impl FnMut(&K, &V) -> bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(f);
+    pub(crate) fn retain(&self, mut f: impl FnMut(&K, &V) -> bool) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.epoch = s.epoch.wrapping_add(1);
+        s.lru.retain(|k, (_, v)| f(k, v));
     }
 
     pub(crate) fn clear(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.epoch = s.epoch.wrapping_add(1);
+        s.lru.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lru
+            .len()
     }
 }
 
@@ -268,5 +311,33 @@ mod tests {
         assert_eq!(cache.get_at(&"long1", t2), Some(2));
         assert_eq!(cache.get_at(&"long2", t2), Some(3));
         assert_eq!(cache.get_at(&"new", t2), Some(4));
+    }
+
+    /// Rule 4 (PR1-4): an in-flight lookup started before an invalidation must not write its
+    /// stale answer back into the cache after the invalidation arrives.
+    #[test]
+    fn stale_answer_from_before_invalidation_is_not_stored() {
+        let cache = LruTtlMap::new(8);
+        let ttl = Duration::from_secs(3);
+        let asked_old = Instant::now();
+        let epoch_before = cache.epoch();
+
+        // An invalidation arrives while the old lookup is still in flight.
+        cache.retain(|_, _| true);
+        assert!(!cache.put_checked("k", "old", ttl, asked_old, epoch_before));
+        assert_eq!(cache.get(&"k"), None);
+
+        // Even without an invalidation, an older answer never overwrites a newer lookup's answer.
+        let epoch_now = cache.epoch();
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(5);
+        assert!(cache.put_checked("k", "newer", ttl, t2, epoch_now));
+        assert!(!cache.put_checked("k", "older", ttl, t1, epoch_now));
+        assert_eq!(cache.get_at(&"k", t2), Some("newer"));
+
+        // An entry ages from `asked`, never longer than TTL.
+        let expired = Instant::now() - ttl;
+        assert!(cache.put_checked("old", "v", ttl, expired, cache.epoch()));
+        assert_eq!(cache.get(&"old"), None);
     }
 }

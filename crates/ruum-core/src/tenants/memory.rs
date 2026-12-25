@@ -528,6 +528,9 @@ impl TenantStore for MemoryTenantStore {
                     }),
                 )
                 .await?;
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+            );
         }
         self.member(ctx.tenant, user)
             .ok_or_else(|| Error::not_found("member"))
@@ -638,7 +641,11 @@ impl TenantStore for MemoryTenantStore {
                     "invitations_revoked": invitations,
                 }),
             )
-            .await
+            .await?;
+        self.area.record_invalidation(
+            crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+        );
+        Ok(())
     }
 
     async fn invite_as(
@@ -957,6 +964,9 @@ impl TenantStore for MemoryTenantStore {
                     serde_json::json!({ "role": new, "content_role": new_content }),
                 )
                 .await?;
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(tenant),
+            );
         }
         self.member(tenant, user)
             .ok_or_else(|| Error::not_found("member"))

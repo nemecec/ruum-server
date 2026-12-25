@@ -335,10 +335,11 @@ impl AgentStore for MemoryAgentStore {
             if let Some(d) = description {
                 a.description = d;
             }
+            let scope_changed = change.scope.is_some();
             if let Some(s) = change.scope {
                 a.scope = s;
             }
-            a.clone()
+            (a.clone(), scope_changed)
         };
         self.area
             .audit(
@@ -346,10 +347,15 @@ impl AgentStore for MemoryAgentStore {
                 "agent.updated",
                 "agent",
                 id,
-                serde_json::json!({ "name": agent.name, "scope": agent.scope }),
+                serde_json::json!({ "name": agent.0.name, "scope": agent.0.scope }),
             )
             .await?;
-        Ok(agent)
+        if agent.1 {
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+            );
+        }
+        Ok(agent.0)
     }
 
     async fn set_disabled(&self, ctx: &Context, id: AgentId, disabled: bool) -> Result<Agent> {
@@ -427,6 +433,9 @@ impl AgentStore for MemoryAgentStore {
                     serde_json::json!({ "reason": agent.disabled_reason }),
                 )
                 .await?;
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+            );
         }
         Ok(agent)
     }

@@ -110,7 +110,7 @@ async fn revoke_active(
     pending_expires_at: OffsetDateTime,
     error: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let row: Option<(NodeId, String)> = sqlx::query_as(
         "update app_domains \
          set state = 'pending_dns'::app_domain_state, \
              pending_expires_at = $4, \
@@ -118,15 +118,27 @@ async fn revoke_active(
              last_checked_at = $3, \
              error = $5 \
          where tenant_id = $1 and id = $2 and state = 'active' \
-           and (last_checked_at is null or last_checked_at <= $3)",
+           and (last_checked_at is null or last_checked_at <= $3) \
+         returning app_node_id, host",
     )
     .bind(tenant)
     .bind(id)
     .bind(now)
     .bind(pending_expires_at)
     .bind(error)
-    .execute(tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some((app, host)) = row {
+        crate::gateway_invalidations::postgres::record_in(
+            &mut *tx,
+            &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                tenant,
+                Some(app),
+                Some(&host),
+            ),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -283,11 +295,24 @@ impl DomainStore for PgDomainStore {
 
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        sqlx::query("delete from app_domains where tenant_id = $1 and app_node_id = $2")
-            .bind(tenant)
-            .bind(app)
-            .execute(&mut *tx)
+        let hosts: Vec<String> = sqlx::query_scalar(
+            "delete from app_domains where tenant_id = $1 and app_node_id = $2 returning host",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_all(&mut *tx)
+        .await?;
+        for host in hosts {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                    tenant,
+                    Some(app),
+                    Some(&host),
+                ),
+            )
             .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -404,6 +429,15 @@ impl DomainStore for PgDomainStore {
                 .bind(tenant)
                 .bind(DOMAIN_IN_USE_ERROR)
                 .execute(&mut *tx)
+                .await?;
+                crate::gateway_invalidations::postgres::record_in(
+                    &mut tx,
+                    &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                        tenant,
+                        Some(app),
+                        Some(host),
+                    ),
+                )
                 .await?;
                 tx.commit().await?;
                 Ok(Some(Activation {
@@ -665,7 +699,7 @@ impl DomainStore for PgDomainStore {
                 // Records missing at `now`: the row goes (back) to `pending_dns` from any live
                 // state whose proof is older, also when an older proof moved it on meanwhile
                 // (verified, or even activated; Kimi re-check of the W-5 review fixes).
-                sqlx::query(
+                let row: Option<(NodeId, String)> = sqlx::query_as(
                     "update app_domains \
                      set state = 'pending_dns'::app_domain_state, \
                          last_checked_at = $3, \
@@ -674,15 +708,27 @@ impl DomainStore for PgDomainStore {
                          txt_missing_since = null \
                      where tenant_id = $1 and id = $2 \
                        and state in ('pending_dns', 'pending_certificate', 'active') \
-                       and (last_checked_at is null or last_checked_at <= $3)",
+                       and (last_checked_at is null or last_checked_at <= $3) \
+                     returning app_node_id, host",
                 )
                 .bind(tenant)
                 .bind(id)
                 .bind(now)
                 .bind(error)
                 .bind(now + time::Duration::days(PENDING_EXPIRY_DAYS))
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                if let Some((app, host)) = row {
+                    crate::gateway_invalidations::postgres::record_in(
+                        &mut tx,
+                        &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                            tenant,
+                            Some(app),
+                            Some(&host),
+                        ),
+                    )
+                    .await?;
+                }
             }
             CheckUpdate::CertificateStillVerified { now } => {
                 sqlx::query(
@@ -760,7 +806,7 @@ impl DomainStore for PgDomainStore {
             } => {
                 // No answered check for the grace period (T-196): back to `pending_dns`, unless
                 // an answer arrived meanwhile. `now` is an attempt, not a proof time.
-                sqlx::query(
+                let row: Option<(NodeId, String)> = sqlx::query_as(
                     "update app_domains \
                      set state = 'pending_dns'::app_domain_state, \
                          pending_expires_at = $4, \
@@ -768,7 +814,8 @@ impl DomainStore for PgDomainStore {
                          last_attempt_at = greatest(last_attempt_at, $3), \
                          error = $5 \
                      where tenant_id = $1 and id = $2 and state = 'active' \
-                       and (last_checked_at is null or last_checked_at <= $6)",
+                       and (last_checked_at is null or last_checked_at <= $6) \
+                     returning app_node_id, host",
                 )
                 .bind(tenant)
                 .bind(id)
@@ -776,8 +823,19 @@ impl DomainStore for PgDomainStore {
                 .bind(pending_expires_at)
                 .bind(NO_ANSWER_REVOKED_ERROR)
                 .bind(answered_before)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                if let Some((app, host)) = row {
+                    crate::gateway_invalidations::postgres::record_in(
+                        &mut tx,
+                        &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                            tenant,
+                            Some(app),
+                            Some(&host),
+                        ),
+                    )
+                    .await?;
+                }
             }
             CheckUpdate::Unreachable { .. } => unreachable!("handled above"),
         }

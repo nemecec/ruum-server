@@ -42,6 +42,9 @@ pub struct MemoryDeps {
     pub member_cleanup: Option<Arc<dyn MemberCleanup>>,
     /// The public URL of the web UI, for links in emails.
     pub public_url: String,
+    /// In-memory gateway invalidation feed (card GW-FEED).
+    pub gateway_invalidations:
+        Option<Arc<crate::gateway_invalidations::memory::MemoryGatewayInvalidations>>,
 }
 
 impl Default for MemoryDeps {
@@ -56,6 +59,7 @@ impl Default for MemoryDeps {
             root_created: None,
             member_cleanup: None,
             public_url: "https://ruum.localhost".into(),
+            gateway_invalidations: None,
         }
     }
 }
@@ -276,6 +280,16 @@ impl MemoryArea {
             .or_default()
             .clone();
         lock.lock_owned().await
+    }
+
+    /// Records a gateway invalidation if configured (card GW-FEED).
+    pub(crate) fn record_invalidation(
+        &self,
+        inv: crate::gateway_invalidations::NewInvalidation,
+    ) {
+        if let Some(store) = &self.deps.gateway_invalidations {
+            store.record(inv);
+        }
     }
 
     /// Sets the root hook after construction (when `MemoryDeps::root_created` was `None`).
@@ -884,14 +898,35 @@ impl IdentityStore for MemoryIdentityStore {
     }
 
     async fn end_session(&self, user: UserId, id: Uuid) -> Result<()> {
-        let mut st = self.area.lock();
-        match st.sessions.get_mut(&id) {
-            Some(r) if r.session.user_id == user && r.ended_at.is_none() => {
-                r.ended_at = Some(crate::now());
-                Ok(())
+        let now = crate::now();
+        let affected: Vec<(TenantId, NodeId)> = {
+            let mut st = self.area.lock();
+            match st.sessions.get_mut(&id) {
+                Some(r) if r.session.user_id == user && r.ended_at.is_none() => {
+                    r.ended_at = Some(now);
+                }
+                _ => return Err(Error::not_found("session")),
             }
-            _ => Err(Error::not_found("session")),
+            let mut apps = std::collections::BTreeSet::new();
+            for row in st.app_sessions.values() {
+                if row.session.platform_session_id == id
+                    && row.ended_at.is_none()
+                    && row.session.expires_at > now
+                {
+                    apps.insert((row.session.binding.tenant_id, row.session.binding.app_id));
+                }
+            }
+            apps.into_iter().collect()
+        };
+        for (tenant, app) in affected {
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::app_session_ended(
+                    tenant,
+                    Some(app),
+                ),
+            );
         }
+        Ok(())
     }
 
     async fn create_app_code(&self, code: super::app_sign_in::NewAppCode) -> Result<String> {
@@ -994,13 +1029,26 @@ impl IdentityStore for MemoryIdentityStore {
     }
 
     async fn end_app_session(&self, tenant: TenantId, secret_value: &str) -> Result<()> {
-        let mut st = self.area.lock();
-        if let Some(row) = st
-            .app_sessions
-            .get_mut(&(tenant, secret::sha256(secret_value)))
-            && row.ended_at.is_none()
-        {
-            row.ended_at = Some(crate::now());
+        let ended_app = {
+            let mut st = self.area.lock();
+            if let Some(row) = st
+                .app_sessions
+                .get_mut(&(tenant, secret::sha256(secret_value)))
+                && row.ended_at.is_none()
+            {
+                row.ended_at = Some(crate::now());
+                Some(row.session.binding.app_id)
+            } else {
+                None
+            }
+        };
+        if let Some(app) = ended_app {
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::app_session_ended(
+                    tenant,
+                    Some(app),
+                ),
+            );
         }
         Ok(())
     }

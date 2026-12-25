@@ -293,8 +293,8 @@ pub fn credential_key(value: &str) -> [u8; 32] {
     *blake3::hash(value.as_bytes()).as_bytes()
 }
 
-/// A small map whose entries live for a bounded time and drop the oldest entries when full
-/// (backlog G1A-3).
+/// A small map whose entries live for a bounded time, check an invalidation epoch before storing
+/// an async answer (Rule 4 / PR1-4), and drop the oldest entries when full (backlog G1A-3).
 struct TtlMap<K, V> {
     inner: LruTtlMap<K, V>,
 }
@@ -306,16 +306,25 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
         }
     }
 
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
     fn get(&self, k: &K) -> Option<V> {
         self.inner.get(k)
     }
 
-    fn put(&self, k: K, v: V, ttl: Duration) {
-        self.inner.put(k, v, ttl.min(Duration::from_secs(5)));
+    fn put_checked(&self, k: K, v: V, asked: Instant, epoch: u64, ttl: Duration) {
+        self.inner
+            .put_checked(k, v, ttl.min(Duration::from_secs(5)), asked, epoch);
     }
 
     fn retain(&self, mut f: impl FnMut(&K) -> bool) {
         self.inner.retain(|k, _| f(k));
+    }
+
+    fn clear(&self) {
+        self.inner.clear();
     }
 }
 
@@ -392,6 +401,12 @@ impl PartnerAnswers {
         s.epoch = s.epoch.wrapping_add(1);
         s.answers.retain(|k, _| !f(k));
     }
+
+    fn invalidate_all(&self) {
+        let mut s = self.state.lock().expect("cache lock");
+        s.epoch = s.epoch.wrapping_add(1);
+        s.answers.retain(|_, _| false);
+    }
 }
 
 impl CoreCache {
@@ -448,8 +463,11 @@ impl CoreCache {
         if let Some(v) = self.deployments.get(&k) {
             return Ok(v);
         }
+        let asked = Instant::now();
+        let epoch = self.deployments.epoch();
         let v = self.inner.deployment(q).await?;
-        self.deployments.put(k, v.clone(), CHECK_TTL);
+        self.deployments
+            .put_checked(k, v.clone(), asked, epoch, CHECK_TTL);
         Ok(v)
     }
 
@@ -461,8 +479,11 @@ impl CoreCache {
         if let Some(v) = self.live_deployments.get(&k) {
             return Ok(v);
         }
+        let asked = Instant::now();
+        let epoch = self.live_deployments.epoch();
         let v = self.inner.live_deployment(q).await?;
-        self.live_deployments.put(k, v.clone(), CHECK_TTL);
+        self.live_deployments
+            .put_checked(k, v.clone(), asked, epoch, CHECK_TTL);
         Ok(v)
     }
 
@@ -473,20 +494,22 @@ impl CoreCache {
         if self.activate_misses.get(&key).is_some() {
             return Ok(None);
         }
+        let asked = Instant::now();
+        let epoch = self.activate_misses.epoch();
         let res = self
             .inner
             .activate_domain(&ActivateDomainQuery { host: key.clone() })
             .await?;
         if res.is_none() {
-            self.activate_misses.put(key, (), REFUSAL_TTL);
+            self.activate_misses
+                .put_checked(key, (), asked, epoch, REFUSAL_TTL);
         }
         Ok(res)
     }
 
     /// Forgets cached deployment, live deployment, session and agent answers for an app: they
     /// carry the app's `access`, approval and roles, the `public_role` included (card
-    /// PUBROLE-1; Kimi's re-review finding 3). Only the journal hook calls it; the gateway has
-    /// no journal feed in production yet (backlog T-190), so there [`CHECK_TTL`] bounds a change.
+    /// PUBROLE-1, GW-FEED).
     pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
         self.deployments.retain(|k| (k.0, k.1) != (tenant, app));
         self.live_deployments.retain(|k| *k != (tenant, app));
@@ -494,6 +517,49 @@ impl CoreCache {
             .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
         self.agents
             .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
+    }
+
+    /// Forgets cached session answers for `(tenant, app)` (role change or session logout).
+    pub fn invalidate_app_sessions(&self, tenant: TenantId, app: NodeId) {
+        self.sessions
+            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
+    }
+
+    /// Forgets cached session answers for `tenant` (platform sign-out without app scope).
+    pub fn invalidate_tenant_sessions(&self, tenant: TenantId) {
+        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
+    }
+
+    /// Forgets cached session and agent answers for `tenant` (tree grants, member removal/role
+    /// change, agent disable or scope change).
+    pub fn invalidate_tenant_access(&self, tenant: TenantId) {
+        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
+        self.agents.retain(|(_, b)| b.tenant_id != tenant);
+    }
+
+    /// Forgets all cached core answers for `tenant` (public approval change, folder
+    /// trash/restore/move/purge, project publication change).
+    pub fn invalidate_tenant_apps(&self, tenant: TenantId) {
+        self.deployments.retain(|k| k.0 != tenant);
+        self.live_deployments.retain(|k| k.0 != tenant);
+        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
+        self.agents.retain(|(_, b)| b.tenant_id != tenant);
+        self.partner_keys.invalidate(|(t, _, _)| *t == tenant);
+    }
+
+    /// Forgets cached partner key state for every key of `tenant`.
+    pub fn invalidate_tenant_partner_keys(&self, tenant: TenantId) {
+        self.partner_keys.invalidate(|(t, _, _)| *t == tenant);
+    }
+
+    /// Forgets every cached core answer (on feed resync).
+    pub fn invalidate_all(&self) {
+        self.deployments.clear();
+        self.live_deployments.clear();
+        self.activate_misses.clear();
+        self.sessions.clear();
+        self.agents.clear();
+        self.partner_keys.invalidate_all();
     }
 
     pub fn invalidate_domain_miss(&self, host: &str) {
@@ -509,6 +575,8 @@ impl CoreCache {
         if let Some(v) = self.sessions.get(&k) {
             return Ok(v);
         }
+        let asked = Instant::now();
+        let epoch = self.sessions.epoch();
         let v = self
             .inner
             .session(&SessionRequest {
@@ -517,7 +585,7 @@ impl CoreCache {
             })
             .await?;
         let ttl = if v.is_some() { CHECK_TTL } else { REFUSAL_TTL };
-        self.sessions.put(k, v.clone(), ttl);
+        self.sessions.put_checked(k, v.clone(), asked, epoch, ttl);
         Ok(v)
     }
 
@@ -526,6 +594,8 @@ impl CoreCache {
         if let Some(v) = self.agents.get(&k) {
             return Ok(v);
         }
+        let asked = Instant::now();
+        let epoch = self.agents.epoch();
         let v = self
             .inner
             .agent(&AgentRequest {
@@ -533,7 +603,8 @@ impl CoreCache {
                 token: token.to_string(),
             })
             .await?;
-        self.agents.put(k, v.clone(), CHECK_TTL);
+        self.agents
+            .put_checked(k, v.clone(), asked, epoch, CHECK_TTL);
         Ok(v)
     }
 
@@ -755,5 +826,91 @@ mod tests {
             assert!(a.get(&hot).is_some());
         }
         assert_eq!(a.state.lock().expect("cache lock").answers.len(), 4);
+    }
+
+    /// Rule 4 (PR1-4): if an invalidation arrives while a `deployment` or `session` lookup is in
+    /// flight, the stale answer must not be stored in the cache when it returns.
+    #[tokio::test]
+    async fn late_core_answer_from_before_invalidation_is_not_stored() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct GatedCore {
+            entered: Notify,
+            release: Notify,
+            public_role: Mutex<Option<String>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CoreApi for GatedCore {
+            async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let role = self.public_role.lock().unwrap().clone();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Some(DeploymentInfo {
+                    environment: AppEnv::Live,
+                    access: "public".into(),
+                    public_approved: true,
+                    public_role: role,
+                    serving: true,
+                    sandbox: false,
+                    telemetry_mode: "privacy".into(),
+                    report_widget_enabled: false,
+                    report_widget_position: "bottom_right".into(),
+                }))
+            }
+            async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+                Ok(None)
+            }
+            async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+                Ok(None)
+            }
+            async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
+                Ok(AgentAnswer::Foreign)
+            }
+            async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+                Ok(None)
+            }
+        }
+
+        let core = Arc::new(GatedCore {
+            entered: Notify::new(),
+            release: Notify::new(),
+            public_role: Mutex::new(Some("visitor".into())),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CoreCache::new(core.clone()));
+        let q = DeploymentQuery {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+            deployment_id: uuid::Uuid::now_v7(),
+        };
+
+        // Start a request that captures the old `public_role = Some("visitor")` before pausing.
+        let cache_bg = cache.clone();
+        let q_bg = q.clone();
+        let inflight = tokio::spawn(async move { cache_bg.deployment(&q_bg).await.unwrap() });
+        core.entered.notified().await;
+
+        // The owner clears `public_role` and the invalidation arrives while `inflight` is waiting.
+        *core.public_role.lock().unwrap() = None;
+        cache.invalidate_live_app(q.tenant_id, q.app_id);
+
+        // Now the old answer returns: it must NOT populate the cache.
+        core.release.notify_one();
+        let old = inflight.await.unwrap().unwrap();
+        assert_eq!(old.public_role.as_deref(), Some("visitor"));
+
+        // The next request misses the cache and sees the cleared `public_role = None`.
+        let fresh = cache.deployment(&q).await.unwrap().unwrap();
+        assert_eq!(fresh.public_role, None);
+        assert_eq!(core.calls.load(Ordering::SeqCst), 2);
     }
 }
