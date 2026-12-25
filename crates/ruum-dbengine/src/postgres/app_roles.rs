@@ -44,7 +44,8 @@
 //! is not in use, or a second role of the same binding, made when it is first needed. With both
 //! in use the one issued longer ago is taken, so the version before the newest one keeps its
 //! own. A role that goes to another holder is emptied first ([`empty_role`]): no login, no
-//! password, no session, since any role may change its own password. The caller's fence is asked under the lifecycle lock before anything changes, so a
+//! password, no session, since any role may change its own password (what that does not cover:
+//! backlog T508-1). The caller's fence is asked under the lifecycle lock before anything changes, so a
 //! late start of a version that is not the live one any more takes no role. The second role is a row of the engine's list like the first, with the same kind,
 //! binding, grants, settings and end, and it inherits the rights of the first one, so a right or a
 //! row policy that the owner gave to that one holds for it too; its name comes from the name of the first
@@ -1174,6 +1175,7 @@ async fn role_for(
 /// Takes the role `role` from its holder: no login, no password, and its sessions end. The
 /// comment says so ([`NOBODY`]), and the login comes back with the password of the next holder,
 /// in one transaction; after a crash in between, the next start finds the role free and goes on.
+/// What it does not cover: backlog T508-1.
 async fn empty_role(engine: &PostgresEngine, role: &RoleState) -> Result<(), EngineError> {
     let name = ident(&role.name);
     let (rest, mark) = mark_of(&role.comment);
