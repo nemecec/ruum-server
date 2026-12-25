@@ -59,16 +59,25 @@ pub(crate) async fn record_about(
 }
 
 /// The custom domains of a workspace whose apps may be back from the trash. A gateway keeps "no such
-/// domain" by the host only, so no other row reaches it. More domains than this wait for the time
-/// limit of the cache.
-pub(crate) async fn record_domains(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+/// domain" and "nobody can activate it" by the host only, so no other row reaches these. An app has
+/// at most [`crate::apps::domains::MAX_DOMAINS_PER_APP`], and only the restore of a folder or of an
+/// app writes them.
+pub(crate) async fn record_domains(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: Option<NodeId>,
+) -> Result<()> {
     sqlx::query(
         "insert into gateway_invalidations (tenant_id, kind, app_id, host) \
          select tenant_id, $2, app_node_id, host from app_domains \
-         where tenant_id = $1 and state = 'active' limit 200 on conflict do nothing",
+         where tenant_id = $1 and state in ('active', 'pending_certificate') \
+           and not exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $3 \
+                           and n.kind in ('file', 'link')) \
+         on conflict do nothing",
     )
     .bind(tenant.0)
     .bind(InvalidationKind::DomainChanged.as_i16())
+    .bind(node.map(|n| n.0))
     .execute(conn)
     .await?;
     Ok(())
@@ -101,12 +110,6 @@ struct Row {
     app_id: Option<NodeId>,
     target_id: Option<Uuid>,
     host: Option<String>,
-    tenant_slug: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Tenant {
-    tenant_id: TenantId,
     tenant_slug: Option<String>,
 }
 
@@ -147,12 +150,7 @@ impl GatewayInvalidationStore for PgGatewayInvalidations {
                     })
                     .collect(),
             ),
-            1 => Found::Tenants(
-                rows::<Tenant>(items)?
-                    .into_iter()
-                    .map(|t| (t.tenant_id, t.tenant_slug))
-                    .collect(),
-            ),
+            1 => Found::Names(rows(items)?),
             _ => Found::TooMany,
         };
         Ok(Look {

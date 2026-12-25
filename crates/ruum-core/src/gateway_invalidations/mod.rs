@@ -389,12 +389,21 @@ impl Cursor {
     }
 }
 
+/// A workspace (no host), or a host name of it. A gateway keeps "no such domain" by the host only,
+/// so the workspace does not reach it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub struct Name {
+    pub tenant_id: TenantId,
+    pub tenant_slug: Option<String>,
+    pub host: Option<String>,
+}
+
 /// What a store found after a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
     Items(Vec<InvalidationItem>),
-    /// Too many items: the workspaces and their slugs.
-    Tenants(Vec<(TenantId, Option<String>)>),
+    /// Too many items: each workspace once, and each host name once.
+    Names(Vec<Name>),
     TooMany,
 }
 
@@ -579,10 +588,14 @@ impl GatewayFeed {
         let items = match &look.found {
             Found::TooMany => return self.resync(cursor),
             Found::Items(items) => items.clone(),
-            Found::Tenants(tenants) => tenants
+            Found::Names(names) => names
                 .iter()
-                .map(|(tenant, slug)| {
-                    NewInvalidation::of(InvalidationKind::TenantChanged, *tenant).item(slug.clone())
+                .map(|n| {
+                    match &n.host {
+                        None => NewInvalidation::of(InvalidationKind::TenantChanged, n.tenant_id),
+                        host => NewInvalidation::domain_changed(n.tenant_id, None, host.as_deref()),
+                    }
+                    .item(n.tenant_slug.clone())
                 })
                 .collect(),
         };

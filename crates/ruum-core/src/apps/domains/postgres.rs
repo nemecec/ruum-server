@@ -741,17 +741,30 @@ impl DomainStore for PgDomainStore {
                 }
             }
             CheckUpdate::CertificateStillVerified { now } => {
-                sqlx::query(
+                let row: Option<(NodeId, String)> = sqlx::query_as(
                     "update app_domains \
                      set last_checked_at = $3, error = null \
                      where tenant_id = $1 and id = $2 and state = 'pending_certificate' \
-                       and (last_checked_at is null or last_checked_at <= $3)",
+                       and (last_checked_at is null or last_checked_at <= $3) \
+                     returning app_node_id, host",
                 )
                 .bind(tenant)
                 .bind(id)
                 .bind(now)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                // After a check without an answer nobody could activate it.
+                if let Some((app, host)) = row {
+                    crate::gateway_invalidations::postgres::record_in(
+                        &mut tx,
+                        &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                            tenant,
+                            Some(app),
+                            Some(&host),
+                        ),
+                    )
+                    .await?;
+                }
             }
             CheckUpdate::ActiveVerified { now } => {
                 sqlx::query(

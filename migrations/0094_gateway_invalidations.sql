@@ -61,7 +61,8 @@ create policy system_only on gateway_invalidation_sweeps
 -- What is new since the snapshot `p_after` (null: nothing, only the snapshot of now).
 --
 -- `how` 0: `items` are the rows. 1: there are more than `p_max`, so `items` names each tenant
--- once. 2: there are more than `p_max` tenants or more than `p_scan` rows; `items` is empty and
+-- once and each host name once (a gateway keeps "no such domain" by the host only). 2: there are
+-- more than `p_max` of these or more than `p_scan` rows; `items` is empty and
 -- the reader starts again.
 --
 -- STABLE, so every query in it uses the one snapshot of the calling statement: `snap` says
@@ -80,7 +81,7 @@ as $$
 declare
     v_before  text := current_setting('ruum.system', true);
     v_rows    bigint;
-    v_tenants bigint;
+    v_names   bigint;
 begin
     if p_max is null or p_max not between 1 and 5000
        or p_scan is null or p_scan not between 1 and 1000000 then
@@ -108,22 +109,27 @@ begin
           left join public.tenant_app_settings t on t.tenant_id = r.tenant_id;
         if v_rows > p_max then
             with some_rows as materialized (
-                (select g.tenant_id from public.gateway_invalidations g
+                (select g.tenant_id, g.host from public.gateway_invalidations g
                   where g.txid >= pg_snapshot_xmax(p_after))
                 union all
-                (select g.tenant_id from public.gateway_invalidations g
+                (select g.tenant_id, g.host from public.gateway_invalidations g
                   where g.txid = any (array(select pg_snapshot_xip(p_after))))
                 limit p_scan + 1
-            ), tenants as materialized (
-                select distinct s.tenant_id from some_rows s limit p_max + 1
+            ), names as materialized (
+                select distinct a.tenant_id, a.host
+                  from (select s.tenant_id, null::text as host from some_rows s
+                        union all
+                        select s.tenant_id, s.host from some_rows s where s.host is not null) a
+                 limit p_max + 1
             )
             select (select count(*) from some_rows), count(*),
-                   jsonb_agg(jsonb_build_object('tenant_id', n.tenant_id, 'tenant_slug', t.slug))
-              into v_rows, v_tenants, items
-              from tenants n
+                   jsonb_agg(jsonb_build_object('tenant_id', n.tenant_id, 'host', n.host,
+                                                'tenant_slug', t.slug))
+              into v_rows, v_names, items
+              from names n
               left join public.tenant_app_settings t on t.tenant_id = n.tenant_id;
             how := 1;
-            if v_rows > p_scan or v_tenants > p_max then
+            if v_rows > p_scan or v_names > p_max then
                 how := 2;
                 items := '[]'::jsonb;
             end if;

@@ -457,6 +457,8 @@ impl DomainStore for MemoryDomainStore {
                     row.state = DomainState::PendingCertificate;
                     row.last_checked_at = Some(now);
                     row.error = None;
+                    // As in Postgres: the next request can activate it.
+                    invalidated = Some((row.app_node_id, row.host.clone()));
                 }
             }
             CheckUpdate::PendingStillWaiting { now, error }
@@ -481,6 +483,7 @@ impl DomainStore for MemoryDomainStore {
                 }
                 row.last_checked_at = Some(now);
                 row.error = None;
+                invalidated = Some((row.app_node_id, row.host.clone()));
             }
             CheckUpdate::ActiveVerified { now } => {
                 if row.state != DomainState::Active {

@@ -90,7 +90,12 @@ pub async fn append(
         crate::gateway_invalidations::postgres::record_about(&mut *conn, &inv, nodes.as_slice())
             .await?;
         if entry.event == EventType::NodeRestored {
-            crate::gateway_invalidations::postgres::record_domains(&mut *conn, ctx.tenant).await?;
+            crate::gateway_invalidations::postgres::record_domains(
+                &mut *conn,
+                ctx.tenant,
+                entry.node_id,
+            )
+            .await?;
         }
     }
     Ok(JournalEntry {

@@ -183,6 +183,15 @@ async fn steps(cx: &Ctx, postgres: bool) -> Result<(), Fail> {
         domains.record_check(a.id, row.id, verified).await.unwrap();
         feed.made("a domain can be activated", &["domain_changed"], false)
             .await;
+        let now = next();
+        let still = CheckUpdate::CertificateStillVerified { now };
+        domains.record_check(a.id, row.id, still).await.unwrap();
+        feed.made(
+            "a domain can be activated again",
+            &["domain_changed"],
+            false,
+        )
+        .await;
         let active = domains.activate_pending(&row.host, next()).await.unwrap();
         assert!(active.is_some());
         let items = feed

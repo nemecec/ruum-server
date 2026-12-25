@@ -2,8 +2,8 @@
 //! commit it late.
 
 use super::{
-    Found, GatewayInvalidationStore, InvalidationItem, Look, MAX_ITEMS, MAX_SCAN, NewInvalidation,
-    Snapshot,
+    Found, GatewayInvalidationStore, InvalidationItem, Look, MAX_ITEMS, MAX_SCAN, Name,
+    NewInvalidation, Snapshot,
 };
 use crate::error::Result;
 use async_trait::async_trait;
@@ -110,11 +110,19 @@ impl GatewayInvalidationStore for MemoryGatewayInvalidations {
         let found = if new.len() <= self.max_items {
             Found::Items(new.iter().map(|r| r.item(None)).collect())
         } else {
-            let tenants: BTreeSet<_> = new.iter().map(|r| r.tenant_id).collect();
-            if new.len() > self.max_scan || tenants.len() > self.max_items {
+            let name = |tenant_id, host| Name {
+                tenant_id,
+                tenant_slug: None,
+                host,
+            };
+            let names: BTreeSet<_> = new
+                .iter()
+                .flat_map(|r| [name(r.tenant_id, None), name(r.tenant_id, r.host.clone())])
+                .collect();
+            if new.len() > self.max_scan || names.len() > self.max_items {
                 Found::TooMany
             } else {
-                Found::Tenants(tenants.into_iter().map(|t| (t, None)).collect())
+                Found::Names(names.into_iter().collect())
             }
         };
         Ok(Look {

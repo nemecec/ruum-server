@@ -183,6 +183,22 @@ async fn more_than_an_answer_holds_is_never_missed(w: impl World) {
     let page = read(&feed, &mut cursor).await;
     assert_eq!((page.items.len(), named(&page)), (1, [late].into()));
     assert_eq!(read(&feed, &mut cursor).await.items, []);
+
+    // The host names stay: a gateway keeps "no such domain" without a workspace.
+    let mut tx = w.begin(late).await;
+    let domain = NewInvalidation::domain_changed(late, Some(NodeId::new()), Some("a.example.test"));
+    w.record(&mut tx, domain).await;
+    for _ in 0..=ITEMS {
+        w.record(&mut tx, key(late)).await;
+    }
+    w.commit(tx).await;
+    let page = read(&feed, &mut cursor).await;
+    let hosts: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|i| i.host.as_deref())
+        .collect();
+    assert_eq!((page.items.len(), hosts), (2, vec!["a.example.test"]));
     assert_eq!(feed.resyncs(), 0);
 
     // Exactly as many items as fit are named one by one.
