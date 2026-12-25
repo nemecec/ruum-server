@@ -1,8 +1,8 @@
 -- When a member's role or content role was last lowered in a tenant (card INV-ROLE).
 --
 -- `acceptInvitation` refuses an invitation made at or before this time when accepting it would
--- raise the member's role or content role. `null`: the member's role has not been lowered since
--- joining (every row before this migration, and every member whose role only stayed or rose).
+-- raise the member's role or content role. `null`: no known change to a lower one since joining.
+-- The next migration fills it for the changes of the last days.
 --
 -- Expand only (design 12.7, decision 42): one nullable column without a default, so no row is
 -- rewritten. The previous release does not read or write it.

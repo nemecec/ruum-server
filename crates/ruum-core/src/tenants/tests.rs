@@ -1886,7 +1886,6 @@ async fn a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones(
             .role,
         MemberRole::Admin
     );
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let (_, fresh_admin) = a
         .tenants
         .invite(&oc, who.email.clone(), MemberRole::Admin, None)
@@ -1993,8 +1992,10 @@ async fn a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones(
         a.tenants.access_of(tid, who.id).await.unwrap(),
         Some((MemberRole::Member, Some(Role::View)))
     );
-    a.tenants.revoke_invitation(&oc, third_inv.id).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    a.tenants
+        .revoke_invitation(&oc, third_inv.id)
+        .await
+        .unwrap();
     let (_, fresh_edit) = a
         .tenants
         .invite_as(
@@ -2075,6 +2076,99 @@ async fn a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones(
     );
 }
 
+/// Card INV-ROLE: whichever way a person comes to a lower role, an invitation of before that does
+/// not raise it, also after they came back or rose a step since; one that is sent at once after it
+/// works.
+async fn every_way_to_a_lower_role_refuses_an_older_invitation(a: Area) {
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        OwnerBecomesMember,
+        AdminStepsDown,
+        MemberBecomesGuest,
+        RemovedAndInvitedAgain,
+        LeftAndInvitedAgain,
+        LoweredThenRemovedAndInvitedAgain,
+        GuestBecomesMemberAgain,
+    }
+    use MemberRole::{Admin, Guest, Member, Owner};
+    for way in [
+        Way::OwnerBecomesMember,
+        Way::AdminStepsDown,
+        Way::MemberBecomesGuest,
+        Way::RemovedAndInvitedAgain,
+        Way::LeftAndInvitedAgain,
+        Way::LoweredThenRemovedAndInvitedAgain,
+        Way::GuestBecomesMemberAgain,
+    ] {
+        let t = team(&a).await;
+        let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+        let (wc, me) = (ctx(tid, who), Actor::user(who));
+        let other = user(&a, "older-invitation").await;
+        let (_, older) = a
+            .tenants
+            .invite(&oc, other.email.clone(), Admin, None)
+            .await
+            .unwrap();
+        let set = async |c: &Context, role| {
+            a.tenants.update_member(c, who, role, None).await.unwrap();
+        };
+        let join = async |role| {
+            let (_, token) = a
+                .tenants
+                .invite(&oc, t.member.email.clone(), role, None)
+                .await
+                .unwrap();
+            let joined = a.tenants.accept_invitation(&me, &token).await.unwrap();
+            assert_eq!(joined.role, role, "{way:?}");
+        };
+        let now = match way {
+            Way::OwnerBecomesMember => {
+                set(&oc, Owner).await;
+                set(&oc, Member).await;
+                Member
+            }
+            Way::AdminStepsDown => {
+                set(&oc, Admin).await;
+                set(&wc, Member).await;
+                Member
+            }
+            Way::MemberBecomesGuest => {
+                set(&oc, Guest).await;
+                Guest
+            }
+            Way::RemovedAndInvitedAgain => {
+                a.tenants.remove_member(&oc, who).await.unwrap();
+                join(Guest).await;
+                Guest
+            }
+            Way::LeftAndInvitedAgain => {
+                a.tenants.remove_member(&wc, who).await.unwrap();
+                join(Member).await;
+                Member
+            }
+            Way::LoweredThenRemovedAndInvitedAgain => {
+                set(&oc, Guest).await;
+                a.tenants.remove_member(&oc, who).await.unwrap();
+                join(Member).await;
+                Member
+            }
+            Way::GuestBecomesMemberAgain => {
+                set(&oc, Guest).await;
+                join(Member).await;
+                Member
+            }
+        };
+        let refused = a.tenants.accept_invitation(&me, &older).await;
+        assert_eq!(code(refused), ErrorCode::NotFound, "{way:?}");
+        assert_eq!(
+            a.tenants.role_of(tid, who).await.unwrap(),
+            Some(now),
+            "{way:?}"
+        );
+        join(Admin).await;
+    }
+}
+
 /// Card INV-ROLE: a downward role change and an invitation acceptance running at the same time
 /// serialize on the limit lock and always leave the member at the lowered role.
 async fn a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role(a: Area) {
@@ -2105,9 +2199,8 @@ async fn a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role(a: Ar
                 .await
         });
         let (tenants, tok) = (a.tenants.clone(), token.clone());
-        let accept = tokio::spawn(async move {
-            tenants.accept_invitation(&Actor::user(who), &tok).await
-        });
+        let accept =
+            tokio::spawn(async move { tenants.accept_invitation(&Actor::user(who), &tok).await });
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(!lower.is_finished(), "role change waits for limit lock");
         assert!(!accept.is_finished(), "accept waits for limit lock");
@@ -2136,7 +2229,12 @@ async fn a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role(a: Ar
             a.tenants.role_of(tid, who).await.unwrap(),
             Some(MemberRole::Member)
         );
-        assert!(!relations_of(&a, tid, who).await.iter().any(|r| r == "admin"));
+        assert!(
+            !relations_of(&a, tid, who)
+                .await
+                .iter()
+                .any(|r| r == "admin")
+        );
         // A later call with the same token never raises the role above member.
         match a.tenants.accept_invitation(&Actor::user(who), &token).await {
             Ok(m) => assert_eq!(m.role, MemberRole::Member),
@@ -2463,6 +2561,7 @@ crate::conformance!(
     an_open_invitation_does_not_bring_a_removed_person_back,
     a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones,
     a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role,
+    every_way_to_a_lower_role_refuses_an_older_invitation,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,
@@ -3845,6 +3944,176 @@ mod email_grants {
             a.tenants.role_of(tid, t.member.id).await.unwrap(),
             Some(MemberRole::Member)
         );
+        // The time of the change is ahead of the clock now. An invitation that an admin sends at
+        // once is still a new one.
+        let (_, new) = a
+            .tenants
+            .invite(&oc, t.member.email.clone(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let raised = a.tenants.accept_invitation(&me, &new).await.unwrap();
+        assert_eq!(raised.role, MemberRole::Admin);
+    }
+
+    /// Card INV-ROLE: the roles have the same order in the database as in Rust, and the statement
+    /// that ends invitations agrees with `rules::raises_role` for every pair, also where one side
+    /// or both have no content role.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_orders_roles_as_the_rules_do(pool: sqlx::PgPool) {
+        use MemberRole::{Admin, Guest, Member, Owner};
+        let mut roles = [Owner, Guest, Admin, Member];
+        roles.sort();
+        let mut contents = [Role::Manage, Role::View, Role::Edit, Role::Comment];
+        contents.sort();
+        let in_db: Vec<MemberRole> =
+            sqlx::query_scalar("select unnest(enum_range(null::member_role))")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(in_db, roles);
+        let in_db: Vec<Role> = sqlx::query_scalar("select unnest(enum_range(null::grant_role))")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(in_db, contents);
+
+        let t = team(&postgres(pool.clone())).await;
+        let tid = t.tenant.id;
+        let mut all = Vec::new();
+        for role in roles {
+            match role {
+                Member => all.extend(contents.map(|c| (role, Some(c)))),
+                _ => all.push((role, None)),
+            }
+        }
+        for new in &all {
+            for invited in all.iter().filter(|i| i.0 != Owner) {
+                let mut tx = system(&pool).await;
+                sqlx::query(
+                    "insert into invitations (id, tenant_id, email, role, content_role, \
+                     created_kind, created_by, expires_at) \
+                     values ($1, $2, 'order@example.test', $3, $4, 'user', $5, \
+                     now() + interval '1 day')",
+                )
+                .bind(Uuid::now_v7())
+                .bind(tid)
+                .bind(invited.0)
+                .bind(invited.1)
+                .bind(t.owner.id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                let ended = crate::tenants::postgres::revoke_invitations_to_above(
+                    &mut tx,
+                    tid,
+                    "order@example.test",
+                    *new,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    ended == 1,
+                    crate::tenants::rules::raises_role(*new, *invited),
+                    "{new:?} {invited:?}"
+                );
+                tx.rollback().await.unwrap();
+            }
+        }
+    }
+
+    /// Card INV-ROLE: the migration gives the role changes of the previous release their time, from
+    /// the audit: only those to a lower role or content role, and past an invitation that a server
+    /// with a clock ahead dated a little later. A newer invitation still counts.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_migration_covers_role_changes_of_the_previous_release(
+        pool: sqlx::PgPool,
+    ) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0081_role_lowered_times.sql");
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let (lowered, content, raised) = (
+            t.member.id,
+            joined(&a, &oc, "content").await,
+            joined(&a, &oc, "raised").await,
+        );
+        let mut tokens = Vec::new();
+        for (to, role) in [
+            ("older@example.test", MemberRole::Admin),
+            ("newer@example.test", MemberRole::Admin),
+        ] {
+            let invited = a.tenants.invite(&oc, to.into(), role, None).await;
+            tokens.push(invited.unwrap().1);
+        }
+        for (who, role, content_role) in [
+            (lowered, MemberRole::Admin, None),
+            (lowered, MemberRole::Member, None),
+            (content, MemberRole::Member, Some(Role::View)),
+            (raised, MemberRole::Admin, None),
+        ] {
+            a.tenants
+                .update_member(&oc, who, role, content_role)
+                .await
+                .unwrap();
+        }
+        // As the previous release left it: no time at the membership, and an hour ago.
+        let mut tx = system(&pool).await;
+        for q in [
+            "update memberships set role_lowered_at = null",
+            "update audit set at = now() - interval '1 hour' where action = 'member.role_changed'",
+            "update invitations set created_at = now() - interval '56 minutes' \
+             where email = 'older@example.test'",
+            "update invitations set created_at = now() - interval '50 minutes' \
+             where email = 'newer@example.test'",
+        ] {
+            sqlx::query(q).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = system(&pool).await;
+        let dated: Vec<UserId> = sqlx::query_scalar(
+            "select m.user_id from memberships m join invitations i on i.tenant_id = m.tenant_id \
+             where m.tenant_id = $1 and i.email = 'older@example.test' \
+             and m.role_lowered_at = i.created_at order by m.user_id",
+        )
+        .bind(tid)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let others: i64 = sqlx::query_scalar(
+            "select count(*) from memberships where role_lowered_at is not null \
+             and user_id <> all($1)",
+        )
+        .bind(&dated)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        drop(tx);
+        let mut expected = vec![lowered, content];
+        expected.sort();
+        assert_eq!((dated, others), (expected, 0));
+
+        let me = Actor::user(lowered);
+        let older = a.tenants.accept_invitation(&me, &tokens[0]).await;
+        assert_eq!(code(older), ErrorCode::NotFound);
+        let newer = a.tenants.accept_invitation(&me, &tokens[1]).await;
+        assert_eq!(newer.unwrap().role, MemberRole::Admin);
+    }
+
+    /// A new member of the tenant, with the content role `manage`.
+    async fn joined(a: &Area, oc: &Context, name: &str) -> UserId {
+        let person = user(a, name).await;
+        let (_, token) = a
+            .tenants
+            .invite(oc, person.email.clone(), MemberRole::Member, None)
+            .await
+            .unwrap();
+        let me = Actor::user(person.id);
+        a.tenants.accept_invitation(&me, &token).await.unwrap();
+        person.id
     }
 
     /// Card INV-ROLE: a downward role change ends open invitations only for the verified address
@@ -3959,7 +4228,9 @@ mod email_grants {
                 let (tenants, c) = (a.tenants.clone(), oc.clone());
                 tasks.spawn(async move {
                     pause(2).await;
-                    let _ = tenants.update_member(&c, who, MemberRole::Guest, None).await;
+                    let _ = tenants
+                        .update_member(&c, who, MemberRole::Guest, None)
+                        .await;
                 });
             }
             {

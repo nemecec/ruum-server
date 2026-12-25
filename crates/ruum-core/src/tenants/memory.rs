@@ -680,9 +680,18 @@ impl TenantStore for MemoryTenantStore {
                 "the message must have at most 1000 characters",
             ));
         }
-        let now = crate::now();
         let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
+            // Later than each role change that is already stored, as in Postgres (card INV-ROLE).
+            let lowered = st
+                .memberships
+                .iter()
+                .filter(|((t, _), _)| *t == ctx.tenant)
+                .filter_map(|(_, m)| m.role_lowered_at)
+                .max();
+            let now = lowered.map_or_else(crate::now, |l| {
+                crate::now().max(l + time::Duration::microseconds(1))
+            });
             require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let t = st
                 .tenants

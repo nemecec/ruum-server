@@ -477,19 +477,34 @@ mod tests {
     fn role_direction_covers_roles_and_content_roles() {
         assert!(lowers_role((Owner, None), (Admin, None)));
         assert!(lowers_role((Admin, None), (Member, Some(Role::Manage))));
-        assert!(lowers_role((Member, Some(Role::Manage)), (Member, Some(Role::Edit))));
+        assert!(lowers_role(
+            (Member, Some(Role::Manage)),
+            (Member, Some(Role::Edit))
+        ));
         assert!(lowers_role((Member, Some(Role::View)), (Guest, None)));
         assert!(!lowers_role((Admin, None), (Admin, None)));
-        assert!(!lowers_role((Member, Some(Role::View)), (Member, Some(Role::Edit))));
+        assert!(!lowers_role(
+            (Member, Some(Role::View)),
+            (Member, Some(Role::Edit))
+        ));
         assert!(!lowers_role((Guest, None), (Member, Some(Role::View))));
 
         assert!(raises_role((Guest, None), (Member, Some(Role::View))));
-        assert!(raises_role((Member, Some(Role::View)), (Member, Some(Role::Edit))));
+        assert!(raises_role(
+            (Member, Some(Role::View)),
+            (Member, Some(Role::Edit))
+        ));
         assert!(raises_role((Member, Some(Role::Manage)), (Admin, None)));
         assert!(!raises_role((Admin, None), (Admin, None)));
         assert!(!raises_role((Admin, None), (Member, Some(Role::Manage))));
-        assert!(!raises_role((Member, Some(Role::Edit)), (Member, Some(Role::Edit))));
-        assert!(!raises_role((Member, Some(Role::Edit)), (Member, Some(Role::View))));
+        assert!(!raises_role(
+            (Member, Some(Role::Edit)),
+            (Member, Some(Role::Edit))
+        ));
+        assert!(!raises_role(
+            (Member, Some(Role::Edit)),
+            (Member, Some(Role::View))
+        ));
         assert!(!raises_role((Member, Some(Role::View)), (Guest, None)));
     }
 

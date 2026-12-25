@@ -266,8 +266,10 @@ async fn revoke_invitations_to(
 }
 
 /// Ends the open invitations of `tenant` to `email` that would give more than `new`, in the
-/// caller's transaction (card INV-ROLE). Returns how many.
-async fn revoke_invitations_to_above(
+/// caller's transaction (card INV-ROLE). Returns how many. The comparison is
+/// [`rules::raises_role`] in SQL: the enums of the database have the order of the Rust ones, and
+/// only a member has a content role (a check of the table); a test compares the two.
+pub(super) async fn revoke_invitations_to_above(
     conn: &mut PgConnection,
     tenant: TenantId,
     email: &str,
@@ -1793,12 +1795,16 @@ impl TenantStore for PgTenantStore {
         // The token returned here is stored as a hash in `invitation_tokens` and goes into no
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
         // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
-        // insert, as it dates a removal: an accept compares the two (`left_at`).
+        // insert, as it dates a removal: an accept compares the two (`left_at`). It is always later
+        // than each role change that is already stored: such a time can be ahead of the clock,
+        // because it covers the invitations of before the change (card INV-ROLE).
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
              select $1, $2, $3, $4, $5, c.at, $6, $7, $8, c.at + make_interval(days => $9), $10 \
-             from (select clock_timestamp() as at) c returning {INVITATION_COLS}"
+             from (select clock_timestamp() as at) n cross join lateral \
+             (select greatest(n.at, (select max(m.role_lowered_at) + interval '1 microsecond' \
+              from memberships m where m.tenant_id = $2)) as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)
