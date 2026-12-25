@@ -71,8 +71,9 @@
 //!
 //! Two exceptions, neither of which can be part of a cycle. `acceptInvitation` writes the
 //! membership before it locks nodes: it locks them `for share`, and nobody who holds a node
-//! exclusively (the trash, a purge) waits for a membership. `removeMember` ends the invitations
-//! that the person made, and those to their address, last of all rows: it holds the limit lock, and so does each accept.
+//! exclusively (the trash, a purge) waits for a membership. `removeMember` and `updateMember` end
+//! matching open invitations after writing the membership: both hold the limit lock, and so does
+//! each accept.
 //! A new membership that a bind inserts after its entries is safe for the same reason.
 //!
 //! # The grace period of versions

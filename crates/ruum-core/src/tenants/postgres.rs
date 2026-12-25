@@ -265,6 +265,29 @@ async fn revoke_invitations_to(
     .rows_affected())
 }
 
+/// Ends the open invitations of `tenant` to `email` that would give more than `new`, in the
+/// caller's transaction (card INV-ROLE). Returns how many.
+async fn revoke_invitations_to_above(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    email: &str,
+    new: relations::Access,
+) -> Result<u64> {
+    Ok(sqlx::query(concat!(
+        "update invitations set revoked_at = now() where tenant_id = $1 \
+         and accepted_at is null and revoked_at is null and ",
+        email_is!("email", "$2"),
+        " and (role > $3 or (role = $3 and content_role > $4))"
+    ))
+    .bind(tenant)
+    .bind(email)
+    .bind(new.0)
+    .bind(new.1)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Switches a transaction that started as a system lookup to tenant `t` and `user`, so the
 /// writes that follow are under the row-level security of that tenant.
 pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: UserId) -> Result<()> {
@@ -852,22 +875,40 @@ impl PgTenantStore {
         let mut outbox = None;
         let (old, new) = ((old, old_content), (role, content));
         if old != new {
+            let lowered = rules::lowers_role(old, new);
             // Every change of the role or the content role dates the membership anew
-            // (decision 0002-6 with 0003-1).
+            // (decision 0002-6 with 0003-1). A downward change also records `role_lowered_at`,
+            // never before the newest open invitation in the tenant (card INV-ROLE).
             sqlx::query(
-                "update memberships set role = $3, content_role = $4, updated_at = now() \
+                "update memberships set role = $3, content_role = $4, updated_at = now(), \
+                 role_lowered_at = case when $5 then greatest(clock_timestamp(), role_lowered_at, \
+                 (select max(i.created_at) from invitations i where i.tenant_id = $1 \
+                  and i.accepted_at is null and i.revoked_at is null)) else role_lowered_at end \
                  where tenant_id = $1 and user_id = $2",
             )
             .bind(ctx.tenant)
             .bind(user)
             .bind(role)
             .bind(content)
+            .bind(lowered)
             .execute(&mut *tx)
             .await?;
             // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
             // AUTH-3).
             let ended = if rules::ends_invitations(old.0, Some(new.0)) {
                 revoke_invitations_of(&mut tx, ctx.tenant, user).await?
+            } else {
+                0
+            };
+            // A downward change ends open invitations to the person's verified address that would
+            // give more than the new role (card INV-ROLE).
+            let waiting_invitations = if lowered {
+                match address_now(&mut tx, user).await? {
+                    Some(email) => {
+                        revoke_invitations_to_above(&mut tx, ctx.tenant, &email, new).await?
+                    }
+                    None => 0,
+                }
             } else {
                 0
             };
@@ -890,6 +931,7 @@ impl PgTenantStore {
                     "old_content_role": old.1,
                     "new_content_role": new.1,
                     "invitations_revoked": ended,
+                    "waiting_invitations_ended": waiting_invitations,
                 }),
             )
             .await?;
@@ -1223,7 +1265,26 @@ impl PgTenantStore {
         {
             return Err(Error::not_found("invitation"));
         }
-        let current = access_in(&mut tx, t, user).await?;
+        let row: Option<(MemberRole, Option<Role>, Option<OffsetDateTime>)> = sqlx::query_as(
+            "select role, content_role, role_lowered_at from memberships \
+             where tenant_id = $1 and user_id = $2",
+        )
+        .bind(t)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (current, lowered) = match row {
+            Some((r, c, l)) => (Some((r, c)), l),
+            None => (None, None),
+        };
+        // An invitation made at or before the member's last downward role change never raises
+        // their role or content role (card INV-ROLE).
+        if let (Some(current), Some(lowered)) = (current, lowered)
+            && inv.created_at <= lowered
+            && rules::raises_role(current, (inv.role, inv.content_role))
+        {
+            return Err(Error::not_found("invitation"));
+        }
         let old = current.map(|c| c.0);
         let new = accepted_role(old, inv.role);
         let new_content = accepted_content_role(current, new, inv.content_role);

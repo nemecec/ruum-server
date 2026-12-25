@@ -97,6 +97,9 @@ pub(crate) struct MembershipRow {
     pub joined_at: OffsetDateTime,
     /// The join or the last change of the role (`memberships.updated_at` in Postgres).
     pub role_since: OffsetDateTime,
+    /// When the member's role or content role was last lowered (`memberships.role_lowered_at` in
+    /// Postgres; card INV-ROLE).
+    pub role_lowered_at: Option<OffsetDateTime>,
     /// Insertion order, for stable member lists.
     pub order: u64,
 }
@@ -398,6 +401,7 @@ impl MemoryArea {
                 content_role: None,
                 joined_at: tenant.created_at,
                 role_since: tenant.created_at,
+                role_lowered_at: None,
                 order,
             },
         );

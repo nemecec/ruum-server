@@ -348,6 +348,18 @@ pub fn ends_invitations(old: MemberRole, new: Option<MemberRole>) -> bool {
     may_invite(Some(old)) && !may_invite(new)
 }
 
+/// Whether changing a membership from `old` to `new` lowers the member's role or content role
+/// (card INV-ROLE).
+pub fn lowers_role(old: super::relations::Access, new: super::relations::Access) -> bool {
+    new < old
+}
+
+/// Whether an invitation for `invited` would give a member with `current` a higher role or
+/// content role (card INV-ROLE).
+pub fn raises_role(current: super::relations::Access, invited: super::relations::Access) -> bool {
+    invited > current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +471,26 @@ mod tests {
         assert_eq!(accepted_role(Some(Admin), Member), Admin);
         assert_eq!(accepted_role(Some(Guest), Member), Member);
         assert_eq!(accepted_role(None, Guest), Guest);
+    }
+
+    #[test]
+    fn role_direction_covers_roles_and_content_roles() {
+        assert!(lowers_role((Owner, None), (Admin, None)));
+        assert!(lowers_role((Admin, None), (Member, Some(Role::Manage))));
+        assert!(lowers_role((Member, Some(Role::Manage)), (Member, Some(Role::Edit))));
+        assert!(lowers_role((Member, Some(Role::View)), (Guest, None)));
+        assert!(!lowers_role((Admin, None), (Admin, None)));
+        assert!(!lowers_role((Member, Some(Role::View)), (Member, Some(Role::Edit))));
+        assert!(!lowers_role((Guest, None), (Member, Some(Role::View))));
+
+        assert!(raises_role((Guest, None), (Member, Some(Role::View))));
+        assert!(raises_role((Member, Some(Role::View)), (Member, Some(Role::Edit))));
+        assert!(raises_role((Member, Some(Role::Manage)), (Admin, None)));
+        assert!(!raises_role((Admin, None), (Admin, None)));
+        assert!(!raises_role((Admin, None), (Member, Some(Role::Manage))));
+        assert!(!raises_role((Member, Some(Role::Edit)), (Member, Some(Role::Edit))));
+        assert!(!raises_role((Member, Some(Role::Edit)), (Member, Some(Role::View))));
+        assert!(!raises_role((Member, Some(Role::View)), (Guest, None)));
     }
 
     #[test]

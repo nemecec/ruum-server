@@ -1816,6 +1816,335 @@ async fn an_open_invitation_does_not_bring_a_removed_person_back(a: Area) {
     }
 }
 
+/// Card INV-ROLE: lowering a member's role or content role ends open invitations to their verified
+/// address that would give more than the new role, and `acceptInvitation` refuses invitations made
+/// at or before that change when they would raise the role or content role. Invitations that do
+/// not raise the role stay open, and invitations sent after the change work as usual.
+async fn a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones(a: Area) {
+    let t = team(&a).await;
+    let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+    let who = &t.member;
+    let me = Actor::user(who.id);
+
+    // 1. Role lowered (Admin -> Member): higher-role invitations to the member's verified email
+    //    end, older higher-role invitations to other addresses are refused for the member, the
+    //    other person can still accept theirs, and a new invitation sent after the change works.
+    a.tenants
+        .update_member(&oc, who.id, MemberRole::Admin, None)
+        .await
+        .unwrap();
+    let other = user(&a, "other-role").await;
+    let (_, own_admin) = a
+        .tenants
+        .invite(&oc, who.email.to_ascii_uppercase(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    let (other_inv, other_admin) = a
+        .tenants
+        .invite(&oc, other.email.clone(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+
+    a.tenants
+        .update_member(&oc, who.id, MemberRole::Member, None)
+        .await
+        .unwrap();
+
+    let open = a
+        .tenants
+        .list_invitations(&oc, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        open.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![other_inv.id]
+    );
+    let entry = crate::identity::tests::audit_actions(&a, tid)
+        .await
+        .into_iter()
+        .rfind(|e| e.action == "member.role_changed")
+        .unwrap();
+    assert_eq!(entry.data["waiting_invitations_ended"], 1);
+    assert_eq!(entry.data["invitations_revoked"], 0);
+
+    for token in [&own_admin, &other_admin] {
+        assert_eq!(
+            code(a.tenants.accept_invitation(&me, token).await),
+            ErrorCode::NotFound
+        );
+    }
+    assert_eq!(
+        a.tenants.role_of(tid, who.id).await.unwrap(),
+        Some(MemberRole::Member)
+    );
+    assert_eq!(
+        a.tenants
+            .accept_invitation(&Actor::user(other.id), &other_admin)
+            .await
+            .unwrap()
+            .role,
+        MemberRole::Admin
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let (_, fresh_admin) = a
+        .tenants
+        .invite(&oc, who.email.clone(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.tenants
+            .accept_invitation(&me, &fresh_admin)
+            .await
+            .unwrap()
+            .role,
+        MemberRole::Admin
+    );
+
+    // 2. An open invitation that does not give more than the new role stays open and still works
+    //    without raising the member's role.
+    let (kept_inv, kept_token) = a
+        .tenants
+        .invite_as(
+            &oc,
+            who.email.clone(),
+            MemberRole::Member,
+            Some(Role::Edit),
+            None,
+        )
+        .await
+        .unwrap();
+    a.tenants
+        .update_member(&oc, who.id, MemberRole::Member, Some(Role::Manage))
+        .await
+        .unwrap();
+    let open = a
+        .tenants
+        .list_invitations(&oc, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        open.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![kept_inv.id]
+    );
+    let entry = crate::identity::tests::audit_actions(&a, tid)
+        .await
+        .into_iter()
+        .rfind(|e| e.action == "member.role_changed")
+        .unwrap();
+    assert_eq!(entry.data["waiting_invitations_ended"], 0);
+    let accepted = a.tenants.accept_invitation(&me, &kept_token).await.unwrap();
+    assert_eq!(accepted.role, MemberRole::Member);
+    assert_eq!(accepted.content_role, Some(Role::Manage));
+
+    // 3. Content role lowered (Member(Manage) -> Member(View)): invitations for a higher content
+    //    role end or are refused; a new invitation after the change works.
+    let third = user(&a, "other-content").await;
+    let (_, own_edit) = a
+        .tenants
+        .invite_as(
+            &oc,
+            who.email.clone(),
+            MemberRole::Member,
+            Some(Role::Edit),
+            None,
+        )
+        .await
+        .unwrap();
+    let (third_inv, third_edit) = a
+        .tenants
+        .invite_as(
+            &oc,
+            third.email.clone(),
+            MemberRole::Member,
+            Some(Role::Edit),
+            None,
+        )
+        .await
+        .unwrap();
+    a.tenants
+        .update_member(&oc, who.id, MemberRole::Member, Some(Role::View))
+        .await
+        .unwrap();
+    let open = a
+        .tenants
+        .list_invitations(&oc, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        open.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![third_inv.id]
+    );
+    let entry = crate::identity::tests::audit_actions(&a, tid)
+        .await
+        .into_iter()
+        .rfind(|e| e.action == "member.role_changed")
+        .unwrap();
+    assert_eq!(entry.data["waiting_invitations_ended"], 1);
+    for token in [&own_edit, &third_edit] {
+        assert_eq!(
+            code(a.tenants.accept_invitation(&me, token).await),
+            ErrorCode::NotFound
+        );
+    }
+    assert_eq!(
+        a.tenants.access_of(tid, who.id).await.unwrap(),
+        Some((MemberRole::Member, Some(Role::View)))
+    );
+    a.tenants.revoke_invitation(&oc, third_inv.id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let (_, fresh_edit) = a
+        .tenants
+        .invite_as(
+            &oc,
+            who.email.clone(),
+            MemberRole::Member,
+            Some(Role::Edit),
+            None,
+        )
+        .await
+        .unwrap();
+    let raised = a.tenants.accept_invitation(&me, &fresh_edit).await.unwrap();
+    assert_eq!(raised.role, MemberRole::Member);
+    assert_eq!(raised.content_role, Some(Role::Edit));
+
+    // 4. Raising a member's role does not end open invitations and does not block older ones.
+    let (guest_inv, guest_admin) = a
+        .tenants
+        .invite(&oc, t.guest.email.clone(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    a.tenants
+        .update_member(&oc, t.guest.id, MemberRole::Member, Some(Role::Manage))
+        .await
+        .unwrap();
+    let open = a
+        .tenants
+        .list_invitations(&oc, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        open.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![guest_inv.id]
+    );
+    let entry = crate::identity::tests::audit_actions(&a, tid)
+        .await
+        .into_iter()
+        .rfind(|e| e.action == "member.role_changed")
+        .unwrap();
+    assert_eq!(entry.data["waiting_invitations_ended"], 0);
+    assert_eq!(
+        a.tenants
+            .accept_invitation(&Actor::user(t.guest.id), &guest_admin)
+            .await
+            .unwrap()
+            .role,
+        MemberRole::Admin
+    );
+
+    // 5. A later promotion does not clear an earlier downward change: an invitation from before
+    //    the downward change still cannot raise the role.
+    let fifth = user(&a, "after-promote").await;
+    let (_, pre_demotion_admin) = a
+        .tenants
+        .invite(&oc, fifth.email.clone(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    a.tenants
+        .update_member(&oc, t.guest.id, MemberRole::Guest, None)
+        .await
+        .unwrap();
+    a.tenants
+        .update_member(&oc, t.guest.id, MemberRole::Member, Some(Role::Manage))
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            a.tenants
+                .accept_invitation(&Actor::user(t.guest.id), &pre_demotion_admin)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        a.tenants.role_of(tid, t.guest.id).await.unwrap(),
+        Some(MemberRole::Member)
+    );
+}
+
+/// Card INV-ROLE: a downward role change and an invitation acceptance running at the same time
+/// serialize on the limit lock and always leave the member at the lowered role.
+async fn a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role(a: Area) {
+    use std::time::Duration;
+    for to_own_address in [true, false] {
+        let t = team(&a).await;
+        let (tid, oc, who) = (t.tenant.id, ctx(t.tenant.id, t.owner.id), t.member.id);
+        a.tenants
+            .update_member(&oc, who, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let target_email = if to_own_address {
+            t.member.email.clone()
+        } else {
+            user(&a, "concurrent-other").await.email
+        };
+        let (_, token) = a
+            .tenants
+            .invite(&oc, target_email, MemberRole::Admin, None)
+            .await
+            .unwrap();
+
+        let hold = a.tenants.hold_limits(tid).await.unwrap();
+        let (tenants, c) = (a.tenants.clone(), oc.clone());
+        let lower = tokio::spawn(async move {
+            tenants
+                .update_member(&c, who, MemberRole::Member, None)
+                .await
+        });
+        let (tenants, tok) = (a.tenants.clone(), token.clone());
+        let accept = tokio::spawn(async move {
+            tenants.accept_invitation(&Actor::user(who), &tok).await
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!lower.is_finished(), "role change waits for limit lock");
+        assert!(!accept.is_finished(), "accept waits for limit lock");
+        drop(hold);
+
+        let lowered = tokio::time::timeout(Duration::from_secs(10), lower)
+            .await
+            .expect("role change finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lowered.role, MemberRole::Member);
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), accept)
+            .await
+            .expect("accept finishes")
+            .unwrap();
+        match accepted {
+            Ok(m) => {
+                // Accept ran before the downward change; the downward change then ran after it.
+                assert_eq!(m.role, MemberRole::Admin);
+            }
+            refused => assert_eq!(code(refused), ErrorCode::NotFound),
+        }
+
+        assert_eq!(
+            a.tenants.role_of(tid, who).await.unwrap(),
+            Some(MemberRole::Member)
+        );
+        assert!(!relations_of(&a, tid, who).await.iter().any(|r| r == "admin"));
+        // A later call with the same token never raises the role above member.
+        match a.tenants.accept_invitation(&Actor::user(who), &token).await {
+            Ok(m) => assert_eq!(m.role, MemberRole::Member),
+            refused => assert_eq!(code(refused), ErrorCode::NotFound),
+        }
+    }
+}
+
 /// Card MAIL-1, AUTH-3, the second guard: an invitation that is still open although its inviter
 /// may no longer invite (committed during the removal, or left by the previous release) does not
 /// work.
@@ -2132,6 +2461,8 @@ crate::conformance!(
     a_removed_member_gets_no_oauth_grant_during_removal,
     a_removed_or_demoted_admin_leaves_no_open_invitation,
     an_open_invitation_does_not_bring_a_removed_person_back,
+    a_role_change_downwards_ends_higher_invitations_and_refuses_older_ones,
+    a_role_change_downwards_and_an_accept_at_once_keep_the_lower_role,
     new_members_wait_for_the_limit_lock,
     accepts_and_a_smaller_plan_never_end_over_the_limit,
     a_plan_change_carries_its_audit_entry,
@@ -3476,6 +3807,212 @@ mod email_grants {
         let me = Actor::user(t.member.id);
         let back = a.tenants.accept_invitation(&me, &token).await;
         assert_eq!(code(back), ErrorCode::NotFound);
+    }
+
+    /// Card INV-ROLE: `role_lowered_at` covers an open invitation dated ahead of the database
+    /// clock, so accepting that invitation does not raise the lowered member's role.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_role_lowering_covers_an_invitation_dated_later(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        a.tenants
+            .update_member(&oc, t.member.id, MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let (inv, token) = a
+            .tenants
+            .invite(&oc, "second@example.test".into(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        let mut tx = system(&pool).await;
+        sqlx::query(
+            "update invitations set created_at = now() + interval '1 minute' where id = $1",
+        )
+        .bind(inv.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        a.tenants
+            .update_member(&oc, t.member.id, MemberRole::Member, None)
+            .await
+            .unwrap();
+        let me = Actor::user(t.member.id);
+        let accepted = a.tenants.accept_invitation(&me, &token).await;
+        assert_eq!(code(accepted), ErrorCode::NotFound);
+        assert_eq!(
+            a.tenants.role_of(tid, t.member.id).await.unwrap(),
+            Some(MemberRole::Member)
+        );
+    }
+
+    /// Card INV-ROLE: a downward role change ends open invitations only for the verified address
+    /// the member holds now, while `acceptInvitation` still refuses an older higher-role
+    /// invitation to a former address.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_role_lowering_uses_the_verified_address_held_now(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let old = format!("past-{}@example.test", Uuid::now_v7().simple());
+        let mut moves = login(&old);
+        let person = a.identity.upsert_from_login(&moves).await.unwrap();
+        let (_, join_token) = a
+            .tenants
+            .invite(&oc, old.clone(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        a.tenants
+            .accept_invitation(&Actor::user(person.id), &join_token)
+            .await
+            .unwrap();
+
+        // Provider moves the person's address away; a later open Admin invitation to the old
+        // address does not belong to them now.
+        moves.email = Some(format!("now-{}@example.test", Uuid::now_v7().simple()));
+        a.identity.upsert_from_login(&moves).await.unwrap();
+        let (inv, token) = a
+            .tenants
+            .invite(&oc, old.clone(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+
+        a.tenants
+            .update_member(&oc, person.id, MemberRole::Member, None)
+            .await
+            .unwrap();
+        // The invitation to the former address stays open for its real owner.
+        let open = a
+            .tenants
+            .list_invitations(&oc, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(open.iter().map(|i| i.id).collect::<Vec<_>>(), vec![inv.id]);
+        let entry = crate::identity::tests::audit_actions(&a, tid)
+            .await
+            .into_iter()
+            .rfind(|e| e.action == "member.role_changed")
+            .unwrap();
+        assert_eq!(entry.data["waiting_invitations_ended"], 0);
+        // The lowered member still cannot use it to raise their role.
+        assert_eq!(
+            code(
+                a.tenants
+                    .accept_invitation(&Actor::user(person.id), &token)
+                    .await
+            ),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            a.tenants.role_of(tid, person.id).await.unwrap(),
+            Some(MemberRole::Member)
+        );
+    }
+
+    /// Card INV-ROLE: concurrent downward role changes, invitation accepts, creates and revokes
+    /// on Postgres keep the lock order and produce no deadlocks.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_role_lowering_and_concurrent_changes_do_not_deadlock(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        for round in 0..8 {
+            let person = user(&a, &format!("race-role-{round}")).await;
+            let (_, join_token) = a
+                .tenants
+                .invite(&oc, person.email.clone(), MemberRole::Admin, None)
+                .await
+                .unwrap();
+            a.tenants
+                .accept_invitation(&Actor::user(person.id), &join_token)
+                .await
+                .unwrap();
+            let (own_inv, own_token) = a
+                .tenants
+                .invite(&oc, person.email.clone(), MemberRole::Admin, None)
+                .await
+                .unwrap();
+            let other = user(&a, &format!("race-other-{round}")).await;
+            let (_, other_token) = a
+                .tenants
+                .invite(&oc, other.email.clone(), MemberRole::Admin, None)
+                .await
+                .unwrap();
+
+            let mut tasks = tokio::task::JoinSet::new();
+            let who = person.id;
+            let pause = move |n: u64| {
+                tokio::time::sleep(std::time::Duration::from_millis((n * 5 + round * 3) % 15))
+            };
+            {
+                let (tenants, c) = (a.tenants.clone(), oc.clone());
+                tasks.spawn(async move {
+                    pause(1).await;
+                    let _ = tenants
+                        .update_member(&c, who, MemberRole::Member, Some(Role::View))
+                        .await;
+                });
+            }
+            {
+                let (tenants, c) = (a.tenants.clone(), oc.clone());
+                tasks.spawn(async move {
+                    pause(2).await;
+                    let _ = tenants.update_member(&c, who, MemberRole::Guest, None).await;
+                });
+            }
+            {
+                let (tenants, tok) = (a.tenants.clone(), own_token.clone());
+                tasks.spawn(async move {
+                    pause(3).await;
+                    let _ = tenants.accept_invitation(&Actor::user(who), &tok).await;
+                });
+            }
+            {
+                let (tenants, tok) = (a.tenants.clone(), other_token.clone());
+                tasks.spawn(async move {
+                    pause(4).await;
+                    let _ = tenants.accept_invitation(&Actor::user(who), &tok).await;
+                });
+            }
+            {
+                let (tenants, c, email) = (a.tenants.clone(), oc.clone(), person.email.clone());
+                tasks.spawn(async move {
+                    pause(5).await;
+                    let _ = tenants.revoke_invitation(&c, own_inv.id).await;
+                    let _ = tenants.invite(&c, email, MemberRole::Member, None).await;
+                });
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while let Some(r) = tasks.join_next().await {
+                    r.unwrap();
+                }
+            })
+            .await
+            .expect("all concurrent changes finish");
+            // After all concurrent tasks end, neither older Admin token can raise the member back
+            // to Admin.
+            let final_role = a.tenants.role_of(tid, who).await.unwrap();
+            assert!(
+                matches!(final_role, Some(MemberRole::Guest | MemberRole::Member)),
+                "round {round}: {final_role:?}"
+            );
+            for tok in [&own_token, &other_token] {
+                match a.tenants.accept_invitation(&Actor::user(who), tok).await {
+                    Ok(m) => assert_ne!(m.role, MemberRole::Admin, "round {round}"),
+                    Err(e) => assert_eq!(e.to_api().code, ErrorCode::NotFound, "round {round}"),
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let deadlocks: i64 = sqlx::query_scalar(
+            "select deadlocks from pg_stat_database where datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(deadlocks, 0);
     }
 
     /// The database dates an invitation, not the clock of the server: an accept compares the date
