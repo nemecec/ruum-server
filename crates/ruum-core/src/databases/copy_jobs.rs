@@ -809,12 +809,18 @@ pub(super) async fn pg_finish_copy_job(
     .bind(made.message)
     .execute(&mut *tx)
     .await?;
-    let node_there: Option<i32> =
-        sqlx::query_scalar("select 1 from nodes where tenant_id = $1 and id = $2 for share")
-            .bind(tenant)
-            .bind(node)
-            .fetch_optional(&mut *tx)
-            .await?;
+    // Not a purged node: its `purged` hook may be answered already, by a server of the previous
+    // release. The lock keeps a purge out until the commit.
+    let node_there: Option<i32> = sqlx::query_scalar(
+        "select 1 from nodes n where n.tenant_id = $1 and n.id = $2 \
+         and not exists (select 1 from nodes r where r.tenant_id = $1 and r.id = n.trash_root \
+                         and r.id <> n.id and r.parent_id is null) \
+         for share of n",
+    )
+    .bind(tenant)
+    .bind(node)
+    .fetch_optional(&mut *tx)
+    .await?;
     if held.rows_affected() == 0 || node_there.is_none() {
         tx.rollback().await?;
         return Ok(FinishOutcome::LeaseLost);
@@ -968,8 +974,13 @@ pub(super) async fn pg_delete_copy_job(
     .bind(claim_token)
     .execute(&mut *tx)
     .await?;
-    if claim_token.is_some() && done.rows_affected() == 1 && hook_waits.is_none() {
-        crate::providers::postgres::finish_purge(&mut tx, tenant, node).await?;
+    if claim_token.is_some()
+        && done.rows_affected() == 1
+        && hook_waits.is_none()
+        && !crate::providers::postgres::finish_purge(&mut tx, tenant, node).await?
+    {
+        // The job stays, and its next holder tries again.
+        return Err(Error::Internal("the purge of a node did not end".into()));
     }
     let left: bool = sqlx::query_scalar(
         "select exists (select 1 from database_copy_jobs where tenant_id = $1 and node_id = $2)",

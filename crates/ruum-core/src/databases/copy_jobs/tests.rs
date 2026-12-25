@@ -1590,6 +1590,23 @@ async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx
             .unwrap();
         tx.commit().await.unwrap();
         assert!(store.is_node_purged(t, n).await.unwrap());
+        if !ended {
+            // Nothing is committed for a purged node, also when the holder looked before the purge.
+            let made = CopyMade {
+                version: v,
+                message: None,
+            };
+            let db = row(t, n, EngineKind::Postgres);
+            let finish = CopyFinish::Empty;
+            assert_eq!(
+                store
+                    .finish_copy_job(claim_token, &db, &[], &[], finish, made)
+                    .await
+                    .unwrap(),
+                FinishOutcome::LeaseLost
+            );
+            assert!(store.get(t, n).await.unwrap().is_none());
+        }
         // The hook of the previous release ended.
         let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
             .await
@@ -1658,6 +1675,21 @@ async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx
             .unwrap();
         tx.commit().await.unwrap();
         let token = Some(claim_token);
+        // An error that may go away keeps the job, so that its next holder ends the purge.
+        for stmt in [
+            "create function refuse() returns trigger language plpgsql as \
+             $$ begin raise exception 'no'; end $$",
+            "create trigger refuse before delete on versions \
+             for each row execute function refuse()",
+        ] {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        assert!(store.delete_copy_job(t, n, token).await.is_err());
+        assert!(store.get_copy_job(t, n).await.unwrap().is_some());
+        sqlx::query("drop trigger refuse on versions")
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(store.delete_copy_job(t, n, token).await.unwrap());
         assert_eq!(nodes().await, 0);
     }
