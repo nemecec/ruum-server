@@ -8,6 +8,8 @@ use crate::identity::secret::pkce_challenge;
 use crate::identity::tests::{Area, code, ctx, user};
 use crate::identity::{TokenType, User};
 use crate::tenants::{MemberRole, Tenant};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const REDIRECT: &str = "http://127.0.0.1:33418/callback";
@@ -1035,6 +1037,13 @@ async fn oauth_code_flow_with_pkce_and_rotation(a: Area) {
         .start_authorization(request(&client, &a))
         .await
         .unwrap();
+    // The request lives as long as a sign-in, which can come before the consent (backlog T-556).
+    let claims = URL_SAFE_NO_PAD.decode(sealed.split('.').nth(1).unwrap());
+    let claims: serde_json::Value = serde_json::from_slice(&claims.unwrap()).unwrap();
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        crate::identity::LOGIN_SECONDS
+    );
     assert_eq!(
         a.oauth.open_request(&sealed).unwrap().client_id,
         client.client_id

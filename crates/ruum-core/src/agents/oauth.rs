@@ -38,8 +38,9 @@ pub(crate) use memory::{check_consent, open_request as open_consent_request};
 #[path = "oauth_memory.rs"]
 mod memory;
 
-/// How long a consent request (the signed `request` value) lives.
-pub const REQUEST_SECONDS: i64 = 10 * 60;
+/// How long a consent request (the signed `request` value) lives: as long as a sign-in, because a
+/// person who is not signed in signs in between the request and the consent (backlog T-556).
+pub const REQUEST_SECONDS: i64 = crate::identity::LOGIN_SECONDS;
 /// How long an authorization code lives.
 pub const CODE_SECONDS: i64 = 60;
 /// How long a refresh token lives after its last use.
@@ -89,7 +90,7 @@ pub struct OAuthClient {
 }
 
 /// The checked parameters of `GET /v1/oauth/authorize`. The server signs them into the `request`
-/// value of the consent screen URL (10 minutes) and keeps no row.
+/// value of the consent screen URL ([`REQUEST_SECONDS`]) and keeps no row.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorizationRequest {
     pub client_id: String,
