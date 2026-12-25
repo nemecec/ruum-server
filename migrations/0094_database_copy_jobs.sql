@@ -18,6 +18,10 @@
 -- attempt, on failure and on purge), and never the one that the `databases` row has.
 -- `made_version`: the manifest version that the database was made from, for the status report.
 
+-- The foreign keys and the trigger take short locks on `tenants` and `typed_nodes`. `lock_timeout`
+-- ends the step instead of letting their writes wait behind it; the next run of the step tries again.
+set local lock_timeout = '10s';
+
 create table database_copy_jobs (
     tenant_id           uuid not null references tenants (id),
     node_id             uuid not null,
