@@ -1024,11 +1024,15 @@ async fn list_and_get_tenant_templates() {
         }
     }
     assert_eq!(seen, want);
-    // getTemplate: the version is the template.yaml head; the broken folders answer 422.
+    // getTemplate: the version names the template.yaml head and its content (backlog T-571); the
+    // broken folders answer 422.
     let got = w.t().get(&w.s, &w.m(), &kit.id).await.unwrap();
     assert_eq!(got, kit);
     let yaml = w.child(kit.node_id.unwrap(), MANIFEST_FILE).await.unwrap();
-    assert_eq!(got.version, yaml.head_version.unwrap().to_string());
+    let (id, content) = got.version.split_once('.').unwrap();
+    assert_eq!(id, yaml.head_version.unwrap().to_string());
+    assert_eq!(content.len(), 43);
+    assert!(got.version.len() <= 100, "the database keeps up to 100");
     let e = api(w
         .t()
         .get(&w.s, &w.m(), &broken.to_string())

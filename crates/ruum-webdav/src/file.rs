@@ -146,6 +146,17 @@ impl Reader {
                     )
                     .await
                     .map_err(|e| fs_error(&e))?;
+                // A save can join the head version after the file was opened: then the same ID has
+                // other bytes than the size and the entity tag of the answer say. Every save grows
+                // the revision, so an equal one, read after the content was opened, says that they
+                // belong together. Otherwise the answer breaks off, and the client asks again.
+                let now = self.s.nodes.get(&self.ctx, self.node.id).await;
+                if now.map_err(|e| fs_error(&e))?.revision != self.node.revision
+                    || content.total_size != len
+                {
+                    tracing::info!(node = %self.node.id, "webdav: the file changed while it was read");
+                    return Err(FsError::GeneralFailure);
+                }
                 *stream = Some(content.body);
             }
             let Some(s) = stream.as_mut() else {

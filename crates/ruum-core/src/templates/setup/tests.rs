@@ -587,7 +587,7 @@ async fn an_issues_folder_gets_the_gallery_issue_templates() {
     let text = String::from_utf8(w.content(bug.id).await).unwrap();
     assert!(text.contains("gallery:issue-bug"), "{text}");
     assert!(w.child(issues.id, "error.yaml").await.is_none());
-    // The template's version is the head version of its template.yaml.
+    // The setup keeps the version of the template.
     let t =
         w.s.templates
             .get(&w.s, &w.m(), &kit.to_string())
@@ -1568,7 +1568,7 @@ async fn hand_runner(
                     path,
                 },
                 m,
-                v.to_string(),
+                v,
             )
         }
     };

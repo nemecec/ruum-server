@@ -8,8 +8,15 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use base64::Engine;
 use http_body_util::BodyExt;
+use ruum_core::Result;
 use ruum_core::actor::{Actor, Context, PrincipalKind};
-use ruum_core::journal::EventType;
+use ruum_core::blobs::{
+    ByteRange, Content, ContentClaims, Disposition, Hash, NewUpload, Transfers, Upload,
+};
+use ruum_core::ids::{NodeId, UploadId, VersionId};
+use ruum_core::journal::{EventType, Written};
+use ruum_core::nodes::Node;
+use ruum_core::versions::Version;
 use ruum_testkit::fixtures::{Credentials, TenantFixture, Who, World, seed};
 use support::{Harness, harness};
 use tower::ServiceExt;
@@ -707,6 +714,128 @@ async fn a_save_during_a_put_stays_in_the_history() {
             .collect();
     // "meanwhile" joined "first"; the long PUT did not join "meanwhile".
     assert_eq!(sizes, [9, 8]);
+}
+
+/// The transfers of a test: before the first `open_content` the same user saves the file again.
+struct SaveBeforeOpen {
+    inner: std::sync::Arc<dyn Transfers>,
+    save: std::sync::Mutex<Option<&'static [u8]>>,
+}
+
+#[async_trait::async_trait]
+impl Transfers for SaveBeforeOpen {
+    async fn open_content(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: Option<VersionId>,
+        range: Option<ByteRange>,
+    ) -> Result<Content> {
+        let save = self.save.lock().unwrap().take();
+        if let Some(data) = save {
+            let data = bytes::Bytes::from_static(data);
+            let saved = self.inner.put_content(ctx, node, data, None, None).await?;
+            assert_eq!(Some(saved.value.1.id), version, "it joins the version");
+        }
+        self.inner.open_content(ctx, node, version, range).await
+    }
+    async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
+        self.inner.create_upload(ctx, req).await
+    }
+    async fn get_upload(&self, ctx: &Context, id: UploadId) -> Result<Upload> {
+        self.inner.get_upload(ctx, id).await
+    }
+    async fn put_chunk(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        hash: Hash,
+        data: bytes::Bytes,
+    ) -> Result<()> {
+        self.inner.put_chunk(ctx, id, hash, data).await
+    }
+    async fn complete_upload_since(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+    ) -> Result<Written<(Node, Version)>> {
+        self.inner.complete_upload_since(ctx, id, seen).await
+    }
+    async fn abort_upload(&self, ctx: &Context, id: UploadId) -> Result<()> {
+        self.inner.abort_upload(ctx, id).await
+    }
+    async fn put_content_with(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        data: bytes::Bytes,
+        content_type: Option<String>,
+        if_version: Option<VersionId>,
+        coalesce: bool,
+    ) -> Result<Written<(Node, Version)>> {
+        self.inner
+            .put_content_with(ctx, node, data, content_type, if_version, coalesce)
+            .await
+    }
+    async fn content_grant(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: Option<VersionId>,
+        disposition: Disposition,
+    ) -> Result<(String, ContentClaims)> {
+        self.inner
+            .content_grant(ctx, node, version, disposition)
+            .await
+    }
+    async fn open_granted(
+        &self,
+        token: &str,
+        range: Option<ByteRange>,
+    ) -> Result<(Content, ContentClaims)> {
+        self.inner.open_granted(token, range).await
+    }
+}
+
+/// Backlog T-571: a GET never gives the bytes of a later save under the size and the entity tag of
+/// the file that it selected. The answer breaks off, and the next GET gives the new content.
+/// The rule stands on the node's revision, which every save grows in both stores (the conformance
+/// suite of `ruum_core::blobs`).
+#[tokio::test]
+async fn a_get_never_mixes_two_saves() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    // As long as the first content, shorter, longer.
+    for (i, later) in [&b"second"[..], b"2nd", b"second and more"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = format!("/Projects/mixed-{i}.txt");
+        let r = put(&t.app, &path, &auth, b"first.").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        let mut services = t.h.services.clone();
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            inner: services.transfers.clone(),
+            save: std::sync::Mutex::new(Some(later)),
+        });
+        let app = ruum_webdav::router(services);
+        let Auth::Basic(user, password) = &auth else {
+            panic!("the member signs in with an app password");
+        };
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        let req = Request::builder()
+            .uri(&path)
+            .header("authorization", format!("Basic {basic}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        // Either no success at all, or a body that breaks off.
+        let ok = res.status().is_success();
+        let body = res.into_body().collect().await;
+        assert!(!ok || body.is_err(), "{:?}", body.map(|b| b.to_bytes()));
+        assert_eq!(get(&app, &path, &auth).await.body, later);
+    }
 }
 
 /// Card FILES-SAFE, FILES-11: macOS software sends names in decomposed form.

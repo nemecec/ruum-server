@@ -650,5 +650,66 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "a_confirmed_template_version_names_its_content",
+            [
+                "getTemplate",
+                "instantiateTemplate",
+                "getTemplateSetup",
+                "listChildren"
+            ],
+            "The version of a tenant template names the content of its template.yaml: after a save \
+             that kept the version ID, a setup with the version that a person saw is refused and \
+             writes nothing; with the new version it starts (backlog T-571)",
+            |cx| {
+                let yaml = |name: &str| {
+                    format!("kind: project\nname: {name}\nversion: \"0\"\n").into_bytes()
+                };
+                let files = [("template.yaml", yaml("Seen"))];
+                let id = tenant_template(&cx, "confirmed kit", &files).await?;
+                let get = || RequestSpec::get(format!("/v1/templates/{id}")).tenant(cx.a().id);
+                let seen = cx.ok(Who::Member, get(), &[200]).await?;
+                let c = member_ctx(&cx);
+                let s = &cx.state.services;
+                let folder: ruum_core::NodeId = id.parse().map_err(|e| failed("the ID", e))?;
+                let kids = s
+                    .nodes
+                    .list_children(&c, folder, Default::default(), Default::default())
+                    .await
+                    .map_err(|e| failed("the files", e))?;
+                let Some(manifest) = kids.items.iter().find(|n| n.name == "template.yaml") else {
+                    crate::fail!("no template.yaml");
+                };
+                let saved = s
+                    .transfers
+                    .put_content(&c, manifest.id, yaml("Later").into(), None, None)
+                    .await
+                    .map_err(|e| failed("the save", e))?;
+                check!(
+                    Some(saved.value.1.id) == manifest.head_version,
+                    "the save joined the version that is there"
+                );
+                let now = cx.ok(Who::Member, get(), &[200]).await?;
+                check!(now["version"] != seen["version"], "{now}");
+                let with = |v: &Value| {
+                    let body = json!({ "name": "confirmed", "version": v });
+                    instantiate_in(&cx, &id, &cx.a().projects.to_string(), body)
+                };
+                cx.refused(
+                    Who::Member,
+                    with(&seen["version"]),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+                let there = names(&cx, &cx.a().projects.to_string()).await?;
+                check!(!there.iter().any(|n| n == "confirmed"), "{there:?}");
+                let started = cx.ok(Who::Member, with(&now["version"]), &[202]).await?;
+                check!(started["template_version"] == now["version"], "{started}");
+                let done = finished(&cx, Who::Member, &id_of(&started)?).await?;
+                check!(done["state"] == "done", "{done}");
+                Ok(())
+            }
+        ),
     ]
 }

@@ -37,7 +37,7 @@
 //! L1-3).
 
 use super::manifest;
-use super::{MANIFEST_FILE, NODE_TYPE, Template, TemplateKind, tenant_view};
+use super::{MANIFEST_FILE, NODE_TYPE, Template, TemplateKind, manifest_version, tenant_view};
 use crate::actor::Context;
 use crate::apps::plan::AppPlanLimits;
 use crate::apps::store::DeploymentRow;
@@ -964,7 +964,7 @@ async fn write_manifest(
 
 /// The answer, or the cleanup after a failure: the partial template folder goes to the trash,
 /// so no half template stays (it has no `template.yaml`, so it was never listed).
-async fn finish(
+pub(super) async fn finish(
     s: &Services,
     ctx: &Context,
     root: Node,
@@ -973,7 +973,8 @@ async fn finish(
 ) -> Result<Written<Template>> {
     match done {
         Ok(w) => {
-            let version = w.value.1.id;
+            let v = &w.value.1;
+            let version = manifest_version(v.id, &v.content_hash);
             Ok(Written {
                 value: tenant_view(&root, manifest, version),
                 change: w.change,
