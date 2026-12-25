@@ -21,6 +21,8 @@ export function ClassChoice(props: {
   subject: string
   suggested: DataClass | null
   reason?: string | null
+  /** A person confirmed the class before: then no line says what holds until somebody chooses. */
+  confirmed?: boolean
   /** The classes to choose from (default: all). */
   classes?: readonly DataClass[]
   value: DataClass
@@ -47,7 +49,7 @@ export function ClassChoice(props: {
           />
         ))}
       </Row>
-      {(suggested || !props.classes || props.classes.includes('personal')) && (
+      {(suggested || (!props.confirmed && (!props.classes || props.classes.includes('personal')))) && (
         <Text size="sm" tone="muted">
           {suggested ? t('database.column.suggested', { cls: suggested }) : t('database.column.noSuggestion')}
           {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}

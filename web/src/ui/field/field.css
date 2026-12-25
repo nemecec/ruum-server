@@ -117,6 +117,8 @@
 .ui-legend {
   padding: 0 var(--space-1);
   font-weight: var(--font-weight-strong);
+  /* A legend can be a name from an agent: the end of a long one is never cut off. */
+  overflow-wrap: anywhere;
 }
 
 .ui-fieldset-plain > .ui-legend {

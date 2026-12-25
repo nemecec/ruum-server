@@ -6234,6 +6234,16 @@
       "tone": "calm",
       "maxLength": 110
     },
+    "members.invitations.counting": {
+      "description": "Members tab, dialog that removes a person or lowers their role: shown for a few seconds while the open invitations the person sent are counted. The button waits.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "members.invitations.unknown": {
+      "description": "Members tab, dialog that removes a person or lowers their role: shown when the open invitations the person sent could not be counted in time. The person can go on.",
+      "tone": "calm",
+      "maxLength": 110
+    },
     "members.remove.item": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Menu item: remove from {space}.",
       "tone": "neutral",
@@ -8620,9 +8630,9 @@
       "maxLength": 170
     },
     "apps.approvals.telemetryNeedsManage": {
-      "description": "Publish request viewed by an approver without permission to confirm fields.",
+      "description": "Publish request, and the Log fields list in app settings: for a person without permission to confirm fields.",
       "tone": "neutral",
-      "maxLength": 84
+      "maxLength": 170
     },
     "apps.approvals.telemetryTitle": {
       "description": "App publish approval dialog: heading above unconfirmed telemetry log fields.",
@@ -10099,6 +10109,11 @@
       "tone": "neutral",
       "maxLength": 30
     },
+    "apps.fields.help": {
+      "description": "App settings, Log fields: line under the heading. Class means the privacy class Normal, Personal or Secret.",
+      "tone": "neutral",
+      "maxLength": 165
+    },
     "apps.fields.empty": {
       "description": "Empty list in the log fields settings.",
       "tone": "neutral",
@@ -10125,7 +10140,17 @@
       "maxLength": 269
     },
     "apps.fields.confirm": {
-      "description": "Button to confirm the chosen class for the named field.",
+      "description": "App settings, Log fields: screen reader name of the button Confirm. {name} is the field name.",
+      "tone": "neutral",
+      "maxLength": 34
+    },
+    "apps.fields.confirmShort": {
+      "description": "App settings, Log fields: button that saves the chosen privacy class of the field above it.",
+      "tone": "neutral",
+      "maxLength": 12
+    },
+    "apps.fields.change": {
+      "description": "App settings, Log fields: screen reader name of the button Change on a confirmed field. It opens the choice of the privacy class. {name} is the field name.",
       "tone": "neutral",
       "maxLength": 34
     },

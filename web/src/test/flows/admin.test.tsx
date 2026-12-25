@@ -1,6 +1,6 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { db, userRef } from '../../mocks/db'
 import { server } from '../../mocks/node'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
@@ -53,6 +53,41 @@ describe('tenant admin', () => {
     await within(d).findByText('No open invitations from this person will be cancelled.')
     await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
     await waitFor(() => expect(screen.queryByRole('rowheader', { name: /^Grace Hopper/ })).not.toBeInTheDocument())
+  })
+
+  it('removes a member when the invitations cannot be counted', async () => {
+    server.use(http.get('*/v1/tenants/:id/invitations', () => HttpResponse.json({ error: { code: 'unavailable', message: 'x' } }, { status: 503 })))
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
+    const d = await dialog('Remove Grace Hopper from Analytical Engines?')
+    await within(d).findByText("Any open invitations they sent will also be cancelled. We don't know how many there are.")
+    await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
+    await waitFor(() => expect(screen.queryByRole('rowheader', { name: /^Grace Hopper/ })).not.toBeInTheDocument())
+  })
+
+  it.each([
+    ['removal', 'More actions for Grace Hopper', 'Remove from Analytical Engines', 'Remove Grace Hopper from Analytical Engines?', 'Remove Grace Hopper'],
+    ['demotion', /Role of Grace Hopper/, /^Member/, 'Make Grace Hopper a member?', 'Make member'],
+  ])('waits only a few seconds for the count of invitations: %s', async (_what, menu, item, title, button) => {
+    db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!.role = 'admin'
+    // The server never answers.
+    server.use(http.get('*/v1/tenants/:id/invitations', () => new Promise<never>(() => {})))
+    const { user } = renderApp(`${team}/admin/members`)
+    await screen.findByRole('rowheader', { name: /^Grace Hopper/ })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true })
+    try {
+      await choose(user, menu, item)
+      const d = await dialog(title)
+      expect(within(d).getByText('Counting the open invitations they sent...')).toBeInTheDocument()
+      expect(within(d).getByRole('button', { name: button })).toBeDisabled()
+      await act(() => vi.advanceTimersByTimeAsync(5000))
+      expect(within(d).getByText(/We don't know how many there are\./)).toBeInTheDocument()
+      expect(within(d).getByRole('button', { name: button })).toBeEnabled()
+      await user.click(within(d).getByRole('button', { name: button }))
+      await waitFor(() => expect(d).not.toBeInTheDocument())
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('invites someone and revokes an invitation', async () => {

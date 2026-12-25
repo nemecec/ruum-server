@@ -333,7 +333,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     const seen = recordRequests()
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
-    expect(await within(d).findByText('Only someone who can manage this app can confirm new log fields.')).toBeInTheDocument()
+    expect(await within(d).findByText(/^Only someone who can manage this app can confirm new log fields\. Until then/)).toBeInTheDocument()
     expect(seen.some((r) => r.path.includes('/telemetry-fields'))).toBe(false)
   })
 

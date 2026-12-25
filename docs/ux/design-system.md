@@ -822,10 +822,10 @@ per table (h3 with the table name), and per column one row:
 - the column name (mono) and type (muted);
 - a radio group (`fieldset`, legend = "Privacy of *table.column*"): Normal, Personal, Secret, as
   a segmented control of three buttons-as-radios, 36 px high (44 px on touch);
-- under it, the suggestion: "Suggested by *Claude Desktop*: *looks like an email address*." with
-  the agent mark when an agent suggested it, or "Suggested by Ruum: *the name looks like an email
-  column*." for the rule-based suggester; none when there is no suggestion (then Personal is
-  preselected and the line says "No suggestion. Personal until you choose.");
+- under it, the suggestion: "Suggested class: *Personal*. *looks like an email address*". It names
+  no author, because the API does not say who suggested it (backlog T-558). None when there is no
+  suggestion (then Personal is preselected and the line says "No suggestion. Personal until you
+  choose.");
 - for people who can manage, the quiet link "Show 3 example values", which runs a read-only
   `SELECT <column> FROM <table> LIMIT 3` and shows the values inline (never stored).
 

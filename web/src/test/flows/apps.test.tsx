@@ -599,6 +599,54 @@ describe('apps (card UI-APPS)', () => {
     })
   })
 
+  it('changes the class of a confirmed field when the server takes more than one', async () => {
+    const s = appState(appIds.app)
+    const example = { ...s.telemetryFields[0], suggested_class: null, suggestion_reason: null }
+    s.telemetryFields = [
+      { ...example, field: 'phone', class: 'normal' },
+      { ...example, field: 'password', class: 'secret' },
+      { ...example, field: 'region', kind: 'metric_label', class: 'normal' },
+      { ...example, field: 'password', kind: 'metric_label', class: 'secret', confirmed: false },
+    ]
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    // A name on the deny-list is only Secret and a label only Normal: nothing to change.
+    await user.click(await within(card).findByRole('button', { name: 'Change phone' }))
+    expect(within(card).queryByRole('button', { name: /password|region/ })).toBeNull()
+    // Nobody can confirm a label on the deny-list, so it does not wait for anybody.
+    expect(within(card).getByText('Metric label. Ruum never records a label with this name.')).toBeInTheDocument()
+    expect(within(card).queryByText('Awaiting confirmation')).toBeNull()
+    const choices = within(card).getByRole('group', { name: 'phone' })
+    expect(within(choices).getByRole('radio', { name: 'Normal' })).toBeChecked()
+    expect(within(choices).queryByText(/Personal until you choose/)).toBeNull()
+    await user.click(within(card).getByRole('button', { name: 'Cancel' }))
+    expect(within(card).queryByRole('group')).toBeNull()
+    expect(seen.some((r) => r.path.endsWith('/confirm'))).toBe(false)
+
+    await user.click(within(card).getByRole('button', { name: 'Change phone' }))
+    await user.click(within(card).getByRole('radio', { name: 'Secret' }))
+    await user.click(within(card).getByRole('button', { name: 'Confirm phone' }))
+    const row = within(card).getByText('phone').closest('li')!
+    expect(await within(row).findByText('Secret. Ruum never records the value.')).toBeInTheDocument()
+    expect(within(row).queryByRole('radio')).toBeNull()
+    expect(row).toContainElement(document.activeElement as HTMLElement)
+    expect(seen.find((r) => r.path.endsWith('/confirm'))?.body).toEqual({ fields: [{ kind: 'log_field', field: 'phone', class: 'secret' }] })
+  })
+
+  it('keeps the choice open when a confirmation fails', async () => {
+    const s = appState(appIds.app)
+    s.telemetryFields = [{ ...s.telemetryFields[0], confirmed: false }]
+    const { user } = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    const button = await within(card).findByRole('button', { name: 'Confirm email' })
+    s.perms.configure = false
+    await user.click(button)
+    expect(await within(card).findByRole('alert')).toBeInTheDocument()
+    expect(within(card).getByText('Awaiting confirmation')).toBeInTheDocument()
+    expect(button).toBeEnabled()
+  })
+
   it('shows editors the current visibility and skips the list for people without log access', async () => {
     const s = appState(appIds.app)
     s.perms.configure = false
@@ -607,6 +655,7 @@ describe('apps (card UI-APPS)', () => {
     const card = await screen.findByRole('region', { name: 'Log fields' })
     expect(await within(card).findByText('Personal. People and agents see a stand-in in the logs.')).toBeInTheDocument()
     expect(within(card).getByText('Awaiting confirmation')).toBeInTheDocument()
+    expect(within(card).getByText(/^Only someone who can manage this app can confirm new log fields\./)).toBeInTheDocument()
     expect(within(card).queryByRole('button')).toBeNull()
     first.unmount()
     s.perms.read_telemetry = false

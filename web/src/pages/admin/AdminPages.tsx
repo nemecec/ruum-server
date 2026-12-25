@@ -1,4 +1,4 @@
-import { Fragment, useState, type ComponentProps, type FormEvent } from 'react'
+import { Fragment, useEffect, useState, type ComponentProps, type FormEvent } from 'react'
 import { Link, Outlet, useLocation } from 'react-router'
 import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
@@ -350,38 +350,70 @@ export function MembersPage() {
   )
 }
 
-/** Read all open invitations sent by this person before the change can be confirmed. */
+/** How long a dialog waits for the count of invitations before the person can go on without it. */
+const COUNT_WAIT_MS = 5000
+
+/**
+ * Counts the open invitations that `sender` sent, over all pages (AUTH-3). A read that fails or
+ * takes longer than `COUNT_WAIT_MS` ends as `unknown`: the count is a courtesy, and must never
+ * stop an admin from removing a person.
+ */
+function useSentInvitations(tenantId: string, sender: string | null): number | 'counting' | 'unknown' {
+  const [count, setCount] = useState<number | 'counting' | 'unknown'>(sender ? 'counting' : 0)
+  useEffect(() => {
+    if (!sender) return
+    let active = true
+    const end = (result: number | 'unknown') => {
+      if (active) setCount(result)
+      active = false
+      clearTimeout(timer)
+    }
+    const timer = setTimeout(() => end('unknown'), COUNT_WAIT_MS)
+    async function read() {
+      let n = 0
+      let cursor: string | null | undefined
+      do {
+        const page: Schemas['InvitationPage'] = await unwrap(
+          client.GET('/v1/tenants/{tenant_id}/invitations', {
+            params: { path: { tenant_id: tenantId }, query: cursor ? { cursor } : {} },
+          }),
+        )
+        n += page.items.filter((i) => (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) === sender).length
+        cursor = page.next_cursor
+      } while (cursor && active)
+      return n
+    }
+    read().then(end, () => end('unknown'))
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [tenantId, sender])
+  return count
+}
+
+/**
+ * Confirms a removal or a lower role. With a `sender` it first counts the open invitations that end
+ * with the change; the button waits for the count, but only for a few seconds.
+ */
 function MemberConfirmDialog({ sender, message, ...props }: Omit<ComponentProps<typeof ConfirmDialog>, 'confirmDisabled'> & { sender: string | null }) {
   const { tenant } = useTenant()
-  const res = useApi(async () => {
-    if (!sender) return 0
-    let count = 0
-    let cursor: string | null | undefined = undefined
-    do {
-      const r = await unwrap(
-        client.GET('/v1/tenants/{tenant_id}/invitations', {
-          params: { path: { tenant_id: tenant.id }, query: cursor ? { cursor } : {} },
-        }),
-      )
-      for (const inv of r.items) {
-        const invitedBy = inv.invited_by.on_behalf_of ?? inv.invited_by.actor.id
-        if (invitedBy === sender) count++
-      }
-      cursor = r.next_cursor
-    } while (cursor)
-    return count
-  }, [tenant.id, sender])
+  const count = useSentInvitations(tenant.id, sender)
   return (
     <ConfirmDialog
       {...props}
-      confirmDisabled={Boolean(sender) && (res.loading || res.data === undefined || Boolean(res.error))}
+      confirmDisabled={count === 'counting'}
       message={
         <Stack gap={2}>
           {message}
           {sender && (
-            <Loaded state={res}>
-              {(count) => <p>{t('members.invitations.cancel', { n: count })}</p>}
-            </Loaded>
+            <Text role="status">
+              {count === 'counting'
+                ? t('members.invitations.counting')
+                : count === 'unknown'
+                  ? t('members.invitations.unknown')
+                  : t('members.invitations.cancel', { n: count })}
+            </Text>
           )}
         </Stack>
       }
