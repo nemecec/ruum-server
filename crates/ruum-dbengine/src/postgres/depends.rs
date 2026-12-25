@@ -91,11 +91,12 @@ reach(rel, att, classid, objid, subid) as (
 /// person without the superuser can make there and that changes what a body computes. Texts and
 /// names only, in the order of their bytes: no OID, no right, no statistic and no place
 /// that a dropped column leaves empty, so it is the same in every session, on every server, in a
-/// copy and after a dump that is read back. The checks of a domain, the constraints of a table and
-/// the indexes that can refuse a row are in it, because a body can catch the refusal and answer
-/// something else. The only roles in it are the ones that a policy names (a copy does not keep
-/// those policies, and its columns start unconfirmed). An index that only makes a read faster is not
-/// in it, and what a body reads in the catalog itself (a comment, a right) is not in it either. Runs with the search path of `ruum_dbhost` ([`definitions`]).
+/// copy and after a dump that is read back. The checks of a domain, the constraints of a table, every
+/// index and how a column is stored are in it, because each can refuse a row (a plain index refuses a
+/// value that is too long for it), and a body can catch the refusal and answer something else. The
+/// only roles in it are the ones that a policy names (a copy does not keep those policies, and its
+/// columns start unconfirmed). What a body reads in the catalog itself (a comment, a right) is not in
+/// it. Runs with the search path of `ruum_dbhost` ([`definitions`]).
 const PUBLIC_DIGEST: &str = r#"
   select md5(string_agg(item::text, ',' order by item::text collate "C")) as def
     from (
@@ -131,7 +132,7 @@ const PUBLIC_DIGEST: &str = r#"
       select jsonb_build_array('column', c.relname, c.relkind,
                row_number() over (partition by c.oid order by a.attnum), a.attname,
                format_type(a.atttypid, a.atttypmod), a.attcollation::regcollation::text,
-               a.attgenerated, a.attidentity, a.attnotnull, to_jsonb(a.attfdwoptions),
+               a.attgenerated, a.attidentity, a.attnotnull, a.attstorage, a.attcompression, to_jsonb(a.attfdwoptions),
                (select pg_get_expr(ad.adbin, ad.adrelid) from pg_attrdef ad
                  where ad.adrelid = a.attrelid and ad.adnum = a.attnum))
         from pg_class c join pg_attribute a on a.attrelid = c.oid
@@ -190,7 +191,6 @@ const PUBLIC_DIGEST: &str = r#"
       select jsonb_build_array('index', pg_get_indexdef(i.indexrelid))
         from pg_index i join pg_class c on c.oid = i.indrelid
        where c.relnamespace = 'public'::regnamespace
-         and (i.indisunique or i.indexprs is not null or i.indpred is not null)
       union all
       select jsonb_build_array('sequence', c.relname, s.seqtypid::regtype::text, s.seqstart,
                s.seqincrement, s.seqmax, s.seqmin, s.seqcycle)

@@ -311,8 +311,8 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    keep their confirmed class as long as their definition is the same. If the column reaches a
    function of `public` with a string body (`plpgsql`, `AS $$ ... $$`), Postgres does not record
    what that function reads. Then any change in `public` that can change what a function computes (a
-   function, an operator, a cast, a trigger, a view, a type, a column, a constraint that a function can
-   run into, the roles of a policy) ends the confirmation. The
+   function, an operator, a cast, a trigger, a view, a type, a column, a constraint, an index, the
+   roles of a policy) ends the confirmation. The
    same holds for every such column when the name of a table or a column stands for another one than
    before. The column is then hidden as `personal`; a `secret` column stays `secret`.
 

@@ -1266,7 +1266,12 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
             "a column that takes no null",
             "ALTER TABLE pair ALTER COLUMN b SET NOT NULL",
         ),
-        ("a unique index", "CREATE UNIQUE INDEX one_a ON pair (a)"),
+        // It refuses a value that is too long for it.
+        ("a plain index", "CREATE INDEX plain_a ON pair (a)"),
+        (
+            "how a column is stored",
+            "ALTER TABLE pair ALTER COLUMN a SET STORAGE PLAIN",
+        ),
         ("the role of a policy, both not PUBLIC", other_role.as_str()),
         (
             "the default of an argument",
@@ -1283,13 +1288,6 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
         assert_eq!(label_hash(&now, "atomic_view"), plain, "{change}");
         before = now;
     }
-    // An index that refuses no row changes nothing.
-    f.migrate("CREATE INDEX plain_b ON pair (b)").await.unwrap();
-    let now = engine.catalog(f.db()).await.unwrap();
-    assert_eq!(
-        label_hash(&before, "label_view"),
-        label_hash(&now, "label_view")
-    );
 }
 
 /// The case behind the checks in the digest: a body that catches the refusal of a domain answers
