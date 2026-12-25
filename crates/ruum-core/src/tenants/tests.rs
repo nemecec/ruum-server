@@ -3912,6 +3912,39 @@ mod email_grants {
             "removed member has no use on the app"
         );
     }
+
+    /// The store checks the guest policy again in the transaction of the grant: a policy that
+    /// closed after the check of the service still counts (integration of run 48).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_app_role_grant_reads_the_guest_policy_again(pool: sqlx::PgPool) {
+        use crate::apps::roles::{NewRoleGrant, RoleStore as _, postgres::PgRoleStore};
+        use crate::sharing::Grantee;
+
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let oc = ctx(t.tenant.id, t.owner.id);
+        let app =
+            crate::apps::roles::conformance::tests::pg_app(&pool, t.tenant.id, t.owner.id).await;
+        let authz = crate::authz::memory::MemoryAuthz::default();
+        let roles = PgRoleStore::new(pool.clone());
+        let give = |role: &str| NewRoleGrant {
+            id: Uuid::now_v7(),
+            app_id: app,
+            role: role.into(),
+            grantee: Grantee::User { id: t.guest.id },
+        };
+        roles
+            .add_checked(&oc, &authz, give("member"))
+            .await
+            .expect("guests are allowed");
+        let closed = TenantPolicyChange {
+            allow_guests: Some(false),
+            ..TenantPolicyChange::default()
+        };
+        a.tenants.update(&oc, None, Some(closed)).await.unwrap();
+        let refused = roles.add_checked(&oc, &authz, give("approver")).await;
+        assert_eq!(refused.unwrap_err().http_status(), 403);
+    }
 }
 
 /// Card ADMIN-2, backlog P-152: migration `0021_personal_space_names.sql` renames, once, the

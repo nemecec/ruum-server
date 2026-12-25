@@ -2469,6 +2469,38 @@ async fn if_not_exists_in_an_approved_migration_never_downgrades_an_existing_col
         Some(DataClass::Normal),
         "genuinely added column is confirmed by the decision"
     );
+
+    // The table can also appear between the request and the run: the request names its columns as
+    // new, but the run adds none of them (integration of run 48).
+    let table = "create table if not exists notes (id integer primary key, token text)";
+    let mut late = req("0003_late", table);
+    let pending = approval(
+        db.apply_migration(&ac, node, late.clone(), "")
+            .await
+            .unwrap(),
+    );
+    let normal = |c| ("main", "notes", c, DataClass::Normal);
+    decide(&w, node, pending.id, vec![normal("id"), normal("token")]).await;
+    let meanwhile = with_classes(
+        req("0003_meanwhile", table),
+        &[
+            ("main.notes.id", DataClass::Normal),
+            ("main.notes.token", DataClass::Secret),
+        ],
+    );
+    ran(db.apply_migration(&a, node, meanwhile, "").await.unwrap());
+    late.approval_id = Some(pending.id);
+    ran(db.apply_migration(&ac, node, late, "").await.unwrap());
+    let cols = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let token = cols
+        .iter()
+        .find(|c| c.column.table == "notes" && c.column.column == "token")
+        .unwrap();
+    assert_eq!(
+        token.confirmed.as_ref().map(|c| c.class),
+        Some(DataClass::Secret),
+        "a column that somebody else made meanwhile keeps its class"
+    );
 }
 
 /// DATABASES-3 on Postgres: neither `CREATE TABLE IF NOT EXISTS` nor `ALTER TABLE ... ADD

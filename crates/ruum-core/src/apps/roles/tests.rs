@@ -1249,6 +1249,21 @@ async fn an_email_of_a_guest_is_refused_while_guests_are_off() {
         403
     );
     assert_eq!(code(w.grant(&agent, "approver", w.guest).await).0, 403);
+    // Two layers say so, each by itself: the service before anything else, and the store under its
+    // lock, for a policy that changes in between (card PEOPLE, integration of run 48).
+    let c = w.c(w.member);
+    let email = Grantee::Email {
+        email: guest_email.clone(),
+    };
+    assert_eq!(code(w.s.apps.checked_grantee(&c, email).await).0, 403);
+    let direct = NewRoleGrant {
+        id: Uuid::now_v7(),
+        app_id: w.app,
+        role: "approver".into(),
+        grantee: Grantee::User { id: w.guest },
+    };
+    let direct = w.s.apps.roles().add_checked(&c, &*w.s.authz, direct);
+    assert_eq!(code(direct.await).0, 403);
     assert!(
         w.s.apps
             .roles()
