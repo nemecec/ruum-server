@@ -1991,7 +1991,9 @@ mod tests {
         let app = pg_app_node(&pool, t, u).await;
         let on_the_app = viewer(&app.to_string(), "u1");
         assert!(
-            news(&pool, t, &[on_the_app.clone()]).await.is_empty(),
+            news(&pool, t, std::slice::from_ref(&on_the_app))
+                .await
+                .is_empty(),
             "no app yet"
         );
         let mut tx = ttx(&pool, t).await;

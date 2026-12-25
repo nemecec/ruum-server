@@ -1262,6 +1262,15 @@ impl AppStore for MemoryAppStore {
                 .push((v, row.id));
         }
         st.deployments.insert((tenant, row.id), row.clone());
+        drop(st);
+        if (d.is_release() || row.state == DeploymentState::Ready)
+            && let Some(j) = &self.journal
+        {
+            j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                tenant,
+                d.app_node_id,
+            ));
+        }
         Ok(row)
     }
 
