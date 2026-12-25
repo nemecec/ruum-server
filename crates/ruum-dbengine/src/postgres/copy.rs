@@ -723,6 +723,11 @@ async fn open_source_key(
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| internal("identify the masking transaction", e))?;
+    #[cfg(test)]
+    let xid = match engine.wrong_masking_transaction.load(Ordering::SeqCst) {
+        true => "3".to_string(),
+        false => xid,
+    };
     let mut host = engine.dbhost(name).await?;
     let made = async {
         run(&mut host, "begin", "begin".to_string()).await?;

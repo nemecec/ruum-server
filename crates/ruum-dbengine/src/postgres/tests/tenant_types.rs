@@ -1099,6 +1099,27 @@ async fn a_failed_masking_leaves_no_entry_point_and_a_second_try_works() {
     close(owner).await;
 }
 
+/// Entry points that do not answer the masking would put `NULL` in the place of every personal value:
+/// the copy fails instead, before it changes a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_whose_entry_points_do_not_answer_fails() {
+    let Some(engine) = engine().await else { return };
+    engine
+        .wrong_masking_transaction
+        .store(true, Ordering::SeqCst);
+    let err = probed_copy(&engine, "SELECT 1")
+        .await
+        .expect_err("a copy without pseudonyms");
+    assert!(
+        format!("{err:?}").contains("do not answer its masking"),
+        "{err:?}"
+    );
+    engine
+        .wrong_masking_transaction
+        .store(false, Ordering::SeqCst);
+    probed_copy(&engine, "SELECT 1").await.expect("a copy");
+}
+
 /// A copy that failed and cannot be dropped holds the rows of its source: it stays in the registry
 /// of the source, so the sweep of the restore points drops it later. A copy that is handed out is
 /// not there.
@@ -1158,7 +1179,12 @@ fn label_hash(catalog: &Catalog, view: &str) -> i64 {
 async fn a_string_body_function_tracks_changes_in_its_schema() {
     let Some(engine) = engine().await else { return };
     let f = Fixture::new(&engine).await;
-    f.migrate(
+    let roles = engine.resolve(f.db()).await.unwrap().meta.clone();
+    let (reader, owner) = (
+        roles.role(RoleKind::SecretRead),
+        roles.role(RoleKind::Owner),
+    );
+    f.migrate(&format!(
         "CREATE TABLE labels (caption text, other text);
          CREATE TABLE pair (a text, b text);
          CREATE TABLE kid (a text, b text);
@@ -1171,15 +1197,18 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
          CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
          CREATE VIEW hop AS SELECT caption AS c FROM labels;
          CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
+         CREATE DOMAIN gate AS int CHECK (value > 0);
+         CREATE POLICY only_one ON pair TO {reader} USING (true);
          CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS
            $$ SELECT public.label_text() || (SELECT c FROM public.hop) $$;
          CREATE VIEW label_view AS SELECT read_label() AS label;
          CREATE VIEW atomic_view AS SELECT 1 + 1 AS label;",
-    )
+    ))
     .await
     .unwrap();
     let mut before = engine.catalog(f.db()).await.unwrap();
     let plain = label_hash(&before, "atomic_view");
+    let other_role = format!("ALTER POLICY only_one ON pair TO {owner}");
     for (change, up) in [
         (
             "a function that the body calls",
@@ -1221,6 +1250,25 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
             "ALTER TABLE labels ALTER COLUMN other SET DEFAULT 'x'",
         ),
         (
+            "the check of a domain",
+            "ALTER DOMAIN gate DROP CONSTRAINT gate_check;
+             ALTER DOMAIN gate ADD CONSTRAINT gate_check CHECK (value > 5)",
+        ),
+        (
+            "a domain that takes no null",
+            "ALTER DOMAIN gate SET NOT NULL",
+        ),
+        (
+            "the check of a table",
+            "ALTER TABLE pair ADD CONSTRAINT small CHECK (length(a) < 9)",
+        ),
+        (
+            "a column that takes no null",
+            "ALTER TABLE pair ALTER COLUMN b SET NOT NULL",
+        ),
+        ("a unique index", "CREATE UNIQUE INDEX one_a ON pair (a)"),
+        ("the role of a policy, both not PUBLIC", other_role.as_str()),
+        (
             "the default of an argument",
             "CREATE FUNCTION with_default(a int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT a $$",
         ),
@@ -1235,6 +1283,48 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
         assert_eq!(label_hash(&now, "atomic_view"), plain, "{change}");
         before = now;
     }
+    // An index that refuses no row changes nothing.
+    f.migrate("CREATE INDEX plain_b ON pair (b)").await.unwrap();
+    let now = engine.catalog(f.db()).await.unwrap();
+    assert_eq!(
+        label_hash(&before, "label_view"),
+        label_hash(&now, "label_view")
+    );
+}
+
+/// The case behind the checks in the digest: a body that catches the refusal of a domain answers
+/// something else when the check changes, so the confirmation of its column ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_catches_a_check_tracks_the_check() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE DOMAIN gate AS int CHECK (value > 0);
+         CREATE FUNCTION state() RETURNS text LANGUAGE plpgsql AS $$
+           BEGIN PERFORM 1::public.gate; RETURN 'open';
+           EXCEPTION WHEN OTHERS THEN RETURN 'shut'; END $$;
+         CREATE VIEW gate_view AS SELECT state() AS label;",
+    )
+    .await
+    .unwrap();
+    let seen = async || {
+        let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+        let label = psql(&mut owner, "SELECT label FROM gate_view").await;
+        close(owner).await;
+        let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "gate_view");
+        (label.unwrap(), hash)
+    };
+    let (label, before) = seen().await;
+    assert_eq!(label, "open");
+    f.migrate(
+        "ALTER DOMAIN gate DROP CONSTRAINT gate_check;
+         ALTER DOMAIN gate ADD CONSTRAINT gate_check CHECK (value > 5)",
+    )
+    .await
+    .unwrap();
+    let (label, after) = seen().await;
+    assert_eq!(label, "shut");
+    assert_ne!(after, before);
 }
 
 /// The digest holds where a foreign table reads: its options and the options of its columns.
@@ -1356,6 +1446,10 @@ async fn the_digest_of_a_schema_is_the_same_everywhere() {
             "CREATE TYPE mood AS ENUM ('sad', 'ok');
              CREATE TABLE labels (caption text, m mood, up text GENERATED ALWAYS AS (upper(caption)) STORED);
              CREATE TABLE gaps (x text, y text);
+             CREATE DOMAIN gate AS int NOT NULL CHECK (value > 0);
+             CREATE TABLE kept (id int PRIMARY KEY, of int REFERENCES kept, g gate UNIQUE,
+               at timestamptz CHECK (at > '2026-02-01 10:00+02'::timestamptz));
+             CREATE UNIQUE INDEX ON kept (lower(id::text)) WHERE id > 0;
              {a}; {b};
              CREATE AGGREGATE joined(text) (sfunc = textcat, stype = text);
              CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);

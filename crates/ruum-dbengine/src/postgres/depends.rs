@@ -18,7 +18,7 @@
 //!   place that a view calls, clears the confirmation of the column (review-Q-2-1 F-1). A function
 //!   with a string body (plpgsql, `AS $$ ... $$`) records nothing of what it calls or reads, so a
 //!   column that reaches one gets a digest of all of `public` instead (backlog S-20): any change of
-//!   a function, a view, a cast or a column there clears it. That is more than needed, and safe.
+//!   a function, a view, a cast, a check or a column there clears it. That is more than needed, and safe.
 //! - [`root_facts`]: what the lens needs to decide whether a root reads a `secret` value
 //!   (`lens::secret_reading`): the columns and whole relations it reads, whether it reaches a
 //!   `SECURITY DEFINER` function of the tenant (also through other functions, F-4), and whether a
@@ -89,11 +89,13 @@ reach(rel, att, classid, objid, subid) as (
 /// The digest of all of `public`, for a root that reaches a function with a string body: such a body
 /// has no dependency edge for what it looks up when it runs. It holds everything that a
 /// person without the superuser can make there and that changes what a body computes. Texts and
-/// names only, in the order of their bytes: no OID, no role, no right, no statistic and no place
+/// names only, in the order of their bytes: no OID, no right, no statistic and no place
 /// that a dropped column leaves empty, so it is the same in every session, on every server, in a
-/// copy and after a dump that is read back. Constraints, keys and indexes are not in it: they refuse
-/// a row and compute nothing. What a body reads in the catalog itself (a comment, a right) is not
-/// in it either. Runs with the search path of `ruum_dbhost` ([`definitions`]).
+/// copy and after a dump that is read back. The checks of a domain, the constraints of a table and
+/// the indexes that can refuse a row are in it, because a body can catch the refusal and answer
+/// something else. The only roles in it are the ones that a policy names (a copy does not keep
+/// those policies, and its columns start unconfirmed). An index that only makes a read faster is not
+/// in it, and what a body reads in the catalog itself (a comment, a right) is not in it either. Runs with the search path of `ruum_dbhost` ([`definitions`]).
 const PUBLIC_DIGEST: &str = r#"
   select md5(string_agg(item::text, ',' order by item::text collate "C")) as def
     from (
@@ -129,7 +131,7 @@ const PUBLIC_DIGEST: &str = r#"
       select jsonb_build_array('column', c.relname, c.relkind,
                row_number() over (partition by c.oid order by a.attnum), a.attname,
                format_type(a.atttypid, a.atttypmod), a.attcollation::regcollation::text,
-               a.attgenerated, a.attidentity, to_jsonb(a.attfdwoptions),
+               a.attgenerated, a.attidentity, a.attnotnull, to_jsonb(a.attfdwoptions),
                (select pg_get_expr(ad.adbin, ad.adrelid) from pg_attrdef ad
                  where ad.adrelid = a.attrelid and ad.adnum = a.attnum))
         from pg_class c join pg_attribute a on a.attrelid = c.oid
@@ -156,13 +158,16 @@ const PUBLIC_DIGEST: &str = r#"
        where c.relnamespace = 'public'::regnamespace and r.rulename <> '_RETURN'
       union all
       select jsonb_build_array('policy', c.relname, p.polname, p.polcmd, p.polpermissive,
-               p.polroles = '{0}'::oid[], pg_get_expr(p.polqual, p.polrelid),
+               -- `PUBLIC` is the OID 0, which has no name.
+               (select jsonb_agg(coalesce(g.rolname::text, '') order by g.rolname::text collate "C")
+                  from unnest(p.polroles) o left join pg_roles g on g.oid = o),
+               pg_get_expr(p.polqual, p.polrelid),
                pg_get_expr(p.polwithcheck, p.polrelid))
         from pg_policy p join pg_class c on c.oid = p.polrelid
        where c.relnamespace = 'public'::regnamespace
       union all
       select jsonb_build_array('type', t.typname, t.typtype, format_type(t.typbasetype, t.typtypmod),
-               t.typcollation::regcollation::text, t.typdefault,
+               t.typcollation::regcollation::text, t.typdefault, t.typnotnull,
                (select jsonb_agg(e.enumlabel order by e.enumsortorder) from pg_enum e
                  where e.enumtypid = t.oid),
                (select jsonb_build_array(r.rngsubtype::regtype::text, r.rngmultitypid::regtype::text,
@@ -171,6 +176,21 @@ const PUBLIC_DIGEST: &str = r#"
                   from pg_range r where r.rngtypid = t.oid))
         from pg_type t
        where t.typnamespace = 'public'::regnamespace and t.typtype in ('d', 'e', 'r')
+      union all
+      select jsonb_build_array('domain constraint', t.typname, k.conname, k.convalidated,
+               pg_get_constraintdef(k.oid))
+        from pg_constraint k join pg_type t on t.oid = k.contypid
+       where t.typnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('table constraint', c.relname, k.conname, k.convalidated,
+               pg_get_constraintdef(k.oid))
+        from pg_constraint k join pg_class c on c.oid = k.conrelid
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('index', pg_get_indexdef(i.indexrelid))
+        from pg_index i join pg_class c on c.oid = i.indrelid
+       where c.relnamespace = 'public'::regnamespace
+         and (i.indisunique or i.indexprs is not null or i.indpred is not null)
       union all
       select jsonb_build_array('sequence', c.relname, s.seqtypid::regtype::text, s.seqstart,
                s.seqincrement, s.seqmax, s.seqmin, s.seqcycle)

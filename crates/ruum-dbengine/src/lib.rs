@@ -403,7 +403,8 @@ pub struct RestoreFailure {
 /// copies of restores): `RUUM_DATABASE_RESTORE_POINT_CAP`, else [`DEFAULT_RESTORE_POINT_CAP`].
 /// It must be the same on every replica. A restore checks for room for its copies before it
 /// starts; only the rollback of a failed restore may go one staging copy above it for its run
-/// (a rollback is never refused).
+/// (a rollback is never refused). A copy of the database (a branch) counts too while it is made, and
+/// one that failed and could not be dropped counts until the sweep of the restore points drops it.
 pub fn restore_point_cap() -> usize {
     std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
         .ok()

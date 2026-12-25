@@ -2374,6 +2374,17 @@ async fn a_migration_closes_the_schema_to_public_and_the_app_goes_on() {
         }
         close(conn).await;
     }
+    // An app that is bound to the copy gets the right too: the mark went with the owner.
+    let role = engine
+        .create_app_role(&copy.database, RoleKind::AppWrite, Uuid::now_v7())
+        .await
+        .expect("an app role of the copy");
+    let mut app = login(&engine, &creds(&engine, &role, hour).await, None)
+        .await
+        .expect("the app of the copy logs in");
+    assert_eq!(ok(&mut app, "SELECT add_note('copy') > 0").await, "t");
+    assert_eq!(refused(&mut app, "SELECT wipe()").await, "42501");
+    close(app).await;
     // The rights by name do not keep a role from its end.
     engine
         .drop_app_role(&reader.role_ref().unwrap())

@@ -333,6 +333,10 @@ pub struct PostgresEngine {
     /// Tests only: a copy that failed cannot be dropped (`setup::discard`, `copy::drop_snapshot`).
     #[cfg(test)]
     pub(crate) fail_discard: AtomicBool,
+    /// Tests only: the entry points of a masked copy are made for another transaction than the one
+    /// that masks (`copy::open_source_key`), so they answer `NULL` to it.
+    #[cfg(test)]
+    pub(crate) wrong_masking_transaction: AtomicBool,
     /// Tests only: `create_app_role` signals the first `Notify` once it holds the database's
     /// lifecycle lock and waits for the second (a create racing a purge of another process).
     #[cfg(test)]
@@ -394,6 +398,8 @@ impl PostgresEngine {
             lose_commit_answer: AtomicBool::new(false),
             #[cfg(test)]
             fail_discard: AtomicBool::new(false),
+            #[cfg(test)]
+            wrong_masking_transaction: AtomicBool::new(false),
             #[cfg(test)]
             create_pause: Default::default(),
             #[cfg(test)]

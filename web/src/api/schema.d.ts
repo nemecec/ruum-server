@@ -3676,8 +3676,9 @@ export interface paths {
          * One deployment with its stages and check result
          * @description The stages, the resolved bindings, the migrations it ran, the result of the post-deploy
          *     check (console errors, failing requests, server errors, new issues), the source (which
-         *     file or folder versions are deployed) and its address. Needs `view`; the check result and
-         *     stage messages need `edit` (they can quote log lines), else they are left out. With
+         *     file or folder versions are deployed) and its address. Needs `view`; the check result,
+         *     stage messages (they can quote log lines) and `closed_to_public` of the migrations (it
+         *     names tables and routines) need `edit`, else they are left out. With
          *     `wait`, the call holds up to that many seconds until the state changes, so a client does
          *     not poll in a loop.
          */
@@ -7099,7 +7100,7 @@ export interface components {
             name: string;
             /** @enum {string} */
             status: "pending" | "applied" | "already_applied" | "failed" | "rolled_back";
-            /** @description What the migration took from `PUBLIC` when this publish ran it, as in `DatabaseMigration`. Absent when it took nothing. */
+            /** @description What the migration took from `PUBLIC` when this publish ran it, as in `DatabaseMigration`. Absent when it took nothing, and for a caller without `edit` on the app, because it names tables and routines of the database. */
             closed_to_public?: string[];
         };
         /**

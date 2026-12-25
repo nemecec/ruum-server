@@ -305,11 +305,14 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    author took the right from `PUBLIC` in the migration that makes the routine, they do not get it. To
    take it away later, a migration drops the routine, makes it again and revokes the right. The answer
    lists what was taken (`closed_to_public`), also in the result of a publish. A right that the author gives to one app role by name stays.
+   Triggers that a trigger puts off again run at the commit, with only `pg_catalog` and `pg_temp` on
+   the search path. If such a trigger uses a name without its schema, the migration fails and rolls back.
 12. **The class of a computed column** (backlog S-20). A column of a view and a generated column
    keep their confirmed class as long as their definition is the same. If the column reaches a
    function of `public` with a string body (`plpgsql`, `AS $$ ... $$`), Postgres does not record
    what that function reads. Then any change in `public` that can change what a function computes (a
-   function, an operator, a cast, a trigger, a view, a type, a column) ends the confirmation. The
+   function, an operator, a cast, a trigger, a view, a type, a column, a constraint that a function can
+   run into, the roles of a policy) ends the confirmation. The
    same holds for every such column when the name of a table or a column stands for another one than
    before. The column is then hidden as `personal`; a `secret` column stays `secret`.
 
