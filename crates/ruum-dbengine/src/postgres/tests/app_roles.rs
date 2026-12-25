@@ -2404,7 +2404,8 @@ async fn a_grant_of_a_deferred_trigger_does_not_outlive_the_migration() {
 }
 
 /// A deferred trigger can put off the triggers of its own changes: they run at `COMMIT`, after the
-/// rights were taken away, and grant again. The engine looks once more after the commit.
+/// rights were taken away, and grant again. The engine looks once more after the commit, in a session
+/// without the settings that the migration left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() {
     let Some(engine) = engine().await else { return };
@@ -2421,7 +2422,8 @@ async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() 
                FOR EACH ROW EXECUTE FUNCTION put_off();
              CREATE CONSTRAINT TRIGGER second AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
                FOR EACH ROW EXECUTE FUNCTION open_it();
-             INSERT INTO t VALUES (1);",
+             INSERT INTO t VALUES (1);
+             DO $$ BEGIN PERFORM set_config('default_transaction_read_only', 'on', false); END $$;",
         )
         .await
         .expect("migration");
