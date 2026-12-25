@@ -904,11 +904,17 @@ again). **Migrations 0094 to 0096** (0089, 0080 and 0081 on the branches); the f
 - **DBCOPY**: making, branching and copying a database is a job that another server takes over; a running migration is not shown as failed.
 - **DB-CLASSES**: a migration leaves no right to everybody; a decided secret is stored with its column; a copy that could not be dropped stays in the list of its source.
 - **INV-ROLE**: a lowered role ends the open invitations that would give more.
-- **Integration**: migration 0094 gives up after 10 seconds without its locks; the drop of a half-made database and the mark "in use" take one lock. Kimi's review of the integrated tip: @STKIMI@
+- **Integration**: migration 0094 gives up after 10 seconds without its locks; the drop of a half-made database and the mark "in use" take one lock. Kimi's review of the integrated tip: APPROVE on the cards, CHANGES (7), then **APPROVE** twice, the last on `c759fb31`.
 
 Step 3 status after run 49 (`docs/STEP3.md` milestones): as after run 48.
 
-@STTESTS@
+| Tip | Workspace (passed / failed / ignored) | Isolation (memory = Postgres) | Permission matrix | Privacy (memory / Postgres) | Trashed | e2e |
+|---|---|---|---|---|---|---|
+| run 48 (`2db2e289`) | 3398 / 0 / 16 (1198 + 1993 + 207) | 520 passed | 2720 passed | 103 planned / 53 passed, 50 planned | 112 | browser 254 passed, 2 skipped; smoke 59 |
+| run 49 (`c759fb31`) | **3513 / 0 / 17** | 520 passed | 2720 passed | 103 planned / 53 passed, 50 planned | 112 | browser **254 passed**, 2 skipped; smoke **59** |
+
+Web 881 and 473; staging as code 2606 `ok`. Strict mutation check: all 672 mutations of the changed files and of their shards are noticed; the other 733 of the 1405 are in files that did not change and ran in the scheduled nightly run on run 48. CI is
+green on `c759fb31`.
 
 ## Checks (2026-12-24 to 2027-01-01, `main` after the integration of run 48, on the build server)
 
