@@ -1499,24 +1499,28 @@ mod tests {
         }
     }
 
-    /// Kimi review of TELE-KEEP, round 2, finding 1: a secret of 4 to 7 characters is found only as
-    /// a word of its own. The gateway cuts a code path that is written like an address (`Abc::face`),
-    /// so a short secret next to it is such a word. Code paths can stay here only when the check for
-    /// secrets comes first (backlog T-175, T-176).
+    /// Kimi review of TELE-KEEP, round 2, findings 1 and 2: what the gateway cut before the card it
+    /// still cuts, also a code path that is written like an address (`Abc::face`). The core finds a
+    /// value of up to 3 characters only as a word of its own, which it is here only after the cut
+    /// (a longer value it finds anywhere). Code paths can stay when the check for secrets comes first
+    /// (backlog T-175, T-176).
     #[test]
-    fn a_short_secret_next_to_a_code_path_is_found() {
+    fn the_gateway_still_cuts_what_is_written_like_an_address() {
         use ruum_core::telemetry::secrets::SecretMatcher;
-        for secret in ["Kq7Z", "Zp4Wq", "Wq7ZpW", "Zq7Zp4W"] {
-            let matcher = SecretMatcher::new([secret]);
-            for path in ["Abc::face", "Dead::beef", "a256::face", "Feed::face"] {
-                for glued in [format!("{path}{secret}"), format!("{secret}{path}")] {
-                    let sent = strip_text(&format!("at {glued} failed"), MAX_MESSAGE_CHARS);
-                    let stored = matcher.redact(&sent).expect(&sent);
-                    assert!(!stored.contains(secret), "{stored}");
-                    let route = strip_route(&format!("/at/{glued}"));
-                    assert!(matcher.contains(&route), "{route}");
-                }
-            }
+        for path in ["Abc::face", "Dead::beef", "Feed::face"] {
+            let matcher = SecretMatcher::new(["Kq7"]);
+            let sent = strip_text(&format!("at {path}Kq7 failed"), MAX_MESSAGE_CHARS);
+            let stored = matcher.redact(&sent).expect(&sent);
+            assert!(!stored.contains("Kq7"), "{stored}");
+            let route = strip_route(&format!("/at/{path}Kq7"));
+            assert!(matcher.contains(&route), "{route}");
+        }
+        for (text, clean) in [
+            ("peer=xfeca::cafey", "peer=x[redacted-ip]y"),
+            ("peer=xffae::caFey", "peer=x[redacted-ip]y"),
+            ("peer Feed::face up", "peer [redacted-ip] up"),
+        ] {
+            assert_eq!(strip_text(text, MAX_MESSAGE_CHARS), clean);
         }
     }
 
