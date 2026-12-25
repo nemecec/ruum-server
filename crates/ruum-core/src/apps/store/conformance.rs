@@ -8727,6 +8727,67 @@ pub(crate) mod tests {
         assert_eq!(preview.published_at, None);
     }
 
+    /// Backlog T-569: a server whose clock runs ahead does not give a release a time in the future.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_release_is_never_ahead_of_the_database(pool: sqlx::PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        let now = crate::now();
+        let hour = time::Duration::hours(1);
+        let ahead = super::super::postgres::not_ahead(&mut conn, now + hour).await;
+        assert!(ahead.unwrap() < now + time::Duration::minutes(5));
+        let behind = super::super::postgres::not_ahead(&mut conn, now - hour).await;
+        // The database keeps microseconds.
+        let lost = (now - hour) - behind.unwrap();
+        assert!(lost.abs() < time::Duration::milliseconds(1), "{lost}");
+
+        // The two ways to a release, with a database clock that is an hour behind this server.
+        sqlx::raw_sql(
+            "create schema behind; create function behind.clock_timestamp() returns timestamptz \
+             language sql as $$ select pg_catalog.clock_timestamp() - interval '1 hour' $$",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let options = pool.connect_options().as_ref().clone();
+        let options = options.options([("search_path", "behind,public,pg_catalog")]);
+        let behind = sqlx::PgPool::connect_with(options).await.unwrap();
+        let h = Pg {
+            store: PgAppStore::new(behind.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let limit = crate::now() - time::Duration::minutes(55);
+        for direct in [true, false] {
+            let n = h.app_node(a, ua).await;
+            let new = app(n, &unique("ahead"));
+            s.insert_app(&c, new).await.unwrap().unwrap();
+            let live = deployment(n, Environment::Live, DeploymentState::Live);
+            let row = if direct {
+                s.insert_deployment(&c, live).await.unwrap()
+            } else {
+                let publish = Release {
+                    kind: ReleaseKind::Publish,
+                    expected_live: None,
+                    restored_from: None,
+                    rollback_of: None,
+                    approval_id: None,
+                    migrations_applied: 0,
+                    rollback: None,
+                };
+                s.release(&c, live, publish).await.unwrap().deployment
+            };
+            assert!(row.created_at < limit, "{direct}: {}", row.created_at);
+            assert_eq!(row.published_at, Some(row.created_at));
+            // A preview has the time of its server.
+            let preview = deployment(n, Environment::Preview, DeploymentState::Ready);
+            let preview = s.insert_deployment(&c, preview).await.unwrap();
+            assert!(preview.created_at > limit);
+        }
+        behind.close().await;
+    }
+
     /// Card IMAGE-LIFE (Kimi round 4): the migration puts the releases that are there already in the
     /// order of the journal. A release in order keeps its time.
     #[sqlx::test(migrations = "../../migrations")]

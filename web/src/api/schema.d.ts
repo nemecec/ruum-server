@@ -3811,8 +3811,8 @@ export interface paths {
          *     The live version and the last 10 different versions before it stay available (card
          *     IMAGE-LIFE). A rollback to an older one that the platform gave up to make room
          *     (`AppDeployment.reclaimed_at`) is `409 conflict` with `error.details.reason`
-         *     `version_reclaimed`; when the files of a static version are missing, `version_files_gone`.
-         *     Nothing changes.
+         *     `version_reclaimed`; when the files of a static version, or of a static preview that is
+         *     published, are missing, `version_files_gone`. Nothing changes.
          */
         post: operations["publishAppDeployment"];
         delete?: never;
