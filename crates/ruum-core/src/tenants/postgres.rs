@@ -978,8 +978,9 @@ impl PgTenantStore {
         // of all that waits for an address of this person and of the invitations that they could
         // still accept (`left_at`). Under the limit lock, every grant that waits is in the tables,
         // so none is newer, also one that the previous release dated by the clock of a server that
-        // is ahead. An invitation takes no limit lock: one that commits later has the time of the
-        // database, so it is from before this time, or it is a new one.
+        // is ahead. So is every open invitation, because `createInvitation` takes the limit lock too
+        // (card INV-ROLE). The previous release takes none for it: one that commits later has the
+        // time of the database, so it is from before this time, or it is a new one.
         sqlx::query(
             "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
              updated_at) \
@@ -1761,6 +1762,9 @@ impl TenantStore for PgTenantStore {
             ));
         }
         let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first: the invitation is stored before a change of a member's role, which
+        // then covers it, or it begins after that change and is a new one (card INV-ROLE).
+        hold::lock_for_count(&mut tx, ctx.tenant).await?;
         require_role(
             role_in(&mut tx, ctx.tenant, caller).await?,
             MemberRole::Admin,

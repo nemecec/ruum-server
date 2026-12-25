@@ -3955,6 +3955,37 @@ mod email_grants {
         assert_eq!(raised.role, MemberRole::Admin);
     }
 
+    /// Card INV-ROLE: an invitation waits for a role change that is not stored yet, so it is stored
+    /// before the change, which covers it, or it is dated after it.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_an_invitation_waits_for_a_role_change(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let mut change = system(&pool).await;
+        hold::lock_for_count(&mut change, tid).await.unwrap();
+        let (tenants, c) = (a.tenants.clone(), oc.clone());
+        let invite = tokio::spawn(async move {
+            tenants
+                .invite(&c, "second@example.test".into(), MemberRole::Admin, None)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!invite.is_finished(), "the invitation waits");
+        let changed: time::OffsetDateTime = sqlx::query_scalar(
+            "update memberships set role_lowered_at = clock_timestamp() \
+             where tenant_id = $1 and user_id = $2 returning role_lowered_at",
+        )
+        .bind(tid)
+        .bind(t.member.id)
+        .fetch_one(&mut *change)
+        .await
+        .unwrap();
+        change.commit().await.unwrap();
+        let (inv, _) = invite.await.unwrap().unwrap();
+        assert!(inv.created_at > changed);
+    }
+
     /// Card INV-ROLE: the roles have the same order in the database as in Rust, and the statement
     /// that ends invitations agrees with `rules::raises_role` for every pair, also where one side
     /// or both have no content role.

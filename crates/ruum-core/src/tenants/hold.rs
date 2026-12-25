@@ -50,7 +50,7 @@
 //! # The lock order of people and rights (Postgres)
 //!
 //! Who is in a space and what they may do are in several tables, and many operations lock some of
-//! them: `removeMember`, `updateMember`, `acceptInvitation`, `addGrant`, `addAppRoleGrant`, the
+//! them: `removeMember`, `updateMember`, `createInvitation`, `acceptInvitation`, `addGrant`, `addAppRoleGrant`, the
 //! consent for an agent, the bind at a sign-in, the trash and a purge. Each takes the locks that it
 //! needs in this order (card PEOPLE):
 //!
