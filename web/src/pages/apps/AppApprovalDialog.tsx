@@ -443,6 +443,7 @@ function ApprovalBody({
       {pending && canDecide && tfItems.length > 0 && (
         <Stack gap={2}>
           <h3>{t('apps.approvals.telemetryTitle')}</h3>
+          {tfItems.some((f) => f.suggested_class) && <UntrustedNote>{t('apps.fields.untrustedMark')}</UntrustedNote>}
           {tfItems.map((f) => {
             const key = tfKey(f)
             return (

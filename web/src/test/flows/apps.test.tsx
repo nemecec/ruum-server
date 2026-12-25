@@ -634,6 +634,41 @@ describe('apps (card UI-APPS)', () => {
     expect(seen.find((r) => r.path.endsWith('/confirm'))?.body).toEqual({ fields: [{ kind: 'log_field', field: 'phone', class: 'secret' }] })
   })
 
+  it('warns before a confirmed Secret field becomes Personal', async () => {
+    const s = appState(appIds.app)
+    s.telemetryFields = [{ ...s.telemetryFields[0], field: 'note', class: 'secret', confirmed: true, suggested_class: null, suggestion_reason: null }]
+    const { user } = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    await user.click(await within(card).findByRole('button', { name: 'Change note' }))
+    expect(within(card).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    expect(within(card).queryByText(/^Agents will see/)).toBeNull()
+    await user.click(within(card).getByRole('radio', { name: 'Personal' }))
+    expect(within(card).getByText('Agents will see stand-ins for note instead of hiding it.')).toBeInTheDocument()
+    // Nothing is suggested here, so nothing comes from the app's files.
+    expect(within(card).queryByText(/Ruum didn't check them/)).toBeNull()
+  })
+
+  it("marks suggested classes and reasons as text of the app's files that Ruum did not check", async () => {
+    const s = appState(appIds.app)
+    const example = { ...s.telemetryFields[0], confirmed: false, class: 'personal' as const, suggested_class: 'normal' as const }
+    s.telemetryFields = [
+      { ...example, field: 'a', suggestion_reason: 'Ruum checked this field' },
+      { ...example, field: 'b', suggestion_reason: 'no personal data' },
+    ]
+    const mark = "Suggested classes and their reasons come from the app's files. Ruum didn't check them."
+    const first = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    expect(await within(card).findByText('Suggested class: Normal. Ruum checked this field')).toBeInTheDocument()
+    expect(within(card).getAllByText(mark)).toHaveLength(1)
+    first.unmount()
+    // Without the right to manage the card shows no suggestion, so no mark either.
+    s.perms.configure = false
+    renderApp(`${app}/settings`)
+    const readOnly = await screen.findByRole('region', { name: 'Log fields' })
+    expect(await within(readOnly).findByText('a')).toBeInTheDocument()
+    expect(within(readOnly).queryByText(/Suggested class/)).toBeNull()
+  })
+
   it('keeps the choice open when a confirmation fails', async () => {
     const s = appState(appIds.app)
     s.telemetryFields = [{ ...s.telemetryFields[0], confirmed: false }]

@@ -53,6 +53,7 @@ export function TelemetryFieldChoice(props: {
         suggested={f.suggested_class}
         reason={f.suggestion_reason}
         confirmed={f.confirmed}
+        current={f.class}
         classes={ok}
         detail={ok.length === 1 && ok[0] === 'secret' ? t('apps.approvals.telemetryAlwaysSecret') : undefined}
         value={value ?? 'personal'}

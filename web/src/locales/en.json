@@ -2032,6 +2032,7 @@
     "apps.fields.unconfirmed": "Awaiting confirmation",
     "apps.fields.kind": "{kind, select, metric_label {Metric label} span_attribute {Trace detail} other {Log field}}",
     "apps.fields.visibility": "{cls, select, normal {Normal. People and agents with log access can see the value.} personal {Personal. People and agents see a stand-in in the logs.} secret {Secret. Ruum never records the value.} other {Ruum leaves this label out of the metrics.}}",
+    "apps.fields.untrustedMark": "Suggested classes and their reasons come from the app's files. Ruum didn't check them.",
     "apps.fields.confirm": "Confirm {name}",
     "apps.fields.confirmShort": "Confirm",
     "apps.fields.change": "Change {name}",

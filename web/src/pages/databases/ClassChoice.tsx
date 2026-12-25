@@ -1,6 +1,6 @@
 // The classification review row (design-system 4.22): one column or field, its privacy class as a
 // radio group, the suggestion under it and a warning when the person chooses a class lower than
-// the suggestion (or than Personal when there is none). Used by the database request dialog (S5)
+// the suggestion (or than Personal when there is none) or than the class that applies now. Used by the database request dialog (S5)
 // and the publish approval of an app (apps/screens.md A6, design 8.5). Names and reasons come
 // from an agent's archive: they render as text only, with hidden characters shown.
 
@@ -23,6 +23,9 @@ export function ClassChoice(props: {
   reason?: string | null
   /** A person confirmed the class before: then no line says what holds until somebody chooses. */
   confirmed?: boolean
+  /** The class that applies now. A confirmation clears the suggestion, so Secret to Personal is a
+      lower class also when nothing is suggested. */
+  current?: DataClass
   /** The classes to choose from (default: all). */
   classes?: readonly DataClass[]
   value: DataClass
@@ -56,7 +59,7 @@ export function ClassChoice(props: {
         </Text>
       )}
       {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: props.subject })}</Note>}
-      {value === 'personal' && suggested === 'secret' && (
+      {value === 'personal' && (suggested === 'secret' || props.current === 'secret') && (
         <Note tone="warning">{t('database.column.warnPersonal', { column: props.subject })}</Note>
       )}
     </Fieldset>

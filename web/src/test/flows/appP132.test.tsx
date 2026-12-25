@@ -90,6 +90,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     const d = await dialog('Publish request from Claude Code')
     const row = await within(d).findByRole('group', { name: 'api_token' })
     expect(within(row).getByText('Suggested class: Secret. a credential')).toBeInTheDocument()
+    expect(within(d).getAllByText("Suggested classes and their reasons come from the app's files. Ruum didn't check them.")).toHaveLength(1)
     expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
     await user.click(within(row).getByRole('radio', { name: 'Personal' }))
     expect(within(row).getByText('Agents will see stand-ins for api_token instead of hiding it.')).toBeInTheDocument()

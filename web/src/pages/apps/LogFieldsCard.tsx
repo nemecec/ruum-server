@@ -5,7 +5,7 @@
 import { useRef, useState } from 'react'
 import { usePagedApi } from '../../api/usePagedApi'
 import { t } from '../../i18n'
-import { Badge, Button, Card, Code, ErrorNote, List, ListEmpty, ListRow, Loaded, LoadMore, Note, Row, shownName, Stack, Text, useToast } from '../../ui'
+import { Badge, Button, Card, Code, ErrorNote, List, ListEmpty, ListRow, Loaded, LoadMore, Note, Row, shownName, Stack, Text, UntrustedNote, useToast } from '../../ui'
 import { confirmTelemetryFields, listTelemetryFields, type App, type TelemetryField } from './api'
 import { confirmable, firstChoice, TelemetryFieldChoice } from './TelemetryFieldChoice'
 
@@ -21,6 +21,9 @@ export function LogFieldsCard({ app }: { app: App }) {
             <>
               {items.length > 0 && <Text tone="muted">{t('apps.fields.help')}</Text>}
               {!canManage && items.some((f) => !f.confirmed && confirmable(f).length > 0) && <Note>{t('apps.approvals.telemetryNeedsManage')}</Note>}
+              {canManage && items.some((f) => f.suggested_class && confirmable(f).length > 0) && (
+                <UntrustedNote>{t('apps.fields.untrustedMark')}</UntrustedNote>
+              )}
               <List aria-labelledby="log-fields-title">
                 {items.length === 0 && <ListEmpty>{t('apps.fields.empty')}</ListEmpty>}
                 {items.map((field) => (

@@ -823,7 +823,9 @@ per table (h3 with the table name), and per column one row:
 - a radio group (`fieldset`, legend = "Privacy of *table.column*"): Normal, Personal, Secret, as
   a segmented control of three buttons-as-radios, 36 px high (44 px on touch);
 - under it, the suggestion: "Suggested class: *Personal*. *looks like an email address*". It names
-  no author, because the API does not say who suggested it (backlog T-558). None when there is no
+  no author, because the API does not say who suggested it (backlog T-558). For log fields one
+  quiet mark over the list says that suggested classes and reasons come from the app's files and
+  that Ruum didn't check them (decision 0005 B-3). None when there is no
   suggestion (then Personal is preselected and the line says "No suggestion. Personal until you
   choose.");
 - for people who can manage, the quiet link "Show 3 example values", which runs a read-only
@@ -832,7 +834,8 @@ per table (h3 with the table name), and per column one row:
 Preselected: the suggestion; else Personal. Choosing a class **lower** than the suggestion (or
 than Personal when there is none) shows a warning note under the row: "Agents will see the real
 values of *phone*." (to Normal) or "Agents will see stand-ins for *token* instead of hiding it."
-(Secret to Personal). Choosing higher shows nothing. A column that was reset by a rename shows
+(Secret to Personal). For a field that already has a class, the class of now counts too: a
+confirmation clears the suggestion. Choosing higher shows nothing. A column that was reset by a rename shows
 "Renamed from *mail* on 6 Nov. Choose again."
 
 The submit button counts: "Confirm *4* columns" or, in a request, "Approve and confirm *4*

@@ -10139,6 +10139,11 @@
       "tone": "neutral",
       "maxLength": 269
     },
+    "apps.fields.untrustedMark": {
+      "description": "Quiet caption above the log fields in app settings and in the publish approval dialog, when a field has a suggested privacy class. The class and its reason come from a file in the app (telemetry-privacy.yaml), so they are untrusted. Name no author.",
+      "tone": "calm",
+      "maxLength": 125
+    },
     "apps.fields.confirm": {
       "description": "App settings, Log fields: screen reader name of the button Confirm. {name} is the field name.",
       "tone": "neutral",
