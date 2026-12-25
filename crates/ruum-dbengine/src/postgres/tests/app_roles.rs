@@ -2403,16 +2403,8 @@ async fn a_grant_of_a_deferred_trigger_does_not_outlive_the_migration() {
     assert_eq!(out.closed_to_public, ["table public.t"]);
 }
 
-/// A deferred trigger can put off the triggers of its own changes: they run at `COMMIT`, after the
-/// rights were taken away, and grant again. The engine looks once more after the commit, in a session
-/// without the settings that the migration left.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() {
-    let Some(engine) = engine().await else { return };
-    let f = Fixture::new(&engine).await;
-    let out = f
-        .migrate(
-            "CREATE TABLE t (id int); CREATE TABLE u (id int);
+/// A migration whose deferred trigger puts off another one, which grants on `t` to `PUBLIC`.
+const PUT_OFF: &str = "CREATE TABLE t (id int); CREATE TABLE u (id int);
              CREATE FUNCTION put_off() RETURNS trigger LANGUAGE plpgsql AS
                $$ BEGIN EXECUTE 'set constraints all deferred'; INSERT INTO public.u VALUES (1);
                   RETURN NULL; END $$;
@@ -2423,20 +2415,94 @@ async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() 
              CREATE CONSTRAINT TRIGGER second AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
                FOR EACH ROW EXECUTE FUNCTION open_it();
              INSERT INTO t VALUES (1);
-             DO $$ BEGIN PERFORM set_config('default_transaction_read_only', 'on', false); END $$;",
-        )
-        .await
-        .expect("migration");
+             DO $$ BEGIN PERFORM set_config('default_transaction_read_only', 'on', false); END $$;";
+
+async fn public_reads_t(engine: &PostgresEngine, f: &Fixture<'_>) -> bool {
+    let mut owner = session(engine, f.db(), RoleKind::Owner).await;
+    let count = ok(
+        &mut owner,
+        "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
+          WHERE c.oid = 'public.t'::regclass AND a.grantee = 0",
+    )
+    .await;
+    close(owner).await;
+    count != "0"
+}
+
+/// A deferred trigger can put off the triggers of its own changes: they run at `COMMIT`, after the
+/// rights were taken away, and grant again. The engine looks once more after the commit, in a session
+/// without the settings that the migration left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let out = f.migrate(PUT_OFF).await.expect("migration");
     assert_eq!(out.closed_to_public, ["table public.t"]);
+    assert!(!public_reads_t(&engine, &f).await);
+    // The session ends after the commit and before its answer: nobody knows, and it is closed too.
+    let f = Fixture::new(&engine).await;
+    engine.lose_commit_answer.store(true, SeqCst);
+    f.migrate(PUT_OFF).await.expect_err("no answer");
+    engine.lose_commit_answer.store(false, SeqCst);
+    assert!(!public_reads_t(&engine, &f).await);
+}
+
+/// A role with a grant option can pass its right on to `PUBLIC`. A `REVOKE` by the owner takes only
+/// what the owner gave, so the grant option goes too. The role keeps its right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_takes_what_another_role_gave_to_public() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let app = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let credentials = creds(&engine, &app, Duration::from_secs(300)).await;
+    let write = credentials.role_name.clone();
+    f.migrate(
+        "CREATE TABLE t (id int, v text);
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;",
+    )
+    .await
+    .expect("migration");
     let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    ok(
+        &mut owner,
+        &format!(
+            "GRANT SELECT ON t TO {write} WITH GRANT OPTION;
+             GRANT UPDATE (v) ON t TO {write} WITH GRANT OPTION;
+             GRANT EXECUTE ON FUNCTION f() TO {write} WITH GRANT OPTION"
+        ),
+    )
+    .await;
+    let mut writer = login(&engine, &credentials, None).await.expect("login");
+    ok(
+        &mut writer,
+        "GRANT SELECT ON public.t TO PUBLIC; GRANT UPDATE (v) ON public.t TO PUBLIC;
+         GRANT EXECUTE ON FUNCTION public.f() TO PUBLIC",
+    )
+    .await;
+    close(writer).await;
+    let left = "SELECT (SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
+                         WHERE c.oid = 'public.t'::regclass AND a.grantee = 0)
+                     + (SELECT count(*) FROM pg_attribute t, aclexplode(t.attacl) a
+                         WHERE t.attrelid = 'public.t'::regclass AND a.grantee = 0)
+                     + (SELECT count(*) FROM pg_proc p, aclexplode(p.proacl) a
+                         WHERE p.oid = 'public.f()'::regprocedure AND a.grantee = 0)";
+    assert_eq!(ok(&mut owner, left).await, "3");
+    let out = f.migrate("SELECT 1").await.expect("the next migration");
+    assert_eq!(
+        out.closed_to_public,
+        ["routine public.f()", "table public.t"]
+    );
+    assert_eq!(ok(&mut owner, left).await, "0");
     assert_eq!(
         ok(
             &mut owner,
-            "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
-              WHERE c.oid = 'public.t'::regclass AND a.grantee = 0"
+            &format!(
+                "SELECT has_table_privilege('{write}', 'public.t', 'select')
+                    AND has_function_privilege('{write}', 'public.f()', 'execute')"
+            )
         )
         .await,
-        "0"
+        "t"
     );
     close(owner).await;
 }

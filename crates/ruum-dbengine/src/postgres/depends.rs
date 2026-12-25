@@ -92,7 +92,8 @@ reach(rel, att, classid, objid, subid) as (
 /// names only, in the order of their bytes: no OID, no role, no right, no statistic and no place
 /// that a dropped column leaves empty, so it is the same in every session, on every server, in a
 /// copy and after a dump that is read back. Constraints, keys and indexes are not in it: they refuse
-/// a row and compute nothing. Runs with the search path of `ruum_dbhost` ([`definitions`]).
+/// a row and compute nothing. What a body reads in the catalog itself (a comment, a right) is not
+/// in it either. Runs with the search path of `ruum_dbhost` ([`definitions`]).
 const PUBLIC_DIGEST: &str = r#"
   select md5(string_agg(item::text, ',' order by item::text collate "C")) as def
     from (
@@ -179,6 +180,10 @@ const PUBLIC_DIGEST: &str = r#"
       select jsonb_build_array('collation', l.collname, l.collprovider, l.collisdeterministic,
                l.collcollate, l.collctype, l.colllocale, l.collicurules)
         from pg_collation l where l.collnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('conversion', n.conname, pg_encoding_to_char(n.conforencoding),
+               pg_encoding_to_char(n.contoencoding), n.conproc::text, n.condefault)
+        from pg_conversion n where n.connamespace = 'public'::regnamespace
       union all
       select jsonb_build_array('text search', g.cfgname, (select r.prsname from pg_ts_parser r where r.oid = g.cfgparser), m.maptokentype,
                m.mapseqno, m.mapdict::regdictionary::text)

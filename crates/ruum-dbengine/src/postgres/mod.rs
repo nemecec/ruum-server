@@ -327,6 +327,9 @@ pub struct PostgresEngine {
     /// Tests only: the look after the commit of a migration fails (`session::close_after_commit`).
     #[cfg(test)]
     pub(crate) fail_close_again: AtomicBool,
+    /// Tests only: the session ends after the commit of a migration, before the answer.
+    #[cfg(test)]
+    pub(crate) lose_commit_answer: AtomicBool,
     /// Tests only: a copy that failed cannot be dropped (`setup::discard`, `copy::drop_snapshot`).
     #[cfg(test)]
     pub(crate) fail_discard: AtomicBool,
@@ -387,6 +390,8 @@ impl PostgresEngine {
             fail_app_names: AtomicBool::new(false),
             #[cfg(test)]
             fail_close_again: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_commit_answer: AtomicBool::new(false),
             #[cfg(test)]
             fail_discard: AtomicBool::new(false),
             #[cfg(test)]

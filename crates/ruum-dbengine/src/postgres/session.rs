@@ -701,27 +701,40 @@ async fn close_to_public(
     let kinds = app_roles::ROUTINE_KINDS.map(|k| state.meta.role(k).to_string());
     let callers: Vec<String> = apps.iter().chain(&kinds).cloned().collect();
     let rows = sqlx::query(
-        "with me as (select oid from pg_roles where rolname = current_user)
-         select format('%s %s', case c.relkind when 'S' then 'sequence' when 'v' then 'view'
-                                  when 'm' then 'materialized view' else 'table' end,
-                       c.oid::regclass) as what,
-                format('revoke all privileges on %s %s from public',
-                       case c.relkind when 'S' then 'sequence' else 'table' end, c.oid::regclass) as sql
-           from pg_class c
-          where c.relnamespace = 'public'::regnamespace and c.relowner = (select oid from me)
-            and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
-            and (exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0)
-              or exists (select 1 from pg_attribute t, aclexplode(t.attacl) a
-                          where t.attrelid = c.oid and a.grantee = 0))
-         union all
-         select format('routine %s', p.oid::regprocedure),
-                format('grant execute on routine %1$s to ruum_dbhost; revoke execute on routine %1$s from public',
-                       p.oid::regprocedure)
-           from pg_proc p
-          where p.pronamespace = 'public'::regnamespace and p.proowner = (select oid from me)
-            and p.prosecdef
-            and exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-                         where a.grantee = 0)",
+        "with me as (select oid from pg_roles where rolname = current_user),
+              objects as (
+                select format('%s %s', case c.relkind when 'S' then 'sequence' when 'v' then 'view'
+                                         when 'm' then 'materialized view' else 'table' end,
+                              c.oid::regclass) as what,
+                       format('%s %s', case c.relkind when 'S' then 'sequence' else 'table' end,
+                              c.oid::regclass) as target,
+                       a.grantor, a.grantee, a.is_grantable, false as routine
+                  from pg_class c,
+                       lateral (select * from aclexplode(c.relacl)
+                                union all
+                                select x.* from pg_attribute t, aclexplode(t.attacl) x
+                                 where t.attrelid = c.oid) a
+                 where c.relnamespace = 'public'::regnamespace and c.relowner = (select oid from me)
+                   and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+                union all
+                select format('routine %s', p.oid::regprocedure),
+                       format('routine %s', p.oid::regprocedure),
+                       a.grantor, a.grantee, a.is_grantable, true
+                  from pg_proc p,
+                       aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                 where p.pronamespace = 'public'::regnamespace and p.proowner = (select oid from me)
+                   and p.prosecdef)
+         select what,
+                -- A right that another role passed on: its grant option goes, and with CASCADE all
+                -- that came of it. The role keeps the right itself.
+                coalesce(string_agg(distinct format(
+                    'revoke grant option for all privileges on %s from %I cascade; ', target, r.rolname),
+                    '') filter (where is_grantable and grantee <> (select oid from me)), '')
+                || case when routine then format('grant execute on %s to ruum_dbhost; ', target) else '' end
+                || format('revoke all privileges on %s from public', target) as sql
+           from objects left join pg_roles r on r.oid = grantee
+          group by what, target, routine
+         having bool_or(grantee = 0)",
     )
     .persistent(false)
     .fetch_all(&mut *conn)
@@ -928,7 +941,13 @@ async fn run_up(
     } else {
         "commit"
     };
-    match sqlx::raw_sql(end).execute(lease.conn()).await {
+    let ended = sqlx::raw_sql(end).execute(lease.conn()).await;
+    #[cfg(test)]
+    let ended = match engine.lose_commit_answer.load(Ordering::SeqCst) {
+        true => ended.and(Err(sqlx::Error::PoolClosed)),
+        false => ended,
+    };
+    match ended {
         Ok(_) => {
             lease.conn().set_max_message_len(None);
             lease.release(engine).await;

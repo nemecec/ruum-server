@@ -1211,6 +1211,10 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
             "the function of a range",
             "DROP TYPE span; CREATE TYPE span AS RANGE (subtype = float8, subtype_diff = diff)",
         ),
+        (
+            "a conversion",
+            "CREATE CONVERSION conv FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8",
+        ),
         ("a child of a table", "ALTER TABLE kid INHERIT pair"),
         (
             "the default of a column",
