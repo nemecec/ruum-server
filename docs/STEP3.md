@@ -3894,6 +3894,21 @@ Choices of run 47 (PUBLISH-2, MAIL-1, GATEWAY-LOAD, WEBTEXT; provisional, `docs/
 Milestones after run 47: unchanged from run 46. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
 not built.
 
+Choices of run 48 (APPROVER, SIGN-IN, PEOPLE, IMAGE-LIFE, A2W, REVIEW-46; provisional, `docs/digests/2027-01-01-run48.md`):
+
+- **Migrations 0089 and 0090** (PEOPLE: an index, built `CONCURRENTLY`; the times of recent removals) and **0091 and 0092** (IMAGE-LIFE: nullable columns, two tables, two triggers; the order of older
+  releases) and **0093** (A2W: a column with a constant default). The release before (run 47) works with all of them.
+- **APPROVER**: an approval names and binds the interfaces and the secrets that a publish changes (P-276). `BOUND_VERSION` is 3, so approvals from before the release are stale.
+- **SIGN-IN**: a sign-in has 20 minutes, at the platform and at the gateway, and one that fails ends on a page (P-277). The request of an agent to connect still lives 10 minutes (T-556).
+- **PEOPLE**: a removal also ends the grants and the invitations that wait for the person's verified address (P-278).
+- **IMAGE-LIFE**: see "Old versions make room" (P-280). Its three switches are off.
+- **A2W**: see `docs/STEP2.md` (P-281). An agent's destructive statement or schema change answers `202` and waits for a person.
+- **REVIEW-46**: a refusal that the client repairs (a missing or damaged chunk, a file that changed during a copy) gives its idempotency key up; every other answer keeps it.
+- **The integration**: a yes to an agent's request stores the hash of what was approved and the end of the request in one statement, after it has checked that the version was not given up.
+
+Milestones after run 48: unchanged from run 47. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
+not built.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 

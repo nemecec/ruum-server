@@ -298,6 +298,8 @@ alternative, but thousands of realms are hard to run; its newer "organizations" 
   action (4.2.1).
 - A web session ends 30 days after its last use, and 90 days after the sign-in at the latest
   (provisional); then the person signs in again. The browser's cookies follow the server's end.
+- A sign-in has 20 minutes from its start to its end (provisional). One that fails ends on a page that
+  says what happened and starts it again with one click.
 - **Enterprise SSO per tenant**: the tenant admin adds their IdP (Entra ID, Okta, Google Workspace,
   any SAML/OIDC), verifies their email domain by a DNS record, and can require SSO for that domain.
   SCIM keeps users and groups in sync and removes leavers.
@@ -528,7 +530,7 @@ provider contract instead. The same Wasm module runs:
 - in the desktop, mobile and web clients, which is the only place where diffs of **vault** files
   (section 5.5) can run, because only the client has the keys.
 
-Results are cached by `(plugin version, hash of a, hash of b)`. Diffs are computed when someone
+Results are cached per workspace by `(plugin version, hash of a, hash of b)`. Diffs are computed when someone
 asks, not for every new version. Exceptions are small text files and the version summaries.
 
 ### 5.5 End-to-end encrypted vaults
