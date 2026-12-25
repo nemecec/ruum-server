@@ -873,7 +873,7 @@ pub(crate) async fn create_database(
     new: &NewDatabase,
     key: &PseudonymKey,
 ) -> Result<CreatedDatabase, EngineError> {
-    let name = neutral_name("d_");
+    let name = super::name_for(new);
     let roles = new_roles();
     let made = async {
         create_closed_database(engine, &name, None, true).await?;

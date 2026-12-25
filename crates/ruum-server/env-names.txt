@@ -106,6 +106,9 @@ RUUM_PG_DUMP optional
 # Restore points (card D-4): live snapshots per database (default 64, ruum-dbengine lib.rs).
 # Set the same value on every replica.
 RUUM_DATABASE_RESTORE_POINT_CAP optional
+# Engine databases that nobody knows (card DBCOPY): `report` (the default) or `drop`. See the
+# runbook database.restore before `drop`.
+RUUM_DATABASE_ORPHANS optional
 # Database bindings of apps (card B-1d): the address in the credentials, a tenant's share of the
 # app connection budget, the sslmode of the URLs and the wait for a preview's masked branch.
 RUUM_DATA_APP_HOST optional

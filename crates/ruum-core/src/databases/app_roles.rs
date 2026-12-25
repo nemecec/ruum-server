@@ -1322,6 +1322,7 @@ mod tests {
                     node_id: node.0,
                     engine_version: "17".into(),
                     extensions: Vec::new(),
+                    engine_name: None,
                 },
                 &ruum_dbengine::conformance::test_key().0,
             )

@@ -70,6 +70,39 @@ pub trait DatabaseEngine: Send + Sync {
     /// Drops the database and its roles, its app roles too. Its restore points go with it.
     async fn drop_database(&self, db: &DatabaseRef) -> Result<(), EngineError>;
 
+    /// The reference of a database that does not exist yet, with a fresh neutral name for
+    /// [`NewDatabase::engine_name`]. Nothing is made.
+    fn new_database_ref(&self, tenant_id: uuid::Uuid, node_id: uuid::Uuid) -> DatabaseRef;
+
+    /// Drops the database of exactly this cluster and name, which a caller named and did not
+    /// finish (card DBCOPY): also a copy that still holds the tenant and node of its source, and
+    /// one that is closed. True when it is gone (also when it never was there), false when it is
+    /// marked as in use ([`DatabaseEngine::mark_in_use`]) and stays.
+    ///
+    /// `with_roles`: its roles go too when the database holds the tenant and node of `db`. Only
+    /// for a node whose databases are all the caller's: an unfinished restore in place has the
+    /// roles of the live database.
+    async fn drop_unfinished(
+        &self,
+        db: &DatabaseRef,
+        with_roles: bool,
+    ) -> Result<bool, EngineError>;
+
+    /// Marks a database as handed out to its node: [`DatabaseEngine::drop_unfinished`] never
+    /// drops it. The platform's rows say the same; this mark still says it after the platform's
+    /// database went back to an earlier time.
+    async fn mark_in_use(&self, db: &DatabaseRef) -> Result<(), EngineError>;
+
+    /// Which of these databases exist and have no mark of [`DatabaseEngine::mark_in_use`].
+    async fn unmarked(&self, names: &[String]) -> Result<Vec<String>, EngineError>;
+
+    /// The open databases of the engine whose names are not in `known`. Snapshots of restore
+    /// points are not databases and are left out.
+    async fn unknown_databases(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<UnknownDatabase>, EngineError>;
+
     /// The schema of the database, without the Ruum objects.
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError>;
 

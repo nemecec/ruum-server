@@ -998,6 +998,43 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - The clock of the data cluster ends the password. The clocks of the servers may differ from it and
   from each other by up to 45 minutes (an hour is left at 23 hours).
 
+**Making and copying a database (card DBCOPY; the numbers are provisional).** Each new database, branch
+or copy has one row in `database_copy_jobs` (migration 0094) until it is made. So a server that stops in
+the middle leaves `ready` or `failed`, never `provisioning` for ever.
+
+- **One server works at a time.** It holds the job with a lease of 60 seconds by the clock of the platform
+  database and renews it every 20 seconds. The rows of the new database are written only under the lease.
+  Every server asks for jobs without a holder every 15 seconds (one query on a partial index).
+- **Three tries.** The second waits 30 seconds, the third 2 minutes. Then the node is `failed`, and its text
+  says to make, branch or copy the database again. When the clean-up after them does not end (the engine
+  does not answer), the node is `failed` after 13 tries in all, and the job goes on every 30 minutes until
+  the half copy is gone and the source is open.
+- **A branch whose job was not written** (the platform database did not answer) is sent again two times, then
+  it is `failed` at once.
+- **What is dropped.** The name of an engine database is written into the job before the engine makes it, and
+  each try has a new name. A later try, the end of the job and a purge drop these names only. A database that
+  was handed out gets a mark in the engine and is never dropped as a half-made one. The hourly look sets a
+  mark that is missing on each database that a `databases` row names (of an earlier release, or of a server
+  that stopped before it set the mark).
+- **The source.** A copy that was cut off can leave its source closed for connections. The next try opens it
+  again, while it holds the source's migration lock and only when no restore of the source is open. The commit asks
+  for that lock after it copied the list of applied migrations, so the list matches the schema of the copy.
+- **The trash.** A database that goes to the trash while it is made ends `suspended`.
+- **The release before** makes databases without a job. This release waits for them: a copy or a branch
+  without a job and without a database fails after 24 hours. When both make one, the row that is written first
+  wins. A database of the release before whose version was never reported gets its lens from the newest
+  manifest before it is `ready`. After a rollback the release before does not see the jobs: a copy on the way
+  stays `provisioning`, as after each restart of that release, until this release runs again and ends it.
+- **A purge waits for the job.** While the job runs, the `purged` hook answers `503` and is sent again: only
+  the job knows the name of a database that a server makes right now. The holder, or the next one, sees
+  that the node was purged, drops the database and ends the job. A row that the release before wrote after
+  the hook ended goes too.
+- **Unknown engine databases** (no row and no running job names them) are counted and named in the log every
+  hour. They are dropped only with `RUUM_DATABASE_ORPHANS=drop`; see the runbook `database.restore`.
+- **Migrations.** Each run first writes a `failed` row with an open outcome (D2-5). `listDatabaseMigrations`
+  leaves it out while the run goes on (while the database's migration lock is busy). When the server stopped, the row stays and a person checks the
+  database.
+
 **Open connections keep an app awake (card LR-2; the numbers are provisional).** The core touches an
 instance when it routes a request to it, and an app sleeps 15 minutes after its last touch. An app that
 lives on one WebSocket or one long answer gets no further request. So each gateway replica notes when

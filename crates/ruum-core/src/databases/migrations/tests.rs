@@ -2722,3 +2722,119 @@ async fn an_agents_migration_never_moves_a_secret_on_postgres() {
     }
     pg_drop(&w, &[node]).await;
 }
+
+/// D2-5: direct `applyDatabaseMigration` writes an open-outcome intent row before running `up`
+/// and resolves it once the outcome is known (clean apply or clean SQL failure); an unresolved
+/// intent row stays visible in `listDatabaseMigrations` and blocks a subsequent publish batch.
+#[tokio::test]
+async fn direct_migration_resolves_intent_on_known_outcome() {
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let node = database(&w, "DirectIntent", sqlite()).await;
+    let db = &w.s.databases;
+
+    // Clean apply: only the single `applied` row remains (the pre-run intent was resolved).
+    let applied = ran(db
+        .apply_migration(
+            &a,
+            node,
+            req("0001_init", "create table items (id integer primary key)"),
+            "",
+        )
+        .await
+        .unwrap());
+    assert_eq!(applied.value.status, MigrationStatus::Applied);
+    let rows = db
+        .list_migrations(&a, node, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, MigrationStatus::Applied);
+
+    // Clean SQL failure: only the sanitized `failed` row remains (no leftover `outcome_unknown`).
+    let err = db
+        .apply_migration(
+            &a,
+            node,
+            req("0002_bad", "insert into nonexistent (id) values (1)"),
+            "",
+        )
+        .await;
+    assert_eq!(code(err).0, 422);
+    let rows = db
+        .list_migrations(&a, node, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| {
+        !r.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN))
+    }));
+}
+
+/// D2-5: the intent row is stored as `failed` while its run goes on. No reader sees that: the
+/// list leaves it out while the run holds the database's lock, and shows it when no run goes on
+/// (the server stopped, and the outcome is open).
+#[tokio::test]
+async fn a_run_that_goes_on_is_not_listed_as_failed() {
+    let w = world().await;
+    let a = ctx(w.team.id, w.alice);
+    let node = database(&w, "GoingOn", sqlite()).await;
+    let db = &w.s.databases;
+    let done = ran(db
+        .apply_migration(&a, node, req("0001_t", "create table t (id integer)"), "")
+        .await
+        .unwrap());
+    let store = db.deps().store.clone();
+    let lock = store
+        .lock_migrations(w.team.id, node, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let intent = MigrationRow {
+        id: Uuid::now_v7(),
+        tenant_id: w.team.id,
+        node_id: node,
+        name: "0002_u".into(),
+        checksum: checksum("create table u (id integer)"),
+        up_sql: "create table u (id integer)".into(),
+        data_classes: json!({}),
+        status: MigrationStatus::Failed,
+        error: Some(RUN_STARTED.into()),
+        restore_point_id: None,
+        actor: a.actor,
+        // The clock of the server that runs it is behind: the row is not the newest one.
+        at: crate::now() - time::Duration::minutes(5),
+    };
+    store
+        .record_migration(
+            &a,
+            MigrationRecord {
+                row: intent.clone(),
+                event: None,
+                take: None,
+            },
+            &*db.deps().approvals,
+        )
+        .await
+        .unwrap();
+    let listed = async || -> Vec<Uuid> {
+        db.list_migrations(&a, node, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    };
+    assert_eq!(listed().await, [done.value.id]);
+    lock.release().await;
+    // The lock broke while the run goes on: the status still says so.
+    let marked = db.mark_updating(w.team.id, node, REASON_MIGRATION).await;
+    assert!(marked.is_some());
+    assert_eq!(listed().await, [done.value.id]);
+    db.unmark(w.team.id, node, marked).await;
+    assert_eq!(listed().await, [done.value.id, intent.id]);
+}

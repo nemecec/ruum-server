@@ -103,8 +103,13 @@ pub async fn enqueue(conn: &mut PgConnection, d: &NewDelivery) -> Result<bool> {
 /// provider deletes its rows when it takes the hook; then this deletes the `typed_nodes` row,
 /// the manifest versions and the node, in the transaction that records the delivery. When a
 /// row of the provider still refers to the node, nothing is deleted (a savepoint), a warning
-/// is logged, and the tombstone stays hidden.
-async fn finish_purge(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -> Result<()> {
+/// is logged, and the tombstone stays hidden: false. A caller that nobody calls again for this
+/// node must not commit then.
+pub(crate) async fn finish_purge(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<bool> {
     let tombstone: bool = sqlx::query_scalar(
         "select exists (select 1 from nodes where tenant_id = $1 and id = $2 \
          and kind = 'typed' and trashed_at is not null)",
@@ -114,7 +119,7 @@ async fn finish_purge(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -
     .fetch_one(&mut *conn)
     .await?;
     if !tombstone {
-        return Ok(());
+        return Ok(true);
     }
     sqlx::query("savepoint ruum_finish_purge")
         .execute(&mut *conn)
@@ -156,9 +161,10 @@ async fn finish_purge(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -
                 sqlstate = ?code,
                 "the purged typed node keeps its tombstone: a row still refers to it"
             );
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The store on Postgres.

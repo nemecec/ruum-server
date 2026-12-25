@@ -1043,6 +1043,7 @@ impl DatabaseService {
                 node_id: job.target.0,
                 engine_version: row.engine_version.clone(),
                 extensions: row.extensions.clone(),
+                engine_name: None,
             };
             let made = engine
                 .restore_into_new(&db, mark, &new, key)
@@ -1082,6 +1083,9 @@ impl DatabaseService {
                     .await
                     .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
                 return Err(InstallFailure::changed(e));
+            }
+            if let Err(e) = engine.mark_in_use(&made.database).await {
+                tracing::warn!(tenant = %ctx.tenant, node = %job.target, error = %e, "a restored database has no mark; the hourly look sets it");
             }
             made.database
         };

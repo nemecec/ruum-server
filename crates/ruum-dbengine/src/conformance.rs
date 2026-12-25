@@ -67,6 +67,7 @@ pub fn new_database(tenant_id: Uuid) -> NewDatabase {
         node_id: Uuid::now_v7(),
         engine_version: "17".to_string(),
         extensions: Vec::new(),
+        engine_name: None,
     }
 }
 
@@ -217,6 +218,7 @@ fn holds_id(text: &str, id: Uuid) -> bool {
 pub async fn run_all(engine: &dyn DatabaseEngine) {
     create(engine).await;
     drop_database(engine).await;
+    unfinished(engine).await;
     isolation(engine).await;
     catalog(engine).await;
     view_definitions(engine).await;
@@ -300,6 +302,72 @@ pub async fn drop_database(engine: &dyn DatabaseEngine) {
     ));
     assert!(matches!(
         engine.drop_database(f.db()).await,
+        Err(EngineError::NotFound)
+    ));
+}
+
+/// A database that its caller named and never finished goes by its exact name, and nothing else
+/// goes with it (card DBCOPY): not the source of a copy, not a database that was handed out.
+pub async fn unfinished(engine: &dyn DatabaseEngine) {
+    let f = Fixture::new(engine).await;
+    f.seed_users().await;
+    let names = f.user_names(f.db()).await;
+    let (key, _) = test_key();
+    let node = Uuid::now_v7();
+    let tenant = f.db().tenant_id;
+    let named = engine.new_database_ref(tenant, node);
+    let fresh = engine.new_database_ref(tenant, node);
+    assert_ne!(named.engine_name, fresh.engine_name);
+    assert_eq!(named.cluster, f.db().cluster);
+    // Nothing is made by the name alone.
+    assert!(matches!(
+        engine.catalog(&named).await,
+        Err(EngineError::NotFound)
+    ));
+    assert!(engine.drop_unfinished(&named, true).await.unwrap());
+    let new = NewDatabase {
+        engine_name: Some(named.engine_name.clone()),
+        node_id: node,
+        ..new_database(tenant)
+    };
+    let copy = engine
+        .copy_database(f.db(), &f.key, &new, &CopyData::Full, &key)
+        .await
+        .unwrap();
+    assert_eq!(copy.database, named);
+    // Handed out: it stays.
+    engine.mark_in_use(&named).await.unwrap();
+    assert!(!engine.drop_unfinished(&named, true).await.unwrap());
+    assert_eq!(f.user_names(&named).await, names);
+    // The mark is on one database: a copy of it has none.
+    let second = engine.new_database_ref(tenant, Uuid::now_v7());
+    let new = NewDatabase {
+        engine_name: Some(second.engine_name.clone()),
+        node_id: second.node_id,
+        ..new_database(tenant)
+    };
+    engine
+        .copy_database(&named, &key, &new, &CopyData::Full, &key)
+        .await
+        .unwrap();
+    assert!(engine.drop_unfinished(&second, true).await.unwrap());
+    assert!(matches!(
+        engine.catalog(&second).await,
+        Err(EngineError::NotFound)
+    ));
+    assert!(engine.drop_unfinished(&second, true).await.unwrap());
+    assert_eq!(f.user_names(f.db()).await, names);
+    // A restore in place keeps the mark.
+    let point = engine.create_restore_point(&named).await.unwrap();
+    engine.restore_in_place(&named, &point, &key).await.unwrap();
+    assert!(!engine.drop_unfinished(&named, true).await.unwrap());
+    // Another cluster's reference finds nothing.
+    let elsewhere = DatabaseRef {
+        cluster: "elsewhere".into(),
+        ..f.db().clone()
+    };
+    assert!(matches!(
+        engine.drop_unfinished(&elsewhere, true).await,
         Err(EngineError::NotFound)
     ));
 }

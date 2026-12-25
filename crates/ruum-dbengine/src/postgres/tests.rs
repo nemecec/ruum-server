@@ -71,6 +71,7 @@ macro_rules! conformance_cases {
 conformance_cases!(
     create,
     drop_database,
+    unfinished,
     isolation,
     catalog,
     view_definitions,
@@ -503,4 +504,140 @@ async fn a_database_closed_by_an_interrupted_restore_is_opened_again() {
         .unwrap();
     assert_eq!(f.user_names(f.db()).await, before);
     engine.drop_database(f.db()).await.unwrap();
+}
+
+/// A process that stops half way through a copy leaves a database that still holds the ident and
+/// the roles of its SOURCE, open or closed: the drop by name takes it, and the source with its
+/// roles stays (card DBCOPY). The list of unknown databases shows it, and no snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_half_made_copy_goes_by_its_name_and_the_source_stays() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.seed_users().await;
+    let names = f.user_names(f.db()).await;
+    engine.create_restore_point(f.db()).await.unwrap();
+    for open in [true, false] {
+        let half = engine.new_database_ref(f.db().tenant_id, Uuid::now_v7());
+        {
+            let state = engine.resolve(f.db()).await.unwrap();
+            let guard = copy::drain(&engine, &state).await.unwrap();
+            setup::create_closed_database(
+                &engine,
+                &half.engine_name,
+                Some(&f.db().engine_name),
+                open,
+            )
+            .await
+            .unwrap();
+            copy::resume(&engine, &state.name).await.unwrap();
+            drop(guard);
+        }
+        // Every other name of the shared test cluster is known.
+        let known: Vec<String> = {
+            let mut admin = engine.admin().await.unwrap();
+            sqlx::query_scalar(
+                "select datname::text from pg_catalog.pg_database where datname <> $1",
+            )
+            .persistent(false)
+            .bind(&half.engine_name)
+            .fetch_all(&mut *admin)
+            .await
+            .unwrap()
+        };
+        let unknown = engine.unknown_databases(&known).await.unwrap();
+        if open {
+            assert_eq!(unknown.len(), 1);
+            assert_eq!(unknown[0].database.engine_name, half.engine_name);
+            assert_eq!(unknown[0].database.node_id, f.db().node_id);
+            assert!(!unknown[0].in_use);
+        } else {
+            assert!(unknown.is_empty());
+        }
+        assert!(engine.drop_unfinished(&half, true).await.unwrap());
+        assert!(matches!(
+            engine.dbhost(&half.engine_name).await,
+            Err(EngineError::NotFound)
+        ));
+        assert_eq!(f.user_names(f.db()).await, names);
+    }
+}
+
+/// `unmarked` names the databases that exist and have no mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_and_handed_out_databases_differ_by_the_mark() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let name = f.db().engine_name.clone();
+    let names = [name.clone(), "d_00000000000000ff".to_string()];
+    assert_eq!(engine.unmarked(&names).await.unwrap(), [name]);
+    engine.mark_in_use(f.db()).await.unwrap();
+    assert!(engine.unmarked(&names).await.unwrap().is_empty());
+    assert!(!engine.drop_unfinished(f.db(), true).await.unwrap());
+    engine.drop_database(f.db()).await.unwrap();
+}
+
+/// A drop that stopped after the database was gone leaves marked roles: the next one ends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_drop_that_was_cut_off_leaves_no_roles() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let db = f.db().clone();
+    let state = engine.resolve(&db).await.unwrap();
+    let roles = state.meta.roles.clone();
+    super::app_roles::mark_for_drop(&engine, &db.engine_name, state.meta.tenant_id, &[], &roles)
+        .await
+        .unwrap();
+    drop(state);
+    engine.forget(&db.engine_name);
+    let count = async || -> i64 {
+        let mut admin = engine.admin().await.unwrap();
+        sqlx::query_scalar(
+            "select count(*) from pg_catalog.pg_roles r \
+             where pg_catalog.shobj_description(r.oid, 'pg_authid') like '%' || $1 || '%'",
+        )
+        .persistent(false)
+        .bind(&db.engine_name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    };
+    unfinished::drop_by_name(&engine, &db.engine_name)
+        .await
+        .unwrap();
+    assert!(count().await > 0);
+    assert!(engine.drop_unfinished(&db, true).await.unwrap());
+    assert_eq!(count().await, 0);
+}
+
+/// The drop of a copy that was handed over ends its roles too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handed_over_copy_goes_with_its_roles() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let to = engine.new_database_ref(f.db().tenant_id, Uuid::now_v7());
+    let (key, _) = conformance::test_key();
+    let new = NewDatabase {
+        engine_name: Some(to.engine_name.clone()),
+        node_id: to.node_id,
+        ..conformance::new_database(to.tenant_id)
+    };
+    let made = engine
+        .copy_database(f.db(), &f.key, &new, &CopyData::Full, &key)
+        .await
+        .unwrap();
+    // As a server that did not make it.
+    engine.forget(&to.engine_name);
+    assert!(engine.drop_unfinished(&to, true).await.unwrap());
+    let mut admin = engine.admin().await.unwrap();
+    for role in &made.roles {
+        let left: bool = sqlx::query_scalar(
+            "select exists(select 1 from pg_catalog.pg_roles where rolname = $1)",
+        )
+        .persistent(false)
+        .bind(&role.role_name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap();
+        assert!(!left, "{} stays", role.role_name);
+    }
 }

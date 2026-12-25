@@ -15,9 +15,28 @@ macro_rules! conformance_cases {
     };
 }
 
+/// The list of the databases that nobody knows (card DBCOPY).
+#[tokio::test]
+async fn unknown_databases_are_those_without_a_known_name() {
+    let engine = MemoryEngine::new();
+    let a = Fixture::new(&engine).await;
+    let b = Fixture::new(&engine).await;
+    engine.mark_in_use(b.db()).await.unwrap();
+    let unknown = engine
+        .unknown_databases(&[a.db().engine_name.clone()])
+        .await
+        .unwrap();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(&unknown[0].database, b.db());
+    assert!(unknown[0].in_use);
+    let known = [a.db().engine_name.clone(), b.db().engine_name.clone()];
+    assert!(engine.unknown_databases(&known).await.unwrap().is_empty());
+}
+
 conformance_cases!(
     create,
     drop_database,
+    unfinished,
     isolation,
     catalog,
     view_definitions,

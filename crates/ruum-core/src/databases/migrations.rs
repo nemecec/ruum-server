@@ -204,11 +204,16 @@ pub fn without_lens_pending(error: Option<&str>) -> Option<Option<String>> {
 /// The reason of the restore point before a migration (`restore_point_reason` of 0004).
 pub const RESTORE_POINT_REASON: &str = "before_migration";
 /// The start of the stored `error` of a failed run whose outcome is open (the engine's answer
-/// leaves open whether `up` committed, [`EngineTouch::Maybe`]), and of the intent row that a
-/// publish writes before each run. A publish refuses to run a name while such a `failed` row of
+/// leaves open whether `up` committed, [`EngineTouch::Maybe`]), and of the intent row that is
+/// written before each run ([`RUN_STARTED`]). A publish refuses to run a name while such a `failed` row of
 /// it remains (`409`, hint `migration_outcome_unknown`): a person checks the database first
 /// (Kimi W-3a-m re-checks 1 and 2).
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+/// The stored `error` of the intent row: a run that goes on now, or one that a server never
+/// finished. [`DatabaseService::list_migrations`] tells them apart.
+pub const RUN_STARTED: &str = "outcome_unknown: the run started";
+/// How long the list of migrations tries the lock to learn whether a run goes on.
+const LIST_LOCK_WAIT: Duration = Duration::from_millis(300);
 /// The `reason` of the `updating` status while a migration runs.
 pub const REASON_MIGRATION: &str = "migration";
 /// The `reason` of the `updating` status while the lens waits for a rebuild.
@@ -912,6 +917,13 @@ struct Ran {
 
 impl DatabaseService {
     /// `listDatabaseMigrations`: `view`; newest first.
+    ///
+    /// While a run goes on, its intent row is stored as `failed` with an open outcome, so that a
+    /// server that stops leaves a trace (D2-5). Nobody may read `failed` of a run that goes on: a
+    /// run holds the migration lock of the database, so while that lock is busy every intent row is
+    /// left out (the clocks of the servers differ, so it need not be the newest row). The status
+    /// of the database says `updating` meanwhile; a run whose lock broke goes on without it, so
+    /// that status counts too.
     pub async fn list_migrations(
         &self,
         ctx: &Context,
@@ -922,7 +934,30 @@ impl DatabaseService {
         let d = self.deps();
         self.database_node(ctx, id).await?;
         authz::require(&*d.authz, &*d.nodes, ctx, id, Role::View).await?;
-        let rows = d.store.list_migrations(ctx.tenant, id, &page).await?;
+        let mut rows = d.store.list_migrations(ctx.tenant, id, &page).await?;
+        let intent = |r: &MigrationRow| r.error.as_deref() == Some(RUN_STARTED);
+        if rows.items.iter().any(intent) {
+            let goes_on = match d
+                .store
+                .lock_migrations(ctx.tenant, id, LIST_LOCK_WAIT)
+                .await
+            {
+                // No run goes on. Its row is final now, also when it ended since the read.
+                Ok(lock) => {
+                    let again = d.store.list_migrations(ctx.tenant, id, &page).await;
+                    lock.release().await;
+                    rows = again?;
+                    let typed = self.typed_row(ctx.tenant, id).await?;
+                    typed.state == ProviderState::Updating
+                        && typed.reason.as_deref() == Some(REASON_MIGRATION)
+                }
+                Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => true,
+                Err(e) => return Err(e),
+            };
+            if goes_on {
+                rows.items.retain(|r| !intent(r));
+            }
+        }
         Ok(Page {
             items: rows
                 .items
@@ -1641,8 +1676,8 @@ impl DatabaseService {
     /// One D-2 run under a held migration lock. `trace` tells a caller whose run failed
     /// whether the engine may have changed the database, and which rows it wrote.
     ///
-    /// A publish's run (`!manage_status`) first writes an intent row: `failed`, error
-    /// [`OUTCOME_UNKNOWN`] (if that write fails, nothing runs). Once the outcome is known (the
+    /// Every run but a dry run first writes an intent row: `failed`, error [`RUN_STARTED`] (if
+    /// that write fails, nothing runs; D2-5). Once the outcome is known (the
     /// run's row is written and the engine applied `up`, or rolled it back for sure) the intent
     /// is deleted; otherwise it stays, and a publish refuses the name until a restore that undid
     /// it marks it `rolled_back` (Kimi W-3a-m re-check 2).
@@ -1727,7 +1762,11 @@ impl DatabaseService {
             self.wait_serving(tenant, node).await?;
             self.mark_updating(tenant, node, REASON_MIGRATION).await
         };
-        if !manage_status && !run.dry_run {
+        // D2-5 / W-3a-m: record a durable open-outcome intent row before the engine runs `up`,
+        // for both publish runs and direct `applyDatabaseMigration` runs. Resolved once the
+        // outcome is known (committed row written, or rolled back for sure); stays as a fence if
+        // the server stops or the store write fails after `up` committed.
+        if !run.dry_run {
             let intent = MigrationRow {
                 id: Uuid::now_v7(),
                 tenant_id: tenant,
@@ -1737,13 +1776,14 @@ impl DatabaseService {
                 up_sql: run.up.clone(),
                 data_classes: serde_json::to_value(&run.data_classes).unwrap_or_else(|_| json!({})),
                 status: MigrationStatus::Failed,
-                error: Some(format!("{OUTCOME_UNKNOWN}: the run started")),
+                error: Some(RUN_STARTED.into()),
                 restore_point_id: pre_restore_point,
                 actor: ctx.actor,
                 at,
             };
             let id = intent.id;
-            d.store
+            if let Err(e) = d
+                .store
                 .record_migration(
                     ctx,
                     MigrationRecord {
@@ -1753,7 +1793,13 @@ impl DatabaseService {
                     },
                     &*d.approvals,
                 )
-                .await?;
+                .await
+            {
+                if manage_status {
+                    self.unmark(tenant, node, marked).await;
+                }
+                return Err(e);
+            }
             trace.intent = Some(id);
         }
         let take = run.approval.as_ref().map(|u| (u.id, u.take.clone()));

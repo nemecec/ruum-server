@@ -43,6 +43,21 @@ pub struct NewDatabase {
     pub engine_version: String,
     /// The extensions of the manifest (Postgres only; created in the schema `extensions`).
     pub extensions: Vec<String>,
+    /// The name that the caller took from [`crate::DatabaseEngine::new_database_ref`] and wrote
+    /// down before this call, so that a caller that stops half way can find what the engine made
+    /// (card DBCOPY). A name serves one call only. `None`: the engine takes a fresh one.
+    pub engine_name: Option<String>,
+}
+
+/// An engine database that the caller does not know
+/// ([`crate::DatabaseEngine::unknown_databases`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownDatabase {
+    /// The database, with the tenant and the node that it holds. A copy that stopped before its
+    /// hand-over still holds those of its source.
+    pub database: DatabaseRef,
+    /// [`crate::DatabaseEngine::mark_in_use`] marked it.
+    pub in_use: bool,
 }
 
 /// One role the engine made for a database (a row of `database_roles`).

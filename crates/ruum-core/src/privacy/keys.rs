@@ -1349,6 +1349,7 @@ mod tests {
                         node_id: node.0,
                         engine_version: "3".into(),
                         extensions: Vec::new(),
+                        engine_name: None,
                     },
                     &handle,
                 )

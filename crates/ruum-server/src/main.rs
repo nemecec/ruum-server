@@ -281,6 +281,9 @@ async fn main() -> anyhow::Result<()> {
     // A wrong object storage setting stops a serving process here, not at the first upload
     // (card S3-EP).
     wiring::check_object_storage().await?;
+    let orphans = ruum_core::databases::provider::Orphans::setting(
+        std::env::var("RUUM_DATABASE_ORPHANS").ok().as_deref(),
+    )?;
     // The delivery worker and the reconciler of typed nodes (card D-1).
     wiring::start_typed_node_tasks(&services);
     wiring::start_job_records_task(&services);
@@ -298,6 +301,12 @@ async fn main() -> anyhow::Result<()> {
     // The lens rebuild after a migration whose catalog sync failed (card D-2).
     tokio::spawn(ruum_core::databases::migrations::run_lens_sweeper(
         services.databases.clone(),
+    ));
+    // Database creates, branches and copies that no server works on any more, and the engine
+    // databases that nobody knows (card DBCOPY).
+    tokio::spawn(ruum_core::databases::provider::run_copy_sweeper(
+        services.databases.clone(),
+        orphans,
     ));
     // Template setups without a runner (a restart) end as failed (card L-2).
     tokio::spawn(ruum_core::templates::setup::run_sweeper(

@@ -43,30 +43,70 @@
 //!   `database_roles` rows with the others. A copy or a branch gets no app role: the engine copy
 //!   makes none and keeps no grant of one, and the copy's rows are the seven roles of step 2.
 //!
+//! Making a database (all three ways) is a durable job (card DBCOPY, [`super::copy_jobs`]): one
+//! server holds its lease and works, the others answer `provisioning`. When that server stops,
+//! [`run_copy_sweeper`] of any server takes the job over: it drops what the job made so far (by
+//! the names that the job wrote down first, nothing else), and tries again, at most
+//! [`MAX_COPY_ATTEMPTS`] times. A server of the release before this card makes databases without a
+//! job: its row in `databases` ends a job of the same node, and while it works, the node stays
+//! `provisioning` for [`NO_JOB_GRACE`].
+//!
 //! Status texts are fixed texts of this file: never an engine message, never a value
 //! (decision 0004-8).
 
+use super::copy_jobs::{
+    ClaimOutcome, CopyFinish, CopyJob, CopyJobKind, CopyJobState, CopyMade, CopyStop,
+    FinishOutcome, NewCopyJob,
+};
 use super::manifest::{self, EngineSpec};
 use super::{DatabaseRow, DatabaseStore, Engines, NODE_TYPE, PROVIDER_ID};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId, VersionId};
 use crate::paging::PageRequest;
 use crate::privacy::keys::TenantKeys;
-use crate::providers::store::{TypedNodeStore, error_text};
+use crate::providers::store::{TypedNodeRow, TypedNodeStore, error_text};
 use crate::providers::*;
 use async_trait::async_trait;
 use ruum_dbengine::{
-    Catalog, ColumnRef, CopyData, DataClass, DatabaseEngine, EngineError, EngineKind, MaskAs,
-    MaskPlan, NewDatabase, PlannedColumn, RelationKind,
+    Catalog, ColumnRef, CopyData, DataClass, DatabaseEngine, DatabaseRef, EngineError, EngineKind,
+    MaskAs, MaskPlan, NewDatabase, PlannedColumn, RelationKind,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// How long one server holds the lease of a provisioning or copy job (database clock).
+pub const COPY_LEASE: Duration = Duration::from_secs(60);
+/// How often a running provisioning or copy job renews its lease.
+pub const COPY_RENEW_EVERY: Duration = Duration::from_secs(20);
+/// How often the server looks for jobs that nobody holds.
+pub const COPY_SWEEP_EVERY: Duration = Duration::from_secs(15);
+/// The most tries that a job makes before it ends `failed`.
+pub const MAX_COPY_ATTEMPTS: i32 = 3;
+/// The wait before the second and the third try.
+const COPY_WAITS: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(120)];
+/// A job that cannot clean up behind itself (the engine does not answer, or the source is still
+/// closed) waits this long and tries the clean-up again before it ends, up to
+/// [`MAX_CLEANUP_ATTEMPTS`] claims in all.
+const CLEANUP_WAIT: Duration = Duration::from_secs(120);
+pub const MAX_CLEANUP_ATTEMPTS: i32 = MAX_COPY_ATTEMPTS + 10;
+/// From [`MAX_CLEANUP_ATTEMPTS`] on the person sees `failed`, and the job goes on only to clean up:
+/// it alone knows the names of the half-made databases. It waits this long between the tries.
+const LATE_CLEANUP_WAIT: Duration = Duration::from_secs(30 * 60);
+/// The waits before a branch's create is sent again when the platform's database did not answer.
+const BRANCH_START_WAITS: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
+/// The jobs that one server takes over at the same time.
+const MAX_RECOVERIES: usize = 4;
+/// How long a branch or a copy without a job stays `provisioning`: a server of the release before
+/// card DBCOPY, which writes no job, may be making it.
+pub const NO_JOB_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The `reason` of a database that could not be made.
 pub const REASON_PROVISIONING_FAILED: &str = "provisioning_failed";
 /// The text of a database that could not be made. No engine text (decision 0004-8).
 pub const MESSAGE_PROVISIONING_FAILED: &str =
-    "The database could not be made. Try again later, or ask for help.";
+    "The database could not be made. Make the database again, or ask for help.";
 
 /// The `reason` of a copy that could not be made.
 pub const REASON_COPY_FAILED: &str = "copy_failed";
@@ -93,6 +133,9 @@ pub struct ProviderDeps {
     /// copy takes each column's class as the lens does, the stricter of the store and the
     /// manifest (backlog 2026-11-09 S-18).
     pub columns: Arc<dyn super::classes::ColumnStore>,
+    /// The largest source database size a branch may copy (rechecked under the source's
+    /// migration lock right before copying, DB-4).
+    pub max_branch_source_bytes: i64,
 }
 
 /// The `reason` of a branch that could not be made.
@@ -100,6 +143,53 @@ pub const REASON_BRANCH_FAILED: &str = "branch_failed";
 /// The text of a branch that could not be made. No engine text (decision 0004-8).
 pub const MESSAGE_BRANCH_FAILED: &str =
     "The branch could not be made. Make the branch again, or ask for help.";
+
+/// The text of a branch whose source is too large now (DB-4).
+pub const MESSAGE_BRANCH_TOO_LARGE: &str = "The branch could not be made: the database is too \
+     large for a branch. Make the database smaller, or copy it instead.";
+
+/// Test-only crash points for verifying that a server killed at any step of a copy leaves
+/// `ready`, `suspended` or `failed`, never stuck in `provisioning`, and never leaves an
+/// abandoned engine copy behind (card DB-COPY).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKillPoint {
+    /// Killed right after claiming the job, before the engine is asked for anything.
+    BeforeEngine,
+    /// Killed right after the name of the engine database was written, before it is made.
+    AfterNameBeforeEngine,
+    /// Killed right after the engine made the database, before `finish_copy_job`.
+    AfterEngineBeforeFinish,
+    /// Killed right after `finish_copy_job` committed, before the engine's mark.
+    AfterFinishBeforeMark,
+    /// Killed after the mark, before `report_status`.
+    AfterFinishBeforeReport,
+    /// Killed right after `stop_copy_job` marked the job `failed`, before `report_status`.
+    AfterFailBeforeReport,
+}
+
+/// Where a test stops a server at a [`CopyKillPoint`]: for good, or until the test lets it go on.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CopyPause {
+    kill: bool,
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl CopyPause {
+    /// Waits until the server stands at the point.
+    pub(crate) async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.reached.notified())
+            .await
+            .expect("the server reaches the point");
+    }
+
+    pub(crate) fn go_on(&self) {
+        self.go.notify_one();
+    }
+}
 
 /// The provider.
 pub struct DatabaseProvider {
@@ -110,6 +200,10 @@ struct Inner {
     deps: ProviderDeps,
     /// The nodes that this process knows: the last status, and the key of a made database.
     live: Mutex<HashMap<(TenantId, NodeId), Live>>,
+    lease: Duration,
+    recoveries: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    kill_at: Mutex<Option<(CopyKillPoint, Arc<CopyPause>)>>,
 }
 
 struct Live {
@@ -118,14 +212,410 @@ struct Live {
     key: Option<ruum_dbengine::PseudonymKey>,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What one try of a job did.
+pub(super) enum MadeOutcome {
+    Committed {
+        key: ruum_dbengine::PseudonymKey,
+        /// The manifest version that the database was made from.
+        version: VersionId,
+        message: Option<String>,
+    },
+    /// This server does not hold the job any more, and nothing of this try is committed.
+    LeaseLost,
+    /// The test's crash: nothing is cleaned up.
+    #[cfg(test)]
+    Killed,
+}
+
+/// One try of a job by the server that holds it.
+pub(super) struct Attempt<'a> {
+    pub(super) deps: &'a ProviderDeps,
+    pub(super) job: &'a CopyJob,
+    pub(super) claim_token: Uuid,
+    lease: Duration,
+    /// The engine database of this try, once its name is written.
+    made: std::sync::OnceLock<DatabaseRef>,
+    #[cfg(test)]
+    kill_at: &'a Mutex<Option<(CopyKillPoint, Arc<CopyPause>)>>,
+}
+
+impl Attempt<'_> {
+    /// Extends the lease. False: another server may hold the job now, or it ended.
+    pub(super) async fn renew(&self) -> Result<bool> {
+        self.deps
+            .store
+            .renew_copy_lease(
+                self.job.tenant_id,
+                self.job.node_id,
+                self.claim_token,
+                self.lease,
+            )
+            .await
+    }
+
+    /// Writes down the name of the engine database that this try makes now. `None`: the lease is
+    /// lost, and nothing may be made.
+    pub(super) async fn name(&self, engine: &dyn DatabaseEngine) -> Result<Option<DatabaseRef>> {
+        if !self.renew().await? {
+            return Ok(None);
+        }
+        let (tenant, node) = (self.job.tenant_id, self.job.node_id);
+        let db = engine.new_database_ref(tenant.0, node.0);
+        let held = self
+            .deps
+            .store
+            .add_copy_engine_name(tenant, node, self.claim_token, &db.cluster, &db.engine_name)
+            .await?;
+        if !held {
+            return Ok(None);
+        }
+        let _ = self.made.set(db.clone());
+        Ok(Some(db))
+    }
+
+    /// Asked right before the commit: this server still has the lease (and extends it), and the
+    /// node was not purged. False or an error: nothing is committed. The commit itself asks for
+    /// the lock of the source ([`CopyFinish`]).
+    pub(super) async fn may_commit(&self) -> Result<bool> {
+        let (tenant, node) = (self.job.tenant_id, self.job.node_id);
+        if self.deps.store.is_node_purged(tenant, node).await? {
+            return Err(node_not_found(node));
+        }
+        self.renew().await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn killed(&self, point: CopyKillPoint) -> bool {
+        take_kill(self.kill_at, point).await
+    }
+}
+
+#[cfg(test)]
+async fn take_kill(
+    kill_at: &Mutex<Option<(CopyKillPoint, Arc<CopyPause>)>>,
+    point: CopyKillPoint,
+) -> bool {
+    let pause = {
+        let mut g = kill_at.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|(p, _)| *p != point) {
+            return false;
+        }
+        g.take().map(|(_, pause)| pause)
+    };
+    let Some(pause) = pause else { return false };
+    pause.reached.notify_one();
+    if !pause.kill {
+        pause.go.notified().await;
+    }
+    pause.kill
+}
+
+/// Opens the source of a copy again when a server stopped while it was closed for the copy
+/// (DB-5). `lock` is the source's migration lock, which every copy, branch, migration and restore
+/// in place of the source holds while it works: so while it is held, none of them runs. A restore that is
+/// not finished keeps the database closed for a reason, and its own recovery opens it.
+pub(super) async fn reopen_source(
+    deps: &ProviderDeps,
+    src: &DatabaseRow,
+    lock: &mut super::migrations::MigrationLock,
+) -> Result<()> {
+    if deps.store.restoring(src.tenant_id, src.node_id).await? {
+        return Err(Error::Api(super::query::not_ready_error()));
+    }
+    let engine = deps
+        .engines
+        .get(src.engine)
+        .ok_or_else(|| super::engine_not_available(src.engine))?;
+    // Its connection can break at any time: then another server may work on the source.
+    if !lock.held().await {
+        return Err(source_lock_lost());
+    }
+    match engine
+        .reopen_after_interrupted_restore(&src.database_ref())
+        .await
+    {
+        Ok(()) | Err(EngineError::NotFound) => Ok(()),
+        Err(e) => Err(engine_error(e)),
+    }
+}
+
+pub(super) fn source_lock_lost() -> Error {
+    Error::Internal("the migration lock of the source was lost".into())
+}
+
+fn reason_for_kind(kind: CopyJobKind) -> &'static str {
+    match kind {
+        CopyJobKind::Empty => REASON_PROVISIONING_FAILED,
+        CopyJobKind::Branch => REASON_BRANCH_FAILED,
+        CopyJobKind::Copy => REASON_COPY_FAILED,
+    }
+}
+
+fn message_for_kind(kind: CopyJobKind) -> &'static str {
+    match kind {
+        CopyJobKind::Empty => MESSAGE_PROVISIONING_FAILED,
+        CopyJobKind::Branch => MESSAGE_BRANCH_FAILED,
+        CopyJobKind::Copy => MESSAGE_COPY_FAILED,
+    }
+}
+
+/// The text of a job that ended with `e`.
+fn message_for(kind: CopyJobKind, e: &Error) -> &'static str {
+    match (kind, e.to_api().code) {
+        (CopyJobKind::Branch, crate::error::ErrorCode::DatabaseTooLarge) => {
+            MESSAGE_BRANCH_TOO_LARGE
+        }
+        _ => message_for_kind(kind),
+    }
+}
+
+/// The node of a job has its database already.
+fn made_elsewhere() -> Error {
+    conflict("the database is made already")
+}
+
+/// Permanent `4xx` errors (other than `408` and `429`) fail the job immediately instead of
+/// retrying.
+fn is_permanent_copy_error(e: &Error) -> bool {
+    let s = e.http_status();
+    (400..500).contains(&s) && s != 408 && s != 429
+}
+
 impl DatabaseProvider {
     pub fn new(deps: ProviderDeps) -> Self {
         Self {
             inner: Arc::new(Inner {
                 deps,
                 live: Mutex::new(HashMap::new()),
+                lease: COPY_LEASE,
+                recoveries: Arc::new(tokio::sync::Semaphore::new(MAX_RECOVERIES)),
+                #[cfg(test)]
+                kill_at: Mutex::new(None),
             }),
         }
+    }
+
+    /// A provider whose leases are shorter (tests).
+    #[cfg(test)]
+    pub(crate) fn with_lease(deps: ProviderDeps, lease: Duration) -> Self {
+        let mut p = Self::new(deps);
+        if let Some(inner) = Arc::get_mut(&mut p.inner) {
+            inner.lease = lease;
+        }
+        p
+    }
+
+    /// The next run of a job stops at `point` as if the server was killed (tests).
+    #[cfg(test)]
+    pub(crate) fn kill_next_copy_at(&self, point: CopyKillPoint) -> Arc<CopyPause> {
+        self.stop_at(point, true)
+    }
+
+    /// The next run of a job stops at `point` until the test lets it go on (tests).
+    #[cfg(test)]
+    pub(crate) fn pause_next_copy_at(&self, point: CopyKillPoint) -> Arc<CopyPause> {
+        self.stop_at(point, false)
+    }
+
+    #[cfg(test)]
+    fn stop_at(&self, point: CopyKillPoint, kill: bool) -> Arc<CopyPause> {
+        let pause = Arc::new(CopyPause {
+            kill,
+            ..CopyPause::default()
+        });
+        *self.inner.kill_at.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((point, pause.clone()));
+        pause
+    }
+
+    /// Takes over the jobs that no server holds (P-18, DB-5), each in a task of its own, at most
+    /// [`MAX_RECOVERIES`] at a time: a long copy never stops the next look.
+    pub async fn take_over_copy_jobs(&self) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+        let free = self.inner.recoveries.available_permits();
+        if free == 0 {
+            return Ok(Vec::new());
+        }
+        let store = &self.inner.deps.store;
+        let mut tasks = Vec::new();
+        for (tenant, node) in store.expired_copy_jobs(free).await? {
+            let Ok(permit) = self.inner.recoveries.clone().try_acquire_owned() else {
+                break;
+            };
+            if let ClaimOutcome::Claimed { job, claim_token } = store
+                .claim_expired_copy_job(tenant, node, self.inner.lease)
+                .await?
+            {
+                let inner = self.inner.clone();
+                tasks.push(tokio::spawn(async move {
+                    inner.execute_job(job, claim_token).await;
+                    drop(permit);
+                }));
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// Marks each database that a row names and that has no mark: one of an earlier release, or
+    /// one whose server stopped before it set the mark. So the mark is there when the platform's
+    /// database goes back to a time without the row.
+    async fn mark_known(&self, engine: &dyn DatabaseEngine) -> Result<()> {
+        let store = &self.inner.deps.store;
+        let mut refs: HashMap<String, DatabaseRef> = store
+            .database_refs()
+            .await?
+            .into_iter()
+            .map(|db| (db.engine_name.clone(), db))
+            .collect();
+        let names: Vec<String> = refs.keys().cloned().collect();
+        for name in engine.unmarked(&names).await.map_err(engine_error)? {
+            let Some(db) = refs.remove(&name) else {
+                continue;
+            };
+            let (tenant, node) = (TenantId(db.tenant_id), NodeId(db.node_id));
+            // A restore in place changes the database under its name, and marks it at its end.
+            if store.restoring(tenant, node).await? {
+                continue;
+            }
+            match engine.mark_in_use(&db).await {
+                Ok(()) | Err(EngineError::NotFound) => {}
+                Err(e) => tracing::warn!(
+                    %tenant,
+                    %node,
+                    error = %error_text(&engine_error(e)),
+                    "a database has no mark; the next look tries again"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the job of a new branch, and says its status. The same create goes again when the
+    /// platform's database did not answer. A branch that still has no job then is `failed`: this
+    /// server knows that nobody makes it. `None`: whether there is a job is not known, so the
+    /// row stays `provisioning` ([`NO_JOB_GRACE`]).
+    pub(super) async fn start_branch(
+        &self,
+        delivery: DeliveryId,
+        req: CreateTypedNodeRequest,
+    ) -> Option<ProviderStatus> {
+        let (tenant, node) = (req.tenant_id, req.node_id);
+        let mut waits = BRANCH_START_WAITS.iter();
+        loop {
+            let e = match self.create_typed_node(delivery, req.clone()).await {
+                Ok(reply) => return Some(reply.into_inner()),
+                Err(e) => e,
+            };
+            tracing::warn!(
+                %tenant,
+                %node,
+                error = %error_text(&e),
+                "createTypedNode of a branch failed"
+            );
+            match waits.next() {
+                Some(wait) if !is_permanent_copy_error(&e) => tokio::time::sleep(*wait).await,
+                _ => break,
+            }
+        }
+        let started = async {
+            let store = &self.inner.deps.store;
+            Ok::<_, Error>(
+                store.get_copy_job(tenant, node).await?.is_some()
+                    || store.get(tenant, node).await?.is_some(),
+            )
+        }
+        .await;
+        match started {
+            Ok(false) => {}
+            // The answer was lost, or is not known: the job or the reconciler reports.
+            Ok(true) => return None,
+            Err(e) => {
+                tracing::warn!(%tenant, %node, error = %error_text(&e), "the job of a branch cannot be read");
+                return None;
+            }
+        }
+        let generation = self.inner.next_generation(tenant, node).await.ok()?;
+        let kind = CopyJobKind::Branch;
+        let failed = failed_status(node, generation, kind, message_for_kind(kind));
+        self.inner.set(tenant, &failed);
+        Some(failed)
+    }
+
+    /// Looks for engine databases that no row and no running job of this platform names, and
+    /// drops the ones that `sweep` is sure about when the owner turned that on ([`Orphans`]).
+    pub(super) async fn sweep_orphan_databases(
+        &self,
+        sweep: &mut OrphanSweep,
+        tenants: &dyn crate::tenants::TenantStore,
+    ) -> Result<OrphanRound> {
+        let deps = &self.inner.deps;
+        let mut round = OrphanRound::default();
+        let mut found = HashMap::new();
+        for engine in self.inner.all_engines() {
+            if let Err(e) = self.mark_known(&*engine).await {
+                tracing::warn!(error = %error_text(&e), "the databases without a mark were not read");
+            }
+            let known = deps.store.known_engine_names().await?;
+            let unknown = engine
+                .unknown_databases(&known)
+                .await
+                .map_err(engine_error)?;
+            if unknown.is_empty() {
+                continue;
+            }
+            // Again: one that was made between the two reads has its name by now.
+            let known = deps.store.known_engine_names().await?;
+            for u in unknown {
+                let db = u.database;
+                if known.contains(&db.engine_name) {
+                    continue;
+                }
+                let first = *sweep
+                    .seen
+                    .get(&db.engine_name)
+                    .unwrap_or(&tokio::time::Instant::now());
+                found.insert(db.engine_name.clone(), first);
+                round.found.push(db.clone());
+                let old =
+                    sweep.seen.contains_key(&db.engine_name) && first.elapsed() >= sweep.min_age;
+                if sweep.mode != Orphans::Drop || u.in_use || !old {
+                    continue;
+                }
+                let (tenant, node) = (TenantId(db.tenant_id), NodeId(db.node_id));
+                // Another platform on the same cluster has tenants of its own.
+                if tenants.find(tenant).await.is_err() {
+                    continue;
+                }
+                // A copy, a restore or another server can write the row of a node at any time,
+                // but nobody makes a database for a node that is gone.
+                if deps.typed.get(tenant, node).await?.is_some() {
+                    continue;
+                }
+                match engine.drop_unfinished(&db, false).await {
+                    Ok(true) => {
+                        found.remove(&db.engine_name);
+                        round.dropped.push(db);
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(
+                        %tenant,
+                        %node,
+                        engine_name = %db.engine_name,
+                        error = %error_text(&engine_error(e)),
+                        "could not drop an unknown engine database"
+                    ),
+                }
+            }
+        }
+        sweep.seen = found;
+        Ok(round)
     }
 
     /// The descriptor of `ruum.database`.
@@ -235,6 +725,55 @@ impl Inner {
             .ok_or_else(|| super::engine_not_available(kind))
     }
 
+    fn all_engines(&self) -> Vec<Arc<dyn DatabaseEngine>> {
+        let mut out = Vec::new();
+        if let Some(pg) = &self.deps.engines.postgres {
+            out.push(pg.clone());
+        }
+        if let Some(sq) = &self.deps.engines.sqlite
+            && !out.iter().any(|e| Arc::ptr_eq(e, sq))
+        {
+            out.push(sq.clone());
+        }
+        out
+    }
+
+    /// Drops an engine database that a job of `(tenant, node)` named, unless the `databases` row
+    /// has it: then the job's commit went through, and it is the node's database.
+    async fn discard(&self, tenant: TenantId, node: NodeId, db: &DatabaseRef) -> Result<()> {
+        if let Some(row) = self.deps.store.get(tenant, node).await?
+            && row.engine_name == db.engine_name
+        {
+            return Ok(());
+        }
+        for engine in self.all_engines() {
+            match engine.drop_unfinished(db, true).await {
+                Ok(true) | Err(EngineError::NotFound) => {}
+                Ok(false) => tracing::warn!(
+                    %tenant,
+                    %node,
+                    engine_name = %db.engine_name,
+                    "an engine database of a job is marked as in use; it stays"
+                ),
+                Err(e) => return Err(engine_error(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::discard`] of every database that the job named, and of `own`.
+    async fn discard_all(&self, job: &CopyJob, own: Option<&DatabaseRef>) -> Result<()> {
+        for db in named_databases(job).iter().chain(own) {
+            self.discard(job.tenant_id, job.node_id, db).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn take_kill(&self, point: CopyKillPoint) -> bool {
+        take_kill(&self.kill_at, point).await
+    }
+
     fn set(&self, tenant: TenantId, status: &ProviderStatus) {
         let mut live = self.lock();
         let entry = live.entry((tenant, status.node_id)).or_insert(Live {
@@ -244,74 +783,379 @@ impl Inner {
         entry.status = status.clone();
     }
 
-    /// Makes the database of a node and reports the outcome.
-    async fn provision(
-        self: Arc<Self>,
-        delivery: DeliveryId,
-        req: CreateTypedNodeRequest,
-        spec: EngineSpec,
-    ) {
-        let tenant = req.tenant_id;
-        let node = req.node_id;
-        let outcome = self.make(tenant, node, &spec).await;
-        let generation = match self.next_generation(tenant, node).await {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::warn!(%tenant, %node, error = %error_text(&e), "no generation");
-                return;
-            }
-        };
-        let status = match outcome {
-            Ok(key) => {
-                let status = status(node, ProviderState::Ready, generation, Some(req.version_id));
-                let mut live = self.lock();
-                live.insert(
-                    (tenant, node),
-                    Live {
-                        status: status.clone(),
-                        key: Some(key),
-                    },
-                );
-                status
-            }
-            Err(e) => {
-                tracing::warn!(
-                    %tenant,
-                    %node,
-                    error = %error_text(&e),
-                    "the database could not be made"
-                );
-                let mut s = status(node, ProviderState::Failed, generation, None);
-                s.reason = Some(REASON_PROVISIONING_FAILED.into());
-                s.message = Some(MESSAGE_PROVISIONING_FAILED.into());
-                self.set(tenant, &s);
-                s
-            }
-        };
-        if let Err(e) = self
-            .deps
-            .platform
-            .report_status(StatusReport {
-                status,
-                tenant_id: tenant,
-                delivery_id: Some(delivery),
-            })
-            .await
-        {
-            tracing::info!(%tenant, %node, error = %error_text(&e), "a status report was not stored");
-        }
-    }
-
-    /// The engine work of a create: the key, the database, the rows. Returns the key.
-    async fn make(
+    /// The answer for a node that was purged before its work began: no job and no database. The
+    /// next question for its status hears `failed`.
+    async fn node_is_gone(
         &self,
         tenant: TenantId,
         node: NodeId,
-        spec: &EngineSpec,
-    ) -> Result<ruum_dbengine::PseudonymKey> {
+        kind: CopyJobKind,
+    ) -> Result<ProviderStatus> {
+        let generation = self.next_generation(tenant, node).await?;
+        let failed = failed_status(node, generation, kind, message_for_kind(kind));
+        self.set(tenant, &failed);
+        Ok(status(node, ProviderState::Provisioning, generation, None))
+    }
+
+    /// Runs a job that this server holds under `claim_token`: drops what earlier tries made,
+    /// renews the lease while it works, commits under the lease and reports. A server that lost
+    /// the lease drops its own database, changes nothing else and reports nothing.
+    async fn execute_job(self: Arc<Self>, job: CopyJob, claim_token: Uuid) {
+        let attempt = Attempt {
+            deps: &self.deps,
+            job: &job,
+            claim_token,
+            lease: self.lease,
+            made: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            kill_at: &self.kill_at,
+        };
+        let _heartbeat = self.heartbeat(&job, claim_token);
+        let outcome = self.try_job(&attempt).await;
+        let (tenant, target) = (job.tenant_id, job.node_id);
+        let own = attempt.made.get();
+        match outcome {
+            #[cfg(test)]
+            Ok(MadeOutcome::Killed) => {}
+            Ok(MadeOutcome::LeaseLost) => {
+                tracing::info!(%tenant, node = %target, "another server has the database job");
+                if let Err(e) = self.discard_all_of(&job, own).await {
+                    tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the database of a lost job stays");
+                }
+            }
+            Ok(MadeOutcome::Committed {
+                key,
+                version,
+                message,
+            }) => {
+                #[cfg(test)]
+                if self.take_kill(CopyKillPoint::AfterFinishBeforeMark).await {
+                    return;
+                }
+                if let Some(db) = own {
+                    self.mark_in_use(&job, db).await;
+                }
+                #[cfg(test)]
+                if self.take_kill(CopyKillPoint::AfterFinishBeforeReport).await {
+                    return;
+                }
+                if let Err(e) = self.report_committed(&job, key, version, message).await {
+                    // The reconciler asks for the status and gets it from the rows.
+                    tracing::info!(%tenant, node = %target, error = %error_text(&e), "a status report was not stored");
+                }
+            }
+            Err(e) => self.after_error(&attempt, &e).await,
+        }
+    }
+
+    /// Only the own database: the holder that came after may use the names it wrote.
+    async fn discard_all_of(&self, job: &CopyJob, own: Option<&DatabaseRef>) -> Result<()> {
+        match own {
+            Some(db) => self.discard(job.tenant_id, job.node_id, db).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Renews the lease of a job until the answer is dropped or the lease is lost.
+    fn heartbeat(&self, job: &CopyJob, claim_token: Uuid) -> AbortOnDrop {
+        let every = (self.lease / 3)
+            .min(COPY_RENEW_EVERY)
+            .max(Duration::from_millis(50));
+        let (store, lease) = (self.deps.store.clone(), self.lease);
+        let (tenant, node) = (job.tenant_id, job.node_id);
+        AbortOnDrop(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                match store
+                    .renew_copy_lease(tenant, node, claim_token, lease)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!(
+                        %tenant,
+                        %node,
+                        error = %error_text(&e),
+                        "copy lease renewal failed"
+                    ),
+                }
+            }
+        }))
+    }
+
+    async fn try_job(&self, attempt: &Attempt<'_>) -> Result<MadeOutcome> {
+        let job = attempt.job;
+        let (tenant, node) = (job.tenant_id, job.node_id);
+        if self.deps.store.is_node_purged(tenant, node).await? {
+            return Err(node_not_found(node));
+        }
+        // Made by a server of an earlier release, which knows no jobs.
+        if self
+            .deps
+            .store
+            .get(job.tenant_id, job.node_id)
+            .await?
+            .is_some()
+        {
+            return Err(made_elsewhere());
+        }
+        self.discard_all(job, None).await?;
+        if job.attempts > MAX_COPY_ATTEMPTS {
+            return Err(Error::Internal("no tries are left".into()));
+        }
+        #[cfg(test)]
+        if self.take_kill(CopyKillPoint::BeforeEngine).await {
+            return Ok(MadeOutcome::Killed);
+        }
+        match job.kind {
+            CopyJobKind::Empty => self.make_empty(attempt).await,
+            CopyJobKind::Branch => super::branches::make_branch(attempt).await,
+            CopyJobKind::Copy => self.make_copy(attempt).await,
+        }
+    }
+
+    /// A try ended with an error: the job waits for the next try, or it ends.
+    async fn after_error(&self, attempt: &Attempt<'_>, e: &Error) {
+        let job = attempt.job;
+        let (tenant, target) = (job.tenant_id, job.node_id);
+        let own = attempt.made.get();
+        tracing::warn!(
+            %tenant,
+            node = %target,
+            kind = job.kind.as_str(),
+            attempts = job.attempts,
+            error = %error_text(e),
+            "the database was not made"
+        );
+        // The renewal waits for a commit whose answer was lost and says how it ended: a job that
+        // committed has no lease. Without an answer nothing is dropped, and the lease runs out.
+        let done = async {
+            if !attempt.renew().await? {
+                return self.discard_all_of(job, own).await;
+            }
+            if self.deps.store.is_node_purged(tenant, target).await? {
+                return self.end_purged(attempt, own).await;
+            }
+            if self.deps.store.get(tenant, target).await?.is_some() {
+                self.discard_all(job, own).await?;
+                self.stop(attempt, CopyStop::MadeElsewhere).await?;
+                return Ok(());
+            }
+            let permanent = is_permanent_copy_error(e);
+            if !permanent && job.attempts < MAX_COPY_ATTEMPTS {
+                if let Err(e) = self.discard_all(job, own).await {
+                    tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the next try drops the half-made database");
+                }
+                let n = usize::try_from(job.attempts - 1).unwrap_or(0);
+                let wait = COPY_WAITS[n.min(COPY_WAITS.len() - 1)];
+                self.stop(attempt, CopyStop::Again(wait)).await?;
+                return Ok(());
+            }
+            let cleaned = async {
+                self.discard_all(job, own).await?;
+                // A first try that the platform refused left nothing closed behind.
+                if permanent && job.attempts == 1 {
+                    return Ok(());
+                }
+                self.reopen_source_of(job).await
+            }
+            .await;
+            if let Err(e) = cleaned {
+                tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the clean-up of a failed database job did not end");
+                let late = job.attempts >= MAX_CLEANUP_ATTEMPTS;
+                let wait = if late {
+                    LATE_CLEANUP_WAIT
+                } else {
+                    CLEANUP_WAIT
+                };
+                let stopped = self.stop(attempt, CopyStop::Again(wait)).await?;
+                if stopped && job.attempts == MAX_CLEANUP_ATTEMPTS {
+                    self.report_failed(job, message_for_kind(job.kind)).await?;
+                }
+                return Ok(());
+            }
+            let failed = CopyStop::Failed {
+                reason: reason_for_kind(job.kind),
+                message: message_for(job.kind, e),
+            };
+            if self.stop(attempt, failed).await? {
+                #[cfg(test)]
+                if self.take_kill(CopyKillPoint::AfterFailBeforeReport).await {
+                    return Ok(());
+                }
+                self.report_failed(job, message_for(job.kind, e)).await?;
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(e) = done {
+            tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the end of a database job was not written");
+        }
+    }
+
+    /// The node of the job was purged: its databases go, the source is opened, and then the job
+    /// goes, so that the `purged` hook can end. The job stays until every name is dropped and the
+    /// source is open, however often that takes: nothing else knows either.
+    async fn end_purged(&self, attempt: &Attempt<'_>, own: Option<&DatabaseRef>) -> Result<()> {
+        let job = attempt.job;
+        let (tenant, target) = (job.tenant_id, job.node_id);
+        let cleaned = async {
+            self.discard_all(job, own).await?;
+            // A server of the previous release can write the row after the `purged` hook ended.
+            self.drop_made(tenant, target).await?;
+            self.reopen_source_of(job).await?;
+            self.deps
+                .store
+                .delete_copy_job(tenant, target, Some(attempt.claim_token))
+                .await
+        }
+        .await;
+        if let Err(e) = cleaned {
+            tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the clean-up of a purged database job did not end");
+            self.stop(attempt, CopyStop::Again(CLEANUP_WAIT)).await?;
+        }
+        Ok(())
+    }
+
+    async fn stop(&self, attempt: &Attempt<'_>, stop: CopyStop<'_>) -> Result<bool> {
+        let job = attempt.job;
+        self.deps
+            .store
+            .stop_copy_job(job.tenant_id, job.node_id, attempt.claim_token, stop)
+            .await
+    }
+
+    /// Before a job of a copy or a branch ends as failed: its source must not stay closed.
+    async fn reopen_source_of(&self, job: &CopyJob) -> Result<()> {
+        let (tenant, Some(source)) = (job.tenant_id, job.source_node_id) else {
+            return Ok(());
+        };
+        let Some(src) = self.deps.store.get(tenant, source).await? else {
+            return Ok(());
+        };
+        let mut lock = self
+            .deps
+            .store
+            .lock_migrations(tenant, source, super::migrations::SWEEP_LOCK_WAIT)
+            .await?;
+        let opened = reopen_source(&self.deps, &src, &mut lock).await;
+        lock.release().await;
+        opened
+    }
+
+    /// The engine keeps its own note that the database is the node's (best effort).
+    async fn mark_in_use(&self, job: &CopyJob, db: &DatabaseRef) {
+        for engine in self.all_engines() {
+            match engine.mark_in_use(db).await {
+                Ok(()) | Err(EngineError::NotFound) => {}
+                Err(e) => tracing::warn!(
+                    tenant = %job.tenant_id,
+                    node = %job.node_id,
+                    error = %error_text(&engine_error(e)),
+                    "a new database has no mark"
+                ),
+            }
+        }
+    }
+
+    /// Reports `ready`, or `suspended` while the node is in the trash (P-20). It looks again
+    /// after the report: a trash or a restore in between found the node `provisioning` and
+    /// changed nothing.
+    async fn report_committed(
+        &self,
+        job: &CopyJob,
+        key: ruum_dbengine::PseudonymKey,
+        version: VersionId,
+        message: Option<String>,
+    ) -> Result<()> {
+        let (tenant, target) = (job.tenant_id, job.node_id);
+        let mut suspended = false;
+        loop {
+            let trashed = self.deps.store.is_node_trashed(tenant, target).await?;
+            if trashed != suspended {
+                self.app_roles_follow_trash(tenant, target, trashed).await?;
+                suspended = trashed;
+            }
+            let generation = self.next_generation(tenant, target).await?;
+            let s = made_status(target, generation, Some(version), trashed, message.clone());
+            self.lock().insert(
+                (tenant, target),
+                Live {
+                    status: s.clone(),
+                    key: Some(key.clone()),
+                },
+            );
+            self.report(job, s).await?;
+            if self.deps.store.is_node_trashed(tenant, target).await? == trashed {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn report_failed(&self, job: &CopyJob, message: &str) -> Result<()> {
+        let generation = self.next_generation(job.tenant_id, job.node_id).await?;
+        let s = failed_status(job.node_id, generation, job.kind, message);
+        self.set(job.tenant_id, &s);
+        self.report(job, s).await
+    }
+
+    async fn report(&self, job: &CopyJob, status: ProviderStatus) -> Result<()> {
+        self.deps
+            .platform
+            .report_status(StatusReport {
+                status,
+                tenant_id: job.tenant_id,
+                delivery_id: job.delivery_id,
+            })
+            .await
+    }
+
+    /// The version that a made database matches: the one that was reported, else the one that
+    /// its job made it from. A server of the previous release leaves neither: its database may be
+    /// from an older manifest than the newest one, so the lens is built from the newest manifest
+    /// first (an error, also of a busy database: no report, and the reconciler asks again).
+    async fn version_made(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        typed: Option<&TypedNodeRow>,
+    ) -> Result<Option<VersionId>> {
+        let Some(typed) = typed else {
+            return Ok(None);
+        };
+        if typed.observed_version.is_some() {
+            return Ok(typed.observed_version);
+        }
+        if let Some(job) = self.deps.store.get_copy_job(tenant, node).await?
+            && job.made_version.is_some()
+        {
+            return Ok(job.made_version);
+        }
+        self.deps.masking.manifest_applied(tenant, node).await?;
+        Ok(Some(typed.desired_version))
+    }
+
+    /// The engine work of an empty create under the job's lease: key, database, commit.
+    async fn make_empty(&self, attempt: &Attempt<'_>) -> Result<MadeOutcome> {
+        let job = attempt.job;
+        let (tenant, node) = (job.tenant_id, job.node_id);
+        let manifest = self
+            .deps
+            .store
+            .manifest(tenant, job.version_id)
+            .await?
+            .ok_or_else(|| Error::Internal("the manifest of a database is missing".into()))?;
+        let spec = EngineSpec::of(&manifest)?;
         let engine = self.engine(spec.engine)?;
         // Decision 0004-30: the tenant key (key_node_id NULL), through Q-4, into the engine.
         let key = self.deps.keys.engine_key(tenant, None).await?;
+        let Some(db) = attempt.name(&*engine).await? else {
+            return Ok(MadeOutcome::LeaseLost);
+        };
+        #[cfg(test)]
+        if attempt.killed(CopyKillPoint::AfterNameBeforeEngine).await {
+            return Ok(MadeOutcome::Killed);
+        }
         let created = engine
             .create_database(
                 &NewDatabase {
@@ -319,11 +1163,16 @@ impl Inner {
                     node_id: node.0,
                     engine_version: spec.version.clone(),
                     extensions: spec.extensions.clone(),
+                    engine_name: Some(db.engine_name),
                 },
                 &key,
             )
             .await
             .map_err(engine_error)?;
+        #[cfg(test)]
+        if attempt.killed(CopyKillPoint::AfterEngineBeforeFinish).await {
+            return Ok(MadeOutcome::Killed);
+        }
         let size_bytes = engine
             .size_bytes(&created.database)
             .await
@@ -342,160 +1191,44 @@ impl Inner {
             extensions: spec.extensions.clone(),
             size_bytes,
         };
-        if let Err(e) = self.deps.store.insert(&row, &created.roles).await {
-            // Leave no engine database without its row.
-            let _ = engine.drop_database(&created.database).await;
-            return Err(e);
+        if !attempt.may_commit().await? {
+            return Ok(MadeOutcome::LeaseLost);
         }
-        Ok(key)
-    }
-
-    /// Copies the database `source` into `target` (the hook `copied`) and reports the outcome.
-    async fn copy(
-        self: Arc<Self>,
-        delivery: DeliveryId,
-        tenant: TenantId,
-        source: NodeId,
-        target: NodeId,
-        data: DataCopy,
-    ) {
-        let outcome = self.make_copy(tenant, source, target, data).await;
-        let (generation, desired) = match (
-            self.next_generation(tenant, target).await,
-            self.deps.typed.get(tenant, target).await,
-        ) {
-            (Ok(g), Ok(row)) => (g, row.map(|r| r.desired_version)),
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(%tenant, node = %target, error = %error_text(&e), "no generation");
-                return;
-            }
-        };
-        let status = match outcome {
-            Ok((key, left_out)) => {
-                let mut status = status(target, ProviderState::Ready, generation, desired);
-                // A masked copy names the keys its masking left out, as a masked branch does
-                // (decision 0004-17; review-d3b required change 3).
-                status.message = super::branches::left_out_message(&left_out);
-                self.lock().insert(
-                    (tenant, target),
-                    Live {
-                        status: status.clone(),
-                        key: Some(key),
-                    },
-                );
-                status
-            }
-            Err(e) => {
-                tracing::warn!(
-                    %tenant,
-                    node = %target,
-                    error = %error_text(&e),
-                    "the copy of a database could not be made"
-                );
-                let mut s = status(target, ProviderState::Failed, generation, None);
-                s.reason = Some(REASON_COPY_FAILED.into());
-                s.message = Some(MESSAGE_COPY_FAILED.into());
-                self.set(tenant, &s);
-                s
-            }
-        };
-        if let Err(e) = self
+        let done = self
             .deps
-            .platform
-            .report_status(StatusReport {
-                status,
-                tenant_id: tenant,
-                delivery_id: Some(delivery),
-            })
-            .await
-        {
-            tracing::info!(%tenant, node = %target, error = %error_text(&e), "a status report was not stored");
-        }
+            .store
+            .finish_copy_job(
+                attempt.claim_token,
+                &row,
+                &created.roles,
+                &[],
+                CopyFinish::Empty,
+                CopyMade {
+                    version: job.version_id,
+                    message: None,
+                },
+            )
+            .await?;
+        Ok(match done {
+            FinishOutcome::Committed => MadeOutcome::Committed {
+                key,
+                version: job.version_id,
+                message: None,
+            },
+            FinishOutcome::LeaseLost => MadeOutcome::LeaseLost,
+        })
     }
 
-    /// Makes the branch `target` of `source` (card D-3a, [`super::branches::make_branch`]) and
-    /// reports the outcome.
-    async fn branch(
-        self: Arc<Self>,
-        delivery: DeliveryId,
-        req: CreateTypedNodeRequest,
-        source: NodeId,
-        data: DataCopy,
-    ) {
-        let tenant = req.tenant_id;
-        let target = req.node_id;
-        let outcome = super::branches::make_branch(
-            &self.deps,
-            tenant,
-            source,
-            target,
-            req.version_id,
-            data,
-            req.by,
-        )
-        .await;
-        let generation = match self.next_generation(tenant, target).await {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::warn!(%tenant, node = %target, error = %error_text(&e), "no generation");
-                return;
-            }
-        };
-        let status = match outcome {
-            Ok(made) => {
-                let mut status = status(
-                    target,
-                    ProviderState::Ready,
-                    generation,
-                    Some(req.version_id),
-                );
-                status.message = super::branches::left_out_message(&made.left_out);
-                self.lock().insert(
-                    (tenant, target),
-                    Live {
-                        status: status.clone(),
-                        key: Some(made.key),
-                    },
-                );
-                status
-            }
-            Err(e) => {
-                tracing::warn!(
-                    %tenant,
-                    node = %target,
-                    error = %error_text(&e),
-                    "the branch of a database could not be made"
-                );
-                let mut s = status(target, ProviderState::Failed, generation, None);
-                s.reason = Some(REASON_BRANCH_FAILED.into());
-                s.message = Some(MESSAGE_BRANCH_FAILED.into());
-                self.set(tenant, &s);
-                s
-            }
-        };
-        if let Err(e) = self
-            .deps
-            .platform
-            .report_status(StatusReport {
-                status,
-                tenant_id: tenant,
-                delivery_id: Some(delivery),
-            })
-            .await
-        {
-            tracing::info!(%tenant, node = %target, error = %error_text(&e), "a status report was not stored");
-        }
-    }
-
-    /// The engine work of a copy: the source's key, the engine copy with `data`, the lens of
-    /// the copy, the rows. Returns the key.
-    async fn make_copy(
-        &self,
-        tenant: TenantId,
-        source: NodeId,
-        target: NodeId,
-        data: DataCopy,
-    ) -> Result<(ruum_dbengine::PseudonymKey, Vec<String>)> {
+    /// The engine work of a copy under the job's lease: the source's key, the engine copy with
+    /// `data`, the lens of the copy, commit.
+    async fn make_copy(&self, attempt: &Attempt<'_>) -> Result<MadeOutcome> {
+        let job = attempt.job;
+        let tenant = job.tenant_id;
+        let target = job.node_id;
+        let source = job
+            .source_node_id
+            .ok_or_else(|| Error::Internal("a copy job has no source_node_id".into()))?;
+        let data = job.data.unwrap_or(DataCopy::Masked);
         let src = self
             .deps
             .store
@@ -511,19 +1244,18 @@ impl Inner {
         // The source's migration lock from before the engine copy until the rows are written, as
         // for a branch (DB-2): the copied history names exactly the migrations whose schema is
         // in the copy (card MAIL-1, DATABASES-5).
-        let _migrations = self
+        let mut lock = self
             .deps
             .store
             .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
             .await?;
+        if job.attempts > 1 {
+            reopen_source(&self.deps, &src, &mut lock).await?;
+        }
         let mut masked_from = None;
         let copy = match data {
             DataCopy::Full => CopyData::Full,
             DataCopy::SchemaOnly => {
-                // The classes, so the copy drops the defaults of the secret columns (Kimi review
-                // of D-3b on `main`, finding 1).
-                // The plan is pinned and checked after the copy as for `Masked` (Kimi
-                // re-check of the D-3b fixes, N3).
                 let catalog = engine
                     .catalog(&src.database_ref())
                     .await
@@ -545,8 +1277,6 @@ impl Inner {
                     .catalog(&src.database_ref())
                     .await
                     .map_err(engine_error)?;
-                // The engine's own schema (the memory engine of the tests serves Postgres
-                // manifests with SQLite's `main`), so the plan names the columns the copy has.
                 let plan = current_mask_plan(
                     &self.deps,
                     tenant,
@@ -560,6 +1290,13 @@ impl Inner {
                 CopyData::Masked(plan)
             }
         };
+        let Some(db) = attempt.name(&*engine).await? else {
+            return Ok(MadeOutcome::LeaseLost);
+        };
+        #[cfg(test)]
+        if attempt.killed(CopyKillPoint::AfterNameBeforeEngine).await {
+            return Ok(MadeOutcome::Killed);
+        }
         let created = engine
             .copy_database(
                 &src.database_ref(),
@@ -569,108 +1306,132 @@ impl Inner {
                     node_id: target.0,
                     engine_version: src.engine_version.clone(),
                     extensions: src.extensions.clone(),
+                    engine_name: Some(db.engine_name),
                 },
                 &copy,
                 &key,
             )
             .await
             .map_err(engine_error)?;
-        // The lens of the copy, from its manifest and the source's column rows (the classes the
-        // copy starts with).
-        let rest = async {
-            if let Some((catalog, columns)) = &masked_from {
-                require_same_mask_plan(
-                    &self.deps,
-                    tenant,
-                    source,
-                    src.engine,
-                    engine.kind(),
-                    catalog,
-                    columns,
-                )
-                .await?;
-            }
-            let manifest = self.head_manifest(tenant, target).await?;
-            let source_rows = self.deps.columns.list(tenant, source).await?;
-            let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
-            let data_classes = sync.classes.clone();
-            sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
-            let catalog = engine
-                .sync_lens(&created.database, &key, &sync)
-                .await
-                .map_err(engine_error)?;
-            let size_bytes = engine
-                .size_bytes(&created.database)
-                .await
-                .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-                .unwrap_or(0);
-            let row = DatabaseRow {
-                tenant_id: tenant,
-                node_id: target,
-                engine: src.engine,
-                engine_version: src.engine_version.clone(),
-                cluster: created.database.cluster.clone(),
-                engine_name: created.database.engine_name.clone(),
-                branch_of: None,
-                branch_data: None,
-                key_node_id,
-                extensions: src.extensions.clone(),
-                size_bytes,
-            };
-            // The first sync could not see which table was attached later (SQL-3), so the marks
-            // of the source come with the `databases` row.
-            let live =
-                super::classes::live_columns(&catalog, super::classes::user_schema(src.engine));
-            let columns =
-                super::classes::first_rows(&source_rows, Some(&data_classes), &live, crate::now());
-            self.deps
-                .store
-                .insert_copy(
-                    &row,
-                    &created.roles,
-                    &columns,
-                    super::CopiedHistory::Of(source),
-                )
-                .await
+        #[cfg(test)]
+        if attempt.killed(CopyKillPoint::AfterEngineBeforeFinish).await {
+            return Ok(MadeOutcome::Killed);
         }
-        .await;
-        if let Err(e) = rest {
-            // Leave no engine database without its row.
-            let _ = engine.drop_database(&created.database).await;
-            return Err(e);
+        let message = super::branches::left_out_message(&created.left_out);
+        if let Some((catalog, columns)) = &masked_from {
+            require_same_mask_plan(
+                &self.deps,
+                tenant,
+                source,
+                src.engine,
+                engine.kind(),
+                catalog,
+                columns,
+            )
+            .await?;
         }
-        Ok((key, created.left_out))
+        let (version, manifest) = self.head_manifest(tenant, target).await?;
+        let source_rows = self.deps.columns.list(tenant, source).await?;
+        let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
+        let data_classes = sync.classes.clone();
+        sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
+        let catalog = engine
+            .sync_lens(&created.database, &key, &sync)
+            .await
+            .map_err(engine_error)?;
+        let size_bytes = engine
+            .size_bytes(&created.database)
+            .await
+            .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let row = DatabaseRow {
+            tenant_id: tenant,
+            node_id: target,
+            engine: src.engine,
+            engine_version: src.engine_version.clone(),
+            cluster: created.database.cluster.clone(),
+            engine_name: created.database.engine_name.clone(),
+            branch_of: None,
+            branch_data: None,
+            key_node_id,
+            extensions: src.extensions.clone(),
+            size_bytes,
+        };
+        let live = super::classes::live_columns(&catalog, super::classes::user_schema(src.engine));
+        let columns =
+            super::classes::first_rows(&source_rows, Some(&data_classes), &live, crate::now());
+        if !attempt.may_commit().await? {
+            return Ok(MadeOutcome::LeaseLost);
+        }
+        let done = self
+            .deps
+            .store
+            .finish_copy_job(
+                attempt.claim_token,
+                &row,
+                &created.roles,
+                &columns,
+                CopyFinish::Copy {
+                    history: super::CopiedHistory::Of(source),
+                    lock: &mut lock,
+                },
+                CopyMade {
+                    version,
+                    message: message.as_deref(),
+                },
+            )
+            .await?;
+        Ok(match done {
+            FinishOutcome::Committed => MadeOutcome::Committed {
+                key,
+                version,
+                message,
+            },
+            FinishOutcome::LeaseLost => MadeOutcome::LeaseLost,
+        })
     }
 
     /// The manifest of the newest version of a node.
-    async fn head_manifest(&self, tenant: TenantId, node: NodeId) -> Result<serde_json::Value> {
+    async fn head_manifest(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<(VersionId, serde_json::Value)> {
         let row = self
             .deps
             .typed
             .get(tenant, node)
             .await?
             .ok_or_else(|| node_not_found(node))?;
-        self.deps
+        let manifest = self
+            .deps
             .store
             .manifest(tenant, row.desired_version)
             .await?
-            .ok_or_else(|| Error::Internal("the manifest of a database is missing".into()))
+            .ok_or_else(|| Error::Internal("the manifest of a database is missing".into()))?;
+        Ok((row.desired_version, manifest))
     }
 
     /// `suspended` on `trashed`, `ready` again on `restored`, as a report one generation newer;
-    /// the observed version stays. A node that does not serve (failed, being made) keeps its
-    /// state.
+    /// the observed version stays. A node that is still being made keeps `provisioning`: its job
+    /// looks at the trash when it reports ([`Self::report_committed`], P-20).
     async fn trash_state(&self, tenant: TenantId, node: NodeId, trashed: bool) -> Result<()> {
         let Some(row) = self.deps.typed.get(tenant, node).await? else {
             return Ok(());
         };
+        let has_db = self.deps.store.get(tenant, node).await?.is_some();
         let next = match (trashed, row.state) {
             (true, s) if s.serves() => ProviderState::Suspended,
+            (true, ProviderState::Provisioning) if has_db => ProviderState::Suspended,
             (false, ProviderState::Suspended) => ProviderState::Ready,
             _ => return Ok(()),
         };
         let generation = self.next_generation(tenant, node).await?;
-        let mut s = status(node, next, generation, row.observed_version);
+        let observed = match row.observed_version {
+            None if has_db => self.version_made(tenant, node, Some(&row)).await?,
+            observed => observed,
+        };
+        let mut s = status(node, next, generation, observed);
         if trashed {
             s.reason = Some(REASON_IN_TRASH.into());
         }
@@ -710,19 +1471,85 @@ impl Inner {
         }
     }
 
-    /// Drops the database of a node: the engine database first, then the rows and the key.
+    /// Drops the database of a node: what its job named, the engine database, then the rows and
+    /// the key. While the job runs, the answer is `503`, and the platform sends the hook again:
+    /// a server may be making a copy right now, and the job is all that knows its name. The
+    /// job's holder, or the next one, ends the job of a purged node ([`Self::end_purged`]).
     async fn drop_node(&self, tenant: TenantId, node: NodeId) -> Result<()> {
-        if let Some(row) = self.deps.store.get(tenant, node).await? {
+        let store = &self.deps.store;
+        if let Some(job) = store.get_copy_job(tenant, node).await? {
+            if job.state != CopyJobState::Running {
+                self.discard_all(&job, None).await?;
+            }
+            if !store.delete_copy_job(tenant, node, None).await? {
+                return Err(super::query::not_ready_error().into());
+            }
+        }
+        self.drop_made(tenant, node).await?;
+        self.lock().remove(&(tenant, node));
+        Ok(())
+    }
+
+    /// Drops the engine database that the `databases` row of a node names, then its rows.
+    async fn drop_made(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        let store = &self.deps.store;
+        if let Some(row) = store.get(tenant, node).await? {
             let engine = self.engine(row.engine)?;
             match engine.drop_database(&row.database_ref()).await {
                 Ok(()) | Err(EngineError::NotFound) => {}
                 Err(e) => return Err(engine_error(e)),
             }
-            self.deps.store.delete(tenant, node).await?;
+            store.delete(tenant, node).await?;
         }
-        self.lock().remove(&(tenant, node));
         Ok(())
     }
+}
+
+/// The engine databases that the tries of a job named.
+fn named_databases(job: &CopyJob) -> Vec<DatabaseRef> {
+    let Some(cluster) = &job.cluster else {
+        return Vec::new();
+    };
+    job.engine_names
+        .iter()
+        .map(|name| DatabaseRef {
+            tenant_id: job.tenant_id.0,
+            node_id: job.node_id.0,
+            cluster: cluster.clone(),
+            engine_name: name.clone(),
+        })
+        .collect()
+}
+
+/// `ready`, or `suspended` for a node in the trash.
+fn made_status(
+    node: NodeId,
+    generation: i64,
+    version: Option<VersionId>,
+    trashed: bool,
+    message: Option<String>,
+) -> ProviderStatus {
+    if trashed {
+        let mut s = status(node, ProviderState::Suspended, generation, version);
+        s.reason = Some(REASON_IN_TRASH.into());
+        s
+    } else {
+        let mut s = status(node, ProviderState::Ready, generation, version);
+        s.message = message;
+        s
+    }
+}
+
+fn failed_status(
+    node: NodeId,
+    generation: i64,
+    kind: CopyJobKind,
+    message: &str,
+) -> ProviderStatus {
+    let mut s = status(node, ProviderState::Failed, generation, None);
+    s.reason = Some(reason_for_kind(kind).into());
+    s.message = Some(message.into());
+    s
 }
 
 fn status(
@@ -752,6 +1579,10 @@ fn engine_error(e: EngineError) -> Error {
             crate::error::ErrorCode::Unavailable,
             "the database engine is busy; try again",
         ),
+        // The same call fails the same way again (a masked copy of a view with a trigger).
+        EngineError::Unsupported(_) => {
+            invalid("the database engine does not support this", "engine")
+        }
         other => Error::Internal(format!("database engine: {other}")),
     }
 }
@@ -910,34 +1741,72 @@ impl Provider for DatabaseProvider {
         };
         let spec = EngineSpec::of(&req.manifest)?;
         let (tenant, node) = (req.tenant_id, req.node_id);
-        if let Some(l) = self.inner.lock().get(&(tenant, node)) {
-            let s = l.status.clone();
-            return Ok(if s.state == ProviderState::Provisioning {
-                Reply::Started(s)
-            } else {
-                Reply::Done(s)
-            });
-        }
         if self.inner.deps.store.get(tenant, node).await?.is_some() {
             // Made before (another process, or before a restart).
-            let generation = self.inner.next_generation(tenant, node).await?;
-            let s = status(node, ProviderState::Ready, generation, Some(req.version_id));
-            self.inner.set(tenant, &s);
-            return Ok(Reply::Done(s));
+            return Ok(Reply::Done(self.get_typed_node_status(tenant, node).await?));
         }
         self.inner.engine(spec.engine)?;
-        let generation = self.inner.next_generation(tenant, node).await?;
-        let s = status(node, ProviderState::Provisioning, generation, None);
-        self.inner.set(tenant, &s);
-        match branch_of {
-            Some((source, data)) => {
-                tokio::spawn(self.inner.clone().branch(delivery, req, source, data));
+        let new_job = match branch_of {
+            Some((source, data)) => NewCopyJob {
+                tenant_id: tenant,
+                node_id: node,
+                kind: CopyJobKind::Branch,
+                source_node_id: Some(source),
+                data: Some(data),
+                version_id: req.version_id,
+                delivery_id: Some(delivery),
+                actor: super::branches::actor_of(req.by),
+            },
+            None => NewCopyJob {
+                tenant_id: tenant,
+                node_id: node,
+                kind: CopyJobKind::Empty,
+                source_node_id: None,
+                data: None,
+                version_id: req.version_id,
+                delivery_id: Some(delivery),
+                actor: super::branches::actor_of(req.by),
+            },
+        };
+        match self
+            .inner
+            .deps
+            .store
+            .start_or_claim_copy_job(&new_job, self.inner.lease)
+            .await?
+        {
+            ClaimOutcome::Claimed { job, claim_token } => {
+                let generation = self.inner.next_generation(tenant, node).await?;
+                let s = status(node, ProviderState::Provisioning, generation, None);
+                self.inner.set(tenant, &s);
+                tokio::spawn(self.inner.clone().execute_job(job, claim_token));
+                Ok(Reply::Started(s))
             }
-            None => {
-                tokio::spawn(self.inner.clone().provision(delivery, req, spec));
+            ClaimOutcome::Busy(_) => {
+                // Another server already holds a live lease for this node (DB-8).
+                let generation = self
+                    .inner
+                    .deps
+                    .typed
+                    .get(tenant, node)
+                    .await?
+                    .map(|r| r.generation)
+                    .unwrap_or(0);
+                Ok(Reply::Started(status(
+                    node,
+                    ProviderState::Provisioning,
+                    generation,
+                    None,
+                )))
             }
+            // The same delivery again, after the end of the job.
+            ClaimOutcome::Finished(_) => {
+                Ok(Reply::Done(self.get_typed_node_status(tenant, node).await?))
+            }
+            ClaimOutcome::Missing => Ok(Reply::Started(
+                self.inner.node_is_gone(tenant, node, new_job.kind).await?,
+            )),
         }
-        Ok(Reply::Started(s))
     }
 
     async fn apply_manifest(
@@ -948,6 +1817,24 @@ impl Provider for DatabaseProvider {
     ) -> Result<Reply<ProviderStatus>> {
         let tenant = req.tenant_id;
         let Some(row) = self.inner.deps.store.get(tenant, node).await? else {
+            if let Some(job) = self.inner.deps.store.get_copy_job(tenant, node).await?
+                && job.state == CopyJobState::Running
+            {
+                let generation = self
+                    .inner
+                    .deps
+                    .typed
+                    .get(tenant, node)
+                    .await?
+                    .map(|r| r.generation)
+                    .unwrap_or(0);
+                return Ok(Reply::Started(status(
+                    node,
+                    ProviderState::Provisioning,
+                    generation,
+                    None,
+                )));
+            }
             return match self.inner.lock().get(&(tenant, node)) {
                 // Still being made: the reconciler applies the version after `ready`.
                 Some(l) if l.status.state == ProviderState::Provisioning => {
@@ -1027,19 +1914,102 @@ impl Provider for DatabaseProvider {
             s.reason = row.reason.clone();
             return Ok(s);
         }
-        if let Some(l) = self.inner.lock().get(&(tenant, node)) {
+        let deps = &self.inner.deps;
+        // Made: the rows say so, whichever server made it.
+        if deps.store.get(tenant, node).await?.is_some() {
+            let trashed = deps.store.is_node_trashed(tenant, node).await?;
+            if trashed {
+                self.inner
+                    .app_roles_follow_trash(tenant, node, true)
+                    .await?;
+                if let Some(row) = &typed
+                    && row.state == ProviderState::Suspended
+                {
+                    let mut s = status(node, row.state, row.generation, row.observed_version);
+                    s.reason = row.reason.clone().or_else(|| Some(REASON_IN_TRASH.into()));
+                    return Ok(s);
+                }
+            } else if let Some(l) = self.inner.lock().get(&(tenant, node))
+                && !matches!(
+                    l.status.state,
+                    ProviderState::Provisioning | ProviderState::Suspended
+                )
+            {
+                return Ok(l.status.clone());
+            }
+            let version = self
+                .inner
+                .version_made(tenant, node, typed.as_ref())
+                .await?;
+            let message = match deps.store.get_copy_job(tenant, node).await? {
+                Some(job) if job.state == CopyJobState::Ready => job.message,
+                _ => None,
+            };
+            let generation = self.inner.next_generation(tenant, node).await?;
+            let s = made_status(node, generation, version, trashed, message);
+            self.inner.set(tenant, &s);
+            return Ok(s);
+        }
+        let stored = |t: Option<&TypedNodeRow>| {
+            status(
+                node,
+                ProviderState::Provisioning,
+                t.map_or(0, |r| r.generation),
+                t.and_then(|r| r.observed_version),
+            )
+        };
+        // A server works on it, or will (P-18, DB-8): never `404`, so no reconciler sends the
+        // create again. A failed job whose report was lost says so now.
+        if let Some(job) = deps.store.get_copy_job(tenant, node).await? {
+            // The last tries only clean up.
+            let over = job.attempts >= MAX_CLEANUP_ATTEMPTS;
+            match job.state {
+                CopyJobState::Running if !over => return Ok(stored(typed.as_ref())),
+                CopyJobState::Running | CopyJobState::Failed => {
+                    let generation = self.inner.next_generation(tenant, node).await?;
+                    let text = job.message.as_deref();
+                    let text = text.unwrap_or(message_for_kind(job.kind));
+                    let s = failed_status(node, generation, job.kind, text);
+                    self.inner.set(tenant, &s);
+                    return Ok(s);
+                }
+                CopyJobState::Ready => {}
+            }
+        }
+        if let Some(l) = self.inner.lock().get(&(tenant, node))
+            && l.status.state != ProviderState::Provisioning
+        {
             return Ok(l.status.clone());
         }
-        let Some(_) = self.inner.deps.store.get(tenant, node).await? else {
-            return Err(node_not_found(node));
-        };
-        // Made before a restart: the content matches the newest manifest (nothing of a step 2
-        // manifest change needs engine work).
-        let desired = typed.map(|r| r.desired_version);
-        let generation = self.inner.next_generation(tenant, node).await?;
-        let s = status(node, ProviderState::Ready, generation, desired);
-        self.inner.set(tenant, &s);
-        Ok(s)
+        // No row and no job: a server of the release before card DBCOPY may be making it, and
+        // this server cannot see that. A branch or a copy whose create is lost cannot be sent
+        // again; it ends as failed when nothing came of it for a long time.
+        if let Some(row) = &typed
+            && row.state == ProviderState::Provisioning
+        {
+            let copy = deps.typed.is_copy_target(tenant, node).await?;
+            let branch = !copy
+                && deps
+                    .store
+                    .manifest(tenant, row.desired_version)
+                    .await?
+                    .is_some_and(|m| m.get("template").is_some());
+            if copy || branch {
+                if crate::now() - row.state_at < NO_JOB_GRACE {
+                    return Ok(stored(Some(row)));
+                }
+                if copy {
+                    let generation = self.inner.next_generation(tenant, node).await?;
+                    return Ok(failed_status(
+                        node,
+                        generation,
+                        CopyJobKind::Copy,
+                        MESSAGE_COPY_FAILED,
+                    ));
+                }
+            }
+        }
+        Err(node_not_found(node))
     }
 
     async fn deliver_hook(
@@ -1054,32 +2024,59 @@ impl Provider for DatabaseProvider {
                     return Err(bad_request("copied needs node_id and target_node_id"));
                 };
                 // The same delivery again, or a copy that is made: the work is done once.
-                if self.inner.lock().contains_key(&(tenant, target))
-                    || self.inner.deps.store.get(tenant, target).await?.is_some()
-                {
+                if self.inner.deps.store.get(tenant, target).await?.is_some() {
                     return Ok(Reply::Done(HookResult { done: true }));
                 }
-                let generation = self.inner.next_generation(tenant, target).await?;
-                self.inner.set(
-                    tenant,
-                    &status(target, ProviderState::Provisioning, generation, None),
-                );
-                let data = crate::nodes::typed::data_of(&hook);
-                tokio::spawn(
+                let Some(typed) = self.inner.deps.typed.get(tenant, target).await? else {
                     self.inner
-                        .clone()
-                        .copy(delivery, tenant, source, target, data),
-                );
-                return Ok(Reply::Started(HookResult { done: false }));
+                        .node_is_gone(tenant, target, CopyJobKind::Copy)
+                        .await?;
+                    return Ok(Reply::Started(HookResult { done: false }));
+                };
+                let data = crate::nodes::typed::data_of(&hook);
+                let new_job = NewCopyJob {
+                    tenant_id: tenant,
+                    node_id: target,
+                    kind: CopyJobKind::Copy,
+                    source_node_id: Some(source),
+                    data: Some(data),
+                    version_id: typed.desired_version,
+                    delivery_id: Some(delivery),
+                    actor: super::branches::actor_of(hook.by),
+                };
+                return match self
+                    .inner
+                    .deps
+                    .store
+                    .start_or_claim_copy_job(&new_job, self.inner.lease)
+                    .await?
+                {
+                    ClaimOutcome::Claimed { job, claim_token } => {
+                        let generation = self.inner.next_generation(tenant, target).await?;
+                        self.inner.set(
+                            tenant,
+                            &status(target, ProviderState::Provisioning, generation, None),
+                        );
+                        tokio::spawn(self.inner.clone().execute_job(job, claim_token));
+                        Ok(Reply::Started(HookResult { done: false }))
+                    }
+                    ClaimOutcome::Busy(_) => Ok(Reply::Started(HookResult { done: false })),
+                    ClaimOutcome::Finished(_) => Ok(Reply::Done(HookResult { done: true })),
+                    ClaimOutcome::Missing => {
+                        self.inner
+                            .node_is_gone(tenant, target, CopyJobKind::Copy)
+                            .await?;
+                        Ok(Reply::Started(HookResult { done: false }))
+                    }
+                };
             }
             HookKind::Trashed | HookKind::Restored => {
                 if let Some(node) = hook.node_id {
+                    let trashed = hook.hook == HookKind::Trashed;
                     self.inner
-                        .app_roles_follow_trash(tenant, node, hook.hook == HookKind::Trashed)
+                        .app_roles_follow_trash(tenant, node, trashed)
                         .await?;
-                    self.inner
-                        .trash_state(tenant, node, hook.hook == HookKind::Trashed)
-                        .await?;
+                    self.inner.trash_state(tenant, node, trashed).await?;
                 }
             }
             HookKind::Purged => {
@@ -1088,8 +2085,20 @@ impl Provider for DatabaseProvider {
                 }
             }
             HookKind::TenantDeleted => {
-                for row in self.inner.deps.store.list_tenant(tenant).await? {
-                    self.inner.drop_node(tenant, row.node_id).await?;
+                let store = &self.inner.deps.store;
+                let rows = store.list_tenant(tenant).await?;
+                let jobs = store.list_copy_jobs_tenant(tenant).await?;
+                // One that is still being made does not keep the others.
+                let mut nodes: Vec<NodeId> = rows.iter().map(|r| r.node_id).collect();
+                nodes.extend(jobs.iter().map(|j| j.node_id));
+                let mut waits = None;
+                for node in nodes {
+                    if let Err(e) = self.inner.drop_node(tenant, node).await {
+                        waits.get_or_insert(e);
+                    }
+                }
+                if let Some(e) = waits {
+                    return Err(e);
                 }
                 self.inner.lock().retain(|(t, _), _| *t != tenant);
             }
@@ -1157,6 +2166,121 @@ impl PlatformApi for NoPlatformCalls {
         _bytes: Vec<u8>,
     ) -> Result<NodeId> {
         Err(Error::Internal("the upload API is not wired".into()))
+    }
+}
+
+/// What the server does with engine databases that nobody knows (`RUUM_DATABASE_ORPHANS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Orphans {
+    /// Counts and names them in the log (the default).
+    #[default]
+    Report,
+    /// Also drops the ones that it is sure about ([`OrphanSweep`]).
+    Drop,
+}
+
+impl Orphans {
+    /// Reads `RUUM_DATABASE_ORPHANS`: unset, empty or `report`, or `drop`. Anything else is an
+    /// error, so a typing mistake never decides about databases.
+    pub fn setting(value: Option<&str>) -> Result<Self> {
+        match value.map(str::trim) {
+            None | Some("" | "report") => Ok(Self::Report),
+            Some("drop") => Ok(Self::Drop),
+            Some(_) => Err(Error::Internal(
+                "RUUM_DATABASE_ORPHANS must be `report` or `drop`".into(),
+            )),
+        }
+    }
+}
+
+/// How often the server looks for unknown engine databases. In the mode [`Orphans::Drop`] a
+/// database must be unknown in two looks, so for at least this long.
+pub const ORPHAN_SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// The state of the look for unknown engine databases (T-192 part 2) in one server.
+///
+/// It drops a database only when all of this holds: the owner set [`Orphans::Drop`]; no
+/// `databases` row and no running job names it; it was unknown for `min_age` already; the engine
+/// has no mark that it was handed out; its tenant is one of this platform; and its node is gone.
+pub struct OrphanSweep {
+    pub(super) mode: Orphans,
+    pub(super) min_age: Duration,
+    pub(super) seen: HashMap<String, tokio::time::Instant>,
+}
+
+impl OrphanSweep {
+    pub fn new(mode: Orphans) -> Self {
+        Self {
+            mode,
+            min_age: ORPHAN_SWEEP_EVERY - Duration::from_secs(60),
+            seen: HashMap::new(),
+        }
+    }
+}
+
+/// What one look found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrphanRound {
+    pub found: Vec<DatabaseRef>,
+    pub dropped: Vec<DatabaseRef>,
+}
+
+/// The most unknown databases that one look names in the log; the count is always whole.
+const MAX_ORPHANS_NAMED: usize = 50;
+
+/// Takes over database jobs every [`COPY_SWEEP_EVERY`] and looks for unknown engine databases
+/// every [`ORPHAN_SWEEP_EVERY`], as a task of the server (card DBCOPY). A failed round does not
+/// stop it.
+pub async fn run_copy_sweeper(service: Arc<super::DatabaseService>, orphans: Orphans) {
+    let looks = service.clone();
+    tokio::spawn(async move {
+        let mut sweep = OrphanSweep::new(orphans);
+        let mut tick = tokio::time::interval(ORPHAN_SWEEP_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match looks.sweep_orphan_databases(&mut sweep).await {
+                Ok(round) => log_orphans(&round),
+                Err(e) => tracing::warn!(
+                    error = %error_text(&e),
+                    "the look for unknown engine databases failed"
+                ),
+            }
+        }
+    });
+    let mut tick = tokio::time::interval(COPY_SWEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match service.take_over_copy_jobs().await {
+            Ok(tasks) if tasks.is_empty() => {}
+            Ok(tasks) => tracing::info!(jobs = tasks.len(), "took over database jobs"),
+            Err(e) => tracing::warn!(
+                error = %error_text(&e),
+                "the look for database jobs failed"
+            ),
+        }
+    }
+}
+
+fn log_orphans(round: &OrphanRound) {
+    if round.found.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        count = round.found.len(),
+        dropped = round.dropped.len(),
+        "engine databases that no row and no job names (RUUM_DATABASE_ORPHANS)"
+    );
+    for db in round.found.iter().take(MAX_ORPHANS_NAMED) {
+        tracing::warn!(
+            tenant = %db.tenant_id,
+            node = %db.node_id,
+            cluster = %db.cluster,
+            engine_name = %db.engine_name,
+            dropped = round.dropped.contains(db),
+            "unknown engine database"
+        );
     }
 }
 

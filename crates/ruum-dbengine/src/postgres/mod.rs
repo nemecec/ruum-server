@@ -37,6 +37,7 @@ mod split;
 #[cfg(test)]
 mod tests;
 mod truncate;
+mod unfinished;
 mod values;
 
 use crate::DatabaseEngine;
@@ -353,6 +354,13 @@ pub(crate) fn neutral_name(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(rand::random::<[u8; 8]>()))
 }
 
+/// The name of a database to make: the caller's ([`NewDatabase::engine_name`]) or a fresh one.
+pub(crate) fn name_for(new: &NewDatabase) -> String {
+    new.engine_name
+        .clone()
+        .unwrap_or_else(|| neutral_name("d_"))
+}
+
 impl PostgresEngine {
     /// Connects to the data cluster as `ruum_dbhost`.
     pub async fn connect(config: PostgresConfig) -> Result<PostgresEngine, EngineError> {
@@ -528,6 +536,38 @@ impl DatabaseEngine for PostgresEngine {
         copy::drop_database(self, db).await
     }
 
+    fn new_database_ref(&self, tenant_id: Uuid, node_id: Uuid) -> DatabaseRef {
+        DatabaseRef {
+            tenant_id,
+            node_id,
+            cluster: self.config.cluster.clone(),
+            engine_name: neutral_name("d_"),
+        }
+    }
+
+    async fn drop_unfinished(
+        &self,
+        db: &DatabaseRef,
+        with_roles: bool,
+    ) -> Result<bool, EngineError> {
+        unfinished::drop_unfinished(self, db, with_roles).await
+    }
+
+    async fn mark_in_use(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        unfinished::mark_in_use(self, db).await
+    }
+
+    async fn unmarked(&self, names: &[String]) -> Result<Vec<String>, EngineError> {
+        unfinished::unmarked(self, names).await
+    }
+
+    async fn unknown_databases(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<UnknownDatabase>, EngineError> {
+        unfinished::unknown(self, known).await
+    }
+
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError> {
         let state = self.resolve(db).await?;
         let _gate = self.enter(&state).await?;
@@ -698,7 +738,9 @@ impl DatabaseEngine for PostgresEngine {
         at: &RestorePointMark,
         key: &PseudonymKey,
     ) -> Result<(), EngineError> {
-        copy::restore_in_place(self, db, at, key).await
+        copy::restore_in_place(self, db, at, key).await?;
+        unfinished::mark_again(self, db).await;
+        Ok(())
     }
 
     async fn restore_in_place_keeping(
@@ -709,7 +751,9 @@ impl DatabaseEngine for PostgresEngine {
         safety: &RestorePointMark,
         fence: &dyn crate::Fence,
     ) -> Result<(), crate::RestoreFailure> {
-        copy::restore_in_place_keeping(self, db, at, key, Some((safety, fence))).await
+        copy::restore_in_place_keeping(self, db, at, key, Some((safety, fence))).await?;
+        unfinished::mark_again(self, db).await;
+        Ok(())
     }
 
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError> {

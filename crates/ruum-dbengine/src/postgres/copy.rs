@@ -2121,7 +2121,7 @@ pub(crate) async fn copy_database(
     key: &PseudonymKey,
 ) -> Result<CreatedDatabase, EngineError> {
     let state = engine.resolve(source).await?;
-    let name = neutral_name("d_");
+    let name = super::name_for(new);
     let new_roles = setup::new_roles();
     {
         // The lifecycle lock too (review D-4): the restore point sweep opens a database that
@@ -2510,7 +2510,7 @@ pub(crate) async fn restore_into_new(
         crate::check_snapshot_capacity(points.len())?;
         find_point(&points, at)?
     };
-    let name = neutral_name("d_");
+    let name = super::name_for(new);
     let new_roles = setup::new_roles();
     // Registered in the source until the copy is handed over, so a process that stops half way
     // leaves no copy that the cap and the sweep cannot see (review D-4, Kimi finding 5).

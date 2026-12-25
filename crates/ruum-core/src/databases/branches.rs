@@ -11,13 +11,13 @@
 //!   (`409 conflict`), not larger than the branch limit (`422 database_too_large`), and the plan
 //!   must have room for another branch (`plan_limit_reached`). Then the branch node (a child of
 //!   the source, so it inherits the grants) with the source's manifest and `template` naming
-//!   the source, and the provider makes the branch in a task ([`make_branch`]). The answer is
+//!   the source, and the provider makes the branch in a task (`make_branch`). The answer is
 //!   `202` with status `provisioning`.
 //! - Data (card D-3b): `masked` (the default), `schema_only` (no rows) or `full` (real data:
 //!   only a person with `manage` on the source, decision 0004-7; an agent gets `403
 //!   user_required`, a person without `manage` gets `403`, before anything is made).
 //!
-//! [`make_branch`] (the provider's task): the engine copy of the source (Postgres drains the
+//! `make_branch` (the provider's task): the engine copy of the source (Postgres drains the
 //! source first, decision 0004-27) with the data asked for. A `masked` copy masks what the
 //! lens of the source masks ([`super::provider::mask_plan`]: each column of the database's own
 //! schema by its class, `personal` when it has none): `personal` becomes the pseudonym of the
@@ -41,7 +41,10 @@
 //! section 8.5. A `full` branch is no draft branch: an agent needs `write_live` there.
 
 use super::classes::{ColumnRow, LiveColumn, live_columns, plan, user_schema};
-use super::provider::ProviderDeps;
+use super::copy_jobs::{CopyFinish, CopyMade, FinishOutcome};
+#[cfg(test)]
+use super::provider::CopyKillPoint;
+use super::provider::{Attempt, MadeOutcome};
 use super::{
     Database, DatabaseRow, DatabaseService, NODE_TYPE, PROVIDER_ID, engine_not_available, in_trash,
     refuse_share_link,
@@ -58,7 +61,7 @@ use crate::providers::{
     invalid, node_not_found,
 };
 use crate::tenants::database_limits;
-use ruum_dbengine::{CopyData, EngineError, NewDatabase, PseudonymKey};
+use ruum_dbengine::{CopyData, EngineError, NewDatabase};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -107,6 +110,10 @@ fn too_large(size: i64, max: i64) -> Error {
 fn engine_error(e: EngineError) -> Error {
     match e {
         EngineError::NotReady => Error::Api(super::query::not_ready_error()),
+        // The same call fails the same way again (a masked copy of a view with a trigger).
+        EngineError::Unsupported(_) => {
+            invalid("the database engine does not support this branch", "engine")
+        }
         other => Error::Internal(format!("database engine: {other}")),
     }
 }
@@ -186,7 +193,7 @@ pub fn left_out_message(left_out: &[String]) -> Option<String> {
 }
 
 /// The platform principal pair of a provider request.
-fn actor_of(by: ActorPair) -> Actor {
+pub(super) fn actor_of(by: ActorPair) -> Actor {
     let kind = match by.actor.kind {
         ProviderPrincipalKind::User => PrincipalKind::User,
         ProviderPrincipalKind::Group => PrincipalKind::Group,
@@ -203,27 +210,16 @@ fn actor_of(by: ActorPair) -> Actor {
     }
 }
 
-/// What [`make_branch`] made.
-pub(super) struct MadeBranch {
-    /// The key of the branch's lens.
-    pub key: PseudonymKey,
-    /// The constraints that the masking left out (`table.name`), for the status.
-    pub left_out: Vec<String>,
-}
-
-/// Makes the branch `target` of `source` in the engine and writes its rows (the provider's
-/// task, cards D-3a and D-3b). `version` is the branch's first manifest version; `by` asked for
-/// the branch. Leaves no engine database without its row, and no row without its engine
-/// database.
-pub(super) async fn make_branch(
-    deps: &ProviderDeps,
-    tenant: TenantId,
-    source: NodeId,
-    target: NodeId,
-    version: VersionId,
-    data: DataCopy,
-    by: ActorPair,
-) -> Result<MadeBranch> {
+/// Makes the branch of a job in the engine and writes its rows under the job's lease (cards D-3a,
+/// D-3b and DBCOPY). `job.version_id` is the branch's first manifest version; `job.actor` asked
+/// for the branch. The caller drops the engine database when this does not commit.
+pub(super) async fn make_branch(attempt: &Attempt<'_>) -> Result<MadeOutcome> {
+    let (deps, job) = (attempt.deps, attempt.job);
+    let (tenant, target, version) = (job.tenant_id, job.node_id, job.version_id);
+    let source = job
+        .source_node_id
+        .ok_or_else(|| Error::Internal("a branch job has no source_node_id".into()))?;
+    let data = job.data.unwrap_or(DataCopy::Masked);
     let src = deps
         .store
         .get(tenant, source)
@@ -250,10 +246,23 @@ pub(super) async fn make_branch(
     // DB-2 (card D-2): the source's migration lock from before the engine copy until the
     // branch's rows (with the copies of the applied migration rows) are written, so no
     // migration of the source runs in between. Released when this function returns.
-    let _migrations = deps
+    let mut lock = deps
         .store
         .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
         .await?;
+    if job.attempts > 1 {
+        super::provider::reopen_source(deps, &src, &mut lock).await?;
+    }
+    // DB-4: measure the source size again under the migration lock right before the copy, so a
+    // source that grew past the branch limit after `create_branch` admitted it is refused here.
+    let current_size = engine
+        .size_bytes(&src.database_ref())
+        .await
+        .map_err(engine_error)?;
+    let current_size = i64::try_from(current_size).unwrap_or(i64::MAX);
+    if current_size > deps.max_branch_source_bytes {
+        return Err(too_large(current_size, deps.max_branch_source_bytes));
+    }
     let mut masked_from = None;
     // What the data of a masked branch was masked with: a class that becomes stricter later
     // shows against it (card MAIL-1, DATABASES-4).
@@ -303,6 +312,13 @@ pub(super) async fn make_branch(
             CopyData::Masked(plan)
         }
     };
+    let Some(db) = attempt.name(&*engine).await? else {
+        return Ok(MadeOutcome::LeaseLost);
+    };
+    #[cfg(test)]
+    if attempt.killed(CopyKillPoint::AfterNameBeforeEngine).await {
+        return Ok(MadeOutcome::Killed);
+    }
     let created = engine
         .copy_database(
             &src.database_ref(),
@@ -312,85 +328,99 @@ pub(super) async fn make_branch(
                 node_id: target.0,
                 engine_version: src.engine_version.clone(),
                 extensions: src.extensions.clone(),
+                engine_name: Some(db.engine_name),
             },
             &copy,
             &key,
         )
         .await
         .map_err(engine_error)?;
-    let rest = async {
-        // A class of the source that became stricter between the plan and the engine's copy
-        // would leave its values in clear (Kimi review of D-3b, finding 2): the classes are
-        // read again now, after the copy, and the branch fails when the plan would differ.
-        if let Some((catalog, columns)) = &masked_from {
-            super::provider::require_same_mask_plan(
-                deps,
-                tenant,
-                source,
-                src.engine,
-                engine.kind(),
-                catalog,
-                columns,
-            )
-            .await?;
-        }
-        // The lens of the branch, from its manifest and the source's column rows.
-        let manifest = deps
-            .store
-            .manifest(tenant, version)
-            .await?
-            .ok_or_else(|| Error::Internal("the manifest of a branch is missing".into()))?;
-        let source_rows = deps.columns.list(tenant, source).await?;
-        let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
-        sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
-        let catalog = engine
-            .sync_lens(&created.database, &key, &sync)
-            .await
-            .map_err(engine_error)?;
-        let size_bytes = engine
-            .size_bytes(&created.database)
-            .await
-            .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        let row = DatabaseRow {
-            tenant_id: tenant,
-            node_id: target,
-            engine: src.engine,
-            engine_version: src.engine_version.clone(),
-            cluster: created.database.cluster.clone(),
-            engine_name: created.database.engine_name.clone(),
-            branch_of: Some(source),
-            branch_data: Some(data),
-            key_node_id,
-            extensions: src.extensions.clone(),
-            size_bytes,
-        };
-        let live = live_columns(&catalog, user_schema(src.engine));
-        let columns = branch_columns(&source_rows, &live, version, crate::now());
-        // One transaction: the `databases` row, the roles, the copied migration rows and the
-        // column rows (review D-3a 1). A catalog sync never sees the row without its columns,
-        // and a restart never leaves a row (`ready`) without them.
-        deps.store
-            .insert_branch(
-                &row,
-                &created.roles,
-                &columns,
-                &super::BranchCreated {
-                    by: actor_of(by),
+    #[cfg(test)]
+    if attempt.killed(CopyKillPoint::AfterEngineBeforeFinish).await {
+        return Ok(MadeOutcome::Killed);
+    }
+    let message = left_out_message(&created.left_out);
+    // A class of the source that became stricter between the plan and the engine's copy
+    // would leave its values in clear (Kimi review of D-3b, finding 2): the classes are
+    // read again now, after the copy, and the branch fails when the plan would differ.
+    if let Some((catalog, columns)) = &masked_from {
+        super::provider::require_same_mask_plan(
+            deps,
+            tenant,
+            source,
+            src.engine,
+            engine.kind(),
+            catalog,
+            columns,
+        )
+        .await?;
+    }
+    // The lens of the branch, from its manifest and the source's column rows.
+    let manifest = deps
+        .store
+        .manifest(tenant, version)
+        .await?
+        .ok_or_else(|| Error::Internal("the manifest of a branch is missing".into()))?;
+    let source_rows = deps.columns.list(tenant, source).await?;
+    let mut sync = super::query::interim_catalog_sync(src.engine, &manifest);
+    sync.classes = super::classes::starting_classes(&source_rows, &sync.classes);
+    let catalog = engine
+        .sync_lens(&created.database, &key, &sync)
+        .await
+        .map_err(engine_error)?;
+    let size_bytes = engine
+        .size_bytes(&created.database)
+        .await
+        .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let row = DatabaseRow {
+        tenant_id: tenant,
+        node_id: target,
+        engine: src.engine,
+        engine_version: src.engine_version.clone(),
+        cluster: created.database.cluster.clone(),
+        engine_name: created.database.engine_name.clone(),
+        branch_of: Some(source),
+        branch_data: Some(data),
+        key_node_id,
+        extensions: src.extensions.clone(),
+        size_bytes,
+    };
+    let live = live_columns(&catalog, user_schema(src.engine));
+    let columns = branch_columns(&source_rows, &live, version, crate::now());
+    // One transaction: verify the lease, mark the job ready, and write the `databases` row,
+    // roles, copied migration rows, column rows and `database.branch_created` journal entry.
+    if !attempt.may_commit().await? {
+        return Ok(MadeOutcome::LeaseLost);
+    }
+    let done = deps
+        .store
+        .finish_copy_job(
+            attempt.claim_token,
+            &row,
+            &created.roles,
+            &columns,
+            CopyFinish::Branch {
+                created: &super::BranchCreated {
+                    by: job.actor,
                     constraints_left_out: created.left_out.len(),
                     masked_as,
                 },
-            )
-            .await
-    }
-    .await;
-    if let Err(e) = rest {
-        let _ = engine.drop_database(&created.database).await;
-        return Err(e);
-    }
-    Ok(MadeBranch {
-        key,
-        left_out: created.left_out,
+                lock: &mut lock,
+            },
+            CopyMade {
+                version,
+                message: message.as_deref(),
+            },
+        )
+        .await?;
+    Ok(match done {
+        FinishOutcome::Committed => MadeOutcome::Committed {
+            key,
+            version,
+            message,
+        },
+        FinishOutcome::LeaseLost => MadeOutcome::LeaseLost,
     })
 }
 
@@ -503,9 +533,9 @@ impl DatabaseService {
         d.store.created(&written.value, version, &manifest);
         // The branch counts now: another new branch or a plan change may go on.
         drop(limits_hold);
-        // Start the copy. A failure here leaves the row `provisioning`; after a restart the
-        // reconciler's create of the node is refused (`branch_source_lost`), so it ends
-        // `failed`.
+        // Start the copy. The same create goes again when the platform's database did not answer
+        // (the job is written once); a branch that still has no job ends `failed` now, because
+        // nothing else would start it.
         let create = CreateTypedNodeRequest {
             tenant_id: ctx.tenant,
             node_id: node,
@@ -520,15 +550,8 @@ impl DatabaseService {
             by: ctx.actor.into(),
         };
         let delivery = crate::providers::reconciler::create_delivery_id(ctx.tenant, node, version);
-        use crate::providers::Provider;
-        match d.provider.create_typed_node(delivery, create).await {
-            Ok(reply) => self.store_status(ctx.tenant, reply.into_inner()).await,
-            Err(e) => tracing::warn!(
-                tenant = %ctx.tenant,
-                node = %node,
-                error = %crate::providers::store::error_text(&e),
-                "createTypedNode of a branch failed"
-            ),
+        if let Some(status) = d.provider.start_branch(delivery, create).await {
+            self.store_status(ctx.tenant, status).await;
         }
         let db = self.view(ctx, written.value).await?;
         Ok(Written {
