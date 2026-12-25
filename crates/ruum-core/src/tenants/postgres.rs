@@ -1801,11 +1801,12 @@ impl TenantStore for PgTenantStore {
         // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
         // insert, as it dates a removal: an accept compares the two (`left_at`). It is always later
         // than each role change that is already stored: such a time can be ahead of the clock,
-        // because it covers the invitations of before the change (card INV-ROLE).
+        // because it covers the invitations of before the change (card INV-ROLE). The end does not
+        // follow that time: an invitation works for `INVITATION_DAYS` from now.
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
-             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, c.at + make_interval(days => $9), $10 \
+             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, n.at + make_interval(days => $9), $10 \
              from (select clock_timestamp() as at) n cross join lateral \
              (select greatest(n.at, (select max(m.role_lowered_at) + interval '1 microsecond' \
               from memberships m where m.tenant_id = $2)) as at) c returning {INVITATION_COLS}"

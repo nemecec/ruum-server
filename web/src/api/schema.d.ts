@@ -497,7 +497,9 @@ export interface paths {
          *     `role` or `content_role` than the new one (`waiting_invitations_ended` in the
          *     `member.role_changed` audit entry). Open invitations made at or before the change cannot
          *     raise the member's role or content role on acceptance (`acceptInvitation`). Invitations
-         *     sent after the change work as usual.
+         *     sent after the change work as usual. The rule is about this member's account: an open
+         *     invitation to another address stays open for the person it was sent to, until it ends or
+         *     an admin revokes it (`revokeInvitation`).
          */
         patch: operations["updateMember"];
         trace?: never;

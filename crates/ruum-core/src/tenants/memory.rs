@@ -487,6 +487,18 @@ impl TenantStore for MemoryTenantStore {
             let (old, new) = ((old, old_content), (role, content));
             let lowered = rules::lowers_role(old, new);
             let now = crate::now();
+            // Never before the newest open invitation in the tenant, as in Postgres (card
+            // INV-ROLE).
+            let newest_open = st
+                .invitations
+                .values()
+                .filter(|r| {
+                    r.inv.tenant_id == ctx.tenant
+                        && r.inv.accepted_at.is_none()
+                        && r.revoked_at.is_none()
+                })
+                .map(|r| r.inv.created_at)
+                .max();
             if old != new
                 && let Some(m) = st.memberships.get_mut(&(ctx.tenant, user))
             {
@@ -496,7 +508,7 @@ impl TenantStore for MemoryTenantStore {
                 // (decision 0002-6 with 0003-1).
                 m.role_since = now;
                 if lowered {
-                    m.role_lowered_at = Some(m.role_lowered_at.map_or(now, |prev| prev.max(now)));
+                    m.role_lowered_at = m.role_lowered_at.max(newest_open).max(Some(now));
                 }
             }
             // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
@@ -682,16 +694,16 @@ impl TenantStore for MemoryTenantStore {
         }
         let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
-            // Later than each role change that is already stored, as in Postgres (card INV-ROLE).
+            // Later than each role change that is already stored, and the end counts from now, as
+            // in Postgres (card INV-ROLE).
             let lowered = st
                 .memberships
                 .iter()
                 .filter(|((t, _), _)| *t == ctx.tenant)
                 .filter_map(|(_, m)| m.role_lowered_at)
                 .max();
-            let now = lowered.map_or_else(crate::now, |l| {
-                crate::now().max(l + time::Duration::microseconds(1))
-            });
+            let now = crate::now();
+            let made = lowered.map_or(now, |l| now.max(l + time::Duration::microseconds(1)));
             require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let t = st
                 .tenants
@@ -734,7 +746,7 @@ impl TenantStore for MemoryTenantStore {
                 role,
                 content_role,
                 invited_by: ctx.actor,
-                created_at: now,
+                created_at: made,
                 expires_at: now + time::Duration::days(INVITATION_DAYS),
                 accepted_at: None,
             };

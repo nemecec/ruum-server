@@ -220,6 +220,11 @@ impl NodeStore for Roots {
 
 /// The in-memory area, with a node store that knows the tenant roots.
 pub(crate) fn memory() -> Area {
+    memory_with_state().0
+}
+
+/// [`memory`], and the state behind it, for a test that sets a time.
+pub(crate) fn memory_with_state() -> (Area, Arc<memory::MemoryArea>) {
     let roots = Arc::new(Roots::default());
     let mailer = Arc::new(MemoryMailer::default());
     let tokens: Arc<dyn TokenIssuer> = Arc::new(memory::MemoryTokenIssuer::default());
@@ -237,17 +242,18 @@ pub(crate) fn memory() -> Area {
         audit: Some(audit.clone()),
         ..memory::MemoryDeps::default()
     }));
-    Area {
+    let stores = Area {
         tenants: Arc::new(crate::tenants::memory::MemoryTenantStore::new(area.clone())),
         identity: Arc::new(memory::MemoryIdentityStore::new(area.clone())),
         agents: Arc::new(crate::agents::memory::MemoryAgentStore::new(area.clone())),
-        oauth: Arc::new(crate::agents::oauth::MemoryOAuthServer::new(area)),
+        oauth: Arc::new(crate::agents::oauth::MemoryOAuthServer::new(area.clone())),
         tokens,
         mailer,
         audit,
         pool: None,
         authz: Some(authz),
-    }
+    };
+    (stores, area)
 }
 
 /// The Postgres area on a test database.
