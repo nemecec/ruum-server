@@ -398,7 +398,10 @@ impl Follower {
 
     /// The gateway does not know what changed before its cursor.
     async fn start_again(&mut self, gw: &Gateway) -> Duration {
+        let spread = self.config.spread.mul_f64(rand::random());
         if !std::mem::replace(&mut self.began, true) {
+            // The core of all gateways can have got its feed just now.
+            tokio::time::sleep(spread).await;
             gw.drop_all();
             return Duration::ZERO;
         }
@@ -409,7 +412,7 @@ impl Follower {
         {
             return LOST_PAUSE;
         }
-        tokio::time::sleep(self.config.spread.mul_f64(rand::random())).await;
+        tokio::time::sleep(spread).await;
         gw.drop_all();
         self.dropped_all = Some(Instant::now());
         tracing::info!(target: "ruum::gateway", "lost its place in the feed of changes; the caches start again");
