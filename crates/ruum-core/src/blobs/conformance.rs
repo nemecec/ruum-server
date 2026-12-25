@@ -1090,6 +1090,73 @@ async fn a_comparison_reads_what_it_selected(h: &dyn Harness, other: &dyn Harnes
     assert_eq!(ran(), before);
 }
 
+/// A diff plugin for file names with this ending, which may fail on every content.
+struct ByName {
+    id: &'static str,
+    ending: &'static str,
+    priority: u32,
+    fails: bool,
+}
+
+impl crate::versions::DiffPlugin for ByName {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn matches(&self, info: &crate::versions::diff::ContentInfo<'_>) -> Option<u32> {
+        info.name.ends_with(self.ending).then_some(self.priority)
+    }
+    fn diff(&self, _: &[u8], _: &[u8]) -> crate::Result<crate::versions::DiffResult> {
+        if self.fails {
+            return Err(Error::Internal("not this content".into()));
+        }
+        let mut r = crate::versions::plugins::binary_result(0, 1, false);
+        r.plugin = self.id.into();
+        Ok(r)
+    }
+}
+
+/// Backlog T-570: when the first plugin fails, the name of the file says which one comes next. A
+/// file with the same contents and another name does not get that plugin's kept result.
+async fn a_kept_fallback_is_for_the_same_plugins_only(h: &dyn Harness) {
+    use crate::versions::diff::{DiffRegistry, DiffService, PluginDiffService};
+    let by_name = |id, ending, priority, fails| -> Box<dyn crate::versions::DiffPlugin> {
+        Box::new(ByName {
+            id,
+            ending,
+            priority,
+            fails,
+        })
+    };
+    let diffs = PluginDiffService::with_registry(
+        h.nodes(),
+        h.versions(),
+        h.transfers(),
+        DiffRegistry::new(vec![
+            by_name("first@1.0.0", "", 30, true),
+            by_name("better@1.0.0", ".better", 20, false),
+            by_name("plain@1.0.0", "", 10, false),
+        ]),
+    );
+    let owner = h.owner();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let t = h.transfers();
+    for (name, plugin) in [
+        ("a.txt", "plain@1.0.0"),
+        ("a.better", "better@1.0.0"),
+        ("b.txt", "plain@1.0.0"),
+    ] {
+        let target = new_file(h.docs(), name, OnConflict::Fail);
+        let (node, v1) = upload(&*t, &owner, target, b"old").await.unwrap();
+        h.know(&node);
+        let new = Bytes::from_static(b"new");
+        let saved = t.put_content(&editor, node.id, new, None, None).await;
+        let v2 = saved.unwrap().value.1.id;
+        assert_ne!(v1.id, v2);
+        let r = diffs.diff(&owner, node.id, v1.id, v2, None).await.unwrap();
+        assert_eq!(r.plugin, plugin, "{name}");
+    }
+}
+
 struct MemoryHarness(World);
 
 #[async_trait]
@@ -1194,6 +1261,11 @@ async fn memory_upload_names_are_normalized() {
 async fn memory_a_comparison_reads_what_it_selected() {
     let (h, other) = (World::new().await, World::new().await);
     a_comparison_reads_what_it_selected(&MemoryHarness(h), &MemoryHarness(other)).await;
+}
+
+#[tokio::test]
+async fn memory_a_kept_fallback_is_for_the_same_plugins_only() {
+    a_kept_fallback_is_for_the_same_plugins_only(&MemoryHarness(World::new().await)).await;
 }
 
 #[tokio::test]
@@ -1634,6 +1706,11 @@ async fn postgres_a_comparison_reads_what_it_selected(pool: PgPool) {
     let h = PgHarness::new(pool.clone()).await;
     let other = PgHarness::new(pool).await;
     a_comparison_reads_what_it_selected(&h, &other).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_kept_fallback_is_for_the_same_plugins_only(pool: PgPool) {
+    a_kept_fallback_is_for_the_same_plugins_only(&PgHarness::new(pool).await).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
