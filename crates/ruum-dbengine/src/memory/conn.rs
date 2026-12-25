@@ -330,7 +330,8 @@ fn run_statement(
 }
 
 /// Runs a migration's `up` as `owner` in one transaction. Returns the catalog that `up` left,
-/// read inside its transaction. Rolls back on any failure, and always for a dry run.
+/// read inside its transaction. Refuses a table or column name that the platform cannot hold
+/// ([`crate::check_table_names`]). Rolls back on any failure, and always for a dry run.
 pub(crate) fn run_up(
     conn: &Connection,
     guard: &Guard,
@@ -340,7 +341,11 @@ pub(crate) fn run_up(
     guard.start_timer(Instant::now() + request.timeout);
     let result = run_batch(conn, guard, &request.up);
     guard.stop_timer();
-    let result = result.and_then(|()| catalog(conn));
+    let result = result.and_then(|()| {
+        let catalog = catalog(conn)?;
+        crate::check_table_names(&catalog)?;
+        Ok(catalog)
+    });
     match &result {
         Ok(_) if !request.dry_run => commit(conn)?,
         _ => rollback_if_open(conn),

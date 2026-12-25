@@ -2598,7 +2598,8 @@ export interface paths {
          *     column that the agent reads as `normal`, and never overwrites real values with
          *     pseudonyms. With `read_personal` the same holds for `secret` columns, and for people
          *     without `manage` for `secret` columns. Destructive statements (`DROP`, `TRUNCATE`, `DELETE` or `UPDATE`
-         *     without `WHERE`, and schema changes outside a migration) from an agent never run at
+         *     without `WHERE`, a `MERGE` that deletes matched rows without a condition on the changed
+         *     table, and schema changes outside a migration) from an agent never run at
          *     once: the answer is `202` with a pending `DatabaseApproval` that names the statement
          *     and the estimated number of rows; a person decides it (`decideDatabaseApproval`), and
          *     the agent sends the same statement again with `approval_id`. The approval works once,
@@ -2809,7 +2810,7 @@ export interface paths {
          * The data class of every column
          * @description Every column of the database with its effective class, its confirmed class and the
          *     newest suggestion (section 8.5). A column that no person confirmed counts as
-         *     `personal`; on Postgres a column of a new partition or inheritance child has the class of
+         *     `personal`, or as `secret` when it was `secret` under another name; on Postgres a column of a new partition or inheritance child has the class of
          *     its parent's column until then, and a column of a parent table is at least as strict as
          *     the same column of its children. Needs `view`. `unconfirmed=true` lists only the columns that wait for a
          *     person; this is the short pre-filled list of the approval.
@@ -2952,8 +2953,11 @@ export interface paths {
          *     renames or retypes, every column of a table that it renames, swaps or rebuilds, and a
          *     column that is dropped and added again under the same name return to unconfirmed
          *     (`personal`), whatever the old class was. So a rename never moves a confirmed `normal`
-         *     class onto `personal` or `secret` data. The same holds for schema changes outside a
-         *     migration.
+         *     class onto `personal` or `secret` data. A `secret` column that gets another name, also
+         *     with its table, counts as `secret` and not as `personal` until a person confirms its
+         *     class. (SQLite has no identity of a column: when a `secret` column goes away, every column
+         *     that is new in the same change counts as `secret` until a person confirms it.) The same
+         *     holds for schema changes outside a migration.
          *
          *     `dry_run: true` runs the migration and rolls it back, and reports the new columns. A dry
          *     run runs as the schema owner and takes the same locks as the migration, so an agent may
@@ -6576,7 +6580,7 @@ export interface components {
         };
         DatabaseColumn: components["schemas"]["ColumnRef"] & {
             type: string;
-            /** @description The effective class (`personal` while unconfirmed; with the rules for parent tables and partitions of `listDatabaseColumns`). */
+            /** @description The effective class (`personal` while unconfirmed, `secret` for a renamed `secret` column; with the rules for parent tables and partitions of `listDatabaseColumns`). */
             data_class: components["schemas"]["DataClass"];
             confirmed_class: components["schemas"]["DataClass"] | null;
             confirmed_by: components["schemas"]["Uuid"] | null;

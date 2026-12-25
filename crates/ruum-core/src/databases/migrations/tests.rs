@@ -556,6 +556,123 @@ async fn refused_statements_write_nothing() {
     assert_eq!(status, 403);
 }
 
+#[tokio::test]
+async fn sqlite_migrations_keep_a_renamed_secret() {
+    let w = world().await;
+    let node = database(&w, "Labels", sqlite()).await;
+    let db = &w.s.databases;
+    let person = ctx(w.team.id, w.alice);
+    let init = with_classes(
+        req("0001_labels", "create table labels (title text)"),
+        &[("main.labels.title", DataClass::Secret)],
+    );
+    ran(db.apply_migration(&person, node, init, "").await.unwrap());
+    ran(db
+        .apply_migration(
+            &person,
+            node,
+            req("0002_archive", "alter table labels rename to archive"),
+            "",
+        )
+        .await
+        .unwrap());
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    give_write_live(&w, node, &agent).await;
+    let (status, name, _) = code(
+        db.apply_migration(
+            &agent_ctx(&agent),
+            node,
+            req("0003_totals", "create table totals as select 1 as total"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!((status, name.as_str()), (403, "class_read_required"));
+
+    // The class that a person gives with a migration ends it.
+    let rename = with_classes(
+        req(
+            "0004_names",
+            "alter table archive rename column title to label",
+        ),
+        &[("main.archive.label", DataClass::Normal)],
+    );
+    ran(db.apply_migration(&person, node, rename, "").await.unwrap());
+    let rows = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let label = rows
+        .iter()
+        .find(|r| r.is_live() && r.column.column == "label");
+    assert_eq!(effective_class(label.unwrap()), DataClass::Normal);
+}
+
+/// A schema change that leaves a table or column with a name that the column store cannot hold is
+/// rolled back, and the error names it; so the sync of the classes never has to refuse one.
+#[tokio::test]
+async fn sqlite_migrations_refuse_a_name_without_a_class() {
+    let w = world().await;
+    let node = database(&w, "Labels", sqlite()).await;
+    let db = &w.s.databases;
+    let person = ctx(w.team.id, w.alice);
+    let init = with_classes(
+        req("0001_labels", "create table labels (title text)"),
+        &[("main.labels.title", DataClass::Secret)],
+    );
+    ran(db.apply_migration(&person, node, init, "").await.unwrap());
+    let long = "x".repeat(64);
+    for (i, (up, name)) in [
+        (
+            format!("alter table labels rename column title to {long}"),
+            &long[..63],
+        ),
+        (
+            format!("alter table labels rename to '{long}'"),
+            &long[..63],
+        ),
+        (
+            "alter table labels rename column title to \"\"".to_string(),
+            "\"\"",
+        ),
+        (
+            format!("create table '{long}' as select title from labels; drop table labels"),
+            &long[..63],
+        ),
+        (
+            format!("create table other as select title '{long}' from labels; drop table labels"),
+            &long[..63],
+        ),
+        (format!("create table other ('{long}' text)"), &long[..63]),
+        (
+            "create table other as select coalesce(title, 'a text that is longer than a name of a \
+             column can be, by far') from labels"
+                .to_string(),
+            "coalesce(title",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err = db
+            .apply_migration(&person, node, req(&format!("0002_long_{i}"), up), "")
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(err.code.as_str(), "statement_not_allowed", "{up}");
+        assert!(err.message.contains(name), "{up}: {err:?}");
+    }
+    // The database goes on: other migrations, long names that no column has, and the column is still
+    // `secret`.
+    let next = format!(
+        "create table other (id integer check (id <> '{long}')); create index {long} on other (id)"
+    );
+    let next = req("0003_other", &next);
+    ran(db.apply_migration(&person, node, next, "").await.unwrap());
+    let rows = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let title = rows
+        .iter()
+        .find(|r| r.is_live() && r.column.column == "title");
+    assert_eq!(effective_class(title.unwrap()), DataClass::Secret);
+}
+
 /// An agent on live: without `write_live` 403 (no approval); its dry run 403 user_required
 /// before the lock (the lock is held here) and without an approval; with `write_live` 202
 /// with the normalized `up` (S-32) and nothing runs; then the approval binds the database, the
@@ -2448,6 +2565,10 @@ async fn a_restore_on_the_postgres_engine_keeps_secret_columns_hidden() {
         )
         .await
         .unwrap());
+    let masked = pg_run(&w, node, RoleKind::Read, "select other from users").await;
+    assert_eq!(masked.len(), 1);
+    assert_ne!(masked[0][0], Cell::Text("hush".into()));
+
     let restore = async |target: Target| {
         let made = db
             .restore_database(

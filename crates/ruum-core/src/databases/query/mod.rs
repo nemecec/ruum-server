@@ -1359,6 +1359,25 @@ async fn run(
         .map_or(s.statement_timeout_ms, |ms| ms.min(s.statement_timeout_ms));
     let max_rows = req.max_rows.map_or(s.max_rows, |n| n.min(s.max_rows));
     let timeout = Duration::from_millis(timeout_ms);
+    // 7a-2. A schema change on the migration path (step 8) holds the migration lock of the database, as
+    // a migration does: no other schema change that goes through the platform can come between the
+    // check of the `secret` columns below, or that of an agent's migration, and the run (card A2W-2).
+    let on_migration_path =
+        schema_change && (kind == RoleKind::Owner || needs_approval && req.approval_id.is_some());
+    let _lock = if on_migration_path {
+        let lock = d
+            .store
+            .lock_migrations(ctx.tenant, id, super::migrations::LOCK_WAIT)
+            .await?;
+        // A restore that ended while this call waited can have put another database in its place.
+        let now = d.store.get(ctx.tenant, id).await?;
+        if now.is_none_or(|now| now.database_ref() != row.database_ref()) {
+            return Err(not_ready_error().into());
+        }
+        Some(lock)
+    } else {
+        None
+    };
     // 7b. Check for a restore again right before the engine runs the statement (review D-4):
     // the checks above can take a while, and an in-place restore that became visible since
     // must not lose a write that runs after its safety snapshot.

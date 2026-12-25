@@ -35,7 +35,7 @@ const COLUMNS: &str = "schema_name, table_name, column_name, data_type, rel_oid:
     attnum, type_oid::int8 as type_oid, definition_hash, unconfirmed_reason, suggested_class::text as suggested_class, \
     suggested_reason, suggested_kind, suggested_by, suggested_obo, suggested_at, \
     confirmed_class::text as confirmed_class, confirmed_by, confirmed_at, confirmed_version, \
-    dropped_at, first_seen_at, parent_rels, follows_parent";
+    dropped_at, first_seen_at, parent_rels, follows_parent, retained_secret";
 
 fn row_from(r: &sqlx::postgres::PgRow) -> Result<ColumnRow> {
     let class = |name: &str| -> Result<Option<DataClass>> {
@@ -113,6 +113,7 @@ fn row_from(r: &sqlx::postgres::PgRow) -> Result<ColumnRow> {
         unconfirmed_reason: reason,
         suggestion,
         confirmed,
+        retained_secret: r.try_get("retained_secret")?,
         parents: r
             .try_get::<Vec<i64>, _>("parent_rels")?
             .into_iter()
@@ -158,9 +159,9 @@ pub(crate) async fn insert_row(
          data_type, rel_oid, attnum, type_oid, unconfirmed_reason, suggested_class, \
          suggested_reason, suggested_kind, suggested_by, suggested_obo, suggested_at, \
          confirmed_class, confirmed_by, confirmed_at, confirmed_version, dropped_at, \
-         first_seen_at, definition_hash, parent_rels, follows_parent) values ($1, $2, $3, $4, $5, $6, $7::int8::oid, $8, \
+         first_seen_at, definition_hash, parent_rels, follows_parent, retained_secret) values ($1, $2, $3, $4, $5, $6, $7::int8::oid, $8, \
          $9::int8::oid, $10, $11::data_class, $12, $13, $14, $15, $16, $17::data_class, $18, \
-         $19, $20, $21, $22, $23, $24, $25)",
+         $19, $20, $21, $22, $23, $24, $25, $26)",
     )
     .bind(tenant)
     .bind(node)
@@ -187,6 +188,7 @@ pub(crate) async fn insert_row(
     .bind(r.identity.and_then(|i| i.definition))
     .bind(r.parents.iter().map(|p| i64::from(*p)).collect::<Vec<_>>())
     .bind(r.follows_parent)
+    .bind(r.retained_secret)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -350,7 +352,7 @@ impl ColumnStore for PgColumnStore {
                 return Err(no_such_column(c, &format!("/columns/{i}")));
             };
             sqlx::query(
-                "update database_columns set confirmed_class = $6::data_class, \
+                "update database_columns set retained_secret = false, confirmed_class = $6::data_class, \
                  confirmed_by = $7, confirmed_at = $8, confirmed_version = $9, \
                  unconfirmed_reason = null \
                  where tenant_id = $1 and node_id = $2 and schema_name = $3 and table_name = $4 \

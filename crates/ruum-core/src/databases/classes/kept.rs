@@ -8,9 +8,8 @@
 //!   class, and "unconfirmed" is `personal`: weaker than `secret` for people with `view`. So a
 //!   restore point keeps the confirmed classes ([`KeptClass`]), and the restore gives them back
 //!   ([`apply_kept`]): the stricter of the class then and the class now wins, and `secret` comes
-//!   back also on a column that the sync cleared. Decision 0004-5 b (a renamed column loses its
-//!   class) still holds for a migration, where the author or the approval gives the new class in
-//!   the same step.
+//!   back also on a column that the sync cleared. A rename retains the secret class while the
+//!   new name waits for confirmation.
 //! - **A masked branch** holds the values as the classes of its source allowed them when it was
 //!   made ([`MaskedColumn`]). When a class of the source becomes stricter later, the branch still
 //!   holds clearer values ([`DatabaseService::outdated_columns`]): its own class is raised
@@ -82,7 +81,7 @@ fn secret_above<'a>(
         };
         let confirmed = parent.confirmed.as_ref().map(|c| c.class);
         let written = manifest.get(&data_class_key(&parent.column)).copied();
-        if [confirmed, written].contains(&Some(DataClass::Secret)) {
+        if parent.retained_secret || [confirmed, written].contains(&Some(DataClass::Secret)) {
             return Some(parent);
         }
         if confirmed.is_none() && parent.follows_parent {
@@ -118,6 +117,7 @@ pub fn kept_classes<'a>(
                 .filter(|_| r.is_live());
             let own = r.confirmed.as_ref();
             let (class, from, inherited) = match (own, written) {
+                _ if r.retained_secret => (DataClass::Secret, None, false),
                 (Some(c), Some(w)) if stricter(c.class, w) != c.class => (w, None, false),
                 (Some(c), _) => (c.class, Some(c), false),
                 (None, Some(DataClass::Secret)) => (DataClass::Secret, None, false),
@@ -184,6 +184,7 @@ pub fn apply_kept(
         if !raise {
             continue;
         }
+        row.retained_secret = false;
         row.confirmed = Some(Confirmation {
             class: k.class,
             by: k.by.unwrap_or(restorer),
@@ -267,6 +268,7 @@ pub fn masked_columns(plan: &MaskPlan) -> Vec<MaskedColumn> {
 fn masked_by_manifest(rows: &[ColumnRow], then: &HashMap<String, DataClass>) -> Vec<MaskedColumn> {
     let mut rows = rows.to_vec();
     for r in &mut rows {
+        r.retained_secret = false;
         r.confirmed = then
             .get(&data_class_key(&r.column))
             .map(|class| Confirmation {
@@ -608,7 +610,7 @@ mod tests {
     }
 
     /// DATABASES-2: a secret column that was renamed, retyped or dropped after the point is
-    /// secret again after the restore; without the kept classes it is `personal`.
+    /// secret again after the restore.
     #[test]
     fn a_restored_secret_stays_secret() {
         let v = VersionId::new();
@@ -629,7 +631,12 @@ mod tests {
         ] {
             let changed = plan(&before, &since, now).rows;
             let without = plan(&changed, &then, now).rows;
-            assert_eq!(class_of(&without, "token"), DataClass::Personal, "{what}");
+            let expected = if what == "renamed" {
+                DataClass::Secret
+            } else {
+                DataClass::Personal
+            };
+            assert_eq!(class_of(&without, "token"), expected, "{what}");
             let (rows, raised, _) = plan_kept(&changed, None, &then, &kept, UserId::new(), v, now);
             assert_eq!(class_of(&rows, "token"), DataClass::Secret, "{what}");
             assert_eq!(raised, vec![(name("token"), DataClass::Secret)], "{what}");

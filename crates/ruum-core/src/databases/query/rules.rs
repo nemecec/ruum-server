@@ -460,19 +460,22 @@ fn takes_defaults(c: &sqlparser::ast::CreateTable) -> bool {
 
 /// `read` over the parsed statements, on a stack that a hostile text does not overflow. `None` when
 /// it does not parse.
-fn read_statements<R: Send + 'static>(
+pub(super) fn read_statements<R: Send>(
     engine: EngineKind,
     sql: &str,
-    read: fn(&[Statement]) -> R,
+    read: impl FnOnce(&[Statement]) -> R + Send,
 ) -> Option<R> {
-    let sql = sql.to_string();
-    std::thread::Builder::new()
-        .name("ruum-sql-parse".into())
-        .stack_size(PARSE_STACK_BYTES)
-        .spawn(move || parse_sql(engine, &sql).ok().map(|all| read(&all)))
-        .ok()
-        .and_then(|h| h.join().ok())
-        .flatten()
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("ruum-sql-parse".into())
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                parse_sql(engine, sql).ok().map(|all| read(&all))
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
 }
 
 fn statement_reach(statement: &Statement) -> SecretReach {
@@ -835,7 +838,7 @@ fn classify(engine: EngineKind, statement: &Statement) -> Result<StatementKind, 
 /// The data-modifying statements of a query: the `INSERT`, `UPDATE`, `DELETE` and `MERGE` of
 /// its `WITH` and of its body (also of set operations and nested queries there). Postgres
 /// takes them only at the top level of a statement, but the walk takes every one it finds.
-fn modifying_statements(q: &Query) -> Vec<&Statement> {
+pub(super) fn modifying_statements(q: &Query) -> Vec<&Statement> {
     fn in_set<'a>(s: &'a SetExpr, out: &mut Vec<&'a Statement>) {
         match s {
             SetExpr::Insert(st)

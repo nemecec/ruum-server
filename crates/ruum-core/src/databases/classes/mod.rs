@@ -6,9 +6,17 @@
 //!
 //! - **Unconfirmed is `personal`.** The effective class of a column is its confirmed class, or
 //!   `personal` while no person confirmed it ([`effective_class`]). A suggestion (from an agent,
-//!   a person or the rules) never changes the effective class.
-//!   One exception on the strict side: a `secret` that a person decided with a migration holds from
-//!   the sync of that migration on, before its confirmation is written ([`DecidedSecrets`]).
+//!   a person or the rules) never changes the effective class. Two exceptions, both on the strict
+//!   side:
+//!   - a `secret` that a person decided with a migration holds from the sync of that migration
+//!     on, before its confirmation is written ([`DecidedSecrets`]);
+//!   - **a renamed secret stays `secret`** ([`ColumnRow::retained_secret`]). A column that was
+//!     `secret` (by its confirmation, the manifest or a parent table) and has another name now,
+//!     also because its table was renamed, waits for a person like every renamed column, but
+//!     counts as `secret` until that person confirms a class. Without column identity (SQLite) the
+//!     sync cannot tell which new column has the values, so when a `secret` column went away,
+//!     every column that is new in the same sync counts as `secret` until a person confirms it.
+//!     This can hide a column that has nothing to do with the old one.
 //! - **Only a person confirms.** `confirmColumnClasses` is users only (an agent gets `403
 //!   user_required` with the web URL of the database's Columns tab in `hint`, IDs only:
 //!   decision 0004-20, C-16) and needs `manage`. A confirmation writes a new manifest version
@@ -58,7 +66,8 @@
 //!   column of a view is named after the expression text. [`plan`] leaves such a column out
 //!   ([`fits_store`]), so it has no row and no confirmation, and its effective class is
 //!   `personal` (the lens takes a column that it does not name as `personal`). The sync logs a
-//!   line with the count. The sync of the other columns goes on.
+//!   line with the count. A `secret` column never gets such a name: the engine rolls back a schema
+//!   change that leaves a table with one, and names it (card A2W-2).
 //!
 //! # When the sync runs
 //!
@@ -236,6 +245,10 @@ pub struct ColumnRow {
     pub unconfirmed_reason: Option<UnconfirmedReason>,
     pub suggestion: Option<Suggestion>,
     pub confirmed: Option<Confirmation>,
+    /// The column was `secret` under another name, or can hold the values of a `secret` column
+    /// that went away (module docs): it is `secret` until a person confirms a class. Never set
+    /// together with `confirmed`.
+    pub retained_secret: bool,
     /// The `rel_oid`s of the direct parents of the column's table (Postgres inheritance and
     /// partitions), in OID order.
     pub parents: Vec<u32>,
@@ -253,10 +266,14 @@ impl ColumnRow {
     }
 }
 
-/// The effective class of a column on its own: its confirmed class, else `personal` (unconfirmed
-/// counts as `personal`, design 8.5). What a reader of the table gets can be stricter (a parent
-/// of other tables) or the class of the parent (a new partition): [`resolved_classes`].
+/// The effective class of a column on its own: its confirmed class, else `secret` for a renamed
+/// secret ([`ColumnRow::retained_secret`]), else `personal` (unconfirmed counts as `personal`,
+/// design 8.5). What a reader of the table gets can be stricter (a parent of other tables) or the
+/// class of the parent (a new partition): [`resolved_classes`].
 pub fn effective_class(row: &ColumnRow) -> DataClass {
+    if row.retained_secret {
+        return DataClass::Secret;
+    }
     row.confirmed
         .as_ref()
         .map(|c| c.class)
@@ -298,7 +315,8 @@ pub fn resolved_classes(
     let mut classes = Vec::with_capacity(live.len());
     for (i, r) in live.iter().enumerate() {
         let key = manifest.and_then(|m| m.get(&data_class_key(&r.column)).copied());
-        let follows = r.confirmed.is_none() && r.follows_parent && !above[i].is_empty();
+        let follows =
+            !r.retained_secret && r.confirmed.is_none() && r.follows_parent && !above[i].is_empty();
         classes.push(if follows {
             for parent in &above[i] {
                 down[*parent].push(i);
@@ -362,9 +380,8 @@ pub fn data_class_key(c: &ColumnRef) -> String {
     format!("{}.{}.{}", part(&c.schema), part(&c.table), part(&c.column))
 }
 
-/// The longest schema, table or column name that `database_columns` holds, in characters (the
-/// Postgres identifier limit, `NAMEDATALEN - 1`).
-pub const MAX_NAME_CHARS: usize = 63;
+/// The longest schema, table or column name that `database_columns` holds, in characters.
+pub use ruum_dbengine::MAX_NAME_CHARS;
 
 /// Whether `database_columns` can hold the names of `c`: each name has 1 to
 /// [`MAX_NAME_CHARS`] characters and no NUL. A column that does not fit gets no row and counts
@@ -500,15 +517,16 @@ fn reset_reason(
     }
 }
 
-/// Whether a person made `old` `secret`: its confirmation, or its key in the `manifest` (also without
-/// a confirmation: the key counts, [`resolved_classes`], and a reset would delete it). A computed
+/// Whether `old` is `secret` on its own: its confirmation, its key in the `manifest` (also without
+/// a confirmation: the key counts, [`resolved_classes`], and a reset would delete it), or a class
+/// that it kept over a rename. A computed
 /// column that only computes something else (`redefined`) then keeps its row: without a class it
 /// would be `personal`, which more people read (backlog S-20: a release that changes the
 /// definition hash must not open a column).
 fn is_secret(old: &ColumnRow, manifest: Option<&HashMap<String, DataClass>>) -> bool {
     let key = manifest.and_then(|m| m.get(&data_class_key(&old.column)));
     let confirmed = old.confirmed.as_ref().map(|c| c.class);
-    confirmed == Some(DataClass::Secret) || key == Some(&DataClass::Secret)
+    old.retained_secret || confirmed == Some(DataClass::Secret) || key == Some(&DataClass::Secret)
 }
 
 /// Whether a column that takes the place of `old` with a reset can follow its parents: only when
@@ -528,7 +546,9 @@ fn follows_after_reset(old: &ColumnRow, manifest: Option<&HashMap<String, DataCl
         .confirmed
         .as_ref()
         .map_or(DataClass::Normal, |c| c.class);
-    old.follows_parent && confirmed.stricter(in_manifest) == DataClass::Normal
+    !old.retained_secret
+        && old.follows_parent
+        && confirmed.stricter(in_manifest) == DataClass::Normal
 }
 
 /// The parent that a row of [`first_rows`] names until the first sync: no relation has the OID 0.
@@ -555,12 +575,18 @@ pub fn first_rows(
         .filter(|r| r.is_live() && follows_after_reset(r, manifest))
         .map(|r| &r.column)
         .collect();
+    let retained: HashSet<_> = source
+        .iter()
+        .filter(|r| r.is_live() && r.retained_secret)
+        .map(|r| &r.column)
+        .collect();
     let mut rows = plan(&[], live, now).rows;
     let tables: HashSet<u32> = live
         .iter()
         .filter_map(|l| l.identity.map(|i| i.rel_oid))
         .collect();
     for r in &mut rows {
+        r.retained_secret = retained.contains(&r.column);
         r.follows_parent &= following.contains(&r.column);
         if !r.parents.iter().any(|p| tables.contains(p)) {
             r.parents = vec![NOT_SYNCED];
@@ -621,6 +647,18 @@ pub fn plan_with_manifest(
         {
             consumed[j] = true;
             matched[i] = Some((j, false));
+        }
+    }
+    let secrets: HashSet<_> = resolved_classes(existing, manifest)
+        .into_iter()
+        .filter_map(|(column, class)| (class == DataClass::Secret).then_some(column))
+        .collect();
+    let mut missing_secret = false;
+    let mut missing_unidentified_secret = false;
+    for (i, old) in existing.iter().enumerate() {
+        if !consumed[i] && secrets.contains(&old.column) && old.is_live() {
+            missing_secret = true;
+            missing_unidentified_secret |= old.identity.is_none();
         }
     }
     // Which columns follow the class of their parents (module docs, SQL-3): a column that is new
@@ -719,7 +757,16 @@ pub fn plan_with_manifest(
     let mut outcome = SyncOutcome::default();
     let mut rows: Vec<ColumnRow> = Vec::with_capacity(existing.len().max(live.len()));
     for (l, m) in live.iter().zip(&matched) {
-        let follows_parent = follows(l, m);
+        let retained_secret = match m {
+            Some((j, true)) => {
+                let old = &existing[*j];
+                old.retained_secret || (old.column != l.column && secrets.contains(&old.column))
+            }
+            // The same name again, also when the table was made again: only a person ends it.
+            Some((j, false)) if existing[*j].is_live() => existing[*j].retained_secret,
+            _ => missing_unidentified_secret || (l.identity.is_none() && missing_secret),
+        };
+        let follows_parent = !retained_secret && follows(l, m);
         let fresh = |reason: UnconfirmedReason, first_seen_at: OffsetDateTime| ColumnRow {
             column: l.column.clone(),
             data_type: l.data_type.clone(),
@@ -727,6 +774,7 @@ pub fn plan_with_manifest(
             unconfirmed_reason: Some(reason),
             suggestion: rule_suggestion(&l.column.column, now),
             confirmed: None,
+            retained_secret,
             parents: l.parents.clone(),
             follows_parent,
             dropped_at: None,
@@ -856,6 +904,7 @@ impl DecidedSecrets {
                     version: self.version,
                 });
                 row.unconfirmed_reason = None;
+                row.retained_secret = false;
             }
         }
     }
@@ -1259,6 +1308,7 @@ impl ColumnStore for MemoryColumnStore {
                 class: *class,
                 old_class: row.confirmed.as_ref().map(|x| x.class),
             });
+            row.retained_secret = false;
             row.confirmed = Some(Confirmation {
                 class: *class,
                 by,
@@ -1587,25 +1637,14 @@ impl DatabaseService {
                 "columns with a name over 63 characters (or empty) get no class row; they count as personal"
             );
         }
-        // The manifest matters for a column of a child table, which can follow its parent, and for a
-        // computed column, which stays `secret` when only its definition changed.
-        let computed = |l: &LiveColumn| l.identity.is_some_and(|i| i.definition.is_some());
-        let manifest = if live.iter().any(|l| !l.parents.is_empty() || computed(l)) {
-            Some(crate::privacy::postgres::head_classes(self, tenant, node).await?)
-        } else {
-            None
-        };
+        // The manifest matters for each column that goes away or gets another name (it can be the
+        // only place that says `secret`), for a column of a child table, which can follow its parent,
+        // and for a computed column, which stays `secret` when only its definition changed.
+        let manifest = crate::privacy::postgres::head_classes(self, tenant, node).await?;
         let (rows, outcome) = self
             .deps
             .columns
-            .sync_decided(
-                tenant,
-                node,
-                manifest.as_ref(),
-                &live,
-                decided,
-                crate::now(),
-            )
+            .sync_decided(tenant, node, Some(&manifest), &live, decided, crate::now())
             .await?;
         if let Err(e) = self.remove_stale_keys(tenant, node, &rows).await {
             // The store holds the truth; the next sync removes the keys (see the module docs).

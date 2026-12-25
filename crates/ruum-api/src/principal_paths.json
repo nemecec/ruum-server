@@ -1,5 +1,5 @@
 {
- "openapi_sha256": "d1e9ca78e24e3671b99bfb0063044029d6625c90702af7eccc5ecafb68a0c95d",
+ "openapi_sha256": "04171dd3d692f64807fdb6ac402de2d1cdd63f6c836ea508a3c62567323907ad",
  "operations": [
   {
    "method": "GET",
