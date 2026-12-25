@@ -491,6 +491,9 @@ impl TokenIssuer for MemoryTokenIssuer {
     fn open(&self, purpose: &str, sealed: &str) -> Result<serde_json::Value> {
         self.0.open(purpose, sealed)
     }
+    fn open_late(&self, purpose: &str, sealed: &str, late: i64) -> Result<serde_json::Value> {
+        self.0.open_late(purpose, sealed, late)
+    }
     fn derive_key(&self, purpose: &str) -> [u8; 32] {
         self.0.derive_key(purpose)
     }

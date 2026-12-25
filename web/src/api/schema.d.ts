@@ -141,8 +141,8 @@ export interface paths {
          *     A sign-in has 20 minutes from `loginStart` to here. When it does not work, a browser that opens
          *     this address as a page (`Sec-Fetch-Mode: navigate`, or `Accept: text/html`) gets an HTML page
          *     with the same status, which says what happened and starts the sign-in again with one click.
-         *     `loginStart` does so too for a `return_to` that is too long. Every other caller gets
-         *     the error JSON.
+         *     `loginStart` does so too for a `return_to` that is too long, and when the identity provider
+         *     does not answer. Every other caller gets the error JSON.
          */
         get: operations["loginCallback"];
         put?: never;

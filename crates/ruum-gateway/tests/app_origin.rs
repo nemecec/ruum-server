@@ -604,6 +604,12 @@ async fn a_long_return_address_never_breaks_a_sign_in() {
     ] {
         assert_eq!(start(bad).await.status, 400, "{bad}");
     }
+    // What the gateway sends in place of an address that is too long (backlog T-562).
+    let req = Req::get(&host, "/.ruum/v1/auth/start?too_long=1").header("Accept-Language", "et");
+    let r = send(&w, req).await;
+    assert_eq!(r.status, 400);
+    assert!(r.text().contains("See link on liiga pikk"), "{}", r.text());
+    assert!(r.set_cookies().is_empty());
     let (mut kept, mut told) = (0, 0);
     // Across the limit in small steps, and quotes, which JSON makes twice as long.
     let paths = (100..2048)

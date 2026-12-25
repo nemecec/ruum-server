@@ -37,6 +37,10 @@ const LOGIN_FLOWS_MAX: usize = 5;
 /// 4,096 bytes without a word, and the sign-in then fails at the callback, each time (card MAIL-1,
 /// AUTH-11).
 const LOGIN_COOKIE_MAX: usize = 4000;
+/// How long the browser keeps a sign-in flow cookie. The seal ends after [`LOGIN_SECONDS`], so it signs
+/// nobody in after that; it only tells the page of the late callback where the person was going
+/// ([`read_login_flow`], backlog T-562). Provisional, not measured.
+const LOGIN_KEEP_SECONDS: i64 = 4 * 3600;
 /// The path of the sign-in state cookies.
 const LOGIN_COOKIE_PATH: &str = "/v1/auth";
 
@@ -191,6 +195,14 @@ fn open_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
         .and_then(|v| serde_json::from_value(v).ok())
 }
 
+/// The same for a flow that may have ended: only for the way back and to count the cookies. Never sign
+/// somebody in with it.
+fn read_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
+    let late = LOGIN_KEEP_SECONDS - LOGIN_SECONDS;
+    let flow = state.services.tokens.open_late("login", sealed, late);
+    flow.ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
 /// The `Set-Cookie` values that clear sign-in cookies before a new flow starts: the legacy
 /// `ruum_login` cookie, flow cookies that are not valid, have expired or carry the state of
 /// another name, and the oldest valid flows, so that with the new flow at most
@@ -205,7 +217,7 @@ fn login_cookies_to_clear(state: &AppState, headers: &HeaderMap) -> Vec<String> 
         if name == LOGIN_COOKIE {
             clear.push(name);
         } else if is_login_cookie_name(&name) {
-            match open_login_flow(state, &value) {
+            match read_login_flow(state, &value) {
                 Some(flow) if login_cookie_name(&flow.start.state) == name => {
                     live.push((flow.issued_ms, name));
                 }
@@ -486,11 +498,26 @@ async fn start_platform_login(
         ));
     }
     let language = login_language(q.ui_locales.as_deref())?;
-    let mut start = state
+    let started = state
         .services
         .oidc
-        .start_login(Some(return_to), q.idp, language)
-        .await?;
+        .start_login(Some(return_to.clone()), q.idp, language)
+        .await;
+    let mut start = match started {
+        Ok(start) => start,
+        // The provider cannot be asked: a person gets a page that tries again (backlog T-562).
+        Err(e) if e.http_status() >= 500 && sign_in_page::wants_page(headers) => {
+            return Ok(sign_in_page::page(
+                state,
+                headers,
+                HttpError(e).into_response(),
+                Problem::Failed,
+                language,
+                Some(&return_to),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
     // The callback does not read the URL, and it takes about 500 bytes of the cookie.
     let authorize_url = std::mem::take(&mut start.authorize_url);
     let flow = LoginFlow {
@@ -523,7 +550,7 @@ async fn start_platform_login(
         &name,
         &sealed,
         LOGIN_COOKIE_PATH,
-        LOGIN_SECONDS,
+        LOGIN_KEEP_SECONDS,
         true,
     ));
     redirect(&authorize_url, &cookies)
@@ -631,7 +658,7 @@ pub async fn login_callback(
             let flow = flow_cookie
                 .as_deref()
                 .and_then(|name| cookie(&headers, name))
-                .and_then(|sealed| open_login_flow(&state, &sealed))
+                .and_then(|sealed| read_login_flow(&state, &sealed))
                 .filter(|f| {
                     secret::constant_time_eq(state_param.as_bytes(), f.start.state.as_bytes())
                 });
@@ -1315,7 +1342,7 @@ pub(crate) mod tests {
             .expect("a flow cookie");
         for attr in [
             "Path=/v1/auth",
-            "Max-Age=1200",
+            "Max-Age=14400",
             "SameSite=Lax",
             "HttpOnly",
             "Secure",
