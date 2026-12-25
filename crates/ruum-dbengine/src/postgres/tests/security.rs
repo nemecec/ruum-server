@@ -1040,7 +1040,13 @@ async fn a_branch_drains_a_source_in_use() {
             .await;
         (out, started.elapsed())
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The pause begins when the copy asks for the gate: no reader gets in from then on.
+    let state = engine.resolve(f.db()).await.unwrap();
+    let started = Instant::now();
+    while state.gate.try_read().is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(20), "no drain");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // A request during the pause waits, then gets database_not_ready.
     let started = Instant::now();
     let err = f

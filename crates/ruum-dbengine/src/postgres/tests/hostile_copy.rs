@@ -1883,3 +1883,123 @@ async fn a_schema_only_copy_refuses_a_column_that_its_plan_does_not_know() {
     );
     close(owner).await;
 }
+
+/// Inspect the logical dump plus stored data that pg_dump omits or encodes.
+async fn masked_copy_contents(engine: &PostgresEngine, db: &DatabaseRef) -> Vec<(String, String)> {
+    let bytes = engine
+        .export(db, ExportFormat::Sql)
+        .await
+        .unwrap()
+        .into_bytes()
+        .await
+        .unwrap();
+    let mut contents = vec![(
+        "dump".into(),
+        std::str::from_utf8(&bytes).unwrap().to_owned(),
+    )];
+    let mut owner = session(engine, db, RoleKind::Owner).await;
+    for table in engine.catalog(db).await.unwrap().tables {
+        if table.kind == RelationKind::View {
+            continue;
+        }
+        let relation = format!(
+            "{}.{}",
+            lens::ident(&table.schema),
+            lens::ident(&table.name)
+        );
+        let sql = format!("select r::text from {relation} r");
+        contents.push((relation, psql(&mut owner, &sql).await.unwrap()));
+    }
+    for (label, sql) in [
+        (
+            "statistics",
+            "select s::text from pg_catalog.pg_stats s where schemaname = 'public'",
+        ),
+        (
+            "extended statistics",
+            "select s::text from pg_catalog.pg_stats_ext s where schemaname = 'public'",
+        ),
+        (
+            "expression statistics",
+            "select s::text from pg_catalog.pg_stats_ext_exprs s where schemaname = 'public'",
+        ),
+        (
+            "comments",
+            "select description from pg_catalog.pg_description",
+        ),
+        (
+            "large objects",
+            "select pg_catalog.encode(pg_catalog.lo_get(oid), 'escape') from pg_catalog.pg_largeobject_metadata",
+        ),
+    ] {
+        contents.push((label.into(), psql(&mut owner, sql).await.unwrap()));
+    }
+    close(owner).await;
+    contents
+}
+
+/// Backlog T-33: no place of a masked copy that its owner can read holds a value of a `personal` or
+/// a `secret` column. The same search finds the planted values in every place of the source, so a
+/// search that finds nothing at all fails.
+///
+/// It cannot search: the files of the cluster (dead rows and the WAL hold the source's values until
+/// a vacuum and a recycle), its server log and `pg_stat_statements`, and the raw statistics tables,
+/// which only a superuser reads (their views are searched). Text that the author wrote as code (a
+/// check, a function body, the query of a view, the label of an enum) is copied as it is: a value
+/// written there is not a value of a column, and the copy keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_masked_copy_contains_neither_source_marker() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE people (id integer PRIMARY KEY, email text DEFAULT 'personal_57b3_0',
+                              token text DEFAULT 'secret_a396_0');
+         CREATE STATISTICS people_pair (mcv) ON email, token FROM people;
+         CREATE STATISTICS people_expr ON (email || token) FROM people;",
+    )
+    .await
+    .unwrap();
+    let mut source = session(&engine, f.db(), RoleKind::Owner).await;
+    psql(
+        &mut source,
+        "INSERT INTO people SELECT i, 'personal_57b3_' || (i % 3), 'secret_a396_' || (i % 3)
+           FROM generate_series(1, 150) i;
+         CREATE MATERIALIZED VIEW addresses AS SELECT email, token FROM people;
+         COMMENT ON TABLE people IS 'personal_57b3_0 secret_a396_0';
+         SELECT lo_from_bytea(0, convert_to('personal_57b3_0 secret_a396_0', 'UTF8'));
+         ANALYZE people;",
+    )
+    .await
+    .unwrap();
+    close(source).await;
+    let col = |column: &str| ColumnRef {
+        schema: "public".into(),
+        table: "people".into(),
+        column: column.into(),
+    };
+    let plan = MaskPlan {
+        columns: vec![
+            (col("email"), MaskAs::Pseudonym),
+            (col("token"), MaskAs::Null),
+        ],
+        planned_from: None,
+    };
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Masked(plan),
+            &key,
+        )
+        .await
+        .unwrap();
+    for (db, source) in [(f.db(), true), (&copy.database, false)] {
+        for (surface, contents) in masked_copy_contents(&engine, db).await {
+            for marker in ["personal_57b3_", "secret_a396_"] {
+                assert_eq!(contents.contains(marker), source, "marker in {surface}");
+            }
+        }
+    }
+}

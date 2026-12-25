@@ -942,7 +942,14 @@ async fn the_guards_hide_a_domain_over_a_built_in_type_on_their_own() {
 
 /// A source with one secret column, and the plan that masks it (backlog T-90).
 async fn probed_copy(engine: &PostgresEngine, probe: &str) -> Result<CreatedDatabase, EngineError> {
-    let f = Fixture::new(engine).await;
+    probed_copy_of(engine, &Fixture::new(engine).await, probe).await
+}
+
+async fn probed_copy_of(
+    engine: &PostgresEngine,
+    f: &Fixture<'_>,
+    probe: &str,
+) -> Result<CreatedDatabase, EngineError> {
     f.migrate("CREATE TABLE t (id integer PRIMARY KEY, sec text);")
         .await
         .expect("migration");
@@ -1018,5 +1025,513 @@ async fn step_3_refuses_an_object_that_step_2_made_over_ruum_copy() {
         matches!(&err, EngineError::Internal(m) if m.contains("depend on the lens schemas")
             && m.contains("oracle")),
         "{err:?}"
+    );
+}
+
+/// An owner transaction after the masking commit cannot use the source key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_entry_points_only_work_in_the_masking_transaction() {
+    let Some(engine) = engine().await else { return };
+    let copy = probed_copy(
+        &engine,
+        "CREATE TABLE public.probe AS SELECT ruum_copy.pseudonym('control'::text) IS NOT NULL AS allowed;
+         COMMIT; BEGIN;
+         ANALYZE public.t;
+         INSERT INTO public.probe SELECT ruum_copy.pseudonym('control'::text) IS NOT NULL",
+    )
+    .await
+    .expect("copy completes");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select allowed::text from public.probe order by allowed"
+        )
+        .await
+        .unwrap(),
+        "false\ntrue"
+    );
+    close(owner).await;
+}
+
+/// A step 2 that fails leaves no copy, so no entry point either, and a second try of the same
+/// copy makes its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_masking_leaves_no_entry_point_and_a_second_try_works() {
+    let Some(engine) = engine().await else { return };
+    let err = probed_copy(
+        &engine,
+        "DO $$ BEGIN RAISE EXCEPTION 'in <%> with % entry points', current_database(),
+           (SELECT count(*) FROM pg_proc WHERE pronamespace = 'ruum_copy'::regnamespace); END $$",
+    )
+    .await
+    .expect_err("the copy fails");
+    let text = format!("{err:?}");
+    let name = text
+        .split_once("in <")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(name, _)| name.to_string())
+        .unwrap_or_else(|| panic!("no name in {text}"));
+    assert!(!text.contains("with 0 entry points"), "{text}");
+    let mut admin = engine.admin().await.unwrap();
+    let there: bool = sqlx::query_scalar(
+        "select exists (select 1 from pg_catalog.pg_database where datname = $1)",
+    )
+    .bind(&name)
+    .fetch_one(&mut *admin)
+    .await
+    .unwrap();
+    drop(admin);
+    assert!(!there, "{name} is still there");
+    let copy = probed_copy(&engine, "SELECT 1")
+        .await
+        .expect("a second try");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select count(*) from pg_namespace where nspname = 'ruum_copy'"
+        )
+        .await
+        .unwrap(),
+        "0"
+    );
+    close(owner).await;
+}
+
+/// Entry points that do not answer the masking would put `NULL` in the place of every personal value:
+/// the copy fails instead, before it changes a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_whose_entry_points_do_not_answer_fails() {
+    let Some(engine) = engine().await else { return };
+    engine
+        .wrong_masking_transaction
+        .store(true, Ordering::SeqCst);
+    let err = probed_copy(&engine, "SELECT 1")
+        .await
+        .expect_err("a copy without pseudonyms");
+    assert!(
+        format!("{err:?}").contains("do not answer its masking"),
+        "{err:?}"
+    );
+    engine
+        .wrong_masking_transaction
+        .store(false, Ordering::SeqCst);
+    probed_copy(&engine, "SELECT 1").await.expect("a copy");
+}
+
+/// A copy that failed and cannot be dropped holds the rows of its source: it stays in the registry
+/// of the source, so the sweep of the restore points drops it later. A copy that is handed out is
+/// not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_copy_that_stays_is_dropped_by_the_sweep() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let is_there = async |name: &str| -> bool {
+        let mut admin = engine.admin().await.unwrap();
+        sqlx::query_scalar(
+            "select exists (select 1 from pg_catalog.pg_database where datname = $1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap()
+    };
+    engine.fail_discard.store(true, Ordering::SeqCst);
+    probed_copy_of(&engine, &f, "DO $$ BEGIN RAISE EXCEPTION 'no'; END $$")
+        .await
+        .expect_err("the copy fails");
+    engine.fail_discard.store(false, Ordering::SeqCst);
+    let source = &f.db().engine_name;
+    let left = copy::restore_points(&engine, source).await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(is_there(&left[0].2).await);
+    // What the sweep does with a mark that no restore point has.
+    let marks = engine.restore_point_marks(f.db()).await.unwrap();
+    engine.drop_restore_point(f.db(), &marks[0]).await.unwrap();
+    assert!(!is_there(&left[0].2).await, "the copy is still there");
+    f.migrate("DROP TABLE t").await.unwrap();
+    probed_copy_of(&engine, &f, "SELECT 1")
+        .await
+        .expect("a copy");
+    assert!(
+        copy::restore_points(&engine, source)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The definition hash of the column `label` of the view `view`.
+fn label_hash(catalog: &Catalog, view: &str) -> i64 {
+    catalog
+        .table("public", view)
+        .and_then(|t| t.column("label"))
+        .and_then(|c| c.identity)
+        .and_then(|i| i.definition)
+        .unwrap_or_else(|| panic!("no definition of {view}.label"))
+}
+
+/// Backlog S-20: a string body has no dependency edge for what it reads, so a view that reaches
+/// one changes its hash with every definition of `public`. A view without such a function keeps
+/// its hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_body_function_tracks_changes_in_its_schema() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let roles = engine.resolve(f.db()).await.unwrap().meta.clone();
+    let (reader, owner) = (
+        roles.role(RoleKind::SecretRead),
+        roles.role(RoleKind::Owner),
+    );
+    f.migrate(&format!(
+        "CREATE TABLE labels (caption text, other text);
+         CREATE TABLE pair (a text, b text);
+         CREATE TABLE kid (a text, b text);
+         CREATE TYPE mood AS ENUM ('sad', 'ok');
+         CREATE FUNCTION safe_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'a mood' $$;
+         CREATE FUNCTION other_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'other' $$;
+         CREATE CAST (mood AS text) WITH FUNCTION safe_cast(mood);
+         CREATE TYPE span AS RANGE (subtype = float8);
+         CREATE FUNCTION diff(a float8, b float8) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT a - b $$;
+         CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE VIEW hop AS SELECT caption AS c FROM labels;
+         CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
+         CREATE DOMAIN gate AS int CHECK (value > 0);
+         CREATE POLICY only_one ON pair TO {reader} USING (true);
+         CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS
+           $$ SELECT public.label_text() || (SELECT c FROM public.hop) $$;
+         CREATE VIEW label_view AS SELECT read_label() AS label;
+         CREATE VIEW atomic_view AS SELECT 1 + 1 AS label;",
+    ))
+    .await
+    .unwrap();
+    let mut before = engine.catalog(f.db()).await.unwrap();
+    let plain = label_hash(&before, "atomic_view");
+    let other_role = format!("ALTER POLICY only_one ON pair TO {owner}");
+    for (change, up) in [
+        (
+            "a function that the body calls",
+            "CREATE OR REPLACE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'two'::text $$",
+        ),
+        (
+            "a view that the body reads",
+            "CREATE OR REPLACE VIEW hop AS SELECT other AS c FROM labels",
+        ),
+        (
+            "the name of a column",
+            "ALTER TABLE labels RENAME COLUMN caption TO title",
+        ),
+        (
+            "two columns that swap their names",
+            "ALTER TABLE pair RENAME COLUMN a TO x; ALTER TABLE pair RENAME COLUMN b TO a;
+             ALTER TABLE pair RENAME COLUMN x TO b",
+        ),
+        (
+            "the function of a cast",
+            "DROP CAST (mood AS text);
+             CREATE CAST (mood AS text) WITH FUNCTION other_cast(mood)",
+        ),
+        (
+            "a trigger",
+            "CREATE TRIGGER stop BEFORE INSERT ON pair FOR EACH ROW EXECUTE FUNCTION stop()",
+        ),
+        (
+            "the function of a range",
+            "DROP TYPE span; CREATE TYPE span AS RANGE (subtype = float8, subtype_diff = diff)",
+        ),
+        (
+            "a conversion",
+            "CREATE CONVERSION conv FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8",
+        ),
+        ("a child of a table", "ALTER TABLE kid INHERIT pair"),
+        (
+            "the default of a column",
+            "ALTER TABLE labels ALTER COLUMN other SET DEFAULT 'x'",
+        ),
+        (
+            "the check of a domain",
+            "ALTER DOMAIN gate DROP CONSTRAINT gate_check;
+             ALTER DOMAIN gate ADD CONSTRAINT gate_check CHECK (value > 5)",
+        ),
+        (
+            "a domain that takes no null",
+            "ALTER DOMAIN gate SET NOT NULL",
+        ),
+        (
+            "the check of a table",
+            "ALTER TABLE pair ADD CONSTRAINT small CHECK (length(a) < 9)",
+        ),
+        (
+            "a column that takes no null",
+            "ALTER TABLE pair ALTER COLUMN b SET NOT NULL",
+        ),
+        // It refuses a value that is too long for it.
+        ("a plain index", "CREATE INDEX plain_a ON pair (a)"),
+        (
+            "how a column is stored",
+            "ALTER TABLE pair ALTER COLUMN a SET STORAGE PLAIN",
+        ),
+        ("the role of a policy, both not PUBLIC", other_role.as_str()),
+        (
+            "the default of an argument",
+            "CREATE FUNCTION with_default(a int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT a $$",
+        ),
+    ] {
+        f.migrate(up).await.unwrap();
+        let now = engine.catalog(f.db()).await.unwrap();
+        assert_ne!(
+            label_hash(&before, "label_view"),
+            label_hash(&now, "label_view"),
+            "{change}"
+        );
+        assert_eq!(label_hash(&now, "atomic_view"), plain, "{change}");
+        before = now;
+    }
+}
+
+/// The case behind the checks in the digest: a body that catches the refusal of a domain answers
+/// something else when the check changes, so the confirmation of its column ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_catches_a_check_tracks_the_check() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE DOMAIN gate AS int CHECK (value > 0);
+         CREATE FUNCTION state() RETURNS text LANGUAGE plpgsql AS $$
+           BEGIN PERFORM 1::public.gate; RETURN 'open';
+           EXCEPTION WHEN OTHERS THEN RETURN 'shut'; END $$;
+         CREATE VIEW gate_view AS SELECT state() AS label;",
+    )
+    .await
+    .unwrap();
+    let seen = async || {
+        let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+        let label = psql(&mut owner, "SELECT label FROM gate_view").await;
+        close(owner).await;
+        let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "gate_view");
+        (label.unwrap(), hash)
+    };
+    let (label, before) = seen().await;
+    assert_eq!(label, "open");
+    f.migrate(
+        "ALTER DOMAIN gate DROP CONSTRAINT gate_check;
+         ALTER DOMAIN gate ADD CONSTRAINT gate_check CHECK (value > 5)",
+    )
+    .await
+    .unwrap();
+    let (label, after) = seen().await;
+    assert_eq!(label, "shut");
+    assert_ne!(after, before);
+}
+
+/// The digest holds where a foreign table reads: its options and the options of its columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_body_function_tracks_a_foreign_table() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
+         CREATE VIEW label_view AS SELECT read_label() AS label;",
+    )
+    .await
+    .unwrap();
+    let db = f.db().engine_name.clone();
+    let hash = async || label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
+    let mut before = hash().await;
+    for up in [
+        "CREATE FOREIGN DATA WRAPPER ruum_test_fdw;
+         CREATE SERVER ruum_test_srv FOREIGN DATA WRAPPER ruum_test_fdw;
+         CREATE FOREIGN TABLE public.remote (value text OPTIONS (column_name 'one'))
+           SERVER ruum_test_srv OPTIONS (table_name 'one');",
+        "ALTER FOREIGN TABLE public.remote ALTER COLUMN value OPTIONS (SET column_name 'two')",
+        "ALTER FOREIGN TABLE public.remote OPTIONS (SET table_name 'two')",
+        "ALTER SERVER ruum_test_srv OPTIONS (ADD host 'elsewhere')",
+    ] {
+        let Some(_) = superuser(&db, up) else { return };
+        let after = hash().await;
+        assert_ne!(after, before, "{up}");
+        before = after;
+    }
+}
+
+/// S-20: a release that changes the hash of a column ends its confirmation once. So a column that
+/// reaches no string body has the hash that the release before S-20 gave it (its query, word for
+/// word), and only a column that reaches one has another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_column_that_reaches_a_string_body_has_a_new_hash() {
+    const BEFORE: &str = r#",
+defs as (
+  select reach.rel, reach.att,
+         case
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid
+             then (select r.ev_action::pg_catalog.text from pg_catalog.pg_rewrite r
+                    where r.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid
+             then (select pg_catalog.concat_ws('|', p.prosrc, p.prosqlbody::pg_catalog.text,
+                          p.prosecdef::pg_catalog.text, p.provolatile::pg_catalog.text,
+                          p.proconfig::pg_catalog.text, p.prolang::pg_catalog.text,
+                          p.prokind::pg_catalog.text, p.probin)
+                     from pg_catalog.pg_proc p where p.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid
+             then (select o.oprcode::pg_catalog.oid::pg_catalog.text from pg_catalog.pg_operator o
+                    where o.oid operator(pg_catalog.=) reach.objid)
+           when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass::pg_catalog.oid
+             then (select ad.adbin::pg_catalog.text from pg_catalog.pg_attrdef ad
+                    where ad.oid operator(pg_catalog.=) reach.objid)
+         end as def
+    from reach
+)
+select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
+       ('x' operator(pg_catalog.||) pg_catalog.left(pg_catalog.md5(
+          pg_catalog.string_agg(def, ',' order by def)), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
+  from defs
+ where def is not null
+ group by rel, att"#;
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE t (id int, name text, up text GENERATED ALWAYS AS (upper(name)) STORED);
+         CREATE FUNCTION twice(i int) RETURNS int LANGUAGE sql IMMUTABLE RETURN i * 2;
+         CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
+         CREATE VIEW plain AS SELECT id, twice(id) AS n, name ## up AS both_names FROM t;
+         CREATE MATERIALIZED VIEW kept AS SELECT * FROM plain;
+         CREATE FUNCTION body() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+         CREATE VIEW opaque AS SELECT body() AS n;",
+    )
+    .await
+    .unwrap();
+    let mut conn = engine.dbhost(&f.db().engine_name).await.unwrap();
+    let before: std::collections::HashMap<(u32, i16), i64> = sqlx::query(sqlx::AssertSqlSafe(
+        format!("{}{BEFORE}", super::super::depends::REACH),
+    ))
+    .persistent(false)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| ((r.get::<i64, _>("rel") as u32, r.get("att")), r.get("hash")))
+    .collect();
+    let _ = conn.close().await;
+    let now = engine.catalog(f.db()).await.unwrap();
+    let mut seen = 0;
+    for table in &now.tables {
+        for column in &table.columns {
+            let id = column.identity.unwrap();
+            let Some(hash) = id.definition else { continue };
+            let old = before
+                .get(&(id.rel_oid, 0))
+                .or_else(|| before.get(&(id.rel_oid, id.attnum)))
+                .unwrap();
+            assert_eq!(*old == hash, table.name != "opaque", "{}", table.name);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 8, "one generated, 3 + 3 of the views, 1 opaque");
+}
+
+/// S-20, no repeated reset: the hash is the same in each session that reads it, after an
+/// `ANALYZE`, after rights that a role got, for functions that were made in another order with
+/// other OIDs, and in a copy, whose roles have other names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_digest_of_a_schema_is_the_same_everywhere() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let a = "CREATE FUNCTION a(p text DEFAULT 'x', q labels DEFAULT NULL) RETURNS text
+               LANGUAGE sql AS $$ SELECT p $$";
+    let b = "CREATE FUNCTION \"B\"(m mood) RETURNS mood LANGUAGE sql AS $$ SELECT m $$";
+    let schema = format!(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok');
+             CREATE TABLE labels (caption text, m mood, up text GENERATED ALWAYS AS (upper(caption)) STORED);
+             CREATE TABLE gaps (x text, y text);
+             CREATE DOMAIN gate AS int NOT NULL CHECK (value > 0);
+             CREATE TABLE kept (id int PRIMARY KEY, of int REFERENCES kept, g gate UNIQUE,
+               at timestamptz CHECK (at > '2026-02-01 10:00+02'::timestamptz));
+             CREATE UNIQUE INDEX ON kept (lower(id::text)) WHERE id > 0;
+             {a}; {b};
+             CREATE AGGREGATE joined(text) (sfunc = textcat, stype = text);
+             CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
+             CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
+             CREATE TABLE constants (at timestamptz DEFAULT '2026-02-01 10:00+02'::timestamptz,
+               took interval DEFAULT '1 day 02:03'::interval, raw bytea DEFAULT '\\x01ff'::bytea,
+               price money DEFAULT 12::money, part float8 DEFAULT 0.1::float8);
+             CREATE VIEW label_view AS SELECT read_label() AS label;"
+    );
+    // What a constant looks like depends on settings, which an author can change.
+    let made = f
+        .migrate(&format!(
+            "{schema} DO $$ BEGIN
+               PERFORM set_config('TimeZone', 'Asia/Tokyo', true);
+               PERFORM set_config('DateStyle', 'German, DMY', true);
+               PERFORM set_config('IntervalStyle', 'iso_8601', true);
+               PERFORM set_config('bytea_output', 'escape', true);
+               PERFORM set_config('extra_float_digits', '-10', true);
+               PERFORM set_config('quote_all_identifiers', 'on', true);
+             END $$;"
+        ))
+        .await
+        .unwrap();
+    let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
+    assert_eq!(
+        label_hash(&made.catalog, "label_view"),
+        hash,
+        "the session of the owner"
+    );
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    psql(
+        &mut owner,
+        "INSERT INTO labels VALUES ('x', 'ok'); ANALYZE;
+         GRANT EXECUTE ON FUNCTION a(text, labels) TO ruum_dbhost",
+    )
+    .await
+    .unwrap();
+    // The same functions again, in the other order: other OIDs.
+    psql(
+        &mut owner,
+        &format!("DROP FUNCTION a(text, labels); DROP FUNCTION \"B\"(mood); {b}; {a};"),
+    )
+    .await
+    .unwrap();
+    close(owner).await;
+    // The same table with a gap that a dropped column left, which a dump does not have.
+    f.migrate(
+        "DROP TABLE gaps; CREATE TABLE gaps (x text, gone int, y text);
+         ALTER TABLE gaps DROP COLUMN gone;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view"),
+        hash,
+        "after ANALYZE, a grant and new OIDs"
+    );
+    // The whole schema made again in another database, as a dump that is read back does: every OID
+    // is another one, also of the view and of the function that it calls.
+    let again = Fixture::new(&engine).await;
+    again
+        .migrate("CREATE TABLE earlier (id int); DROP TABLE earlier;")
+        .await
+        .unwrap();
+    again.migrate(&schema).await.unwrap();
+    assert_eq!(
+        label_hash(&engine.catalog(again.db()).await.unwrap(), "label_view"),
+        hash,
+        "made again in another database"
+    );
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Full,
+            &key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        label_hash(&engine.catalog(&copy.database).await.unwrap(), "label_view"),
+        hash,
+        "in a copy"
     );
 }

@@ -215,8 +215,7 @@ impl PostgresConfig {
     /// database (re-review of E-2). The sessions of the per-database roles keep the path of
     /// their kind ([`pool::search_path`]).
     pub(crate) fn dbhost_options(&self) -> PgConnectOptions {
-        self.connect_options()
-            .options([("search_path", DBHOST_SEARCH_PATH)])
+        self.connect_options().options(depends::PINNED)
     }
 }
 
@@ -327,6 +326,19 @@ pub struct PostgresEngine {
     /// Tests only: the read of a database's app roles fails (`app_roles::names`).
     #[cfg(test)]
     pub(crate) fail_app_names: AtomicBool,
+    /// Tests only: the look after the commit of a migration fails (`session::close_after_commit`).
+    #[cfg(test)]
+    pub(crate) fail_close_again: AtomicBool,
+    /// Tests only: the session ends after the commit of a migration, before the answer.
+    #[cfg(test)]
+    pub(crate) lose_commit_answer: AtomicBool,
+    /// Tests only: a copy that failed cannot be dropped (`setup::discard`, `copy::drop_snapshot`).
+    #[cfg(test)]
+    pub(crate) fail_discard: AtomicBool,
+    /// Tests only: the entry points of a masked copy are made for another transaction than the one
+    /// that masks (`copy::open_source_key`), so they answer `NULL` to it.
+    #[cfg(test)]
+    pub(crate) wrong_masking_transaction: AtomicBool,
     /// Tests only: `create_app_role` signals the first `Notify` once it holds the database's
     /// lifecycle lock and waits for the second (a create racing a purge of another process).
     #[cfg(test)]
@@ -389,6 +401,14 @@ impl PostgresEngine {
             fail_second_grant: AtomicBool::new(false),
             #[cfg(test)]
             fail_app_names: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_close_again: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_commit_answer: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_discard: AtomicBool::new(false),
+            #[cfg(test)]
+            wrong_masking_transaction: AtomicBool::new(false),
             #[cfg(test)]
             create_pause: Default::default(),
             #[cfg(test)]

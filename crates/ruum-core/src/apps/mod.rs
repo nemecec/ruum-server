@@ -27,7 +27,8 @@
 //! - The owner (or an admin) of a personal tenant may choose its slug before it is fixed
 //!   ([`AppService::choose_tenant_slug`], `updateTenant` with `app_slug`). People only.
 //! - `getApp`, `listAppDeployments`, `getAppDeployment` need `view`; a node that is not a web
-//!   app is `404`. Stage messages and the check result need `edit` (they can quote log lines);
+//!   app is `404`. Stage messages and the check result need `edit` (they can quote log lines),
+//!   as does `closed_to_public` of a migration (it names tables and routines of the database);
 //!   previews are listed in `App.previews` only for callers with `edit`.
 //! - `updateAppSettings` needs `manage`, then the rules of [`settings::apply`].
 //! - Every write records the actor pair (`Context.actor`); `updateAppSettings` writes
@@ -2094,7 +2095,8 @@ fn app_status(
 }
 
 /// The `AppDeployment` answer. Without `edit`, stage messages, stage error details and the
-/// check result are left out (they can quote log lines).
+/// check result are left out (they can quote log lines), and so are the names of tables and routines
+/// that a migration closed to `PUBLIC`: who may open an app may have no role on its database.
 fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment {
     let stages = r
         .stages
@@ -2112,6 +2114,12 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
             s
         })
         .collect();
+    let mut migrations = r.migrations.as_array().cloned().unwrap_or_default();
+    if !edit {
+        for run in migrations.iter_mut().filter_map(Value::as_object_mut) {
+            run.remove("closed_to_public");
+        }
+    }
     let url = match r.environment {
         Environment::Live => Some(urls.live()),
         Environment::Preview => match r.state {
@@ -2138,7 +2146,7 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         url,
         manifest: r.manifest.clone(),
         bindings: Vec::new(),
-        migrations: r.migrations.as_array().cloned().unwrap_or_default(),
+        migrations,
         stages,
         check: if edit { r.check_result.clone() } else { None },
         created_by: r.created_by,

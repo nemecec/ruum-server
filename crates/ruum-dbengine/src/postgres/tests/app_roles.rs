@@ -2483,3 +2483,339 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     engine.drop_database(f.db()).await.expect("the next try");
     assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
 }
+
+/// Backlog D2-7: the end of a migration takes the rights of `PUBLIC` on the relations of the
+/// schema and on the routines that run as the owner, and says so. An app that calls such a
+/// routine goes on working after the next migration, and so does an app that comes later; a
+/// routine that its author kept from `PUBLIC` stays closed to the apps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_closes_the_schema_to_public_and_the_app_goes_on() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let reader = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let hour = Duration::from_secs(3600);
+    // The state that an earlier release left: nobody took the rights of PUBLIC away.
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    ok(
+        &mut owner,
+        "CREATE FUNCTION add_note(b text) RETURNS bigint LANGUAGE sql SECURITY DEFINER
+           SET search_path = public AS
+           $$ INSERT INTO notes (body) VALUES (b); SELECT count(*) FROM notes $$;
+         CREATE FUNCTION wipe() RETURNS void LANGUAGE sql SECURITY DEFINER
+           SET search_path = public AS $$ DELETE FROM notes $$;
+         REVOKE EXECUTE ON FUNCTION wipe() FROM PUBLIC;
+         CREATE FUNCTION plain() RETURNS int LANGUAGE sql AS $$ SELECT 7 $$;
+         CREATE PROCEDURE \"odd Name\"() LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;
+         GRANT INSERT ON notes TO PUBLIC;
+         GRANT UPDATE (body) ON note_bodies TO PUBLIC;
+         GRANT UPDATE ON SEQUENCE notes_id_seq TO PUBLIC;",
+    )
+    .await;
+    let mut app = login(&engine, &creds(&engine, &reader, hour).await, None)
+        .await
+        .expect("the app logs in");
+    assert_eq!(ok(&mut app, "SELECT add_note('before')").await, "3");
+    let mut reads = session(&engine, f.db(), RoleKind::SecretRead).await;
+    assert_eq!(ok(&mut reads, "SELECT plain()").await, "7");
+    ok(&mut reads, "SELECT add_note('x') WHERE false").await;
+    ok(&mut app, "INSERT INTO notes (body) VALUES ('as PUBLIC')").await;
+
+    // A dry run changes nothing and names nothing.
+    let dry = f
+        .migrate_with(
+            "ALTER TABLE notes ADD COLUMN n int",
+            true,
+            &conformance::RecordingSync::new(),
+        )
+        .await
+        .expect("dry run");
+    assert!(dry.closed_to_public.is_empty());
+    ok(&mut app, "INSERT INTO notes (body) VALUES ('as PUBLIC')").await;
+
+    let out = f
+        .migrate("ALTER TABLE notes ADD COLUMN n int")
+        .await
+        .expect("the next migration");
+    assert_eq!(
+        out.closed_to_public,
+        [
+            "routine public.\"odd Name\"()",
+            "routine public.add_note(text)",
+            "sequence public.notes_id_seq",
+            "table public.notes",
+            "view public.note_bodies",
+        ]
+    );
+    let left = "SELECT count(*) FROM (
+           SELECT 1 FROM pg_class c, aclexplode(c.relacl) a
+            WHERE c.relnamespace = 'public'::regnamespace AND a.grantee = 0
+           UNION ALL SELECT 1 FROM pg_attribute t, aclexplode(t.attacl) a
+            WHERE t.attrelid = 'note_bodies'::regclass AND a.grantee = 0
+           UNION ALL SELECT 1 FROM pg_proc p,
+                aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef AND a.grantee = 0) x";
+    assert_eq!(ok(&mut owner, left).await, "0");
+
+    // The app still calls its routine, in the session it had; the right to write was PUBLIC's.
+    assert_eq!(ok(&mut app, "SELECT add_note('after')").await, "6");
+    assert_eq!(ok(&mut app, "SELECT plain()").await, "7");
+    assert_eq!(
+        refused(&mut app, "INSERT INTO notes (body) VALUES ('x')").await,
+        "42501"
+    );
+    assert_eq!(refused(&mut app, "SELECT wipe()").await, "42501");
+    // A person with `manage` reads on through a view that calls it, and a write goes on that runs it
+    // in a check. A kind that only reads through a lens has no way to it, and no right
+    // (below).
+    ok(&mut reads, "SELECT add_note('x') WHERE false").await;
+    assert_eq!(refused(&mut reads, "SELECT wipe()").await, "42501");
+    close(reads).await;
+
+    // A migration that takes the right from a kind by name: a write and a read by a person with
+    // `manage` would stop, so the kind has it again at the end.
+    let roles = engine.resolve(f.db()).await.unwrap().meta.clone();
+    let write = roles.role(RoleKind::Write);
+    let out = f
+        .migrate(&format!(
+            "REVOKE EXECUTE ON FUNCTION add_note(text) FROM {write}"
+        ))
+        .await
+        .expect("a migration that takes a right");
+    assert!(out.closed_to_public.is_empty());
+    assert_eq!(
+        ok(
+            &mut owner,
+            &format!("SELECT has_function_privilege('{write}', 'add_note(text)', 'execute')")
+        )
+        .await,
+        "t"
+    );
+
+    // An app that comes later, also without a migration in between.
+    let later = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let mut late = login(&engine, &creds(&engine, &later, hour).await, None)
+        .await
+        .expect("the later app logs in");
+    assert_eq!(ok(&mut late, "SELECT add_note('late')").await, "7");
+    assert_eq!(refused(&mut late, "SELECT wipe()").await, "42501");
+
+    // The next migration has nothing to say; a routine that it makes is closed and works.
+    let out = f
+        .migrate(
+            "CREATE FUNCTION count_notes() RETURNS bigint LANGUAGE sql SECURITY DEFINER
+               SET search_path = public AS $$ SELECT count(*) FROM notes $$;",
+        )
+        .await
+        .expect("a third migration");
+    assert_eq!(out.closed_to_public, ["routine public.count_notes()"]);
+    for conn in [&mut app, &mut late] {
+        assert_eq!(ok(conn, "SELECT count_notes() >= 7").await, "t");
+        assert_eq!(ok(conn, "SELECT add_note('x') > 0").await, "t");
+    }
+    close(app).await;
+    close(late).await;
+    close(owner).await;
+    // The rights follow the kinds into a copy (which ends the sessions of the source).
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Full,
+            &key,
+        )
+        .await
+        .expect("a full copy");
+    for (what, db) in [("source", f.db()), ("copy", &copy.database)] {
+        let roles = engine.resolve(db).await.unwrap().meta.roles.clone();
+        let mut conn = session(&engine, db, RoleKind::Owner).await;
+        for role in roles.iter().filter(|r| r.binding.is_none()) {
+            let may = ok(
+                &mut conn,
+                &format!(
+                    "SELECT has_function_privilege('{r}', 'add_note(text)', 'execute')
+                         || ' ' || has_function_privilege('{r}', 'wipe()', 'execute')",
+                    r = role.role_name
+                ),
+            )
+            .await;
+            let want = match role.kind {
+                RoleKind::Owner => "true true",
+                RoleKind::SecretRead | RoleKind::Write | RoleKind::MaskedWrite => "true false",
+                _ => "false false",
+            };
+            assert_eq!(may, want, "{what}: {:?}", role.kind);
+        }
+        close(conn).await;
+    }
+    // An app that is bound to the copy gets the right too: the mark went with the owner.
+    let role = engine
+        .create_app_role(&copy.database, RoleKind::AppWrite, Uuid::now_v7())
+        .await
+        .expect("an app role of the copy");
+    let mut app = login(&engine, &creds(&engine, &role, hour).await, None)
+        .await
+        .expect("the app of the copy logs in");
+    assert_eq!(ok(&mut app, "SELECT add_note('copy') > 0").await, "t");
+    assert_eq!(refused(&mut app, "SELECT wipe()").await, "42501");
+    close(app).await;
+    // The rights by name do not keep a role from its end.
+    engine
+        .drop_app_role(&reader.role_ref().unwrap())
+        .await
+        .expect("the app role goes");
+}
+
+/// A deferred trigger runs when a migration ends: a right that it gives `PUBLIC` goes too, before
+/// the migration commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_of_a_deferred_trigger_does_not_outlive_the_migration() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    // Without the look after the commit, which would take it too. Its failure fails nothing.
+    engine.fail_close_again.store(true, SeqCst);
+    let out = f
+        .migrate(
+            "CREATE TABLE t (id int);
+             CREATE FUNCTION open_it() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN EXECUTE 'gr' || 'ant select on public.t to public'; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER late AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION open_it();
+             INSERT INTO t VALUES (1);",
+        )
+        .await
+        .expect("migration");
+    assert_eq!(out.closed_to_public, ["table public.t"]);
+}
+
+/// A migration whose deferred trigger puts off another one, which grants on `t` to `PUBLIC`.
+const PUT_OFF: &str = "CREATE TABLE t (id int); CREATE TABLE u (id int);
+             CREATE FUNCTION put_off() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN EXECUTE 'set constraints all deferred'; INSERT INTO public.u VALUES (1);
+                  RETURN NULL; END $$;
+             CREATE FUNCTION open_it() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN EXECUTE 'gr' || 'ant select on public.t to public'; RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER first AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION put_off();
+             CREATE CONSTRAINT TRIGGER second AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION open_it();
+             INSERT INTO t VALUES (1);
+             DO $$ BEGIN PERFORM set_config('default_transaction_read_only', 'on', false); END $$;";
+
+async fn public_reads_t(engine: &PostgresEngine, f: &Fixture<'_>) -> bool {
+    let mut owner = session(engine, f.db(), RoleKind::Owner).await;
+    let count = ok(
+        &mut owner,
+        "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
+          WHERE c.oid = 'public.t'::regclass AND a.grantee = 0",
+    )
+    .await;
+    close(owner).await;
+    count != "0"
+}
+
+/// A deferred trigger can put off the triggers of its own changes: they run at `COMMIT`, after the
+/// rights were taken away, and grant again. The engine looks once more after the commit, in a session
+/// without the settings that the migration left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let out = f.migrate(PUT_OFF).await.expect("migration");
+    assert_eq!(out.closed_to_public, ["table public.t"]);
+    assert!(!public_reads_t(&engine, &f).await);
+    // The session ends after the commit and before its answer: nobody knows, and it is closed too.
+    let f = Fixture::new(&engine).await;
+    engine.lose_commit_answer.store(true, SeqCst);
+    f.migrate(PUT_OFF).await.expect_err("no answer");
+    engine.lose_commit_answer.store(false, SeqCst);
+    assert!(!public_reads_t(&engine, &f).await);
+}
+
+/// A migration whose `COMMIT` is refused did nothing, so it takes no right of `PUBLIC` either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_that_is_refused_at_the_commit_takes_nothing() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE t (id int)").await.unwrap();
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    ok(&mut owner, "GRANT SELECT ON t TO PUBLIC").await;
+    close(owner).await;
+    f.migrate(
+        "CREATE TABLE u (id int); CREATE TABLE w (id int);
+         CREATE FUNCTION put_off() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN EXECUTE 'set constraints all deferred'; INSERT INTO public.w VALUES (1);
+              RETURN NULL; END $$;
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+         CREATE CONSTRAINT TRIGGER first AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW EXECUTE FUNCTION put_off();
+         CREATE CONSTRAINT TRIGGER second AFTER INSERT ON w DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW EXECUTE FUNCTION refuse();
+         INSERT INTO u VALUES (1);",
+    )
+    .await
+    .expect_err("the commit is refused");
+    assert!(public_reads_t(&engine, &f).await);
+}
+
+/// A role with a grant option can pass its right on to `PUBLIC`. A `REVOKE` by the owner takes only
+/// what the owner gave, so the grant option goes too. The role keeps its right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_takes_what_another_role_gave_to_public() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let app = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let credentials = creds(&engine, &app, Duration::from_secs(300)).await;
+    let write = credentials.role_name.clone();
+    f.migrate(
+        "CREATE TABLE t (id int, v text);
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;",
+    )
+    .await
+    .expect("migration");
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    ok(
+        &mut owner,
+        &format!(
+            "GRANT SELECT ON t TO {write} WITH GRANT OPTION;
+             GRANT UPDATE (v) ON t TO {write} WITH GRANT OPTION;
+             GRANT EXECUTE ON FUNCTION f() TO {write} WITH GRANT OPTION"
+        ),
+    )
+    .await;
+    let mut writer = login(&engine, &credentials, None).await.expect("login");
+    ok(
+        &mut writer,
+        "GRANT SELECT ON public.t TO PUBLIC; GRANT UPDATE (v) ON public.t TO PUBLIC;
+         GRANT EXECUTE ON FUNCTION public.f() TO PUBLIC",
+    )
+    .await;
+    close(writer).await;
+    let left = "SELECT (SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a
+                         WHERE c.oid = 'public.t'::regclass AND a.grantee = 0)
+                     + (SELECT count(*) FROM pg_attribute t, aclexplode(t.attacl) a
+                         WHERE t.attrelid = 'public.t'::regclass AND a.grantee = 0)
+                     + (SELECT count(*) FROM pg_proc p, aclexplode(p.proacl) a
+                         WHERE p.oid = 'public.f()'::regprocedure AND a.grantee = 0)";
+    assert_eq!(ok(&mut owner, left).await, "3");
+    let out = f.migrate("SELECT 1").await.expect("the next migration");
+    assert_eq!(
+        out.closed_to_public,
+        ["routine public.f()", "table public.t"]
+    );
+    assert_eq!(ok(&mut owner, left).await, "0");
+    assert_eq!(
+        ok(
+            &mut owner,
+            &format!(
+                "SELECT has_table_privilege('{write}', 'public.t', 'select')
+                    AND has_function_privilege('{write}', 'public.f()', 'execute')"
+            )
+        )
+        .await,
+        "t"
+    );
+    close(owner).await;
+}

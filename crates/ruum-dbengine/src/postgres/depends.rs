@@ -15,7 +15,10 @@
 //!   settings, operator functions, generated expressions), per column. The catalog puts it into
 //!   [`ColumnIdentity::definition`](crate::model::ColumnIdentity), so a view replaced in place
 //!   (same OID and `attnum`), a generated expression changed in place, or a function replaced in
-//!   place that a view calls, clears the confirmation of the column (review-Q-2-1 F-1).
+//!   place that a view calls, clears the confirmation of the column (review-Q-2-1 F-1). A function
+//!   with a string body (plpgsql, `AS $$ ... $$`) records nothing of what it calls or reads, so a
+//!   column that reaches one gets a digest of all of `public` instead (backlog S-20): any change of
+//!   a function, a view, a cast, a check or a column there clears it. That is more than needed, and safe.
 //! - [`root_facts`]: what the lens needs to decide whether a root reads a `secret` value
 //!   (`lens::secret_reading`): the columns and whole relations it reads, whether it reaches a
 //!   `SECURITY DEFINER` function of the tenant (also through other functions, F-4), and whether a
@@ -36,7 +39,7 @@ use std::collections::HashMap;
 /// The recursive walk (see the module docs): `reach(rel, att, classid, objid, subid)`, where
 /// `(rel, att)` is the root (`att` 0 for a view) and `subid` is the `refobjsubid` of the edge
 /// (the column of a relation, 0 for the whole relation or another object).
-const REACH: &str = r#"
+pub(super) const REACH: &str = r#"
 with recursive roots(rel, att, classid, objid) as (
   select v.oid, 0::pg_catalog.int2,
          'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid, r.oid
@@ -83,12 +86,142 @@ reach(rel, att, classid, objid, subid) as (
     ) e
 )"#;
 
+/// The digest of all of `public`, for a root that reaches a function with a string body: such a body
+/// has no dependency edge for what it looks up when it runs. It holds everything that a
+/// person without the superuser can make there and that changes what a body computes. Texts and
+/// names only, in the order of their bytes: no OID, no right, no statistic and no place
+/// that a dropped column leaves empty, so it is the same in every session, on every server, in a
+/// copy and after a dump that is read back. The checks of a domain, the constraints of a table, every
+/// index and how a column is stored are in it, because each can refuse a row (a plain index refuses a
+/// value that is too long for it), and a body can catch the refusal and answer something else. The
+/// only roles in it are the ones that a policy names (a copy does not keep those policies, and its
+/// columns start unconfirmed). What a body reads in the catalog itself (a comment, a right) is not in
+/// it. Runs with the search path of `ruum_dbhost` ([`definitions`]).
+const PUBLIC_DIGEST: &str = r#"
+  select md5(string_agg(item::text, ',' order by item::text collate "C")) as def
+    from (
+      select jsonb_build_array('function', pg_get_functiondef(p.oid)) as item
+        from pg_proc p
+       where p.pronamespace = 'public'::regnamespace and p.prokind <> 'a'
+      union all
+      select jsonb_build_array('aggregate', p.oid::regprocedure::text, g.aggkind,
+               g.aggtransfn::text, g.aggfinalfn::text, g.aggcombinefn::text, g.aggserialfn::text,
+               g.aggdeserialfn::text, g.aggmtransfn::text, g.aggminvtransfn::text,
+               g.aggmfinalfn::text, g.aggsortop::regoperator::text, g.aggtranstype::regtype::text,
+               g.aggmtranstype::regtype::text, g.agginitval, g.aggminitval)
+        from pg_proc p join pg_aggregate g on g.aggfnoid::oid = p.oid
+       where p.pronamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('operator', o.oid::regoperator::text, o.oprcode::text,
+               o.oprcom::regoperator::text, o.oprnegate::regoperator::text, o.oprcanmerge, o.oprcanhash)
+        from pg_operator o where o.oprnamespace = 'public'::regnamespace
+      union all
+      -- A cast is in no schema. One of an extension is in here too, with its names.
+      select jsonb_build_array('cast', c.castsource::regtype::text, c.casttarget::regtype::text,
+               c.castfunc::regprocedure::text, c.castcontext, c.castmethod)
+        from pg_cast c where c.oid >= 16384
+      union all
+      select jsonb_build_array('relation', c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity,
+               pg_get_expr(c.relpartbound, c.oid),
+               case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid) end,
+               case when c.relkind = 'v' then to_jsonb(c.reloptions) end)
+        from pg_class c
+       where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'f')
+      union all
+      -- The place counts the columns that are there: two columns that swap their names change it.
+      select jsonb_build_array('column', c.relname, c.relkind,
+               row_number() over (partition by c.oid order by a.attnum), a.attname,
+               format_type(a.atttypid, a.atttypmod), a.attcollation::regcollation::text,
+               a.attgenerated, a.attidentity, a.attnotnull, a.attstorage, a.attcompression, to_jsonb(a.attfdwoptions),
+               (select pg_get_expr(ad.adbin, ad.adrelid) from pg_attrdef ad
+                 where ad.adrelid = a.attrelid and ad.adnum = a.attnum))
+        from pg_class c join pg_attribute a on a.attrelid = c.oid
+       where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'f', 'c')
+         and a.attnum > 0 and not a.attisdropped
+      union all
+      select jsonb_build_array('child', i.inhrelid::regclass::text, i.inhparent::regclass::text)
+        from pg_inherits i join pg_class c on c.oid = i.inhparent
+       where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p')
+      union all
+      select jsonb_build_array('foreign table', f.ftrelid::regclass::text, s.srvname, to_jsonb(f.ftoptions),
+               to_jsonb(s.srvoptions), w.fdwname)
+        from pg_foreign_table f join pg_class c on c.oid = f.ftrelid
+        join pg_foreign_server s on s.oid = f.ftserver
+        join pg_foreign_data_wrapper w on w.oid = s.srvfdw
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('trigger', pg_get_triggerdef(t.oid), t.tgenabled)
+        from pg_trigger t join pg_class c on c.oid = t.tgrelid
+       where c.relnamespace = 'public'::regnamespace and not t.tgisinternal
+      union all
+      select jsonb_build_array('rule', pg_get_ruledef(r.oid), r.ev_enabled)
+        from pg_rewrite r join pg_class c on c.oid = r.ev_class
+       where c.relnamespace = 'public'::regnamespace and r.rulename <> '_RETURN'
+      union all
+      select jsonb_build_array('policy', c.relname, p.polname, p.polcmd, p.polpermissive,
+               -- `PUBLIC` is the OID 0, which has no name.
+               (select jsonb_agg(coalesce(g.rolname::text, '') order by g.rolname::text collate "C")
+                  from unnest(p.polroles) o left join pg_roles g on g.oid = o),
+               pg_get_expr(p.polqual, p.polrelid),
+               pg_get_expr(p.polwithcheck, p.polrelid))
+        from pg_policy p join pg_class c on c.oid = p.polrelid
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('type', t.typname, t.typtype, format_type(t.typbasetype, t.typtypmod),
+               t.typcollation::regcollation::text, t.typdefault, t.typnotnull,
+               (select jsonb_agg(e.enumlabel order by e.enumsortorder) from pg_enum e
+                 where e.enumtypid = t.oid),
+               (select jsonb_build_array(r.rngsubtype::regtype::text, r.rngmultitypid::regtype::text,
+                         r.rngcollation::regcollation::text, r.rngcanonical::text, r.rngsubdiff::text,
+                         (select o.opcname from pg_opclass o where o.oid = r.rngsubopc))
+                  from pg_range r where r.rngtypid = t.oid))
+        from pg_type t
+       where t.typnamespace = 'public'::regnamespace and t.typtype in ('d', 'e', 'r')
+      union all
+      select jsonb_build_array('domain constraint', t.typname, k.conname, k.convalidated,
+               pg_get_constraintdef(k.oid))
+        from pg_constraint k join pg_type t on t.oid = k.contypid
+       where t.typnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('table constraint', c.relname, k.conname, k.convalidated,
+               pg_get_constraintdef(k.oid))
+        from pg_constraint k join pg_class c on c.oid = k.conrelid
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('index', pg_get_indexdef(i.indexrelid))
+        from pg_index i join pg_class c on c.oid = i.indrelid
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('sequence', c.relname, s.seqtypid::regtype::text, s.seqstart,
+               s.seqincrement, s.seqmax, s.seqmin, s.seqcycle)
+        from pg_sequence s join pg_class c on c.oid = s.seqrelid
+       where c.relnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('collation', l.collname, l.collprovider, l.collisdeterministic,
+               l.collcollate, l.collctype, l.colllocale, l.collicurules)
+        from pg_collation l where l.collnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('conversion', n.conname, pg_encoding_to_char(n.conforencoding),
+               pg_encoding_to_char(n.contoencoding), n.conproc::text, n.condefault)
+        from pg_conversion n where n.connamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('text search', g.cfgname, (select r.prsname from pg_ts_parser r where r.oid = g.cfgparser), m.maptokentype,
+               m.mapseqno, m.mapdict::regdictionary::text)
+        from pg_ts_config g left join pg_ts_config_map m on m.mapcfg = g.oid
+       where g.cfgnamespace = 'public'::regnamespace
+      union all
+      select jsonb_build_array('dictionary', d.dictname, t.tmplname, d.dictinitoption)
+        from pg_ts_dict d join pg_ts_template t on t.oid = d.dicttemplate
+       where d.dictnamespace = 'public'::regnamespace
+    ) items"#;
+
 /// The definition hash of each root: `(rel, att)` -> hash (see the module docs).
 pub(crate) async fn definitions(
     conn: &mut PgConnection,
 ) -> Result<HashMap<(u32, i16), i64>, EngineError> {
     let sql = format!(
         r#"{REACH},
+opaque_namespace as ({PUBLIC_DIGEST}),
 defs as (
   select reach.rel, reach.att,
          case
@@ -107,21 +240,38 @@ defs as (
            when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass::pg_catalog.oid
              then (select ad.adbin::pg_catalog.text from pg_catalog.pg_attrdef ad
                     where ad.oid operator(pg_catalog.=) reach.objid)
-         end as def
+         end as def,
+         false as opaque
     from reach
+  union all
+  select distinct reach.rel, reach.att, (select def from opaque_namespace), true
+    from reach
+    join pg_catalog.pg_proc p on p.oid operator(pg_catalog.=) reach.objid
+   where reach.classid operator(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid
+     and p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+     and p.prosqlbody is null
+     and p.prokind operator(pg_catalog.<>) 'a'::pg_catalog."char"
 )
 select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
+       -- Only the digest where there is one: the stored trees of the other parts hold OIDs. Every
+       -- other hash stays as the last release made it, so its column keeps its confirmation.
        ('x' operator(pg_catalog.||) pg_catalog.left(pg_catalog.md5(
-          pg_catalog.string_agg(def, ',' order by def)), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
+          case when pg_catalog.bool_or(opaque)
+               then pg_catalog.max(def) filter (where opaque)
+               else pg_catalog.string_agg(def, ',' order by def) end), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
   from defs
  where def is not null
  group by rel, att"#
     );
+    let before = pin(conn).await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .persistent(false)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| internal("read the definitions of the computed columns", e))?;
+    for (name, value) in &before {
+        set_local(conn, name, value).await?;
+    }
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -132,6 +282,53 @@ select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
             )
         })
         .collect())
+}
+
+/// The settings that change what `pg_get_functiondef` and the like print, with the values that a
+/// session of the engine starts with. They leave out a schema that is on the search path, and print
+/// a constant as its type does. A session of `ruum_dbhost` has these from its connection
+/// (`PostgresEngine::dbhost_options`), so no default of a server, a database or a role counts.
+pub(super) const PINNED: [(&str, &str); 9] = [
+    ("search_path", super::DBHOST_SEARCH_PATH),
+    ("DateStyle", "ISO, MDY"),
+    ("TimeZone", "UTC"),
+    ("IntervalStyle", "postgres"),
+    ("extra_float_digits", "2"),
+    ("bytea_output", "hex"),
+    ("lc_monetary", "C"),
+    ("standard_conforming_strings", "on"),
+    ("quote_all_identifiers", "off"),
+];
+
+/// Sets [`PINNED`] in the transaction of `conn` and returns what each changed one was. A session of
+/// the `owner` (a migration, a copy, an import) is in a transaction, and a `DO` block of the author
+/// may have changed them. One of `ruum_dbhost` may be in none, and has nothing to change.
+async fn pin(conn: &mut PgConnection) -> Result<Vec<(&'static str, String)>, EngineError> {
+    let mut before = Vec::new();
+    for (name, value) in PINNED {
+        let old: String = sqlx::query_scalar("select pg_catalog.current_setting($1)")
+            .persistent(false)
+            .bind(name)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| internal("read a setting", e))?;
+        if old != value {
+            set_local(conn, name, value).await?;
+            before.push((name, old));
+        }
+    }
+    Ok(before)
+}
+
+async fn set_local(conn: &mut PgConnection, name: &str, value: &str) -> Result<(), EngineError> {
+    sqlx::query("select pg_catalog.set_config($1, $2, true)")
+        .persistent(false)
+        .bind(name)
+        .bind(value)
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|e| internal("set a setting", e))
 }
 
 /// What one root reads (see the module docs).

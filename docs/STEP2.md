@@ -296,6 +296,25 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    `lock_timeout` again, and it enforces a wall-clock limit for the whole migration with a
    protocol cancel request, then closes the connection (decision 0004-35), so a `SET LOCAL` or a
    `set_config` in a `DO` block cannot lift the limits.
+11. **What a migration leaves to `PUBLIC`** (backlog D2-7). The rules of `up` refuse a plain grant
+   to `PUBLIC`, but they do not see into a `DO` block or a function. So the last step of each
+   migration, in its transaction, takes from `PUBLIC` every right on the tables, views and
+   sequences of `public`, and the right to call its `SECURITY DEFINER` routines, which Postgres
+   gives to everybody. The roles of the bound apps, also of apps bound later, and the kinds
+   `secret_read`, `write` and `masked_write` keep the right to call such a routine by name. If the
+   author took the right from `PUBLIC` in the migration that makes the routine, they do not get it. To
+   take it away later, a migration drops the routine, makes it again and revokes the right. The answer
+   lists what was taken (`closed_to_public`), also in the result of a publish. A right that the author gives to one app role by name stays.
+   Triggers that a trigger puts off again run at the commit, with only `pg_catalog` and `pg_temp` on
+   the search path. If such a trigger uses a name without its schema, the migration fails and rolls back.
+12. **The class of a computed column** (backlog S-20). A column of a view and a generated column
+   keep their confirmed class as long as their definition is the same. If the column reaches a
+   function of `public` with a string body (`plpgsql`, `AS $$ ... $$`), Postgres does not record
+   what that function reads. Then any change in `public` that can change what a function computes (a
+   function, an operator, a cast, a trigger, a view, a type, a column, a constraint, an index, the
+   roles of a policy) ends the confirmation. The
+   same holds for every such column when the name of a table or a column stands for another one than
+   before. The column is then hidden as `personal`; a `secret` column stays `secret`.
 
 ### SQLite
 

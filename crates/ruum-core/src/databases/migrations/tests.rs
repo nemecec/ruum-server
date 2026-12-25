@@ -363,6 +363,11 @@ fn touched_columns_are_new_or_reset() {
         vec!["c"]
     );
     assert!(reset.is_empty());
+    // Another column under the name that is `secret` at once (`DecidedSecrets`) is a reset too.
+    let mut after = after;
+    after[0].data_type = "integer".into();
+    let (_, reset) = touched(&before, &after);
+    assert_eq!(reset, vec![before[0].column.clone()]);
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -705,6 +710,12 @@ async fn an_agents_migration_on_live_waits_for_a_person() {
     assert_eq!(tables(&w, node).await, vec!["beds", "plants"]);
     let e = migration_entries(&w, node).pop().unwrap();
     assert_eq!(e.data["approval_id"], json!(pending.id));
+    let confirmation = journal(&w)
+        .into_iter()
+        .rev()
+        .find(|e| e.node_id == Some(node) && e.event == EventType::DatabaseColumnsConfirmed)
+        .unwrap();
+    assert_eq!(confirmation.data["approval_id"], json!(pending.id));
     // The decision's class is confirmed (by the person); the agent's class is a suggestion.
     let owner = column(&w, node, "beds", "owner").await.unwrap();
     assert_eq!(
@@ -928,6 +939,100 @@ async fn an_approval_never_relabels_a_column_that_was_there() {
             again.planned_columns
         );
     }
+}
+
+/// Backlog D2-4: a column decided as `secret` is `secret` from the sync of its migration on, also
+/// when the confirmation after it fails: here its author has no `manage`, so it is refused twice
+/// (a server that stops before it leaves the same rows). The other classes wait for it. A column
+/// that was there keeps its class, and a dry run stores nothing.
+#[tokio::test]
+async fn a_decided_secret_does_not_wait_for_its_confirmation() {
+    let w = world().await;
+    let node = database(&w, "secrets", sqlite()).await;
+    let db = &w.s.databases;
+    let row = db.deps().store.get(w.team.id, node).await.unwrap().unwrap();
+    let author = ctx(w.team.id, w.bob);
+    let run = |name: &str, up: &str, classes: &[(&str, DataClass)], dry_run: bool| MigrationRun {
+        ctx: &author,
+        db: row.clone(),
+        name: name.into(),
+        up: up.into(),
+        data_classes: classes.iter().map(|(k, c)| (k.to_string(), *c)).collect(),
+        author_confirms: true,
+        engine_text: false,
+        dry_run,
+        approval: None,
+        decided: None,
+    };
+    let up = "create table t (id integer primary key, token text, note text)";
+    let classes = [
+        ("main.t.token", DataClass::Secret),
+        ("main.t.note", DataClass::Normal),
+    ];
+    db.run_migration(run("0001_t", up, &classes, true))
+        .await
+        .unwrap();
+    assert!(column(&w, node, "t", "token").await.is_none());
+    db.run_migration(run("0001_t", up, &classes, false))
+        .await
+        .unwrap();
+    assert!(
+        !journal(&w)
+            .iter()
+            .any(|e| e.event == EventType::DatabaseColumnsConfirmed),
+        "the confirmation must fail in this test"
+    );
+    let class = async |name: &str| {
+        let row = column(&w, node, "t", name).await.unwrap();
+        (effective_class(&row), row.confirmed.map(|c| c.by))
+    };
+    assert_eq!(class("token").await, (DataClass::Secret, Some(w.bob)));
+    assert_eq!(class("note").await, (DataClass::Personal, None));
+    db.run_migration(run(
+        "0002_t",
+        "alter table t add column other text",
+        &[("main.t.note", DataClass::Secret)],
+        false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(class("note").await, (DataClass::Personal, None));
+    assert_eq!(class("token").await.0, DataClass::Secret);
+}
+
+/// Backlog D2-4: the same for the decision of an approval, by the person who decided.
+#[test]
+fn the_secrets_of_a_decision_are_the_deciders() {
+    let agent = Actor {
+        actor: crate::actor::PrincipalRef {
+            kind: crate::actor::PrincipalKind::Agent,
+            id: crate::ids::PrincipalId(Uuid::now_v7()),
+        },
+        on_behalf_of: Some(UserId::new()),
+    };
+    let c = |column: &str| ColumnRef {
+        schema: "public".into(),
+        table: "t".into(),
+        column: column.into(),
+    };
+    let decider = UserId::new();
+    let decided = [
+        (c("token"), DataClass::Secret),
+        (c("note"), DataClass::Personal),
+    ];
+    let own = HashMap::from([("public.t.own".to_string(), DataClass::Secret)]);
+    assert_eq!(
+        decided_secrets(&agent, false, &own, &decided, Some(decider)),
+        vec![(c("token"), decider)]
+    );
+    // An agent's classes are suggestions, also if a caller says that the author confirms.
+    assert!(decided_secrets(&agent, true, &own, &decided, None).is_empty());
+    let person = Actor::user(decider);
+    assert_eq!(
+        decided_secrets(&person, true, &own, &[], None),
+        vec![(c("own"), decider)]
+    );
+    assert!(decided_secrets(&person, false, &own, &[], None).is_empty());
 }
 
 /// A rename of a confirmed `normal` column brings it back to unconfirmed (`personal`).
@@ -2244,6 +2349,36 @@ fn only_a_sure_rollback_of_up_is_clean() {
     assert!(!rolled_back_by_engine(&E::NotReady));
     assert!(!rolled_back_by_engine(&E::Internal("commit".into())));
     assert!(!rolled_back_by_engine(&E::TransactionEnded));
+}
+
+/// Backlog D2-7: the answer of a migration names what it took from `PUBLIC`; the list of the
+/// migrations does not.
+#[tokio::test]
+async fn a_migration_names_what_it_took_from_public() {
+    let Some((w, _engine)) = pg_world().await else {
+        return;
+    };
+    let node = pg_database(&w, "pg public").await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let up = "create table t (id integer);\n\
+              create function total() returns bigint language sql security definer \
+              set search_path = public as $$ select count(*) from t $$";
+    let mut dry = req("0001_t", up);
+    dry.dry_run = Some(true);
+    let dry = ran(db.apply_migration(&a, node, dry, "").await.unwrap());
+    assert!(dry.value.closed_to_public.is_empty());
+    let done = ran(db
+        .apply_migration(&a, node, req("0001_t", up), "")
+        .await
+        .unwrap());
+    assert_eq!(done.value.closed_to_public, ["routine public.total()"]);
+    let page = db
+        .list_migrations(&a, node, PageRequest::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().all(|m| m.closed_to_public.is_empty()));
+    pg_drop(&w, &[node]).await;
 }
 
 /// Card MAIL-1, DATABASES-2, on the Postgres engine: secret columns that a migration renamed,

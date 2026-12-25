@@ -458,8 +458,11 @@ async fn hand_over(
             format!(
                 "grant select, insert, update, delete on all tables in schema public to {mask};\n\
                  grant select on all tables in schema public to {sr};\n\
-                 grant usage, select on all sequences in schema public to {mask}, {w}, {mw};\n{}",
+                 grant usage, select on all sequences in schema public to {mask}, {w}, {mw};\n{}{}",
                 setup::default_privileges_sql(new_roles, Some(&new_owner)),
+                app_roles::routine_grants_sql(
+                    &app_roles::ROUTINE_KINDS.map(|k| role(new_roles, k))
+                ),
                 sr = ident(&role(new_roles, RoleKind::SecretRead)),
                 w = ident(&role(new_roles, RoleKind::Write)),
                 mw = ident(&role(new_roles, RoleKind::MaskedWrite)),
@@ -467,9 +470,6 @@ async fn hand_over(
         )
         .await?;
         setup::install_functions(&mut conn, new_roles, first_key).await?;
-        if masked {
-            make_copy_entry_points(&mut conn, &new_mask, &new_owner).await?;
-        }
         run(&mut conn, "commit", "commit".to_string()).await
     }
     .await;
@@ -616,11 +616,13 @@ pub(crate) const COPY_SCHEMA: &str = "ruum_copy";
 /// `pseudonym_other`) in the schema [`COPY_SCHEMA`], which holds no relation, and the owner gets
 /// `USAGE` on that schema and `EXECUTE` on the wrappers only. Tenant code that runs in step 2 as
 /// the owner can so neither name `ruum_mask.key` nor any other object of `ruum_mask`; an object
-/// it makes over a wrapper makes step 3 refuse the copy ([`drop_copy_entry_points`]).
+/// it makes over a wrapper makes step 3 refuse the copy ([`drop_copy_entry_points`]). A wrapper
+/// answers in the transaction `masking_xid` only ([`open_source_key`]).
 async fn make_copy_entry_points(
     conn: &mut PgConnection,
     mask: &str,
     owner: &str,
+    masking_xid: &str,
 ) -> Result<(), EngineError> {
     let (mask_id, owner_id) = (ident(mask), ident(owner));
     run(
@@ -659,7 +661,8 @@ async fn make_copy_entry_points(
             format!(
                 "create function {COPY_SCHEMA}.{name}({args}) returns text language sql stable strict \
                    security definer set search_path = pg_catalog, pg_temp \
-                   as $f$ select ruum_mask.{name}($1) $f$;\n\
+                   as $f$ select case when pg_catalog.pg_current_xact_id_if_assigned() operator(pg_catalog.=) '{masking_xid}'::pg_catalog.xid8 \
+                     then ruum_mask.{name}($1) end $f$;\n\
                  revoke all on function {COPY_SCHEMA}.{name}({args}) from public;\n\
                  grant execute on function {COPY_SCHEMA}.{name}({args}) to {owner_id};"
             ),
@@ -697,6 +700,63 @@ async fn drop_copy_entry_points(conn: &mut PgConnection) -> Result<(), EngineErr
     .await
 }
 
+/// Opens the entry points of the source's key to the transaction of `conn` alone (backlog S-94).
+/// The `UPDATE`s of the masking count as changes, so an autovacuum worker can `ANALYZE` a table
+/// between the commit of step 2 and step 3. It evaluates index and statistics expressions as the
+/// owner, who may still call the wrappers then: with tenant code there, that would be an oracle of
+/// the source's pseudonyms. So `ruum_dbhost` makes the wrappers only now, for the ID of this
+/// transaction, and they answer `NULL` in every other one. A step 2 that fails ends in
+/// [`setup::discard`], which drops the copy with them (one that cannot be dropped stays in the
+/// registry of the source, and the sweep drops it later); each copy is a new database, so a second try
+/// meets no wrapper of the first.
+///
+/// The pseudonym of a fixed text is asked before a row changes: a wrapper that does not answer
+/// here would write `NULL` over every personal value, so it fails the copy instead.
+async fn open_source_key(
+    engine: &PostgresEngine,
+    name: &str,
+    state: &DbState,
+    conn: &mut PgConnection,
+) -> Result<(), EngineError> {
+    let xid: String = sqlx::query_scalar("select pg_catalog.pg_current_xact_id()::pg_catalog.text")
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| internal("identify the masking transaction", e))?;
+    #[cfg(test)]
+    let xid = match engine.wrong_masking_transaction.load(Ordering::SeqCst) {
+        true => "3".to_string(),
+        false => xid,
+    };
+    let mut host = engine.dbhost(name).await?;
+    let made = async {
+        run(&mut host, "begin", "begin".to_string()).await?;
+        make_copy_entry_points(
+            &mut host,
+            state.meta.role(RoleKind::Mask),
+            state.meta.role(RoleKind::Owner),
+            &xid,
+        )
+        .await?;
+        run(&mut host, "commit", "commit".to_string()).await
+    }
+    .await;
+    let _ = host.close().await;
+    made?;
+    let answers: bool =
+        sqlx::query_scalar("select ruum_copy.pseudonym('ruum'::pg_catalog.text) is not null")
+            .persistent(false)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| internal("ask an entry point of the copy", e))?;
+    match answers {
+        true => Ok(()),
+        false => Err(EngineError::Internal(
+            "the entry points of the copy do not answer its masking".to_string(),
+        )),
+    }
+}
+
 /// Step 2 of a hand-over, in a session of the copy's `owner` (it owns every table and holds
 /// none of `ruum_dbhost`'s rights): parks the tenant's triggers, rules and forced row-level
 /// security, empties or masks the tables, and puts the tenant code back as it was. Returns what
@@ -718,7 +778,15 @@ async fn change_data(
     );
     let (mut conn, _) = engine.pool(&state, RoleKind::Owner).open(engine).await?;
     let result = async {
-        run(&mut conn, "begin", "begin".to_string()).await?;
+        run(
+            &mut conn,
+            "begin",
+            "begin isolation level read committed".to_string(),
+        )
+        .await?;
+        if matches!(data, Data::Masked(..)) {
+            open_source_key(engine, name, &state, &mut conn).await?;
+        }
         let parked = park_tenant_code(&mut conn).await?;
         if !matches!(data, Data::Keep) {
             refuse_foreign_data(&mut conn).await?;
@@ -844,7 +912,7 @@ async fn empty_tables(conn: &mut PgConnection) -> Result<(), EngineError> {
 /// no name, function or operator in `public`: an operator of the tenant that matches the
 /// argument types better than a built-in one would otherwise run as the owner, while a masked
 /// copy's owner may still call the `ruum_copy` pseudonym functions of the SOURCE key.
-async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineError> {
+pub(super) async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineError> {
     let old: String = sqlx::query_scalar("select pg_catalog.current_setting('search_path')")
         .persistent(false)
         .fetch_one(&mut *conn)
@@ -860,7 +928,10 @@ async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineErr
 }
 
 /// Puts back the `search_path` that [`enter_catalog_path`] returned.
-async fn leave_catalog_path(conn: &mut PgConnection, old: &str) -> Result<(), EngineError> {
+pub(super) async fn leave_catalog_path(
+    conn: &mut PgConnection,
+    old: &str,
+) -> Result<(), EngineError> {
     sqlx::query("select pg_catalog.set_config('search_path', $1, true)")
         .persistent(false)
         .bind(old)
@@ -2129,13 +2200,23 @@ pub(crate) async fn copy_database(
         let lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
         let drained = async {
             let _ops = state.ops.lock().await;
-            let guard = drain(engine, &state).await?;
-            let copied =
-                setup::create_closed_database(engine, &name, Some(&state.name), true).await;
-            let resumed = resume(engine, &state.name).await;
-            drop(guard);
-            copied?;
-            resumed
+            // Registered in the source until the copy is handed out, as in `restore_into_new`: the
+            // copy holds the rows of its source, so one that cannot be dropped must not be lost.
+            register_staging(engine, &state.name, &name).await?;
+            let made = async {
+                let guard = drain(engine, &state).await?;
+                let copied =
+                    setup::create_closed_database(engine, &name, Some(&state.name), true).await;
+                let resumed = resume(engine, &state.name).await;
+                drop(guard);
+                copied?;
+                resumed
+            }
+            .await;
+            if made.is_err() {
+                forget_copy(engine, &state.name, &name).await;
+            }
+            made
         }
         .await;
         app_roles::unlock(lifecycle).await;
@@ -2151,9 +2232,22 @@ pub(crate) async fn copy_database(
             Ok(left_out) => left_out,
             Err(e) => {
                 setup::discard(engine, &name, &new_roles).await;
+                forget_copy(engine, &state.name, &name).await;
                 return Err(e);
             }
         };
+    // Under the lock again: a restore of the source moves its registry to another database.
+    let lifecycle = match app_roles::lifecycle_lock(engine, &state.name).await {
+        Ok(lock) => lock,
+        Err(e) => {
+            setup::discard(engine, &name, &new_roles).await;
+            forget_copy(engine, &state.name, &name).await;
+            return Err(e);
+        }
+    };
+    let out = hand_out(engine, &state.name, &name, &new_roles).await;
+    app_roles::unlock(lifecycle).await;
+    out?;
     finish(engine, name, new, new_roles, left_out)
 }
 
@@ -2471,6 +2565,10 @@ pub(crate) async fn drop_restore_point(
 
 /// Drops the copy `name` if it exists; true when it is gone.
 async fn drop_snapshot(engine: &PostgresEngine, name: &str) -> bool {
+    #[cfg(test)]
+    if engine.fail_discard.load(Ordering::SeqCst) {
+        return false;
+    }
     match engine.admin().await {
         Ok(mut admin) => run(
             &mut admin,
@@ -2490,6 +2588,60 @@ async fn forget_copy(engine: &PostgresEngine, live: &str, name: &str) {
     if drop_snapshot(engine, name).await {
         unregister_staging(engine, live, name).await;
     }
+}
+
+/// The last step of a copy: takes `name` out of the registry of `live`. The caller holds the
+/// lifecycle lock of `live`.
+async fn hand_out(
+    engine: &PostgresEngine,
+    live: &str,
+    name: &str,
+    new_roles: &[EngineRole],
+) -> Result<(), EngineError> {
+    // The registration must go before the copy is handed to the caller: a name left in the
+    // registry is dropped by the sweep. So a failure here discards the copy.
+    let unregistered = async {
+        let mut conn = engine.dbhost(live).await?;
+        let r = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
+            .persistent(false)
+            .bind(name)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| internal("take the staging copy out of the registry", e));
+        let _ = conn.close().await;
+        r.map(|_| ())
+    }
+    .await;
+    if let Err(e) = unregistered {
+        // The delete may have committed although its answer was lost: register the copy again
+        // before the discard, so a copy that cannot be dropped stays registered (review D-4
+        // re-check 2, Kimi finding 5).
+        let registered = async {
+            let mut conn = engine.dbhost(live).await?;
+            let present: bool = sqlx::query_scalar(
+                "select exists(select 1 from ruum_meta.restore_points where snapshot = $1)",
+            )
+            .persistent(false)
+            .bind(name)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| internal("look for the staging copy", e))?;
+            let r = if present {
+                Ok(())
+            } else {
+                staging_row(&mut conn, name).await.map(|_| ())
+            };
+            let _ = conn.close().await;
+            r
+        }
+        .await;
+        setup::discard(engine, name, new_roles).await;
+        if registered.is_ok() {
+            forget_copy(engine, live, name).await;
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `restore_into_new`: a copy of the snapshot of the restore point, handed over to new roles.
@@ -2550,49 +2702,7 @@ pub(crate) async fn restore_into_new(
         forget_copy(engine, &state.name, &name).await;
         return Err(e);
     }
-    // The registration must go before the copy is handed to the caller: a name left in the
-    // registry is dropped by the sweep. So a failure here discards the copy.
-    let unregistered = async {
-        let mut conn = engine.dbhost(&state.name).await?;
-        let r = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
-            .persistent(false)
-            .bind(&name)
-            .execute(&mut conn)
-            .await
-            .map_err(|e| internal("take the staging copy out of the registry", e));
-        let _ = conn.close().await;
-        r.map(|_| ())
-    }
-    .await;
-    if let Err(e) = unregistered {
-        // The delete may have committed although its answer was lost: register the copy again
-        // before the discard, so a copy that cannot be dropped stays registered (review D-4
-        // re-check 2, Kimi finding 5).
-        let registered = async {
-            let mut conn = engine.dbhost(&state.name).await?;
-            let present: bool = sqlx::query_scalar(
-                "select exists(select 1 from ruum_meta.restore_points where snapshot = $1)",
-            )
-            .persistent(false)
-            .bind(&name)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| internal("look for the staging copy", e))?;
-            let r = if present {
-                Ok(())
-            } else {
-                staging_row(&mut conn, &name).await.map(|_| ())
-            };
-            let _ = conn.close().await;
-            r
-        }
-        .await;
-        setup::discard(engine, &name, &new_roles).await;
-        if registered.is_ok() {
-            forget_copy(engine, &state.name, &name).await;
-        }
-        return Err(e);
-    }
+    hand_out(engine, &state.name, &name, &new_roles).await?;
     finish(engine, name, new, new_roles, Vec::new())
 }
 

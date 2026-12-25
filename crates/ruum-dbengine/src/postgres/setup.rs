@@ -939,16 +939,41 @@ pub(crate) async fn create_database(
     })
 }
 
-/// Drops a database that was never handed out, and its roles (best effort).
+/// Drops a database that was never handed out, and its roles (best effort). A copy whose masking
+/// failed still holds the rows of its source, so this must not miss. Without `FORCE`: that ends
+/// only sessions that `ruum_dbhost` may signal, which those of the copy's roles are not, and it
+/// refuses at once. The plain statement waits some seconds for a session that is just ending. A copy
+/// that is still there then is in the registry of its source (`copy::forget_copy`).
 pub(crate) async fn discard(engine: &PostgresEngine, name: &str, roles: &[EngineRole]) {
     engine.forget(name);
-    if let Ok(mut admin) = engine.admin().await {
-        let _ = run(
-            &mut admin,
-            "drop the unfinished database",
-            format!("drop database if exists {} with (force)", ident(name)),
-        )
+    #[cfg(test)]
+    if engine
+        .fail_discard
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    for left in (0..DISCARD_ATTEMPTS).rev() {
+        let dropped = async {
+            let mut admin = engine.admin().await?;
+            run(
+                &mut admin,
+                "drop the unfinished database",
+                format!("drop database if exists {}", ident(name)),
+            )
+            .await
+        }
         .await;
+        match dropped {
+            Ok(()) => break,
+            Err(e) if left == 0 => {
+                tracing::error!(database = %name, error = %e, "an unfinished database was not dropped");
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
     }
     let _ = drop_roles(engine, roles).await;
 }
+
+/// How often [`discard`] tries to drop the database. Postgres waits up to 5 s in each.
+const DISCARD_ATTEMPTS: u32 = 3;

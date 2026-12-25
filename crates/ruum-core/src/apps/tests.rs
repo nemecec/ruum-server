@@ -259,7 +259,9 @@ impl World {
                             "code": "validation_failed", "hint": "fix it",
                             "details": { "route": "/" } },
                         "started_at": null, "finished_at": null }]),
-                    migrations: json!([]),
+                    migrations: json!([{ "binding": "db", "database_id": NodeId::new(),
+                        "name": "0001_init", "status": "applied",
+                        "closed_to_public": ["table public.patients"] }]),
                     published_from: None,
                     new_chunks: Vec::new(),
                     expires_at: None,
@@ -876,7 +878,17 @@ async fn deployments_are_read_with_view_and_details_with_edit() {
     assert_eq!(d.stages[0]["message"], Value::Null);
     assert!(d.stages[0]["error"].get("details").is_none());
     assert!(d.check.is_none());
+    // Nor the names of tables and routines of a database that the viewer may have no role on.
     let v = w.s.apps.get(&viewer, id).await.unwrap();
+    let page =
+        w.s.apps
+            .list_deployments(&viewer, id, None, PageRequest::default())
+            .await
+            .unwrap();
+    for d in page.items.iter().chain([&d]).chain(&v.live_deployment) {
+        assert_eq!(d.migrations[0]["name"], "0001_init");
+        assert!(d.migrations[0].get("closed_to_public").is_none());
+    }
     assert!(v.previews.is_empty(), "previews only for edit");
     let full =
         w.s.apps
@@ -884,6 +896,10 @@ async fn deployments_are_read_with_view_and_details_with_edit() {
             .await
             .unwrap();
     assert_eq!(full.stages[0]["message"], "console error: secret line");
+    assert_eq!(
+        full.migrations[0]["closed_to_public"],
+        json!(["table public.patients"])
+    );
     // Another app's deployment is not found under this app.
     let other = w.create(&w.m(), "Other", json!(null)).await.unwrap();
     assert_eq!(

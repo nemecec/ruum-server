@@ -2835,6 +2835,42 @@ async fn the_gallery_postgres_app_reaches_a_ready_preview() {
     pg_drop(&w, &[branch, live]).await;
 }
 
+/// Backlog D2-7: the live deployment names what a migration took from `PUBLIC` on the live database,
+/// and only for the migration that did it. Returns the branch of the preview.
+async fn a_publish_names_what_it_took_from_public(w: &World, live: NodeId) -> NodeId {
+    let app = w.app(w.data, "Counted shop app").await;
+    let total = "create function total() returns integer language sql security definer \
+                 set search_path = public as $$ select count(*)::integer from plants $$";
+    let files = [("0001_plants.sql", PLANTS), ("0002_total.sql", total)];
+    let d = w
+        .run(&w.a(), app, &yaml("db", live, "edit"), &files, None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let published =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+    let Published::Live(done) = published else {
+        panic!("expected live deployment");
+    };
+    assert_eq!(
+        done.migrations,
+        vec![
+            json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0002_total", "status": "applied",
+                    "closed_to_public": ["routine public.total()"] }),
+        ]
+    );
+    w.branch_of(d.id, "db").await
+}
+
 /// Real `PostgresEngine` data-cluster test for publishing migrations live: applies migrations,
 /// fails on a subsequent publish's second migration and restores the live DB in place (`rolled_back`
 /// + column drop + lens rebuild), and then fixes and republishes cleanly.
@@ -2853,7 +2889,9 @@ async fn live_publish_migrations_and_rollback_on_the_data_cluster() {
     made.push(an_approved_agent_publish_runs_the_migrations(&w, agents_db, true).await);
     let signups = w.database(w.data, "Signups").await;
     made.extend(a_persons_publish_confirms_only_the_classes_they_choose(&w, signups, true).await);
-    made.extend([live, agents_db, signups]);
+    let counted = w.database(w.data, "Counted shop").await;
+    made.push(a_publish_names_what_it_took_from_public(&w, counted).await);
+    made.extend([live, agents_db, signups, counted]);
     // Last: its hook refuses every later release of this world.
     let hooked = w.database(w.data, "Hooked shop").await;
     made.extend(a_failure_after_the_migrations_restores_live(&w, hooked).await);
