@@ -22,8 +22,8 @@
 //!   of type `template` in the caller's tenant. Every other node (another tenant's, another
 //!   type, a file, a trashed one, one the caller cannot see) answers the same `404` as an
 //!   unknown ID ([`not_found`]).
-//! - `version` is the gallery's semantic version, or the version ID of the tenant folder's
-//!   `template.yaml` head.
+//! - `version` is the gallery's semantic version, or it names the `template.yaml` of the tenant
+//!   folder: the ID of its head version and the hash of its content ([`manifest_version`]).
 //! - `createTemplate`: [`create`] (the copy rules of typed nodes, never data, secrets,
 //!   sessions, logs, report attachments, grants or links).
 //!
@@ -52,6 +52,8 @@ use crate::nodes::{Node, NodeKind};
 use crate::paging::{Page, PageRequest};
 use crate::search::SearchQuery;
 use crate::services::Services;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -284,7 +286,7 @@ impl TemplateService {
 }
 
 /// The view of a tenant template folder.
-fn tenant_view(folder: &Node, manifest: Value, version: VersionId) -> Template {
+fn tenant_view(folder: &Node, manifest: Value, version: String) -> Template {
     let text = |k: &str| {
         manifest
             .get(k)
@@ -298,7 +300,7 @@ fn tenant_view(folder: &Node, manifest: Value, version: VersionId) -> Template {
         source: Origin::Tenant,
         name: text("name"),
         description: text("description"),
-        version: version.to_string(),
+        version,
         node_id: Some(folder.id),
         manifest,
     }
@@ -331,15 +333,23 @@ async fn template_folder(s: &Services, ctx: &Context, id: NodeId) -> Result<Node
     Ok(node)
 }
 
+/// The `version` of a tenant template. A save of the same author within the coalescing window changes the
+/// content of a version and keeps its ID, so the ID alone does not say what a person confirmed (backlog
+/// T-571). 80 characters: the database keeps up to 100.
+fn manifest_version(id: VersionId, content: &crate::blobs::Hash) -> String {
+    format!("{id}.{}", URL_SAFE_NO_PAD.encode(content.0))
+}
+
 /// Reads and checks the `template.yaml` of a template folder. The outer error is a store
-/// failure; the inner one a missing or invalid manifest (with its pointer). `path` is the
+/// failure; the inner one a missing or invalid manifest (with its pointer). The text is the
+/// [`manifest_version`] of the content that was read. `path` is the
 /// folder's display path when the caller knows it.
 pub(crate) async fn read_manifest(
     s: &Services,
     ctx: &Context,
     folder: &Node,
     path: Option<&str>,
-) -> Result<std::result::Result<(Value, VersionId), manifest::Problem>> {
+) -> Result<std::result::Result<(Value, String), manifest::Problem>> {
     let missing =
         || manifest::Problem::new("", "the template folder has no readable template.yaml");
     let path = match path {
@@ -388,6 +398,8 @@ pub(crate) async fn read_manifest(
             "template.yaml is too large",
         )));
     }
+    // The hash comes from the same row as the chunks of the body.
+    let version = manifest_version(content.version_id, &content.content_hash);
     let mut bytes = Vec::with_capacity(content.total_size as usize);
     let mut body = content.body;
     while let Some(chunk) = body.next().await {

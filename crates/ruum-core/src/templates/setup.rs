@@ -523,7 +523,7 @@ pub async fn instantiate(
                     path,
                 },
                 m,
-                v.to_string(),
+                v,
                 node.to_string(),
             )
         }

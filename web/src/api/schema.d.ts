@@ -7850,7 +7850,7 @@ export interface components {
             source: "gallery" | "tenant";
             name: string;
             description: string;
-            /** @description The template version (a gallery release such as `1.2.0`, or the version ID of the tenant template's `template.yaml`). */
+            /** @description The template version (a gallery release such as `1.2.0`, or, for a tenant template, the version ID and the content hash of its `template.yaml`). Give it back as it is; its form can change. */
             version: string;
             node_id: components["schemas"]["Uuid"] | null;
             /** @description The parsed `template.yaml` (`contracts/manifests/template.schema.json`). */

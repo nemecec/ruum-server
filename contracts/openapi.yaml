@@ -12750,7 +12750,7 @@ components:
           type: string
         version:
           type: string
-          description: The template version (a gallery release such as `1.2.0`, or the version ID of the tenant template's `template.yaml`).
+          description: The template version (a gallery release such as `1.2.0`, or, for a tenant template, the version ID and the content hash of its `template.yaml`). Give it back as it is; its form can change.
         node_id:
           oneOf:
             - $ref: '#/components/schemas/Uuid'
