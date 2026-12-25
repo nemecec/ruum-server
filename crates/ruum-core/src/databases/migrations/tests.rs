@@ -2474,7 +2474,8 @@ async fn a_run_that_goes_on_is_not_listed_as_failed() {
         error: Some(RUN_STARTED.into()),
         restore_point_id: None,
         actor: a.actor,
-        at: crate::now(),
+        // The clock of the server that runs it is behind: the row is not the newest one.
+        at: crate::now() - time::Duration::minutes(5),
     };
     store
         .record_migration(
@@ -2499,5 +2500,5 @@ async fn a_run_that_goes_on_is_not_listed_as_failed() {
     };
     assert_eq!(listed().await, [done.value.id]);
     lock.release().await;
-    assert_eq!(listed().await, [intent.id, done.value.id]);
+    assert_eq!(listed().await, [done.value.id, intent.id]);
 }

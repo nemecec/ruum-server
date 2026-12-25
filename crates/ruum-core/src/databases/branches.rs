@@ -246,12 +246,12 @@ pub(super) async fn make_branch(attempt: &Attempt<'_>) -> Result<MadeOutcome> {
     // DB-2 (card D-2): the source's migration lock from before the engine copy until the
     // branch's rows (with the copies of the applied migration rows) are written, so no
     // migration of the source runs in between. Released when this function returns.
-    let _migrations = deps
+    let mut lock = deps
         .store
         .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
         .await?;
     if job.attempts > 1 {
-        super::provider::reopen_source(deps, &src).await?;
+        super::provider::reopen_source(deps, &src, &mut lock).await?;
     }
     // DB-4: measure the source size again under the migration lock right before the copy, so a
     // source that grew past the branch limit after `create_branch` admitted it is refused here.
@@ -390,6 +390,9 @@ pub(super) async fn make_branch(attempt: &Attempt<'_>) -> Result<MadeOutcome> {
     let columns = branch_columns(&source_rows, &live, version, crate::now());
     // One transaction: verify the lease, mark the job ready, and write the `databases` row,
     // roles, copied migration rows, column rows and `database.branch_created` journal entry.
+    if !attempt.may_commit(Some(&mut lock)).await? {
+        return Ok(MadeOutcome::LeaseLost);
+    }
     let done = deps
         .store
         .finish_copy_job(

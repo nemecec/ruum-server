@@ -916,8 +916,9 @@ impl DatabaseService {
     ///
     /// While a run goes on, its intent row is stored as `failed` with an open outcome, so that a
     /// server that stops leaves a trace (D2-5). Nobody may read `failed` of a run that goes on: a
-    /// run holds the migration lock of the database, so while that lock is busy the newest row
-    /// is left out when it is an intent. The status of the database says `updating` meanwhile.
+    /// run holds the migration lock of the database, so while that lock is busy every intent row is
+    /// left out (the clocks of the servers differ, so it need not be the newest row). The status
+    /// of the database says `updating` meanwhile.
     pub async fn list_migrations(
         &self,
         ctx: &Context,
@@ -929,14 +930,8 @@ impl DatabaseService {
         self.database_node(ctx, id).await?;
         authz::require(&*d.authz, &*d.nodes, ctx, id, Role::View).await?;
         let mut rows = d.store.list_migrations(ctx.tenant, id, &page).await?;
-        let open = |rows: &Page<MigrationRow>| {
-            page.cursor.is_none()
-                && rows
-                    .items
-                    .first()
-                    .is_some_and(|r| r.error.as_deref() == Some(RUN_STARTED))
-        };
-        if open(&rows) {
+        let intent = |r: &MigrationRow| r.error.as_deref() == Some(RUN_STARTED);
+        if rows.items.iter().any(intent) {
             match d
                 .store
                 .lock_migrations(ctx.tenant, id, LIST_LOCK_WAIT)
@@ -949,7 +944,7 @@ impl DatabaseService {
                     rows = again?;
                 }
                 Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => {
-                    rows.items.remove(0);
+                    rows.items.retain(|r| !intent(r));
                 }
                 Err(e) => return Err(e),
             }

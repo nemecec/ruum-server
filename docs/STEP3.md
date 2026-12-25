@@ -1002,12 +1002,15 @@ the middle leaves `ready` or `failed`, never `provisioning` for ever.
   again, while it holds the source's migration lock and only when no restore of the source is open.
 - **The trash.** A database that goes to the trash while it is made ends `suspended`.
 - **The release before** makes databases without a job. This release waits for them: a copy or a branch
-  without a job and without a database fails after 1 hour. When both make one, the row that is written first
+  without a job and without a database fails after 24 hours. When both make one, the row that is written first
   wins.
+- **A purge waits for the job.** While the job runs, the `purged` hook answers `503` and is sent again: only
+  the job knows the name of a database that a server makes right now. The holder, or the next one, sees
+  that the node was purged, drops the database and ends the job.
 - **Unknown engine databases** (no row and no running job names them) are counted and named in the log every
   hour. They are dropped only with `RUUM_DATABASE_ORPHANS=drop`; see the runbook `database.restore`.
 - **Migrations.** Each run first writes a `failed` row with an open outcome (D2-5). `listDatabaseMigrations`
-  leaves it out while the run goes on. When the server stopped, the row stays and a person checks the
+  leaves it out while the run goes on (while the database's migration lock is busy). When the server stopped, the row stays and a person checks the
   database.
 
 **Open connections keep an app awake (card LR-2; the numbers are provisional).** The core touches an

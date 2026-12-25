@@ -240,6 +240,13 @@ impl MemoryDatabaseStore {
         }
     }
 
+    /// The time until the next try of a job (tests).
+    #[cfg(test)]
+    pub(crate) fn copy_wait(&self, tenant: TenantId, node: NodeId) -> Duration {
+        let until = self.lock().copy_jobs[&(tenant, node)].lease_until;
+        Duration::try_from(until.expect("a running job") - crate::now()).unwrap_or_default()
+    }
+
     /// Marks a database as being restored in place, or not (tests).
     #[cfg(test)]
     pub(crate) fn set_restoring(&self, tenant: TenantId, node: NodeId, restoring: bool) {
@@ -534,12 +541,21 @@ pub(super) fn mem_delete_copy_job(
     s: &MemoryDatabaseStore,
     tenant: TenantId,
     node: NodeId,
-) -> Option<CopyJob> {
+    claim_token: Option<Uuid>,
+) -> bool {
     let now = crate::now();
-    s.lock()
-        .copy_jobs
-        .remove(&(tenant, node))
-        .map(|j| j.view(now))
+    let mut inner = s.lock();
+    let Some(job) = inner.copy_jobs.get(&(tenant, node)) else {
+        return true;
+    };
+    let may = match claim_token {
+        Some(token) => job.holds_lease(token, now),
+        None => job.state != CopyJobState::Running,
+    };
+    if may {
+        inner.copy_jobs.remove(&(tenant, node));
+    }
+    may
 }
 
 pub(super) fn mem_list_copy_jobs_tenant(s: &MemoryDatabaseStore, tenant: TenantId) -> Vec<CopyJob> {
@@ -560,6 +576,10 @@ pub(super) fn mem_is_node_trashed(s: &MemoryDatabaseStore, tenant: TenantId, nod
         .peek(node)
         .filter(|n| n.tenant_id == tenant)
         .is_some_and(|n| n.trashed_at.is_some())
+}
+
+pub(super) fn mem_is_node_purged(s: &MemoryDatabaseStore, tenant: TenantId, node: NodeId) -> bool {
+    s.nodes.peek(node).is_none_or(|n| n.tenant_id != tenant)
 }
 
 // ---------------------------------------------------------------------------- postgres
@@ -919,18 +939,28 @@ pub(super) async fn pg_delete_copy_job(
     s: &PgDatabaseStore,
     tenant: TenantId,
     node: NodeId,
-) -> Result<Option<CopyJob>> {
+    claim_token: Option<Uuid>,
+) -> Result<bool> {
     let mut tx = crate::journal::postgres::begin_tenant(&s.pool, tenant).await?;
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+    sqlx::query(
         "delete from database_copy_jobs where tenant_id = $1 and node_id = $2 \
-         returning {JOB_COLUMNS}"
-    )))
+         and ((state <> 'running' and $3::uuid is null) \
+              or (state = 'running' and claim_token = $3 and lease_until > clock_timestamp()))",
+    )
     .bind(tenant)
     .bind(node)
-    .fetch_optional(&mut *tx)
+    .bind(claim_token)
+    .execute(&mut *tx)
+    .await?;
+    let left: bool = sqlx::query_scalar(
+        "select exists (select 1 from database_copy_jobs where tenant_id = $1 and node_id = $2)",
+    )
+    .bind(tenant)
+    .bind(node)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    row.as_ref().map(job_row).transpose()
+    Ok(!left)
 }
 
 pub(super) async fn pg_list_copy_jobs_tenant(
@@ -963,6 +993,27 @@ pub(super) async fn pg_is_node_trashed(
     .await?;
     tx.commit().await?;
     Ok(trashed.unwrap_or(false))
+}
+
+/// The hidden tombstone of a purged typed node has the root of the tenant as its trash root
+/// (`nodes::postgres`).
+pub(super) async fn pg_is_node_purged(
+    s: &PgDatabaseStore,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<bool> {
+    let mut tx = crate::journal::postgres::begin_tenant(&s.pool, tenant).await?;
+    let there: bool = sqlx::query_scalar(
+        "select exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $2 \
+         and not exists (select 1 from nodes r where r.tenant_id = $1 and r.id = n.trash_root \
+                         and r.id <> n.id and r.parent_id is null))",
+    )
+    .bind(tenant)
+    .bind(node)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(!there)
 }
 
 #[cfg(test)]

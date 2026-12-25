@@ -17,7 +17,7 @@ use crate::nodes::{CopyRequest, NewTyped, OnConflict, RestoreRequest};
 use crate::providers::deliveries::{Backoff, DeliveryWorker};
 use crate::providers::reconciler::{ReconcileRound, Reconciler};
 use crate::providers::store::{StoreReports, TypedNodeRow};
-use crate::providers::{Provider, ProviderRegistry, ProviderState};
+use crate::providers::{HookDelivery, HookKind, Provider, ProviderRegistry, ProviderState};
 use ruum_dbengine::memory::MemoryEngine;
 use ruum_dbengine::{
     CopyData, DatabaseEngine, DatabaseRef, EngineKind, MigrationRequest, NewDatabase, RoleKind,
@@ -471,6 +471,9 @@ async fn a_failing_copy_is_tried_three_times_with_waits() {
         assert!(t.engine_names(node).await.is_empty());
         assert_eq!(t.state(node).await, ProviderState::Provisioning);
         // It waits: nobody takes it now.
+        let wait = [30, 120][usize::try_from(attempt - 1).unwrap()];
+        let left = t.store().copy_wait(t.tenant(), node);
+        assert!(left > Duration::from_secs(wait - 5) && left <= Duration::from_secs(wait));
         assert!(job.lease_live);
         assert_eq!(sweep(&other).await, 0);
         t.take_over(&other, node).await;
@@ -649,7 +652,13 @@ async fn a_copy_of_the_previous_release_is_not_lost_and_not_dropped() {
     let at = t.server().kill_next_copy_at(CopyKillPoint::BeforeEngine);
     let branch = t.branch("old").await;
     at.reached().await;
-    t.store().delete_copy_job(t.tenant(), branch).await.unwrap();
+    let token = t.job(branch).await.claim_token;
+    assert!(
+        t.store()
+            .delete_copy_job(t.tenant(), branch, token)
+            .await
+            .unwrap()
+    );
     let mut strays = Vec::new();
     for node in [copy, branch] {
         strays.push(t.stray(node).await);
@@ -776,47 +785,102 @@ async fn a_job_drops_only_what_it_named() {
     assert!(!t.engine.drop_unfinished(&db, true).await.unwrap());
 }
 
-/// T-192: no copy of personal data outlives its node. A purge drops what the job named, also
-/// when another server makes it right now; that server then commits nothing.
+/// T-192: no copy of personal data outlives its node. While a job runs, the `purged` hook is
+/// refused with `503` (the platform sends it again), because only the job knows the name of the
+/// database that a server may be making right now. The holder, or the server that takes the job
+/// over, drops the database and ends the job; then the hook ends.
 #[tokio::test]
-async fn a_purge_drops_the_half_made_copy() {
+async fn a_purge_waits_for_the_job_and_leaves_no_copy() {
     let t = T::new().await;
-    let node = t
-        .killed(CopyJobKind::Copy, CopyKillPoint::AfterEngineBeforeFinish)
-        .await;
-    assert_eq!(t.engine_names(node).await.len(), 1);
-    t.w.s.nodes.trash(&t.a, node, None).await.unwrap();
-    t.w.s.nodes.purge(&t.a, node).await.unwrap();
-    t.deliver().await;
-    assert!(t.engine_names(node).await.is_empty());
-    assert!(
-        t.store()
-            .get_copy_job(t.tenant(), node)
+    let purge = async |node| {
+        t.w.s.nodes.trash(&t.a, node, None).await.unwrap();
+        t.w.s.nodes.purge(&t.a, node).await.unwrap();
+    };
+    let hook = async |node| {
+        t.other_server()
+            .deliver_hook(
+                DeliveryId::new(),
+                HookDelivery {
+                    hook: HookKind::Purged,
+                    tenant_id: t.tenant(),
+                    node_id: Some(node),
+                    seq: Some(9),
+                    target_node_id: None,
+                    data: None,
+                    by: t.a.actor.into(),
+                    at: crate::now(),
+                },
+            )
             .await
-            .unwrap()
-            .is_none()
-    );
-
+    };
+    let gone = async |node| {
+        assert!(hook(node).await.unwrap().is_done());
+        assert!(t.engine_names(node).await.is_empty());
+        assert!(t.made(node).await.is_none());
+        assert!(
+            t.store()
+                .get_copy_job(t.tenant(), node)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    };
     for point in [
         CopyKillPoint::AfterNameBeforeEngine,
         CopyKillPoint::AfterEngineBeforeFinish,
     ] {
+        // The server goes on after the hook, and also makes the database after it.
         let at = t.server().pause_next_copy_at(point);
         let node = t.start(CopyJobKind::Copy).await;
         at.reached().await;
-        t.w.s.nodes.trash(&t.a, node, None).await.unwrap();
-        t.w.s.nodes.purge(&t.a, node).await.unwrap();
-        t.deliver().await;
+        purge(node).await;
+        let refused = hook(node).await.unwrap_err();
+        assert_eq!(refused.http_status(), 503);
+        assert_eq!(t.job(node).await.engine_names.len(), 1);
         at.go_on();
-        until("the late server's end", async || {
-            t.store().migration_lock_free(t.tenant(), t.src).await
+        until("the end of the job", async || {
+            t.store()
+                .get_copy_job(t.tenant(), node)
+                .await
+                .unwrap()
+                .is_none()
         })
         .await;
-        until("the drop", async || t.engine_names(node).await.is_empty()).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(t.engine_names(node).await.is_empty());
-        assert!(t.made(node).await.is_none());
+        gone(node).await;
+
+        // The server dies, before or after it made the database.
+        let node = t.killed(CopyJobKind::Copy, point).await;
+        purge(node).await;
+        assert!(hook(node).await.is_err());
+        t.take_over(&t.other_server(), node).await;
+        gone(node).await;
     }
+    // The source, which the dead servers may have left closed, was opened each time.
+    assert_eq!(t.engine.reopened(), 2);
+
+    // The same for a deleted tenant: a job that runs does not keep the other databases.
+    let node = t
+        .killed(CopyJobKind::Copy, CopyKillPoint::AfterEngineBeforeFinish)
+        .await;
+    let all = t
+        .other_server()
+        .deliver_hook(
+            DeliveryId::new(),
+            HookDelivery {
+                hook: HookKind::TenantDeleted,
+                tenant_id: t.tenant(),
+                node_id: None,
+                seq: None,
+                target_node_id: None,
+                data: None,
+                by: t.a.actor.into(),
+                at: crate::now(),
+            },
+        )
+        .await;
+    assert_eq!(all.unwrap_err().http_status(), 503);
+    assert!(t.made(t.src).await.is_none());
+    assert_eq!(t.job(node).await.engine_names.len(), 1);
 }
 
 /// The sweep of unknown engine databases counts and names them, and drops nothing by default.
@@ -836,10 +900,9 @@ async fn unknown_engine_databases_are_reported_and_dropped_only_when_sure() {
     // Of a node that is being made, as a copy of the previous release.
     let making = t.copy().await;
     let made_now = t.stray(making).await;
-    // Of a database that is being restored.
-    let restoring = t.source("Restoring").await;
-    let restored = t.stray(restoring).await;
-    t.store().set_restoring(t.tenant(), restoring, true);
+    // Of a node that has its database: a restore in place makes another one, and a server of the
+    // release before writes the row of its copy at any time.
+    let restored = t.stray(t.source("Restoring").await).await;
     // Of a tenant that this platform does not know (another platform on the same cluster).
     let key =
         t.w.s
@@ -942,6 +1005,49 @@ async fn the_source_is_opened_again_only_when_nothing_else_uses_it() {
     }
     assert_eq!(t.engine.reopened(), 1);
     t.assert_ready(node).await;
+}
+
+/// A server whose connection to the source's lock broke does not open the source, and does not
+/// commit a copy: another server may work on the source.
+#[tokio::test]
+async fn a_server_that_lost_the_lock_of_the_source_stops() {
+    let t = T::new().await;
+    let src = t.made(t.src).await.unwrap();
+    let mut lock = t
+        .store()
+        .lock_migrations(t.tenant(), t.src, MINUTE)
+        .await
+        .unwrap();
+    let deps = t.deps(1);
+    crate::databases::provider::reopen_source(&deps, &src, &mut lock)
+        .await
+        .unwrap();
+    assert_eq!(t.engine.reopened(), 1);
+    t.store().lose_migration_lock(t.tenant(), t.src);
+    assert!(
+        crate::databases::provider::reopen_source(&deps, &src, &mut lock)
+            .await
+            .is_err()
+    );
+    assert_eq!(t.engine.reopened(), 1);
+
+    for kind in [CopyJobKind::Copy, CopyJobKind::Branch] {
+        let at = t
+            .server()
+            .pause_next_copy_at(CopyKillPoint::AfterEngineBeforeFinish);
+        let node = t.start(kind).await;
+        at.reached().await;
+        t.store().lose_migration_lock(t.tenant(), t.src);
+        at.go_on();
+        until("the end of the try", async || {
+            t.job(node).await.claim_token.is_none()
+        })
+        .await;
+        assert!(t.made(node).await.is_none());
+        assert!(t.engine_names(node).await.is_empty());
+        t.take_over(&t.other_server(), node).await;
+        t.assert_ready(node).await;
+    }
 }
 
 /// A job does not end as failed while its source may still be closed.
@@ -1246,6 +1352,8 @@ async fn fencing(
         ] {
             assert!(!store.stop_copy_job(t, n, token, stop).await.unwrap());
         }
+        assert!(!store.delete_copy_job(t, n, Some(token)).await.unwrap());
+        assert!(!store.delete_copy_job(t, n, None).await.unwrap());
         assert!(store.get(t, n).await.unwrap().is_none());
     };
     // The lease ran out: the holder is fenced before anybody else has the job.
@@ -1305,8 +1413,20 @@ async fn fencing(
         store.start_or_claim_copy_job(new, MINUTE).await,
         Ok(ClaimOutcome::Finished(_))
     ));
-    // The job goes with the database.
+    // The job goes with the database, or alone once it ended.
     assert!(store.delete(t, n).await.unwrap().is_some());
+    assert!(store.get_copy_job(t, n).await.unwrap().is_none());
+    assert!(store.delete_copy_job(t, n, None).await.unwrap());
+    let (_, token) = claimed(store.start_or_claim_copy_job(new, MINUTE).await.unwrap());
+    let failed = CopyStop::Failed {
+        reason: "copy_failed",
+        message: "x",
+    };
+    assert!(store.stop_copy_job(t, n, token, failed).await.unwrap());
+    assert!(!store.delete_copy_job(t, n, Some(token)).await.unwrap());
+    assert!(store.delete_copy_job(t, n, None).await.unwrap());
+    let (_, token) = claimed(store.start_or_claim_copy_job(new, MINUTE).await.unwrap());
+    assert!(store.delete_copy_job(t, n, Some(token)).await.unwrap());
     assert!(store.get_copy_job(t, n).await.unwrap().is_none());
 }
 
@@ -1414,6 +1534,82 @@ async fn postgres_due_jobs_come_from_the_index(pool: sqlx::PgPool) {
     assert!(!plan.contains("Sort"), "{plan}");
 }
 
+/// What a server of the previous release does with a purged node: it deletes the `typed_nodes`
+/// row and knows no jobs. An ended job goes with it. A running job names a half-made copy, so it
+/// stays with the hidden tombstone until a server of this release dropped the copy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_purge_of_the_previous_release_keeps_a_running_job(pool: sqlx::PgPool) {
+    let store = PgDatabaseStore::new(pool.clone());
+    for ended in [false, true] {
+        let (t, n, v) = seed_pg_database(&pool, "postgres").await;
+        let user = owner(&pool, t, n).await;
+        let ClaimOutcome::Claimed { claim_token, .. } = store
+            .start_or_claim_copy_job(&empty_job(t, n, v, user), MINUTE)
+            .await
+            .unwrap()
+        else {
+            panic!("not claimed");
+        };
+        if ended {
+            let stop = CopyStop::MadeElsewhere;
+            assert!(store.stop_copy_job(t, n, claim_token, stop).await.unwrap());
+        }
+        assert!(!store.is_node_purged(t, n).await.unwrap());
+        // The purge: the hidden tombstone, with the root of the tenant as its trash root.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        let trash = "update nodes set trashed_at = now(), trash_root = $3 \
+                     where tenant_id = $1 and id = $2";
+        let root: Uuid =
+            sqlx::query_scalar("select id from nodes where tenant_id = $1 and parent_id is null")
+                .bind(t)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        // In the trash alone, it is not purged.
+        sqlx::query(trash)
+            .bind(t)
+            .bind(n)
+            .bind(n)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!store.is_node_purged(t, n).await.unwrap());
+        assert!(store.is_node_trashed(t, n).await.unwrap());
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        sqlx::query(trash)
+            .bind(t)
+            .bind(n)
+            .bind(root)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(store.is_node_purged(t, n).await.unwrap());
+        // The hook of the previous release ended.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        let done = sqlx::query("delete from typed_nodes where tenant_id = $1 and node_id = $2")
+            .bind(t)
+            .bind(n)
+            .execute(&mut *tx)
+            .await;
+        assert_eq!(done.is_ok(), ended, "{done:?}");
+        if ended {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let left = store.get_copy_job(t, n).await.unwrap();
+        assert_eq!(left.is_none(), ended);
+    }
+}
+
 /// The tenant filter of every query on the jobs, with row-level security off.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_copy_jobs_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
@@ -1488,7 +1684,10 @@ async fn postgres_copy_jobs_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
             .unwrap(),
         FinishOutcome::LeaseLost
     );
-    assert!(store.delete_copy_job(b, na).await.unwrap().is_none());
+    store
+        .delete_copy_job(b, na, Some(claim_token))
+        .await
+        .unwrap();
     assert!(!store.is_node_trashed(b, na).await.unwrap());
     let list = store.list_copy_jobs_tenant(b).await.unwrap();
     assert_eq!(list.iter().map(|j| j.node_id).collect::<Vec<_>>(), [nb]);

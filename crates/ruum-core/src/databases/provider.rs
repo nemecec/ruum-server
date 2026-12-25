@@ -95,7 +95,7 @@ const MAX_CLEANUP_ATTEMPTS: i32 = MAX_COPY_ATTEMPTS + 10;
 const MAX_RECOVERIES: usize = 4;
 /// How long a branch or a copy without a job stays `provisioning`: a server of the release before
 /// card DBCOPY, which writes no job, may be making it.
-pub const NO_JOB_GRACE: Duration = Duration::from_secs(60 * 60);
+pub const NO_JOB_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The `reason` of a database that could not be made.
 pub const REASON_PROVISIONING_FAILED: &str = "provisioning_failed";
@@ -274,6 +274,24 @@ impl Attempt<'_> {
         Ok(Some(db))
     }
 
+    /// Asked right before the commit: this server still has the lease (and extends it) and the
+    /// lock of the source, and the node was not purged. False or an error: nothing is committed.
+    pub(super) async fn may_commit(
+        &self,
+        source: Option<&mut super::migrations::MigrationLock>,
+    ) -> Result<bool> {
+        if let Some(lock) = source
+            && !lock.held().await
+        {
+            return Err(source_lock_lost());
+        }
+        let (tenant, node) = (self.job.tenant_id, self.job.node_id);
+        if self.deps.store.is_node_purged(tenant, node).await? {
+            return Err(node_not_found(node));
+        }
+        self.renew().await
+    }
+
     #[cfg(test)]
     pub(super) async fn killed(&self, point: CopyKillPoint) -> bool {
         take_kill(self.kill_at, point).await
@@ -301,10 +319,14 @@ async fn take_kill(
 }
 
 /// Opens the source of a copy again when a server stopped while it was closed for the copy
-/// (DB-5). The caller holds the source's migration lock, which every copy, branch, migration and
-/// restore in place of the source holds while it works: so none of them runs. A restore that is
+/// (DB-5). `lock` is the source's migration lock, which every copy, branch, migration and restore
+/// in place of the source holds while it works: so while it is held, none of them runs. A restore that is
 /// not finished keeps the database closed for a reason, and its own recovery opens it.
-pub(super) async fn reopen_source(deps: &ProviderDeps, src: &DatabaseRow) -> Result<()> {
+pub(super) async fn reopen_source(
+    deps: &ProviderDeps,
+    src: &DatabaseRow,
+    lock: &mut super::migrations::MigrationLock,
+) -> Result<()> {
     if deps.store.restoring(src.tenant_id, src.node_id).await? {
         return Err(Error::Api(super::query::not_ready_error()));
     }
@@ -312,6 +334,10 @@ pub(super) async fn reopen_source(deps: &ProviderDeps, src: &DatabaseRow) -> Res
         .engines
         .get(src.engine)
         .ok_or_else(|| super::engine_not_available(src.engine))?;
+    // Its connection can break at any time: then another server may work on the source.
+    if !lock.held().await {
+        return Err(source_lock_lost());
+    }
     match engine
         .reopen_after_interrupted_restore(&src.database_ref())
         .await
@@ -319,6 +345,10 @@ pub(super) async fn reopen_source(deps: &ProviderDeps, src: &DatabaseRow) -> Res
         Ok(()) | Err(EngineError::NotFound) => Ok(()),
         Err(e) => Err(engine_error(e)),
     }
+}
+
+fn source_lock_lost() -> Error {
+    Error::Internal("the migration lock of the source was lost".into())
 }
 
 fn reason_for_kind(kind: CopyJobKind) -> &'static str {
@@ -475,13 +505,9 @@ impl DatabaseProvider {
                 if tenants.find(tenant).await.is_err() {
                     continue;
                 }
-                if deps.store.restoring(tenant, node).await?
-                    || deps
-                        .typed
-                        .get(tenant, node)
-                        .await?
-                        .is_some_and(|t| t.state == ProviderState::Provisioning)
-                {
+                // A copy, a restore or another server can write the row of a node at any time,
+                // but nobody makes a database for a node that is gone.
+                if deps.typed.get(tenant, node).await?.is_some() {
                     continue;
                 }
                 match engine.drop_unfinished(&db, false).await {
@@ -494,7 +520,7 @@ impl DatabaseProvider {
                         %tenant,
                         %node,
                         engine_name = %db.engine_name,
-                        error = %e,
+                        error = %error_text(&engine_error(e)),
                         "could not drop an unknown engine database"
                     ),
                 }
@@ -767,6 +793,10 @@ impl Inner {
 
     async fn try_job(&self, attempt: &Attempt<'_>) -> Result<MadeOutcome> {
         let job = attempt.job;
+        let (tenant, node) = (job.tenant_id, job.node_id);
+        if self.deps.store.is_node_purged(tenant, node).await? {
+            return Err(node_not_found(node));
+        }
         // Made by a server of an earlier release, which knows no jobs.
         if self
             .deps
@@ -810,6 +840,9 @@ impl Inner {
         let done = async {
             if !attempt.renew().await? {
                 return self.discard_all_of(job, own).await;
+            }
+            if self.deps.store.is_node_purged(tenant, target).await? {
+                return self.end_purged(attempt, own).await;
             }
             if self.deps.store.get(tenant, target).await?.is_some() {
                 self.discard_all(job, own).await?;
@@ -861,6 +894,27 @@ impl Inner {
         }
     }
 
+    /// The node of the job was purged: its databases go, the source is opened, and then the job
+    /// goes, so that the `purged` hook can end. The job stays until every name is dropped.
+    async fn end_purged(&self, attempt: &Attempt<'_>, own: Option<&DatabaseRef>) -> Result<()> {
+        let job = attempt.job;
+        let (tenant, target) = (job.tenant_id, job.node_id);
+        let mut cleaned = self.discard_all(job, own).await;
+        if cleaned.is_ok() && job.attempts > 1 && job.attempts < MAX_CLEANUP_ATTEMPTS {
+            cleaned = self.reopen_source_of(job).await;
+        }
+        if let Err(e) = cleaned {
+            tracing::warn!(%tenant, node = %target, error = %error_text(&e), "the clean-up of a purged database job did not end");
+            self.stop(attempt, CopyStop::Again(CLEANUP_WAIT)).await?;
+            return Ok(());
+        }
+        self.deps
+            .store
+            .delete_copy_job(tenant, target, Some(attempt.claim_token))
+            .await?;
+        Ok(())
+    }
+
     async fn stop(&self, attempt: &Attempt<'_>, stop: CopyStop<'_>) -> Result<bool> {
         let job = attempt.job;
         self.deps
@@ -877,12 +931,12 @@ impl Inner {
         let Some(src) = self.deps.store.get(tenant, source).await? else {
             return Ok(());
         };
-        let lock = self
+        let mut lock = self
             .deps
             .store
             .lock_migrations(tenant, source, super::migrations::SWEEP_LOCK_WAIT)
             .await?;
-        let opened = reopen_source(&self.deps, &src).await;
+        let opened = reopen_source(&self.deps, &src, &mut lock).await;
         lock.release().await;
         opened
     }
@@ -895,7 +949,7 @@ impl Inner {
                 Err(e) => tracing::warn!(
                     tenant = %job.tenant_id,
                     node = %job.node_id,
-                    error = %e,
+                    error = %error_text(&engine_error(e)),
                     "a new database has no mark"
                 ),
             }
@@ -1028,6 +1082,9 @@ impl Inner {
             extensions: spec.extensions.clone(),
             size_bytes,
         };
+        if !attempt.may_commit(None).await? {
+            return Ok(MadeOutcome::LeaseLost);
+        }
         let done = self
             .deps
             .store
@@ -1078,13 +1135,13 @@ impl Inner {
         // The source's migration lock from before the engine copy until the rows are written, as
         // for a branch (DB-2): the copied history names exactly the migrations whose schema is
         // in the copy (card MAIL-1, DATABASES-5).
-        let _migrations = self
+        let mut lock = self
             .deps
             .store
             .lock_migrations(tenant, source, super::migrations::BRANCH_LOCK_WAIT)
             .await?;
         if job.attempts > 1 {
-            reopen_source(&self.deps, &src).await?;
+            reopen_source(&self.deps, &src, &mut lock).await?;
         }
         let mut masked_from = None;
         let copy = match data {
@@ -1194,6 +1251,9 @@ impl Inner {
         let live = super::classes::live_columns(&catalog, super::classes::user_schema(src.engine));
         let columns =
             super::classes::first_rows(&source_rows, Some(&data_classes), &live, crate::now());
+        if !attempt.may_commit(Some(&mut lock)).await? {
+            return Ok(MadeOutcome::LeaseLost);
+        }
         let done = self
             .deps
             .store
@@ -1299,16 +1359,18 @@ impl Inner {
         }
     }
 
-    /// Drops the database of a node: what its job named (also a copy that another server makes
-    /// right now), the engine database, then the rows and the key.
+    /// Drops the database of a node: what its job named, the engine database, then the rows and
+    /// the key. While the job runs, the answer is `503`, and the platform sends the hook again:
+    /// a server may be making a copy right now, and the job is all that knows its name. The
+    /// job's holder, or the next one, ends the job of a purged node ([`Self::end_purged`]).
     async fn drop_node(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let store = &self.deps.store;
         if let Some(job) = store.get_copy_job(tenant, node).await? {
-            self.purge_names(&job, &[]).await?;
-            // From here no server can add a name or commit. One that came in between is in the
-            // deleted row.
-            if let Some(last) = store.delete_copy_job(tenant, node).await? {
-                self.purge_names(&last, &job.engine_names).await?;
+            if job.state != CopyJobState::Running {
+                self.discard_all(&job, None).await?;
+            }
+            if !store.delete_copy_job(tenant, node, None).await? {
+                return Err(super::query::not_ready_error().into());
             }
         }
         if let Some(row) = store.get(tenant, node).await? {
@@ -1320,16 +1382,6 @@ impl Inner {
             store.delete(tenant, node).await?;
         }
         self.lock().remove(&(tenant, node));
-        Ok(())
-    }
-
-    /// Drops the engine databases that a job of a purged node named, but for `done`.
-    async fn purge_names(&self, job: &CopyJob, done: &[String]) -> Result<()> {
-        for db in named_databases(job) {
-            if !done.contains(&db.engine_name) {
-                self.discard(job.tenant_id, job.node_id, &db).await?;
-            }
-        }
         Ok(())
     }
 }
@@ -1912,11 +1964,20 @@ impl Provider for DatabaseProvider {
                 }
             }
             HookKind::TenantDeleted => {
-                for row in self.inner.deps.store.list_tenant(tenant).await? {
-                    self.inner.drop_node(tenant, row.node_id).await?;
+                let store = &self.inner.deps.store;
+                let rows = store.list_tenant(tenant).await?;
+                let jobs = store.list_copy_jobs_tenant(tenant).await?;
+                // One that is still being made does not keep the others.
+                let mut nodes: Vec<NodeId> = rows.iter().map(|r| r.node_id).collect();
+                nodes.extend(jobs.iter().map(|j| j.node_id));
+                let mut waits = None;
+                for node in nodes {
+                    if let Err(e) = self.inner.drop_node(tenant, node).await {
+                        waits.get_or_insert(e);
+                    }
                 }
-                for job in self.inner.deps.store.list_copy_jobs_tenant(tenant).await? {
-                    self.inner.drop_node(tenant, job.node_id).await?;
+                if let Some(e) = waits {
+                    return Err(e);
                 }
                 self.inner.lock().retain(|(t, _), _| *t != tenant);
             }
@@ -2019,8 +2080,7 @@ pub const ORPHAN_SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 ///
 /// It drops a database only when all of this holds: the owner set [`Orphans::Drop`]; no
 /// `databases` row and no running job names it; it was unknown for `min_age` already; the engine
-/// has no mark that it was handed out; its tenant is one of this platform; and its node is not
-/// being made or restored.
+/// has no mark that it was handed out; its tenant is one of this platform; and its node is gone.
 pub struct OrphanSweep {
     pub(super) mode: Orphans,
     pub(super) min_age: Duration,

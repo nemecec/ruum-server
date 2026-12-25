@@ -49,13 +49,25 @@ fn applied_already() -> Error {
 pub(crate) struct MemoryLocks(Mutex<HashMap<(TenantId, NodeId), DatabaseLock>>);
 
 /// The lock of one database in [`MemoryLocks`].
-type DatabaseLock = Arc<tokio::sync::Mutex<()>>;
+#[derive(Clone, Default)]
+struct DatabaseLock {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Its holder lost it (tests).
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
 
-struct MemoryLock(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+struct MemoryLock {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[async_trait]
 impl LockGuard for MemoryLock {
     async fn release(self: Box<Self>) {}
+
+    async fn held(&mut self) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl MemoryLocks {
@@ -69,17 +81,22 @@ impl MemoryLocks {
             let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
             map.entry((tenant, node)).or_default().clone()
         };
-        let guard = tokio::time::timeout(wait, m.lock_owned())
+        let guard = tokio::time::timeout(wait, m.mutex.lock_owned())
             .await
             .map_err(|_| lock_busy())?;
-        Ok(MigrationLock::new(MemoryLock(guard)))
+        Ok(MigrationLock::new(MemoryLock {
+            _guard: guard,
+            lost: m.lost,
+        }))
     }
 
     /// The holder of a lock loses it, as a server whose database connection broke (tests).
     #[cfg(test)]
     pub(crate) fn lose(&self, tenant: TenantId, node: NodeId) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(tenant, node));
+        if let Some(lock) = map.remove(&(tenant, node)) {
+            lock.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

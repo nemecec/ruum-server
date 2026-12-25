@@ -2,8 +2,10 @@
 --
 -- Expand only (design 12.7, decision 42): one new tenant-scoped table with forced row-level
 -- security. The previous release does not read or write it, and works next to it and after a
--- rollback (`on delete cascade` on `typed_nodes` lets a rolled-back server finish a purge without
--- knowing about this table).
+-- rollback. A purge by such a server deletes the `typed_nodes` row: the trigger below deletes an
+-- ended job with it. A running job may name a half-made copy that only this row knows, so it keeps
+-- the row: the older server then keeps the hidden tombstone of the node, as it does for every row
+-- of a provider that is left, and a server of this release drops the copy.
 --
 -- One row per database node being created, branched or copied (`primary key (tenant_id, node_id)`).
 -- A lease with the database's clock (`claim_token`, `lease_until`, checked with `clock_timestamp()`)
@@ -40,7 +42,7 @@ create table database_copy_jobs (
     created_at          timestamptz not null default now(),
     updated_at          timestamptz not null default now(),
     primary key (tenant_id, node_id),
-    foreign key (tenant_id, node_id) references typed_nodes (tenant_id, node_id) on delete cascade,
+    foreign key (tenant_id, node_id) references typed_nodes (tenant_id, node_id),
     check ((kind = 'empty') = (source_node_id is null)),
     check ((kind = 'empty') = (data is null)),
     check ((state = 'running') = (lease_until is not null)),
@@ -58,3 +60,15 @@ alter table database_copy_jobs force row level security;
 create policy tenant_isolation on database_copy_jobs
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());
+
+create function ruum_delete_ended_copy_job() returns trigger
+    language plpgsql as $$
+begin
+    delete from database_copy_jobs
+     where tenant_id = old.tenant_id and node_id = old.node_id and state <> 'running';
+    return old;
+end $$;
+
+create trigger typed_nodes_ended_copy_job
+    before delete on typed_nodes
+    for each row execute function ruum_delete_ended_copy_job();

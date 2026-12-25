@@ -641,18 +641,24 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
     /// (system scan of names only): what the sweep of unknown engine databases compares with.
     async fn known_engine_names(&self) -> Result<Vec<String>>;
 
-    /// Deletes and returns the copy job of a node (purge / tenant deletion).
+    /// Deletes the job of a purged node: an ended one, or with `claim_token` the one that the
+    /// caller holds. False: a running job is there, which may still make a database.
     async fn delete_copy_job(
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<copy_jobs::CopyJob>>;
+        claim_token: Option<uuid::Uuid>,
+    ) -> Result<bool>;
 
     /// All copy jobs of a tenant (tenant deletion).
     async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>>;
 
     /// True when the node currently has `trashed_at` set.
     async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
+
+    /// True when the node was purged: it is gone, or only its hidden tombstone is left until the
+    /// provider took `purged`.
+    async fn is_node_purged(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 }
 
 /// The journal entry `database.branch_created` that [`DatabaseStore::insert_branch`] writes
@@ -1360,8 +1366,14 @@ impl DatabaseStore for MemoryDatabaseStore {
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<copy_jobs::CopyJob>> {
-        Ok(copy_jobs::mem_delete_copy_job(self, tenant, node))
+        claim_token: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        Ok(copy_jobs::mem_delete_copy_job(
+            self,
+            tenant,
+            node,
+            claim_token,
+        ))
     }
 
     async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>> {
@@ -1370,6 +1382,10 @@ impl DatabaseStore for MemoryDatabaseStore {
 
     async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
         Ok(copy_jobs::mem_is_node_trashed(self, tenant, node))
+    }
+
+    async fn is_node_purged(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(copy_jobs::mem_is_node_purged(self, tenant, node))
     }
 }
 
@@ -2203,8 +2219,9 @@ impl DatabaseStore for PgDatabaseStore {
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<copy_jobs::CopyJob>> {
-        copy_jobs::pg_delete_copy_job(self, tenant, node).await
+        claim_token: Option<uuid::Uuid>,
+    ) -> Result<bool> {
+        copy_jobs::pg_delete_copy_job(self, tenant, node, claim_token).await
     }
 
     async fn list_copy_jobs_tenant(&self, tenant: TenantId) -> Result<Vec<copy_jobs::CopyJob>> {
@@ -2213,6 +2230,10 @@ impl DatabaseStore for PgDatabaseStore {
 
     async fn is_node_trashed(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
         copy_jobs::pg_is_node_trashed(self, tenant, node).await
+    }
+
+    async fn is_node_purged(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        copy_jobs::pg_is_node_purged(self, tenant, node).await
     }
 }
 

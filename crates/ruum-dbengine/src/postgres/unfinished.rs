@@ -54,7 +54,7 @@ pub(super) async fn drop_unfinished(
     if open && with_roles {
         match copy::drop_database(engine, db).await {
             Ok(()) => return Ok(true),
-            Err(e) => tracing::debug!(error = %e, "unfinished database: drop by name"),
+            Err(_) => tracing::debug!("an unfinished database is dropped by its name"),
         }
     }
     engine.forget(name);
@@ -85,8 +85,8 @@ pub(super) async fn mark_in_use(
 /// After a restore in place another database has the name (best effort: the platform's rows are
 /// the first proof, the mark is the second).
 pub(super) async fn mark_again(engine: &PostgresEngine, db: &DatabaseRef) {
-    if let Err(e) = mark_in_use(engine, db).await {
-        tracing::warn!(error = %e, "a restored database has no mark");
+    if mark_in_use(engine, db).await.is_err() {
+        tracing::warn!(database = %db.engine_name, "a restored database has no mark");
     }
 }
 

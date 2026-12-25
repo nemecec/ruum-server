@@ -63,11 +63,11 @@ on the data cluster as `ruum_dbhost`. Never copy a label or engine text into a t
   that no `databases` row and no running job names. `report` counts and names them in the log every
   hour. `drop` also drops the ones that it is sure about: unknown in two looks an hour apart,
   without the mark of a database that was handed out, of a tenant that this platform knows, and of
-  a node that is not being made or restored. The owner decides about `drop`.
+  a node that is gone. The owner decides about `drop`.
   **Set it to `report` before you restore the platform database to an earlier time**, and keep it
   so until the list is empty or a person has checked it: every database that was made after that
-  time looks unknown (the mark protects the ones made since card DBCOPY, not the older ones). When several platforms use one data cluster, each lists the databases of the
-  others.
+  time looks unknown. The mark protects only the ones that were made since card DBCOPY. When several
+  platforms use one data cluster, each lists the databases of the others.
 
 ### A restore that does not end
 
