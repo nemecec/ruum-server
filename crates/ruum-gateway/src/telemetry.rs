@@ -1499,11 +1499,8 @@ mod tests {
         }
     }
 
-    /// Kimi review of TELE-KEEP, round 2, findings 1 and 2: what the gateway cut before the card it
-    /// still cuts, also a code path that is written like an address (`Abc::face`). The core finds a
-    /// value of up to 3 characters only as a word of its own, which it is here only after the cut
-    /// (a longer value it finds anywhere). Code paths can stay when the check for secrets comes first
-    /// (backlog T-175, T-176).
+    /// Kimi review of TELE-KEEP, round 2, findings 1 and 2: the gateway cuts the same as before the
+    /// card, also a code path that is written like an address, until T-175 and T-176 are done.
     #[test]
     fn the_gateway_still_cuts_what_is_written_like_an_address() {
         use ruum_core::telemetry::secrets::SecretMatcher;

@@ -1698,12 +1698,10 @@ const CHECK_WAIT: Duration = Duration::from_secs(2);
 /// [`END_WAIT`]: a caller never reports an app role suspended or dropped while one of its
 /// sessions still runs. The caller has committed `NOLOGIN` before (card T-508).
 ///
-/// The repair also calls it for a role whose password has ended and that may still log in. That
-/// case has a narrower promise (backlog T508-1).
+/// The repair also calls it for a role whose password has ended (backlog T508-1).
 ///
 /// `pg_stat_activity` shows a session at the end of its login only. A login that passed the check of
-/// its role before `NOLOGIN` is in no list until then, and its client can make that take long
-/// (`post_auth_delay`). So the logins in progress at the start count as sessions until each one is
+/// its role before `NOLOGIN` is in no list until then. So the logins in progress at the start count as sessions until each one is
 /// gone, shown, or known to be another role's. A login that begins later finds `NOLOGIN`, for as
 /// long as the role keeps it.
 pub(crate) async fn end_sessions(

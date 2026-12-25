@@ -490,8 +490,7 @@ async fn logging_in(engine: &PostgresEngine, database: &str) -> Vec<i32> {
     .unwrap()
 }
 
-/// A login that waits `seconds` after the check of its role (`post_auth_delay`; any client may set
-/// it), and its task, once it is there. The wait ends early on any signal to the backend (another
+/// A login that takes `seconds` after the check of its role, and its task, once it is there. The wait ends early on any signal to the backend (another
 /// test's `CREATE DATABASE` sends one), so a login that came through meanwhile is started again.
 async fn login_in_progress(
     engine: &PostgresEngine,

@@ -38,6 +38,19 @@ pub(super) async fn drop_unfinished(
     if db.cluster != engine.config.cluster || !is_db_name(&db.engine_name) {
         return Err(EngineError::NotFound);
     }
+    // The look at the mark and the drop are one step for the whole cluster: [`mark_in_use`] of
+    // another server takes the same lock, so a database that has the mark is never dropped.
+    let lock = app_roles::lifecycle_lock(engine, &db.engine_name).await?;
+    let r = drop_locked(engine, db, with_roles).await;
+    app_roles::unlock(lock).await;
+    r
+}
+
+async fn drop_locked(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+    with_roles: bool,
+) -> Result<bool, EngineError> {
     let name = &db.engine_name;
     let (open, in_use) = match look(engine, name).await? {
         None => {
@@ -54,7 +67,7 @@ pub(super) async fn drop_unfinished(
     // Handed over to its node: the ordinary drop, which also ends its roles. A copy that still
     // holds the names of its source fails the check in there and is dropped by its name only.
     if open && with_roles {
-        match copy::drop_database(engine, db).await {
+        match copy::drop_database_locked(engine, db).await {
             Ok(()) => return Ok(true),
             Err(_) => tracing::debug!("an unfinished database is dropped by its name"),
         }
@@ -82,18 +95,32 @@ pub(super) async fn drop_by_name(engine: &PostgresEngine, name: &str) -> Result<
     run(&mut admin, what, plain).await
 }
 
+/// Under the lifecycle lock, as the look and the drop of [`drop_unfinished`]: one that a drop took
+/// before is `NotFound` here.
 pub(super) async fn mark_in_use(
     engine: &PostgresEngine,
     db: &DatabaseRef,
 ) -> Result<(), EngineError> {
     let state = engine.resolve(db).await?;
-    let mut admin = engine.admin().await?;
-    run(
-        &mut admin,
-        "mark the database as in use",
-        format!("comment on database {} is '{IN_USE}'", ident(&state.name)),
-    )
-    .await
+    let lock = app_roles::lifecycle_lock(engine, &state.name).await?;
+    let marked = async {
+        let mut admin = engine.admin().await?;
+        run(
+            &mut admin,
+            "mark the database as in use",
+            format!("comment on database {} is '{IN_USE}'", ident(&state.name)),
+        )
+        .await?;
+        drop(admin);
+        // Postgres only warns when it comments on a database that is gone.
+        match look(engine, &state.name).await? {
+            Some((_, true)) => Ok(()),
+            _ => Err(EngineError::NotFound),
+        }
+    }
+    .await;
+    app_roles::unlock(lock).await;
+    marked
 }
 
 /// After a restore in place another database has the name (best effort: the platform's rows are

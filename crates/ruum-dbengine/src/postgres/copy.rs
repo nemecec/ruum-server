@@ -2982,9 +2982,29 @@ pub(crate) async fn drop_database(
         Err(e) => return Err(e),
     };
     let lock = app_roles::lifecycle_lock(engine, &state.name).await?;
-    let r = drop_live(engine, &state).await;
+    let r = drop_resolved(engine, db, &state).await;
     app_roles::unlock(lock).await;
-    match r {
+    r
+}
+
+/// [`drop_database`] for a caller that holds the lifecycle lock of `db`.
+pub(super) async fn drop_database_locked(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+) -> Result<(), EngineError> {
+    match engine.resolve(db).await {
+        Ok(state) => drop_resolved(engine, db, &state).await,
+        Err(EngineError::NotFound) => drop_gone(engine, db).await,
+        Err(e) => Err(e),
+    }
+}
+
+async fn drop_resolved(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+    state: &DbState,
+) -> Result<(), EngineError> {
+    match drop_live(engine, state).await {
         // Gone under a cached state (another process dropped it): finish its app roles.
         Err(EngineError::NotFound) => drop_gone(engine, db).await,
         other => other,

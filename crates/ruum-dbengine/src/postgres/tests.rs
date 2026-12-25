@@ -576,6 +576,86 @@ async fn unfinished_and_handed_out_databases_differ_by_the_mark() {
     engine.drop_database(f.db()).await.unwrap();
 }
 
+/// Waits until another session waits for the lifecycle lock that `lock` holds.
+async fn someone_waits_for(engine: &PostgresEngine, lock: &mut sqlx::PgConnection) {
+    let pid: i32 = sqlx::query_scalar("select pg_catalog.pg_backend_pid()")
+        .persistent(false)
+        .fetch_one(lock)
+        .await
+        .unwrap();
+    for _ in 0..1500 {
+        let mut admin = engine.admin().await.unwrap();
+        let waits: bool = sqlx::query_scalar(
+            "select exists(select 1 from pg_catalog.pg_locks h join pg_catalog.pg_locks w \
+             on (w.locktype, w.classid, w.objid, w.objsubid) \
+              = (h.locktype, h.classid, h.objid, h.objsubid) \
+             where h.locktype = 'advisory' and h.granted and h.pid = $1 and not w.granted)",
+        )
+        .persistent(false)
+        .bind(pid)
+        .fetch_one(&mut *admin)
+        .await
+        .unwrap();
+        drop(admin);
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nobody waits for the lifecycle lock");
+}
+
+/// Kimi's review of the integration of run 49: the look at the mark and the drop are one step
+/// for every server, so a mark that comes while a drop is on its way still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_drop_sees_a_mark_that_comes_meanwhile() {
+    let Some(engine) = engine().await else { return };
+    for with_roles in [true, false] {
+        let f = Fixture::new(&engine).await;
+        let db = f.db().clone();
+        // Another server is in its `mark_in_use`: it has the lock, and the mark is not there yet.
+        let mut lock = super::app_roles::lifecycle_lock(&engine, &db.engine_name)
+            .await
+            .unwrap();
+        let marks = async {
+            someone_waits_for(&engine, &mut lock).await;
+            let mut admin = engine.admin().await.unwrap();
+            let mark = format!("comment on database {} is 'ruum: in use'", db.engine_name);
+            sqlx::raw_sql(sqlx::AssertSqlSafe(mark))
+                .execute(&mut *admin)
+                .await
+                .unwrap();
+            drop(admin);
+            super::app_roles::unlock(lock).await;
+        };
+        let (dropped, ()) = tokio::join!(engine.drop_unfinished(&db, with_roles), marks);
+        assert!(!dropped.unwrap());
+        let names = [db.engine_name.clone()];
+        assert!(engine.unmarked(&names).await.unwrap().is_empty());
+        engine.dbhost(&db.engine_name).await.unwrap();
+        engine.drop_database(&db).await.unwrap();
+    }
+}
+
+/// The other order: a mark that comes while a drop is on its way waits, and fails when the
+/// database is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mark_waits_for_a_drop_and_then_fails() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let db = f.db().clone();
+    let mut lock = super::app_roles::lifecycle_lock(&engine, &db.engine_name)
+        .await
+        .unwrap();
+    let drops = async {
+        someone_waits_for(&engine, &mut lock).await;
+        copy::drop_database_locked(&engine, &db).await.unwrap();
+        super::app_roles::unlock(lock).await;
+    };
+    let (marked, ()) = tokio::join!(engine.mark_in_use(&db), drops);
+    assert!(matches!(marked, Err(EngineError::NotFound)));
+}
+
 /// A drop that stopped after the database was gone leaves marked roles: the next one ends them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unfinished_drop_that_was_cut_off_leaves_no_roles() {
