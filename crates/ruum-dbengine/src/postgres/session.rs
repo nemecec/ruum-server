@@ -785,6 +785,13 @@ async fn close_after_commit(
     }
 }
 
+/// Whether the error of a `COMMIT` says for sure that nothing was committed: an answer of the server
+/// that does not come from the end of the session (class 57) or of the connection (class 08). The
+/// schema is then the one from before the migration, and nothing is taken from it.
+fn rolled_back(e: &sqlx::Error) -> bool {
+    errors::sqlstate(e).is_some_and(|code| !code.starts_with("57") && !code.starts_with("08"))
+}
+
 /// [`close_after_commit`], and a failure goes to the log.
 async fn close_late(engine: &PostgresEngine, state: &DbState, apps: &[String]) -> Vec<String> {
     close_after_commit(engine, state, apps)
@@ -960,8 +967,8 @@ async fn run_up(
         }
         Err(e) => {
             lease.close().await;
-            if !request.dry_run {
-                // A trigger can end its own session after the commit is on disk.
+            if !request.dry_run && !rolled_back(&e) {
+                // The migration may be committed, with a right of PUBLIC that a trigger gave.
                 close_late(engine, state, apps).await;
             }
             Err(errors::at_end(e))

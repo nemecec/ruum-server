@@ -2447,6 +2447,33 @@ async fn a_grant_of_a_trigger_that_was_put_off_does_not_outlive_the_migration() 
     assert!(!public_reads_t(&engine, &f).await);
 }
 
+/// A migration whose `COMMIT` is refused did nothing, so it takes no right of `PUBLIC` either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_that_is_refused_at_the_commit_takes_nothing() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE t (id int)").await.unwrap();
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    ok(&mut owner, "GRANT SELECT ON t TO PUBLIC").await;
+    close(owner).await;
+    f.migrate(
+        "CREATE TABLE u (id int); CREATE TABLE w (id int);
+         CREATE FUNCTION put_off() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN EXECUTE 'set constraints all deferred'; INSERT INTO public.w VALUES (1);
+              RETURN NULL; END $$;
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+         CREATE CONSTRAINT TRIGGER first AFTER INSERT ON u DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW EXECUTE FUNCTION put_off();
+         CREATE CONSTRAINT TRIGGER second AFTER INSERT ON w DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW EXECUTE FUNCTION refuse();
+         INSERT INTO u VALUES (1);",
+    )
+    .await
+    .expect_err("the commit is refused");
+    assert!(public_reads_t(&engine, &f).await);
+}
+
 /// A role with a grant option can pass its right on to `PUBLIC`. A `REVOKE` by the owner takes only
 /// what the owner gave, so the grant option goes too. The role keeps its right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
