@@ -937,6 +937,11 @@ impl PgTenantStore {
                 }),
             )
             .await?;
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(ctx.tenant),
+            )
+            .await?;
         }
         let m = member(&mut tx, ctx.tenant, user).await?;
         tx.commit().await?;
@@ -1191,6 +1196,11 @@ impl PgTenantStore {
             }),
         )
         .await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(t),
+        )
+        .await?;
         tx.commit().await?;
         self.area.apply(outbox).await
     }
@@ -1355,6 +1365,11 @@ impl PgTenantStore {
                 "email_grants_bound": bound,
                 "app_role_grants_bound": bound_roles.count(),
             }),
+        )
+        .await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(t),
         )
         .await?;
         let m = member(&mut tx, t, user).await?;

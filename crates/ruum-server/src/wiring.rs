@@ -74,6 +74,15 @@ pub async fn services_with(
         let authz: Arc<dyn Authz> = services.authz.clone();
         tokio::spawn(outbox::run_worker(pool.clone(), authz, OUTBOX_EVERY));
         services.journal = Arc::new(PgJournal::new(pool.clone()));
+        // Gateway cache invalidation feed (card GW-FEED): one PgListener per server pod.
+        let gateway_invalidations = Arc::new(
+            ruum_core::gateway_invalidations::postgres::PgGatewayInvalidations::new(pool.clone()),
+        );
+        ruum_core::gateway_invalidations::postgres::spawn_listener(
+            pool.clone(),
+            gateway_invalidations.notifier(),
+        );
+        services.gateway_invalidations = gateway_invalidations;
         // The node store first: sharing, tags and search read nodes through it.
         let nodes: Arc<dyn NodeStore> =
             Arc::new(PgNodeStore::new(pool.clone(), services.authz.clone()));

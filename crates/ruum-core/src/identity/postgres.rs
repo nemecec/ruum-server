@@ -803,6 +803,25 @@ impl IdentityStore for PgIdentityStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if n > 0 {
+            let apps: Vec<(TenantId, NodeId)> = sqlx::query_as(
+                "select distinct tenant_id, app_node_id from app_sessions \
+                 where platform_session_id = $1 and ended_at is null and expires_at > now()",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (tenant, app) in apps {
+                crate::gateway_invalidations::postgres::record_in(
+                    &mut tx,
+                    &crate::gateway_invalidations::NewInvalidation::app_session_ended(
+                        tenant,
+                        Some(app),
+                    ),
+                )
+                .await?;
+            }
+        }
         tx.commit().await?;
         if n == 0 {
             return Err(Error::not_found("session"));
@@ -970,14 +989,24 @@ impl IdentityStore for PgIdentityStore {
 
     async fn end_app_session(&self, tenant: TenantId, secret_value: &str) -> Result<()> {
         let mut tx = self.area.system().await?;
-        sqlx::query(
+        let app: Option<NodeId> = sqlx::query_scalar(
             "update app_sessions set ended_at = now() where tenant_id = $1 and secret_hash = $2 \
-             and ended_at is null",
+             and ended_at is null returning app_node_id",
         )
         .bind(tenant)
         .bind(&secret::sha256(secret_value)[..])
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some(app) = app {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::app_session_ended(
+                    tenant,
+                    Some(app),
+                ),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

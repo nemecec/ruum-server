@@ -44,6 +44,7 @@ pub mod connections;
 pub mod core_api;
 pub mod domains;
 pub mod host;
+pub mod invalidations;
 pub mod lookup_limits;
 pub mod metrics;
 pub mod own_bodies;
@@ -162,6 +163,8 @@ pub struct Gateway {
     pub reports: reports::ReportState,
     /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
     pub metrics: metrics::DeploymentMetrics,
+    /// Metrics of the gateway's cache invalidation feed (card GW-FEED: last answer age, resyncs).
+    pub invalidation_metrics: invalidations::InvalidationMetrics,
     /// The deployments whose open connections move data (card LR-2).
     pub activity: Arc<activity::Activity>,
     upstream_http: connections::Client,
@@ -197,6 +200,7 @@ impl Gateway {
             telemetry: telemetry::TelemetryState::disabled(),
             reports: reports::ReportState::disabled(),
             metrics: metrics::DeploymentMetrics::new(),
+            invalidation_metrics: invalidations::InvalidationMetrics::new(),
             activity: Arc::default(),
             upstream_http: proxy::client(&proxy),
             upstream_http_fresh: proxy::fresh_client(&proxy),
@@ -220,8 +224,124 @@ impl Gateway {
         self.core.invalidate_partner_key(tenant, key_id);
     }
 
-    /// Handles a journal event for cache invalidation (host, deployments, partner API keys and
-    /// custom domains, card W-5).
+    /// Forgets cached host, deployment, session, agent, partner-key and custom-domain entries for
+    /// one app.
+    pub fn invalidate_app(&self, tenant: ruum_core::TenantId, app: ruum_core::NodeId) {
+        self.hosts.invalidate_app(tenant, app);
+        self.core.invalidate_live_app(tenant, app);
+        self.core.invalidate_app_partner_keys(tenant, app);
+        self.domains.invalidate_app(tenant, app);
+    }
+
+    /// Forgets cached host, deployment, session, agent, partner-key and custom-domain entries for
+    /// one tenant.
+    pub fn invalidate_tenant_apps(&self, tenant: ruum_core::TenantId) {
+        self.hosts.invalidate_tenant(tenant);
+        self.core.invalidate_tenant_apps(tenant);
+        self.domains.invalidate_tenant(tenant);
+    }
+
+    /// Unified custom-domain invalidation (backlog T-209): drops both the custom-domain lookup
+    /// entry and any cached negative `activate_domain` miss for `host`.
+    pub fn invalidate_domain(
+        &self,
+        tenant: ruum_core::TenantId,
+        app: Option<ruum_core::NodeId>,
+        host: Option<&str>,
+    ) {
+        if let Some(host) = host {
+            let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            self.domains.invalidate_host(&normalized);
+            self.core.invalidate_domain_miss(&normalized);
+        } else if let Some(app) = app {
+            self.domains.invalidate_app(tenant, app);
+        } else {
+            self.domains.invalidate_tenant(tenant);
+        }
+    }
+
+    /// Forgets every cached entry across all gateway caches (used on feed `resync: true`).
+    pub fn invalidate_all_caches(&self) {
+        self.hosts.invalidate_all();
+        self.domains.invalidate_all();
+        self.partner_keys.invalidate_all();
+        self.core.invalidate_all();
+    }
+
+    /// Applies one invalidation item received from the core's internal feed (card GW-FEED).
+    pub fn apply_invalidation(&self, item: &ruum_core::gateway_invalidations::InvalidationItem) {
+        use ruum_core::gateway_invalidations::InvalidationKind;
+        match InvalidationKind::parse(&item.kind) {
+            Some(InvalidationKind::PartnerKeyRevoked) => {
+                if let Some(key_id) = item.target_id {
+                    self.invalidate_partner_key(item.tenant_id, key_id);
+                } else if let Some(app_id) = item.app_id {
+                    self.partner_keys.invalidate_tenant(item.tenant_id);
+                    self.core.invalidate_app_partner_keys(item.tenant_id, app_id);
+                } else {
+                    self.partner_keys.invalidate_tenant(item.tenant_id);
+                    self.core.invalidate_tenant_partner_keys(item.tenant_id);
+                }
+            }
+            Some(InvalidationKind::AppChanged) => {
+                if let Some(app) = item.app_id {
+                    self.invalidate_app(item.tenant_id, app);
+                } else {
+                    self.invalidate_tenant_apps(item.tenant_id);
+                }
+            }
+            Some(InvalidationKind::AppRolesChanged) => {
+                if let Some(app) = item.app_id {
+                    self.core.invalidate_app_sessions(item.tenant_id, app);
+                } else {
+                    self.core.invalidate_tenant_access(item.tenant_id);
+                }
+            }
+            Some(InvalidationKind::DomainChanged) => {
+                self.invalidate_domain(item.tenant_id, item.app_id, item.host.as_deref());
+            }
+            Some(InvalidationKind::TenantAccessChanged) => {
+                self.core.invalidate_tenant_access(item.tenant_id);
+            }
+            Some(InvalidationKind::TenantAppsChanged) => {
+                self.invalidate_tenant_apps(item.tenant_id);
+            }
+            Some(InvalidationKind::AppSessionEnded) => {
+                if let Some(app) = item.app_id {
+                    self.core.invalidate_app_sessions(item.tenant_id, app);
+                } else {
+                    self.core.invalidate_tenant_sessions(item.tenant_id);
+                }
+            }
+            Some(InvalidationKind::MovedChanged) => {
+                if let Some(slug) = item.host.as_deref() {
+                    self.hosts.invalidate_tenant_slug(slug);
+                } else {
+                    self.hosts.invalidate_moved_all();
+                }
+            }
+            None => {
+                // Unknown kind from a newer server during a rolling release: conservatively clear
+                // cached entries for the named tenant.
+                self.invalidate_tenant_apps(item.tenant_id);
+            }
+        }
+    }
+
+    /// Applies a [`ruum_core::gateway_invalidations::NewInvalidation`] directly.
+    pub fn apply_new_invalidation(&self, inv: &ruum_core::gateway_invalidations::NewInvalidation) {
+        self.apply_invalidation(&ruum_core::gateway_invalidations::InvalidationItem {
+            seq: 0,
+            kind: inv.kind.as_str().to_owned(),
+            tenant_id: inv.tenant_id,
+            app_id: inv.app_id,
+            target_id: inv.target_id,
+            host: inv.host.clone(),
+        });
+    }
+
+    /// Handles a journal event for cache invalidation through the single unified mapping shared
+    /// with the live feed (cards W-5, GW-FEED; closes T-209).
     pub fn on_journal_event(
         &self,
         tenant: ruum_core::TenantId,
@@ -229,33 +349,13 @@ impl Gateway {
         event: ruum_core::journal::EventType,
         data: &serde_json::Value,
     ) {
-        use ruum_core::journal::EventType;
-        match event {
-            EventType::AppApiKeyRevoked => {
-                if let Some(id) = data
-                    .get("credential_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<uuid::Uuid>().ok())
-                {
-                    self.invalidate_partner_key(tenant, id);
-                }
-            }
-            EventType::AppDomainRemoved => {
-                if let Some(host) = data.get("host").and_then(|v| v.as_str()) {
-                    self.domains.invalidate_host(host);
-                }
-            }
-            EventType::AppDeployed
-            | EventType::AppRolledBack
-            | EventType::AppSettingsChanged
-            | EventType::NodeTrashed
-            | EventType::NodePurged => {
-                self.hosts.invalidate_app(tenant, app);
-                self.core.invalidate_live_app(tenant, app);
-                self.core.invalidate_app_partner_keys(tenant, app);
-                self.domains.invalidate_app(tenant, app);
-            }
-            _ => {}
+        if let Some(inv) = ruum_core::gateway_invalidations::from_journal_entry(
+            tenant,
+            Some(app),
+            event,
+            data,
+        ) {
+            self.apply_new_invalidation(&inv);
         }
     }
 

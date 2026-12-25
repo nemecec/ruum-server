@@ -293,8 +293,11 @@ impl HostCache {
         if let Some(r) = self.moved.get(host) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.moved.epoch();
         let r = self.inner.moved(host).await?;
-        self.moved.put(host.clone(), r.clone(), self.ttl);
+        self.moved
+            .put_checked(host.clone(), r.clone(), self.ttl, asked, epoch);
         Ok(r)
     }
 
@@ -302,22 +305,38 @@ impl HostCache {
         if let Some(r) = self.entries.get(host) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.entries.epoch();
         let r = self.inner.lookup(host).await?;
-        self.entries.put(host.clone(), r, self.ttl);
+        self.entries
+            .put_checked(host.clone(), r, self.ttl, asked, epoch);
         Ok(r)
     }
 
     /// Forgets every answer that names `app` (a publish, a rollback, a settings change, the
-    /// trash: the journal events of the app).
+    /// trash) as well as cached negative misses so newly published or restored apps resolve at
+    /// once.
     pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
-            .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+            .retain(|_, r| r.is_some_and(|r| !(r.tenant_id == tenant && r.app_id == app)));
+    }
+
+    /// Forgets every answer of `tenant` (and cached negative misses and moved entries).
+    pub fn invalidate_tenant(&self, tenant: TenantId) {
+        self.entries
+            .retain(|_, r| r.is_some_and(|r| r.tenant_id != tenant));
+        self.moved.clear();
     }
 
     /// Forgets every answer of `tenant_slug` (also "no such app" answers).
     pub fn invalidate_tenant_slug(&self, tenant_slug: &str) {
         self.entries.retain(|h, _| h.tenant_slug != tenant_slug);
         self.moved.retain(|h, _| h.tenant_slug != tenant_slug);
+    }
+
+    /// Forgets every cached "moved" page answer.
+    pub fn invalidate_moved_all(&self) {
+        self.moved.clear();
     }
 
     /// Forgets every answer.
@@ -521,5 +540,67 @@ mod tests {
         // 1 for hot + 20 for cold = 21; hot was never evicted by a clear-all.
         assert_eq!(mem.lookups(), 21);
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late host lookup started before an invalidation must not repopulate the cache.
+    #[tokio::test]
+    async fn late_host_lookup_from_before_invalidation_is_not_stored() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct GatedLookup {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<Resolved>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl HostLookup for GatedLookup {
+            async fn lookup(&self, _host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let r1 = Resolved {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+            deployment_id: Uuid::now_v7(),
+        };
+        let r2 = Resolved {
+            deployment_id: Uuid::now_v7(),
+            ..r1
+        };
+        let lookup = Arc::new(GatedLookup {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(r1)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(HostCache::new(lookup.clone()));
+        let host = parse("garden.acme.ruumapps.localhost", D).unwrap();
+
+        let cache_bg = cache.clone();
+        let host_bg = host.clone();
+        let inflight = tokio::spawn(async move { cache_bg.lookup(&host_bg).await.unwrap() });
+        lookup.entered.notified().await;
+
+        // A deployment switches live to r2 and invalidation arrives before inflight finishes.
+        *lookup.value.lock().unwrap() = Some(r2);
+        cache.invalidate_app(r1.tenant_id, r1.app_id);
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(r1));
+
+        // Cache was NOT poisoned with r1; next lookup fetches r2.
+        assert_eq!(cache.get_cached(&host), None);
+        assert_eq!(cache.lookup(&host).await.unwrap(), Some(r2));
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

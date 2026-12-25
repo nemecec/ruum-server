@@ -171,8 +171,10 @@ impl CustomDomainCache {
         if let Some(r) = self.entries.get(&key) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.entries.epoch();
         let r = self.inner.lookup(host).await?;
-        self.entries.put(key, r, self.ttl);
+        self.entries.put_checked(key, r, self.ttl, asked, epoch);
         Ok(r)
     }
 
@@ -186,6 +188,12 @@ impl CustomDomainCache {
     pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
             .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+    }
+
+    /// Immediately forgets every cached custom domain of `tenant` (and cached negative misses).
+    pub fn invalidate_tenant(&self, tenant: TenantId) {
+        self.entries
+            .retain(|_, r| r.is_some_and(|r| r.tenant_id != tenant));
     }
 
     /// Immediately forgets every cached custom domain.
@@ -281,5 +289,58 @@ mod tests {
             assert_eq!(cache.get_cached("hot.example.ee"), Some(Some(r)));
         }
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late custom-domain lookup started before invalidation must not repopulate cache.
+    #[tokio::test]
+    async fn late_domain_lookup_from_before_invalidation_is_not_stored() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedDomain {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<ResolvedDomain>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CustomDomainLookup for GatedDomain {
+            async fn lookup(&self, _host: &str) -> ruum_core::Result<Option<ResolvedDomain>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let r = ResolvedDomain {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+        };
+        let lookup = Arc::new(GatedDomain {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(r)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CustomDomainCache::new(lookup.clone()));
+
+        let cache_bg = cache.clone();
+        let inflight =
+            tokio::spawn(async move { cache_bg.lookup("plants.example.ee").await.unwrap() });
+        lookup.entered.notified().await;
+
+        *lookup.value.lock().unwrap() = None;
+        cache.invalidate_host("plants.example.ee");
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(r));
+        assert_eq!(cache.get_cached("plants.example.ee"), None);
+        assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), None);
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

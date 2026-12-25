@@ -152,6 +152,8 @@ impl PartnerKeyCache {
         if let Some(value) = self.entries.get(&key_hash) {
             return Ok(value);
         }
+        let asked = Instant::now();
+        let epoch = self.entries.epoch();
         let value = self.inner.lookup(key_hash).await?;
         let ttl = if value.is_some() {
             CHECK_TTL
@@ -159,7 +161,7 @@ impl PartnerKeyCache {
             REFUSAL_TTL
         };
         self.entries
-            .put(key_hash, value, ttl.min(Duration::from_secs(5)));
+            .put_checked(key_hash, value, ttl.min(Duration::from_secs(5)), asked, epoch);
         Ok(value)
     }
 
@@ -167,6 +169,12 @@ impl PartnerKeyCache {
     pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
         self.entries
             .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id));
+    }
+
+    /// Forgets cached entries for every key of `tenant_id`.
+    pub fn invalidate_tenant(&self, tenant_id: TenantId) {
+        self.entries
+            .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id));
     }
 
     pub fn invalidate_all(&self) {
@@ -316,5 +324,61 @@ mod tests {
         // 1 for hot + 20 for cold; hot was never dropped.
         assert_eq!(mem.lookups(), 21);
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late partner-key hash lookup from before invalidation must not repopulate cache.
+    #[tokio::test]
+    async fn late_partner_key_lookup_from_before_invalidation_is_not_stored() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedPartner {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<ResolvedPartnerKey>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl PartnerKeyLookup for GatedPartner {
+            async fn lookup(
+                &self,
+                _key_hash: [u8; 32],
+            ) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let resolved = ResolvedPartnerKey {
+            tenant_id: TenantId::new(),
+            key_id: Uuid::now_v7(),
+        };
+        let lookup = Arc::new(GatedPartner {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(resolved)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(PartnerKeyCache::new(lookup.clone()));
+        let hash = [7u8; 32];
+
+        let cache_bg = cache.clone();
+        let inflight = tokio::spawn(async move { cache_bg.lookup(hash).await.unwrap() });
+        lookup.entered.notified().await;
+
+        *lookup.value.lock().unwrap() = None;
+        cache.invalidate_key(resolved.tenant_id, resolved.key_id);
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(resolved));
+        assert_eq!(cache.get_cached(hash), None);
+        assert_eq!(cache.lookup(hash).await.unwrap(), None);
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

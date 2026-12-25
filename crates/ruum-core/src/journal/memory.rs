@@ -11,7 +11,7 @@ use crate::ids::{NodeId, TenantId};
 use crate::paging::Page;
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -52,9 +52,28 @@ impl TenantJournal {
 pub struct MemoryJournal {
     tenants: Mutex<HashMap<TenantId, TenantJournal>>,
     appended: Notify,
+    invalidations: OnceLock<Arc<crate::gateway_invalidations::memory::MemoryGatewayInvalidations>>,
 }
 
 impl MemoryJournal {
+    /// Attaches the in-memory gateway invalidation store (card GW-FEED) so journal appends and
+    /// in-memory app/domain stores emit invalidations in one place.
+    pub fn set_invalidations(
+        &self,
+        store: Arc<crate::gateway_invalidations::memory::MemoryGatewayInvalidations>,
+    ) {
+        let _ = self.invalidations.set(store);
+    }
+
+    /// Records a gateway invalidation if an invalidation store is attached.
+    pub(crate) fn record_invalidation(
+        &self,
+        inv: crate::gateway_invalidations::NewInvalidation,
+    ) {
+        if let Some(store) = self.invalidations.get() {
+            store.record(inv);
+        }
+    }
     /// Appends one entry at once and returns it with its `seq`. The tenant and the actor come
     /// from `ctx`.
     pub fn append(&self, ctx: &Context, entry: NewEntry) -> Result<JournalEntry> {
@@ -105,6 +124,14 @@ impl MemoryJournal {
             t.entries.push(written.clone());
             written
         };
+        if let Some(inv) = crate::gateway_invalidations::from_journal_entry(
+            written.tenant_id,
+            written.node_id,
+            written.event,
+            &written.data,
+        ) {
+            self.record_invalidation(inv);
+        }
         self.appended.notify_waiters();
         written
     }

@@ -80,6 +80,14 @@ pub async fn append(
     .bind(&entry.data)
     .execute(&mut *conn)
     .await?;
+    if let Some(inv) = crate::gateway_invalidations::from_journal_entry(
+        ctx.tenant,
+        entry.node_id,
+        entry.event,
+        &entry.data,
+    ) {
+        crate::gateway_invalidations::postgres::record_in(&mut *conn, &inv).await?;
+    }
     Ok(JournalEntry {
         tenant_id: ctx.tenant,
         seq,
