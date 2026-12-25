@@ -2022,6 +2022,77 @@ async fn the_password_of_an_older_version_ends_soon() {
     close(new).await;
 }
 
+/// Card T-508 (Kimi review): the end of the role of one version ends its login in progress and not
+/// the one of the other version, although the second role inherits the rights of the first. It
+/// still inherits them afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_one_version_leaves_a_login_of_the_other() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    assert_eq!(one.role_name, role.role_name, "the first role");
+    let stays = login_in_progress(&engine, &one, "20").await;
+    let ends = login_in_progress(&engine, &two, "20").await;
+    let mut admin = engine.admin().await.unwrap();
+    ok(&mut admin, &format!("ALTER ROLE {} NOLOGIN", two.role_name)).await;
+    drop(admin);
+    crate::postgres::app_roles::end_sessions(&engine, std::slice::from_ref(&two.role_name), None)
+        .await
+        .unwrap();
+    if let Ok(mut conn) = ends.await.unwrap() {
+        assert!(psql(&mut conn, "SELECT 1").await.is_err());
+    }
+    let mut conn = stays.await.unwrap().expect("the other version logs in");
+    assert_eq!(ok(&mut conn, "SELECT count(*) FROM notes").await, "2");
+    close(conn).await;
+    let mut admin = engine.admin().await.unwrap();
+    assert_eq!(
+        ok(
+            &mut admin,
+            &format!(
+                "SELECT inherit_option::text FROM pg_auth_members \
+                  WHERE member = '{}'::regrole AND roleid = '{}'::regrole",
+                two.role_name, one.role_name
+            )
+        )
+        .await,
+        "true"
+    );
+}
+
+/// Card T-508 (Kimi review): a login that gave its password before the password ended, and that is
+/// still in progress when the repair looks, ends too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_in_progress_does_not_outlive_its_ended_password() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let v2 = Uuid::now_v7();
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    creds_for(&engine, &role, v2, life).await;
+    let late = login_in_progress(&engine, &one, "20").await;
+    let short = Duration::from_secs(1);
+    engine
+        .end_older_app_credentials(&role.role_ref().unwrap(), v2, short)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(300)).await;
+    engine
+        .create_app_role(f.db(), RoleKind::AppRead, role.binding)
+        .await
+        .unwrap();
+    if let Ok(mut conn) = late.await.unwrap() {
+        assert!(
+            psql(&mut conn, "SELECT 1").await.is_err(),
+            "a login in progress outlived its password"
+        );
+    }
+}
+
 /// Card DB-RENEW: the second role works where the budget and the tenant's share are full, a
 /// restore in place keeps it, and a second role that a crash left half made is no obstacle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

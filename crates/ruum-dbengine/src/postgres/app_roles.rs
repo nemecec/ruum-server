@@ -950,10 +950,8 @@ async fn tidy_second(
         return Ok(Some(row));
     }
     for ended in states.iter().filter(|s| !s.in_use) {
-        let name = std::slice::from_ref(&ended.name);
-        if live_sessions(engine, name, None).await? > 0
-            && let Err(e) = end_sessions(engine, name, None).await
-        {
+        // Also without a session to see: a login can be in progress since before the end.
+        if let Err(e) = end_sessions(engine, std::slice::from_ref(&ended.name), None).await {
             tracing::warn!(error = %e, "the sessions of an ended app password did not end; the next repair tries again");
         }
     }
@@ -1544,6 +1542,8 @@ async fn logins(engine: &PostgresEngine) -> Result<Vec<(i32, bool)>, EngineError
 /// shows only in Postgres's own check: a role without other memberships may signal its own
 /// backends and nobody else's. So the call acts as each role in turn (`SET ROLE`, inside the one
 /// transaction that also takes the membership), and a refusal (42501) means another role's login.
+/// The second role of a binding inherits the first one's rights ([`role_for`]), so for the
+/// transaction it does not: the end of an old version never ends a login of the new one.
 async fn end_logins(
     engine: &PostgresEngine,
     names: &[String],
@@ -1568,6 +1568,26 @@ async fn end_logins(
         .await?;
         let mut ours = Vec::new();
         for name in names {
+            let inherited: Vec<String> = sqlx::query_scalar(
+                "select r.rolname::text from pg_catalog.pg_auth_members m
+                   join pg_catalog.pg_roles r on r.oid = m.roleid
+                  where m.inherit_option
+                    and m.member = (select oid from pg_catalog.pg_roles where rolname = $1)
+                    and m.grantor = (select oid from pg_catalog.pg_roles
+                                      where rolname = current_user)",
+            )
+            .persistent(false)
+            .bind(name)
+            .fetch_all(&mut *admin)
+            .await
+            .map_err(|e| internal("read the memberships of the app role", e))?;
+            let inherit = |on: bool| -> String {
+                inherited
+                    .iter()
+                    .map(|of| format!("grant {} to {} with inherit {on};", ident(of), ident(name)))
+                    .collect()
+            };
+            run(&mut admin, "act for the app role alone", inherit(false)).await?;
             run(
                 &mut admin,
                 "act as the app role",
@@ -1595,6 +1615,12 @@ async fn end_logins(
                 }
             }
             run(&mut admin, "act as ruum_dbhost", "reset role".to_string()).await?;
+            run(
+                &mut admin,
+                "give the app role its memberships back",
+                inherit(true),
+            )
+            .await?;
         }
         run(
             &mut admin,
@@ -1616,14 +1642,17 @@ const END_WAIT: Duration = Duration::from_secs(12);
 
 /// How long [`end_sessions`] looks at a login that is not yet past the check of its role. Such a
 /// login reads the role after `NOLOGIN` and is refused by Postgres, however slow its client is; the
-/// time is for one that read the role just before and has not taken its name yet (a few
-/// instructions in the server).
-const CHECK_WAIT: Duration = Duration::from_millis(500);
+/// time is for one that read the role just before and has not taken its name yet: a few
+/// instructions in the server, with no wait and nothing that a client can stretch. Postgres
+/// answers the same for both, and a login may stay open for a minute without a password, so the
+/// end of a role does not fail for it: any client could then keep every role from ending.
+const CHECK_WAIT: Duration = Duration::from_secs(2);
 
 /// Ends the sessions of `names` and checks that none is left (a new transaction each time:
 /// `pg_stat_activity` is a snapshot per transaction), again and again until none is, or fails after
 /// [`END_WAIT`]: a caller never reports an app role suspended or dropped while one of its
-/// sessions still runs. The caller has committed `NOLOGIN` before (card T-508).
+/// sessions still runs. The caller has committed `NOLOGIN` before, or the end of the password
+/// (card T-508).
 ///
 /// `pg_stat_activity` shows a session at the end of its login only. A login that passed the check of
 /// its role before `NOLOGIN` is in no list until then, and its client can make that take long
