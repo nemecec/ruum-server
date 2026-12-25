@@ -181,7 +181,8 @@ async fn steps(cx: &Ctx, postgres: bool) -> Result<(), Fail> {
         let now = next();
         let verified = CheckUpdate::PendingVerified { now };
         domains.record_check(a.id, row.id, verified).await.unwrap();
-        feed.news().await;
+        feed.made("a domain can be activated", &["domain_changed"], false)
+            .await;
         let active = domains.activate_pending(&row.host, next()).await.unwrap();
         assert!(active.is_some());
         let items = feed
