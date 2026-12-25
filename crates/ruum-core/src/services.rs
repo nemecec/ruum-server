@@ -17,9 +17,7 @@ use crate::blobs::{
 use crate::databases::{
     DatabaseParts, DatabaseService, Engines, MemoryDatabaseStore, build as build_databases,
 };
-use crate::gateway_invalidations::{
-    GatewayInvalidationStore, memory::MemoryGatewayInvalidations,
-};
+use crate::gateway_invalidations::{GatewayFeed, memory::MemoryGatewayInvalidations};
 use crate::identity::{
     IdentityStore, OidcClient, TokenIssuer,
     idempotency::{IdempotencyStore, MemoryIdempotencyStore},
@@ -126,9 +124,9 @@ pub struct Services {
     /// Shared per-visitor and per-database rate limits for `queryPublicDatabase` (card PUBQ-2,
     /// backlog T-250): `public_query_limits` in Postgres on a server, memory here.
     pub public_query_limiter: Arc<dyn crate::databases::query::PublicQueryLimiterStore>,
-    /// App gateway cache invalidation feed (card GW-FEED, backlog T-190): `gateway_invalidations`
-    /// in Postgres on a server, memory here.
-    pub gateway_invalidations: Arc<dyn GatewayInvalidationStore>,
+    /// The changes that the app gateways must hear of (card GW-FEED, backlog T-190): the table
+    /// `gateway_invalidations` in Postgres on a server, memory here.
+    pub gateway_feed: Arc<GatewayFeed>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -162,7 +160,7 @@ impl Services {
         // stores take them so), and shared.
         let tokens: Arc<dyn TokenIssuer> = Arc::new(MemoryTokenIssuer::default());
         let authz = Arc::new(MemoryAuthz::default());
-        let gateway_invalidations = Arc::new(MemoryGatewayInvalidations::new());
+        let gateway_invalidations = Arc::new(MemoryGatewayInvalidations::default());
         let journal = Arc::new(MemoryJournal::default());
         journal.set_invalidations(gateway_invalidations.clone());
         let nodes = Arc::new(MemoryNodeStore::new(authz.clone(), journal.clone()));
@@ -380,7 +378,7 @@ impl Services {
             ))),
             publications,
             public_query_limiter: Arc::new(crate::databases::query::MemoryPublicQueryLimiter::new()),
-            gateway_invalidations,
+            gateway_feed: Arc::new(GatewayFeed::new(gateway_invalidations)),
         };
         (services, handles)
     }

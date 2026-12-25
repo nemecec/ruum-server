@@ -11,8 +11,8 @@
 //! [`HostLookup`] is the narrow system lookup: the SQL function `ruum_app_host_lookup` (migration
 //! 0013, the gateway's database role may execute it and nothing else) returns only `(tenant_id,
 //! app_id, deployment_id)`. [`HostCache`] keeps answers for at most [`HOST_TTL`]; a change of
-//! the live deployment, of the settings or the trash invalidates it at once
-//! ([`HostCache::invalidate_app`], fed by the journal events of W-1 and W-2s).
+//! the live deployment, of the settings or the trash drops them sooner
+//! ([`HostCache::drop_changed`], [`crate::invalidations`]).
 //!
 //! [`HostLookup::moved`] is the second narrow lookup (card ADDR-1, migration 0029:
 //! `ruum_app_moved_lookup`): for a live host that serves no app, the app slug of the "moved"
@@ -21,12 +21,13 @@
 //! answers are cached for [`HOST_TTL`] too.
 
 use crate::cache::LruTtlMap;
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::apps::slugs::{self, SlugKind};
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -313,30 +314,31 @@ impl HostCache {
         Ok(r)
     }
 
-    /// Forgets every answer that names `app` (a publish, a rollback, a settings change, the
-    /// trash) as well as cached negative misses so newly published or restored apps resolve at
-    /// once.
-    pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
-        self.entries
-            .retain(|_, r| r.is_some_and(|r| !(r.tenant_id == tenant && r.app_id == app)));
+    /// Forgets the answers that `changes` make wrong. "No such app" names no tenant, so those
+    /// answers go by the tenant's part of the host name.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
+        self.entries.drop_where(move |h, r| match r {
+            Some(r) => c.has_app(r.tenant_id, r.app_id),
+            None => c.has_slug(&h.tenant_slug),
+        });
+        let c = changes.clone();
+        self.moved
+            .drop_where(move |h, _| c.has_slug(&h.tenant_slug));
     }
 
-    /// Forgets every answer of `tenant` (and cached negative misses and moved entries).
-    pub fn invalidate_tenant(&self, tenant: TenantId) {
+    /// Forgets every answer that names `app`.
+    pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
-            .retain(|_, r| r.is_some_and(|r| r.tenant_id != tenant));
-        self.moved.clear();
+            .drop_where(move |_, r| r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
     }
 
     /// Forgets every answer of `tenant_slug` (also "no such app" answers).
     pub fn invalidate_tenant_slug(&self, tenant_slug: &str) {
-        self.entries.retain(|h, _| h.tenant_slug != tenant_slug);
-        self.moved.retain(|h, _| h.tenant_slug != tenant_slug);
-    }
-
-    /// Forgets every cached "moved" page answer.
-    pub fn invalidate_moved_all(&self) {
-        self.moved.clear();
+        let slug = tenant_slug.to_owned();
+        self.entries.drop_where(move |h, _| h.tenant_slug == slug);
+        let slug = tenant_slug.to_owned();
+        self.moved.drop_where(move |h, _| h.tenant_slug == slug);
     }
 
     /// Forgets every answer.
@@ -545,7 +547,6 @@ mod tests {
     /// Rule 4: a late host lookup started before an invalidation must not repopulate the cache.
     #[tokio::test]
     async fn late_host_lookup_from_before_invalidation_is_not_stored() {
-        use std::sync::Arc;
         use tokio::sync::Notify;
 
         struct GatedLookup {

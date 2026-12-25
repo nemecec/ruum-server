@@ -804,19 +804,18 @@ impl IdentityStore for PgIdentityStore {
         .await?
         .rows_affected();
         if n > 0 {
-            let apps: Vec<(TenantId, NodeId)> = sqlx::query_as(
-                "select distinct tenant_id, app_node_id from app_sessions \
+            let ended: Vec<(TenantId, NodeId, Uuid)> = sqlx::query_as(
+                "select tenant_id, app_node_id, id from app_sessions \
                  where platform_session_id = $1 and ended_at is null and expires_at > now()",
             )
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
-            for (tenant, app) in apps {
+            for (tenant, app, session) in ended {
                 crate::gateway_invalidations::postgres::record_in(
                     &mut tx,
                     &crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                        tenant,
-                        Some(app),
+                        tenant, app, session,
                     ),
                 )
                 .await?;
@@ -989,20 +988,19 @@ impl IdentityStore for PgIdentityStore {
 
     async fn end_app_session(&self, tenant: TenantId, secret_value: &str) -> Result<()> {
         let mut tx = self.area.system().await?;
-        let app: Option<NodeId> = sqlx::query_scalar(
+        let ended: Option<(NodeId, Uuid)> = sqlx::query_as(
             "update app_sessions set ended_at = now() where tenant_id = $1 and secret_hash = $2 \
-             and ended_at is null returning app_node_id",
+             and ended_at is null returning app_node_id, id",
         )
         .bind(tenant)
         .bind(&secret::sha256(secret_value)[..])
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(app) = app {
+        if let Some((app, session)) = ended {
             crate::gateway_invalidations::postgres::record_in(
                 &mut tx,
                 &crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                    tenant,
-                    Some(app),
+                    tenant, app, session,
                 ),
             )
             .await?;

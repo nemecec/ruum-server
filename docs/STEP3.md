@@ -808,6 +808,12 @@ without the system flag):
 | partner key to key | `app_api_keys_hash_idx` | gateway |
 | receipt token to report | `issue_reports_receipt_idx` | core (`resolveIssueReceipt`) |
 
+Two functions work for all tenants at once and find no tenant for a caller (card GW-FEED,
+migration 0094). `ruum_gateway_invalidations_read` returns the rows of the feed of changes for the
+gateways: IDs, kinds, host names and the tenant slug. `ruum_gateway_invalidations_sweep` deletes the
+rows that are older than five minutes. Only the core may execute them. The gateway gets the
+feed over the internal listener, with its own token.
+
 ### Deploy, publish, roll back
 
 ```
@@ -1551,9 +1557,9 @@ published. The limit of one large cell and the classes of children and partition
   own test), refuses a malformed key before any lookup, and answers one `401` for unknown, other
   tenant, other app, revoked and expired keys. It strips `Authorization` and sends `Ruum-User`
   with `actor: partner`, `sub: partner:<key-id>`, `api` and `scopes`, no roles. Rate limits are
-  per gateway process. **Revocation is TTL-bound**: the gateway has no journal feed in
-  production, so a revoked key stops within the 3-second answer cache plus one request (backlog
-  T-190). Events (R-6) are still refused in a node22 manifest.
+  per gateway process. **A revoked key stops within about a second**: the
+  gateway follows the core's feed of changes (card GW-FEED, `ruum_core::gateway_invalidations`,
+  migration 0094). Without the feed it stops within the 3-second answer cache plus one request. Events (R-6) are still refused in a node22 manifest.
 - **API bindings as built (B-3b with G-3, run 32)**: `internal` and `external` `http` APIs bind
   (`events` waits for R-6). The internal gateway (`ruum-runtime-api`) answers
   `<binding>.<api>.ruum.internal` (the drivers write these names into the sandbox's
@@ -3349,7 +3355,7 @@ Choices of run 26 (D-4, X-2, B-3a, V-1a; provisional, `docs/digests/2026-12-09-r
   report yet (G-4), so the two findings of the integration's fresh Kimi pass (a reopen without
   a raw copy drops the e-mail deletion date; `Debug` of report rows prints e-mail and revealed
   values) are conditions of G-4 (T-200).
-- **B-3a**: revocation is bounded by the 3-second answer cache, not journal-fed (T-190); partner
+- **B-3a**: revocation is bounded by the 3-second answer cache (since card GW-FEED about a second); partner
   keys are refused on static sites, previews and any host other than the app's apps-domain host;
   rate limits per gateway process.
 - **V-1a is not merged** (T-199: a revoked public-apps approval does not close a `signed_in`

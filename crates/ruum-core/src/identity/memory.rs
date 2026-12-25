@@ -283,10 +283,7 @@ impl MemoryArea {
     }
 
     /// Records a gateway invalidation if configured (card GW-FEED).
-    pub(crate) fn record_invalidation(
-        &self,
-        inv: crate::gateway_invalidations::NewInvalidation,
-    ) {
+    pub(crate) fn record_invalidation(&self, inv: crate::gateway_invalidations::NewInvalidation) {
         if let Some(store) = &self.deps.gateway_invalidations {
             store.record(inv);
         }
@@ -899,7 +896,7 @@ impl IdentityStore for MemoryIdentityStore {
 
     async fn end_session(&self, user: UserId, id: Uuid) -> Result<()> {
         let now = crate::now();
-        let affected: Vec<(TenantId, NodeId)> = {
+        let ended: Vec<(TenantId, NodeId, Uuid)> = {
             let mut st = self.area.lock();
             match st.sessions.get_mut(&id) {
                 Some(r) if r.session.user_id == user && r.ended_at.is_none() => {
@@ -907,22 +904,21 @@ impl IdentityStore for MemoryIdentityStore {
                 }
                 _ => return Err(Error::not_found("session")),
             }
-            let mut apps = std::collections::BTreeSet::new();
-            for row in st.app_sessions.values() {
-                if row.session.platform_session_id == id
-                    && row.ended_at.is_none()
-                    && row.session.expires_at > now
-                {
-                    apps.insert((row.session.binding.tenant_id, row.session.binding.app_id));
-                }
-            }
-            apps.into_iter().collect()
+            st.app_sessions
+                .values()
+                .filter(|row| {
+                    row.session.platform_session_id == id
+                        && row.ended_at.is_none()
+                        && row.session.expires_at > now
+                })
+                .map(|row| &row.session)
+                .map(|s| (s.binding.tenant_id, s.binding.app_id, s.id))
+                .collect()
         };
-        for (tenant, app) in affected {
+        for (tenant, app, session) in ended {
             self.area.record_invalidation(
                 crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                    tenant,
-                    Some(app),
+                    tenant, app, session,
                 ),
             );
         }
@@ -1029,7 +1025,7 @@ impl IdentityStore for MemoryIdentityStore {
     }
 
     async fn end_app_session(&self, tenant: TenantId, secret_value: &str) -> Result<()> {
-        let ended_app = {
+        let ended = {
             let mut st = self.area.lock();
             if let Some(row) = st
                 .app_sessions
@@ -1037,16 +1033,15 @@ impl IdentityStore for MemoryIdentityStore {
                 && row.ended_at.is_none()
             {
                 row.ended_at = Some(crate::now());
-                Some(row.session.binding.app_id)
+                Some((row.session.binding.app_id, row.session.id))
             } else {
                 None
             }
         };
-        if let Some(app) = ended_app {
+        if let Some((app, session)) = ended {
             self.area.record_invalidation(
                 crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                    tenant,
-                    Some(app),
+                    tenant, app, session,
                 ),
             );
         }

@@ -922,12 +922,8 @@ impl AppStore for MemoryAppStore {
         audit.record(ctx, entry).await?;
         undo.disarm();
         if let Some(j) = &self.journal {
-            let slug = self.st().tenants.get(&tenant).map(|t| t.slug.clone());
             j.record_invalidation(
-                crate::gateway_invalidations::NewInvalidation::moved_changed(
-                    tenant,
-                    slug.as_deref(),
-                ),
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
             );
         }
         Ok(Some(row))
@@ -1067,12 +1063,8 @@ impl AppStore for MemoryAppStore {
         audit.record(ctx, entry).await?;
         undo.disarm();
         if let Some(j) = &self.journal {
-            let slug = self.st().tenants.get(&tenant).map(|t| t.slug.clone());
             j.record_invalidation(
-                crate::gateway_invalidations::NewInvalidation::moved_changed(
-                    tenant,
-                    slug.as_deref(),
-                ),
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
             );
         }
         Ok(list)
@@ -1250,7 +1242,7 @@ impl AppStore for MemoryAppStore {
                 tenant, node,
             ));
             j.record_invalidation(
-                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant, None),
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
             );
         }
         Ok(())
@@ -2267,9 +2259,9 @@ impl AppStore for MemoryAppStore {
                 apps.insert((e.tenant_id, e.app_node_id));
             }
             for (tenant, app) in apps {
-                j.record_invalidation(
-                    crate::gateway_invalidations::NewInvalidation::app_changed(tenant, app),
-                );
+                j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                    tenant, app,
+                ));
             }
         }
         Ok(out)

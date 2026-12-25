@@ -1390,17 +1390,9 @@ impl AppStore for PgAppStore {
         .await?;
         // The audit entry of the reuse commits with it, or nothing does.
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
-        let tenant_slug: Option<String> =
-            sqlx::query_scalar("select slug from tenant_app_settings where tenant_id = $1")
-                .bind(ctx.tenant)
-                .fetch_optional(&mut *tx)
-                .await?;
         crate::gateway_invalidations::postgres::record_in(
             &mut tx,
-            &crate::gateway_invalidations::NewInvalidation::moved_changed(
-                ctx.tenant,
-                tenant_slug.as_deref(),
-            ),
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(ctx.tenant),
         )
         .await?;
         tx.commit().await?;
@@ -1573,17 +1565,9 @@ impl AppStore for PgAppStore {
         .fetch_all(&mut *tx)
         .await?;
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
-        let tenant_slug: Option<String> =
-            sqlx::query_scalar("select slug from tenant_app_settings where tenant_id = $1")
-                .bind(tenant)
-                .fetch_optional(&mut *tx)
-                .await?;
         crate::gateway_invalidations::postgres::record_in(
             &mut tx,
-            &crate::gateway_invalidations::NewInvalidation::moved_changed(
-                tenant,
-                tenant_slug.as_deref(),
-            ),
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
         )
         .await?;
         tx.commit().await?;
@@ -1766,7 +1750,7 @@ impl AppStore for PgAppStore {
         .await?;
         crate::gateway_invalidations::postgres::record_in(
             &mut tx,
-            &crate::gateway_invalidations::NewInvalidation::moved_changed(tenant, None),
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
         )
         .await?;
         tx.commit().await?;

@@ -4,7 +4,7 @@
 //! - an `active` custom domain serves the app's live deployment with the same `use` check and
 //!   per-origin `__Host-` session cookies as the default host, and never serves previews;
 //! - removing the custom domain stops the gateway from answering it within the cache bound, with
-//!   no manual invalidation (the gateway has no journal feed; review of W-5, change 2).
+//!   no word of the change (review of W-5, change 2; with the feed it is sooner, card GW-FEED).
 
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -326,7 +326,7 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
     assert!(!cookie.to_ascii_lowercase().contains("domain="), "{cookie}");
 
     // 4. Remove the custom domain: with no invalidation call, the gateway refuses the host once
-    //    the cache bound has passed (the gateway has no journal feed; the card asks for "within
+    //    the cache bound has passed (no feed of changes in this test; the card asks for "within
     //    the cache bound").
     let (status, _) = send_get("plants.example.ee", "/").await;
     assert_ne!(status, StatusCode::NOT_FOUND, "served before the removal");

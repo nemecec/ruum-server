@@ -7,7 +7,8 @@
 //! removed right or role, a sign-out of Ruum and a withdrawn public approval stop working within
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
-use crate::cache::{Lru, LruTtlMap};
+use crate::cache::LruTtlMap;
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
@@ -18,7 +19,7 @@ use ruum_core::identity::app_sign_in::wire::{
 };
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long the gateway keeps an answer of the access check (at most 5 s, card G-1a).
@@ -293,13 +294,12 @@ pub fn credential_key(value: &str) -> [u8; 32] {
     *blake3::hash(value.as_bytes()).as_bytes()
 }
 
-/// A small map whose entries live for a bounded time, check an invalidation epoch before storing
-/// an async answer (Rule 4 / PR1-4), and drop the oldest entries when full (backlog G1A-3).
+/// A small map whose entries live for a bounded time ([`LruTtlMap`]).
 struct TtlMap<K, V> {
     inner: LruTtlMap<K, V>,
 }
 
-impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
+impl<K: std::hash::Hash + Eq + Clone + Send + 'static, V: Clone + 'static> TtlMap<K, V> {
     fn new(max: usize) -> Self {
         Self {
             inner: LruTtlMap::new(max),
@@ -319,12 +319,8 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
             .put_checked(k, v, ttl.min(Duration::from_secs(5)), asked, epoch);
     }
 
-    fn retain(&self, mut f: impl FnMut(&K) -> bool) {
-        self.inner.retain(|k, _| f(k));
-    }
-
-    fn clear(&self) {
-        self.inner.clear();
+    fn drop_where(&self, wrong: impl Fn(&K, &V) -> bool + Send + 'static) {
+        self.inner.drop_where(wrong);
     }
 }
 
@@ -341,73 +337,11 @@ pub struct CoreCache {
 
 type PartnerKey = (TenantId, NodeId, uuid::Uuid);
 
-/// The core's answers about partner keys (card B-3a). Unlike [`TtlMap`], an entry ages from the
-/// moment its question was sent, an older answer never replaces a newer one, and an answer to a
-/// question sent before an invalidation is not kept: so a slow answer from before a revocation
-/// cannot bring the key back (Kimi review of B-3a, finding 2). Full maps drop the oldest entries
-/// instead of clearing all at once (backlog G1A-3).
-struct PartnerAnswers {
-    state: Mutex<PartnerState>,
-}
-
-struct PartnerState {
-    /// Advances at every invalidation.
-    epoch: u64,
-    /// When the question was sent, and its answer.
-    answers: Lru<PartnerKey, (Instant, Option<PartnerKeyInfo>)>,
-}
-
-impl PartnerAnswers {
-    fn new(max: usize) -> Self {
-        Self {
-            state: Mutex::new(PartnerState {
-                epoch: 0,
-                answers: Lru::new(max),
-            }),
-        }
-    }
-
-    fn get(&self, k: &PartnerKey) -> Option<Option<PartnerKeyInfo>> {
-        let mut s = self.state.lock().expect("cache lock");
-        s.answers.get(k, Instant::now()).map(|(_, v)| v.clone())
-    }
-
-    /// The epoch to pass to [`Self::put`] with an answer to a question sent now.
-    fn epoch(&self) -> u64 {
-        self.state.lock().expect("cache lock").epoch
-    }
-
-    fn put(
-        &self,
-        k: PartnerKey,
-        v: Option<PartnerKeyInfo>,
-        asked: Instant,
-        epoch: u64,
-        ttl: Duration,
-    ) {
-        let mut s = self.state.lock().expect("cache lock");
-        if s.epoch != epoch {
-            return;
-        }
-        if s.answers.peek(&k).is_some_and(|(at, _)| *at > asked) {
-            return;
-        }
-        s.answers
-            .put(k, (asked, v), ttl.min(Duration::from_secs(5)), asked);
-    }
-
-    fn invalidate(&self, f: impl Fn(&PartnerKey) -> bool) {
-        let mut s = self.state.lock().expect("cache lock");
-        s.epoch = s.epoch.wrapping_add(1);
-        s.answers.retain(|k, _| !f(k));
-    }
-
-    fn invalidate_all(&self) {
-        let mut s = self.state.lock().expect("cache lock");
-        s.epoch = s.epoch.wrapping_add(1);
-        s.answers.retain(|_, _| false);
-    }
-}
+/// The core's answers about partner keys (card B-3a). An entry ages from the moment its question
+/// was sent, an older answer never replaces a newer one, and an answer to a question sent before
+/// a revocation is not kept: so a slow answer cannot bring the key back (Kimi review of B-3a,
+/// finding 2).
+type PartnerAnswers = TtlMap<PartnerKey, Option<PartnerKeyInfo>>;
 
 impl CoreCache {
     pub fn new(inner: std::sync::Arc<dyn CoreApi>) -> Self {
@@ -507,63 +441,54 @@ impl CoreCache {
         Ok(res)
     }
 
-    /// Forgets cached deployment, live deployment, session and agent answers for an app: they
-    /// carry the app's `access`, approval and roles, the `public_role` included (card
-    /// PUBROLE-1, GW-FEED).
-    pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
-        self.deployments.retain(|k| (k.0, k.1) != (tenant, app));
-        self.live_deployments.retain(|k| *k != (tenant, app));
-        self.sessions
-            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
+    /// Forgets the answers that `changes` make wrong.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
+        self.deployments.drop_where(move |k, _| c.has_app(k.0, k.1));
+        let c = changes.clone();
+        self.live_deployments
+            .drop_where(move |k, _| c.has_app(k.0, k.1));
+        let c = changes.clone();
+        self.activate_misses
+            .drop_where(move |host, ()| c.has_host(host));
+        let c = changes.clone();
+        self.sessions.drop_where(move |(_, b), info| {
+            let session = info.as_ref().map(|i| i.session_id);
+            c.has_visitor(b.tenant_id, b.app_id, session)
+        });
+        let c = changes.clone();
         self.agents
-            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
+            .drop_where(move |(_, b), _| c.has_agent(b.tenant_id, b.app_id));
+        let c = changes.clone();
+        self.partner_keys
+            .drop_where(move |(t, a, key), _| c.has_app(*t, *a) || c.has_key(*t, *key));
     }
 
-    /// Forgets cached session answers for `(tenant, app)` (role change or session logout).
-    pub fn invalidate_app_sessions(&self, tenant: TenantId, app: NodeId) {
+    /// Forgets the answers about an app: its deployments, sessions and agents. They carry the
+    /// app's `access`, approval and roles, the `public_role` included (card PUBROLE-1).
+    pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
+        self.deployments
+            .drop_where(move |k, _| (k.0, k.1) == (tenant, app));
+        self.live_deployments
+            .drop_where(move |k, _| *k == (tenant, app));
         self.sessions
-            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
-    }
-
-    /// Forgets cached session answers for `tenant` (platform sign-out without app scope).
-    pub fn invalidate_tenant_sessions(&self, tenant: TenantId) {
-        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
-    }
-
-    /// Forgets cached session and agent answers for `tenant` (tree grants, member removal/role
-    /// change, agent disable or scope change).
-    pub fn invalidate_tenant_access(&self, tenant: TenantId) {
-        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
-        self.agents.retain(|(_, b)| b.tenant_id != tenant);
-    }
-
-    /// Forgets all cached core answers for `tenant` (public approval change, folder
-    /// trash/restore/move/purge, project publication change).
-    pub fn invalidate_tenant_apps(&self, tenant: TenantId) {
-        self.deployments.retain(|k| k.0 != tenant);
-        self.live_deployments.retain(|k| k.0 != tenant);
-        self.sessions.retain(|(_, b)| b.tenant_id != tenant);
-        self.agents.retain(|(_, b)| b.tenant_id != tenant);
-        self.partner_keys.invalidate(|(t, _, _)| *t == tenant);
-    }
-
-    /// Forgets cached partner key state for every key of `tenant`.
-    pub fn invalidate_tenant_partner_keys(&self, tenant: TenantId) {
-        self.partner_keys.invalidate(|(t, _, _)| *t == tenant);
+            .drop_where(move |(_, b), _| (b.tenant_id, b.app_id) == (tenant, app));
+        self.agents
+            .drop_where(move |(_, b), _| (b.tenant_id, b.app_id) == (tenant, app));
     }
 
     /// Forgets every cached core answer (on feed resync).
     pub fn invalidate_all(&self) {
-        self.deployments.clear();
-        self.live_deployments.clear();
-        self.activate_misses.clear();
-        self.sessions.clear();
-        self.agents.clear();
-        self.partner_keys.invalidate_all();
+        self.deployments.inner.clear();
+        self.live_deployments.inner.clear();
+        self.activate_misses.inner.clear();
+        self.sessions.inner.clear();
+        self.agents.inner.clear();
+        self.partner_keys.inner.clear();
     }
 
     pub fn invalidate_domain_miss(&self, host: &str) {
-        self.activate_misses.retain(|k| k != host);
+        self.activate_misses.inner.remove(&host.to_string());
     }
 
     pub async fn session(
@@ -620,21 +545,9 @@ impl CoreCache {
             Some(info) if !info.revoked && info.api_open => CHECK_TTL,
             _ => REFUSAL_TTL,
         };
-        self.partner_keys.put(k, v.clone(), asked, epoch, ttl);
+        self.partner_keys
+            .put_checked(k, v.clone(), asked, epoch, ttl);
         Ok(v)
-    }
-
-    /// Forgets cached partner key state for `(tenant, key_id)` (on `app.api_key_revoked`).
-    pub fn invalidate_partner_key(&self, tenant: TenantId, key_id: uuid::Uuid) {
-        self.partner_keys
-            .invalidate(|(t, _, id)| *t == tenant && *id == key_id);
-    }
-
-    /// Forgets cached partner key state for every key of `(tenant, app)` (on live manifest
-    /// changes, rollbacks, or trash).
-    pub fn invalidate_app_partner_keys(&self, tenant: TenantId, app: NodeId) {
-        self.partner_keys
-            .invalidate(|(t, a, _)| *t == tenant && *a == app);
     }
 
     /// Verifies a short-lived `app_binding` token directly with the core (uncached so
@@ -650,14 +563,14 @@ impl CoreCache {
     /// Ends a session in the core and forgets its cached answers.
     pub async fn end_session(&self, tenant: TenantId, secret: &str) -> CoreResult<()> {
         let key = credential_key(secret);
-        self.sessions.retain(|(k, _)| *k != key);
+        self.sessions.drop_where(move |(k, _), _| *k == key);
         self.inner
             .end_session(&EndSessionRequest {
                 tenant_id: tenant,
                 session: secret.to_string(),
             })
             .await?;
-        self.sessions.retain(|(k, _)| *k != key);
+        self.sessions.drop_where(move |(k, _), _| *k == key);
         Ok(())
     }
 }
@@ -700,6 +613,7 @@ mod tests {
                 allowed: self.allowed.load(Ordering::SeqCst),
                 roles: vec![],
                 admitted: self.allowed.load(Ordering::SeqCst),
+                session_id: None,
             }))
         }
         async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
@@ -776,23 +690,23 @@ mod tests {
         let asked_a = Instant::now();
         let epoch_a = a.epoch();
         let asked_b = asked_a + Duration::from_millis(10);
-        a.put(k, Some(info(true)), asked_b, a.epoch(), REFUSAL_TTL);
+        a.put_checked(k, Some(info(true)), asked_b, a.epoch(), REFUSAL_TTL);
         // A's older "active" answer arrives late: it is dropped.
-        a.put(k, Some(info(false)), asked_a, epoch_a, CHECK_TTL);
+        a.put_checked(k, Some(info(false)), asked_a, epoch_a, CHECK_TTL);
         assert!(a.get(&k).unwrap().unwrap().revoked);
 
         // An invalidation while a question is in flight: its answer is not kept.
         let k2 = (k.0, k.1, uuid::Uuid::now_v7());
         let asked = Instant::now();
         let epoch = a.epoch();
-        a.invalidate(|(_, _, id)| *id == k2.2);
-        a.put(k2, Some(info(false)), asked, epoch, CHECK_TTL);
+        a.drop_where(move |(_, _, id), _| *id == k2.2);
+        a.put_checked(k2, Some(info(false)), asked, epoch, CHECK_TTL);
         assert!(a.get(&k2).is_none());
 
         // The age counts from the question: an answer older than its TTL is never served.
         let k3 = (k.0, k.1, uuid::Uuid::now_v7());
         let old = Instant::now() - CHECK_TTL;
-        a.put(k3, Some(info(false)), old, a.epoch(), CHECK_TTL);
+        a.put_checked(k3, Some(info(false)), old, a.epoch(), CHECK_TTL);
         assert!(a.get(&k3).is_none());
     }
 
@@ -819,20 +733,20 @@ mod tests {
         let app = NodeId::new();
         let hot = (t, app, uuid::Uuid::now_v7());
         let now = Instant::now();
-        a.put(hot, Some(info(false)), now, a.epoch(), CHECK_TTL);
+        a.put_checked(hot, Some(info(false)), now, a.epoch(), CHECK_TTL);
         for _ in 0..20 {
             let cold = (t, app, uuid::Uuid::now_v7());
-            a.put(cold, Some(info(false)), now, a.epoch(), CHECK_TTL);
+            a.put_checked(cold, Some(info(false)), now, a.epoch(), CHECK_TTL);
             assert!(a.get(&hot).is_some());
         }
-        assert_eq!(a.state.lock().expect("cache lock").answers.len(), 4);
+        assert_eq!(a.inner.len(), 4);
     }
 
     /// Rule 4 (PR1-4): if an invalidation arrives while a `deployment` or `session` lookup is in
     /// flight, the stale answer must not be stored in the cache when it returns.
     #[tokio::test]
     async fn late_core_answer_from_before_invalidation_is_not_stored() {
-        use std::sync::Arc;
+        use std::sync::Mutex;
         use tokio::sync::Notify;
 
         struct GatedCore {

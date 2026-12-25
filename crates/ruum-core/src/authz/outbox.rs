@@ -1179,6 +1179,7 @@ async fn apply_rows(
         }
         pending.push(Pending::read(&row)?);
     }
+    let changed_rights = changed_rights(pending.iter().flat_map(|p| &p.updates));
     // Any later row can own what a row tried before still wants ([`settle`]). When they are not
     // found in time, no such row is sent in this pass; the rows that were never tried go on, so
     // the backlog gets shorter and the search faster.
@@ -1364,7 +1365,44 @@ async fn apply_rows(
         .execute(&mut *conn)
         .await?;
     }
+    if (out.rows > 0 || irregular)
+        && let Some(nodes) = changed_rights
+    {
+        // The gateways heard of the change when it was committed. What they asked since then got
+        // the rights of before: the checks see the change only from here on (card GW-FEED).
+        crate::gateway_invalidations::postgres::record_about(
+            &mut *conn,
+            &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(tenant),
+            &nodes,
+        )
+        .await?;
+    }
     Ok(out)
+}
+
+/// The nodes on which `updates` can change what a person may open; empty: on any node. `None`:
+/// on none, because they only put new nodes into the tree.
+fn changed_rights<'a>(
+    updates: impl Iterator<Item = &'a RelationshipUpdate>,
+) -> Option<Vec<uuid::Uuid>> {
+    let mut nodes = HashSet::new();
+    let mut any = false;
+    for update in updates {
+        if matches!(update, RelationshipUpdate::Touch(r) if r.relation == "parent") {
+            continue;
+        }
+        let object = &update.relationship().object;
+        match object.object_id.parse() {
+            Ok(id) if object.object_type == "node" => {
+                nodes.insert(id);
+            }
+            _ => any = true,
+        }
+    }
+    if any {
+        return Some(Vec::new());
+    }
+    (!nodes.is_empty()).then(|| nodes.into_iter().collect())
 }
 
 /// Marks a row applied. A row that wrote nothing gets the token that counted before it: the
@@ -1922,6 +1960,67 @@ mod tests {
         // A lookup that fails is an error, never "no token".
         pool.close().await;
         assert!(fresh.tenant_token(t).await.is_err());
+    }
+
+    /// The checks see a change of rights only when the outbox applied it. A gateway that asked
+    /// between the commit and then got the rights of before, so it hears of the change again. A
+    /// new node, a file, and a workspace without apps are no news (card GW-FEED).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_applied_change_of_rights_tells_the_gateways(pool: PgPool) {
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::gateway_invalidations::postgres::PgGatewayInvalidations;
+        use crate::gateway_invalidations::{Found, GatewayInvalidationStore};
+        use crate::ids::NodeId;
+
+        async fn news(pool: &PgPool, t: TenantId, updates: &[RelationshipUpdate]) -> Vec<String> {
+            let feed = PgGatewayInvalidations::new(pool.clone());
+            let before = feed.look(None).await.unwrap().now;
+            let mut tx = ttx(pool, t).await;
+            let id = enqueue(&mut tx, t, updates).await.unwrap();
+            tx.commit().await.unwrap();
+            apply_after_commit(pool, &MemoryAuthz::default(), t, &[id])
+                .await
+                .unwrap();
+            match feed.look(Some(&before)).await.unwrap().found {
+                Found::Items(items) => items.into_iter().map(|i| i.kind).collect(),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        let (t, u) = pg_tenant(&pool).await;
+        let app = pg_app_node(&pool, t, u).await;
+        let on_the_app = viewer(&app.to_string(), "u1");
+        assert!(
+            news(&pool, t, &[on_the_app.clone()]).await.is_empty(),
+            "no app yet"
+        );
+        let mut tx = ttx(&pool, t).await;
+        sqlx::query("insert into apps (tenant_id, node_id, slug) values ($1, $2, 'news')")
+            .bind(t)
+            .bind(app)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            news(&pool, t, &[on_the_app]).await,
+            ["tenant_access_changed"]
+        );
+        let new = Relationship {
+            object: ObjectRef::new("node", app.to_string()),
+            relation: "parent".into(),
+            subject: SubjectRef::object(ObjectRef::new("node", NodeId::new().to_string())),
+        };
+        assert!(
+            news(&pool, t, &[RelationshipUpdate::Touch(new.clone())])
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            news(&pool, t, &[RelationshipUpdate::Delete(new)]).await,
+            ["tenant_access_changed"],
+            "a node that moved away"
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]

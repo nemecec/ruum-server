@@ -50,6 +50,7 @@ fn user(sub: &str) -> Visitor {
             allowed: true,
             roles: Vec::new(),
             admitted: true,
+            session_id: None,
         },
         session: format!("secret-of-{sub}"),
     }
@@ -156,6 +157,7 @@ fn signed_in_outsiders_of_a_public_app_are_anonymous() {
             allowed: false,
             roles: Vec::new(),
             admitted: false,
+            session_id: None,
         },
         session: format!("secret-of-{sub}"),
     };
@@ -186,6 +188,7 @@ fn signed_in_outsiders_of_a_signed_in_publication_are_anonymous() {
             allowed: true,
             roles: Vec::new(),
             admitted,
+            session_id: None,
         },
         session: format!("secret-of-{sub}"),
     };

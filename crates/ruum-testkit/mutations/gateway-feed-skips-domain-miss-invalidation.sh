@@ -1,6 +1,6 @@
-# Unified domain invalidation skips clearing negative activate_domain misses (card GW-FEED, backlog T-209).
-DESCRIPTION="Gateway::invalidate_domain leaves cached activate_domain misses behind"
-FILE="crates/ruum-gateway/src/lib.rs"
-PERL='s/            self\.core\.invalidate_domain_miss\(&normalized\);/            let _ = \&normalized;/'
-TESTS="-p ruum-gateway --test invalidation_feed two_gateway_replicas_drop_cached_entries_within_one_second -- --exact"
+# A changed domain keeps the "no such domain" of the activation (backlog T-209) (card GW-FEED).
+DESCRIPTION="CoreCache::drop_changed leaves the misses of activate_domain"
+FILE="crates/ruum-gateway/src/core_api.rs"
+PERL='s/\.drop_where\(move \|host, \(\)\| c\.has_host\(host\)\)/.drop_where(move |host, ()| c.has_host(host) \&\& false)/'
+TESTS="-p ruum-gateway --lib invalidations::tests::a_new_domain_drops_the_miss_of_the_lookup_and_of_the_activation -- --exact"
 PLACEHOLDER=0
