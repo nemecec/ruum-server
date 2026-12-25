@@ -17,10 +17,11 @@ import {
   Stack,
   Text,
   TextArea,
+  UntrustedText,
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, shownName, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentName, canDecide, durationText, hasHidden, REASON_MAX, shownName, timeLeft, useNow, type AgentContext } from './helpers'
 import { ColumnChoice } from './ClassChoice'
 import { columnKey } from './classes'
 import { RequestAgent, RequestSentence } from './RequestCard'
@@ -178,7 +179,7 @@ function RequestBody(props: {
 
       {a.subject === 'statement' && (
         <>
-          <Statement label={t('database.review.statementLabel', { agent })} sql={a.statement ?? ''} />
+          <UntrustedText label={t('database.review.statementLabel', { agent })} text={a.statement ?? ''} />
           <Params a={a} />
           <Text size="sm">{t('database.review.statementEffect', { agent })}</Text>
         </>
@@ -189,7 +190,7 @@ function RequestBody(props: {
           <Text>{t('database.review.migrationBody', { n: columns.length })}</Text>
           <details>
             <summary>{t('database.review.migrationShow')}</summary>
-            <Statement label={t('database.review.migrationLabel', { name: shownName(a.migration_name ?? ''), agent })} sql={a.statement ?? ''} />
+            <UntrustedText label={t('database.review.migrationLabel', { name: shownName(a.migration_name ?? ''), agent })} text={a.statement ?? ''} />
           </details>
           <Note>{t('database.review.migrationEffect')}</Note>
           {columns.length > 0 && (
@@ -200,7 +201,6 @@ function RequestBody(props: {
                 <ColumnChoice
                   key={columnKey(c)}
                   c={c}
-                  agent={agent}
                   value={classOf(c)}
                   disabled={readOnly || props.busy}
                   onChange={(v) => setChosen((s) => ({ ...s, [columnKey(c)]: v }))}
@@ -221,14 +221,7 @@ function RequestBody(props: {
             })}
           </Text>
           {a.grant_request.reason && (
-            <Stack gap={1}>
-              <Text size="sm" tone="muted">
-                {t('database.review.reason', { agent })}
-              </Text>
-              <Text as="blockquote" italic>
-                {revealHidden(a.grant_request.reason)}
-              </Text>
-            </Stack>
+            <UntrustedText kind="quote" label={t('database.review.reason', { agent })} text={a.grant_request.reason} />
           )}
           <Text size="sm">
             {t('database.review.grantEffect', {
@@ -285,20 +278,6 @@ function RequestBody(props: {
         </Actions>
       )}
     </Stack>
-  )
-}
-
-/**
- * The agent's SQL in a read-only, scrolling text field, labelled as written by the agent. A text
- * field shows the text as it is: never HTML, never markdown. Hidden characters (direction
- * controls, zero-width characters) show as markers, so the SQL reads in the order it is stored.
- */
-function Statement({ label, sql }: { label: string; sql: string }) {
-  const shown = revealHidden(sql)
-  return (
-    <Field label={label}>
-      <TextArea readOnly mono rows={Math.min(10, Math.max(2, shown.split('\n').length))} value={shown} />
-    </Field>
   )
 }
 

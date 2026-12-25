@@ -709,7 +709,6 @@ export function PublishDialog(props: {
                   key={key}
                   c={c}
                   scope={c.database_id}
-                  agent={shownName(d.created_by.actor.display_name ?? t('actor.someone'))}
                   value={colClasses[key] ?? c.suggested_class ?? 'personal'}
                   disabled={busy}
                   onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}

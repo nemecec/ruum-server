@@ -1,4 +1,4 @@
-import { Fragment, useState, type FormEvent } from 'react'
+import { Fragment, useState, type ComponentProps, type FormEvent } from 'react'
 import { Link, Outlet, useLocation } from 'react-router'
 import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
@@ -137,19 +137,6 @@ export function MembersPage() {
   // A change to Member asks for the content role in the same step (default Can manage).
   const [toMember, setToMember] = useState<Schemas['Member'] | null>(null)
   const [removing, setRemoving] = useState<Schemas['Member'] | null>(null)
-  // Open invitations made by an admin or owner end when they are removed or demoted (AUTH-3):
-  // count them for the confirmation dialog so the admin sees how many will be cancelled.
-  const endingInvitesFor =
-    !isAdmin
-      ? null
-      : removing
-        ? removing.user_id
-        : toGuest && (toGuest.role === 'admin' || toGuest.role === 'owner')
-          ? toGuest.user_id
-          : toMember && (toMember.role === 'admin' || toMember.role === 'owner')
-            ? toMember.user_id
-            : null
-  const openInvites = useOpenInvitationsBy(tenant.id, endingInvitesFor)
 
   async function update(m: Schemas['Member'], body: { role: Schemas['MemberRole']; content_role?: Schemas['ContentRole'] }, done: string) {
     setError(undefined)
@@ -187,19 +174,17 @@ export function MembersPage() {
         <ErrorNote error={error} context={{ limit: 'members' }} />
       )}
       {toGuest && (
-        <ConfirmDialog
+        <MemberConfirmDialog
+          sender={toGuest.role === 'admin' || toGuest.role === 'owner' ? toGuest.user_id : null}
           title={t('members.toGuest.title', { name: toGuest.display_name })}
           message={
-            <Stack gap={2}>
-              <p>
-                {t('members.toGuest.message', {
-                  name: toGuest.display_name,
-                  space: tenant.name,
-                  role: memberRoleInline[toGuest.role],
-                })}
-              </p>
-              {openInvites > 0 && <p>{t('members.invitations.cancel', { n: openInvites })}</p>}
-            </Stack>
+            <p>
+              {t('members.toGuest.message', {
+                name: toGuest.display_name,
+                space: tenant.name,
+                role: memberRoleInline[toGuest.role],
+              })}
+            </p>
           }
           confirmLabel={t('members.toGuest.confirm')}
           onConfirm={() => changeRole(toGuest, 'guest')}
@@ -210,7 +195,6 @@ export function MembersPage() {
         <MakeMemberDialog
           member={toMember}
           space={tenant.name}
-          openInvitations={openInvites}
           onClose={() => setToMember(null)}
           onConfirm={(content_role) =>
             update(toMember, { role: 'member', content_role }, t('members.changed', { name: toMember.display_name, role: memberRoleInline.member }))
@@ -218,14 +202,10 @@ export function MembersPage() {
         />
       )}
       {removing && (
-        <ConfirmDialog
+        <MemberConfirmDialog
+          sender={removing.user_id}
           title={t('members.remove.title', { name: removing.display_name, space: tenant.name })}
-          message={
-            <Stack gap={2}>
-              <p>{t('members.remove.message')}</p>
-              {openInvites > 0 && <p>{t('members.invitations.cancel', { n: openInvites })}</p>}
-            </Stack>
-          }
+          message={<p>{t('members.remove.message')}</p>}
           confirmLabel={t('members.remove.label', { name: removing.display_name })}
           danger
           onClose={() => setRemoving(null)}
@@ -370,45 +350,60 @@ export function MembersPage() {
   )
 }
 
-/** Counts open invitations of `tenantId` sent by `userId` (AUTH-3 confirm dialog). */
-function useOpenInvitationsBy(tenantId: string, userId: string | null): number {
+/** Read all open invitations sent by this person before the change can be confirmed. */
+function MemberConfirmDialog({ sender, message, ...props }: Omit<ComponentProps<typeof ConfirmDialog>, 'confirmDisabled'> & { sender: string | null }) {
+  const { tenant } = useTenant()
   const res = useApi(async () => {
-    if (!userId) return 0
+    if (!sender) return 0
     let count = 0
     let cursor: string | null | undefined = undefined
     do {
       const r = await unwrap(
         client.GET('/v1/tenants/{tenant_id}/invitations', {
-          params: { path: { tenant_id: tenantId }, query: cursor ? { cursor } : {} },
+          params: { path: { tenant_id: tenant.id }, query: cursor ? { cursor } : {} },
         }),
       )
       for (const inv of r.items) {
-        const sender = inv.invited_by.on_behalf_of ?? inv.invited_by.actor.id
-        if (sender === userId) count++
+        const invitedBy = inv.invited_by.on_behalf_of ?? inv.invited_by.actor.id
+        if (invitedBy === sender) count++
       }
       cursor = r.next_cursor
     } while (cursor)
     return count
-  }, [tenantId, userId])
-  return res.data ?? 0
+  }, [tenant.id, sender])
+  return (
+    <ConfirmDialog
+      {...props}
+      confirmDisabled={Boolean(sender) && (res.loading || res.data === undefined || Boolean(res.error))}
+      message={
+        <Stack gap={2}>
+          {message}
+          {sender && (
+            <Loaded state={res}>
+              {(count) => <p>{t('members.invitations.cancel', { n: count })}</p>}
+            </Loaded>
+          )}
+        </Stack>
+      }
+    />
+  )
 }
 
 /** "Make *name* a member?": the content role in the same step (default Can manage). */
 function MakeMemberDialog(props: {
   member: Schemas['Member']
   space: string
-  openInvitations?: number
   onClose: () => void
   onConfirm: (content: Schemas['ContentRole']) => Promise<void>
 }) {
   const [content, setContent] = useState<Schemas['ContentRole']>('manage')
   return (
-    <ConfirmDialog
+    <MemberConfirmDialog
+      sender={props.member.role === 'admin' || props.member.role === 'owner' ? props.member.user_id : null}
       title={t('members.toMember.title', { name: props.member.display_name })}
       message={
         <Stack>
           <p>{t('members.toMember.message', { name: props.member.display_name, space: props.space })}</p>
-          {(props.openInvitations ?? 0) > 0 && <p>{t('members.invitations.cancel', { n: props.openInvitations! })}</p>}
           <Fieldset legend={t('members.content.label')} plain>
             {contentRoles.map((r) => (
               <Stack key={r} gap={1}>

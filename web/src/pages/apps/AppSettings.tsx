@@ -53,6 +53,7 @@ import {
   type RetiredAddress,
   type RoleGrant,
 } from './api'
+import { LogFieldsCard } from './LogFieldsCard'
 import { AppErrorNote } from './AppError'
 import { PrivacyCard, PublicPrivacy, useLogDays } from './AppPrivacy'
 
@@ -75,6 +76,7 @@ export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => 
         app={app}
         onChanged={onChanged}
       />
+      {app.my_permissions?.read_telemetry && <LogFieldsCard key={app.node.id} app={app} />}
       <RolesCard app={app} />
       <SecretsCard app={app} />
       <AddressCard app={app} domainsApproved={approval?.custom_domains} />

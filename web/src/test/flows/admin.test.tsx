@@ -38,10 +38,19 @@ describe('tenant admin', () => {
   })
 
   it('removes a member after a confirmation', async () => {
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    server.use(http.get('*/v1/tenants/:id/invitations', async () => {
+      await waiting
+      return HttpResponse.json({ items: [], next_cursor: null })
+    }))
     const { user } = renderApp(`${team}/admin/members`)
     await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
     const d = await dialog('Remove Grace Hopper from Analytical Engines?')
     expect(within(d).getByText(/Their files stay\./)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Remove Grace Hopper' })).toBeDisabled()
+    release()
+    await within(d).findByText('No open invitations from this person will be cancelled.')
     await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
     await waitFor(() => expect(screen.queryByRole('rowheader', { name: /^Grace Hopper/ })).not.toBeInTheDocument())
   })

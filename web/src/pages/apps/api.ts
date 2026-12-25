@@ -539,6 +539,15 @@ export function listTelemetryFields(appId: string, opts: { unconfirmed?: boolean
   )
 }
 
+export function confirmTelemetryFields(appId: string, fields: TelemetryFieldClass[]) {
+  return unwrap(
+    client.POST('/v1/apps/{node_id}/telemetry-fields/confirm', {
+      params: { path: { node_id: appId } },
+      body: { fields },
+    }),
+  )
+}
+
 /** Computes the telemetry pseudonym for a known value (`computeAppPseudonym`, users only, needs edit). */
 export function computeAppPseudonym(appId: string, field: string, value: string) {
   return unwrap(

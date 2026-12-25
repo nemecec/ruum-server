@@ -3625,9 +3625,9 @@
       "maxLength": 73
     },
     "database.column.suggested": {
-      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a planned column: the class the agent suggested. {agent} is the agent name.",
+      "description": "Privacy review of a column or log field. The source of the suggestion is unknown.",
       "tone": "neutral",
-      "maxLength": 174
+      "maxLength": 103
     },
     "database.column.warnNormal": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Warning when a person picks Normal for a column. Security text: exact. {column} is a column name.",
@@ -6230,7 +6230,7 @@
       "maxLength": 90
     },
     "members.invitations.cancel": {
-      "description": "Space settings, Members tab: shown in the remove or demote confirmation dialog when the person has open invitations that will be cancelled.",
+      "description": "Members tab. Count of open invitations the person sent, including zero, before removal or loss of the right to invite.",
       "tone": "calm",
       "maxLength": 110
     },
@@ -8620,9 +8620,9 @@
       "maxLength": 170
     },
     "apps.approvals.telemetryNeedsManage": {
-      "description": "App publish approval dialog: note for an approver without manage permission: the new telemetry fields wait for a person who can manage the app.",
-      "tone": "calm",
-      "maxLength": 160
+      "description": "Publish request viewed by an approver without permission to confirm fields.",
+      "tone": "neutral",
+      "maxLength": 84
     },
     "apps.approvals.telemetryTitle": {
       "description": "App publish approval dialog: heading above unconfirmed telemetry log fields.",
@@ -10093,6 +10093,56 @@
       "description": "Report page: main heading naming the app ({app}) the reporter came from.",
       "tone": "calm",
       "maxLength": 45
+    },
+    "apps.fields.title": {
+      "description": "Heading of the field list in app settings.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fields.empty": {
+      "description": "Empty list in the log fields settings.",
+      "tone": "neutral",
+      "maxLength": 51
+    },
+    "apps.fields.confirmed": {
+      "description": "Status of an app field reviewed by a person.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fields.unconfirmed": {
+      "description": "Status of an app field awaiting review.",
+      "tone": "neutral",
+      "maxLength": 41
+    },
+    "apps.fields.kind": {
+      "description": "Where the app records a field. Names can repeat across kinds.",
+      "tone": "neutral",
+      "maxLength": 111
+    },
+    "apps.fields.visibility": {
+      "description": "How readers see this field under its current class. An omitted metric label is never shown.",
+      "tone": "neutral",
+      "maxLength": 269
+    },
+    "apps.fields.confirm": {
+      "description": "Button to confirm the chosen class for the named field.",
+      "tone": "neutral",
+      "maxLength": 34
+    },
+    "apps.fields.saved": {
+      "description": "Status after the server saves a field confirmation.",
+      "tone": "neutral",
+      "maxLength": 51
+    },
+    "error.versionReclaimed": {
+      "description": "An app version was removed to recover storage space.",
+      "tone": "neutral",
+      "maxLength": 109
+    },
+    "error.versionFilesGone": {
+      "description": "The files needed to use an app version are missing.",
+      "tone": "neutral",
+      "maxLength": 101
     }
   }
 }

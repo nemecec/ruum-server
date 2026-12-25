@@ -9,7 +9,9 @@ import { http, HttpResponse } from 'msw'
 import { addMockAppApproval, appIds, appState } from '../../mocks/apps'
 import { byUser, ids } from '../../mocks/db'
 import { server } from '../../mocks/node'
-import type { TelemetryField } from '../../pages/apps/api'
+import { decideAppApproval, type TelemetryField } from '../../pages/apps/api'
+import { REVIEW_RULES } from '../../pages/apps/changes'
+import { setTenant } from '../../api/client'
 import { dialog, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -52,7 +54,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     // The class review row of design-system 4.22: legend, suggestion, and a warning when lowered.
     const col = within(d).getByRole('group', { name: 'orders.customer_email' })
     expect(within(col).getByText('text · New column')).toBeInTheDocument()
-    expect(within(col).getByText('Suggested by Claude Code: Personal.')).toBeInTheDocument()
+    expect(within(col).getByText('Suggested class: Personal.')).toBeInTheDocument()
     expect(within(col).queryByText(/Agents will see/)).not.toBeInTheDocument()
     await direct.user.click(within(col).getByRole('radio', { name: 'Normal' }))
     expect(within(col).getByText('Agents will see the real values of customer_email.')).toBeInTheDocument()
@@ -87,7 +89,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     const { user } = renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
     const row = await within(d).findByRole('group', { name: 'api_token' })
-    expect(within(row).getByText('Suggested by Claude Code: Secret. a credential')).toBeInTheDocument()
+    expect(within(row).getByText('Suggested class: Secret. a credential')).toBeInTheDocument()
     expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
     await user.click(within(row).getByRole('radio', { name: 'Personal' }))
     expect(within(row).getByText('Agents will see stand-ins for api_token instead of hiding it.')).toBeInTheDocument()
@@ -323,6 +325,26 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     const row = await within(d).findByRole('group', { name: 'password' })
     expect(within(row).getAllByRole('radio')).toHaveLength(1)
     expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
+  })
+
+  it('shows who can confirm log fields even when the stored count is zero', async () => {
+    appState(appIds.app).perms.configure = false
+    const approval = addMockAppApproval(appIds.app)
+    const seen = recordRequests()
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(await within(d).findByText('Only someone who can manage this app can confirm new log fields.')).toBeInTheDocument()
+    expect(seen.some((r) => r.path.includes('/telemetry-fields'))).toBe(false)
+  })
+
+  it('reports the rejected class in the same place as the approval API', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    setTenant(ids.team)
+    await expect(decideAppApproval(appIds.app, approval.id, {
+      decision: 'approve', review_rules: REVIEW_RULES,
+      telemetry_fields: [{ field: 'password', kind: 'log_field', class: 'normal' }],
+    })).rejects.toMatchObject({ status: 422, hint: undefined, details: { pointer: '/telemetry_fields/0/class' } })
+    expect(approval.status).toBe('pending')
   })
 
   it('reads the fields of now, not the count of the request (review 2, N1)', async () => {

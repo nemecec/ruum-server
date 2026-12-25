@@ -431,7 +431,6 @@ function ApprovalBody({
                 key={key}
                 c={c}
                 scope={c.database_id}
-                agent={agentName}
                 value={colClasses[key] ?? c.suggested_class ?? 'personal'}
                 disabled={busy}
                 onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
@@ -451,7 +450,6 @@ function ApprovalBody({
                 key={key}
                 f={f}
                 name={`tf-${key}`}
-                agent={agentName}
                 value={tfChoice(f)}
                 disabled={busy}
                 onChange={(cls) => setTfClasses((prev) => ({ ...prev, [key]: cls }))}
@@ -465,13 +463,13 @@ function ApprovalBody({
       )}
 
       {/* The number of fields is not bound to the approval: more can come in at any time. */}
-      {pending && canDecide && (
+      {pending && canDecide && canManage && (
         <Text tone="muted" size="sm">
           {t('apps.approvals.telemetryLater')}
         </Text>
       )}
 
-      {pending && canDecide && !canManage && a.changes.unconfirmed_telemetry_fields > 0 && (
+      {pending && canDecide && !canManage && (
         <Note>{t('apps.approvals.telemetryNeedsManage')}</Note>
       )}
 

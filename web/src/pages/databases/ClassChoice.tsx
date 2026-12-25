@@ -19,7 +19,6 @@ export function ClassChoice(props: {
   name: string
   detail?: string
   subject: string
-  agent: string
   suggested: DataClass | null
   reason?: string | null
   /** The classes to choose from (default: all). */
@@ -48,10 +47,12 @@ export function ClassChoice(props: {
           />
         ))}
       </Row>
-      <Text size="sm" tone="muted">
-        {suggested ? t('database.column.suggested', { agent: props.agent, cls: suggested }) : t('database.column.noSuggestion')}
-        {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
-      </Text>
+      {(suggested || !props.classes || props.classes.includes('personal')) && (
+        <Text size="sm" tone="muted">
+          {suggested ? t('database.column.suggested', { cls: suggested }) : t('database.column.noSuggestion')}
+          {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
+        </Text>
+      )}
       {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: props.subject })}</Note>}
       {value === 'personal' && suggested === 'secret' && (
         <Note tone="warning">{t('database.column.warnPersonal', { column: props.subject })}</Note>
@@ -63,7 +64,6 @@ export function ClassChoice(props: {
 /** One planned column of a migration: its name, type and change, then the class choice. */
 export function ColumnChoice(props: {
   c: PlannedColumn
-  agent: string
   value: DataClass
   disabled: boolean
   onChange: (v: DataClass) => void
@@ -77,7 +77,6 @@ export function ColumnChoice(props: {
       name={props.scope ? `class-${props.scope}-${columnKey(c)}` : `class-${columnKey(c)}`}
       detail={`${c.type ? `${shownName(c.type)} · ` : ''}${t('database.column.change', { change: c.change })}`}
       subject={sqlName(c.column)}
-      agent={props.agent}
       suggested={c.suggested_class}
       value={props.value}
       disabled={props.disabled}

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
 import { newId } from '../../mocks/handlers'
-import { listRoleGrants } from '../../pages/apps/api'
+import { confirmTelemetryFields, listRoleGrants } from '../../pages/apps/api'
 import { MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT } from '../../pages/apps/useAppData'
 import { addFormerAddress, appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
@@ -571,6 +571,63 @@ describe('apps (card UI-APPS)', () => {
     const select = await screen.findByLabelText('Role for visitors without an account')
     const options = within(select).getAllByRole('option').map((o) => o.textContent)
     expect(options).toEqual(['No role', 'member', 'approver'])
+  })
+
+  it('lists every log field and confirms the selected class on a later page', async () => {
+    const s = appState(appIds.app)
+    const example = s.telemetryFields[0]
+    s.telemetryFields = Array.from({ length: 100 }, (_, i) => ({ ...example, field: `field_${i}` }))
+    s.telemetryFields.push({ ...example, field: 'region', kind: 'metric_label', confirmed: false, suggested_class: null })
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    expect(await within(card).findByText('field_99')).toBeInTheDocument()
+    expect(within(card).queryByText('region')).toBeNull()
+    await user.click(within(card).getByRole('button', { name: 'Load more' }))
+    const choices = await within(card).findByRole('group', { name: 'region' })
+    const row = choices.closest('li')!
+    expect(within(row).getByText('Awaiting confirmation')).toBeInTheDocument()
+    expect(within(row).getByText('Ruum leaves this label out of the metrics.')).toBeInTheDocument()
+    const confirm = within(row).getByRole('button', { name: 'Confirm region' })
+    expect(confirm).toBeDisabled()
+    await user.click(within(choices).getByRole('radio', { name: 'Record (Normal)' }))
+    await user.click(confirm)
+    expect(await within(row).findByText('Confirmed')).toBeInTheDocument()
+    expect(within(row).getByText('Normal. People and agents with log access can see the value.')).toBeInTheDocument()
+    expect(seen.find((r) => r.path.endsWith('/telemetry-fields/confirm'))?.body).toEqual({
+      fields: [{ kind: 'metric_label', field: 'region', class: 'normal' }],
+    })
+  })
+
+  it('shows editors the current visibility and skips the list for people without log access', async () => {
+    const s = appState(appIds.app)
+    s.perms.configure = false
+    s.telemetryFields[0].confirmed = false
+    const first = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    expect(await within(card).findByText('Personal. People and agents see a stand-in in the logs.')).toBeInTheDocument()
+    expect(within(card).getByText('Awaiting confirmation')).toBeInTheDocument()
+    expect(within(card).queryByRole('button')).toBeNull()
+    first.unmount()
+    s.perms.read_telemetry = false
+    const seen = recordRequests()
+    renderApp(`${app}/settings`)
+    await screen.findByRole('heading', { name: 'App roles' })
+    expect(screen.queryByRole('region', { name: 'Log fields' })).toBeNull()
+    expect(seen.some((r) => r.path.includes('/telemetry-fields'))).toBe(false)
+  })
+
+  it('keeps the existing class when the server refuses confirmation', async () => {
+    const s = appState(appIds.app)
+    const field = { ...s.telemetryFields[0], field: 'password', class: 'secret' as const, confirmed: false }
+    s.telemetryFields = [field]
+    setTenant(ids.team)
+    const confirmAs = (cls: Schemas['DataClass']) =>
+      confirmTelemetryFields(appIds.app, [{ field: field.field, kind: field.kind, class: cls }])
+    await expect(confirmAs('normal')).rejects.toMatchObject({ status: 422, details: { pointer: '/fields/0/class' } })
+    s.perms.configure = false
+    await expect(confirmAs('secret')).rejects.toMatchObject({ status: 403 })
+    expect(s.telemetryFields).toEqual([{ ...field, class: 'secret', confirmed: false }])
   })
 
   it('reads every page of role grants', async () => {

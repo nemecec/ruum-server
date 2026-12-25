@@ -16,7 +16,7 @@ export type FieldChoice = DataClass | null
 const isLabel = (f: TelemetryField) => f.kind === 'metric_label'
 
 /** The classes that the server takes for `f`; worked out here for an answer of an older server. */
-function confirmable(f: TelemetryField): readonly DataClass[] {
+export function confirmable(f: TelemetryField): readonly DataClass[] {
   if (f.confirmable_classes) return f.confirmable_classes
   // Secret is a name on the deny-list or a suggestion, and such an answer does not say which: offer
   // only what works for both.
@@ -37,7 +37,6 @@ export function firstChoice(f: TelemetryField): FieldChoice {
 export function TelemetryFieldChoice(props: {
   f: TelemetryField
   name: string
-  agent: string
   value: FieldChoice
   disabled: boolean
   onChange: (v: FieldChoice) => void
@@ -51,7 +50,6 @@ export function TelemetryFieldChoice(props: {
         legend={field}
         name={props.name}
         subject={field}
-        agent={props.agent}
         suggested={f.suggested_class}
         reason={f.suggestion_reason}
         classes={ok}
@@ -87,7 +85,7 @@ export function TelemetryFieldChoice(props: {
       )}
       {f.suggested_class && (
         <Text size="sm" tone="muted">
-          {t('database.column.suggested', { agent: props.agent, cls: f.suggested_class })}
+          {t('database.column.suggested', { cls: f.suggested_class })}
           {f.suggestion_reason ? ` ${shownName(f.suggestion_reason)}` : ''}
         </Text>
       )}
