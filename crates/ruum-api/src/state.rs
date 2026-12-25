@@ -48,8 +48,7 @@ pub struct AppState {
     pub(crate) sessions_seen: Arc<SessionsSeen>,
     /// Short bounded response cache for `queryPublicDatabase` (card V-1b).
     pub(crate) public_query_cache: Arc<PublicQueryCache>,
-    /// Bounds concurrent long-poll waiters on `GET /internal/gateway/v1/invalidations` (card
-    /// GW-FEED: at most one waiting request per gateway replica is expected).
+    /// The slots of `GET /internal/gateway/v1/invalidations` (card GW-FEED).
     pub(crate) gateway_invalidation_waiters: Arc<tokio::sync::Semaphore>,
 }
 
@@ -66,7 +65,7 @@ impl AppState {
         }
     }
 
-    /// Tests: overrides the concurrent waiter limit of `GET /internal/gateway/v1/invalidations`.
+    /// Tests: another number of slots of `GET /internal/gateway/v1/invalidations`.
     pub fn with_invalidation_waiter_limit(mut self, max: usize) -> Self {
         self.gateway_invalidation_waiters = Arc::new(tokio::sync::Semaphore::new(max));
         self

@@ -66,10 +66,7 @@ impl MemoryJournal {
     }
 
     /// Records a gateway invalidation if an invalidation store is attached.
-    pub(crate) fn record_invalidation(
-        &self,
-        inv: crate::gateway_invalidations::NewInvalidation,
-    ) {
+    pub(crate) fn record_invalidation(&self, inv: crate::gateway_invalidations::NewInvalidation) {
         if let Some(store) = self.invalidations.get() {
             store.record(inv);
         }

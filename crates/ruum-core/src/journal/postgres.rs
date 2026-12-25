@@ -86,7 +86,9 @@ pub async fn append(
         entry.event,
         &entry.data,
     ) {
-        crate::gateway_invalidations::postgres::record_in(&mut *conn, &inv).await?;
+        let nodes = entry.node_id.map(|n| n.0);
+        crate::gateway_invalidations::postgres::record_about(&mut *conn, &inv, nodes.as_slice())
+            .await?;
     }
     Ok(JournalEntry {
         tenant_id: ctx.tenant,

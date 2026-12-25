@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 struct Entry<V> {
@@ -156,35 +156,84 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     }
 }
 
-struct EpochLru<K, V> {
+/// Which answers a change makes wrong.
+type Rule<K, V> = Box<dyn Fn(&K, &V) -> bool + Send>;
+
+/// The most changes that a map remembers for the questions that are on their way. The feed of
+/// changes adds at most five in a second.
+const MAX_RULES: usize = 256;
+/// How long it remembers one. No question takes longer.
+const RULE_AGE: Duration = Duration::from_secs(60);
+
+struct State<K, V> {
+    /// Counts the changes.
     epoch: u64,
+    /// The last changes: the epoch that each began, when, and what it dropped.
+    rules: VecDeque<(u64, Instant, Rule<K, V>)>,
+    /// The changes up to this epoch are forgotten.
+    forgotten: u64,
     lru: Lru<K, (Instant, V)>,
 }
 
-/// Thread-safe bounded LRU+TTL cache with an invalidation epoch (card GW-FEED, backlog PR1-4).
-///
-/// Every invalidation (`remove`, `retain`, `clear`) increments `epoch` under the map lock.
-/// Callers capture `(Instant::now(), cache.epoch())` before issuing an async lookup and store
-/// the answer with [`Self::put_checked`]: if an invalidation arrived while the lookup was in
-/// flight (or a newer lookup already stored an answer), the stale answer is dropped instead of
-/// repopulating the cache. Entry TTLs age from when the lookup started (`asked`).
-pub(crate) struct LruTtlMap<K, V> {
-    inner: Mutex<EpochLru<K, V>>,
+impl<K, V> State<K, V> {
+    fn remember(&mut self, rule: Rule<K, V>) {
+        let now = Instant::now();
+        self.epoch += 1;
+        self.rules.push_back((self.epoch, now, rule));
+        while self.rules.len() > MAX_RULES
+            || self
+                .rules
+                .front()
+                .is_some_and(|(_, at, _)| now.duration_since(*at) > RULE_AGE)
+        {
+            let (epoch, ..) = self.rules.pop_front().expect("not empty");
+            self.forgotten = epoch;
+        }
+    }
+
+    /// Whether a change after `epoch` makes this answer wrong.
+    fn is_outdated(&self, key: &K, value: &V, epoch: u64) -> bool {
+        epoch < self.forgotten
+            || self
+                .rules
+                .iter()
+                .rev()
+                .take_while(|(e, ..)| *e > epoch)
+                .any(|(_, _, rule)| rule(key, value))
+    }
 }
 
-impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
+/// Thread-safe bounded LRU+TTL cache that a change can also reach while a question is on its way
+/// (card GW-FEED, backlog PR1-4).
+///
+/// A caller takes `(Instant::now(), cache.epoch())` before it asks and stores the answer with
+/// [`Self::put_checked`]. When a change came in the meantime and concerns this answer, the answer
+/// is from before the change and is not kept. The changes of other tenants do not matter: with
+/// one counter for the whole map, a tenant that writes all the time would keep the cache of
+/// every tenant empty. The time of an entry counts from the question.
+pub(crate) struct LruTtlMap<K, V> {
+    inner: Mutex<State<K, V>>,
+}
+
+impl<K: Hash + Eq + Clone + Send + 'static, V: Clone + 'static> LruTtlMap<K, V> {
     pub(crate) fn new(max: usize) -> Self {
         Self {
-            inner: Mutex::new(EpochLru {
+            inner: Mutex::new(State {
                 epoch: 0,
+                rules: VecDeque::new(),
+                forgotten: 0,
                 lru: Lru::new(max),
             }),
         }
     }
 
-    /// Current invalidation epoch to pass to [`Self::put_checked`] when a lookup finishes.
+    fn state(&self) -> MutexGuard<'_, State<K, V>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take it before a question, for [`Self::put_checked`].
     pub(crate) fn epoch(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).epoch
+        self.state().epoch
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<V> {
@@ -192,16 +241,11 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     }
 
     pub(crate) fn get_at(&self, key: &K, now: Instant) -> Option<V> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .get(key, now)
-            .map(|(_, v)| v.clone())
+        self.state().lru.get(key, now).map(|(_, v)| v.clone())
     }
 
-    /// Stores `value` only if `epoch` matches the current invalidation epoch and no newer lookup
-    /// (`at > asked`) has already populated `key`. The entry's TTL ages from `asked`.
+    /// Keeps the answer to a question asked at `asked`, unless a change after `epoch` makes it
+    /// wrong or a later question has its answer already.
     pub(crate) fn put_checked(
         &self,
         key: K,
@@ -210,8 +254,8 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
         asked: Instant,
         epoch: u64,
     ) -> bool {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if s.epoch != epoch {
+        let mut s = self.state();
+        if s.is_outdated(&key, &value, epoch) {
             return false;
         }
         if s.lru.peek(&key).is_some_and(|(at, _)| *at > asked) {
@@ -226,35 +270,35 @@ impl<K: Hash + Eq + Clone, V: Clone> LruTtlMap<K, V> {
     }
 
     pub(crate) fn put_at(&self, key: K, value: V, ttl: Duration, now: Instant) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state();
         s.lru.put(key, (now, value), ttl, now);
     }
 
     pub(crate) fn remove(&self, key: &K) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.epoch = s.epoch.wrapping_add(1);
+        let mut s = self.state();
         s.lru.remove(key);
+        let key = key.clone();
+        s.remember(Box::new(move |k, _| *k == key));
     }
 
-    pub(crate) fn retain(&self, mut f: impl FnMut(&K, &V) -> bool) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.epoch = s.epoch.wrapping_add(1);
-        s.lru.retain(|k, (_, v)| f(k, v));
+    /// Drops the answers that `wrong` names, now and those on their way.
+    pub(crate) fn drop_where(&self, wrong: impl Fn(&K, &V) -> bool + Send + 'static) {
+        let mut s = self.state();
+        s.lru.retain(|k, (_, v)| !wrong(k, v));
+        s.remember(Box::new(wrong));
     }
 
     pub(crate) fn clear(&self) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.epoch = s.epoch.wrapping_add(1);
+        let mut s = self.state();
         s.lru.clear();
+        s.epoch += 1;
+        s.forgotten = s.epoch;
+        s.rules.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lru
-            .len()
+        self.state().lru.len()
     }
 }
 
@@ -313,8 +357,7 @@ mod tests {
         assert_eq!(cache.get_at(&"new", t2), Some(4));
     }
 
-    /// Rule 4 (PR1-4): an in-flight lookup started before an invalidation must not write its
-    /// stale answer back into the cache after the invalidation arrives.
+    /// An answer from before a change that concerns it is not kept (PR1-4).
     #[test]
     fn stale_answer_from_before_invalidation_is_not_stored() {
         let cache = LruTtlMap::new(8);
@@ -322,10 +365,19 @@ mod tests {
         let asked_old = Instant::now();
         let epoch_before = cache.epoch();
 
-        // An invalidation arrives while the old lookup is still in flight.
-        cache.retain(|_, _| true);
+        // A change arrives while the old lookup is still on its way.
+        cache.drop_where(|k, _| *k == "k");
         assert!(!cache.put_checked("k", "old", ttl, asked_old, epoch_before));
         assert_eq!(cache.get(&"k"), None);
+        // One more change does not hide the first one.
+        cache.remove(&"other");
+        assert!(!cache.put_checked("k", "old", ttl, asked_old, epoch_before));
+        // The change of the value counts too, and a cleared map keeps nothing from before.
+        cache.drop_where(|_, v| *v == "bad");
+        assert!(!cache.put_checked("j", "bad", ttl, asked_old, epoch_before));
+        assert!(cache.put_checked("j", "good", ttl, asked_old, epoch_before));
+        cache.clear();
+        assert!(!cache.put_checked("j", "good", ttl, asked_old, epoch_before));
 
         // Even without an invalidation, an older answer never overwrites a newer lookup's answer.
         let epoch_now = cache.epoch();
@@ -339,5 +391,33 @@ mod tests {
         let expired = Instant::now() - ttl;
         assert!(cache.put_checked("old", "v", ttl, expired, cache.epoch()));
         assert_eq!(cache.get(&"old"), None);
+    }
+
+    /// Card GW-FEED, point 6: a tenant that changes something all the time does not keep the
+    /// answers of others out of the cache.
+    #[test]
+    fn the_changes_of_one_tenant_do_not_drop_the_answers_of_another() {
+        let cache = LruTtlMap::new(8);
+        let ttl = Duration::from_secs(3);
+        for i in 0..1000 {
+            let (asked, epoch) = (Instant::now(), cache.epoch());
+            cache.drop_where(|(tenant, _), _| *tenant == "busy");
+            assert!(cache.put_checked(("quiet", i), "answer", ttl, asked, epoch));
+            assert!(!cache.put_checked(("busy", i), "answer", ttl, asked, epoch));
+        }
+        assert!(cache.state().rules.len() <= MAX_RULES);
+    }
+
+    /// A question that is on its way for longer than the changes are remembered is not kept.
+    #[test]
+    fn a_question_from_before_the_remembered_changes_is_not_kept() {
+        let cache = LruTtlMap::new(8);
+        let (asked, epoch) = (Instant::now(), cache.epoch());
+        for _ in 0..MAX_RULES {
+            cache.drop_where(|_: &&str, _: &i32| false);
+        }
+        assert!(cache.put_checked("k", 1, Duration::from_secs(3), asked, epoch));
+        cache.drop_where(|_, _| false);
+        assert!(!cache.put_checked("j", 1, Duration::from_secs(3), asked, epoch));
     }
 }

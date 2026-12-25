@@ -1,43 +1,37 @@
--- App gateway cache invalidation feed (card GW-FEED; backlog T-549, T-190, PR1-4, T-209, G1A-1;
--- decision 0006-1; design 12.7).
+-- The feed that tells the app gateways of a change (card GW-FEED; backlog T-549, T-190, PR1-4,
+-- T-209, G1A-1; decision 0006-1; design 12.7).
 --
--- Expand only (design 12.7, decision 42): two new tables and three new functions. The previous
--- release reads and writes none of them; a rollback ignores them.
+-- A gateway keeps answers for up to 3 seconds. A write that makes such an answer wrong adds a row
+-- here in its own transaction, and `ruum-server` passes the rows on to the gateways that wait on
+-- its internal listener (`GET /internal/gateway/v1/invalidations`). The time limits of the
+-- gateway's caches stay: a missing row or a missing feed only means that a change takes them.
 --
--- 1. `gateway_invalidations`: short-lived technical queue of cache invalidation hints written in
---    the same database transaction as each change that affects what `ruum-gateway` caches. Holds
---    only IDs, kinds and host names — never emails, secrets, tokens or event payloads. Rows older
---    than a few minutes are swept in small batches (`ruum_gateway_invalidations_sweep`).
---    Each row records `txid = pg_current_xact_id()` so readers follow committed transactions using
---    `pg_snapshot` (`pg_snapshot_xmin` / `pg_visible_in_snapshot`) and never skip a row whose
---    transaction committed out of identity `seq` order.
--- 2. `gateway_invalidation_state`: single-row watermark recording the highest `txid` deleted by the
---    sweeper so a reader whose cursor is older than swept rows receives `resync: true` without
---    silently missing deleted invalidations.
--- 3. `ruum_gateway_invalidations_head()`, `ruum_gateway_invalidations_after(...)` and
---    `ruum_gateway_invalidations_sweep(...)`: narrow `SECURITY DEFINER` functions that set
---    `ruum.system = 'on'` for their own body only and restore the caller's setting before
---    returning (also on error). `PUBLIC` has no execute privilege; `ruum_app` (the runtime role of
---    `ruum-server`) gets execute, while `ruum_gateway` never accesses these tables or functions
---    (Option A: the gateway polls `ruum-server`'s internal listener).
+-- Expand only (design 12.7, decision 42): two new tables and two new functions. The previous
+-- release neither reads nor writes them, so its changes reach the gateways after the time limits.
 --
--- No foreign key to `tenants` (as migrations 0045 and 0046): rows live only a few minutes and a
--- foreign key would contend on the tenant row. Row-level security is forced on both tables as on
--- their neighbours (`gateway_visit_entries` in 0046, `authz_schema_version` in 0072).
-
+-- `gateway_invalidations`: which answers to drop. IDs, a kind and a host name; no names of people,
+-- no addresses, no secrets. The rows of one transaction are unique, so a transaction that writes
+-- a thousand grants adds one row.
+--
+-- There is no number that readers count on: numbers of a sequence are not in the order of the
+-- commits. A reader names what it has seen by a snapshot (`pg_snapshot`): the rows that are new to
+-- it are those of the transactions that had not begun then, and of those that were still open.
+-- Both are index lookups, so a transaction that stays open for hours makes no read longer.
+--
+-- No `NOTIFY`: at the commit of a transaction that notifies, Postgres takes one lock for the
+-- whole cluster, so all these writes would commit one after the other. The servers look instead.
+--
+-- No foreign key to `tenants` (as migrations 0045 and 0046): the rows live a few minutes.
 create table gateway_invalidations (
-    seq        bigint generated always as identity primary key,
-    txid       xid8 not null default pg_current_xact_id(),
-    created_at timestamptz not null default clock_timestamp(),
-    kind       smallint not null check (kind between 1 and 32),
-    tenant_id  uuid not null,
-    app_id     uuid,
-    target_id  uuid,
-    host       text check (host is null or char_length(host) between 1 and 255)
+    txid      xid8 not null default pg_current_xact_id(),
+    tenant_id uuid not null,
+    kind      smallint not null check (kind between 1 and 32),
+    app_id    uuid,
+    target_id uuid,
+    host      text check (char_length(host) between 1 and 255),
+    constraint gateway_invalidations_once
+        unique nulls not distinct (txid, tenant_id, kind, app_id, target_id, host)
 );
-
-create index gateway_invalidations_txid_seq_idx on gateway_invalidations (txid, seq);
-create index gateway_invalidations_created_idx on gateway_invalidations (created_at, seq);
 
 alter table gateway_invalidations enable row level security;
 alter table gateway_invalidations force row level security;
@@ -45,39 +39,96 @@ create policy tenant_isolation on gateway_invalidations
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());
 
-create table gateway_invalidation_state (
-    one_row           boolean primary key default true check (one_row),
-    swept_through_xid xid8 not null,
-    swept_at          timestamptz not null default clock_timestamp()
+-- How far the rows are swept. A row can commit long after it was written, so its age says nothing
+-- about who has seen it. The sweep remembers a snapshot (`pending`) and, when that is old enough,
+-- deletes what was visible in it. One row for the platform (as `authz_schema_version`).
+create table gateway_invalidation_sweeps (
+    one_row    boolean primary key default true check (one_row),
+    pending    pg_snapshot not null,
+    pending_at timestamptz not null,
+    -- Rows visible in this snapshot may be gone: a reader that has not seen all of it starts again.
+    swept      pg_snapshot,
+    -- All rows visible in this snapshot are gone: the next sweep does not look at them again.
+    done       pg_snapshot
 );
 
-alter table gateway_invalidation_state enable row level security;
-alter table gateway_invalidation_state force row level security;
-create policy system_only on gateway_invalidation_state
+alter table gateway_invalidation_sweeps enable row level security;
+alter table gateway_invalidation_sweeps force row level security;
+create policy system_only on gateway_invalidation_sweeps
     using (ruum_is_system())
     with check (ruum_is_system());
 
--- Returns the current MVCC snapshot, the sweep watermark (if any), and the database clock.
--- Call inside a REPEATABLE READ READ ONLY transaction together with
--- `ruum_gateway_invalidations_after` so both observe the exact same snapshot.
-create function ruum_gateway_invalidations_head()
-returns table (snap text, swept_xid text, db_now timestamptz)
+-- What is new since the snapshot `p_after` (null: nothing, only the snapshot of now).
+--
+-- `how` 0: `items` are the rows. 1: there are more than `p_max`, so `items` names each tenant
+-- once. 2: there are more than `p_max` tenants or more than `p_scan` rows; `items` is empty and
+-- the reader starts again.
+--
+-- STABLE, so every query in it uses the one snapshot of the calling statement: `snap` says
+-- exactly which transactions the answer covers.
+create function ruum_gateway_invalidations_read(
+    p_after pg_snapshot,
+    p_max   integer default 512,
+    p_scan  integer default 50000
+)
+returns table (snap text, swept_snap text, how integer, items jsonb)
 language plpgsql
-volatile
+stable
 security definer
 set search_path = pg_catalog, pg_temp
 as $$
 declare
-    v_before text := current_setting('ruum.system', true);
-    v_swept  xid8;
+    v_before  text := current_setting('ruum.system', true);
+    v_rows    bigint;
+    v_tenants bigint;
 begin
+    if p_max is null or p_max not between 1 and 5000
+       or p_scan is null or p_scan not between 1 and 1000000 then
+        raise exception 'ruum_gateway_invalidations_read: bad input' using errcode = '22023';
+    end if;
     perform set_config('ruum.system', 'on', true);
-    select s.swept_through_xid into v_swept
-      from public.gateway_invalidation_state s
-     where s.one_row;
     snap := pg_current_snapshot()::text;
-    swept_xid := v_swept::text;
-    db_now := clock_timestamp();
+    select s.swept::text into swept_snap from public.gateway_invalidation_sweeps s;
+    how := 0;
+    items := '[]'::jsonb;
+    if p_after is not null then
+        select count(*),
+               coalesce(jsonb_agg(jsonb_build_object(
+                   'kind', r.kind, 'tenant_id', r.tenant_id, 'app_id', r.app_id,
+                   'target_id', r.target_id, 'host', r.host, 'tenant_slug', t.slug)), '[]'::jsonb)
+          into v_rows, items
+          from (
+              (select g.* from public.gateway_invalidations g
+                where g.txid >= pg_snapshot_xmax(p_after))
+              union all
+              (select g.* from public.gateway_invalidations g
+                where g.txid = any (array(select pg_snapshot_xip(p_after))))
+              limit p_max + 1
+          ) r
+          left join public.tenant_app_settings t on t.tenant_id = r.tenant_id;
+        if v_rows > p_max then
+            with some_rows as materialized (
+                (select g.tenant_id from public.gateway_invalidations g
+                  where g.txid >= pg_snapshot_xmax(p_after))
+                union all
+                (select g.tenant_id from public.gateway_invalidations g
+                  where g.txid = any (array(select pg_snapshot_xip(p_after))))
+                limit p_scan + 1
+            ), tenants as materialized (
+                select distinct s.tenant_id from some_rows s limit p_max + 1
+            )
+            select (select count(*) from some_rows), count(*),
+                   jsonb_agg(jsonb_build_object('tenant_id', n.tenant_id, 'tenant_slug', t.slug))
+              into v_rows, v_tenants, items
+              from tenants n
+              left join public.tenant_app_settings t on t.tenant_id = n.tenant_id;
+            how := 1;
+            if v_rows > p_scan or v_tenants > p_max then
+                how := 2;
+                items := '[]'::jsonb;
+            end if;
+        end if;
+    end if;
     perform set_config('ruum.system', coalesce(v_before, ''), true);
     return next;
 exception when others then
@@ -86,154 +137,78 @@ exception when others then
 end
 $$;
 
--- Returns up to `p_limit` (bounded to 1..=513, i.e. 512 + 1 lookahead) invalidations committed
--- since `p_after_snap`, ordered by `(txid, seq)`. When paginating mid-transaction, `p_partial_xid`
--- and `p_partial_seq` skip rows of that transaction with `seq <= p_partial_seq` while still
--- returning any earlier transaction that committed after `p_after_snap`.
-create function ruum_gateway_invalidations_after(
-    p_after_snap  text,
-    p_partial_xid text default null,
-    p_partial_seq bigint default null,
-    p_limit       integer default 512
-)
-returns table (
-    seq        bigint,
-    txid       text,
-    created_at timestamptz,
-    kind       smallint,
-    tenant_id  uuid,
-    app_id     uuid,
-    target_id  uuid,
-    host       text
-)
+-- Deletes at most `p_batch` rows that every reader of the last `p_age_ms` has seen. Returns how
+-- many. 0 also while another server sweeps.
+create function ruum_gateway_invalidations_sweep(p_age_ms integer, p_batch integer)
+returns integer
 language plpgsql
 volatile
 security definer
 set search_path = pg_catalog, pg_temp
 as $$
 declare
-    v_before      text := current_setting('ruum.system', true);
-    v_snap        pg_snapshot;
-    v_xmin        xid8;
-    v_partial_xid xid8;
-    v_limit       integer;
+    v_before text := current_setting('ruum.system', true);
+    v_state  public.gateway_invalidation_sweeps;
+    v_now    timestamptz := clock_timestamp();
+    v_gone   integer := 0;
 begin
-    if p_after_snap is null
-       or char_length(p_after_snap) not between 3 and 16384
-       or p_limit is null
-       or p_limit not between 1 and 513
-       or ((p_partial_xid is null) <> (p_partial_seq is null))
-       or (p_partial_seq is not null and p_partial_seq < 1) then
-        raise exception 'ruum_gateway_invalidations_after: bad input' using errcode = '22023';
-    end if;
-    v_snap := p_after_snap::pg_snapshot;
-    v_xmin := pg_snapshot_xmin(v_snap);
-    if p_partial_xid is not null then
-        v_partial_xid := p_partial_xid::xid8;
-    end if;
-    v_limit := least(greatest(p_limit, 1), 513);
-    perform set_config('ruum.system', 'on', true);
-    return query
-        select g.seq,
-               g.txid::text,
-               g.created_at,
-               g.kind,
-               g.tenant_id,
-               g.app_id,
-               g.target_id,
-               g.host
-          from public.gateway_invalidations g
-         where g.txid >= v_xmin
-           and not pg_visible_in_snapshot(g.txid, v_snap)
-           and (v_partial_xid is null or g.txid <> v_partial_xid or g.seq > p_partial_seq)
-         order by g.txid, g.seq
-         limit v_limit;
-    perform set_config('ruum.system', coalesce(v_before, ''), true);
-exception when others then
-    perform set_config('ruum.system', coalesce(v_before, ''), true);
-    raise;
-end
-$$;
-
--- Sweeps at most `p_batch` (bounded to 1..=5000) settled rows older than `p_cutoff` and advances
--- the sweep watermark. Returns the number of deleted rows (0 if another replica holds the sweep
--- lock or nothing is old enough).
-create function ruum_gateway_invalidations_sweep(
-    p_cutoff timestamptz,
-    p_batch  integer default 500
-)
-returns bigint
-language plpgsql
-volatile
-security definer
-set search_path = pg_catalog, pg_temp
-as $$
-declare
-    v_before   text := current_setting('ruum.system', true);
-    v_batch    integer;
-    v_deleted  bigint := 0;
-    v_max_txid xid8;
-begin
-    if p_cutoff is null or p_batch is null or p_batch not between 1 and 5000 then
+    if p_age_ms is null or p_age_ms not between 0 and 86400000
+       or p_batch is null or p_batch not between 1 and 5000 then
         raise exception 'ruum_gateway_invalidations_sweep: bad input' using errcode = '22023';
     end if;
-    -- At most one sweeper across replicas at a time (lock family 7262402, distinct from 7262401).
+    -- 7262401 is the lock family of migration 0045.
     if not pg_try_advisory_xact_lock(7262402, 1) then
         return 0;
     end if;
-    v_batch := least(greatest(p_batch, 1), 5000);
     perform set_config('ruum.system', 'on', true);
-    with victim as (
-        select g.seq
-          from public.gateway_invalidations g
-         where g.created_at < p_cutoff
-           and g.txid < pg_snapshot_xmin(pg_current_snapshot())
-         order by g.created_at, g.seq
-         limit v_batch
-    ),
-    deleted as (
-        delete from public.gateway_invalidations g
-         using victim v
-         where g.seq = v.seq
-         returning g.txid
-    )
-    select count(*), (select d.txid from deleted d order by d.txid desc limit 1)
-      into v_deleted, v_max_txid
-      from deleted;
-
-    if v_max_txid is not null then
-        insert into public.gateway_invalidation_state (one_row, swept_through_xid, swept_at)
-        values (true, v_max_txid, clock_timestamp())
-        on conflict (one_row) do update
-        set swept_through_xid = case
-                when excluded.swept_through_xid > public.gateway_invalidation_state.swept_through_xid
-                then excluded.swept_through_xid
-                else public.gateway_invalidation_state.swept_through_xid
-            end,
-            swept_at = clock_timestamp();
+    select * into v_state from public.gateway_invalidation_sweeps;
+    if not found then
+        insert into public.gateway_invalidation_sweeps (pending, pending_at)
+            values (pg_current_snapshot(), v_now);
+    elsif v_state.pending_at > v_now then
+        -- The clock went back: the age counts from now.
+        update public.gateway_invalidation_sweeps set pending_at = v_now;
+    elsif v_state.pending_at <= v_now - make_interval(secs => p_age_ms::double precision / 1000) then
+        delete from public.gateway_invalidations d
+         where d.ctid = any (array(
+            select r.ctid from (
+                (select g.ctid, g.txid from public.gateway_invalidations g
+                  where g.txid >= coalesce(pg_snapshot_xmax(v_state.done), '0'::xid8)
+                    and g.txid < pg_snapshot_xmax(v_state.pending))
+                union all
+                (select g.ctid, g.txid from public.gateway_invalidations g
+                  where g.txid = any (array(select pg_snapshot_xip(v_state.done))))
+            ) r
+            where pg_visible_in_snapshot(r.txid, v_state.pending)
+            limit p_batch));
+        get diagnostics v_gone = row_count;
+        if v_gone < p_batch then
+            update public.gateway_invalidation_sweeps
+               set swept = v_state.pending, done = v_state.pending,
+                   pending = pg_current_snapshot(), pending_at = v_now;
+        else
+            update public.gateway_invalidation_sweeps set swept = v_state.pending;
+        end if;
     end if;
-
     perform set_config('ruum.system', coalesce(v_before, ''), true);
-    return v_deleted;
+    return v_gone;
 exception when others then
     perform set_config('ruum.system', coalesce(v_before, ''), true);
     raise;
 end
 $$;
 
-revoke all on function ruum_gateway_invalidations_head() from public;
-revoke all on function ruum_gateway_invalidations_after(text, text, bigint, integer) from public;
-revoke all on function ruum_gateway_invalidations_sweep(timestamptz, integer) from public;
+revoke all on function ruum_gateway_invalidations_read(pg_snapshot, integer, integer) from public;
+revoke all on function ruum_gateway_invalidations_sweep(integer, integer) from public;
 
--- Only `ruum_app` (the serving role of `ruum-server`) gets execute; `ruum_gateway` never touches
--- these tables or functions (Option A, decision 0006-1). In the dev stack and tests the server
--- connects as the owner.
+-- Only the serving role of `ruum-server` calls them. The gateway's role `ruum_gateway` gets
+-- nothing: a gateway asks the server. A database without the role (a laptop, a test) skips the
+-- grant (as migration 0033).
 do $$
 begin
     if exists (select 1 from pg_roles where rolname = 'ruum_app') then
-        execute 'grant execute on function ruum_gateway_invalidations_head() to ruum_app';
-        execute 'grant execute on function ruum_gateway_invalidations_after(text, text, bigint, integer) to ruum_app';
-        execute 'grant execute on function ruum_gateway_invalidations_sweep(timestamptz, integer) to ruum_app';
+        execute 'grant execute on function ruum_gateway_invalidations_read(pg_snapshot, integer, integer) to ruum_app';
+        execute 'grant execute on function ruum_gateway_invalidations_sweep(integer, integer) to ruum_app';
     end if;
 end
 $$;

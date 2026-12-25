@@ -460,9 +460,13 @@ impl Pg {
         // (decision 0002-4), as in ruum-server.
         s.freshness = Arc::new(ruum_core::authz::outbox::PgFreshness::new(pool.clone()));
         s.journal = Arc::new(PgJournal::new(pool.clone()));
-        s.gateway_invalidations = Arc::new(
-            ruum_core::gateway_invalidations::postgres::PgGatewayInvalidations::new(pool.clone()),
-        );
+        s.gateway_feed = Arc::new(ruum_core::gateway_invalidations::GatewayFeed::new(
+            Arc::new(
+                ruum_core::gateway_invalidations::postgres::PgGatewayInvalidations::new(
+                    pool.clone(),
+                ),
+            ),
+        ));
         let nodes: Arc<dyn NodeStore> = Arc::new(PgNodeStore::new(pool.clone(), s.authz.clone()));
         s.nodes = nodes.clone();
         s.tags = Arc::new(PgTagStore::new(

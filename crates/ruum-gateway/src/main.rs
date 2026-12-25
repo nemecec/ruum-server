@@ -70,9 +70,7 @@ use ruum_gateway::connections::ConnectionConfig;
 use ruum_gateway::core_api::HttpCore;
 use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
-use ruum_gateway::invalidations::{
-    FollowerConfig, HttpInvalidationFeed, spawn_invalidation_follower,
-};
+use ruum_gateway::invalidations::{FollowerConfig, HttpFeed, spawn_follower};
 use ruum_gateway::partner::PgPartnerKeyLookup;
 use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::reports::{HttpReportCore, PgReportStore, ReportConfig};
@@ -222,7 +220,7 @@ async fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .with_token(gateway_token.clone());
     let invalidation_feed =
-        HttpInvalidationFeed::new(&internal, gateway_token.clone()).map_err(|e| e.to_string())?;
+        HttpFeed::new(&internal, gateway_token.clone()).map_err(|e| e.to_string())?;
     let report_origin =
         var("RUUM_GATEWAY_REPORT_ORIGIN").unwrap_or_else(|| config.platform_url.clone());
     let report_config = ReportConfig::of_platform_url(&report_origin)
@@ -268,7 +266,7 @@ async fn run() -> Result<(), String> {
     ruum_gateway::spawn_activity_reporter(gw.clone());
     ruum_gateway::reports::spawn_report_sweeper(gw.clone(), Duration::from_secs(60));
     ruum_gateway::visit_store::spawn_visit_flusher(gw.clone(), FLUSH_EVERY);
-    spawn_invalidation_follower(
+    spawn_follower(
         gw.clone(),
         Arc::new(invalidation_feed),
         FollowerConfig::default(),

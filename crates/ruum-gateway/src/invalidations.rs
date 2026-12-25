@@ -1,457 +1,441 @@
-//! Long-poll cache invalidation follower and metrics for `ruum-gateway` (card GW-FEED; backlog
-//! T-549, T-190, PR1-4, T-209, G1A-1; `panel/design-t190.md` Option A).
+//! Changes in the core reach the caches of the gateway (card GW-FEED; backlog T-549, T-190,
+//! PR1-4, T-209, G1A-1; `ruum_core::gateway_invalidations`).
 //!
-//! Each gateway replica runs one background task ([`spawn_invalidation_follower`]) that long-polls
-//! `GET /internal/gateway/v1/invalidations` on `ruum-server`'s internal listener with the
-//! gateway's bearer token (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`):
+//! One task ([`spawn_follower`]) waits at the core's internal listener
+//! (`GET /internal/gateway/v1/invalidations`, with the gateway's token) for what changed and
+//! drops the answers that a change makes wrong ([`Changes`], [`Gateway::drop_changed`]).
 //!
-//! - **Rule 1 (TTLs stay)**: `CHECK_TTL` and `HOST_TTL` remain the fail-safe ceiling. A slow,
-//!   broken or missing feed never blocks request handling and never extends a cache entry's life.
-//! - **Rule 5 (Rolling release)**: `404` / `405` from an older server causes the follower to go on
-//!   without the feed (relying on existing TTLs) and probe again rarely
-//!   ([`FollowerConfig::not_supported_retry`]). On a rollback or later upgrade, the follower
-//!   recovers automatically and clears caches once (`resync`) when reconnecting after a gap.
-//! - **Rule 6 (Security & bounds)**: sends the gateway bearer token only to the internal listener,
-//!   never logs the token, and maintains at most one waiting request per gateway replica.
-//! - **Metrics**: [`InvalidationMetrics`] tracks the age since the last successful feed answer
-//!   ([`InvalidationMetrics::last_answer_age`]) and the count of full-cache resyncs
-//!   ([`InvalidationMetrics::resyncs`]).
+//! The time limits of the caches (`CHECK_TTL`, `HOST_TTL`) stay, and no request waits for the
+//! feed. So whatever happens to it, a change takes no longer than without it: with a core that
+//! does not have it (404, an older release), is gone, slow, or answers nonsense, the gateway goes
+//! on as before and asks again later. It also never makes the caches worse: when the core cannot
+//! say what changed, the gateway drops everything, but not again within [`DROP_ALL_EVERY`],
+//! because the entries end by themselves long before.
 
 use crate::Gateway;
 use async_trait::async_trait;
-use ruum_core::gateway_invalidations::{FeedPage, GatewayInvalidationStore, MAX_WAIT_SECS};
+use ruum_core::gateway_invalidations::{
+    FeedPage, InvalidationItem, InvalidationKind, MAX_CURSOR_LEN, MAX_WAIT_SECS,
+};
 use ruum_core::identity::app_sign_in::wire::PREFIX;
 use ruum_core::runtime::SecretValue;
-use std::sync::Arc;
+use ruum_core::{NodeId, TenantId};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
-/// Errors from polling the core's internal invalidation feed.
+/// The least time between two questions, so that a workspace that writes all the time costs a
+/// few questions in a second.
+const ASK_EVERY: Duration = Duration::from_millis(200);
+/// Within this time after it dropped everything, a gateway does not do so again.
+pub const DROP_ALL_EVERY: Duration = Duration::from_secs(30);
+/// How long it waits instead: longer than any entry lives.
+const LOST_PAUSE: Duration = Duration::from_secs(5);
+/// How often it writes [`FeedMetrics`] to its log.
+const REPORT_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The longest answer. 512 items are about 200 kB.
+const MAX_ANSWER: usize = 1024 * 1024;
+
+/// What one answer of the feed says is wrong now. Each cache is searched once for all of it.
+#[derive(Debug, Default)]
+pub struct Changes {
+    /// Everything of a tenant.
+    tenants: HashSet<TenantId>,
+    /// Everything of an app.
+    apps: HashSet<(TenantId, NodeId)>,
+    /// What persons and agents may do, in all apps of a tenant.
+    access: HashSet<TenantId>,
+    /// What persons may do in an app.
+    roles: HashSet<(TenantId, NodeId)>,
+    /// Sign-ins that ended, and their apps.
+    sessions: HashSet<Uuid>,
+    session_apps: HashSet<(TenantId, NodeId)>,
+    keys: HashSet<(TenantId, Uuid)>,
+    /// Custom domains.
+    hosts: HashSet<String>,
+    /// The tenants whose "no such app" and "moved" answers are wrong, by their part of the host
+    /// name; `all_slugs` when the core did not name one.
+    slugs: HashSet<String>,
+    all_slugs: bool,
+}
+
+impl Changes {
+    pub fn of(items: &[InvalidationItem]) -> Self {
+        use InvalidationKind as Kind;
+        let mut c = Self::default();
+        for item in items {
+            let tenant = item.tenant_id;
+            let app = item.app_id.map(|a| (tenant, a));
+            match (Kind::parse(&item.kind), app, item.target_id) {
+                (Some(Kind::PartnerKeyRevoked), _, Some(key)) => {
+                    c.keys.insert((tenant, key));
+                }
+                (Some(Kind::AppChanged), Some(app), _) => {
+                    c.apps.insert(app);
+                    c.slug(item);
+                }
+                (Some(Kind::AppRolesChanged), Some(app), _) => {
+                    c.roles.insert(app);
+                }
+                (Some(Kind::AppSessionEnded), Some(app), Some(session)) => {
+                    c.sessions.insert(session);
+                    c.session_apps.insert(app);
+                }
+                (Some(Kind::DomainChanged), _, _) if item.host.is_some() => {
+                    c.hosts.extend(item.host.clone());
+                }
+                (Some(Kind::TenantAccessChanged), _, _) => {
+                    c.access.insert(tenant);
+                }
+                (Some(Kind::MovedChanged), _, _) => c.slug(item),
+                // The whole tenant; also a kind of a newer core, or an item without its ID.
+                _ => {
+                    c.tenants.insert(tenant);
+                    c.hosts.extend(item.host.clone());
+                    c.slug(item);
+                }
+            }
+        }
+        c
+    }
+
+    fn slug(&mut self, item: &InvalidationItem) {
+        match &item.tenant_slug {
+            Some(slug) => {
+                self.slugs.insert(slug.clone());
+            }
+            None => self.all_slugs = true,
+        }
+    }
+
+    pub(crate) fn has_app(&self, tenant: TenantId, app: NodeId) -> bool {
+        self.tenants.contains(&tenant) || self.apps.contains(&(tenant, app))
+    }
+
+    pub(crate) fn has_agent(&self, tenant: TenantId, app: NodeId) -> bool {
+        self.has_app(tenant, app) || self.access.contains(&tenant)
+    }
+
+    /// `session`: `None` when the core knows no such sign-in, `Some(None)` when it did not say
+    /// which one it is (an older release).
+    pub(crate) fn has_visitor(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        session: Option<Option<Uuid>>,
+    ) -> bool {
+        self.has_agent(tenant, app)
+            || self.roles.contains(&(tenant, app))
+            || match session {
+                Some(Some(id)) => self.sessions.contains(&id),
+                Some(None) => self.session_apps.contains(&(tenant, app)),
+                None => false,
+            }
+    }
+
+    pub(crate) fn has_key(&self, tenant: TenantId, key: Uuid) -> bool {
+        self.tenants.contains(&tenant) || self.keys.contains(&(tenant, key))
+    }
+
+    pub(crate) fn has_host(&self, host: &str) -> bool {
+        self.hosts.contains(host)
+    }
+
+    pub(crate) fn has_slug(&self, slug: &str) -> bool {
+        self.all_slugs || self.slugs.contains(slug)
+    }
+}
+
+/// Why the core gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedError {
-    /// `404` or `405`: an older server that does not serve the invalidation feed (Rule 5).
-    NotSupported,
-    /// `401`, `403`, or no gateway bearer credential configured on this gateway.
-    Unauthorized,
-    /// Network, timeout, `5xx`, `429`, or malformed JSON response.
-    Transient(String),
+    /// `404` or `405`: a core of an older release.
+    NotThere,
+    /// `401` or `403`, or this gateway has no token.
+    Refused,
+    /// `400`, `414` or `431`: the core does not take the cursor.
+    BadCursor,
+    Failed(String),
 }
 
 impl std::fmt::Display for FeedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSupported => write!(f, "invalidation feed not supported (404/405)"),
-            Self::Unauthorized => write!(f, "invalidation feed refused gateway credential"),
-            Self::Transient(msg) => write!(f, "invalidation feed error: {msg}"),
-        }
+        f.write_str(match self {
+            Self::NotThere => "the core has no feed of changes",
+            Self::Refused => "the core refuses the token of this gateway",
+            Self::BadCursor => "the core does not take the cursor",
+            Self::Failed(why) => why,
+        })
     }
 }
 
-/// Module border for polling the core's invalidation feed (`HttpInvalidationFeed` in production;
-/// `StoreInvalidationFeed` or fakes in tests).
+/// Where the changes come from: [`HttpFeed`], or a fake in tests.
 #[async_trait]
-pub trait InvalidationFeed: Send + Sync {
-    async fn latest(&self) -> Result<FeedPage, FeedError>;
-    async fn poll(&self, after: &str, wait: Duration) -> Result<FeedPage, FeedError>;
+pub trait Feed: Send + Sync {
+    /// What changed since `cursor`; waits up to `wait` for something. Without a cursor: one that
+    /// begins now.
+    async fn changes(&self, cursor: Option<&str>, wait: Duration) -> Result<FeedPage, FeedError>;
 }
 
-/// HTTP client for `GET /internal/gateway/v1/invalidations` on `ruum-server`'s internal listener.
-pub struct HttpInvalidationFeed {
-    base: String,
+/// The core's internal listener.
+pub struct HttpFeed {
+    url: String,
     token: Option<SecretValue>,
     client: reqwest::Client,
 }
 
-impl HttpInvalidationFeed {
-    /// Builds a client for the core's internal listener at `base` (`RUUM_GATEWAY_INTERNAL_URL`).
-    /// Never uses environment proxies and never follows redirects.
+impl HttpFeed {
+    /// `base` is `RUUM_GATEWAY_INTERNAL_URL`. No proxies and no redirects: the token goes only
+    /// there.
     pub fn new(base: &str, token: Option<SecretValue>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .map_err(|e| format!("invalidation feed client: {e}"))?;
+            .map_err(|e| format!("the client of the feed: {e}"))?;
         Ok(Self {
-            base: base.trim_end_matches('/').to_owned(),
+            url: format!("{}{PREFIX}/invalidations", base.trim_end_matches('/')),
             token,
             client,
         })
     }
+}
 
-    async fn get_page(
-        &self,
-        query: &[(&str, String)],
-        timeout: Duration,
-    ) -> Result<FeedPage, FeedError> {
-        let Some(token) = &self.token else {
-            return Err(FeedError::Unauthorized);
-        };
-        let url = format!("{}{PREFIX}/invalidations", self.base);
-        let resp = self
+#[async_trait]
+impl Feed for HttpFeed {
+    async fn changes(&self, cursor: Option<&str>, wait: Duration) -> Result<FeedPage, FeedError> {
+        let failed = |e: reqwest::Error| FeedError::Failed(e.without_url().to_string());
+        let token = self.token.as_ref().ok_or(FeedError::Refused)?;
+        let wait = wait.as_secs().min(MAX_WAIT_SECS);
+        let mut answer = self
             .client
-            .get(&url)
-            .timeout(timeout)
+            .get(&self.url)
+            .timeout(Duration::from_secs(wait + 5))
             .bearer_auth(token.expose())
-            .query(query)
+            .query(&[
+                ("after", cursor.unwrap_or("latest")),
+                ("wait", &wait.to_string()),
+            ])
             .send()
             .await
-            .map_err(|e| FeedError::Transient(e.without_url().to_string()))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-        {
-            return Err(FeedError::NotSupported);
+            .map_err(failed)?;
+        match answer.status().as_u16() {
+            200 => {}
+            404 | 405 => return Err(FeedError::NotThere),
+            401 | 403 => return Err(FeedError::Refused),
+            400 | 414 | 431 => return Err(FeedError::BadCursor),
+            status => return Err(FeedError::Failed(format!("status {status}"))),
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED
-            || status == reqwest::StatusCode::FORBIDDEN
-        {
-            return Err(FeedError::Unauthorized);
+        let mut body = Vec::new();
+        while let Some(chunk) = answer.chunk().await.map_err(failed)? {
+            if body.len() + chunk.len() > MAX_ANSWER {
+                return Err(FeedError::Failed("the answer is too long".into()));
+            }
+            body.extend_from_slice(&chunk);
         }
-        if !status.is_success() {
-            return Err(FeedError::Transient(format!("status {status}")));
+        // Not the text of the error: it can quote the answer.
+        let page: FeedPage = serde_json::from_slice(&body)
+            .map_err(|_| FeedError::Failed("the answer is not a page of changes".into()))?;
+        if page.cursor.is_empty() || page.cursor.len() > MAX_CURSOR_LEN {
+            return Err(FeedError::Failed("the answer has no good cursor".into()));
         }
-        resp.json::<FeedPage>()
-            .await
-            .map_err(|e| FeedError::Transient(e.without_url().to_string()))
+        Ok(page)
     }
 }
 
-#[async_trait]
-impl InvalidationFeed for HttpInvalidationFeed {
-    async fn latest(&self) -> Result<FeedPage, FeedError> {
-        self.get_page(
-            &[("after", "latest".to_owned())],
-            Duration::from_secs(10),
-        )
-        .await
-    }
-
-    async fn poll(&self, after: &str, wait: Duration) -> Result<FeedPage, FeedError> {
-        let wait_secs = wait.as_secs().min(MAX_WAIT_SECS);
-        let timeout = Duration::from_secs(wait_secs + 10);
-        self.get_page(
-            &[
-                ("after", after.to_owned()),
-                ("wait", wait_secs.to_string()),
-            ],
-            timeout,
-        )
-        .await
-    }
+/// How the feed does.
+#[derive(Debug, Default)]
+pub struct FeedMetrics {
+    last_answer: Mutex<Option<Instant>>,
+    resyncs: AtomicU64,
+    items: AtomicU64,
+    errors: AtomicU64,
 }
 
-/// Direct-store adapter for integration tests without an HTTP hop.
-pub struct StoreInvalidationFeed {
-    store: Arc<dyn GatewayInvalidationStore>,
-}
-
-impl StoreInvalidationFeed {
-    pub fn new(store: Arc<dyn GatewayInvalidationStore>) -> Self {
-        Self { store }
-    }
-}
-
-#[async_trait]
-impl InvalidationFeed for StoreInvalidationFeed {
-    async fn latest(&self) -> Result<FeedPage, FeedError> {
-        let cursor = self
-            .store
-            .latest_cursor()
-            .await
-            .map_err(|e| FeedError::Transient(e.to_string()))?;
-        Ok(FeedPage {
-            cursor,
-            resync: false,
-            has_more: false,
-            items: Vec::new(),
-        })
-    }
-
-    async fn poll(&self, after: &str, wait: Duration) -> Result<FeedPage, FeedError> {
-        let mut rx = self.store.subscribe();
-        let page = self
-            .store
-            .read_after(after, ruum_core::gateway_invalidations::DEFAULT_LIMIT)
-            .await
-            .map_err(|e| FeedError::Transient(e.to_string()))?;
-        if !page.items.is_empty() || page.resync || wait.is_zero() {
-            return Ok(page);
-        }
-        let _ = tokio::time::timeout(wait, rx.recv()).await;
-        self.store
-            .read_after(after, ruum_core::gateway_invalidations::DEFAULT_LIMIT)
-            .await
-            .map_err(|e| FeedError::Transient(e.to_string()))
-    }
-}
-
-/// Metrics of the gateway's invalidation feed (card GW-FEED):
-/// - age of the last successful answer from the feed ([`Self::last_answer_age`])
-/// - count of full-cache resyncs ([`Self::resyncs`])
-pub struct InvalidationMetrics {
-    started: Instant,
-    /// `0` = no answer received yet; otherwise `elapsed_ms_since_started + 1`.
-    last_answer_ms: AtomicU64,
-    pub resyncs: AtomicU64,
-    pub applied: AtomicU64,
-    pub errors: AtomicU64,
-}
-
-/// Point-in-time snapshot of [`InvalidationMetrics`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidationMetricsSnapshot {
-    /// Age since the last successful feed answer, or `None` if no answer has arrived yet.
-    pub last_answer_age: Option<Duration>,
-    /// Total number of full-cache resyncs executed by this gateway replica.
-    pub resyncs: u64,
-    /// Total number of invalidation items applied.
-    pub applied: u64,
-    /// Total number of transient feed errors.
-    pub errors: u64,
-}
-
-impl Default for InvalidationMetrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl InvalidationMetrics {
-    pub fn new() -> Self {
-        Self {
-            started: Instant::now(),
-            last_answer_ms: AtomicU64::new(0),
-            resyncs: AtomicU64::new(0),
-            applied: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-        }
-    }
-
-    pub fn record_answer(&self) {
-        self.record_answer_at(Instant::now());
-    }
-
-    pub fn record_answer_at(&self, now: Instant) {
-        let ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
-            .unwrap_or(u64::MAX - 1)
-            .saturating_add(1);
-        self.last_answer_ms.store(ms, Ordering::Relaxed);
-    }
-
-    pub fn record_resync(&self) {
-        self.resyncs.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_applied(&self, count: u64) {
-        self.applied.fetch_add(count, Ordering::Relaxed);
-    }
-
-    pub fn record_error(&self) {
-        self.errors.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Age since the last successful feed answer (`None` before the first answer).
+impl FeedMetrics {
+    /// How long ago the core gave the last answer; `None`: never. More than [`MAX_WAIT_SECS`]
+    /// and a little means that the feed does not work.
     pub fn last_answer_age(&self) -> Option<Duration> {
-        self.last_answer_age_at(Instant::now())
+        let last = *self.last_answer.lock().unwrap_or_else(|e| e.into_inner());
+        last.map(|at| at.elapsed())
     }
 
-    pub fn last_answer_age_at(&self, now: Instant) -> Option<Duration> {
-        let recorded = self.last_answer_ms.load(Ordering::Relaxed);
-        if recorded == 0 {
-            return None;
-        }
-        let now_ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
-            .unwrap_or(u64::MAX);
-        Some(Duration::from_millis(now_ms.saturating_sub(recorded - 1)))
-    }
-
-    pub fn resync_count(&self) -> u64 {
+    /// How often the gateway lost its place in the feed.
+    pub fn resyncs(&self) -> u64 {
         self.resyncs.load(Ordering::Relaxed)
     }
 
-    pub fn snapshot(&self) -> InvalidationMetricsSnapshot {
-        self.snapshot_at(Instant::now())
+    /// How many changes arrived.
+    pub fn items(&self) -> u64 {
+        self.items.load(Ordering::Relaxed)
     }
 
-    pub fn snapshot_at(&self, now: Instant) -> InvalidationMetricsSnapshot {
-        InvalidationMetricsSnapshot {
-            last_answer_age: self.last_answer_age_at(now),
-            resyncs: self.resyncs.load(Ordering::Relaxed),
-            applied: self.applied.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
-        }
+    /// How many questions got no answer.
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn report(&self) {
+        tracing::info!(
+            target: "ruum::gateway",
+            last_answer_age_ms = ?self.last_answer_age().map(|a| a.as_millis()),
+            resyncs = self.resyncs(),
+            items = self.items(),
+            errors = self.errors(),
+            "the feed of changes"
+        );
     }
 }
 
-/// Settings of the background invalidation follower.
+/// The times of a [`Follower`].
 #[derive(Clone, Copy, Debug)]
 pub struct FollowerConfig {
-    /// Long-poll wait passed to the server (capped at `MAX_WAIT_SECS` = 25 s).
+    /// How long the core may wait for a change.
     pub wait: Duration,
-    /// Initial backoff after a transient error.
-    pub backoff_min: Duration,
-    /// Maximum backoff after repeated transient errors.
-    pub backoff_max: Duration,
-    /// How long to wait before re-probing when an older server returns `404`/`405` (Rule 5).
-    pub not_supported_retry: Duration,
-    /// How long to wait before re-probing when the credential is missing or refused.
-    pub unauthorized_retry: Duration,
+    /// The pause after an error; it doubles up to `max_pause`.
+    pub min_pause: Duration,
+    pub max_pause: Duration,
+    /// The pause when the core has no feed or refuses the token.
+    pub rare_pause: Duration,
+    /// Up to this long a gateway waits before it drops everything, so that not all gateways send
+    /// their questions to the core at once.
+    pub spread: Duration,
 }
 
 impl Default for FollowerConfig {
     fn default() -> Self {
         Self {
             wait: Duration::from_secs(MAX_WAIT_SECS),
-            backoff_min: Duration::from_millis(200),
-            backoff_max: Duration::from_secs(2),
-            not_supported_retry: Duration::from_secs(60),
-            unauthorized_retry: Duration::from_secs(60),
+            min_pause: Duration::from_millis(200),
+            max_pause: Duration::from_secs(2),
+            rare_pause: Duration::from_secs(60),
+            spread: Duration::from_millis(500),
         }
     }
 }
 
-/// Result of one [`FollowerState::step`] iteration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepOutcome {
-    /// Succeeded (applied items, resynced, or timed out cleanly): loop immediately.
-    Continue,
-    /// Failed or unsupported: sleep for the returned duration before the next step.
-    Sleep(Duration),
-}
-
-/// Mutable state of one gateway replica's invalidation follower.
-pub struct FollowerState {
+/// Follows the feed for one gateway.
+pub struct Follower {
+    config: FollowerConfig,
     cursor: Option<String>,
-    had_gap: bool,
-    backoff: Duration,
-    last_warn: Option<Instant>,
+    /// It has followed before: a new start is a loss.
+    began: bool,
+    dropped_all: Option<Instant>,
+    pause: Duration,
+    warned: Option<Instant>,
 }
 
-impl FollowerState {
-    pub fn new(cfg: &FollowerConfig) -> Self {
+impl Follower {
+    pub fn new(config: FollowerConfig) -> Self {
         Self {
+            config,
             cursor: None,
-            had_gap: false,
-            backoff: cfg.backoff_min,
-            last_warn: None,
+            began: false,
+            dropped_all: None,
+            pause: config.min_pause,
+            warned: None,
         }
     }
 
-    pub fn cursor(&self) -> Option<&str> {
-        self.cursor.as_deref()
-    }
-
-    fn should_warn(&mut self) -> bool {
-        let now = Instant::now();
-        if self
-            .last_warn
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
-        {
-            self.last_warn = Some(now);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Runs one poll iteration and applies any invalidations or resync to `gw`.
-    pub async fn step(
-        &mut self,
-        gw: &Gateway,
-        feed: &dyn InvalidationFeed,
-        cfg: &FollowerConfig,
-    ) -> StepOutcome {
-        let result = match &self.cursor {
-            None => feed.latest().await,
-            Some(cur) => feed.poll(cur, cfg.wait).await,
-        };
-        match result {
+    /// Asks once and does what the answer says. Returns how long to wait before the next time.
+    pub async fn step(&mut self, gw: &Gateway, feed: &dyn Feed) -> Duration {
+        let metrics = &gw.feed_metrics;
+        let error = match feed.changes(self.cursor.as_deref(), self.config.wait).await {
             Ok(page) => {
-                gw.invalidation_metrics.record_answer();
-                self.backoff = cfg.backoff_min;
-                let was_init = self.cursor.is_none();
-                if page.resync || (was_init && self.had_gap) {
-                    gw.invalidate_all_caches();
-                    gw.invalidation_metrics.record_resync();
-                    tracing::info!(
-                        target: "ruum::gateway",
-                        resyncs = gw.invalidation_metrics.resync_count(),
-                        "gateway invalidation feed resynced; all caches cleared"
-                    );
-                } else if !page.items.is_empty() {
-                    for item in &page.items {
-                        gw.apply_invalidation(item);
-                    }
-                    gw.invalidation_metrics
-                        .record_applied(page.items.len() as u64);
-                }
-                self.had_gap = false;
+                *metrics
+                    .last_answer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                self.pause = self.config.min_pause;
+                let lost = page.resync || self.cursor.is_none();
                 self.cursor = Some(page.cursor);
-                StepOutcome::Continue
-            }
-            Err(FeedError::NotSupported) => {
-                // Rule 5: old server (404/405) or rollback — keep serving with existing TTLs and
-                // re-probe rarely.
-                self.cursor = None;
-                self.had_gap = true;
-                self.backoff = cfg.backoff_min;
-                if self.should_warn() {
-                    tracing::info!(
-                        target: "ruum::gateway",
-                        retry_secs = cfg.not_supported_retry.as_secs(),
-                        "core does not serve the invalidation feed (404); relying on cache TTLs"
-                    );
+                if lost {
+                    return self.start_again(gw).await;
                 }
-                StepOutcome::Sleep(cfg.not_supported_retry)
-            }
-            Err(FeedError::Unauthorized) => {
-                self.had_gap = true;
-                self.backoff = cfg.backoff_min;
-                if self.should_warn() {
-                    tracing::warn!(
-                        target: "ruum::gateway",
-                        retry_secs = cfg.unauthorized_retry.as_secs(),
-                        "invalidation feed credential missing or refused; relying on cache TTLs"
-                    );
+                if !page.items.is_empty() {
+                    metrics
+                        .items
+                        .fetch_add(page.items.len() as u64, Ordering::Relaxed);
+                    gw.drop_changed(Changes::of(&page.items));
                 }
-                StepOutcome::Sleep(cfg.unauthorized_retry)
+                return Duration::ZERO;
             }
-            Err(FeedError::Transient(err)) => {
-                gw.invalidation_metrics.record_error();
-                let wait = self.backoff;
-                self.backoff = (self.backoff * 2).min(cfg.backoff_max);
-                if self.should_warn() {
-                    let age_ms = gw
-                        .invalidation_metrics
-                        .last_answer_age()
-                        .map(|d| d.as_millis() as u64);
-                    tracing::warn!(
-                        target: "ruum::gateway",
-                        error = %err,
-                        feed_last_answer_age_ms = ?age_ms,
-                        feed_resyncs = gw.invalidation_metrics.resync_count(),
-                        "gateway invalidation feed poll failed; retrying with backoff"
-                    );
-                }
-                StepOutcome::Sleep(wait)
-            }
+            Err(e) => e,
+        };
+        metrics.errors.fetch_add(1, Ordering::Relaxed);
+        if self
+            .warned
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+        {
+            self.warned = Some(Instant::now());
+            tracing::warn!(
+                target: "ruum::gateway",
+                %error,
+                "no answer from the feed of changes; the time limits of the caches hold"
+            );
         }
+        match error {
+            FeedError::NotThere | FeedError::Refused => {
+                // Entries from before this pause are gone when it is over, but what changes in
+                // the meantime is not known.
+                self.cursor = None;
+                self.config.rare_pause
+            }
+            FeedError::BadCursor => {
+                self.cursor = None;
+                self.next_pause()
+            }
+            FeedError::Failed(_) => self.next_pause(),
+        }
+    }
+
+    /// The gateway does not know what changed before its cursor.
+    async fn start_again(&mut self, gw: &Gateway) -> Duration {
+        if !std::mem::replace(&mut self.began, true) {
+            gw.drop_all();
+            return Duration::ZERO;
+        }
+        gw.feed_metrics.resyncs.fetch_add(1, Ordering::Relaxed);
+        if self
+            .dropped_all
+            .is_some_and(|at| at.elapsed() < DROP_ALL_EVERY)
+        {
+            return LOST_PAUSE;
+        }
+        tokio::time::sleep(self.config.spread.mul_f64(rand::random())).await;
+        gw.drop_all();
+        self.dropped_all = Some(Instant::now());
+        tracing::info!(target: "ruum::gateway", "lost its place in the feed of changes; the caches start again");
+        Duration::ZERO
+    }
+
+    /// Between half of the pause and all of it: the gateways do not come back all at once.
+    fn next_pause(&mut self) -> Duration {
+        let pause = self.pause;
+        self.pause = (pause * 2).min(self.config.max_pause);
+        pause.mul_f64(0.5 + 0.5 * rand::random::<f64>())
     }
 }
 
-/// Spawns the single per-replica background task that follows `feed` and applies invalidations
-/// to `gw`. Never blocks request handling.
-pub fn spawn_invalidation_follower(
+/// Follows `feed` for `gw`, for ever.
+pub fn spawn_follower(
     gw: Arc<Gateway>,
-    feed: Arc<dyn InvalidationFeed>,
-    cfg: FollowerConfig,
+    feed: Arc<dyn Feed>,
+    config: FollowerConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut state = FollowerState::new(&cfg);
+        let mut follower = Follower::new(config);
+        let mut reported = Instant::now();
         loop {
-            if let StepOutcome::Sleep(delay) = state.step(&gw, feed.as_ref(), &cfg).await {
-                tokio::time::sleep(delay).await;
+            let asked = Instant::now();
+            let pause = follower.step(&gw, feed.as_ref()).await;
+            tokio::time::sleep(pause.max(ASK_EVERY.saturating_sub(asked.elapsed()))).await;
+            if reported.elapsed() >= REPORT_EVERY {
+                reported = Instant::now();
+                gw.feed_metrics.report();
             }
         }
     })
@@ -463,22 +447,19 @@ mod tests {
     use crate::Config;
     use crate::core_api::{CoreApi, CoreResult};
     use crate::domains::{MemoryCustomDomainLookup, ResolvedDomain};
-    use crate::host::{MemoryHostLookup, Resolved, parse};
+    use crate::host::{AppHost, MemoryHostLookup, Resolved, parse};
     use crate::partner::{MemoryPartnerKeyLookup, ResolvedPartnerKey};
     use crate::static_files::NoSiteFiles;
     use crate::token::UserTokenSigner;
-    use ruum_core::gateway_invalidations::{InvalidationItem, NewInvalidation};
-    use ruum_core::gateway_invalidations::memory::MemoryGatewayInvalidations;
+    use ruum_core::gateway_invalidations::NewInvalidation;
     use ruum_core::identity::app_sign_in::wire::{
         AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest,
         PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo,
         SessionRequest,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv};
-    use ruum_core::{NodeId, TenantId};
+    use ruum_core::journal::EventType;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use uuid::Uuid;
 
     #[derive(Default)]
     struct DummyCore;
@@ -507,6 +488,7 @@ mod tests {
                 allowed: true,
                 roles: vec!["editor".into()],
                 admitted: true,
+                session_id: None,
             }))
         }
         async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
@@ -537,7 +519,7 @@ mod tests {
             },
             hosts.clone(),
             Arc::new(DummyCore),
-            UserTokenSigner::from_seed("https://ruum.localhost", [1u8; 32]),
+            UserTokenSigner::from_seed("https://ruum.localhost", [1u8; 32]).unwrap(),
             Arc::new(NoSiteFiles),
         )
         .with_custom_domains(domains.clone())
@@ -545,231 +527,338 @@ mod tests {
         (gw, hosts, domains, partners)
     }
 
-    struct ScriptedFeed {
+    /// Gives its answers one after the other.
+    struct Script {
         answers: Mutex<VecDeque<Result<FeedPage, FeedError>>>,
+        cursors: Mutex<Vec<Option<String>>>,
     }
 
-    impl ScriptedFeed {
-        fn new(answers: Vec<Result<FeedPage, FeedError>>) -> Self {
-            Self {
-                answers: Mutex::new(answers.into()),
+    #[async_trait]
+    impl Feed for Script {
+        async fn changes(&self, cursor: Option<&str>, _: Duration) -> Result<FeedPage, FeedError> {
+            self.cursors.lock().unwrap().push(cursor.map(str::to_owned));
+            self.answers.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    fn page(
+        cursor: &str,
+        resync: bool,
+        items: Vec<InvalidationItem>,
+    ) -> Result<FeedPage, FeedError> {
+        Ok(FeedPage {
+            cursor: cursor.into(),
+            resync,
+            items,
+        })
+    }
+
+    fn quick() -> FollowerConfig {
+        FollowerConfig {
+            spread: Duration::ZERO,
+            ..FollowerConfig::default()
+        }
+    }
+
+    /// One tenant with an app, and what a gateway keeps about it.
+    struct Tenant {
+        id: TenantId,
+        app: NodeId,
+        key: Uuid,
+        hash: [u8; 32],
+        host: AppHost,
+        missing: AppHost,
+        domain: String,
+        binding: AppBinding,
+    }
+
+    /// What of a [`Tenant`] is in the caches.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    struct Kept {
+        host: bool,
+        miss: bool,
+        domain: bool,
+        key: bool,
+        session: bool,
+        agent: bool,
+    }
+
+    const ALL: Kept = Kept {
+        host: true,
+        miss: true,
+        domain: true,
+        key: true,
+        session: true,
+        agent: true,
+    };
+    const NOTHING: Kept = Kept {
+        host: false,
+        miss: false,
+        domain: false,
+        key: false,
+        session: false,
+        agent: false,
+    };
+
+    impl Tenant {
+        async fn new(
+            slug: &str,
+            hosts: &MemoryHostLookup,
+            domains: &MemoryCustomDomainLookup,
+            partners: &MemoryPartnerKeyLookup,
+        ) -> Self {
+            let (id, app, key) = (TenantId::new(), NodeId::new(), Uuid::now_v7());
+            let host = |app: &str| {
+                parse(
+                    &format!("{app}.{slug}.ruumapps.localhost"),
+                    "ruumapps.localhost",
+                )
+                .unwrap()
+            };
+            let t = Self {
+                id,
+                app,
+                key,
+                hash: *blake3::hash(slug.as_bytes()).as_bytes(),
+                host: host("garden"),
+                missing: host("nothing"),
+                domain: format!("{slug}.example.ee"),
+                binding: AppBinding::live(id, app),
+            };
+            hosts.set(
+                t.host.clone(),
+                Resolved {
+                    tenant_id: id,
+                    app_id: app,
+                    deployment_id: Uuid::now_v7(),
+                },
+            );
+            domains.set(
+                &t.domain,
+                ResolvedDomain {
+                    tenant_id: id,
+                    app_id: app,
+                },
+            );
+            partners.insert(
+                t.hash,
+                ResolvedPartnerKey {
+                    tenant_id: id,
+                    key_id: key,
+                },
+            );
+            t
+        }
+
+        async fn warm(&self, gw: &Gateway) {
+            gw.hosts.lookup(&self.host).await.unwrap();
+            gw.hosts.lookup(&self.missing).await.unwrap();
+            gw.domains.lookup(&self.domain).await.unwrap();
+            gw.partner_keys.lookup(self.hash).await.unwrap();
+            gw.core.session(&self.binding, "cookie").await.unwrap();
+            gw.core.agent(&self.binding, "token").await.unwrap();
+            assert_eq!(self.kept(gw), ALL);
+        }
+
+        fn kept(&self, gw: &Gateway) -> Kept {
+            Kept {
+                host: gw.hosts.get_cached(&self.host).is_some(),
+                miss: gw.hosts.get_cached(&self.missing).is_some(),
+                domain: gw.domains.get_cached(&self.domain).is_some(),
+                key: gw.partner_keys.get_cached(self.hash).is_some(),
+                session: gw.core.cached_session(&self.binding, "cookie").is_some(),
+                agent: gw.core.cached_agent(&self.binding, "token").is_some(),
             }
         }
     }
 
-    #[async_trait]
-    impl InvalidationFeed for ScriptedFeed {
-        async fn latest(&self) -> Result<FeedPage, FeedError> {
-            self.answers
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Err(FeedError::Transient("empty".into())))
-        }
-
-        async fn poll(&self, _after: &str, _wait: Duration) -> Result<FeedPage, FeedError> {
-            self.answers
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Err(FeedError::Transient("empty".into())))
-        }
-    }
-
-    /// Rule 5 (rolling release & rollback) + Metrics (last_answer_age & resyncs).
+    /// Each kind of change drops what it makes wrong, and nothing of another tenant.
     #[tokio::test]
-    async fn rolling_release_404_fallback_recovery_rollback_and_metrics() {
+    async fn a_change_drops_what_it_makes_wrong_and_nothing_else() {
         let (gw, hosts, domains, partners) = test_gateway();
-        let tenant = TenantId::new();
-        let app = NodeId::new();
-        let dep = Uuid::now_v7();
-        let key_id = Uuid::now_v7();
-        let key_hash = [5u8; 32];
-        let host = parse("garden.acme.ruumapps.localhost", "ruumapps.localhost").unwrap();
-
-        hosts.set(
-            host.clone(),
-            Resolved {
-                tenant_id: tenant,
-                app_id: app,
-                deployment_id: dep,
-            },
-        );
-        domains.set(
-            "plants.example.ee",
-            ResolvedDomain {
-                tenant_id: tenant,
-                app_id: app,
-            },
-        );
-        partners.insert(
-            key_hash,
-            ResolvedPartnerKey {
-                tenant_id: tenant,
-                key_id,
-            },
-        );
-
-        // Populate caches.
-        assert!(gw.hosts.lookup(&host).await.unwrap().is_some());
-        assert!(gw.domains.lookup("plants.example.ee").await.unwrap().is_some());
-        assert!(gw.partner_keys.lookup(key_hash).await.unwrap().is_some());
-        assert_eq!(gw.invalidation_metrics.last_answer_age(), None);
-        assert_eq!(gw.invalidation_metrics.resync_count(), 0);
-
-        let cfg = FollowerConfig {
-            wait: Duration::from_secs(1),
-            backoff_min: Duration::from_millis(10),
-            backoff_max: Duration::from_millis(50),
-            not_supported_retry: Duration::from_secs(60),
-            unauthorized_retry: Duration::from_secs(60),
-        };
-        let feed = ScriptedFeed::new(vec![
-            // 1. Old server answers 404: go on without feed, retry rarely (60 s).
-            Err(FeedError::NotSupported),
-            // 2. Server upgrades and answers `latest`: triggers resync because we had a gap!
-            Ok(FeedPage {
-                cursor: "c1".into(),
-                resync: false,
-                has_more: false,
-                items: vec![],
-            }),
-            // 3. Server sends an explicit resync: true.
-            Ok(FeedPage {
-                cursor: "c2".into(),
-                resync: true,
-                has_more: false,
-                items: vec![],
-            }),
-            // 4. Server rolls back to older release (404 again): drops cursor, retries rarely.
-            Err(FeedError::NotSupported),
-        ]);
-        let mut state = FollowerState::new(&cfg);
-
-        // Step 1: 404 -> sleeps 60 s, caches untouched (TTLs stay).
-        assert_eq!(
-            state.step(&gw, &feed, &cfg).await,
-            StepOutcome::Sleep(Duration::from_secs(60))
-        );
-        assert!(state.cursor().is_none());
-        assert!(gw.hosts.get_cached(&host).is_some());
-        assert_eq!(gw.invalidation_metrics.last_answer_age(), None);
-
-        // Step 2: Upgraded server responds -> clears all caches once & records answer + resync.
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-        assert_eq!(state.cursor(), Some("c1"));
-        assert!(gw.hosts.get_cached(&host).is_none());
-        assert!(gw.domains.get_cached("plants.example.ee").is_none());
-        assert!(gw.partner_keys.get_cached(key_hash).is_none());
-        assert!(gw.invalidation_metrics.last_answer_age().is_some());
-        assert_eq!(gw.invalidation_metrics.resync_count(), 1);
-
-        // Step 3: Explicit resync -> clears caches again & increments resync count.
-        assert!(gw.hosts.lookup(&host).await.unwrap().is_some());
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-        assert_eq!(state.cursor(), Some("c2"));
-        assert!(gw.hosts.get_cached(&host).is_none());
-        assert_eq!(gw.invalidation_metrics.resync_count(), 2);
-
-        // Step 4: Rollback to old server (404) -> drops cursor & backs off to 60 s.
-        assert_eq!(
-            state.step(&gw, &feed, &cfg).await,
-            StepOutcome::Sleep(Duration::from_secs(60))
-        );
-        assert!(state.cursor().is_none());
-    }
-
-    /// End-to-end follower against `MemoryGatewayInvalidations` applying all invalidation kinds
-    /// and unknown future kinds cleanly.
-    #[tokio::test]
-    async fn follower_applies_invalidations_from_store_and_handles_unknown_kind() {
-        let (gw, hosts, domains, partners) = test_gateway();
-        let store = Arc::new(MemoryGatewayInvalidations::new());
-        let feed = StoreInvalidationFeed::new(store.clone());
-        let cfg = FollowerConfig {
-            wait: Duration::ZERO,
-            ..FollowerConfig::default()
-        };
-        let mut state = FollowerState::new(&cfg);
-
-        // Initial `latest` cursor.
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-
-        let tenant = TenantId::new();
-        let app = NodeId::new();
-        let dep = Uuid::now_v7();
-        let key_id = Uuid::now_v7();
-        let key_hash = [9u8; 32];
-        let binding = AppBinding::live(tenant, app);
-        let host = parse("shop.acme.ruumapps.localhost", "ruumapps.localhost").unwrap();
-
-        hosts.set(
-            host.clone(),
-            Resolved {
-                tenant_id: tenant,
-                app_id: app,
-                deployment_id: dep,
-            },
-        );
-        domains.set(
-            "shop.example.ee",
-            ResolvedDomain {
-                tenant_id: tenant,
-                app_id: app,
-            },
-        );
-        partners.insert(
-            key_hash,
-            ResolvedPartnerKey {
-                tenant_id: tenant,
-                key_id,
-            },
-        );
-
-        gw.hosts.lookup(&host).await.unwrap();
-        gw.domains.lookup("shop.example.ee").await.unwrap();
-        gw.partner_keys.lookup(key_hash).await.unwrap();
-        gw.core.session(&binding, "sess-1").await.unwrap();
-        assert!(gw.core.cached_session(&binding, "sess-1").is_some());
-
-        // 1. Partner key revoked drops partner key only.
-        store.record(NewInvalidation::partner_key_revoked(
-            tenant,
-            Some(app),
-            key_id,
-        ));
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-        assert!(gw.partner_keys.get_cached(key_hash).is_none());
-        assert!(gw.core.cached_session(&binding, "sess-1").is_some());
-
-        // 2. App role change drops app session only.
-        store.record(NewInvalidation::app_roles_changed(tenant, app));
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-        assert!(gw.core.cached_session(&binding, "sess-1").is_none());
-        assert!(gw.hosts.get_cached(&host).is_some());
-
-        // 3. Domain changed drops custom domain + activate miss.
-        gw.core.activate_domain("shop.example.ee").await.unwrap();
-        assert!(gw.core.is_activate_miss_cached("shop.example.ee"));
-        store.record(NewInvalidation::domain_changed(
-            tenant,
-            Some(app),
-            Some("shop.example.ee"),
-        ));
-        assert_eq!(state.step(&gw, &feed, &cfg).await, StepOutcome::Continue);
-        assert!(gw.domains.get_cached("shop.example.ee").is_none());
-        assert!(!gw.core.is_activate_miss_cached("shop.example.ee"));
-
-        // 4. Unknown future kind from a newer server conservatively clears the tenant's caches.
+        let a = Tenant::new("acme", &hosts, &domains, &partners).await;
+        let b = Tenant::new("beta", &hosts, &domains, &partners).await;
         let unknown = InvalidationItem {
-            seq: 99,
-            kind: "future_kind_v2".into(),
-            tenant_id: tenant,
-            app_id: None,
-            target_id: None,
-            host: None,
+            kind: "kind_31".into(),
+            ..NewInvalidation::tenant_apps_changed(a.id).item(None)
         };
-        gw.apply_invalidation(&unknown);
-        assert!(gw.hosts.get_cached(&host).is_none());
+        let no_app = Kept {
+            host: false,
+            miss: false,
+            domain: false,
+            session: false,
+            agent: false,
+            ..ALL
+        };
+        let no_visitor = Kept {
+            session: false,
+            ..ALL
+        };
+        let cases = [
+            (
+                NewInvalidation::partner_key_revoked(a.id, Some(a.app), a.key),
+                Kept { key: false, ..ALL },
+            ),
+            (NewInvalidation::app_changed(a.id, a.app), no_app),
+            (NewInvalidation::app_roles_changed(a.id, a.app), no_visitor),
+            (
+                NewInvalidation::domain_changed(a.id, Some(a.app), Some("ACME.example.ee.")),
+                Kept {
+                    domain: false,
+                    ..ALL
+                },
+            ),
+            (
+                NewInvalidation::tenant_access_changed(a.id),
+                Kept {
+                    agent: false,
+                    ..no_visitor
+                },
+            ),
+            (NewInvalidation::tenant_apps_changed(a.id), NOTHING),
+            // The core of these tests does not name the session, as one of an older release.
+            (
+                NewInvalidation::app_session_ended(a.id, a.app, Uuid::now_v7()),
+                no_visitor,
+            ),
+            (
+                NewInvalidation::moved_changed(a.id),
+                Kept { miss: false, ..ALL },
+            ),
+        ]
+        .map(|(change, kept)| (change.item(Some("acme".into())), kept))
+        .into_iter()
+        .chain([(
+            InvalidationItem {
+                tenant_slug: Some("acme".into()),
+                ..unknown
+            },
+            NOTHING,
+        )]);
+        for (item, kept) in cases {
+            a.warm(&gw).await;
+            b.warm(&gw).await;
+            gw.drop_changed(Changes::of(std::slice::from_ref(&item)));
+            assert_eq!(a.kept(&gw), kept, "{}", item.kind);
+            assert_eq!(b.kept(&gw), ALL, "{}: the other tenant", item.kind);
+        }
+    }
+
+    /// A sign-in that ended is dropped by its ID; other visitors of the app stay.
+    #[test]
+    fn a_session_that_ended_drops_only_itself() {
+        let (t, app, session) = (TenantId::new(), NodeId::new(), Uuid::now_v7());
+        let c = Changes::of(&[NewInvalidation::app_session_ended(t, app, session).item(None)]);
+        assert!(c.has_visitor(t, app, Some(Some(session))));
+        assert!(!c.has_visitor(t, app, Some(Some(Uuid::now_v7()))));
+        assert!(c.has_visitor(t, app, Some(None)));
+        assert!(!c.has_visitor(t, app, None));
+        assert!(!c.has_visitor(t, NodeId::new(), Some(None)));
+    }
+
+    /// The journal events of W-5 and B-3a: a domain that is added drops both answers about its
+    /// host (backlog T-209).
+    #[tokio::test]
+    async fn a_new_domain_drops_the_miss_of_the_lookup_and_of_the_activation() {
+        let (gw, _, domains, _) = test_gateway();
+        let (t, app) = (TenantId::new(), NodeId::new());
+        assert_eq!(gw.domains.lookup("new.example.ee").await.unwrap(), None);
+        gw.core.activate_domain("new.example.ee").await.unwrap();
+        assert!(gw.core.is_activate_miss_cached("new.example.ee"));
+        let r = ResolvedDomain {
+            tenant_id: t,
+            app_id: app,
+        };
+        domains.set("new.example.ee", r);
+        let data = serde_json::json!({ "domain_id": Uuid::now_v7(), "host": "new.example.ee" });
+        gw.on_journal_event(t, app, EventType::AppDomainAdded, &data);
+        assert!(!gw.core.is_activate_miss_cached("new.example.ee"));
+        assert_eq!(gw.domains.lookup("new.example.ee").await.unwrap(), Some(r));
+        domains.remove("new.example.ee");
+        gw.on_journal_event(t, app, EventType::AppDomainRemoved, &data);
+        assert_eq!(gw.domains.lookup("new.example.ee").await.unwrap(), None);
+    }
+
+    /// A core without the feed, an upgrade, a loss, a rollback, errors: the gateway keeps its
+    /// entries while it hears nothing, and starts again when it does.
+    #[tokio::test]
+    async fn the_gateway_goes_on_without_the_feed_and_finds_back_to_it() {
+        let (gw, hosts, domains, partners) = test_gateway();
+        let a = Tenant::new("acme", &hosts, &domains, &partners).await;
+        let feed = Script {
+            answers: Mutex::new(
+                vec![
+                    Err(FeedError::NotThere),
+                    page("c1", false, vec![]),
+                    Err(FeedError::Failed("status 500".into())),
+                    Err(FeedError::Failed("status 500".into())),
+                    page("c2", false, vec![]),
+                    page("c3", true, vec![]),
+                    page("c4", true, vec![]),
+                    Err(FeedError::BadCursor),
+                    page("c5", false, vec![]),
+                    Err(FeedError::Refused),
+                    Err(FeedError::NotThere),
+                ]
+                .into(),
+            ),
+            cursors: Mutex::default(),
+        };
+        let mut f = Follower::new(quick());
+        let rare = quick().rare_pause;
+
+        a.warm(&gw).await;
+        // An older core: nothing is dropped, and the next question is a minute away.
+        assert_eq!(f.step(&gw, &feed).await, rare);
+        assert_eq!(a.kept(&gw), ALL);
+        assert_eq!(gw.feed_metrics.last_answer_age(), None);
+        // The first answer: what came before it is not known.
+        assert_eq!(f.step(&gw, &feed).await, Duration::ZERO);
+        assert_eq!(a.kept(&gw), NOTHING);
+        assert!(gw.feed_metrics.last_answer_age().unwrap() < Duration::from_secs(5));
+        assert_eq!(gw.feed_metrics.resyncs(), 0);
+        a.warm(&gw).await;
+        // Errors: the entries and the cursor stay, the pause grows.
+        let (first, second) = (f.step(&gw, &feed).await, f.step(&gw, &feed).await);
+        assert!(first >= Duration::from_millis(100) && first <= Duration::from_millis(200));
+        assert!(second >= Duration::from_millis(200) && second <= Duration::from_millis(400));
+        assert_eq!(f.step(&gw, &feed).await, Duration::ZERO);
+        assert_eq!(a.kept(&gw), ALL);
+        // The core cannot say what changed.
+        assert_eq!(f.step(&gw, &feed).await, Duration::ZERO);
+        assert_eq!(a.kept(&gw), NOTHING);
+        assert_eq!(gw.feed_metrics.resyncs(), 1);
+        // It says so again and again: the caches still work, as without a feed.
+        a.warm(&gw).await;
+        assert_eq!(f.step(&gw, &feed).await, LOST_PAUSE);
+        assert_eq!(a.kept(&gw), ALL);
+        assert_eq!(gw.feed_metrics.resyncs(), 2);
+        // A cursor that the core does not take is not sent again.
+        assert!(f.step(&gw, &feed).await <= quick().max_pause);
+        assert_eq!(f.step(&gw, &feed).await, LOST_PAUSE);
+        // The token is refused, then a rollback of the core.
+        assert_eq!(f.step(&gw, &feed).await, rare);
+        assert_eq!(f.step(&gw, &feed).await, rare);
+        assert_eq!(a.kept(&gw), ALL);
+        assert_eq!(gw.feed_metrics.errors(), 6);
+        let cursors = feed.cursors.lock().unwrap();
+        let sent: Vec<_> = cursors.iter().map(|c| c.as_deref()).collect();
+        assert_eq!(
+            sent,
+            [
+                None,
+                None,
+                Some("c1"),
+                Some("c1"),
+                Some("c1"),
+                Some("c2"),
+                Some("c3"),
+                Some("c4"),
+                None,
+                Some("c5"),
+                None
+            ]
+        );
+        const { assert!(LOST_PAUSE.as_secs() > crate::core_api::CHECK_TTL.as_secs()) };
     }
 }

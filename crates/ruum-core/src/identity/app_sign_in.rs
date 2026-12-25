@@ -393,6 +393,10 @@ pub mod wire {
         /// it, so it is `false` then (the safe side: no named visitors).
         #[serde(default)]
         pub admitted: bool,
+        /// The ID of the sign-in to the app, by which the feed of changes names it when it ends
+        /// (card GW-FEED). It opens nothing. An older core does not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<uuid::Uuid>,
     }
 
     /// `POST /session/end`: logout on the app origin.

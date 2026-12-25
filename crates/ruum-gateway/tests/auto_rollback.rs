@@ -110,6 +110,7 @@ impl CoreApi for SessionCore {
             allowed,
             roles: Vec::new(),
             admitted,
+            session_id: None,
         }))
     }
     async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()> {

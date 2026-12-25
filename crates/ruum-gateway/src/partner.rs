@@ -6,15 +6,14 @@
 //!   through `ruum_partner_key_lookup` (migration 0034, `SECURITY DEFINER`, executable only by
 //!   `ruum_gateway`).
 //! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
-//!   1 s for misses). [`crate::Gateway::invalidate_partner_key`] drops an entry at once, but in
-//!   production nothing calls it yet: the gateway has no journal feed, so a revoked key stops
-//!   within `CHECK_TTL` plus one request (the immediate path is a test hook until a gateway
-//!   journal subscription is built).
+//!   1 s for misses). The revocation of a key drops its answer sooner
+//!   ([`PartnerKeyCache::drop_changed`], [`crate::invalidations`]).
 //! - [`PartnerRateLimiter`] enforces each key's `rate_limit_per_minute` (fixed 1-minute window
 //!   per key ID).
 
 use crate::cache::LruTtlMap;
 use crate::core_api::{CACHE_MAX, CHECK_TTL, REFUSAL_TTL};
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::TenantId;
 use std::collections::HashMap;
@@ -160,21 +159,28 @@ impl PartnerKeyCache {
         } else {
             REFUSAL_TTL
         };
-        self.entries
-            .put_checked(key_hash, value, ttl.min(Duration::from_secs(5)), asked, epoch);
+        self.entries.put_checked(
+            key_hash,
+            value,
+            ttl.min(Duration::from_secs(5)),
+            asked,
+            epoch,
+        );
         Ok(value)
     }
 
     /// Forgets cached entries for `(tenant_id, key_id)` (on `app.api_key_revoked`).
     pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
-        self.entries
-            .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id));
+        self.entries.drop_where(move |_, v| {
+            v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
+        });
     }
 
-    /// Forgets cached entries for every key of `tenant_id`.
-    pub fn invalidate_tenant(&self, tenant_id: TenantId) {
+    /// Forgets the answers that `changes` make wrong.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
         self.entries
-            .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id));
+            .drop_where(move |_, v| v.is_some_and(|v| c.has_key(v.tenant_id, v.key_id)));
     }
 
     pub fn invalidate_all(&self) {

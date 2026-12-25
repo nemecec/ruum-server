@@ -296,18 +296,14 @@ pub mod gateway {
         std::time::Duration::from_secs(ACTIVITY_TIMEOUT_SECS - 10);
     /// How far a slot start may lie in the future of the core's clock (clock skew).
     const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
-    /// Maximum concurrent long-poll waiters on `GET /internal/gateway/v1/invalidations` per
-    /// server process (card GW-FEED: at most one waiting request per gateway replica is expected).
+    /// How many requests for changes ([`invalidations`]) one server process answers at a time. A
+    /// gateway sends one, so this is far more than there are gateways.
     pub const MAX_INVALIDATION_WAITERS: usize = 32;
-    /// Fallback re-check interval while waiting on `GET /internal/gateway/v1/invalidations` in
-    /// case a Postgres `NOTIFY` is missed.
-    const INVALIDATION_FALLBACK_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 
     #[derive(serde::Deserialize)]
     struct InvalidationsQuery {
         after: Option<String>,
         wait: Option<u64>,
-        limit: Option<u32>,
     }
 
     /// The routes under [`PREFIX`].
@@ -788,6 +784,7 @@ pub mod gateway {
             allowed,
             roles,
             admitted,
+            session_id: Some(session.id),
         }))
     }
 
@@ -1494,81 +1491,41 @@ pub mod gateway {
         }
     }
 
-    /// `GET /internal/gateway/v1/invalidations` (card GW-FEED, backlog T-190): narrow long-poll
-    /// feed of gateway cache invalidations (only IDs, kinds and host names; never customer data).
-    /// Authenticated with the gateway's bearer token (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`); never
-    /// logs the token. Holds zero DB connections while waiting and bounds concurrent waiters to
-    /// [`MAX_INVALIDATION_WAITERS`].
+    /// `GET /internal/gateway/v1/invalidations?after=<cursor>&wait=<seconds>` (card GW-FEED,
+    /// backlog T-190): what the gateway must drop from its caches, only IDs, kinds and host names
+    /// ([`ruum_core::gateway_invalidations`]). `after=latest` gives a cursor that begins now.
+    /// Waits up to `wait` seconds for a change, without a database connection of its own.
     async fn invalidations(
         State(s): State<AppState>,
         headers: HeaderMap,
         Query(q): Query<InvalidationsQuery>,
     ) -> Response {
+        use ruum_core::gateway_invalidations::MAX_WAIT_SECS;
         if !report_caller(&s, &headers) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
-        use ruum_core::gateway_invalidations::{
-            DEFAULT_LIMIT, FeedPage, MAX_LIMIT, MAX_WAIT_SECS,
+        let Ok(_slot) = s.gateway_invalidation_waiters.try_acquire() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+            )
+                .into_response();
         };
-        let store = &s.services.gateway_invalidations;
-        let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let wait_secs = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
-        let after = q.after.as_deref().map(str::trim).filter(|v| !v.is_empty());
-        let Some(after) = after.filter(|v| *v != "latest") else {
-            return match store.latest_cursor().await {
-                Ok(cursor) => Json(FeedPage {
-                    cursor,
-                    resync: false,
-                    has_more: false,
-                    items: Vec::new(),
-                })
-                .into_response(),
-                Err(e) => failed("invalidations latest", e),
-            };
+        let feed = &s.services.gateway_feed;
+        let page = match q.after.as_deref() {
+            None | Some("latest") => feed.latest().await,
+            Some(cursor) => {
+                let wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
+                feed.wait_after(cursor, std::time::Duration::from_secs(wait))
+                    .await
+            }
         };
-
-        // Subscribe before reading so a commit between the read and the wait wakes us at once.
-        let mut rx = store.subscribe();
-        let mut last_page = match store.read_after(after, limit).await {
-            Ok(page) if !page.items.is_empty() || page.resync || wait_secs == 0 => {
-                return Json(page).into_response();
+        match page {
+            Ok(page) => Json(page).into_response(),
+            Err(ruum_core::Error::Api(e)) if e.code == ruum_core::ErrorCode::BadRequest => {
+                StatusCode::BAD_REQUEST.into_response()
             }
-            Ok(page) => page,
-            Err(ruum_core::Error::Api(a)) if a.code == ruum_core::ErrorCode::BadRequest => {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            Err(e) => return failed("invalidations", e),
-        };
-
-        // Bound concurrent long-poll waiters per server process.
-        let Ok(_slot) = s.gateway_invalidation_waiters.clone().try_acquire_owned() else {
-            return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response();
-        };
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Json(last_page).into_response();
-            }
-            let step = (deadline - now).min(INVALIDATION_FALLBACK_TICK);
-            tokio::select! {
-                recv = rx.recv() => {
-                    if matches!(recv, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                        tokio::time::sleep(step).await;
-                    }
-                }
-                _ = tokio::time::sleep(step) => {}
-            }
-            match store.read_after(after, limit).await {
-                Ok(next) if !next.items.is_empty() || next.resync => {
-                    return Json(next).into_response();
-                }
-                Ok(next) => {
-                    last_page = next;
-                }
-                Err(e) => return failed("invalidations", e),
-            }
+            Err(e) => failed("invalidations", e),
         }
     }
 
@@ -3292,14 +3249,10 @@ mod tests {
 
         const TOKEN: &str = "gw-feed-test-token-0123456789abcdef";
         let (services, handles) = ruum_core::Services::in_memory_with_handles();
-        let state = AppState::new(services, crate::ApiConfig::default())
-            .with_invalidation_waiter_limit(1);
+        let state =
+            AppState::new(services, crate::ApiConfig::default()).with_invalidation_waiter_limit(1);
 
-        async fn get_inv(
-            app: Router,
-            uri: String,
-            auth: Option<&str>,
-        ) -> axum::response::Response {
+        async fn get_inv(app: Router, uri: String, auth: Option<&str>) -> axum::response::Response {
             let mut b = Request::builder().method("GET").uri(uri);
             if let Some(a) = auth {
                 b = b.header("authorization", a);
@@ -3385,7 +3338,7 @@ mod tests {
         assert_eq!(
             get_inv(
                 internal.clone(),
-                format!("{PREFIX}/invalidations?after=not-valid-base64!!!"),
+                format!("{PREFIX}/invalidations?after=not-a-cursor"),
                 Some(&good)
             )
             .await
@@ -3399,15 +3352,18 @@ mod tests {
         let first_app = internal.clone();
         let first_uri = uri.clone();
         let first_auth = good.clone();
-        let first = tokio::spawn(async move {
-            get_inv(first_app, first_uri, Some(&first_auth)).await
-        });
-        // Give the first request a moment to enter the waiter slot.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first =
+            tokio::spawn(async move { get_inv(first_app, first_uri, Some(&first_auth)).await });
+        while state.gateway_invalidation_waiters.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let second = get_inv(internal.clone(), uri, Some(&good)).await;
         assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            second.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+            second
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
             "1"
         );
 
@@ -3431,10 +3387,13 @@ mod tests {
             .unwrap();
         let raw_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let item_obj = raw_json["items"][0].as_object().unwrap();
-        // Rule 6: only IDs, kind, seq, and host names — never emails, secrets or payloads.
+        // Rule 6: only IDs, kind and host names — never emails, secrets or payloads.
         for key in item_obj.keys() {
             assert!(
-                matches!(key.as_str(), "seq" | "kind" | "tenant_id" | "app_id" | "target_id" | "host"),
+                matches!(
+                    key.as_str(),
+                    "kind" | "tenant_id" | "app_id" | "target_id" | "host"
+                ),
                 "unexpected field in invalidation wire item: {key}"
             );
         }
