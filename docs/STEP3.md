@@ -3953,6 +3953,19 @@ Choices of run 48 (APPROVER, SIGN-IN, PEOPLE, IMAGE-LIFE, A2W, REVIEW-46; provis
 Milestones after run 48: unchanged from run 47. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
 not built.
 
+Choices of run 49 (TELE-KEEP, T-508, DBCOPY, DB-CLASSES, INV-ROLE; provisional, `docs/digests/2027-01-02-run49.md`):
+
+- **Migrations 0094** (DBCOPY: the table of the jobs of databases and a trigger) and **0095 and 0096** (INV-ROLE: a nullable column, and its values from the audit). The release before (run 48) works with all of
+  them. The statement of 0096 runs once more by hand after the rollout.
+- **TELE-KEEP**: no answer shows telemetry past the days of the plan; old metrics and traces are hidden and counted, not deleted (T-512). The limits are P-279.
+- **T-508**: an app whose role in a database ends loses its sessions, also one that is signing in.
+- **DBCOPY**: making, branching and copying a database is a job with a lease; three tries, then `failed` (P-282). `RUUM_DATABASE_ORPHANS` is unset: unknown engine databases are counted, not dropped.
+- **DB-CLASSES**: see `docs/STEP2.md` (P-283). A migration ends with the rights of `PUBLIC` taken back; a decided secret is stored with the row of its column.
+- **INV-ROLE**: a lower role ends the open invitations to the person's address that would give more (P-284).
+
+Milestones after run 49: unchanged from run 48. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
+not built.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
