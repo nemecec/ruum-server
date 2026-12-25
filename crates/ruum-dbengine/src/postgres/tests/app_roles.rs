@@ -2296,6 +2296,26 @@ async fn a_migration_closes_the_schema_to_public_and_the_app_goes_on() {
     assert_eq!(refused(&mut reads, "SELECT wipe()").await, "42501");
     close(reads).await;
 
+    // A migration that takes the right from a kind by name: a write and a read by a person with
+    // `manage` would stop, so the kind has it again at the end.
+    let roles = engine.resolve(f.db()).await.unwrap().meta.clone();
+    let write = roles.role(RoleKind::Write);
+    let out = f
+        .migrate(&format!(
+            "REVOKE EXECUTE ON FUNCTION add_note(text) FROM {write}"
+        ))
+        .await
+        .expect("a migration that takes a right");
+    assert!(out.closed_to_public.is_empty());
+    assert_eq!(
+        ok(
+            &mut owner,
+            &format!("SELECT has_function_privilege('{write}', 'add_note(text)', 'execute')")
+        )
+        .await,
+        "t"
+    );
+
     // An app that comes later, also without a migration in between.
     let later = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
     let mut late = login(&engine, &creds(&engine, &later, hour).await, None)
@@ -2361,11 +2381,14 @@ async fn a_migration_closes_the_schema_to_public_and_the_app_goes_on() {
         .expect("the app role goes");
 }
 
-/// A deferred trigger runs when a migration ends: a right that it gives `PUBLIC` goes too.
+/// A deferred trigger runs when a migration ends: a right that it gives `PUBLIC` goes too, before
+/// the migration commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_of_a_deferred_trigger_does_not_outlive_the_migration() {
     let Some(engine) = engine().await else { return };
     let f = Fixture::new(&engine).await;
+    // Without the look after the commit, which would take it too. Its failure fails nothing.
+    engine.fail_close_again.store(true, SeqCst);
     let out = f
         .migrate(
             "CREATE TABLE t (id int);

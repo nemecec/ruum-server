@@ -499,15 +499,20 @@ fn table_grants_sql(kind: RoleKind, name: &str) -> String {
 pub(super) const ROUTINE_KINDS: [RoleKind; 3] =
     [RoleKind::SecretRead, RoleKind::Write, RoleKind::MaskedWrite];
 
-/// Gives the roles `names` (quoted) `EXECUTE` on the routines that a migration closed to
-/// `PUBLIC`: `ruum_dbhost` holds the right by name there as the mark
-/// (`session::close_to_public`, backlog D2-7). In an `owner` session, or as `ruum_dbhost` while it
-/// inherits the owner.
+/// Gives the roles `names` `EXECUTE` on the routines that a migration closed to `PUBLIC`:
+/// `ruum_dbhost` holds the right by name there as the mark (`session::close_to_public`, backlog
+/// D2-7). A role that is gone by now (an app that was unbound) is left out. In an `owner` session,
+/// or as `ruum_dbhost` while it inherits the owner.
 pub(super) fn routine_grants_sql(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| literal(n)).collect();
     format!(
         "do $routines$
-         declare r record;
+         declare r record; who text;
          begin
+           select pg_catalog.string_agg(pg_catalog.quote_ident(g.rolname), ', ') into who
+             from pg_catalog.pg_roles g
+            where g.rolname operator(pg_catalog.=) any (array[{}]::pg_catalog.name[]);
+           if who is null then return; end if;
            for r in select p.oid::pg_catalog.regprocedure as name from pg_catalog.pg_proc p
                      where p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
                        and p.prosecdef
@@ -515,10 +520,10 @@ pub(super) fn routine_grants_sql(names: &[String]) -> String {
                                     where a.grantee operator(pg_catalog.=) 'ruum_dbhost'::pg_catalog.regrole::pg_catalog.oid
                                       and a.grantor operator(pg_catalog.=) p.proowner)
            loop
-             execute pg_catalog.format('grant execute on routine %s to %s', r.name, {});
+             execute pg_catalog.format('grant execute on routine %s to %s', r.name, who);
            end loop;
          end $routines$;\n",
-        literal(&names.join(", "))
+        names.join(", ")
     )
 }
 
@@ -547,7 +552,8 @@ async fn grant(
         .iter()
         .map(|r| table_grants_sql(r.kind, &r.role_name))
         .collect();
-    sql.push_str(&routine_grants_sql(&names));
+    let raw: Vec<String> = rows.iter().map(|r| r.role_name.clone()).collect();
+    sql.push_str(&routine_grants_sql(&raw));
     let owner = engine.pool(state, RoleKind::Owner);
     let mut lease = owner.acquire(engine).await?;
     match run(lease.conn(), "grant the tables to the app roles", sql).await {

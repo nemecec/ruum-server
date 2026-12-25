@@ -461,7 +461,7 @@ async fn hand_over(
                  grant usage, select on all sequences in schema public to {mask}, {w}, {mw};\n{}{}",
                 setup::default_privileges_sql(new_roles, Some(&new_owner)),
                 app_roles::routine_grants_sql(
-                    &app_roles::ROUTINE_KINDS.map(|k| ident(&role(new_roles, k)))
+                    &app_roles::ROUTINE_KINDS.map(|k| role(new_roles, k))
                 ),
                 sr = ident(&role(new_roles, RoleKind::SecretRead)),
                 w = ident(&role(new_roles, RoleKind::Write)),

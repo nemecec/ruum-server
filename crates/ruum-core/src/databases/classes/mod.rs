@@ -500,15 +500,15 @@ fn reset_reason(
     }
 }
 
-/// Whether a person made the confirmed `old` `secret`, in the store or in the `manifest`. A computed
+/// Whether a person made `old` `secret`: its confirmation, or its key in the `manifest` (also without
+/// a confirmation: the key counts, [`resolved_classes`], and a reset would delete it). A computed
 /// column that only computes something else (`redefined`) then keeps its row: without a class it
 /// would be `personal`, which more people read (backlog S-20: a release that changes the
 /// definition hash must not open a column).
 fn is_secret(old: &ColumnRow, manifest: Option<&HashMap<String, DataClass>>) -> bool {
-    old.confirmed.as_ref().is_some_and(|c| {
-        let key = manifest.and_then(|m| m.get(&data_class_key(&old.column)));
-        c.class == DataClass::Secret || key == Some(&DataClass::Secret)
-    })
+    let key = manifest.and_then(|m| m.get(&data_class_key(&old.column)));
+    let confirmed = old.confirmed.as_ref().map(|c| c.class);
+    confirmed == Some(DataClass::Secret) || key == Some(&DataClass::Secret)
 }
 
 /// Whether a column that takes the place of `old` with a reset can follow its parents: only when

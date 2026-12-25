@@ -1166,6 +1166,8 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
          CREATE FUNCTION safe_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'a mood' $$;
          CREATE FUNCTION other_cast(m mood) RETURNS text LANGUAGE sql AS $$ SELECT 'other' $$;
          CREATE CAST (mood AS text) WITH FUNCTION safe_cast(mood);
+         CREATE TYPE span AS RANGE (subtype = float8);
+         CREATE FUNCTION diff(a float8, b float8) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT a - b $$;
          CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
          CREATE VIEW hop AS SELECT caption AS c FROM labels;
          CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
@@ -1204,6 +1206,10 @@ async fn a_string_body_function_tracks_changes_in_its_schema() {
         (
             "a trigger",
             "CREATE TRIGGER stop BEFORE INSERT ON pair FOR EACH ROW EXECUTE FUNCTION stop()",
+        ),
+        (
+            "the function of a range",
+            "DROP TYPE span; CREATE TYPE span AS RANGE (subtype = float8, subtype_diff = diff)",
         ),
         ("a child of a table", "ALTER TABLE kid INHERIT pair"),
         (

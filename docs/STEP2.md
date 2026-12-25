@@ -302,8 +302,9 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    sequences of `public`, and the right to call its `SECURITY DEFINER` routines, which Postgres
    gives to everybody. The roles of the bound apps, also of apps bound later, and the kinds
    `secret_read`, `write` and `masked_write` keep the right to call such a routine by name. If the
-   author took the right from `PUBLIC` in the migration, they do not get it. The answer lists what was taken (`closed_to_public`), also in the result of a
-   publish. A right that the author gives to one app role by name stays.
+   author took the right from `PUBLIC` in the migration that makes the routine, they do not get it. To
+   take it away later, a migration drops the routine, makes it again and revokes the right. The answer
+   lists what was taken (`closed_to_public`), also in the result of a publish. A right that the author gives to one app role by name stays.
 12. **The class of a computed column** (backlog S-20). A column of a view and a generated column
    keep their confirmed class as long as their definition is the same. If the column reaches a
    function of `public` with a string body (`plpgsql`, `AS $$ ... $$`), Postgres does not record

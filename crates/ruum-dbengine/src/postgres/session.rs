@@ -17,7 +17,6 @@
 //! to [`cell_budget`] before they are decoded; the result ends there as `truncated`.
 
 use super::errors::{self, internal};
-use super::lens::ident;
 use super::pool::Lease;
 use super::values::{self, CellError, TypeFacts};
 use super::{DbState, PostgresEngine, app_roles, catalog, setup, split};
@@ -700,8 +699,7 @@ async fn close_to_public(
         .await
         .map_err(errors::at_end)?;
     let kinds = app_roles::ROUTINE_KINDS.map(|k| state.meta.role(k).to_string());
-    let mut keep: Vec<String> = apps.iter().chain(&kinds).map(|r| ident(r)).collect();
-    keep.push("ruum_dbhost".to_string());
+    let callers: Vec<String> = apps.iter().chain(&kinds).cloned().collect();
     let rows = sqlx::query(
         "with me as (select oid from pg_roles where rolname = current_user)
          select format('%s %s', case c.relkind when 'S' then 'sequence' when 'v' then 'view'
@@ -717,8 +715,8 @@ async fn close_to_public(
                           where t.attrelid = c.oid and a.grantee = 0))
          union all
          select format('routine %s', p.oid::regprocedure),
-                format('grant execute on routine %1$s to %2$s; revoke execute on routine %1$s from public',
-                       p.oid::regprocedure, $1::text)
+                format('grant execute on routine %1$s to ruum_dbhost; revoke execute on routine %1$s from public',
+                       p.oid::regprocedure)
            from pg_proc p
           where p.pronamespace = 'public'::regnamespace and p.proowner = (select oid from me)
             and p.prosecdef
@@ -726,7 +724,6 @@ async fn close_to_public(
                          where a.grantee = 0)",
     )
     .persistent(false)
-    .bind(keep.join(", "))
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| internal("list the rights of PUBLIC", e))?;
@@ -738,18 +735,56 @@ async fn close_to_public(
             .map_err(errors::untrusted)?;
         closed.push(row.get("what"));
     }
+    // Every marked routine, not only those of this migration: `up` may have taken the right from one
+    // of these roles.
+    let grants = app_roles::routine_grants_sql(&callers);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(grants))
+        .execute(&mut *conn)
+        .await
+        .map_err(errors::untrusted)?;
     closed.sort();
     Ok(closed)
 }
 
 /// [`close_to_public`] again in a transaction of its own. A deferred trigger that runs there can put
 /// off the triggers of its own changes (`SET CONSTRAINTS ... DEFERRED`), so they run at `COMMIT` and
-/// can grant again. In this transaction no code of the tenant runs. The lens is still down.
+/// can grant again. In this transaction no code of the tenant runs. Tried [`CLOSE_AGAIN_TRIES`]
+/// times. The migration is committed, so a failure must not say that it failed: it is logged, and
+/// the next migration closes the schema. Until then a right that such a trigger gave reaches only the
+/// apps that are bound to this database; no other role with a login has `USAGE` on `public` but
+/// `secret_read`, which reads everything there.
 async fn close_after_commit(
+    engine: &PostgresEngine,
     conn: &mut PgConnection,
     state: &DbState,
     apps: &[String],
 ) -> Result<Vec<String>, EngineError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match close_once_more(engine, conn, state, apps).await {
+            Err(e) if tries < CLOSE_AGAIN_TRIES => {
+                tracing::warn!(database = %state.name, error = %e, "closing the schema is tried again");
+                let _ = sqlx::raw_sql("rollback").execute(&mut *conn).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// One try of [`close_after_commit`].
+async fn close_once_more(
+    engine: &PostgresEngine,
+    conn: &mut PgConnection,
+    state: &DbState,
+    apps: &[String],
+) -> Result<Vec<String>, EngineError> {
+    #[cfg(test)]
+    if engine.fail_close_again.load(Ordering::SeqCst) {
+        return Err(EngineError::Internal("failed by the test".to_string()));
+    }
+    #[cfg(not(test))]
+    let _ = engine;
     sqlx::raw_sql("begin")
         .execute(&mut *conn)
         .await
@@ -762,6 +797,9 @@ async fn close_after_commit(
         .map_err(|e| internal("commit the closed schema", e))?;
     Ok(late)
 }
+
+/// How often [`close_after_commit`] tries.
+const CLOSE_AGAIN_TRIES: u32 = 3;
 
 /// The time limit of each statement of [`close_after_commit`].
 const CLOSE_AGAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -882,8 +920,7 @@ async fn run_up(
             Ok((catalog, closed))
         }
         Ok(_) => {
-            // The migration is committed: a failure here must not say that it failed.
-            match close_after_commit(lease.conn(), state, apps).await {
+            match close_after_commit(engine, lease.conn(), state, apps).await {
                 Ok(late) => {
                     closed.extend(late);
                     closed.sort();

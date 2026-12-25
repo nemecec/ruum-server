@@ -139,6 +139,13 @@ const PUBLIC_DIGEST: &str = r#"
         from pg_inherits i join pg_class c on c.oid = i.inhparent
        where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p')
       union all
+      select jsonb_build_array('foreign table', f.ftrelid::regclass::text, s.srvname, to_jsonb(f.ftoptions),
+               to_jsonb(s.srvoptions), w.fdwname)
+        from pg_foreign_table f join pg_class c on c.oid = f.ftrelid
+        join pg_foreign_server s on s.oid = f.ftserver
+        join pg_foreign_data_wrapper w on w.oid = s.srvfdw
+       where c.relnamespace = 'public'::regnamespace
+      union all
       select jsonb_build_array('trigger', pg_get_triggerdef(t.oid), t.tgenabled)
         from pg_trigger t join pg_class c on c.oid = t.tgrelid
        where c.relnamespace = 'public'::regnamespace and not t.tgisinternal
@@ -157,7 +164,10 @@ const PUBLIC_DIGEST: &str = r#"
                t.typcollation::regcollation::text, t.typdefault,
                (select jsonb_agg(e.enumlabel order by e.enumsortorder) from pg_enum e
                  where e.enumtypid = t.oid),
-               (select r.rngsubtype::regtype::text from pg_range r where r.rngtypid = t.oid))
+               (select jsonb_build_array(r.rngsubtype::regtype::text, r.rngmultitypid::regtype::text,
+                         r.rngcollation::regcollation::text, r.rngcanonical::text, r.rngsubdiff::text,
+                         (select o.opcname from pg_opclass o where o.oid = r.rngsubopc))
+                  from pg_range r where r.rngtypid = t.oid))
         from pg_type t
        where t.typnamespace = 'public'::regnamespace and t.typtype in ('d', 'e', 'r')
       union all

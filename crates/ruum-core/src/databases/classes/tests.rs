@@ -1339,9 +1339,19 @@ async fn definitions_conform(
             version,
         })
     );
-    store.sync(tenant, node, &live(2), T2).await.unwrap();
+    // `n` has no confirmation, and only the manifest says `secret`: a reset would delete the key.
+    let manifest = HashMap::from([(data_class_key(&n), DataClass::Secret)]);
+    let mut changed = live(2);
+    changed[0].identity.as_mut().unwrap().definition = Some(44);
+    let (_, o) = store
+        .sync_with(tenant, node, Some(&manifest), &changed, T2)
+        .await
+        .unwrap();
+    assert!(o.reset.is_empty(), "{o:?}");
     let rows = store.list(tenant, node).await.unwrap();
     assert_eq!(effective_class(row(&rows, &made)), DataClass::Secret);
+    let stored = row(&rows, &n);
+    assert_eq!(stored.identity.and_then(|i| i.definition), Some(44));
 }
 
 async fn unfit_names_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId) {
