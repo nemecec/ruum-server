@@ -555,6 +555,62 @@ async fn a_login_in_progress_does_not_outlive_the_end_of_its_role() {
     }
 }
 
+/// Card T-508 (review): an autovacuum worker holds locks and shows no user, and it is no login: the
+/// end of a role does not wait for it. The slow worker is one of the server's own, so the test waits
+/// for the launcher (once a minute per database); the only time in it is that limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_autovacuum_worker_is_not_a_login_in_progress() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    psql(
+        &mut owner,
+        "CREATE TABLE slow (id integer, filler text) WITH (fillfactor = 10, \
+           autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0, \
+           autovacuum_vacuum_cost_delay = 100, autovacuum_vacuum_cost_limit = 1); \
+         INSERT INTO slow SELECT g, repeat('x', 500) FROM generate_series(1, 1000) g; \
+         DELETE FROM slow WHERE id % 2 = 0",
+    )
+    .await
+    .unwrap();
+    close(owner).await;
+    let start = Instant::now();
+    loop {
+        let worker = nameless_lock_holders(&engine, f.db()).await;
+        let logins = super::super::app_roles::logins(&engine).await.unwrap();
+        let after = nameless_lock_holders(&engine, f.db()).await;
+        // Seen before and after: it held its locks all the time between.
+        if let Some(pid) = worker.iter().find(|p| after.contains(p)) {
+            assert!(
+                !logins.iter().any(|(p, _)| p == pid),
+                "an autovacuum worker counts as a login in progress"
+            );
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(300),
+            "no autovacuum worker came to the database"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The server's own processes that work in `database` and hold a lock.
+async fn nameless_lock_holders(engine: &PostgresEngine, database: &DatabaseRef) -> Vec<i32> {
+    let name = engine.resolve(database).await.unwrap().name.clone();
+    let mut admin = engine.admin().await.unwrap();
+    sqlx::query_scalar(
+        "select a.pid from pg_catalog.pg_stat_activity a
+          where a.usename is null and a.datname = $1
+            and exists (select 1 from pg_catalog.pg_locks l where l.pid = a.pid)",
+    )
+    .persistent(false)
+    .bind(name)
+    .fetch_all(&mut *admin)
+    .await
+    .unwrap()
+}
+
 /// Card T-508: a login whose password check runs while the role loses its login is refused at its
 /// end, and it does not hold the end of the role up. The proxy holds the client's last answer back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
