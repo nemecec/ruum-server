@@ -142,6 +142,21 @@ pub(crate) async fn tenant_slugs_span_tenants(h: &dyn Harness) {
         .await
         .unwrap();
     assert!(!t.public_apps_approved && t.custom_domains_approved);
+    // Several tenants at once (backlog T-565): what `tenant_settings` says for each one that is
+    // named and has settings, and never a tenant that is not named.
+    let both = s.settings_of_tenants(&[a, b, c]).await.unwrap();
+    assert_eq!(both.len(), 2);
+    for tenant in [a, b] {
+        let one = s.tenant_settings(tenant).await.unwrap().unwrap();
+        let of = &both[&tenant];
+        assert_eq!(of.tenant_id, tenant);
+        assert_eq!(of.slug, one.slug);
+        assert_eq!(of.public_apps_approved, one.public_apps_approved);
+        assert_eq!(of.custom_domains_approved, one.custom_domains_approved);
+    }
+    let only_b = s.settings_of_tenants(&[b]).await.unwrap();
+    assert_eq!(only_b.keys().collect::<Vec<_>>(), [&b]);
+    assert!(s.settings_of_tenants(&[]).await.unwrap().is_empty());
 }
 
 /// App rows belong to their tenant: another tenant never reads, changes or removes them, and has

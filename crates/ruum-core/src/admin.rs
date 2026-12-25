@@ -356,20 +356,29 @@ async fn admin_tenant(
     t: crate::tenants::Tenant,
     owners: Option<TenantOwners>,
 ) -> Result<AdminTenant> {
-    let s = services.apps.store().tenant_settings(t.id).await?;
+    let settings = services.apps.store().tenant_settings(t.id).await?;
+    Ok(tenant_row(t, settings.as_ref(), owners))
+}
+
+/// [`admin_tenant`] with the settings of the tenant.
+fn tenant_row(
+    t: crate::tenants::Tenant,
+    s: Option<&TenantAppSettings>,
+    owners: Option<TenantOwners>,
+) -> AdminTenant {
     let (owners, owner_count) = owners_part(owners);
-    Ok(AdminTenant {
+    AdminTenant {
         id: t.id,
         name: t.name,
         kind: t.kind,
         plan: t.plan,
         region: t.region,
         created_at: t.created_at,
-        app_slug: s.as_ref().map(|s| s.slug.clone()),
-        app_approval: Approval::of(s.as_ref()),
+        app_slug: s.map(|s| s.slug.clone()),
+        app_approval: Approval::of(s),
         owners,
         owner_count,
-    })
+    }
 }
 
 /// The owners of one tenant.
@@ -397,11 +406,14 @@ pub async fn list_tenants(
         .flatten();
     let ids: Vec<TenantId> = tenants.iter().map(|t| t.id).collect();
     let mut owners = services.tenants.owners_of(&ids, OWNERS_SHOWN).await?;
-    let mut items = Vec::with_capacity(tenants.len());
-    for t in tenants {
-        let o = owners.remove(&t.id);
-        items.push(admin_tenant(services, t, o).await?);
-    }
+    let settings = services.apps.store().settings_of_tenants(&ids).await?;
+    let items = tenants
+        .into_iter()
+        .map(|t| {
+            let (s, o) = (settings.get(&t.id), owners.remove(&t.id));
+            tenant_row(t, s, o)
+        })
+        .collect();
     Ok((items, next))
 }
 

@@ -36,6 +36,7 @@ use crate::versions::{Version, VersionFilter};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -1494,6 +1495,14 @@ pub trait AppStore: Send + Sync {
 
     /// The apps-domain settings of a tenant, if it has any yet.
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>>;
+
+    /// The settings of several tenants with one query, each under its own tenant; a tenant without
+    /// settings is not in the answer. The caller names only tenants that the principal may see: the
+    /// tenants of a user (`listTenants`) or, for a platform admin, all.
+    async fn settings_of_tenants(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<HashMap<TenantId, TenantAppSettings>>;
 
     /// The settings of the tenant; when it has none, makes them with the first of `candidates`
     /// that no tenant has or had (each one valid by [`super::slugs`]), and records that slug as

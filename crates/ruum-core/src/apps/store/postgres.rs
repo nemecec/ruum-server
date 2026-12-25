@@ -450,15 +450,27 @@ fn release_run_row(r: &PgRow) -> Result<ReleaseRun> {
     })
 }
 
+/// The columns of [`tenant_row`].
+const TENANT_COLUMNS: &str = "tenant_id, slug, \
+    public_apps_approved_at is not null as public_apps, \
+    custom_domains_approved_at is not null as custom_domains";
+
+fn tenant_row(r: &PgRow) -> Result<TenantAppSettings> {
+    Ok(TenantAppSettings {
+        tenant_id: r.try_get("tenant_id")?,
+        slug: r.try_get("slug")?,
+        public_apps_approved: r.try_get("public_apps")?,
+        custom_domains_approved: r.try_get("custom_domains")?,
+    })
+}
+
 async fn read_tenant(
     conn: &mut sqlx::PgConnection,
     tenant: TenantId,
 ) -> Result<Option<TenantAppSettings>> {
-    let row = sqlx::query(
-        "select slug, public_apps_approved_at is not null as public_apps, \
-         custom_domains_approved_at is not null as custom_domains \
-         from tenant_app_settings where tenant_id = $1",
-    )
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select {TENANT_COLUMNS} from tenant_app_settings where tenant_id = $1"
+    )))
     .bind(tenant)
     .fetch_optional(&mut *conn)
     .await?;
@@ -1123,6 +1135,29 @@ impl AppStore for PgAppStore {
         let t = read_tenant(&mut tx, tenant).await?;
         tx.commit().await?;
         Ok(t)
+    }
+
+    async fn settings_of_tenants(
+        &self,
+        tenants: &[TenantId],
+    ) -> Result<HashMap<TenantId, TenantAppSettings>> {
+        if tenants.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<Uuid> = tenants.iter().map(|t| t.0).collect();
+        // Spans tenants (the system flag), so the filter below is the only one: the tenants that
+        // the caller named, nothing else (backlog T-565).
+        let mut tx = begin_system(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {TENANT_COLUMNS} from tenant_app_settings where tenant_id = any($1)"
+        )))
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| tenant_row(r).map(|s| (s.tenant_id, s)))
+            .collect()
     }
 
     async fn ensure_tenant_settings(
