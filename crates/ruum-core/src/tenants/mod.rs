@@ -512,7 +512,10 @@ pub trait TenantStore: Send + Sync {
     /// the given one, else `manage`; any other role has none. Every change of the role or the
     /// content role moves `memberships.updated_at` and writes the tuples of the change. A
     /// person who becomes a guest and owns more live agents than a guest may is `409 conflict`
-    /// with the hint `guest_agents_over_limit` ([`rules::check_guest_agents`]).
+    /// with the hint `guest_agents_over_limit` ([`rules::check_guest_agents`]). A downward change
+    /// of role or content role records `role_lowered_at` and ends open invitations in the tenant
+    /// to the member's verified email that would give more than the new role
+    /// (`waiting_invitations_ended` in the audit entry; card INV-ROLE).
     async fn update_member(
         &self,
         ctx: &Context,
@@ -555,7 +558,9 @@ pub trait TenantStore: Send + Sync {
     /// Accepts an invitation by its secret token, for the signed-in user. A user who is already a
     /// member keeps the higher of the two roles, and the higher of the two content roles
     /// (acceptance never lowers rights; [`rules::accepted_content_role`]). The content role and
-    /// its tuple are written in the same transaction as the role.
+    /// its tuple are written in the same transaction as the role. An invitation made at or before
+    /// the member's last downward change of role or content role is refused with `not_found` when
+    /// it would raise their role or content role (card INV-ROLE).
     async fn accept_invitation(&self, actor: &Actor, token: &str) -> Result<Member>;
     /// What the invitation of a token is for (`previewInvitation`, C-9, decision 0003-6). No
     /// caller: the token is the credential, and nothing changes. A revoked or accepted

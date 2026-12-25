@@ -495,7 +495,17 @@ export interface paths {
          *     agents first.
          *
          *     An admin or owner who becomes a member or guest may no longer invite: their open
-         *     invitations in this tenant end, as at `removeMember`.
+         *     invitations in this tenant end, as at `removeMember` (`invitations_revoked` in the
+         *     `member.role_changed` audit entry).
+         *
+         *     When a change lowers the member's `role` or `content_role`, the server also ends open
+         *     invitations in this tenant to the member's verified email that would grant a higher
+         *     `role` or `content_role` than the new one (`waiting_invitations_ended` in the
+         *     `member.role_changed` audit entry). Open invitations made at or before the change cannot
+         *     raise the member's role or content role on acceptance (`acceptInvitation`). Invitations
+         *     sent after the change work as usual. The rule is about this member's account: an open
+         *     invitation to another address stays open for the person it was sent to, until it ends or
+         *     an admin revokes it (`revokeInvitation`).
          */
         patch: operations["updateMember"];
         trace?: never;
@@ -567,8 +577,11 @@ export interface paths {
          *     except those made before the user last left the tenant or was removed (`addGrant`, (d)).
          *
          *     An invitation works only while the person who made it may still invite (`admin` or
-         *     `owner`), and not for a user who left the tenant or was removed after it was made.
-         *     Otherwise it is `not_found`.
+         *     `owner`), and not for a user who left the tenant or was removed after it was made;
+         *     otherwise it is `not_found`. For a current member, an invitation made at or before the
+         *     member's last downward change of `role` or `content_role` is also refused with
+         *     `not_found` when accepting it would raise their role or content role; an invitation sent
+         *     after that change works as usual.
          */
         post: operations["acceptInvitation"];
         delete?: never;

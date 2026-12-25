@@ -265,6 +265,31 @@ async fn revoke_invitations_to(
     .rows_affected())
 }
 
+/// Ends the open invitations of `tenant` to `email` that would give more than `new`, in the
+/// caller's transaction (card INV-ROLE). Returns how many. The comparison is
+/// [`rules::raises_role`] in SQL: the enums of the database have the order of the Rust ones, and
+/// only a member has a content role (a check of the table); a test compares the two.
+pub(super) async fn revoke_invitations_to_above(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    email: &str,
+    new: relations::Access,
+) -> Result<u64> {
+    Ok(sqlx::query(concat!(
+        "update invitations set revoked_at = now() where tenant_id = $1 \
+         and accepted_at is null and revoked_at is null and ",
+        email_is!("email", "$2"),
+        " and (role > $3 or (role = $3 and content_role > $4))"
+    ))
+    .bind(tenant)
+    .bind(email)
+    .bind(new.0)
+    .bind(new.1)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Switches a transaction that started as a system lookup to tenant `t` and `user`, so the
 /// writes that follow are under the row-level security of that tenant.
 pub(crate) async fn leave_system(conn: &mut PgConnection, t: TenantId, user: UserId) -> Result<()> {
@@ -852,22 +877,40 @@ impl PgTenantStore {
         let mut outbox = None;
         let (old, new) = ((old, old_content), (role, content));
         if old != new {
+            let lowered = rules::lowers_role(old, new);
             // Every change of the role or the content role dates the membership anew
-            // (decision 0002-6 with 0003-1).
+            // (decision 0002-6 with 0003-1). A downward change also records `role_lowered_at`,
+            // never before the newest open invitation in the tenant (card INV-ROLE).
             sqlx::query(
-                "update memberships set role = $3, content_role = $4, updated_at = now() \
+                "update memberships set role = $3, content_role = $4, updated_at = now(), \
+                 role_lowered_at = case when $5 then greatest(clock_timestamp(), role_lowered_at, \
+                 (select max(i.created_at) from invitations i where i.tenant_id = $1 \
+                  and i.accepted_at is null and i.revoked_at is null)) else role_lowered_at end \
                  where tenant_id = $1 and user_id = $2",
             )
             .bind(ctx.tenant)
             .bind(user)
             .bind(role)
             .bind(content)
+            .bind(lowered)
             .execute(&mut *tx)
             .await?;
             // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
             // AUTH-3).
             let ended = if rules::ends_invitations(old.0, Some(new.0)) {
                 revoke_invitations_of(&mut tx, ctx.tenant, user).await?
+            } else {
+                0
+            };
+            // A downward change ends open invitations to the person's verified address that would
+            // give more than the new role (card INV-ROLE).
+            let waiting_invitations = if lowered {
+                match address_now(&mut tx, user).await? {
+                    Some(email) => {
+                        revoke_invitations_to_above(&mut tx, ctx.tenant, &email, new).await?
+                    }
+                    None => 0,
+                }
             } else {
                 0
             };
@@ -890,6 +933,7 @@ impl PgTenantStore {
                     "old_content_role": old.1,
                     "new_content_role": new.1,
                     "invitations_revoked": ended,
+                    "waiting_invitations_ended": waiting_invitations,
                 }),
             )
             .await?;
@@ -934,8 +978,9 @@ impl PgTenantStore {
         // of all that waits for an address of this person and of the invitations that they could
         // still accept (`left_at`). Under the limit lock, every grant that waits is in the tables,
         // so none is newer, also one that the previous release dated by the clock of a server that
-        // is ahead. An invitation takes no limit lock: one that commits later has the time of the
-        // database, so it is from before this time, or it is a new one.
+        // is ahead. So is every open invitation, because `createInvitation` takes the limit lock too
+        // (card INV-ROLE). The previous release takes none for it: one that commits later has the
+        // time of the database, so it is from before this time, or it is a new one.
         sqlx::query(
             "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
              updated_at) \
@@ -1223,7 +1268,26 @@ impl PgTenantStore {
         {
             return Err(Error::not_found("invitation"));
         }
-        let current = access_in(&mut tx, t, user).await?;
+        let row: Option<(MemberRole, Option<Role>, Option<OffsetDateTime>)> = sqlx::query_as(
+            "select role, content_role, role_lowered_at from memberships \
+             where tenant_id = $1 and user_id = $2",
+        )
+        .bind(t)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (current, lowered) = match row {
+            Some((r, c, l)) => (Some((r, c)), l),
+            None => (None, None),
+        };
+        // An invitation made at or before the member's last downward role change never raises
+        // their role or content role (card INV-ROLE).
+        if let (Some(current), Some(lowered)) = (current, lowered)
+            && inv.created_at <= lowered
+            && rules::raises_role(current, (inv.role, inv.content_role))
+        {
+            return Err(Error::not_found("invitation"));
+        }
         let old = current.map(|c| c.0);
         let new = accepted_role(old, inv.role);
         let new_content = accepted_content_role(current, new, inv.content_role);
@@ -1700,6 +1764,9 @@ impl TenantStore for PgTenantStore {
             ));
         }
         let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first: the invitation is stored before a change of a member's role, which
+        // then covers it, or it begins after that change and is a new one (card INV-ROLE).
+        hold::lock_for_count(&mut tx, ctx.tenant).await?;
         require_role(
             role_in(&mut tx, ctx.tenant, caller).await?,
             MemberRole::Admin,
@@ -1734,12 +1801,17 @@ impl TenantStore for PgTenantStore {
         // The token returned here is stored as a hash in `invitation_tokens` and goes into no
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
         // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
-        // insert, as it dates a removal: an accept compares the two (`left_at`).
+        // insert, as it dates a removal: an accept compares the two (`left_at`). It is always later
+        // than each role change that is already stored: such a time can be ahead of the clock,
+        // because it covers the invitations of before the change (card INV-ROLE). The end does not
+        // follow that time: an invitation works for `INVITATION_DAYS` from now.
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
-             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, c.at + make_interval(days => $9), $10 \
-             from (select clock_timestamp() as at) c returning {INVITATION_COLS}"
+             select $1, $2, $3, $4, $5, c.at, $6, $7, $8, n.at + make_interval(days => $9), $10 \
+             from (select clock_timestamp() as at) n cross join lateral \
+             (select greatest(n.at, (select max(m.role_lowered_at) + interval '1 microsecond' \
+              from memberships m where m.tenant_id = $2)) as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)

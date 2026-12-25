@@ -321,6 +321,7 @@ impl TenantStore for MemoryTenantStore {
                         content_role: None,
                         joined_at: now,
                         role_since: now,
+                        role_lowered_at: None,
                         order,
                     },
                 );
@@ -451,7 +452,7 @@ impl TenantStore for MemoryTenantStore {
         let caller = require_user_actor(ctx)?;
         // The limit lock of the tenant: a guest who becomes a member counts (card PLAN-2).
         let _limits = self.area.hold_limits(ctx.tenant).await;
-        let (old, new, tuples, ended) = {
+        let (old, new, tuples, ended, waiting_invitations) = {
             let mut st = self.area.lock();
             let caller_role = require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let (old, old_content) = st
@@ -486,6 +487,20 @@ impl TenantStore for MemoryTenantStore {
                 check_guest_agents(plan, u32::try_from(live).unwrap_or(u32::MAX))?;
             }
             let (old, new) = ((old, old_content), (role, content));
+            let lowered = rules::lowers_role(old, new);
+            let now = crate::now();
+            // Never before the newest open invitation in the tenant, as in Postgres (card
+            // INV-ROLE).
+            let newest_open = st
+                .invitations
+                .values()
+                .filter(|r| {
+                    r.inv.tenant_id == ctx.tenant
+                        && r.inv.accepted_at.is_none()
+                        && r.revoked_at.is_none()
+                })
+                .map(|r| r.inv.created_at)
+                .max();
             if old != new
                 && let Some(m) = st.memberships.get_mut(&(ctx.tenant, user))
             {
@@ -493,7 +508,10 @@ impl TenantStore for MemoryTenantStore {
                 m.content_role = content;
                 // Every change of the role or the content role dates the membership anew
                 // (decision 0002-6 with 0003-1).
-                m.role_since = crate::now();
+                m.role_since = now;
+                if lowered {
+                    m.role_lowered_at = m.role_lowered_at.max(newest_open).max(Some(now));
+                }
             }
             // A person who may no longer invite leaves no open invitation behind (card MAIL-1,
             // AUTH-3).
@@ -504,11 +522,24 @@ impl TenantStore for MemoryTenantStore {
             } else {
                 0
             };
+            // A downward change ends open invitations to the person's verified address that would
+            // give more than the new role (card INV-ROLE).
+            let waiting_invitations = if lowered {
+                let address = st.address_of(user);
+                let above = |inv: &Invitation| {
+                    address.as_ref().is_some_and(|a| same_email(&inv.email, a))
+                        && rules::raises_role(new, (inv.role, inv.content_role))
+                };
+                revoke_invitations(&mut st, ctx.tenant, above)
+            } else {
+                0
+            };
             (
                 old,
                 new,
                 relations::membership(ctx.tenant, user, Some(old), Some(new)),
                 ended,
+                waiting_invitations,
             )
         };
         if old != new {
@@ -525,6 +556,7 @@ impl TenantStore for MemoryTenantStore {
                         "old_content_role": old.1,
                         "new_content_role": new.1,
                         "invitations_revoked": ended,
+                        "waiting_invitations_ended": waiting_invitations,
                     }),
                 )
                 .await?;
@@ -662,9 +694,18 @@ impl TenantStore for MemoryTenantStore {
                 "the message must have at most 1000 characters",
             ));
         }
-        let now = crate::now();
         let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
+            // Later than each role change that is already stored, and the end counts from now, as
+            // in Postgres (card INV-ROLE).
+            let lowered = st
+                .memberships
+                .iter()
+                .filter(|((t, _), _)| *t == ctx.tenant)
+                .filter_map(|(_, m)| m.role_lowered_at)
+                .max();
+            let now = crate::now();
+            let made = lowered.map_or(now, |l| now.max(l + time::Duration::microseconds(1)));
             require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let t = st
                 .tenants
@@ -707,7 +748,7 @@ impl TenantStore for MemoryTenantStore {
                 role,
                 content_role,
                 invited_by: ctx.actor,
-                created_at: now,
+                created_at: made,
                 expires_at: now + time::Duration::days(INVITATION_DAYS),
                 accepted_at: None,
             };
@@ -878,10 +919,17 @@ impl TenantStore for MemoryTenantStore {
                 if left.is_some_and(|left| inv.created_at <= *left) {
                     return Err(Error::not_found("invitation"));
                 }
-                let current = st
-                    .memberships
-                    .get(&(inv.tenant_id, user))
-                    .map(|m| (m.role, m.content_role));
+                let membership = st.memberships.get(&(inv.tenant_id, user));
+                let current = membership.map(|m| (m.role, m.content_role));
+                let lowered = membership.and_then(|m| m.role_lowered_at);
+                // An invitation made at or before the member's last downward role change never
+                // raises their role or content role (card INV-ROLE).
+                if let (Some(current), Some(lowered)) = (current, lowered)
+                    && inv.created_at <= lowered
+                    && rules::raises_role(current, (inv.role, inv.content_role))
+                {
+                    return Err(Error::not_found("invitation"));
+                }
                 let old = current.map(|c| c.0);
                 let new = accepted_role(old, inv.role);
                 let new_content = accepted_content_role(current, new, inv.content_role);
@@ -918,6 +966,7 @@ impl TenantStore for MemoryTenantStore {
                         content_role: new_content,
                         joined_at: now,
                         role_since: now,
+                        role_lowered_at: None,
                         order,
                     });
                 if let Some(r) = st.invitations.get_mut(&id) {
