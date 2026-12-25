@@ -547,6 +547,11 @@ pub struct MigrationOutcome {
     /// The catalog as `up` left it, read inside its transaction (for a dry run: what it would
     /// have made).
     pub catalog: Catalog,
+    /// What the end of the migration took from `PUBLIC` in the user's schema, as `table t` or
+    /// `routine f(integer)` (backlog D2-7): the rights on relations, and `EXECUTE` on the routines that
+    /// run with the rights of their owner. The apps of the database keep that `EXECUTE` by name.
+    /// Empty for a dry run and on an engine without rights.
+    pub closed_to_public: Vec<String>,
 }
 
 // ------------------------------------------------------------------------ copies and backups

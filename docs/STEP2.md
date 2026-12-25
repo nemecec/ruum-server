@@ -296,6 +296,20 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    `lock_timeout` again, and it enforces a wall-clock limit for the whole migration with a
    protocol cancel request, then closes the connection (decision 0004-35), so a `SET LOCAL` or a
    `set_config` in a `DO` block cannot lift the limits.
+11. **What a migration leaves to `PUBLIC`** (backlog D2-7). The rules of `up` refuse a plain grant
+   to `PUBLIC`, but they do not see into a `DO` block or a function. So the last step of each
+   migration, in its transaction, takes from `PUBLIC` every right on the tables, views and
+   sequences of `public`, and the right to call its `SECURITY DEFINER` routines, which Postgres
+   gives to everybody. The roles of the bound apps, also of apps bound later, and the kinds
+   `secret_read`, `write` and `masked_write` keep the right to call such a routine by name. If the
+   author took the right from `PUBLIC` in the migration, they do not get it. The answer lists what was taken (`closed_to_public`), also in the result of a
+   publish. A right that the author gives to one app role by name stays.
+12. **The class of a computed column** (backlog S-20). A column of a view and a generated column
+   keep their confirmed class as long as their definition is the same. If the column reaches a
+   function of `public` with a string body (`plpgsql`, `AS $$ ... $$`), Postgres does not record
+   what that function reads. Then any change of a function, an aggregate, an operator, a view or a
+   column in `public` ends the confirmation. The column is then hidden as `personal`; a `secret`
+   column stays `secret`.
 
 ### SQLite
 

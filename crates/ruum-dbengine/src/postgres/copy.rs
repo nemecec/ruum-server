@@ -458,8 +458,11 @@ async fn hand_over(
             format!(
                 "grant select, insert, update, delete on all tables in schema public to {mask};\n\
                  grant select on all tables in schema public to {sr};\n\
-                 grant usage, select on all sequences in schema public to {mask}, {w}, {mw};\n{}",
+                 grant usage, select on all sequences in schema public to {mask}, {w}, {mw};\n{}{}",
                 setup::default_privileges_sql(new_roles, Some(&new_owner)),
+                app_roles::routine_grants_sql(
+                    &app_roles::ROUTINE_KINDS.map(|k| ident(&role(new_roles, k)))
+                ),
                 sr = ident(&role(new_roles, RoleKind::SecretRead)),
                 w = ident(&role(new_roles, RoleKind::Write)),
                 mw = ident(&role(new_roles, RoleKind::MaskedWrite)),
@@ -613,7 +616,8 @@ pub(crate) const COPY_SCHEMA: &str = "ruum_copy";
 /// `pseudonym_other`) in the schema [`COPY_SCHEMA`], which holds no relation, and the owner gets
 /// `USAGE` on that schema and `EXECUTE` on the wrappers only. Tenant code that runs in step 2 as
 /// the owner can so neither name `ruum_mask.key` nor any other object of `ruum_mask`; an object
-/// it makes over a wrapper makes step 3 refuse the copy ([`drop_copy_entry_points`]).
+/// it makes over a wrapper makes step 3 refuse the copy ([`drop_copy_entry_points`]). A wrapper
+/// answers in the transaction `masking_xid` only ([`open_source_key`]).
 async fn make_copy_entry_points(
     conn: &mut PgConnection,
     mask: &str,
@@ -696,6 +700,57 @@ async fn drop_copy_entry_points(conn: &mut PgConnection) -> Result<(), EngineErr
     .await
 }
 
+/// Opens the entry points of the source's key to the transaction of `conn` alone (backlog S-94).
+/// The `UPDATE`s of the masking count as changes, so an autovacuum worker can `ANALYZE` a table
+/// between the commit of step 2 and step 3. It evaluates index and statistics expressions as the
+/// owner, who may still call the wrappers then: with tenant code there, that would be an oracle of
+/// the source's pseudonyms. So `ruum_dbhost` makes the wrappers only now, for the ID of this
+/// transaction, and they answer `NULL` in every other one. A step 2 that fails ends in
+/// [`setup::discard`], which drops the copy with them; each copy is a new database, so a second try
+/// meets no wrapper of the first.
+///
+/// The pseudonym of a fixed text is asked before a row changes: a wrapper that does not answer
+/// here would write `NULL` over every personal value, so it fails the copy instead.
+async fn open_source_key(
+    engine: &PostgresEngine,
+    name: &str,
+    state: &DbState,
+    conn: &mut PgConnection,
+) -> Result<(), EngineError> {
+    let xid: String = sqlx::query_scalar("select pg_catalog.pg_current_xact_id()::pg_catalog.text")
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| internal("identify the masking transaction", e))?;
+    let mut host = engine.dbhost(name).await?;
+    let made = async {
+        run(&mut host, "begin", "begin".to_string()).await?;
+        make_copy_entry_points(
+            &mut host,
+            state.meta.role(RoleKind::Mask),
+            state.meta.role(RoleKind::Owner),
+            &xid,
+        )
+        .await?;
+        run(&mut host, "commit", "commit".to_string()).await
+    }
+    .await;
+    let _ = host.close().await;
+    made?;
+    let answers: bool =
+        sqlx::query_scalar("select ruum_copy.pseudonym('ruum'::pg_catalog.text) is not null")
+            .persistent(false)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| internal("ask an entry point of the copy", e))?;
+    match answers {
+        true => Ok(()),
+        false => Err(EngineError::Internal(
+            "the entry points of the copy do not answer its masking".to_string(),
+        )),
+    }
+}
+
 /// Step 2 of a hand-over, in a session of the copy's `owner` (it owns every table and holds
 /// none of `ruum_dbhost`'s rights): parks the tenant's triggers, rules and forced row-level
 /// security, empties or masks the tables, and puts the tenant code back as it was. Returns what
@@ -724,24 +779,7 @@ async fn change_data(
         )
         .await?;
         if matches!(data, Data::Masked(..)) {
-            // Only this transaction may use the source key. ANALYZE runs as the same
-            // owner in a different transaction, even before step 3 removes the wrappers.
-            let xid: String =
-                sqlx::query_scalar("select pg_catalog.pg_current_xact_id()::pg_catalog.text")
-                    .fetch_one(&mut conn)
-                    .await
-                    .map_err(|e| internal("identify the masking transaction", e))?;
-            let mut host = engine.dbhost(name).await?;
-            run(&mut host, "begin", "begin".to_string()).await?;
-            make_copy_entry_points(
-                &mut host,
-                state.meta.role(RoleKind::Mask),
-                state.meta.role(RoleKind::Owner),
-                &xid,
-            )
-            .await?;
-            run(&mut host, "commit", "commit".to_string()).await?;
-            let _ = host.close().await;
+            open_source_key(engine, name, &state, &mut conn).await?;
         }
         let parked = park_tenant_code(&mut conn).await?;
         if !matches!(data, Data::Keep) {
@@ -868,7 +906,7 @@ async fn empty_tables(conn: &mut PgConnection) -> Result<(), EngineError> {
 /// no name, function or operator in `public`: an operator of the tenant that matches the
 /// argument types better than a built-in one would otherwise run as the owner, while a masked
 /// copy's owner may still call the `ruum_copy` pseudonym functions of the SOURCE key.
-async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineError> {
+pub(super) async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineError> {
     let old: String = sqlx::query_scalar("select pg_catalog.current_setting('search_path')")
         .persistent(false)
         .fetch_one(&mut *conn)
@@ -884,7 +922,10 @@ async fn enter_catalog_path(conn: &mut PgConnection) -> Result<String, EngineErr
 }
 
 /// Puts back the `search_path` that [`enter_catalog_path`] returned.
-async fn leave_catalog_path(conn: &mut PgConnection, old: &str) -> Result<(), EngineError> {
+pub(super) async fn leave_catalog_path(
+    conn: &mut PgConnection,
+    old: &str,
+) -> Result<(), EngineError> {
     sqlx::query("select pg_catalog.set_config('search_path', $1, true)")
         .persistent(false)
         .bind(old)

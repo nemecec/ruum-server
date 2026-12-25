@@ -4,8 +4,9 @@
 
 use super::kept::{KeptClass, plan_kept};
 use super::{
-    ColumnRow, ColumnStore, Confirmation, Confirmed, LiveColumn, Suggestion, SyncOutcome,
-    UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class, plan_with_manifest,
+    ColumnRow, ColumnStore, Confirmation, Confirmed, DecidedSecrets, LiveColumn, Suggestion,
+    SyncOutcome, UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class,
+    plan_with_manifest,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -225,18 +226,22 @@ async fn lock_database(conn: &mut PgConnection, tenant: TenantId, node: NodeId) 
 
 #[async_trait]
 impl ColumnStore for PgColumnStore {
-    async fn sync_with(
+    async fn sync_decided(
         &self,
         tenant: TenantId,
         node: NodeId,
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
+        decided: Option<&DecidedSecrets>,
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
         lock_database(&mut tx, tenant, node).await?;
         let existing = read_rows(&mut tx, tenant, node).await?;
-        let p = plan_with_manifest(&existing, manifest, live, now);
+        let mut p = plan_with_manifest(&existing, manifest, live, now);
+        if let Some(decided) = decided {
+            decided.apply(&mut p, now);
+        }
         if p.outcome.rows_changed {
             replace_rows(&mut tx, tenant, node, &p.rows).await?;
         }

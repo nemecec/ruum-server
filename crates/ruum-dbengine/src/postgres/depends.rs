@@ -15,7 +15,10 @@
 //!   settings, operator functions, generated expressions), per column. The catalog puts it into
 //!   [`ColumnIdentity::definition`](crate::model::ColumnIdentity), so a view replaced in place
 //!   (same OID and `attnum`), a generated expression changed in place, or a function replaced in
-//!   place that a view calls, clears the confirmation of the column (review-Q-2-1 F-1).
+//!   place that a view calls, clears the confirmation of the column (review-Q-2-1 F-1). A function
+//!   with a string body (plpgsql, `AS $$ ... $$`) records nothing of what it calls or reads, so a
+//!   column that reaches one also gets a digest of all of `public` (backlog S-20): any change of
+//!   a function, a view or a column name there clears it. That is more than needed, and safe.
 //! - [`root_facts`]: what the lens needs to decide whether a root reads a `secret` value
 //!   (`lens::secret_reading`): the columns and whole relations it reads, whether it reaches a
 //!   `SECURITY DEFINER` function of the tenant (also through other functions, F-4), and whether a
@@ -89,23 +92,47 @@ pub(crate) async fn definitions(
 ) -> Result<HashMap<(u32, i16), i64>, EngineError> {
     let sql = format!(
         r#"{REACH},
--- String bodies have no dependency edges for the names they resolve at run time.
--- Include the tenant namespace once for roots that reach an opaque function.
+-- A string body has no dependency edge for a name that it looks up when it runs, so a root that
+-- reaches one gets a digest of all of `public`: the functions, the aggregates, the operators, the
+-- names and types of the columns, the queries of the views and the generated expressions. Texts and names only, in
+-- the order of their bytes: no OID, no role, no right and no statistic, so it is the same in
+-- every session, on every server and in a copy.
 opaque_namespace as (
-  select pg_catalog.md5(pg_catalog.string_agg(item, ',' order by item)) as def
+  select pg_catalog.md5(pg_catalog.string_agg(item, ',' order by item collate pg_catalog."C")) as def
     from (
-      select pg_catalog.jsonb_build_array('function', p.oid, p.proname, p.proargtypes,
-               p.prosrc, p.prosqlbody::pg_catalog.text, p.prosecdef, p.provolatile,
-               p.proconfig, p.prolang, p.prokind, p.probin, p.proargnames,
-               p.proargdefaults::pg_catalog.text)::pg_catalog.text as item
+      select pg_catalog.jsonb_build_array('function', pg_catalog.pg_get_functiondef(p.oid))::pg_catalog.text as item
         from pg_catalog.pg_proc p
        where p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+         and p.prokind operator(pg_catalog.<>) 'a'::pg_catalog."char"
       union all
-      select pg_catalog.jsonb_build_array('column', c.oid, c.relname, a.attnum, a.attname,
-               a.atttypid)::pg_catalog.text
+      select pg_catalog.jsonb_build_array('aggregate', p.oid::pg_catalog.regprocedure::pg_catalog.text,
+               g.aggtransfn::pg_catalog.text, g.aggfinalfn::pg_catalog.text,
+               g.aggcombinefn::pg_catalog.text, g.agginitval, g.aggkind,
+               g.aggsortop::pg_catalog.regoperator::pg_catalog.text)::pg_catalog.text
+        from pg_catalog.pg_proc p
+        join pg_catalog.pg_aggregate g on g.aggfnoid::pg_catalog.oid operator(pg_catalog.=) p.oid
+       where p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+      union all
+      select pg_catalog.jsonb_build_array('operator', o.oid::pg_catalog.regoperator::pg_catalog.text,
+               o.oprcode::pg_catalog.text)::pg_catalog.text
+        from pg_catalog.pg_operator o
+       where o.oprnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+      union all
+      select pg_catalog.jsonb_build_array('view', c.relname, pg_catalog.pg_get_viewdef(c.oid))::pg_catalog.text
+        from pg_catalog.pg_class c
+       where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+         and c.relkind operator(pg_catalog.=) any ('{{v,m}}'::pg_catalog."char"[])
+      union all
+      select pg_catalog.jsonb_build_array('column', c.relname, a.attnum, a.attname,
+               pg_catalog.format_type(a.atttypid, a.atttypmod),
+               case when a.attgenerated operator(pg_catalog.<>) ''::pg_catalog."char"
+                    then (select pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) from pg_catalog.pg_attrdef ad
+                           where ad.adrelid operator(pg_catalog.=) a.attrelid
+                             and ad.adnum operator(pg_catalog.=) a.attnum) end)::pg_catalog.text
         from pg_catalog.pg_class c
         join pg_catalog.pg_attribute a on a.attrelid operator(pg_catalog.=) c.oid
        where c.relnamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
+         and c.relkind operator(pg_catalog.=) any ('{{r,p,v,m,f}}'::pg_catalog."char"[])
          and a.attnum operator(pg_catalog.>) 0 and not a.attisdropped
     ) items
 ),
@@ -127,28 +154,49 @@ defs as (
            when reach.classid operator(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass::pg_catalog.oid
              then (select ad.adbin::pg_catalog.text from pg_catalog.pg_attrdef ad
                     where ad.oid operator(pg_catalog.=) reach.objid)
-         end as def
+         end as def,
+         false as opaque
     from reach
   union all
-  select distinct reach.rel, reach.att, (select def from opaque_namespace)
+  select distinct reach.rel, reach.att, (select def from opaque_namespace), true
     from reach
     join pg_catalog.pg_proc p on p.oid operator(pg_catalog.=) reach.objid
    where reach.classid operator(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid
      and p.pronamespace operator(pg_catalog.=) 'public'::pg_catalog.regnamespace
      and p.prosqlbody is null
+     and p.prokind operator(pg_catalog.<>) 'a'::pg_catalog."char"
 )
 select rel::pg_catalog.int8 as rel, att::pg_catalog.int2 as att,
+       -- The order of the bytes only where the digest is new: every other hash stays as the last
+       -- release made it, so its column keeps its confirmation.
        ('x' operator(pg_catalog.||) pg_catalog.left(pg_catalog.md5(
-          pg_catalog.string_agg(def, ',' order by def)), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
+          case when pg_catalog.bool_or(opaque)
+               then pg_catalog.string_agg(def, ',' order by def collate pg_catalog."C")
+               else pg_catalog.string_agg(def, ',' order by def) end), 16))::pg_catalog.bit(64)::pg_catalog.int8 as hash
   from defs
  where def is not null
  group by rel, att"#
     );
+    // `pg_get_functiondef` and the like leave out a schema that is on the search path. A session of
+    // `ruum_dbhost` has `pg_catalog` only; one of the `owner` (a migration, a copy, an import) has
+    // `public` too and is in a transaction, so its path changes for this read.
+    let path: String = sqlx::query_scalar("show search_path")
+        .persistent(false)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| internal("read the search path", e))?;
+    let old = match path == super::DBHOST_SEARCH_PATH {
+        true => None,
+        false => Some(super::copy::enter_catalog_path(conn).await?),
+    };
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .persistent(false)
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| internal("read the definitions of the computed columns", e))?;
+    if let Some(old) = old {
+        super::copy::leave_catalog_path(conn, &old).await?;
+    }
     Ok(rows
         .into_iter()
         .map(|r| {

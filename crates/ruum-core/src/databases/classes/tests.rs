@@ -214,6 +214,33 @@ fn a_redefined_computed_column_resets_the_class() {
     );
 }
 
+/// Backlog S-20: unconfirmed is `personal`, which people with `view` read; so a computed column
+/// that somebody made `secret` (in the store or in the manifest) stays `secret` when only its
+/// definition changed. Another type is another column: that resets.
+#[test]
+fn a_redefined_secret_column_stays_secret() {
+    let n = cref("public", "x", "n");
+    let mut rows = plan(&[], &[computed_col("x", "n", 30, 2, 7)], T0).rows;
+    let live = [computed_col("x", "n", 30, 2, 8)];
+    confirm_row(&mut rows, &n, DataClass::Secret);
+    let p = plan(&rows, &live, T1);
+    let r = row(&p.rows, &n);
+    assert_eq!(effective_class(r), DataClass::Secret);
+    assert_eq!(r.identity.and_then(|i| i.definition), Some(8));
+    assert!(p.outcome.reset.is_empty(), "{:?}", p.outcome);
+    let mut retyped = live.clone();
+    retyped[0].identity.as_mut().unwrap().type_oid = 23;
+    assert_eq!(plan(&rows, &retyped, T1).outcome.reset.len(), 1);
+    // Only the manifest says `secret`: the row keeps its confirmation, and with it the key counts.
+    confirm_row(&mut rows, &n, DataClass::Normal);
+    let manifest = HashMap::from([(data_class_key(&n), DataClass::Secret)]);
+    let kept = plan_with_manifest(&rows, Some(&manifest), &live, T1);
+    assert!(kept.outcome.reset.is_empty(), "{:?}", kept.outcome);
+    let manifest = HashMap::from([(data_class_key(&n), DataClass::Normal)]);
+    let reset = plan_with_manifest(&rows, Some(&manifest), &live, T1);
+    assert_eq!(reset.outcome.reset.len(), 1, "{:?}", reset.outcome);
+}
+
 #[test]
 fn a_table_swap_resets_the_class() {
     let mut rows = plan(&[], &[pg_col("t", "a", 10, 1, 25)], T0).rows;
@@ -1223,7 +1250,13 @@ async fn parents_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId
 /// empty) succeeds on every store, writes no row for them and keeps the other columns. The
 /// live set replaces every earlier column of the database.
 /// A store keeps the definition hash of a computed column (review-Q-2-1 F-1).
-async fn definitions_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId) {
+async fn definitions_conform(
+    store: &dyn ColumnStore,
+    tenant: TenantId,
+    node: NodeId,
+    user: UserId,
+    version: VersionId,
+) {
     let live = [computed_col("defs", "n", 95, 1, -42)];
     let (rows, _) = store.sync(tenant, node, &live, T0).await.unwrap();
     assert_eq!(store.list(tenant, node).await.unwrap(), rows);
@@ -1241,6 +1274,40 @@ async fn definitions_conform(store: &dyn ColumnStore, tenant: TenantId, node: No
         Some(UnconfirmedReason::Redefined)
     );
     assert_eq!(store.list(tenant, node).await.unwrap(), rows);
+
+    // Backlog D2-4: the sync of a migration stores the decided `secret` of a new or reset column,
+    // and leaves a column alone that was there. Backlog S-20: it holds over a new definition.
+    let n = cref("public", "defs", "n");
+    let made = cref("public", "defs", "made");
+    let live = |definition| {
+        [
+            computed_col("defs", "n", 95, 1, 43),
+            computed_col("defs", "made", 95, 2, definition),
+        ]
+    };
+    let decided = DecidedSecrets {
+        columns: vec![(n.clone(), user), (made.clone(), user)],
+        version,
+    };
+    let (_, o) = store
+        .sync_decided(tenant, node, None, &live(1), Some(&decided), T1)
+        .await
+        .unwrap();
+    assert_eq!(o.new, vec![made.clone()]);
+    let rows = store.list(tenant, node).await.unwrap();
+    assert_eq!(effective_class(row(&rows, &n)), DataClass::Personal);
+    assert_eq!(
+        row(&rows, &made).confirmed,
+        Some(Confirmation {
+            class: DataClass::Secret,
+            by: user,
+            at: T1,
+            version,
+        })
+    );
+    store.sync(tenant, node, &live(2), T2).await.unwrap();
+    let rows = store.list(tenant, node).await.unwrap();
+    assert_eq!(effective_class(row(&rows, &made)), DataClass::Secret);
 }
 
 async fn unfit_names_conform(store: &dyn ColumnStore, tenant: TenantId, node: NodeId) {
@@ -1395,7 +1462,14 @@ async fn memory_store_conforms() {
     )
     .await;
     unfit_names_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
-    definitions_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
+    definitions_conform(
+        &*w.s.databases.deps().columns,
+        w.team.id,
+        id,
+        w.alice,
+        row.desired_version,
+    )
+    .await;
     parents_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     manifest_resets_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
 }
@@ -1929,8 +2003,8 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     // Review K-1, C-2: this failed on the check constraint of `database_columns` before.
     let (ft, fnode, _, _) = seed_pg(&pool).await;
     unfit_names_conform(&store, ft, fnode).await;
-    let (dt, dnode, _, _) = seed_pg(&pool).await;
-    definitions_conform(&store, dt, dnode).await;
+    let (dt, dnode, duser, dv) = seed_pg(&pool).await;
+    definitions_conform(&store, dt, dnode, duser, dv).await;
     let (pt, pnode, _, _) = seed_pg(&pool).await;
     parents_conform(&store, pt, pnode).await;
     manifest_resets_conform(&store, pt, pnode).await;

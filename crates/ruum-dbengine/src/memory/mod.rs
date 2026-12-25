@@ -404,7 +404,10 @@ impl DatabaseEngine for MemoryEngine {
         match (up, synced) {
             (Err(e), _) => Err(EngineError::MigrationFailed(Box::new(e))),
             (Ok(_), Err(e)) => Err(e),
-            (Ok(catalog), Ok(_)) => Ok(MigrationOutcome { catalog }),
+            (Ok(catalog), Ok(_)) => Ok(MigrationOutcome {
+                catalog,
+                closed_to_public: Vec::new(),
+            }),
         }
     }
 

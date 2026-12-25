@@ -37,7 +37,9 @@
 
 use super::MaskingRules;
 use crate::databases::DatabaseService;
-use crate::databases::classes::{ColumnRow, ColumnSync, lens_spec, manifest_with_followers};
+use crate::databases::classes::{
+    ColumnRow, ColumnSync, DecidedSecrets, lens_spec, manifest_with_followers,
+};
 use crate::databases::query::postgres_mask::{parse_class_key, stricter};
 use crate::databases::query::{class_key, manifest_classes, own_schema};
 use crate::error::{Error, Result};
@@ -60,6 +62,12 @@ pub struct StrictSync {
 }
 
 impl StrictSync {
+    /// [`ColumnSync::deciding`]: the manifest has no key of these columns yet, which counts as
+    /// `personal`, so the stricter class of the store holds.
+    pub(crate) fn deciding(&mut self, decided: DecidedSecrets) {
+        self.columns.deciding(decided);
+    }
+
     /// The column sync, to call [`ColumnSync::finish`] after the engine call.
     pub fn columns(&self) -> &ColumnSync {
         &self.columns

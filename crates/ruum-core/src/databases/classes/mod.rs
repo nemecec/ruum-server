@@ -7,6 +7,8 @@
 //! - **Unconfirmed is `personal`.** The effective class of a column is its confirmed class, or
 //!   `personal` while no person confirmed it ([`effective_class`]). A suggestion (from an agent,
 //!   a person or the rules) never changes the effective class.
+//!   One exception on the strict side: a `secret` that a person decided with a migration holds from
+//!   the sync of that migration on, before its confirmation is written ([`DecidedSecrets`]).
 //! - **Only a person confirms.** `confirmColumnClasses` is users only (an agent gets `403
 //!   user_required` with the web URL of the database's Columns tab in `hint`, IDs only:
 //!   decision 0004-20, C-16) and needs `manage`. A confirmation writes a new manifest version
@@ -20,7 +22,8 @@
 //!   rebuild, a drop followed by an add of the same name, and a changed definition (a view
 //!   replaced in place, a generated expression or a function it calls changed, review-Q-2-1
 //!   F-1) clear the confirmation ([`UnconfirmedReason`]: `renamed`, `retyped`, `table_changed`,
-//!   `recreated`, `redefined`). SQLite has no
+//!   `recreated`, `redefined`). A `secret` column of a view or a generated one stays `secret` when
+//!   only its definition changed. SQLite has no
 //!   column identity in the engine (`identity: None`): the sync matches by schema, table and
 //!   column name, and a changed declared type counts as `retyped`. The SQLite resets that come
 //!   from parsing the DDL the platform runs (a rename or a table rebuild, decision 0004-5 b)
@@ -497,6 +500,17 @@ fn reset_reason(
     }
 }
 
+/// Whether a person made the confirmed `old` `secret`, in the store or in the `manifest`. A computed
+/// column that only computes something else (`redefined`) then keeps its row: without a class it
+/// would be `personal`, which more people read (backlog S-20: a release that changes the
+/// definition hash must not open a column).
+fn is_secret(old: &ColumnRow, manifest: Option<&HashMap<String, DataClass>>) -> bool {
+    old.confirmed.as_ref().is_some_and(|c| {
+        let key = manifest.and_then(|m| m.get(&data_class_key(&old.column)));
+        c.class == DataClass::Secret || key == Some(&DataClass::Secret)
+    })
+}
+
 /// Whether a column that takes the place of `old` with a reset can follow its parents: only when
 /// `old` did, and the reset takes no stricter class from it. Else a person who confirms the parent
 /// again would also confirm the values of a child that somebody had marked (review of SQL-SAFE, 2).
@@ -734,7 +748,9 @@ pub fn plan_with_manifest(
             }
             Some((j, by_identity)) => {
                 let old = &existing[*j];
-                match reset_reason(old, l, *by_identity) {
+                let reason = reset_reason(old, l, *by_identity)
+                    .filter(|r| *r != UnconfirmedReason::Redefined || !is_secret(old, manifest));
+                match reason {
                     None => {
                         let mut row = old.clone();
                         if row.data_type != l.data_type || row.identity != l.identity {
@@ -782,6 +798,47 @@ pub fn plan_with_manifest(
     }
     rows.sort_by(|a, b| a.column.cmp(&b.column));
     Plan { rows, outcome }
+}
+
+/// The columns that a person decided to be `secret` together with the migration that runs (in its
+/// approval, or as its author with `manage`), and who decided each (backlog D2-4). The
+/// confirmation of such a decision (manifest version, rows, journal entry) comes after the
+/// migration, in steps of its own. Between the two an unconfirmed column would be `personal`, which people
+/// with `view` can read. So the sync of the migration stores `secret` with the row of the column:
+/// the lens is built with it, and a confirmation that fails, or a server that stops, leaves the
+/// column hidden. The other classes wait for the confirmation: `personal` hides at least as much.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecidedSecrets {
+    pub columns: Vec<(ColumnRef, UserId)>,
+    /// The head manifest version before the migration; the confirmation names its own later.
+    pub version: VersionId,
+}
+
+impl DecidedSecrets {
+    /// Makes the columns `secret` that `plan` found new or reset. A column that was there keeps
+    /// its class, as in the confirmation (card PUBLISH-2, DATABASES-3).
+    fn apply(&self, plan: &mut Plan, now: OffsetDateTime) {
+        let touched: HashSet<&ColumnRef> = plan
+            .outcome
+            .new
+            .iter()
+            .chain(plan.outcome.reset.iter().map(|r| &r.column))
+            .collect();
+        for row in plan.rows.iter_mut().filter(|r| r.is_live()) {
+            let Some((_, by)) = self.columns.iter().find(|(c, _)| *c == row.column) else {
+                continue;
+            };
+            if touched.contains(&row.column) {
+                row.confirmed = Some(Confirmation {
+                    class: DataClass::Secret,
+                    by: *by,
+                    at: now,
+                    version: self.version,
+                });
+                row.unconfirmed_reason = None;
+            }
+        }
+    }
 }
 
 /// The lens of the rows: the class of every live column ([`resolved_classes`]).
@@ -903,6 +960,22 @@ pub trait ColumnStore: Send + Sync {
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
         now: OffsetDateTime,
+    ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
+        self.sync_decided(tenant, node, manifest, live, None, now)
+            .await
+    }
+
+    /// [`ColumnStore::sync_with`] of a migration for which a person decided `secret` columns: a
+    /// new or reset column of `decided` is `secret` from the first moment
+    /// ([`DecidedSecrets::apply`]), in the same transaction.
+    async fn sync_decided(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        manifest: Option<&HashMap<String, DataClass>>,
+        live: &[LiveColumn],
+        decided: Option<&DecidedSecrets>,
+        now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)>;
 
     /// [`ColumnStore::sync_with`] without a manifest, for tests.
@@ -962,6 +1035,8 @@ pub trait ColumnStore: Send + Sync {
             .await
     }
 
+    /// [`ColumnStore::confirm`] of the classes that a person decided with the approval
+    /// `approval_id`, which the journal entry names (backlog D2-4).
     async fn confirm_with_approval(
         &self,
         ctx: &Context,
@@ -1061,17 +1136,21 @@ fn find_live<'a>(rows: &'a mut [ColumnRow], c: &ColumnRef) -> Option<&'a mut Col
 
 #[async_trait]
 impl ColumnStore for MemoryColumnStore {
-    async fn sync_with(
+    async fn sync_decided(
         &self,
         tenant: TenantId,
         node: NodeId,
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
+        decided: Option<&DecidedSecrets>,
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut all = self.lock();
         let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
-        let p = plan_with_manifest(&existing, manifest, live, now);
+        let mut p = plan_with_manifest(&existing, manifest, live, now);
+        if let Some(decided) = decided {
+            decided.apply(&mut p, now);
+        }
         all.insert((tenant, node), p.rows.clone());
         Ok((p.rows, p.outcome))
     }
@@ -1358,6 +1437,7 @@ pub struct ColumnSync {
     node: NodeId,
     schema: &'static str,
     changed: AtomicBool,
+    decided: Option<DecidedSecrets>,
 }
 
 #[async_trait]
@@ -1368,6 +1448,11 @@ impl CatalogSync for ColumnSync {
 }
 
 impl ColumnSync {
+    /// Stores the `secret` columns that a person decided with the migration of this sync.
+    pub(crate) fn deciding(&mut self, decided: DecidedSecrets) {
+        self.decided = Some(decided);
+    }
+
     /// [`CatalogSync::sync`] with the rows of the database after the sync as the answer.
     pub(crate) async fn sync_rows(
         &self,
@@ -1375,7 +1460,13 @@ impl ColumnSync {
     ) -> std::result::Result<Vec<ColumnRow>, EngineError> {
         match self
             .service
-            .sync_catalog(self.tenant, self.node, self.schema, catalog)
+            .sync_catalog(
+                self.tenant,
+                self.node,
+                self.schema,
+                catalog,
+                self.decided.as_ref(),
+            )
             .await
         {
             Ok((rows, outcome)) => {
@@ -1441,6 +1532,7 @@ impl DatabaseService {
             node,
             schema: user_schema(engine),
             changed: AtomicBool::new(false),
+            decided: None,
         }
     }
 
@@ -1457,6 +1549,7 @@ impl DatabaseService {
         node: NodeId,
         schema: &str,
         catalog: &Catalog,
+        decided: Option<&DecidedSecrets>,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let live = live_columns(catalog, schema);
         let unfit = live.iter().filter(|l| !fits_store(&l.column)).count();
@@ -1469,8 +1562,10 @@ impl DatabaseService {
                 "columns with a name over 63 characters (or empty) get no class row; they count as personal"
             );
         }
-        // Only a column of a child table can follow, so only then the manifest matters.
-        let manifest = if live.iter().any(|l| !l.parents.is_empty()) {
+        // The manifest matters for a column of a child table, which can follow its parent, and for a
+        // computed column, which stays `secret` when only its definition changed.
+        let computed = |l: &LiveColumn| l.identity.is_some_and(|i| i.definition.is_some());
+        let manifest = if live.iter().any(|l| !l.parents.is_empty() || computed(l)) {
             Some(crate::privacy::postgres::head_classes(self, tenant, node).await?)
         } else {
             None
@@ -1478,7 +1573,14 @@ impl DatabaseService {
         let (rows, outcome) = self
             .deps
             .columns
-            .sync_with(tenant, node, manifest.as_ref(), &live, crate::now())
+            .sync_decided(
+                tenant,
+                node,
+                manifest.as_ref(),
+                &live,
+                decided,
+                crate::now(),
+            )
             .await?;
         if let Err(e) = self.remove_stale_keys(tenant, node, &rows).await {
             // The store holds the truth; the next sync removes the keys (see the module docs).
@@ -1518,7 +1620,9 @@ impl DatabaseService {
             Error::Internal("could not read the catalog of the database".into())
         })?;
         let schema = user_schema(engine.kind());
-        let (_, outcome) = self.sync_catalog(tenant, node, schema, &catalog).await?;
+        let (_, outcome) = self
+            .sync_catalog(tenant, node, schema, &catalog, None)
+            .await?;
         drop(lock);
         if outcome.classes_changed() {
             self.end_outdated_roles(tenant, node).await;

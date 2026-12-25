@@ -1938,6 +1938,15 @@ async fn masked_copy_contents(engine: &PostgresEngine, db: &DatabaseRef) -> Vec<
     contents
 }
 
+/// Backlog T-33: no place of a masked copy that its owner can read holds a value of a `personal` or
+/// a `secret` column. The same search finds the planted values in every place of the source, so a
+/// search that finds nothing at all fails.
+///
+/// It cannot search: the files of the cluster (dead rows and the WAL hold the source's values until
+/// a vacuum and a recycle), its server log and `pg_stat_statements`, and the raw statistics tables,
+/// which only a superuser reads (their views are searched). Text that the author wrote as code (a
+/// check, a function body, the query of a view, the label of an enum) is copied as it is: a value
+/// written there is not a value of a column, and the copy keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_whole_masked_copy_contains_neither_source_marker() {
     let Some(engine) = engine().await else { return };

@@ -96,8 +96,9 @@
 //!     column rows, `database.columns_confirmed`, the lens rebuild), so it runs after the
 //!     migration row is committed, still under the migration lock and before the database
 //!     shows the status from before the run (queries wait while it is `updating`). It is tried
-//!     twice; if it fails, the columns stay unconfirmed (`personal`), which fails safe, and the
-//!     server logs an error (backlog D2-4).
+//!     twice; if it fails, the columns stay unconfirmed (`personal`) and the server logs an error.
+//!     A column decided as `secret` does not wait for it: the catalog sync of step 9 stores that
+//!     class with the row of the column ([`DecidedSecrets`], backlog D2-4).
 //!
 //! A failed `up` (a failing statement, a deferred constraint at `COMMIT`, `CREATE SCHEMA` or
 //! `CREATE EXTENSION`, a timeout) leaves the schema, the rows, the column rows and the lens as
@@ -144,8 +145,8 @@ use super::access::approvals::{
 use super::access::grants::{self, GrantKind};
 pub use super::backups::{PublishRestore, PublishRestoreOf};
 use super::classes::{
-    ColumnRow, ConfirmItem, ConfirmRequest, DatabaseColumn, UnconfirmedReason, effective_class,
-    live_columns, user_schema,
+    ColumnRow, ConfirmItem, ConfirmRequest, DatabaseColumn, DecidedSecrets, UnconfirmedReason,
+    effective_class, live_columns, user_schema,
 };
 use super::query::postgres_mask::parse_class_key;
 use super::query::{self, GRANT_PROMPT_MINUTES, rules};
@@ -306,6 +307,9 @@ pub struct MigrationView {
     pub status: MigrationStatus,
     pub error: Option<String>,
     pub new_columns: Vec<DatabaseColumn>,
+    /// What the run took from `PUBLIC` (`table t`, `routine f()`). Like `new_columns`, only in
+    /// the answer of the run.
+    pub closed_to_public: Vec<String>,
     pub restore_point_id: Option<Uuid>,
     pub by: Actor,
     #[serde(with = "time::serde::rfc3339")]
@@ -322,6 +326,7 @@ impl MigrationView {
             status: row.status,
             error: row.error.clone(),
             new_columns,
+            closed_to_public: Vec::new(),
             restore_point_id: row.restore_point_id,
             by: row.actor,
             at: row.at,
@@ -491,6 +496,9 @@ pub(super) enum EngineTouch {
 pub struct PublishBatchOutcome {
     /// One status per input migration, in input order.
     pub applied: Vec<PublishMigrationStatus>,
+    /// What each input migration took from `PUBLIC`, in input order
+    /// ([`MigrationView::closed_to_public`]).
+    pub closed_to_public: Vec<Vec<String>>,
     /// Present when at least one new migration ran on the database.
     pub rollback: Option<PublishRollback>,
 }
@@ -821,10 +829,21 @@ fn touched(before: &[ColumnRow], after: &[ColumnRow]) -> (Vec<ColumnRef>, Vec<Co
             {
                 reset.push(r.column.clone())
             }
+            // Reset and `secret` at once ([`DecidedSecrets`]), or a `secret` that a new definition
+            // left as it was: a class that somebody decided with the migration still counts.
+            Some(b) if r.confirmed.is_some() && another_place(b, r) => reset.push(r.column.clone()),
             Some(_) => {}
         }
     }
     (new, reset)
+}
+
+/// Whether the column of a name is another one, or another type or definition, than before.
+fn another_place(before: &ColumnRow, after: &ColumnRow) -> bool {
+    match (before.identity, after.identity) {
+        (Some(a), Some(b)) => a != b,
+        _ => before.data_type != after.data_type,
+    }
 }
 
 /// `DatabaseColumn` of a column row (names of confirmers are left out).
@@ -904,6 +923,34 @@ struct Ran {
     lens_pending: bool,
     /// The columns a dry run would add.
     dry_columns: Vec<DatabaseColumn>,
+    /// [`ruum_dbengine::MigrationOutcome::closed_to_public`].
+    closed_to_public: Vec<String>,
+}
+
+/// The columns that a person decided to be `secret` with this run (the module docs, step 11): the
+/// decider of its approval, or its author with `manage`.
+fn decided_secrets(
+    author: &Actor,
+    author_confirms: bool,
+    data_classes: &HashMap<String, DataClass>,
+    decided: &[(ColumnRef, DataClass)],
+    decider: Option<UserId>,
+) -> Vec<(ColumnRef, UserId)> {
+    let secret = |class: &DataClass| *class == DataClass::Secret;
+    let by_decider = decider.into_iter().flat_map(|user| {
+        decided
+            .iter()
+            .filter(move |(_, class)| secret(class))
+            .map(move |(column, _)| (column.clone(), user))
+    });
+    let author = (author_confirms && author.is_user()).then_some(UserId(author.actor.id.0));
+    let by_author = author.into_iter().flat_map(|user| {
+        data_classes
+            .iter()
+            .filter(move |(_, class)| secret(class))
+            .filter_map(move |(key, _)| Some((column_of_key(key)?, user)))
+    });
+    by_decider.chain(by_author).collect()
 }
 
 impl DatabaseService {
@@ -1105,6 +1152,7 @@ impl DatabaseService {
         if migrations.is_empty() {
             return Ok(PublishBatchOutcome {
                 applied: Vec::new(),
+                closed_to_public: Vec::new(),
                 rollback: None,
             });
         }
@@ -1128,6 +1176,7 @@ impl DatabaseService {
             .map_err(|error| fail(0, error))?;
 
         let mut statuses = vec![PublishMigrationStatus::AlreadyApplied; migrations.len()];
+        let mut closed_to_public = vec![Vec::new(); migrations.len()];
         let mut pending_indices = Vec::new();
         let mut seen = HashSet::with_capacity(migrations.len());
         for (idx, m) in migrations.iter().enumerate() {
@@ -1160,6 +1209,7 @@ impl DatabaseService {
         if pending_indices.is_empty() {
             lock.release().await;
             return Ok(PublishBatchOutcome {
+                closed_to_public: vec![Vec::new(); statuses.len()],
                 applied: statuses,
                 rollback: None,
             });
@@ -1307,6 +1357,7 @@ impl DatabaseService {
                 Ok(written) => {
                     statuses[idx] = PublishMigrationStatus::Applied;
                     applied_ids.push(written.value.id);
+                    closed_to_public[idx] = written.value.closed_to_public;
                 }
                 Err(error) => {
                     // Kimi W-3a-m, 2: a run that committed (its row failed) or may have
@@ -1371,6 +1422,7 @@ impl DatabaseService {
         lock.release().await;
         Ok(PublishBatchOutcome {
             applied: statuses,
+            closed_to_public,
             rollback: Some(PublishRollback {
                 node_id: db.node_id,
                 mark,
@@ -1738,7 +1790,20 @@ impl DatabaseService {
         }
         let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));
         let ran = self
-            .run_engine(run, engine, take, pre_restore_point, &mut trace.touched)
+            .run_engine(
+                run,
+                engine,
+                take,
+                pre_restore_point,
+                decided_secrets(
+                    &run.ctx.actor,
+                    run.author_confirms,
+                    &run.data_classes,
+                    &decided,
+                    decider,
+                ),
+                &mut trace.touched,
+            )
             .await;
         let (ran, restore_point_id, before, after) = match ran {
             Ok(v) => v,
@@ -1905,7 +1970,10 @@ impl DatabaseService {
             },
         };
         Ok(Written {
-            value: MigrationView::of(&row, new_columns),
+            value: MigrationView {
+                closed_to_public: ran.closed_to_public,
+                ..MigrationView::of(&row, new_columns)
+            },
             change,
         })
     }
@@ -1923,6 +1991,7 @@ impl DatabaseService {
         engine: &dyn DatabaseEngine,
         take: Option<(Uuid, Take, OffsetDateTime)>,
         pre_restore_point: Option<Uuid>,
+        secrets: Vec<(ColumnRef, UserId)>,
         touched: &mut EngineTouch,
     ) -> Result<(Ran, Option<Uuid>, Vec<ColumnRow>, Vec<ColumnRow>)> {
         let d = self.deps();
@@ -1945,7 +2014,16 @@ impl DatabaseService {
         };
         let before = d.columns.list(tenant, node).await?;
         let key = d.queries.keys.engine_key(tenant, db.key_node_id).await?;
-        let sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
+        let mut sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
+        if !run.dry_run
+            && !secrets.is_empty()
+            && let Some(typed) = d.typed.get(tenant, node).await?
+        {
+            sync.deciding(DecidedSecrets {
+                columns: secrets,
+                version: typed.desired_version,
+            });
+        }
         if let Some((id, take, at)) = &take {
             d.approvals.take(tenant, node, *id, take, *at).await?;
         }
@@ -1966,6 +2044,7 @@ impl DatabaseService {
             sqlstate: None,
             lens_pending: false,
             dry_columns: Vec::new(),
+            closed_to_public: Vec::new(),
         };
         let applied = engine
             .apply_migration(&db.database_ref(), &key, &request, &sync)
@@ -1978,6 +2057,7 @@ impl DatabaseService {
         };
         match applied {
             Ok(outcome) => {
+                ran.closed_to_public = outcome.closed_to_public;
                 if run.dry_run {
                     let had: HashSet<&ColumnRef> = before
                         .iter()
@@ -2113,7 +2193,7 @@ impl DatabaseService {
                 .approval
                 .as_ref()
                 .map(|a| a.id)
-                .or_else(|| run.decided.as_ref().map(|d| d.approval_id));
+                .or_else(|| run.decided.as_ref().and_then(|d| d.approval_id));
             self.confirm_as(&person_ctx(tenant, user), node, &decided, approval_id)
                 .await;
         }
@@ -2139,8 +2219,8 @@ impl DatabaseService {
                 })
                 .collect(),
         };
-        // One retry: a failure leaves the columns unconfirmed (`personal`, fail safe), and the
-        // person confirms them again (backlog D2-4).
+        // One retry: a failure leaves the columns unconfirmed (`personal`; a decided `secret` is
+        // stored already), and the person confirms them again (backlog D2-4).
         let mut last = None;
         for _ in 0..2 {
             match self
@@ -2156,7 +2236,7 @@ impl DatabaseService {
                 tenant = %ctx.tenant,
                 %node,
                 error = %crate::providers::store::error_text(&e),
-                "the classes of a migration were not confirmed; the columns stay personal"
+                "the classes of a migration were not confirmed; its secret columns stay secret, the others personal"
             );
         }
     }

@@ -1047,43 +1047,174 @@ async fn copy_entry_points_only_work_in_the_masking_transaction() {
     close(owner).await;
 }
 
+/// A step 2 that fails leaves no copy, so no entry point either, and a second try of the same
+/// copy makes its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_opaque_function_tracks_changes_in_its_namespace() {
+async fn a_failed_masking_leaves_no_entry_point_and_a_second_try_works() {
+    let Some(engine) = engine().await else { return };
+    let err = probed_copy(
+        &engine,
+        "DO $$ BEGIN RAISE EXCEPTION 'in <%> with % entry points', current_database(),
+           (SELECT count(*) FROM pg_proc WHERE pronamespace = 'ruum_copy'::regnamespace); END $$",
+    )
+    .await
+    .expect_err("the copy fails");
+    let text = format!("{err:?}");
+    let name = text
+        .split_once("in <")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(name, _)| name.to_string())
+        .unwrap_or_else(|| panic!("no name in {text}"));
+    assert!(!text.contains("with 0 entry points"), "{text}");
+    let mut admin = engine.admin().await.unwrap();
+    let there: bool = sqlx::query_scalar(
+        "select exists (select 1 from pg_catalog.pg_database where datname = $1)",
+    )
+    .bind(&name)
+    .fetch_one(&mut *admin)
+    .await
+    .unwrap();
+    drop(admin);
+    assert!(!there, "{name} is still there");
+    let copy = probed_copy(&engine, "SELECT 1")
+        .await
+        .expect("a second try");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select count(*) from pg_namespace where nspname = 'ruum_copy'"
+        )
+        .await
+        .unwrap(),
+        "0"
+    );
+    close(owner).await;
+}
+
+/// The definition hash of the column `label` of the view `view`.
+fn label_hash(catalog: &Catalog, view: &str) -> i64 {
+    catalog
+        .table("public", view)
+        .and_then(|t| t.column("label"))
+        .and_then(|c| c.identity)
+        .and_then(|i| i.definition)
+        .unwrap_or_else(|| panic!("no definition of {view}.label"))
+}
+
+/// Backlog S-20: a string body has no dependency edge for what it reads, so a view that reaches
+/// one changes its hash with every definition of `public`. A view without such a function keeps
+/// its hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_body_function_tracks_changes_in_its_schema() {
     let Some(engine) = engine().await else { return };
     let f = Fixture::new(&engine).await;
     f.migrate(
-        "CREATE TABLE labels (caption text);
+        "CREATE TABLE labels (caption text, other text);
+         CREATE VIEW hop AS SELECT caption AS c FROM labels;
          CREATE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'one'::text $$;
-         CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT public.label_text() $$;
+         CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS
+           $$ SELECT public.label_text() || (SELECT c FROM public.hop) $$;
          CREATE VIEW label_view AS SELECT read_label() AS label;
-         CREATE VIEW plain_view AS SELECT 1 AS label;",
+         CREATE VIEW atomic_view AS SELECT 1 + 1 AS label;",
     )
     .await
     .unwrap();
-    let definitions = async || {
-        let catalog = engine.catalog(f.db()).await.unwrap();
-        let hash = |view| {
-            catalog
-                .table("public", view)
-                .unwrap()
-                .column("label")
-                .unwrap()
-                .identity
-                .unwrap()
-                .definition
-                .unwrap()
-        };
-        (hash("label_view"), hash("plain_view"))
-    };
-    let initial = definitions().await;
-    f.migrate("CREATE OR REPLACE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'two'::text $$")
-        .await.unwrap();
-    let changed = definitions().await;
-    assert_ne!(initial.0, changed.0);
-    f.migrate("ALTER TABLE labels RENAME COLUMN caption TO title")
+    let mut before = engine.catalog(f.db()).await.unwrap();
+    let plain = label_hash(&before, "atomic_view");
+    for (change, up) in [
+        (
+            "a function that the body calls",
+            "CREATE OR REPLACE FUNCTION label_text() RETURNS text LANGUAGE sql AS $$ SELECT 'two'::text $$",
+        ),
+        (
+            "a view that the body reads",
+            "CREATE OR REPLACE VIEW hop AS SELECT other AS c FROM labels",
+        ),
+        (
+            "the name of a column",
+            "ALTER TABLE labels RENAME COLUMN caption TO title",
+        ),
+        (
+            "the default of an argument",
+            "CREATE FUNCTION with_default(a int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT a $$",
+        ),
+    ] {
+        f.migrate(up).await.unwrap();
+        let now = engine.catalog(f.db()).await.unwrap();
+        assert_ne!(
+            label_hash(&before, "label_view"),
+            label_hash(&now, "label_view"),
+            "{change}"
+        );
+        assert_eq!(label_hash(&now, "atomic_view"), plain, "{change}");
+        before = now;
+    }
+}
+
+/// S-20, no repeated reset: the hash is the same in each session that reads it, after an
+/// `ANALYZE`, after rights that a role got, for functions that were made in another order with
+/// other OIDs, and in a copy, whose roles have other names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_digest_of_a_schema_is_the_same_everywhere() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let a = "CREATE FUNCTION a(p text DEFAULT 'x', q labels DEFAULT NULL) RETURNS text
+               LANGUAGE sql AS $$ SELECT p $$";
+    let b = "CREATE FUNCTION \"B\"(m mood) RETURNS mood LANGUAGE sql AS $$ SELECT m $$";
+    let made = f
+        .migrate(&format!(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok');
+             CREATE TABLE labels (caption text, m mood, up text GENERATED ALWAYS AS (upper(caption)) STORED);
+             {a}; {b};
+             CREATE AGGREGATE joined(text) (sfunc = textcat, stype = text);
+             CREATE OPERATOR ## (leftarg = text, rightarg = text, function = textcat);
+             CREATE FUNCTION read_label() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$;
+             CREATE VIEW label_view AS SELECT read_label() AS label;"
+        ))
         .await
         .unwrap();
-    let renamed = definitions().await;
-    assert_ne!(changed.0, renamed.0);
-    assert_eq!(initial.1, renamed.1);
+    let hash = label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view");
+    assert_eq!(
+        label_hash(&made.catalog, "label_view"),
+        hash,
+        "the session of the owner"
+    );
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    psql(
+        &mut owner,
+        "INSERT INTO labels VALUES ('x', 'ok'); ANALYZE;
+         GRANT EXECUTE ON FUNCTION a(text, labels) TO ruum_dbhost",
+    )
+    .await
+    .unwrap();
+    // The same functions again, in the other order: other OIDs.
+    psql(
+        &mut owner,
+        &format!("DROP FUNCTION a(text, labels); DROP FUNCTION \"B\"(mood); {b}; {a};"),
+    )
+    .await
+    .unwrap();
+    close(owner).await;
+    assert_eq!(
+        label_hash(&engine.catalog(f.db()).await.unwrap(), "label_view"),
+        hash,
+        "after ANALYZE, a grant and new OIDs"
+    );
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Full,
+            &key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        label_hash(&engine.catalog(&copy.database).await.unwrap(), "label_view"),
+        hash,
+        "in a copy"
+    );
 }

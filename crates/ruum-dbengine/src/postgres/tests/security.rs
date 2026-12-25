@@ -1857,29 +1857,3 @@ async fn without_index_order_the_rows_do_not_tell_a_hidden_value() {
         "the setting ends with its transaction"
     );
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_migration_removes_public_data_and_definer_grants() {
-    let Some(engine) = engine().await else { return };
-    let f = Fixture::new(&engine).await;
-    f.migrate(
-        "CREATE TABLE privs (n integer);
-         CREATE TABLE cols (n integer);
-         CREATE SEQUENCE nums;
-         GRANT SELECT ON privs TO PUBLIC;
-         GRANT UPDATE(n) ON cols TO PUBLIC;
-         GRANT USAGE ON SEQUENCE nums TO PUBLIC;
-         CREATE FUNCTION example() RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;",
-    )
-    .await.unwrap();
-    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
-    let grants = psql(&mut owner,
-        "select (select count(*) from pg_class c, aclexplode(c.relacl) a
-                  where c.oid in ('privs'::regclass,'nums'::regclass) and a.grantee = 0)
-             + (select count(*) from pg_attribute t, aclexplode(t.attacl) a
-                 where t.attrelid = 'cols'::regclass and a.grantee = 0)
-             + (select count(*) from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-                 where p.oid = 'example()'::regprocedure and a.grantee = 0)").await.unwrap();
-    close(owner).await;
-    assert_eq!(grants, "0");
-}

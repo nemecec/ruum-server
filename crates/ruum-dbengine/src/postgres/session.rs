@@ -17,9 +17,10 @@
 //! to [`cell_budget`] before they are decoded; the result ends there as `truncated`.
 
 use super::errors::{self, internal};
+use super::lens::ident;
 use super::pool::Lease;
 use super::values::{self, CellError, TypeFacts};
-use super::{DbState, PostgresEngine, catalog, setup, split};
+use super::{DbState, PostgresEngine, app_roles, catalog, setup, split};
 use crate::error::EngineError;
 use crate::model::*;
 use crate::role::{RoleKind, RoleRef};
@@ -603,8 +604,10 @@ pub(crate) async fn apply_migration(
     let _gate = engine.enter(&state).await?;
     let _ops = state.ops.lock().await;
     let _lens = state.lens.write().await;
+    // Before anything changes: a list that cannot be read runs nothing.
+    let apps = app_roles::names(engine, &state.name).await?;
     setup::drop_lens_now(engine, &state).await?;
-    let up = run_up(engine, &state, request).await;
+    let up = run_up(engine, &state, request, &apps).await;
     let synced = setup::sync_and_rebuild(engine, &state, sync, true).await;
     match (up, synced) {
         (Err(e), Ok(_)) => {
@@ -620,9 +623,12 @@ pub(crate) async fn apply_migration(
             state.lens_down.store(true, Ordering::SeqCst);
             Err(e)
         }
-        (Ok(catalog), Ok(_)) => {
+        (Ok((catalog, closed_to_public)), Ok(_)) => {
             state.lens_down.store(false, Ordering::SeqCst);
-            Ok(MigrationOutcome { catalog })
+            Ok(MigrationOutcome {
+                catalog,
+                closed_to_public,
+            })
         }
     }
 }
@@ -667,40 +673,77 @@ async fn cancel_backend(engine: &PostgresEngine, state: &DbState, kind: RoleKind
     let _ = sqlx::Connection::close(conn).await;
 }
 
-/// Remove grants to PUBLIC before publishing a migration. Run as the tenant owner,
-/// after deferred triggers, in the same transaction as the schema change.
-const REVOKE_PUBLIC_ACCESS: &str = "
-set constraints all immediate;
-set local search_path = pg_catalog, pg_temp;
-do $acl$
-declare target record;
-begin
-  for target in
-    select c.oid::regclass as relation, c.relkind
-      from pg_class c
-     where c.relnamespace = 'public'::regnamespace
-       and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
-       and (exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0)
-         or exists (select 1 from pg_attribute t, aclexplode(t.attacl) a
-                     where t.attrelid = c.oid and a.grantee = 0))
-  loop
-    execute format('revoke all privileges on %s %s from public',
-                   case when target.relkind = 'S' then 'sequence' else 'table' end,
-                   target.relation);
-  end loop;
-  for target in
-    select p.oid::regprocedure as routine
-      from pg_proc p
-     where p.pronamespace = 'public'::regnamespace and p.prosecdef
-       and exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-                    where a.grantee = 0)
-  loop
-    execute format('revoke execute on routine %s from public', target.routine);
-  end loop;
-end $acl$";
+/// Ends the deferred triggers of a migration, so none of them grants anything after
+/// [`close_to_public`], and resolves the names of that step in `pg_catalog` only.
+const BEFORE_CLOSE: &str = "set constraints all immediate; \
+     set local search_path = pg_catalog, pg_temp";
+
+/// The last step of a migration (backlog D2-7), as `owner` in its transaction: takes away what
+/// `PUBLIC` may do with the relations of the schema `public`, and its `EXECUTE` on the routines
+/// there that run with the rights of the owner (`SECURITY DEFINER`; Postgres gives `PUBLIC` that
+/// right on each new routine). The statement rules refuse a plain `GRANT ... TO PUBLIC`, but they
+/// do not see into a `DO` block or a function. Returns what it took away, for the author.
+///
+/// Who calls such a routine today goes on by name: the app roles of the database (`apps`) and the
+/// kinds of [`app_roles::ROUTINE_KINDS`]. `ruum_dbhost` gets the right as the mark that a later app
+/// role, and the roles of a copy, get it too ([`app_roles::routine_grants_sql`]). The kinds that only
+/// read through a lens get nothing: no lens reaches a routine of the tenant. A routine from which
+/// the author took the right of `PUBLIC` has no mark, so nobody gets anything on it. The app roles
+/// need nothing on a relation: they have their own rights there.
+async fn close_to_public(
+    conn: &mut PgConnection,
+    state: &DbState,
+    apps: &[String],
+) -> Result<Vec<String>, EngineError> {
+    sqlx::raw_sql(BEFORE_CLOSE)
+        .execute(&mut *conn)
+        .await
+        .map_err(errors::at_end)?;
+    let kinds = app_roles::ROUTINE_KINDS.map(|k| state.meta.role(k).to_string());
+    let mut keep: Vec<String> = apps.iter().chain(&kinds).map(|r| ident(r)).collect();
+    keep.push("ruum_dbhost".to_string());
+    let rows = sqlx::query(
+        "with me as (select oid from pg_roles where rolname = current_user)
+         select format('%s %s', case c.relkind when 'S' then 'sequence' when 'v' then 'view'
+                                  when 'm' then 'materialized view' else 'table' end,
+                       c.oid::regclass) as what,
+                format('revoke all privileges on %s %s from public',
+                       case c.relkind when 'S' then 'sequence' else 'table' end, c.oid::regclass) as sql
+           from pg_class c
+          where c.relnamespace = 'public'::regnamespace and c.relowner = (select oid from me)
+            and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+            and (exists (select 1 from aclexplode(c.relacl) a where a.grantee = 0)
+              or exists (select 1 from pg_attribute t, aclexplode(t.attacl) a
+                          where t.attrelid = c.oid and a.grantee = 0))
+         union all
+         select format('routine %s', p.oid::regprocedure),
+                format('grant execute on routine %1$s to %2$s; revoke execute on routine %1$s from public',
+                       p.oid::regprocedure, $1::text)
+           from pg_proc p
+          where p.pronamespace = 'public'::regnamespace and p.proowner = (select oid from me)
+            and p.prosecdef
+            and exists (select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                         where a.grantee = 0)",
+    )
+    .persistent(false)
+    .bind(keep.join(", "))
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| internal("list the rights of PUBLIC", e))?;
+    let mut closed = Vec::with_capacity(rows.len());
+    for row in rows {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(row.get::<String, _>("sql")))
+            .execute(&mut *conn)
+            .await
+            .map_err(errors::untrusted)?;
+        closed.push(row.get("what"));
+    }
+    closed.sort();
+    Ok(closed)
+}
 
 /// Runs `up` as `owner` in one transaction; returns the catalog it left (read inside the
-/// transaction). Rolls back on any failure and for a dry run.
+/// transaction) and what [`close_to_public`] took away. Rolls back on any failure and for a dry run.
 ///
 /// Limits (decision 0004-35): each statement runs with `statement_timeout` and `lock_timeout`
 /// set again to the request's timeout or to what is left of the migration's wall clock
@@ -711,7 +754,8 @@ async fn run_up(
     engine: &PostgresEngine,
     state: &DbState,
     request: &MigrationRequest,
-) -> Result<Catalog, EngineError> {
+    apps: &[String],
+) -> Result<(Catalog, Vec<String>), EngineError> {
     let statements = split::split(&request.up);
     for stmt in &statements {
         refuse_transaction_control(engine, stmt)?;
@@ -789,16 +833,19 @@ async fn run_up(
             return Err(e);
         }
     };
-    // The ACL pass forces deferred triggers before it removes grants.
+    // Deferred triggers of the migration run in `close_to_public`, else at `COMMIT`.
     lease.conn().set_max_message_len(Some(message_limit(None)));
-    if !request.dry_run
-        && let Err(e) = sqlx::raw_sql(REVOKE_PUBLIC_ACCESS)
-            .execute(lease.conn())
-            .await
-    {
-        lease.close().await;
-        return Err(errors::untrusted(e));
-    }
+    let closed = if request.dry_run {
+        Vec::new()
+    } else {
+        match close_to_public(lease.conn(), state, apps).await {
+            Ok(closed) => closed,
+            Err(e) => {
+                lease.close().await;
+                return Err(e);
+            }
+        }
+    };
     let end = if request.dry_run {
         "rollback"
     } else {
@@ -808,7 +855,7 @@ async fn run_up(
         Ok(_) => {
             lease.conn().set_max_message_len(None);
             lease.release(engine).await;
-            Ok(catalog)
+            Ok((catalog, closed))
         }
         Err(e) => {
             lease.close().await;

@@ -1232,7 +1232,8 @@ impl AppService {
                     if let Some(rb) = outcome.rollback {
                         rollbacks.push(rb);
                     }
-                    for (m, status) in list.iter().zip(outcome.applied.iter()) {
+                    let closed = outcome.closed_to_public.iter();
+                    for ((m, status), closed) in list.iter().zip(&outcome.applied).zip(closed) {
                         let status_str = match status {
                             PublishMigrationStatus::Applied => {
                                 applied_count += 1;
@@ -1240,12 +1241,16 @@ impl AppService {
                             }
                             PublishMigrationStatus::AlreadyApplied => "already_applied",
                         };
-                        runs.push(json!({
+                        let mut run = json!({
                             "binding": m.binding,
                             "database_id": live_db.node_id,
                             "name": m.name,
                             "status": status_str,
-                        }));
+                        });
+                        if !closed.is_empty() {
+                            run["closed_to_public"] = json!(closed);
+                        }
+                        runs.push(run);
                     }
                 }
                 Err(batch_err) => {

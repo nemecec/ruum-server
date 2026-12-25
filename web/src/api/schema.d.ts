@@ -6572,6 +6572,8 @@ export interface components {
             error: string | null;
             /** @description The columns the migration added, with their effective class. */
             new_columns: components["schemas"]["DatabaseColumn"][];
+            /** @description What this run took from `PUBLIC` in the schema `public` (Postgres), for example `table public.beds` or `routine public.total(integer)`. A migration leaves no right of `PUBLIC` on a relation, or on a routine that runs with the rights of its owner. The apps that are bound to the database keep the right to call such a routine. Only in the answer of the run; empty in a list and for a dry run. */
+            closed_to_public?: string[];
             restore_point_id: components["schemas"]["Uuid"] | null;
             by: components["schemas"]["ActorPair"];
             at: components["schemas"]["Timestamp"];
@@ -7097,6 +7099,8 @@ export interface components {
             name: string;
             /** @enum {string} */
             status: "pending" | "applied" | "already_applied" | "failed" | "rolled_back";
+            /** @description What the migration took from `PUBLIC` when this publish ran it, as in `DatabaseMigration`. Absent when it took nothing. */
+            closed_to_public?: string[];
         };
         /**
          * @description `pending`, `running`: the stages run. `ready`: a preview answers. `live`: the published
