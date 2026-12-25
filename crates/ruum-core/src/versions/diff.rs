@@ -134,7 +134,7 @@ pub struct DiffPluginInfo {
     pub priority: u32,
 }
 
-/// Computes diffs between versions. Results are cached by `(plugin, hash a, hash b)`
+/// Computes diffs between versions. Results are cached by `(plugins, hash a, hash b)`
 /// per tenant.
 #[async_trait]
 pub trait DiffService: Send + Sync {
@@ -285,9 +285,10 @@ const CACHE_RESULT_BYTES: usize = 1024 * 1024;
 /// answer is `409 conflict`.
 pub const MAX_ATTEMPTS: usize = 3;
 
-/// The plugin, whether the caller named it (then no other plugin may answer), the contents, and
-/// the tenant.
-type CacheKey = (String, bool, (Hash, Hash), TenantId);
+/// The plugins that may answer, best first; the contents; and the tenant. The plugins are part of the
+/// key because a file's name and type choose them, and when the first one fails the next one makes the
+/// result (backlog T-570). A plugin that the caller names is alone.
+type CacheKey = (Vec<String>, (Hash, Hash), TenantId);
 
 /// The cached results. When it is full it starts again.
 #[derive(Default)]
@@ -534,30 +535,32 @@ impl PluginDiffService {
             return Ok(None);
         };
         let content_type = b.content_type.clone().or(n.node_type.clone());
-        // The first plugin that takes content of this size, and whether a better one was left out.
-        let (chosen, left_out) = match forced {
-            Some(p) => (p.id().to_string(), false),
+        // The plugins that take content of this size, and whether a better one was left out.
+        let (chain, left_out) = match forced {
+            Some(p) => (vec![p.id().to_string()], false),
             None => {
                 let candidates = self.registry.candidates(&ContentInfo {
                     name: &n.name,
                     content_type: content_type.as_deref(),
                     head: &head,
                 });
-                let at = candidates
-                    .iter()
-                    .position(|(p, _)| size <= p.max_bytes())
-                    .ok_or_else(|| Error::Internal("no diff plugin matched".into()))?;
-                (candidates[at].0.id().to_string(), at > 0)
+                let fits = |p: &dyn DiffPlugin| size <= p.max_bytes();
+                let left_out = candidates.first().is_some_and(|(p, _)| !fits(*p));
+                let chain = candidates.iter().filter(|(p, _)| fits(*p));
+                (chain.map(|(p, _)| p.id().to_string()).collect(), left_out)
             }
         };
+        let chosen = chain
+            .first()
+            .ok_or_else(|| Error::Internal("no diff plugin matched".into()))?;
         let mut r = if chosen == super::plugins::BinaryPlugin::ID {
             // The sizes and the hashes say it all: no more is read than the head above.
             super::plugins::binary_result(a.size_bytes as u64, b.size_bytes as u64, equal)
         } else if equal {
-            super::plugins::equal_result(&chosen)
+            super::plugins::equal_result(chosen)
         } else {
             let hashes = (a.content_hash, b.content_hash);
-            let key = (chosen, forced.is_some(), hashes, ctx.tenant);
+            let key = (chain, hashes, ctx.tenant);
             match self.cached(&key) {
                 Some(r) => r,
                 None => {
@@ -673,7 +676,7 @@ mod tests {
 
     fn key(n: usize) -> CacheKey {
         let h = Hash::of(&n.to_be_bytes());
-        ("text@1.0.0".into(), false, (h, h), TenantId::new())
+        (vec!["text@1.0.0".into()], (h, h), TenantId::new())
     }
 
     /// Card FILES-SAFE, FILES-2: the cache is bounded in bytes, not only in results.
