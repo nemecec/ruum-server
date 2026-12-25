@@ -474,15 +474,24 @@ async fn read_tenant(
     .bind(tenant)
     .fetch_optional(&mut *conn)
     .await?;
-    row.map(|r| {
-        Ok(TenantAppSettings {
-            tenant_id: tenant,
-            slug: r.try_get("slug")?,
-            public_apps_approved: r.try_get("public_apps")?,
-            custom_domains_approved: r.try_get("custom_domains")?,
-        })
-    })
-    .transpose()
+    row.as_ref().map(tenant_row).transpose()
+}
+
+/// The time of a release: this server's clock, but never ahead of the database's. A release comes
+/// after the newest one of its app (migration 0091), so one server whose clock runs ahead would move
+/// the times of all later releases, and with them the next runs of scheduled jobs (backlog T-569).
+/// The caller holds the lock of the app's row.
+async fn release_time(conn: &mut sqlx::PgConnection) -> Result<OffsetDateTime> {
+    not_ahead(conn, crate::now()).await
+}
+
+/// `at`, or the database's time when that is earlier.
+pub(super) async fn not_ahead(
+    conn: &mut sqlx::PgConnection,
+    at: OffsetDateTime,
+) -> Result<OffsetDateTime> {
+    let earlier = sqlx::query_scalar("select least($1::timestamptz, clock_timestamp())");
+    Ok(earlier.bind(at).fetch_one(&mut *conn).await?)
 }
 
 /// Inserts the row of a deployment (in the caller's transaction).
@@ -1105,7 +1114,11 @@ impl PgAppStore {
         let Some(previous) = previous else {
             return Err(Error::not_found("app"));
         };
-        let now = crate::now();
+        let now = if d.is_release() {
+            release_time(&mut tx).await?
+        } else {
+            crate::now()
+        };
         let release = d.is_release().then(|| release_version(ctx, &d, None, now));
         if let Some((v, bytes)) = &release {
             insert_version(&mut tx, v, bytes).await?;
@@ -2733,7 +2746,7 @@ impl AppStore for PgAppStore {
             }
             None => None,
         };
-        let now = crate::now();
+        let now = release_time(&mut tx).await?;
         let (version, bytes) = release_version(ctx, &d, r.restored_from, now);
         insert_version(&mut tx, &version, &bytes).await?;
         let mut row = insert_row(&mut tx, ctx, &d, Some(version.id), now).await?;

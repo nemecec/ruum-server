@@ -204,15 +204,16 @@ pub fn quota_exceeded(needed: u64) -> Error {
     )
 }
 
-/// `409 conflict`: the static site files of a version are gone, so a rollback cannot restore it
-/// (card IMAGE-LIFE, backlog W2S-4).
+/// `409 conflict`: the static site files of a deployment are gone, so it cannot go live (card
+/// IMAGE-LIFE, backlog W2S-4). The text holds for a version that somebody goes back to and for a
+/// preview that somebody publishes (backlog T-569).
 pub(crate) fn version_files_gone(deployment: Uuid) -> Error {
     Error::Api(
         crate::error::ApiError::new(
             crate::error::ErrorCode::Conflict,
-            "the static files of this version are no longer available, so you cannot roll back to it",
+            "the static files of this deployment are no longer available, so it cannot go live",
         )
-        .with_hint("choose a newer version or deploy a new preview")
+        .with_hint("deploy a new preview and publish it, or go back to another version")
         .with_details(serde_json::json!({
             "reason": "version_files_gone",
             "deployment_id": deployment,
