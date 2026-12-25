@@ -21,8 +21,9 @@
 //!
 //! Postgres takes one lock for the whole cluster at the commit of a transaction that notifies, so
 //! all these writes would commit one after the other. Instead, while at least one gateway waits,
-//! one of the waiting requests of a server looks for all of them every [`LOOK_EVERY`]
-//! ([`GatewayFeed::wait_after`]). Nothing runs while no gateway waits, and no connection is kept.
+//! one of the waiting requests of a server looks for all of them every [`LOOK_EVERY`] and hands
+//! them what it read ([`GatewayFeed::wait_after`]). A request looks for itself only when it did not
+//! follow the last look, for example the first time. Nothing runs while no gateway waits, and no connection is kept.
 
 pub mod memory;
 pub mod postgres;
@@ -40,6 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// The most single items of one answer. More changes name whole workspaces.
@@ -417,13 +419,42 @@ pub trait GatewayInvalidationStore: Send + Sync {
     async fn sweep(&self, age: Duration, batch: u32) -> Result<u32>;
 }
 
+/// What one look for all found: everything between `from` and `look.now`.
+struct Shared {
+    from: Snapshot,
+    look: Look,
+    at: Instant,
+}
+
+/// What a look for all says to a reader at a snapshot.
+enum Told {
+    /// The reader has seen all of it.
+    Nothing,
+    /// What is new to it, perhaps with something that it has seen.
+    News,
+    /// Not enough: the reader looks for itself.
+    Unknown,
+}
+
+impl Shared {
+    fn tell(&self, after: &Snapshot) -> Told {
+        if *after == self.look.now {
+            Told::Nothing
+        } else if after.covers(&self.from) && self.look.now.covers(after) {
+            Told::News
+        } else {
+            Told::Unknown
+        }
+    }
+}
+
 /// The feed of one server.
 pub struct GatewayFeed {
     store: Arc<dyn GatewayInvalidationStore>,
-    /// Counts the looks that found something.
-    news: watch::Sender<u64>,
-    /// Held by the waiting request that looks for all of them; what it saw last.
-    looker: Mutex<Option<Snapshot>>,
+    /// The last look for all.
+    shared: watch::Sender<Option<Arc<Shared>>>,
+    /// Held by the waiting request that looks for all of them; what it saw last, and when.
+    looker: Mutex<Option<(Snapshot, Instant)>>,
     resyncs: AtomicU64,
     looks: AtomicU64,
 }
@@ -432,16 +463,21 @@ impl GatewayFeed {
     pub fn new(store: Arc<dyn GatewayInvalidationStore>) -> Self {
         Self {
             store,
-            news: watch::Sender::new(0),
+            shared: watch::Sender::new(None),
             looker: Mutex::new(None),
             resyncs: AtomicU64::new(0),
             looks: AtomicU64::new(0),
         }
     }
 
+    async fn look(&self, after: Option<&Snapshot>) -> Result<Look> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        self.store.look(after).await
+    }
+
     /// A cursor that begins now.
     pub async fn latest(&self) -> Result<FeedPage> {
-        let look = self.store.look(None).await?;
+        let look = self.look(None).await?;
         Ok(FeedPage {
             cursor: look.now.cursor(),
             resync: false,
@@ -464,21 +500,37 @@ impl GatewayFeed {
                 )));
             }
         };
-        let until = tokio::time::Instant::now() + wait;
-        // Before the first look: what commits after it wakes this request.
-        let mut news = self.news.subscribe();
+        let until = Instant::now() + wait;
+        let mut shared = self.shared.subscribe();
         let look_for_all = self.look_for_all();
         tokio::pin!(look_for_all);
         loop {
-            let look = self.store.look(Some(&after)).await?;
-            let page = self.page(&after, &look);
-            if page.resync || !page.items.is_empty() || tokio::time::Instant::now() >= until {
-                return Ok(page);
+            let last = shared.borrow_and_update().clone();
+            // Who does not wait asks for what is there now.
+            let last = last.filter(|s| !wait.is_zero() && s.at.elapsed() < LOOK_EVERY * 2);
+            let own;
+            let look = match last.as_ref().map(|s| (s.tell(&after), s)) {
+                Some((Told::Nothing, _)) => None,
+                Some((Told::News, s)) => Some(&s.look),
+                Some((Told::Unknown, _)) | None => {
+                    own = self.look(Some(&after)).await?;
+                    Some(&own)
+                }
+            };
+            if let Some(look) = look {
+                let page = self.page(&after, look);
+                if page.resync || !page.items.is_empty() {
+                    return Ok(page);
+                }
+                after = look.now.clone();
             }
-            after = look.now;
             tokio::select! {
-                () = tokio::time::sleep_until(until) => return Ok(page),
-                _ = news.changed() => {}
+                () = tokio::time::sleep_until(until) => return Ok(FeedPage {
+                    cursor: after.cursor(),
+                    resync: false,
+                    items: Vec::new(),
+                }),
+                _ = shared.changed() => {}
                 never = &mut look_for_all => match never {},
             }
         }
@@ -488,26 +540,32 @@ impl GatewayFeed {
     /// gets past the lock; when it goes, the next one goes on where it stopped.
     async fn look_for_all(&self) -> Infallible {
         let mut seen = self.looker.lock().await;
-        let mut warned: Option<tokio::time::Instant> = None;
+        let mut warned: Option<Instant> = None;
         loop {
-            tokio::time::sleep(LOOK_EVERY).await;
-            self.looks.fetch_add(1, Ordering::Relaxed);
-            match self.store.look(seen.as_ref()).await {
+            // After a time without readers it begins now: what changed before is not news to all.
+            let from = seen
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < LOOK_EVERY * 4)
+                .cloned();
+            if let Some((_, at)) = &from {
+                tokio::time::sleep_until(*at + LOOK_EVERY).await;
+            }
+            let from = from.map(|(snapshot, _)| snapshot);
+            match self.look(from.as_ref()).await {
                 Ok(look) => {
-                    // The first look of a server cannot say what is new: everybody looks once.
-                    let new = seen
-                        .as_ref()
-                        .is_none_or(|s| look.found != Found::Items(vec![]) || is_lost(s, &look));
-                    *seen = Some(look.now);
-                    if new {
-                        self.news.send_modify(|n| *n = n.wrapping_add(1));
+                    let at = Instant::now();
+                    *seen = Some((look.now.clone(), at));
+                    if let Some(from) = from {
+                        self.shared
+                            .send_replace(Some(Arc::new(Shared { from, look, at })));
                     }
                 }
                 Err(e) => {
                     if warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-                        warned = Some(tokio::time::Instant::now());
+                        warned = Some(Instant::now());
                         tracing::warn!(target: "ruum::gateway_feed", error = %e, "a look for changes failed");
                     }
+                    tokio::time::sleep(LOOK_EVERY).await;
                 }
             }
         }
@@ -549,7 +607,7 @@ impl GatewayFeed {
         self.resyncs.load(Ordering::Relaxed)
     }
 
-    /// How often this server looked for its waiting gateways.
+    /// How often this server asked its store what is new.
     pub fn looks(&self) -> u64 {
         self.looks.load(Ordering::Relaxed)
     }

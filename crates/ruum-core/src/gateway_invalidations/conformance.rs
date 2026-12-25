@@ -302,27 +302,45 @@ async fn a_transaction_adds_a_row_once(w: impl World) {
     assert_eq!(read(&feed, &mut cursor).await.items.len(), 1);
 }
 
-/// Card, point 1: ten readers that wait cost one look every 250 ms, hear of a commit within a
-/// second, and nothing looks when nobody waits.
+/// Card, point 1: ten readers that wait and come back cost one look every 250 ms together, hear
+/// of a commit within a second, and nothing looks when nobody waits.
 async fn waiting_readers_hear_of_a_commit_and_share_one_look(w: impl World) {
+    const READERS: u64 = 10;
+    const ROUNDS: usize = 4;
     let feed = Arc::new(w.feed());
     let cursor = feed.latest().await.unwrap().cursor;
     let mut readers = tokio::task::JoinSet::new();
-    for _ in 0..10 {
-        let (feed, cursor) = (feed.clone(), cursor.clone());
-        readers.spawn(async move { feed.wait_after(&cursor, Duration::from_secs(30)).await });
+    let (heard, mut hears) = tokio::sync::mpsc::unbounded_channel();
+    for _ in 0..READERS {
+        let (feed, mut cursor, heard) = (feed.clone(), cursor.clone(), heard.clone());
+        readers.spawn(async move {
+            for _ in 0..ROUNDS {
+                let page = feed.wait_after(&cursor, Duration::from_secs(30)).await;
+                let page = page.unwrap();
+                assert!(!page.resync);
+                heard.send(page.items).unwrap();
+                cursor = page.cursor;
+            }
+        });
     }
-    // The first look of a server wakes everybody, the later ones only for news.
-    tokio::time::sleep(LOOK_EVERY * 6).await;
-    let looks = feed.looks();
-    assert!((1..=6).contains(&looks), "{looks} looks for ten readers");
-    let k = key(TenantId::new());
-    let began = std::time::Instant::now();
-    w.write(k.clone()).await;
-    while let Some(page) = readers.join_next().await {
-        assert_eq!(page.unwrap().unwrap().items, [k.item(None)]);
+    tokio::time::sleep(LOOK_EVERY * 3).await;
+    let (looks, began) = (feed.looks(), std::time::Instant::now());
+    for _ in 0..ROUNDS {
+        let k = key(TenantId::new());
+        let written = std::time::Instant::now();
+        w.write(k.clone()).await;
+        for _ in 0..READERS {
+            assert_eq!(hears.recv().await.unwrap(), [k.item(None)]);
+        }
+        assert!(written.elapsed() < Duration::from_secs(1));
     }
-    assert!(began.elapsed() < Duration::from_secs(1));
+    while let Some(done) = readers.join_next().await {
+        done.unwrap();
+    }
+    // A few more, for a reader that a busy computer made miss a look.
+    let every = (began.elapsed().as_millis() / LOOK_EVERY.as_millis()) as u64 + 1;
+    let looked = feed.looks() - looks;
+    assert!(looked <= every + READERS, "{looked} looks, {every} periods");
 
     let looks = feed.looks();
     tokio::time::sleep(LOOK_EVERY * 3).await;

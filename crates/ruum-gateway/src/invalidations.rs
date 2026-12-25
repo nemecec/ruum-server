@@ -344,6 +344,10 @@ impl Follower {
     pub async fn step(&mut self, gw: &Gateway, feed: &dyn Feed) -> Duration {
         let metrics = &gw.feed_metrics;
         let error = match feed.changes(self.cursor.as_deref(), self.config.wait).await {
+            // Else it would drop the same entries again and again.
+            Ok(page) if !page.items.is_empty() && self.cursor.as_ref() == Some(&page.cursor) => {
+                FeedError::Failed("the same changes again".into())
+            }
             Ok(page) => {
                 *metrics
                     .last_answer
@@ -777,6 +781,32 @@ mod tests {
         domains.remove("new.example.ee");
         gw.on_journal_event(t, app, EventType::AppDomainRemoved, &data);
         assert_eq!(gw.domains.lookup("new.example.ee").await.unwrap(), None);
+    }
+
+    /// A core that says the same for ever does not keep the caches empty.
+    #[tokio::test]
+    async fn the_same_changes_again_drop_nothing() {
+        let (gw, hosts, domains, partners) = test_gateway();
+        let a = Tenant::new("acme", &hosts, &domains, &partners).await;
+        let again = || {
+            let item = NewInvalidation::tenant_apps_changed(a.id).item(Some("acme".into()));
+            page("c1", false, vec![item])
+        };
+        let feed = Script {
+            answers: Mutex::new(vec![page("c0", false, vec![]), again(), again(), again()].into()),
+            cursors: Mutex::default(),
+        };
+        let mut f = Follower::new(quick());
+        f.step(&gw, &feed).await;
+        a.warm(&gw).await;
+        assert_eq!(f.step(&gw, &feed).await, Duration::ZERO);
+        assert_ne!(a.kept(&gw), ALL);
+        a.warm(&gw).await;
+        for _ in 0..2 {
+            assert!(f.step(&gw, &feed).await > Duration::ZERO);
+            assert_eq!(a.kept(&gw), ALL);
+        }
+        assert_eq!(gw.feed_metrics.errors(), 2);
     }
 
     /// A core without the feed, an upgrade, a loss, a rollback, errors: the gateway keeps its

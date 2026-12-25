@@ -655,6 +655,16 @@ impl DomainStore for PgDomainStore {
                 .bind(now)
                 .execute(&mut *stx)
                 .await?;
+                // The next request can activate it: a gateway may keep that nobody could.
+                crate::gateway_invalidations::postgres::record_in(
+                    &mut stx,
+                    &crate::gateway_invalidations::NewInvalidation::domain_changed(
+                        tenant,
+                        None,
+                        Some(&host),
+                    ),
+                )
+                .await?;
             }
             stx.commit().await?;
             return Ok(());
