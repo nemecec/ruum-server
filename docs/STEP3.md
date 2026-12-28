@@ -809,7 +809,7 @@ without the system flag):
 | receipt token to report | `issue_reports_receipt_idx` | core (`resolveIssueReceipt`) |
 
 Two functions work for all tenants at once and find no tenant for a caller (card GW-FEED,
-migration 0094). `ruum_gateway_invalidations_read` returns the rows of the feed of changes for the
+migration 0097). `ruum_gateway_invalidations_read` returns the rows of the feed of changes for the
 gateways: IDs, kinds, host names and the tenant slug. `ruum_gateway_invalidations_sweep` deletes the
 rows that are older than five minutes. Only the core may execute them. The gateway gets the
 feed over the internal listener, with its own token.
@@ -1603,7 +1603,7 @@ published. The limit of one large cell and the classes of children and partition
   with `actor: partner`, `sub: partner:<key-id>`, `api` and `scopes`, no roles. Rate limits are
   per gateway process. **A revoked key stops within about a second**: the
   gateway follows the core's feed of changes (card GW-FEED, `ruum_core::gateway_invalidations`,
-  migration 0094). Without the feed it stops within the 3-second answer cache plus one request. Events (R-6) are still refused in a node22 manifest.
+  migration 0097). Without the feed it stops within the 3-second answer cache plus one request. Events (R-6) are still refused in a node22 manifest.
 - **API bindings as built (B-3b with G-3, run 32)**: `internal` and `external` `http` APIs bind
   (`events` waits for R-6). The internal gateway (`ruum-runtime-api`) answers
   `<binding>.<api>.ruum.internal` (the drivers write these names into the sandbox's

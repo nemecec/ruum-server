@@ -1,4 +1,4 @@
-//! The rows of the feed in Postgres (migration `0094_gateway_invalidations.sql`).
+//! The rows of the feed in Postgres (migration `0097_gateway_invalidations.sql`).
 
 use super::{
     Found, GatewayInvalidationStore, InvalidationItem, InvalidationKind, Look, MAX_ITEMS, MAX_SCAN,
