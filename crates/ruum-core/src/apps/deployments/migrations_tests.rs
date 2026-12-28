@@ -87,9 +87,12 @@ async fn make(s: &Services, c: &Context, parent: NodeId, name: &str, kind: NodeK
 }
 
 /// The apps area with a counting usage sink (and `node22` when asked), database bindings on.
-fn install(s: &mut Services, journal: Journal, node22: bool) -> Arc<MemoryUsageSink> {
+fn install(
+    s: &mut Services,
+    mut parts: crate::apps::AppParts,
+    node22: bool,
+) -> Arc<MemoryUsageSink> {
     let usage = Arc::new(MemoryUsageSink::new());
-    let mut parts = crate::apps::AppParts::memory(journal);
     parts.usage = usage.clone();
     let registry = crate::runtime::MemoryRegistry::new();
     let runtime_usage = Arc::new(crate::runtime::MemoryUsage::new());
@@ -97,6 +100,11 @@ fn install(s: &mut Services, journal: Journal, node22: bool) -> Arc<MemoryUsageS
         registry.clone(),
         runtime_usage.clone(),
     ));
+    let store: Arc<dyn AppRoleStore> = parts.app_roles.clone().unwrap_or_else(|| {
+        Arc::new(MemoryAppRoleStore::with_databases(
+            s.databases.deps().store.clone(),
+        ))
+    });
     crate::apps::install(s, parts).unwrap();
     if node22 {
         s.apps.set_node22(super::node22::Node22 {
@@ -108,9 +116,6 @@ fn install(s: &mut Services, journal: Journal, node22: bool) -> Arc<MemoryUsageS
             tokens: None,
         });
     }
-    let store: Arc<dyn AppRoleStore> = Arc::new(MemoryAppRoleStore::with_databases(
-        s.databases.deps().store.clone(),
-    ));
     let roles = Arc::new(AppRoles::new(
         store,
         s.databases.deps().store.clone(),
@@ -123,17 +128,14 @@ fn install(s: &mut Services, journal: Journal, node22: bool) -> Arc<MemoryUsageS
     usage
 }
 
-/// The journal the app store writes (`app.deployed`), read by the tests.
-type Journal = Option<Arc<crate::journal::memory::MemoryJournal>>;
-
-/// The in-memory services and their journal.
-fn memory() -> (Services, Journal) {
+/// Memory services and app stores that share their journal.
+fn memory() -> (Services, crate::apps::AppParts) {
     let (s, h) = Services::in_memory_with_handles();
-    (s, Some(h.journal))
+    (s, crate::apps::AppParts::memory(Some(h.journal)))
 }
 
-async fn world_on((mut s, journal): (Services, Journal), node22: bool) -> World {
-    let usage = install(&mut s, journal, node22);
+async fn world_on((mut s, parts): (Services, crate::apps::AppParts), node22: bool) -> World {
+    let usage = install(&mut s, parts, node22);
     let alice = s.identity.upsert_from_login(&login("alice")).await.unwrap();
     let team = s
         .tenants
@@ -1948,6 +1950,181 @@ async fn agent_publish_with_migrations_uses_approval_and_confirms_decider_classe
     an_approved_agent_publish_runs_the_migrations(&w, live, false).await;
 }
 
+/// The approval plan and the locked batch both read the current classes of the live target.
+async fn live_publish_checks_secret_classes(w: &World) {
+    use crate::databases::classes::LiveColumn;
+    use crate::databases::migrations::{PublishAuth, PublishMigration, PublishOf};
+    use crate::databases::query::agent_statements::HINT_SECRET_REACH;
+
+    let live = w.database(w.data, "Labels").await;
+    let app = w.app(w.data, "Labels app").await;
+    let agent = w.agent(Role::Edit).await;
+    let up = "create table totals as select 1 as total";
+    let name = "0001_totals";
+    let preview = w
+        .run(
+            &agent,
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_totals.sql", up)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        preview.state,
+        DeploymentState::Ready,
+        "{:?}",
+        preview.stages
+    );
+    let databases = &w.s.databases;
+    let deps = databases.deps();
+    let version = deps
+        .typed
+        .get(w.team.id, live)
+        .await
+        .unwrap()
+        .unwrap()
+        .desired_version;
+    // The test changes the live catalog metadata after the preview is ready.
+    let column = LiveColumn {
+        column: ruum_dbengine::ColumnRef {
+            schema: "public".into(),
+            table: "labels".into(),
+            column: "title".into(),
+        },
+        data_type: "text".into(),
+        identity: None,
+        parents: vec![],
+    };
+    deps.columns
+        .sync(w.team.id, live, std::slice::from_ref(&column), crate::now())
+        .await
+        .unwrap();
+    deps.columns
+        .confirm(&w.a(), live, &[(column.column, DataClass::Secret)], version)
+        .await
+        .unwrap();
+
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                preview.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, code, hint, details) = refusal(&err);
+    assert_eq!(
+        (status, code.as_str(), hint.as_deref()),
+        (403, "class_read_required", Some(HINT_SECRET_REACH))
+    );
+    assert_eq!(details["migration"], name);
+    let apps = &w.s.apps;
+    let dep = apps
+        .deps
+        .store
+        .get_deployment(w.team.id, app, preview.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest = dep.manifest.as_ref().unwrap();
+    let resolved = apps
+        .check_publish_bindings(&agent, app, dep.id, manifest)
+        .await
+        .unwrap();
+    let planned = apps
+        .deployment_migrations(w.team.id, &dep, manifest)
+        .await
+        .unwrap();
+    use crate::apps::approvals::{ApprovedDatabase, ApprovedMigration, ApprovedMigrations};
+    let approved = ApprovedMigrations {
+        approval_id: Some(Uuid::now_v7()),
+        decided_by: w.alice,
+        databases: vec![ApprovedDatabase {
+            database_id: live,
+            classes: Vec::new(),
+            migrations: vec![ApprovedMigration {
+                binding: "db".into(),
+                name: name.into(),
+            }],
+        }],
+    };
+    let err = apps
+        .preflight_live_migrations(&agent, &resolved, &planned, Some(&approved))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&err).1, "class_read_required");
+    apps.preflight_live_migrations(&w.a(), &resolved, &planned, None)
+        .await
+        .unwrap();
+    let db = deps.store.get(w.team.id, live).await.unwrap().unwrap();
+    let batch = [PublishMigration {
+        name: name.into(),
+        up: up.into(),
+        data_classes: Default::default(),
+    }];
+    let allowed = [name.to_string()].into_iter().collect();
+    let err = databases
+        .run_publish_batch(
+            &agent,
+            &db,
+            &batch,
+            false,
+            false,
+            None,
+            PublishAuth {
+                allowed_new: &allowed,
+                require_manage: false,
+                guard: None,
+            },
+            PublishOf {
+                app_id: app,
+                deployment_id: preview.id,
+            },
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&err.error).1, "class_read_required");
+    assert!(w.migrations(live).await.is_empty());
+    assert!(w.tables(live).await.is_empty());
+
+    let blocked = w
+        .run(
+            &agent,
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_totals.sql", up)],
+            None,
+        )
+        .await;
+    let error = &stage(&blocked, "migrations")["error"];
+    assert_eq!(error["code"], "class_read_required");
+    assert_eq!(error["hint"], HINT_SECRET_REACH);
+    assert_eq!(error["details"]["migration"], name);
+}
+
+#[tokio::test]
+async fn live_publish_checks_secret_classes_in_memory() {
+    live_publish_checks_secret_classes(&world().await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn live_publish_checks_secret_classes_in_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        let services = crate::nodes::copy_limits_tests::pg_services(pool.clone());
+        let w = world_on((services, crate::apps::AppParts::postgres(pool)), false).await;
+        live_publish_checks_secret_classes(&w).await;
+    })
+    .await;
+}
+
 /// An agent's publish with migrations: the approval lists them, the publish with the approval
 /// runs them as covered by it (`approval_id` on `database.migration_applied`), and with
 /// `columns` the decider's class of `plants.name` is confirmed as the decider's. Returns the
@@ -2641,9 +2818,11 @@ async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
 }
 
 /// Services whose Postgres databases live on the data cluster of `engine`.
-fn pg_services(engine: Arc<dyn ruum_dbengine::DatabaseEngine>) -> (Services, Journal) {
+fn pg_services(
+    engine: Arc<dyn ruum_dbengine::DatabaseEngine>,
+) -> (Services, crate::apps::AppParts) {
     use crate::databases::{DatabaseParts, Engines};
-    let (mut s, journal) = memory();
+    let (mut s, apps) = memory();
     let parts = DatabaseParts {
         engines: Engines {
             postgres: Some(engine),
@@ -2658,7 +2837,7 @@ fn pg_services(engine: Arc<dyn ruum_dbengine::DatabaseEngine>) -> (Services, Jou
         queries: s.databases.deps().queries.log.clone(),
     };
     crate::databases::install(&mut s, parts).unwrap();
-    (s, journal)
+    (s, apps)
 }
 
 async fn pg_drop(w: &World, nodes: &[NodeId]) {

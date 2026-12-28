@@ -502,6 +502,27 @@ pub(super) fn stage_to_api(e: StageError, retry_after: Option<u64>) -> Error {
     Error::Api(api)
 }
 
+/// The plan and the preflight check pending SQL against the live database's classes.
+async fn check_live_migration(
+    databases: &crate::databases::DatabaseService,
+    ctx: &Context,
+    live_db: &DatabaseRow,
+    m: &PlannedMigration,
+    allow_catalog_text: bool,
+    label: &str,
+) -> Result<()> {
+    check_statement_rules(m, live_db.engine, allow_catalog_text, label)
+        .await
+        .map_err(|e| stage_to_api(e, None))?;
+    if ctx.actor.is_agent() {
+        databases
+            .check_agent_secrets(live_db, &m.up)
+            .await
+            .map_err(|e| stage_to_api(run_failed(m, &e), None))?;
+    }
+    Ok(())
+}
+
 /// Validates a planned migration's SQL statements (and catalog-text rule when `!allow_catalog_text`).
 async fn check_statement_rules(
     m: &PlannedMigration,
@@ -707,9 +728,9 @@ pub(super) fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
                 // D-2's other conflicts (the database does not serve: trashed, failed); a
                 // name taken with another `up` is told apart by the caller.
                 ErrorCode::Conflict => ("migrations_failed", a.hint.clone()),
-                ErrorCode::StatementNotAllowed | ErrorCode::ValidationFailed => {
-                    ("migration_refused", a.hint.clone())
-                }
+                ErrorCode::StatementNotAllowed
+                | ErrorCode::ClassReadRequired
+                | ErrorCode::ValidationFailed => ("migration_refused", a.hint.clone()),
                 _ => ("migrations_failed", a.hint.clone()),
             };
             let mut e = stage_error(
@@ -959,9 +980,15 @@ impl AppService {
                 if new_runs > MAX_NEW_RUNS {
                     return Err(stage_to_api(too_many(m), None));
                 }
-                check_statement_rules(m, live_db.engine, false, "approval migration")
-                    .await
-                    .map_err(|e| stage_to_api(e, None))?;
+                check_live_migration(
+                    &db_bindings.databases,
+                    ctx,
+                    &live_db,
+                    m,
+                    false,
+                    "approval migration",
+                )
+                .await?;
                 migrations_json.push(json!({
                     "binding": m.binding,
                     "database_id": live_db.node_id,
@@ -1125,9 +1152,15 @@ impl AppService {
                 }
             }
             for m in pending {
-                check_statement_rules(m, live_db.engine, is_user, "live migration")
-                    .await
-                    .map_err(|e| stage_to_api(e, None))?;
+                check_live_migration(
+                    &db_bindings.databases,
+                    ctx,
+                    &live_db,
+                    m,
+                    is_user,
+                    "live migration",
+                )
+                .await?;
             }
         }
         Ok(allowed)
@@ -1423,7 +1456,7 @@ impl AppService {
         for m in planned {
             by_binding.entry(m.binding.as_str()).or_default().push(m);
         }
-        self.check_new_runs(ctx, &by_binding, granted).await?;
+        self.check_preview_plan(ctx, &by_binding, granted).await?;
         for (binding, list) in by_binding {
             let databases = match self.db() {
                 Some(db) => db.databases.clone(),
@@ -1503,7 +1536,7 @@ impl AppService {
     /// that would reach the engine) are at most [`MAX_NEW_RUNS`]; else the stage fails with
     /// `quota_exceeded`, hint `too_many_migrations`, and nothing runs (review of W-2d, Kimi
     /// fresh pass 2: every run makes a restore point, a full copy of the branch on Postgres).
-    async fn check_new_runs(
+    async fn check_preview_plan(
         &self,
         ctx: &Context,
         by_binding: &BTreeMap<&str, Vec<&PlannedMigration>>,
@@ -1516,7 +1549,30 @@ impl AppService {
         let mut new = 0usize;
         for (binding, list) in by_binding {
             let (branch, _) = self.migration_branch(ctx, binding, granted).await?;
+            // Check the source even when a reused preview branch already applied the file.
+            let live = if ctx.actor.is_agent() {
+                let source = branch.branch_of.ok_or_else(|| target_failed(binding))?;
+                let row = db
+                    .row(ctx.tenant, source)
+                    .await
+                    .map_err(|_| target_failed(binding))?;
+                Some(row.ok_or_else(|| target_failed(binding))?)
+            } else {
+                None
+            };
             for m in list {
+                if let Some(live) = &live
+                    && store
+                        .applied_migration(ctx.tenant, live.node_id, &m.name)
+                        .await
+                        .map_err(|e| run_failed(m, &e))?
+                        .is_none()
+                {
+                    db.databases
+                        .check_agent_secrets(live, &m.up)
+                        .await
+                        .map_err(|e| run_failed(m, &e))?;
+                }
                 let applied = store
                     .applied_migration(ctx.tenant, branch.node_id, &m.name)
                     .await

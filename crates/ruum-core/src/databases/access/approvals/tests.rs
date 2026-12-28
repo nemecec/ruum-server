@@ -715,10 +715,17 @@ async fn conformance(
     );
 
     // A statement: approve, then take once with the same hash, by the same agent.
-    let (st, _) = store
-        .request(&agent, new_request(&s, ApprovalSubject::Statement, 1), t0)
-        .await
-        .unwrap();
+    let sql = "merge into t using t2 on true when matched then delete";
+    let footprint = crate::databases::query::postgres_mask::Footprint::of(
+        ruum_dbengine::EngineKind::Postgres,
+        sql,
+        &Default::default(),
+    );
+    let mut request = new_request(&s, ApprovalSubject::Statement, 1);
+    request.statement = Some(sql.into());
+    request.reasons = footprint.destructive_reasons().to_vec();
+    let (st, _) = store.request(&agent, request, t0).await.unwrap();
+    assert_eq!(st.reasons, [ApprovalReason::DeleteWithoutWhere]);
     assert_eq!(st.params, QueryLogEntry::hide_params(&[json!("v")]));
     let take = |hash: u8, agent: AgentId, subject| Take {
         agent,

@@ -3122,6 +3122,14 @@ async fn agent_statement_approvals_end_to_end_on_postgres() {
     pg.grant(GrantKind::WriteLive).await;
     pg.grant_to(other_agent.id, GrantKind::WriteLive).await;
 
+    let matched = pg
+        .pending_approval(
+            &agent,
+            write("merge into orders using orders as source on true when matched then delete"),
+        )
+        .await;
+    assert_eq!(matched.reasons, [ApprovalReason::DeleteWithoutWhere]);
+
     let approve = |id: Uuid| {
         let s = pg.w.s.databases.clone();
         let agents = pg.w.s.agents.clone();

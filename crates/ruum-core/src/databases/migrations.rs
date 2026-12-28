@@ -132,11 +132,8 @@
 //! engine runs `up` (step 8). The app publish and the preview deploy call it without the
 //! REST layer; card D-2 does not call it from `apps/`.
 //!
-//! A decision made elsewhere (card W-3b: one decision covers the migration approvals of a
-//! publish) reaches the run through the approval rows of A-2: the publish asks with
-//! `request_migration`, the person's decision marks those rows `approved` (with the classes on
-//! their planned columns), and the publish passes each row's ID and the [`Take`] of its name
-//! and `up` as an [`ApprovalUse`].
+//! An approved app publish carries the person's decision in [`DecidedElsewhere`]. Each pending
+//! migration checks the live column classes under the database migration lock before it runs.
 
 pub(super) mod store;
 #[cfg(test)]
@@ -1139,7 +1136,7 @@ impl DatabaseService {
 
     /// An agent's migration on real data never moves the values of a `secret` column to a place
     /// without a class ([`query::agent_statements::check_secret_reach`], card A2W).
-    async fn check_agent_secrets(&self, db: &DatabaseRow, up: &str) -> Result<()> {
+    pub(crate) async fn check_agent_secrets(&self, db: &DatabaseRow, up: &str) -> Result<()> {
         use query::agent_statements::{check_secret_reach, classes_now};
         let engine = self
             .deps()
@@ -2090,12 +2087,21 @@ impl DatabaseService {
                 version: typed.desired_version,
             });
         }
-        if let Some((id, take)) = &take {
+        if let Some((id, _)) = &take {
             // Again: the wait and the restore point take a while (card A2W). Only an agent has an
             // approval; it was asked for on real data, where the migration needs `manage`.
             query::agent_statements::access_now(self, ctx, db, Role::Manage, "").await?;
             self.require_approver(tenant, node, *id).await?;
+        }
+        if ctx.actor.is_agent()
+            && !matches!(
+                db.branch_data,
+                Some(DataCopy::Masked | DataCopy::SchemaOnly)
+            )
+        {
             self.check_agent_secrets(db, &run.up).await?;
+        }
+        if let Some((id, take)) = &take {
             let at = micros(crate::now());
             d.approvals.take(tenant, node, *id, take, at).await?;
         }
