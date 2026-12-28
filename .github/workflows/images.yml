@@ -222,11 +222,9 @@ jobs:
           # by every job of ci.yml, so a layer from it could be somebody else's binary, and this job
           # signs what it builds. tests/run.sh refuses a cache in this file.
           no-cache: true
-      # Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after Push on 2026-12-25.
-      # Wait for the pushed digest with a few short tries before the scan; a digest that never
-      # becomes readable fails the job (printing the registry error only on final failure so a
-      # later scan finding is never mistaken for MANIFEST_UNKNOWN by release.sh), and the Trivy
-      # scan itself still runs once and fails at once on any finding.
+      # Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after a push (2026-12-25). A few short
+      # tries; a digest that never comes fails the job. The registry's error is printed only then. The
+      # scan below runs once and is as strict as before.
       - name: Wait for the pushed digest on ghcr.io
         env:
           DIGEST: ${{ steps.push.outputs.digest }}

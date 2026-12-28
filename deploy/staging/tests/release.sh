@@ -1323,6 +1323,22 @@ called "gh run rerun 301 --repo nemecec/ruum-server --failed" "reruns the failed
 has 'failed job "publish ruum-server": an infrastructure error and no failed test (rerun allowed)' "classifies MANIFEST_UNKNOWN as an infrastructure error"
 order "gh run rerun 301" "secrets-push.sh platform" "the platform step waits for the rerun image job"
 
+setup digestnevercame
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-server\tWait for the pushed digest on ghcr.io\t2026-12-25T10:00:00Z ##[error]ghcr.io/nemecec/ruum-server@sha256:0000 did not become readable on ghcr.io after 6 tries\n' >"$S/log-301"
+release ops/x
+code 0 "a pushed digest that did not come is an infrastructure error, too"
+called "gh run rerun 301 --repo nemecec/ruum-server --failed" "... and the failed image job runs again once"
+
+setup scanfinding
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z Total: 1 (CRITICAL: 1)\n' >"$S/log-301"
+release ops/x
+code 1 "a finding of the image scan stops the release"
+not_called "gh run rerun" "... and is never run again"
+
 setup manifestunknowntest
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"

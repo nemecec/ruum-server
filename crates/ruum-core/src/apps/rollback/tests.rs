@@ -2849,11 +2849,15 @@ async fn a_trash_between_decision_and_release_ends_an_automatic_rollback() {
 
     for (name, restore) in [("trash-then-restore", true), ("trash-stays-trashed", false)] {
         let app = w.app(name).await;
-        let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+        let v1 = w
+            .publish_static(app, &format!("{name}-1"), "<h1>v1</h1>")
+            .await;
         let now = crate::now();
         w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
             .await;
-        let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+        let v2 = w
+            .publish_static(app, &format!("{name}-2"), "<h1>v2</h1>")
+            .await;
         w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
 
         let now = crate::now();

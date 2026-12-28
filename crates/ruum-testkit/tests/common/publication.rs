@@ -1343,7 +1343,7 @@ pub fn cases() -> Vec<Case> {
                 );
 
                 for attempt in 0..2u8 {
-                    let minute = LimitMinute::start(cx).await;
+                    let minute = LimitMinute::start(&cx).await;
 
                     // IP 1 gets 2 requests; 3rd hits per-visitor limit (429 + Retry-After) without
                     // consuming the database's 3rd slot.
@@ -1454,7 +1454,7 @@ pub fn cases() -> Vec<Case> {
 
                 // IP 1 uses 1 slot on server A and 1 slot on server B -> 3rd on server A gets 429.
                 for attempt in 0..2u8 {
-                    let minute = LimitMinute::start(cx).await;
+                    let minute = LimitMinute::start(&cx).await;
 
                     let r1 = send(&server_a, "198.51.100.10:5000").await;
                     check!(
