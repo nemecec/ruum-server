@@ -14,9 +14,42 @@ struct Pair {
     a: Arc<dyn JobStore>,
     b: Arc<dyn JobStore>,
     pool: Option<sqlx::PgPool>,
+    mem: Option<Arc<MemoryJobStore>>,
 }
 
 impl Pair {
+    /// Moves the open run's lease into the past so tests that already proved a live lease
+    /// holds do not depend on a short wall-clock lease (backlog T-551).
+    async fn expire_now(&self, key: &JobKey) {
+        if let Some(pool) = &self.pool {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let done = sqlx::query(
+                "update app_jobs set lease_until = clock_timestamp() - interval '1 second' \
+                 where tenant_id = $1 and app_node_id = $2 and job = $3 and run_id is not null",
+            )
+            .bind(key.tenant)
+            .bind(key.app)
+            .bind(&key.job)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(done.rows_affected(), 1, "expire_now: {key:?}");
+            tx.commit().await.unwrap();
+        } else if let Some(mem) = &self.mem {
+            let mut rows = mem.lock();
+            let run = rows
+                .jobs
+                .get_mut(key)
+                .and_then(|j| j.run.as_mut())
+                .expect("open run to expire");
+            run.until = tokio::time::Instant::now();
+        }
+    }
+
     async fn system(&self, sql: &'static str, t: TenantId, id: Uuid, value: Uuid) {
         let Some(pool) = &self.pool else { return };
         let mut tx = pool.begin().await.unwrap();
@@ -108,8 +141,25 @@ fn record(job: &str, run: Option<Uuid>, slot: OffsetDateTime, outcome: &str) -> 
     }
 }
 
-async fn ran_out() {
-    tokio::time::sleep(SHORT * 3).await;
+/// Waits until the store itself reports `run`'s lease as expired, instead of sleeping a
+/// fixed duration (backlog T-551).
+async fn wait_expired(store: &dyn JobStore, key: &JobKey, run: Uuid) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if store
+            .run(key, run)
+            .await
+            .unwrap()
+            .is_some_and(|open| open.expired)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lease of {key:?} ({run}) did not expire in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, others: NodeId) {
@@ -239,7 +289,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert_eq!(due.next_due, t2);
     let lapsed = new_run(&due, SHORT);
     assert!(a.claim(&lapsed).await.unwrap());
-    ran_out().await;
+    wait_expired(b.as_ref(), &key, lapsed.run).await;
     assert_eq!(
         a.mark_started(&key, lapsed.run, LONG).await.unwrap(),
         Marked::NotClaimed
@@ -264,18 +314,19 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         b.mark_started(&key, again.run, SHORT).await.unwrap(),
         Marked::Yes
     );
-    ran_out().await;
+    wait_expired(b.as_ref(), &key, again.run).await;
     let lost = b.expired(10).await.unwrap().remove(0).1;
     assert!(lost.started);
     assert!(!a.expire(&key, &lost, t2, None).await.unwrap());
 
     // A run that goes on renews its lease also after it ran out: it is not ended then.
+    // Renew with LONG so slow Postgres never expires it before the live assertions, then
+    // expire its lease explicitly to test the post-expiry cleanup below (backlog T-551).
     let r = record("nightly", Some(lost.id), t2, "lost");
-    assert!(b.renew(&key, lost.id, SHORT * 4).await.unwrap());
+    assert!(b.renew(&key, lost.id, LONG).await.unwrap());
     assert_eq!(a.expired(10).await.unwrap(), vec![]);
     assert!(!a.expire(&key, &lost, t2, Some(&r)).await.unwrap());
-    ran_out().await;
-    ran_out().await;
+    h.expire_now(&key).await;
     let lost = OpenRun {
         lease: b.expired(10).await.unwrap().remove(0).1.lease,
         ..lost
@@ -327,7 +378,7 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
     assert_eq!(a.due(t2, 9, 10, None).await.unwrap().0.len(), 4);
     let mine: Vec<DueJob> = a.due(t2, 9, 10, None).await.unwrap().0;
     let mine: Vec<&DueJob> = mine.iter().filter(|d| d.key.tenant == t).collect();
-    let (one, two) = (new_run(mine[0], LONG), new_run(mine[1], SHORT));
+    let (one, two) = (new_run(mine[0], LONG), new_run(mine[1], LONG));
     assert!(a.claim(&one).await.unwrap() && b.claim(&two).await.unwrap());
     assert_eq!(names(&a.due(t2, 2, 10, None).await.unwrap().0), ["z"]);
     let third = new_run(mine[2], LONG);
@@ -335,18 +386,20 @@ async fn conforms(h: &Pair, t: TenantId, apps: [NodeId; 3], other: TenantId, oth
         !a.claim(&third).await.unwrap(),
         "over the runs of the tenant"
     );
-    ran_out().await;
+    h.expire_now(&two.due.key).await;
     assert!(b.claim(&third).await.unwrap(), "it waited and was not lost");
 }
 
 #[tokio::test]
 async fn memory_store_conforms() {
-    let s: Arc<dyn JobStore> = Arc::new(MemoryJobStore::default());
+    let mem = Arc::new(MemoryJobStore::default());
+    let s: Arc<dyn JobStore> = mem.clone();
     let id = || NodeId(Uuid::now_v7());
     let h = Pair {
         a: s.clone(),
         b: s,
         pool: None,
+        mem: Some(mem),
     };
     let (t, other) = (TenantId(Uuid::now_v7()), TenantId(Uuid::now_v7()));
     conforms(&h, t, [id(), id(), id()], other, id()).await;
@@ -357,6 +410,7 @@ fn pg(pool: &sqlx::PgPool) -> Pair {
         a: Arc::new(PgJobStore::new(pool.clone())),
         b: Arc::new(PgJobStore::new(pool.clone())),
         pool: Some(pool.clone()),
+        mem: None,
     }
 }
 
@@ -549,7 +603,7 @@ async fn postgres_a_purge_and_the_end_of_a_run_do_not_deadlock(pool: sqlx::PgPoo
         (run.tenant_runs, run.record) = (99, Some(record("j", None, T0, "missed")));
         if change == "finish" || change == "expire" {
             assert!(h.a.claim(&run).await.unwrap());
-            ran_out().await;
+            wait_expired(h.a.as_ref(), &due.key, run.run).await;
         }
         let open = h.a.run(&due.key, run.run).await.unwrap();
 

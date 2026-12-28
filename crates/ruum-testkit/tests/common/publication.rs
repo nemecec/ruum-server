@@ -40,6 +40,24 @@ async fn can(cx: &Ctx, subject: &SubjectRef, perm: &str, node: NodeId) -> Result
         .map_err(|e| Fail::Failed(format!("authz check failed: {e}")))
 }
 
+/// Waits until the current UTC 60-second rate-limit window has at least 10 seconds left when
+/// running against the UTC-minute-aligned Postgres limiter, so HTTP rate-limit assertions do not
+/// straddle a minute boundary (backlog T-572).
+async fn wait_away_from_public_limit_boundary(cx: &Ctx) {
+    if cx.state.services.public_query_limiter.new_process().is_none() {
+        return;
+    }
+    let window = ruum_core::databases::query::PUBLIC_LIMIT_WINDOW_SECS;
+    loop {
+        let into = ruum_core::now().unix_timestamp().rem_euclid(window);
+        if into < window - 10 {
+            return;
+        }
+        let wait = u64::try_from(window - into).unwrap_or(1);
+        tokio::time::sleep(std::time::Duration::from_millis(wait * 1000 + 100)).await;
+    }
+}
+
 async fn can_read_public_schema(
     cx: &Ctx,
     subject: &SubjectRef,
@@ -1289,32 +1307,64 @@ pub fn cases() -> Vec<Case> {
                     bad_auth.status()
                 );
 
-                // IP 1 gets 2 requests; 3rd hits per-visitor limit (429 + Retry-After) without
-                // consuming the database's 3rd slot.
-                for _ in 0..2 {
-                    let r = send_from("203.0.113.10:5000", None).await;
-                    check!(r.status().as_u16() == 200, "got {}", r.status());
+                let window = ruum_core::databases::query::PUBLIC_LIMIT_WINDOW_SECS;
+                let uses_pg_window = cx
+                    .state
+                    .services
+                    .public_query_limiter
+                    .new_process()
+                    .is_some();
+                for attempt in 0..2u8 {
+                    wait_away_from_public_limit_boundary(cx).await;
+                    let w0 = ruum_core::now().unix_timestamp().div_euclid(window);
+                    let ip_base = 10 + attempt * 10;
+                    let ip1_a = format!("203.0.113.{ip_base}:5000");
+                    let ip1_b = format!("203.0.113.{ip_base}:5001");
+                    let ip2 = format!("203.0.113.{}:5000", ip_base + 1);
+                    let ip3 = format!("203.0.113.{}:5000", ip_base + 2);
+
+                    // IP 1 gets 2 requests; 3rd hits per-visitor limit (429 + Retry-After) without
+                    // consuming the database's 3rd slot.
+                    for _ in 0..2 {
+                        let r = send_from(&ip1_a, None).await;
+                        check!(r.status().as_u16() == 200, "got {}", r.status());
+                    }
+                    let r_vis = send_from(&ip1_b, None).await;
+                    if uses_pg_window
+                        && attempt == 0
+                        && r_vis.status().as_u16() == 200
+                        && ruum_core::now().unix_timestamp().div_euclid(window) != w0
+                    {
+                        continue;
+                    }
+                    check!(
+                        r_vis.status().as_u16() == 429
+                            && r_vis.headers().contains_key(header::RETRY_AFTER),
+                        "expected 429 + Retry-After for visitor limit, got {}",
+                        r_vis.status()
+                    );
+
+                    // IP 2 gets the 3rd database slot.
+                    let r_ip2 = send_from(&ip2, None).await;
+                    check!(r_ip2.status().as_u16() == 200, "got {}", r_ip2.status());
+
+                    // IP 3 hits the per-database limit (429 + Retry-After).
+                    let r_db = send_from(&ip3, None).await;
+                    if uses_pg_window
+                        && attempt == 0
+                        && r_db.status().as_u16() == 200
+                        && ruum_core::now().unix_timestamp().div_euclid(window) != w0
+                    {
+                        continue;
+                    }
+                    check!(
+                        r_db.status().as_u16() == 429
+                            && r_db.headers().contains_key(header::RETRY_AFTER),
+                        "expected 429 + Retry-After for database limit, got {}",
+                        r_db.status()
+                    );
+                    break;
                 }
-                let r_vis = send_from("203.0.113.10:5001", None).await;
-                check!(
-                    r_vis.status().as_u16() == 429
-                        && r_vis.headers().contains_key(header::RETRY_AFTER),
-                    "expected 429 + Retry-After for visitor limit, got {}",
-                    r_vis.status()
-                );
-
-                // IP 2 gets the 3rd database slot.
-                let r_ip2 = send_from("203.0.113.11:5000", None).await;
-                check!(r_ip2.status().as_u16() == 200, "got {}", r_ip2.status());
-
-                // IP 3 hits the per-database limit (429 + Retry-After).
-                let r_db = send_from("203.0.113.12:5000", None).await;
-                check!(
-                    r_db.status().as_u16() == 429
-                        && r_db.headers().contains_key(header::RETRY_AFTER),
-                    "expected 429 + Retry-After for database limit, got {}",
-                    r_db.status()
-                );
                 Ok(())
             }
         ),
@@ -1389,40 +1439,75 @@ pub fn cases() -> Vec<Case> {
                 };
 
                 // IP 1 uses 1 slot on server A and 1 slot on server B -> 3rd on server A gets 429.
-                let r1 = send(&server_a, "198.51.100.10:5000").await;
-                check!(
-                    r1.status().as_u16() == 200,
-                    "server A #1 got {}",
-                    r1.status()
-                );
-                let r2 = send(&server_b, "198.51.100.10:5001").await;
-                check!(
-                    r2.status().as_u16() == 200,
-                    "server B #2 got {}",
-                    r2.status()
-                );
-                let r3 = send(&server_a, "198.51.100.10:5002").await;
-                check!(
-                    r3.status().as_u16() == 429 && r3.headers().contains_key(header::RETRY_AFTER),
-                    "expected shared visitor 429 on server A, got {}",
-                    r3.status()
-                );
+                let window = ruum_core::databases::query::PUBLIC_LIMIT_WINDOW_SECS;
+                let uses_pg_window = cx
+                    .state
+                    .services
+                    .public_query_limiter
+                    .new_process()
+                    .is_some();
+                for attempt in 0..2u8 {
+                    wait_away_from_public_limit_boundary(cx).await;
+                    let w0 = ruum_core::now().unix_timestamp().div_euclid(window);
+                    let ip_base = 10 + attempt * 10;
+                    let ip1_a = format!("198.51.100.{ip_base}:5000");
+                    let ip1_b = format!("198.51.100.{ip_base}:5001");
+                    let ip1_c = format!("198.51.100.{ip_base}:5002");
+                    let ip2 = format!("198.51.100.{}:5000", ip_base + 1);
+                    let ip3 = format!("198.51.100.{}:5000", ip_base + 2);
 
-                // IP 2 takes the database's 3rd slot on server B.
-                let r4 = send(&server_b, "198.51.100.11:5000").await;
-                check!(
-                    r4.status().as_u16() == 200,
-                    "server B #3 got {}",
-                    r4.status()
-                );
+                    let r1 = send(&server_a, &ip1_a).await;
+                    check!(
+                        r1.status().as_u16() == 200,
+                        "server A #1 got {}",
+                        r1.status()
+                    );
+                    let r2 = send(&server_b, &ip1_b).await;
+                    check!(
+                        r2.status().as_u16() == 200,
+                        "server B #2 got {}",
+                        r2.status()
+                    );
+                    let r3 = send(&server_a, &ip1_c).await;
+                    if uses_pg_window
+                        && attempt == 0
+                        && r3.status().as_u16() == 200
+                        && ruum_core::now().unix_timestamp().div_euclid(window) != w0
+                    {
+                        continue;
+                    }
+                    check!(
+                        r3.status().as_u16() == 429
+                            && r3.headers().contains_key(header::RETRY_AFTER),
+                        "expected shared visitor 429 on server A, got {}",
+                        r3.status()
+                    );
 
-                // IP 3 hits the shared per-database limit on server A.
-                let r5 = send(&server_a, "198.51.100.12:5000").await;
-                check!(
-                    r5.status().as_u16() == 429 && r5.headers().contains_key(header::RETRY_AFTER),
-                    "expected shared database 429 on server A, got {}",
-                    r5.status()
-                );
+                    // IP 2 takes the database's 3rd slot on server B.
+                    let r4 = send(&server_b, &ip2).await;
+                    check!(
+                        r4.status().as_u16() == 200,
+                        "server B #3 got {}",
+                        r4.status()
+                    );
+
+                    // IP 3 hits the shared per-database limit on server A.
+                    let r5 = send(&server_a, &ip3).await;
+                    if uses_pg_window
+                        && attempt == 0
+                        && r5.status().as_u16() == 200
+                        && ruum_core::now().unix_timestamp().div_euclid(window) != w0
+                    {
+                        continue;
+                    }
+                    check!(
+                        r5.status().as_u16() == 429
+                            && r5.headers().contains_key(header::RETRY_AFTER),
+                        "expected shared database 429 on server A, got {}",
+                        r5.status()
+                    );
+                    break;
+                }
                 Ok(())
             }
         ),

@@ -4043,5 +4043,20 @@ grep -qF 'check runtime-api "$out" "$T_PEER" open' "$np" && grep -qF 'check edge
   grep -qF 'check sandbox "$out" "$S_PEER_POD" closed' "$np" && grep -qF 'T_PEER=ruum-server-peer-tenant.ruum.svc.cluster.local:8496' "$np" &&
   ok "the netpol probe proves that the edge, the gateway and a sandbox cannot reach the peer tenant listener, and the runtime API can" || bad "the netpol probe misses a peer tenant listener path"
 
+# Card INFRA-48: images.yml waits for the pushed digest on ghcr.io before Trivy scans it, fails
+# if the digest never becomes readable, keeps Trivy's exit-code "1" untouched, and prints the
+# registry error only on final failure so a later scan finding is not mistaken for MANIFEST_UNKNOWN.
+im="$ROOT/.github/workflows/images.yml"
+lpush="$(grep -nF 'id: push' "$im" | head -1 | cut -d: -f1)"
+lwait="$(grep -nF 'name: Wait for the pushed digest on ghcr.io' "$im" | head -1 | cut -d: -f1)"
+lscan="$(grep -nF 'name: Scan the pushed digest' "$im" | head -1 | cut -d: -f1)"
+[[ -n "$lpush" && -n "$lwait" && -n "$lscan" && "$lwait" -gt "$lpush" && "$lwait" -lt "$lscan" ]] &&
+  grep -qF 'DIGEST: ${{ steps.push.outputs.digest }}' "$im" &&
+  grep -qF 'docker buildx imagetools inspect "$ref"' "$im" &&
+  grep -qF 'did not become readable on ghcr.io after 6 tries' "$im" &&
+  [[ "$(grep -cF 'exit-code: "1"' "$im")" == 2 ]] &&
+  ok "images.yml waits for the pushed digest before scanning, fails if it never appears, and keeps Trivy fail-fast (INFRA-48)" ||
+  bad "images.yml digest wait step is missing, out of order, or weakened ($lpush $lwait $lscan)"
+
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

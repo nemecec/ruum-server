@@ -105,7 +105,15 @@ scripts/buildbox/run.sh <name> --stop
   - `TMPDIR=/tmp/ruum-bb-<name>`, which `--stop` deletes;
   - `RUUM_REQUIRE_GATEWAY_ROLE=1`: the role `ruum_gateway` is in the agent's Postgres, as in CI.
 - The output streams back, and `run.sh` exits with the status of the command. The command gets no
-  stdin. Ctrl-C or SIGTERM stops it on the server too.
+  stdin. Ctrl-C or SIGTERM stops a foreground command on the server too; under `--attach`, Ctrl-C
+  or SIGTERM only detaches and leaves the command running (B-78).
+- **Memory wait and output/disk limits** (B-78, O-100). Before starting the command, the leader
+  waits until `/proc/meminfo` reports at least `BUILDBOX_MIN_FREE_MB` available (default 4096 MiB;
+  `0` disables) and checks that at least `BUILDBOX_MIN_FREE_DISK_MB` (default 10240 MiB; `0`
+  disables) is free. While the command runs, combined stdout and stderr are capped at
+  `BUILDBOX_MAX_OUTPUT_MB` (default 256 MiB; `0` disables) and disk growth across worktree, target
+  and `TMPDIR` at `BUILDBOX_MAX_DISK_MB` (default 20480 MiB; `0` disables); exceeding a limit stops
+  the command with a non-zero exit status.
 - **A dropped SSH connection does not stop the command** (B-70). It runs in a session of its own and
   writes to log files on the server. `run.sh` connects again and goes on where the output stopped,
   for up to 30 minutes (`BUILDBOX_RECONNECT_SECONDS`). After that it exits 255, and `--attach`

@@ -12,7 +12,9 @@
 #   RUUM_DBHOST_URL         the ruum_dbhost URL (default: from `scripts/dev.sh env`)
 #   DBHOST_CHECK_CONTAINER  the postgres-data container (default: the one of compose project ruum)
 #
-# It needs docker, psql and jq. It uses the cluster as the platform does: ruum_dbhost (no
+# It needs docker, psql and jq. It expects a fresh data cluster with no leftover databases or
+# per-database roles from earlier engine tests (backlog O-101; on the build server use --reset-db).
+# It uses the cluster as the platform does: ruum_dbhost (no
 # superuser) creates two databases and the roles of every kind with neutral names, and every
 # untrusted statement runs in a session that LOGS IN as the per-database role over TCP, with a
 # short-lived password (never ruum_dbhost with SET ROLE). The superuser (docker exec, local
@@ -113,6 +115,17 @@ cleanup() {
   for r in $MADE_ROLES; do as dbhost "$ADMIN_DB" "drop role if exists $r" || echo "cleanup: $OUT" >&2; done
 }
 trap cleanup EXIT
+
+# Backlog O-101: dbhost_check.sh checks a fresh data cluster. Leftover databases or per-database
+# roles from earlier engine tests give ruum_dbhost memberships in pg_auth_members (and are touched
+# when 10-ruum-data.sh runs again), so the checks below would fail on a used cluster.
+if su_sql postgres "select (select count(*) from pg_database where datname not in ('postgres', 'template0', 'template1')) || '|' || (select count(*) from pg_roles where rolname ~ '^r_[0-9a-f]{16}\$')"; then
+  OLD_DBS="${OUT%%|*}"
+  OLD_ROLES="${OUT#*|}"
+  if [[ "$OLD_DBS" =~ ^[0-9]+$ && "$OLD_ROLES" =~ ^[0-9]+$ ]] && (( OLD_DBS > 0 || OLD_ROLES > 0 )); then
+    die "data cluster $PGC is not fresh ($OLD_DBS database(s) and $OLD_ROLES per-database role(s) already exist, likely left by earlier engine tests; backlog O-101). Start from a fresh cluster (on the build server: scripts/buildbox/run.sh <name> <worktree> --reset-db -- scripts/dbhost_check.sh; locally: recreate postgres-data)"
+  fi
+fi
 
 echo "== the cluster (as the superuser, inspection only)"
 su_sql postgres "show server_version_num"

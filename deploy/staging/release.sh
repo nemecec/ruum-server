@@ -97,7 +97,8 @@ SIGSTORE_WAIT="${RUUM_RELEASE_SIGSTORE_WAIT:-300}"
 GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
-INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
+# Card INFRA-48: MANIFEST_UNKNOWN (ghcr.io answered it seconds after a push on 2026-12-25).
+INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests|MANIFEST_UNKNOWN'
 # Known flaky checks. A job counts as flaky only when they are its only failures: at least one
 # failed test (cargo: "test NAME ... FAILED"), every failed test one of the families below, and
 # every failed row of a report ("FAIL  NAME ...") a row of the family of a failed test, which

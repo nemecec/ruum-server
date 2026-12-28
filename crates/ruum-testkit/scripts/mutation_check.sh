@@ -28,12 +28,17 @@
 #                          RUUM_BUILD_CASES, RUUM_SANDBOX_CASES) are dropped from ENV, so the
 #                          baseline and the mutation run the whole test (backlog T-79).
 #
+#   MUTATION_BUILD_RETRIES     how many times to retry a build when the compiler or linker was
+#                              killed (signal 9 / OOM; default 3, backlog B-78).
+#   MUTATION_BUILD_RETRY_WAIT  seconds to wait before each retry (default 15).
+#
 # A mutation file sets DESCRIPTION, FILE, PERL, TESTS, optionally PLACEHOLDER=1 and ENV: extra
 # environment variables (NAME=value, separated by spaces) for its cargo test runs, for example
 # ENV="RUUM_SUITE_BACKEND=postgres RUUM_SUITE_RLS=off".
 #
 # Results: KILLED (good), SURVIVED, SKIP (placeholder: the file or pattern does not exist yet),
 # BROKEN (the mutated code does not compile, or PERL is not a list of s///: fix the mutation),
+# BUILD_ERR (the compiler or linker was killed, e.g. OOM / signal 9, even after retries; backlog B-78),
 # AMBIGUOUS (a substitution without the flag g matches its file more than once: perl changes the
 # first match only, so the mutation may hit the wrong place; make the pattern match one place).
 # Exit status 0 when no mutation fails under the current mode.
@@ -43,6 +48,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 mutations_dir="$repo/crates/ruum-testkit/mutations"
 strict="${MUTATION_STRICT:-0}"
+build_retries="${MUTATION_BUILD_RETRIES:-3}"
+build_retry_wait="${MUTATION_BUILD_RETRY_WAIT:-15}"
+[[ "$build_retries" =~ ^[0-9]+$ ]] || { echo "MUTATION_BUILD_RETRIES must be a non-negative integer" >&2; exit 2; }
+[[ "$build_retry_wait" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "MUTATION_BUILD_RETRY_WAIT must be a non-negative number" >&2; exit 2; }
 export CARGO_TARGET_DIR="${MUTATION_TARGET_DIR:-$repo/target/mutation}"
 
 # The copy has a fixed path next to its target dir, so cargo can reuse earlier builds of it.
@@ -220,6 +229,39 @@ pattern_verdict() {
   printf '%s\t%s' "$verdict" "$counts"
 }
 
+# Messages from cargo, rustc, the linker or LLVM when the compiler/linker was killed by the OS
+# (typically OOM / signal 9) rather than rejecting mutated code (backlog B-78).
+COMPILER_KILLED_RE='process didn'\''t exit successfully:.*signal: 9([^0-9]|$)|^error: linking with .*signal: 9([^0-9]|$)|collect2: fatal error: ld terminated with signal 9([^0-9]|$)|^([A-Za-z0-9_./-]+: )?error: unable to execute command: Killed|^LLVM ERROR: out of memory|^memory allocation of [0-9]+ bytes failed|fatal error: Cannot allocate memory|failed to spawn.*Cannot allocate memory'
+
+compiler_killed() {
+  # $1: exit status of cargo, $2: log file.
+  # Ignore rustc source-code snippet lines (" 42 | ...") so string literals in code cannot match.
+  [ "$1" -eq 137 ] && return 0
+  grep -Ev '^[[:space:]]*[0-9]*[[:space:]]*\|' "$2" | grep -E -- "$COMPILER_KILLED_RE" >/dev/null
+}
+
+build_tests() {
+  # $1: cargo test arguments, $2: extra environment (NAME=value ...). Output goes to $work/log.
+  # Retries when the compiler or linker was killed (signal 9 / OOM), never on a compile error.
+  # Returns: 0 compiled, 1 code does not compile, 3 compiler was killed after all retries.
+  local attempt=0 rc=0
+  while :; do
+    rc=0
+    # shellcheck disable=SC2086
+    (cd "$copy" && env $2 cargo test --no-run $1 >"$work/log" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    if ! compiler_killed "$rc" "$work/log"; then
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt "$build_retries" ]; then
+      return 3
+    fi
+    echo "compiler killed (exit $rc; retry $attempt of $build_retries in ${build_retry_wait}s)" >&2
+    sleep "$build_retry_wait"
+  done
+}
+
 run_tests() {
   # $1: cargo test arguments, $2: extra environment (NAME=value ...). Output goes to $work/log.
   # shellcheck disable=SC2086
@@ -332,6 +374,17 @@ while IFS= read -r line; do
   e="${line%%|*}"
   t="${line#*|}"
   echo "baseline: ${e:+$e }cargo test $t"
+  build_rc=0
+  build_tests "$t" "$e" || build_rc=$?
+  if [ "$build_rc" -eq 3 ]; then
+    tail -50 "$work/log"
+    echo "FAIL: the compiler was killed (signal 9 / out of memory) building the baseline after $((build_retries + 1)) tries" >&2
+    exit 2
+  elif [ "$build_rc" -ne 0 ]; then
+    tail -50 "$work/log"
+    echo "FAIL: the baseline does not compile; fix it first" >&2
+    exit 2
+  fi
   if ! run_tests "$t" "$e"; then
     tail -50 "$work/log"
     echo "FAIL: the suites fail without a mutation; fix them first" >&2
@@ -375,23 +428,31 @@ for f in "${files[@]}"; do
     elif cmp -s "$target" "$work/before"; then
       result="SKIP"
       why="the pattern does not match $FILE"
-    elif ! (cd "$copy" && cargo test --no-run $TESTS >"$work/log" 2>&1); then
-      result="BROKEN"
-      why="the mutated code does not compile"
-      tail -20 "$work/log"
-    elif run_tests "$TESTS" "$ENV"; then
-      result="SURVIVED"
-      why="${ENV:+$ENV }cargo test $TESTS passed with the mutation"
-      # The end of the passing run, so the nightly log shows which checks ran (T-261).
-      tail -60 "$work/log"
     else
-      result="KILLED"
-      why="${ENV:+$ENV }cargo test $TESTS failed, as it must"
+      build_rc=0
+      build_tests "$TESTS" "$ENV" || build_rc=$?
+      if [ "$build_rc" -eq 3 ]; then
+        result="BUILD_ERR"
+        why="the compiler was killed (signal 9 / out of memory) after $((build_retries + 1)) tries"
+        tail -20 "$work/log"
+      elif [ "$build_rc" -ne 0 ]; then
+        result="BROKEN"
+        why="the mutated code does not compile"
+        tail -20 "$work/log"
+      elif run_tests "$TESTS" "$ENV"; then
+        result="SURVIVED"
+        why="${ENV:+$ENV }cargo test $TESTS passed with the mutation"
+        # The end of the passing run, so the nightly log shows which checks ran (T-261).
+        tail -60 "$work/log"
+      else
+        result="KILLED"
+        why="${ENV:+$ENV }cargo test $TESTS failed, as it must"
+      fi
     fi
   fi
   case "$result" in
     KILLED) ;;
-    BROKEN | AMBIGUOUS) failed=1 ;;
+    BROKEN | BUILD_ERR | AMBIGUOUS) failed=1 ;;
     SKIP)
       # A placeholder may wait for its code; a real mutation whose target is gone is stale.
       if [ "$strict" = "1" ] || [ "$PLACEHOLDER" != "1" ]; then failed=1; fi ;;

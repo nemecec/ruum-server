@@ -777,11 +777,34 @@ mod tests {
             .unwrap()
     }
 
+    /// Waits until both the local clock and Postgres's clock have at least 10 seconds left in
+    /// the current 60-second rate-limit window, so a test does not straddle a minute boundary
+    /// (backlog T-551).
+    async fn wait_away_from_minute_boundary(pool: &PgPool) {
+        loop {
+            let local_into = crate::now()
+                .unix_timestamp()
+                .rem_euclid(PUBLIC_LIMIT_WINDOW_SECS);
+            let pg_epoch: f64 = sqlx::query_scalar("select extract(epoch from now())::float8")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            let pg_into = (pg_epoch.floor() as i64).rem_euclid(PUBLIC_LIMIT_WINDOW_SECS);
+            let into = local_into.max(pg_into);
+            if into < PUBLIC_LIMIT_WINDOW_SECS - 10 {
+                return;
+            }
+            let wait = u64::try_from(PUBLIC_LIMIT_WINDOW_SECS - into).unwrap_or(1);
+            tokio::time::sleep(Duration::from_millis(wait * 1000 + 100)).await;
+        }
+    }
+
     /// T-250: two independent server processes (two separate `PgPublicQueryLimiter` instances
     /// sharing only Postgres) enforce one visitor window and one per-database window together,
     /// handle IPv6 /64 prefixes and signed-in users across servers, and store no raw IP/user ID.
     #[sqlx::test(migrations = "../../migrations")]
     async fn two_servers_share_visitor_and_database_limits_in_postgres(pool: PgPool) {
+        wait_away_from_minute_boundary(&pool).await;
         let tenant = seed_tenant(&pool).await;
         let db1 = NodeId::new();
         let db2 = NodeId::new();
@@ -880,36 +903,66 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn concurrent_requests_across_two_servers_never_exceed_limit(pool: PgPool) {
         let tenant = seed_tenant(&pool).await;
-        let db = NodeId::new();
         let server_a = Arc::new(PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY));
         let server_b = Arc::new(PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY));
 
-        let mut tasks = Vec::new();
-        for i in 0..20u8 {
-            let srv = if i % 2 == 0 {
-                server_a.clone()
-            } else {
-                server_b.clone()
-            };
-            let ip: IpAddr = format!("198.51.100.{}", i + 1).parse().unwrap();
-            tasks.push(tokio::spawn(async move {
-                run_call(srv.as_ref(), tenant, db, Some(ip), None, 10, 5)
-                    .await
-                    .is_ok()
-            }));
-        }
-        let mut allowed = 0usize;
-        for t in tasks {
-            if t.await.unwrap() {
-                allowed += 1;
+        for attempt in 0..2 {
+            wait_away_from_minute_boundary(&pool).await;
+            let db = NodeId::new();
+            let mut tasks = Vec::new();
+            for i in 0..20u8 {
+                let srv = if i % 2 == 0 {
+                    server_a.clone()
+                } else {
+                    server_b.clone()
+                };
+                let ip: IpAddr = format!("198.51.100.{}", i + 1).parse().unwrap();
+                tasks.push(tokio::spawn(async move {
+                    run_call(srv.as_ref(), tenant, db, Some(ip), None, 10, 5)
+                        .await
+                        .is_ok()
+                }));
             }
+            let mut allowed = 0usize;
+            for t in tasks {
+                if t.await.unwrap() {
+                    allowed += 1;
+                }
+            }
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let counts: Vec<i32> = sqlx::query_scalar(
+                "select count from public_query_limits \
+                 where tenant_id = $1 and scope = 'database' and bucket_key = $2",
+            )
+            .bind(tenant.0)
+            .bind(format!("db:{}", db.0))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            assert!(!counts.is_empty());
+            for c in &counts {
+                assert!(*c <= 5, "a single window allowed {c} > 5 requests");
+            }
+            if counts.len() == 1 {
+                assert_eq!(allowed, 5, "strictly 5 of 20 concurrent requests may pass");
+                return;
+            }
+            assert_eq!(
+                attempt, 0,
+                "requests crossed a minute boundary on both attempts ({counts:?})"
+            );
         }
-        assert_eq!(allowed, 5, "strictly 5 of 20 concurrent requests may pass");
     }
 
     /// T-250 tenant isolation: two tenants' counters never interfere, even with FORCE RLS off.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_public_query_limits_are_isolated_per_tenant(pool: PgPool) {
+        wait_away_from_minute_boundary(&pool).await;
         let tenant_a = seed_tenant(&pool).await;
         let tenant_b = seed_tenant(&pool).await;
         sqlx::query("alter table public_query_limits no force row level security")

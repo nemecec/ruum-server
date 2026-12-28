@@ -222,6 +222,32 @@ jobs:
           # by every job of ci.yml, so a layer from it could be somebody else's binary, and this job
           # signs what it builds. tests/run.sh refuses a cache in this file.
           no-cache: true
+      # Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after Push on 2026-12-25.
+      # Wait for the pushed digest with a few short tries before the scan; a digest that never
+      # becomes readable fails the job (printing the registry error only on final failure so a
+      # later scan finding is never mistaken for MANIFEST_UNKNOWN by release.sh), and the Trivy
+      # scan itself still runs once and fails at once on any finding.
+      - name: Wait for the pushed digest on ghcr.io
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest: $DIGEST"; exit 1; }
+          ref="${IMAGE}@${DIGEST}"
+          out=""
+          for attempt in 1 2 3 4 5 6; do
+            if out="$(docker buildx imagetools inspect "$ref" 2>&1)"; then
+              echo "digest is readable on ghcr.io (attempt $attempt): $ref"
+              exit 0
+            fi
+            echo "waiting for $ref on ghcr.io (attempt $attempt of 6)..."
+            if [[ "$attempt" -lt 6 ]]; then
+              sleep 5
+            fi
+          done
+          echo "$out" >&2
+          echo "::error::$ref did not become readable on ghcr.io after 6 tries"
+          exit 1
       # Code review F-10: scan the pushed digest itself, so the scanned image and the deployed
       # image are the same. The attestation comes only after a clean scan, and deploy.sh and
       # ops/deploy-chart.sh refuse a digest without it.

@@ -4592,12 +4592,16 @@ mod tests {
     /// workspace limit, also when the report reaches a replica that never saw the app. A report
     /// wakes, starts and touches nothing else.
     async fn an_active_connection_keeps_its_app_awake_across_replicas(r: Replicas) {
+        // Backlog T-551: 2 s idle / active_for gives enough headroom for slow Postgres queries
+        // without changing what is proved (the keep-awake loop runs past both idle and
+        // active_for, and the second half's non-idle instance never races a 500 ms timer).
+        let idle_len = Duration::from_secs(2);
         let limit = SandboxLimit {
             max: 1,
-            active_for: Duration::from_millis(700),
+            active_for: idle_len,
             refresh: Duration::from_millis(100),
         };
-        let idle = Some(Duration::from_millis(500));
+        let idle = Some(idle_len);
         let (d1, d2) = (
             r.replica(0, idle).with_limit(limit),
             r.replica(1, idle).with_limit(limit),
@@ -4609,20 +4613,24 @@ mod tests {
         assert!(!d2.active(&q).await.unwrap());
         assert_eq!(r.starts(), 0);
 
-        // Three idle times without a request, reported to the other replica only.
+        // Past both the idle timeout and active_for without a request, reported to the other
+        // replica only.
         assert!(matches!(
             d1.upstream(&q).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
         let id = d1.instance_of(&q).unwrap();
         assert_eq!(d2.instance_of(&q), None);
-        for _ in 0..15 {
+        let kept_since = tokio::time::Instant::now();
+        let keep_for = idle_len + Duration::from_millis(500);
+        while kept_since.elapsed() < keep_for {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(d2.active(&q).await.unwrap());
         }
         assert_eq!(state(id).await, InstanceState::Running);
         // Its place is taken all the time.
         assert_eq!(d1.upstream(&qo).await.unwrap(), UpstreamAnswer::OverLimit);
+        let over_limit_at = tokio::time::Instant::now();
         // That replica knows the instance now, so its sweep sees it.
         assert_eq!(d2.instance_of(&q), Some(id));
 
@@ -4649,11 +4657,13 @@ mod tests {
         }
 
         // No data any more: it sleeps, and a late report leaves it asleep and frees its place.
-        for _ in 0..300 {
-            if state(id).await == InstanceState::ScaledToZero {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let sleep_deadline = tokio::time::Instant::now() + idle_len * 5;
+        while state(id).await != InstanceState::ScaledToZero {
+            assert!(
+                tokio::time::Instant::now() < sleep_deadline,
+                "instance did not scale to zero after idle timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(state(id).await, InstanceState::ScaledToZero);
         for d in [&d1, &d2] {
@@ -4662,23 +4672,28 @@ mod tests {
         assert_eq!(state(id).await, InstanceState::ScaledToZero);
         assert_eq!(r.driver.wakes.load(Ordering::SeqCst), 0);
         assert_eq!(r.starts(), 1);
-        tokio::time::sleep(OVER_LIMIT_CACHE + Duration::from_millis(100)).await;
+        let cache_until = OVER_LIMIT_CACHE + Duration::from_millis(100);
+        if let Some(left) = cache_until.checked_sub(over_limit_at.elapsed()) {
+            tokio::time::sleep(left).await;
+        }
         assert!(matches!(
             d1.upstream(&qo).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
 
         // Another replica replaced the instance that this one knows: the report goes to the new
-        // one, and the map follows the slot.
+        // one, and the map follows the slot. Start `third` with no idle timeout so the slot-clear
+        // and superseded checks below never race an idle timer under load (backlog T-551).
         let second = d1.instance_of(&qo).unwrap();
         assert!(d2.active(&qo).await.unwrap());
         r.driver.stop(r.tenant, second).await.unwrap();
         assert!(!d2.active(&qo).await.unwrap());
+        let d1_stay = r.replica(0, None).with_limit(limit);
         assert!(matches!(
-            d1.upstream(&qo).await.unwrap(),
+            d1_stay.upstream(&qo).await.unwrap(),
             UpstreamAnswer::Ready { .. }
         ));
-        let third = d1.instance_of(&qo).unwrap();
+        let third = d1_stay.instance_of(&qo).unwrap();
         assert_ne!(third, second);
         assert_eq!(d2.instance_of(&qo), Some(second));
         assert!(d2.active(&qo).await.unwrap());

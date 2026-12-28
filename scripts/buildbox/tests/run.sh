@@ -12,6 +12,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 unset BUILDBOX_RUN BUILDBOX_NAME
+export BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0
 KEYS="t$$" # the keys of this test; TMPDIR of a run is /tmp/ruum-bb-<key>
 finish() {
   local f
@@ -572,6 +573,226 @@ results nc2 2 "$N" '{"error":"none"}'; nc nc2 && bad "a real failure next to it 
 results nc3 2 "$N"; nc nc3 && bad "a failure without a trace runs again" || ok "a failed test without a trace is a real failure"
 results nc4 4 "$N" "$N" "$N" "$N"; nc nc4 && bad "four failures run again" || ok "more than three failures are not explained away"
 results nc5 1 "$N"; echo broken >"$TMP/nc5/t1/trace.zip"; nc nc5 && bad "a broken trace runs again" || ok "a trace that cannot be read is a real failure"
+
+echo "== run.sh: --attach does not stop the command (backlog B-78)"
+rm -f "$BOXHOME/attach-started" "$BOXHOME/attach-done" "$BOXHOME/attach-finished" "$TMP/attach.out" "$TMP/attach.err"
+box "$K" "$TMP/tree" --detach -- bash -c 'echo hello; touch "$HOME/attach-started"; until [[ -e "$HOME/attach-done" ]]; do sleep 0.1; done; touch "$HOME/attach-finished"' >/dev/null 2>&1
+until_file "$BOXHOME/attach-started" || bad "control: detached command did not start"
+box "$K" --attach >"$TMP/attach.out" 2>"$TMP/attach.err" &
+attach_pid=$!
+for _ in $(seq 1 100); do grep -q hello "$TMP/attach.out" 2>/dev/null && break; sleep 0.1; done
+grep -q hello "$TMP/attach.out" && ok "control: --attach received output" || bad "control: --attach received no output"
+kill -TERM "$attach_pid" 2>/dev/null || true
+rc=0; wait "$attach_pid" || rc=$?
+is "$rc" 130 "SIGTERM ends --attach"
+has "$(cat "$TMP/attach.err")" "detached; the command goes on" "... and says that the command goes on"
+has "$(box "$K" --status 2>&1)" running "--attach SIGTERM leaves the command running on the server"
+touch "$BOXHOME/attach-done"
+until_file "$BOXHOME/attach-finished" && ok "... and the command finishes on its own" || bad "the command stopped when --attach ended"
+for _ in $(seq 1 50); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
+has "$(box "$K" --status 2>&1)" "ended 0" "... with its own exit status"
+
+echo "== run.sh: waits for free memory (backlog B-78)"
+printf 'MemTotal:        4194304 kB\nMemAvailable:     524288 kB\n' >"$TMP/meminfo"
+rm -f "$BOXHOME/mem-ran" "$TMP/mem.out" "$TMP/mem.err"
+BOXENV=(BUILDBOX_MIN_FREE_MB=1024 BUILDBOX_MEM_POLL=0.1 BUILDBOX_MEMINFO="$TMP/meminfo")
+box "$K" "$TMP/tree" -- bash -c 'touch "$HOME/mem-ran"; echo mem-ok' >"$TMP/mem.out" 2>"$TMP/mem.err" &
+mem_pid=$!
+for _ in $(seq 1 100); do grep -q "waiting for free memory" "$TMP/mem.err" 2>/dev/null && break; sleep 0.1; done
+grep -q "waiting for free memory" "$TMP/mem.err" && ok "run.sh waits when MemAvailable is below BUILDBOX_MIN_FREE_MB" || bad "no wait message: $(cat "$TMP/mem.err")"
+[[ ! -e "$BOXHOME/mem-ran" ]] && ok "... and does not start the command yet" || bad "command started while memory was low"
+printf 'MemTotal:        4194304 kB\nMemAvailable:    2097152 kB\n' >"$TMP/meminfo.new"
+mv "$TMP/meminfo.new" "$TMP/meminfo"
+rc=0; wait "$mem_pid" || rc=$?
+is "$rc:$(cat "$TMP/mem.out")" 0:mem-ok "... and starts the command once memory is free"
+has "$(cat "$TMP/mem.err")" "free memory available" "... and logs that memory is available"
+printf 'MemTotal:        4194304 kB\nMemAvailable:     524288 kB\n' >"$TMP/meminfo"
+rm -f "$BOXHOME/mem-killed-ran"
+box "$K" "$TMP/tree" --detach -- bash -c 'touch "$HOME/mem-killed-ran"' >/dev/null 2>&1
+for _ in $(seq 1 100); do grep -q "waiting for free memory" "$BOXHOME/w/.$K.runs"/*.err 2>/dev/null && break; sleep 0.1; done
+box "$K" --kill >/dev/null 2>&1
+has "$(box "$K" --status 2>&1)" "ended 143" "--kill stops a run while it waits for free memory"
+[[ ! -e "$BOXHOME/mem-killed-ran" ]] && ok "... without starting the command" || bad "command ran despite --kill during memory wait"
+BOXENV=()
+
+echo "== run.sh: output and disk limits (backlog O-100)"
+BOXENV=(BUILDBOX_MAX_OUTPUT_MB=1 BUILDBOX_LIMIT_KILL_GRACE=1)
+rc=0; box "$K" "$TMP/tree" -- python3 -c 'import sys,time; sys.stdout.buffer.write(b"a"*(4*1024*1024)); sys.stdout.buffer.flush(); time.sleep(5)' >"$TMP/lim.out" 2>"$TMP/lim.err" || rc=$?
+[[ $rc -ne 0 ]] && ok "output past BUILDBOX_MAX_OUTPUT_MB stops the command (exit $rc)" || bad "output limit exited 0"
+has "$(cat "$TMP/lim.err")" "output exceeded limit (1 MiB)" "... and names the output limit"
+out_bytes="$(wc -c <"$(ls -t "$BOXHOME/w/.$K.runs"/*.out | head -1)" | tr -d ' ')"
+[[ "$out_bytes" -le 1048576 ]] && ok "... and caps the .out file ($out_bytes <= 1048576 bytes)" || bad ".out grew past 1 MiB ($out_bytes bytes)"
+rc=0; box "$K" "$TMP/tree" -- bash -c 'trap "exit 0" TERM; python3 -c "import sys; sys.stderr.buffer.write(b\"e\"*(3*1024*1024)); sys.stderr.buffer.flush()"' >"$TMP/lim.out" 2>"$TMP/lim.err" || rc=$?
+[[ $rc -ne 0 ]] && ok "stderr past BUILDBOX_MAX_OUTPUT_MB exits non-zero even when SIGTERM is trapped (exit $rc)" || bad "trapped SIGTERM exited 0 past output limit"
+has "$(cat "$TMP/lim.err")" "output exceeded limit (1 MiB)" "... and names the output limit on stderr flood"
+
+# Per-run disk growth limit: pre-existing files do not trip it, new writes past the cap do.
+python3 -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(2 * 1024 * 1024))' "$TMP/tree/existing.bin"
+BOXENV=(BUILDBOX_MAX_DISK_MB=1 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
+rc=0; box "$K" "$TMP/tree" -- sleep 0.4 >/dev/null 2>"$TMP/lim.err" || rc=$?
+is "$rc" 0 "pre-existing files larger than BUILDBOX_MAX_DISK_MB do not trip the per-run growth limit"
+rc=0; box "$K" "$TMP/tree" -- python3 -c 'import os, time; open(os.path.join(os.environ["TMPDIR"], "big.bin"), "wb").write(os.urandom(3 * 1024 * 1024)); time.sleep(5)' >/dev/null 2>"$TMP/lim.err" || rc=$?
+[[ $rc -ne 0 ]] && ok "disk growth past BUILDBOX_MAX_DISK_MB stops the command (exit $rc)" || bad "disk growth limit exited 0"
+has "$(cat "$TMP/lim.err")" "disk usage grew by" "... and names the disk growth limit"
+rm -f "$TMP/tree/existing.bin"
+
+# Minimum free disk floor refuses to start when free space is below the threshold.
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=999999999)
+rm -f "$BOXHOME/no-disk-ran"
+rc=0; box "$K" "$TMP/tree" -- bash -c 'touch "$HOME/no-disk-ran"' >/dev/null 2>"$TMP/lim.err" || rc=$?
+is "$rc" 125 "free disk below BUILDBOX_MIN_FREE_DISK_MB refuses to start the command"
+has "$(cat "$TMP/lim.err")" "free disk space is too low" "... and says why"
+[[ ! -e "$BOXHOME/no-disk-ran" ]] && ok "... and the command never runs" || bad "command ran despite low disk space"
+BOXENV=()
+
+echo "== mutation_check.sh: compiler killed vs compile error (backlog B-78)"
+MR="$TMP/mutrepo"
+MB="$TMP/mutbin"
+MS="$TMP/mutstate"
+mkdir -p "$MR/crates/ruum-testkit/scripts" "$MR/crates/ruum-testkit/mutations" "$MR/src" "$MB" "$MS"
+cp "$HERE/../../crates/ruum-testkit/scripts/mutation_check.sh" "$MR/crates/ruum-testkit/scripts/mutation_check.sh"
+printf 'fn rule() -> bool { true }\n' >"$MR/src/lib.rs"
+cat >"$MR/crates/ruum-testkit/mutations/sample-rule.sh" <<'MUT'
+DESCRIPTION="sample rule"
+FILE="src/lib.rs"
+PERL='s/fn rule\(\) -> bool \{ true \}/fn rule() -> bool { false }/'
+TESTS="-p sample --lib"
+PLACEHOLDER=0
+MUT
+cat >"$MB/cargo" <<'FAKECARGO'
+#!/usr/bin/env bash
+# Fake cargo driven by $MUT_STATE/mode and whether src/lib.rs is mutated.
+mode="$(cat "$MUT_STATE/mode")"
+if [[ "$*" == *"--no-run"* ]]; then
+  if grep -q 'false' src/lib.rs; then
+    n=0
+    [[ -f "$MUT_STATE/mut_builds" ]] && n="$(cat "$MUT_STATE/mut_builds")"
+    n=$((n + 1))
+    echo "$n" >"$MUT_STATE/mut_builds"
+    case "$mode" in
+      sigkill_once)
+        if [[ $n -eq 1 ]]; then
+          echo "error: could not compile \`sample\`" >&2
+          echo "Caused by:" >&2
+          echo "  process didn't exit successfully: \`rustc --crate-name sample\` (signal: 9, SIGKILL: kill)" >&2
+          exit 101
+        fi
+        exit 0 ;;
+      ld_kill_once)
+        if [[ $n -eq 1 ]]; then
+          echo "error: linking with \`cc\` failed: exit status: 1" >&2
+          echo "collect2: fatal error: ld terminated with signal 9 [Killed]" >&2
+          exit 101
+        fi
+        exit 0 ;;
+      always_137)
+        exit 137 ;;
+      compile_error_with_literal)
+        echo "error[E0425]: cannot find value \`missing\` in this scope" >&2
+        echo "  --> src/lib.rs:1:1" >&2
+        echo "   |" >&2
+        echo ' 1 | let msg = "Cannot allocate memory (signal: 9)";' >&2
+        echo "   |           ^^^^^^^ not found" >&2
+        exit 101 ;;
+    esac
+  fi
+  exit 0
+fi
+# Running tests: clean baseline passes, mutated code fails (KILLED).
+if grep -q 'false' src/lib.rs; then exit 101; fi
+exit 0
+FAKECARGO
+chmod +x "$MB/cargo"
+run_mut() {
+  rm -f "$MS/mut_builds"
+  echo "$1" >"$MS/mode"
+  env PATH="$MB:$PATH" MUT_STATE="$MS" MUTATION_TARGET_DIR="$TMP/muttarget" \
+    MUTATION_BUILD_RETRIES=2 MUTATION_BUILD_RETRY_WAIT=0 \
+    bash "$MR/crates/ruum-testkit/scripts/mutation_check.sh" sample-rule 2>&1
+}
+rc=0; out="$(run_mut sigkill_once)" || rc=$?
+is "$rc" 0 "mutation_check.sh retries when rustc gets SIGKILL and succeeds"
+has "$out" "KILLED" "... and reports KILLED"
+is "$(cat "$MS/mut_builds")" 2 "... after building twice"
+rc=0; out="$(run_mut ld_kill_once)" || rc=$?
+is "$rc" 0 "mutation_check.sh retries when ld is terminated with signal 9"
+has "$out" "KILLED" "... and reports KILLED after linker OOM retry"
+rc=0; out="$(run_mut always_137)" || rc=$?
+is "$rc" 1 "mutation_check.sh fails when compiler is killed past all retries"
+has "$out" "BUILD_ERR" "... with BUILD_ERR instead of BROKEN"
+has "$out" "the compiler was killed" "... and says the compiler was killed"
+is "$(cat "$MS/mut_builds")" 3 "... after 1 initial try plus 2 retries"
+rc=0; out="$(run_mut compile_error_with_literal)" || rc=$?
+is "$rc" 1 "mutation_check.sh fails immediately on a real compile error"
+has "$out" "BROKEN" "... with BROKEN"
+has "$out" "the mutated code does not compile" "... and says the mutated code does not compile"
+is "$(cat "$MS/mut_builds")" 1 "... with zero retries even when quoted code mentions Cannot allocate memory / signal: 9"
+
+echo "== dbhost_check.sh: refuses a used data cluster (backlog O-101)"
+DBBIN="$TMP/dbhostbin"
+mkdir -p "$DBBIN"
+cat >"$DBBIN/docker" <<'FAKEDOCKER'
+#!/usr/bin/env bash
+if [[ "$*" == *"pg_database where datname not in"* ]]; then
+  cat "$FAKE_DBHOST_COUNTS"
+  exit 0
+fi
+exit 1
+FAKEDOCKER
+printf '#!/usr/bin/env bash\nexit 0\n' >"$DBBIN/psql"
+printf '#!/usr/bin/env bash\necho postgis\n' >"$DBBIN/jq"
+chmod +x "$DBBIN/docker" "$DBBIN/psql" "$DBBIN/jq"
+run_dbhost() {
+  echo "$1" >"$TMP/dbhost-counts"
+  env PATH="$DBBIN:$PATH" FAKE_DBHOST_COUNTS="$TMP/dbhost-counts" \
+    RUUM_DBHOST_URL="postgres://ruum_dbhost:pw@127.0.0.1:5435/postgres" \
+    DBHOST_CHECK_CONTAINER="pgdata-test" \
+    bash "$HERE/../dbhost_check.sh" 2>&1
+}
+rc=0; out="$(run_dbhost "2|0")" || rc=$?
+is "$rc" 2 "dbhost_check.sh exits 2 when leftover databases exist"
+has "$out" "is not fresh (2 database(s) and 0 per-database role(s)" "... and names the leftover databases"
+has "$out" "--reset-db" "... and explains how to start from a fresh cluster"
+rc=0; out="$(run_dbhost "0|7")" || rc=$?
+is "$rc" 2 "dbhost_check.sh exits 2 when leftover per-database roles exist"
+has "$out" "is not fresh (0 database(s) and 7 per-database role(s)" "... and names the leftover roles"
+out="$(run_dbhost "0|0")" || true
+[[ "$out" == *"== the cluster"* && "$out" != *"is not fresh"* ]] && ok "dbhost_check.sh proceeds on a fresh cluster (0|0)" || bad "dbhost_check.sh refused a fresh cluster: $out"
+
+echo "== pre-push.sh: warns when branch does not contain origin/main (backlog M-277)"
+PP="$TMP/prepush"
+mkdir -p "$PP"
+git -C "$PP" init -q -b main
+git -C "$PP" config user.name "Test"
+git -C "$PP" config user.email "test@example.com"
+echo one >"$PP/README.md"
+git -C "$PP" add README.md && git -C "$PP" commit -qm "m1"
+git -C "$PP" checkout -qb behind
+echo behind >"$PP/notes.txt"
+git -C "$PP" add notes.txt && git -C "$PP" commit -qm "behind"
+behind_sha="$(git -C "$PP" rev-parse HEAD)"
+git -C "$PP" checkout -q main
+echo two >"$PP/README.md"
+git -C "$PP" add README.md && git -C "$PP" commit -qm "m2"
+main_sha="$(git -C "$PP" rev-parse HEAD)"
+git -C "$PP" update-ref refs/remotes/origin/main "$main_sha"
+git -C "$PP" checkout -qb ahead
+echo ahead >"$PP/notes.txt"
+git -C "$PP" add notes.txt && git -C "$PP" commit -qm "ahead"
+ahead_sha="$(git -C "$PP" rev-parse HEAD)"
+rc=0; out="$(cd "$PP" && bash "$HERE/../pre-push.sh" "$behind_sha" 2>&1)" || rc=$?
+is "$rc" 0 "pre-push.sh does not block a branch behind origin/main (warning only)"
+has "$out" "WARNING:" "... and prints a warning"
+has "$out" "does not contain origin/main" "... saying it does not contain origin/main"
+rc=0; out="$(cd "$PP" && printf 'refs/heads/behind %s refs/heads/behind %040d\n' "$behind_sha" 0 | bash "$HERE/../pre-push.sh" --hook 2>&1)" || rc=$?
+is "$rc" 0 "pre-push.sh --hook exits 0 on a branch behind origin/main"
+has "$out" "does not contain origin/main" "... and warns in --hook mode too"
+rc=0; out="$(cd "$PP" && bash "$HERE/../pre-push.sh" "$ahead_sha" 2>&1)" || rc=$?
+is "$rc" 0 "pre-push.sh exits 0 on a branch containing origin/main"
+[[ "$out" != *"does not contain origin/main"* ]] && ok "... with no origin/main warning" || bad "unexpected warning on rebased branch: $out"
+rc=0; out="$(cd "$PP" && printf 'refs/heads/ahead %s refs/heads/ahead %040d\n' "$ahead_sha" 0 | bash "$HERE/../pre-push.sh" --hook 2>&1)" || rc=$?
+is "$rc" 0 "pre-push.sh --hook exits 0 on a branch containing origin/main"
+[[ "$out" != *"does not contain origin/main"* ]] && ok "... with no origin/main warning in --hook mode" || bad "unexpected warning in --hook mode: $out"
 
 [[ $failed == 0 ]] && echo "buildbox: all passed"
 exit "$failed"
