@@ -53,13 +53,17 @@
 # command and returns. Standard output and standard error stay apart, so their lines can change
 # places when both go to one file.
 #
-# Memory and disk guards on the server (backlogs B-78, O-100): before starting the command, the
-# leader waits until MemAvailable is at least BUILDBOX_MIN_FREE_MB (default 4096 MiB; 0 disables)
-# and checks that at least BUILDBOX_MIN_FREE_DISK_MB (default 10240 MiB; 0 disables) is free. While
-# the command runs, its combined stdout and stderr are capped at BUILDBOX_MAX_OUTPUT_MB (default
-# 256 MiB; 0 disables) and its disk growth across worktree, target and TMPDIR at
-# BUILDBOX_MAX_DISK_MB (default 20480 MiB; 0 disables); exceeding a limit stops the command with a
-# non-zero exit status.
+# Guards on the server (backlog B-78, O-100). A run that a guard does not start, or stops, exits 125
+# and says why; the setting 0 turns a guard off:
+#   - The command starts when BUILDBOX_MIN_FREE_MB (10240) of memory are free: one rustc of
+#     ruum_core takes up to 8 GB. Each other start of the last minute needs the same again, because
+#     its memory does not show yet. The wait ends after BUILDBOX_MEM_WAIT_SECONDS (3600).
+#   - The command is stopped when it writes more than BUILDBOX_MAX_OUTPUT_MB (256) of output, when
+#     its cargo targets grow by more than BUILDBOX_MAX_TARGET_MB (61440; a cold full check takes 35
+#     GB), or when the rest of its worktree and TMPDIR grow by more than BUILDBOX_MAX_DISK_MB (20480).
+#   - With less than BUILDBOX_MIN_FREE_DISK_MB (10240) of free disk nothing starts, and of the runs
+#     that go on only the one that grows most in that minute is stopped. What a run writes in a
+#     Docker volume (its databases) is not measured.
 #
 # One run at a time per name: a call for a name whose command still runs, or that another call
 # prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work. A
@@ -74,9 +78,8 @@
 # ~/targets/<name>-mut* of mutation checks), ~/w/<name>, its dev root ~/w/.<name>.dev, its logs and TMPDIR.
 #
 # Settings: BUILDBOX_HOST (default 2.31.194.2), BUILDBOX_USER (ruum),
-# BUILDBOX_KEY (~/.config/ruum/buildbox_ed25519), BUILDBOX_MIN_FREE_MB (4096),
-# BUILDBOX_MEM_POLL (10), BUILDBOX_MAX_OUTPUT_MB (256), BUILDBOX_MAX_DISK_MB (20480),
-# BUILDBOX_MIN_FREE_DISK_MB (10240), BUILDBOX_DISK_POLL (5).
+# BUILDBOX_KEY (~/.config/ruum/buildbox_ed25519), and those of the guards above, with
+# BUILDBOX_MEM_POLL (10) and BUILDBOX_DISK_POLL (10): the seconds between two looks.
 set -euo pipefail
 
 HOST="${BUILDBOX_HOST:-2.31.194.2}"
@@ -86,12 +89,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 RECONNECT="${BUILDBOX_RECONNECT_SECONDS:-1800}"
 PAUSE="${BUILDBOX_RECONNECT_PAUSE:-10}"
-MIN_FREE_MB="${BUILDBOX_MIN_FREE_MB:-4096}"
-MEM_POLL="${BUILDBOX_MEM_POLL:-10}"
-MAX_OUTPUT_MB="${BUILDBOX_MAX_OUTPUT_MB:-256}"
-MAX_DISK_MB="${BUILDBOX_MAX_DISK_MB:-20480}"
-MIN_FREE_DISK_MB="${BUILDBOX_MIN_FREE_DISK_MB:-10240}"
-DISK_POLL="${BUILDBOX_DISK_POLL:-5}"
+# Passed to the server when they are set; supervise.py has the defaults.
+GUARDS=(BUILDBOX_MIN_FREE_MB BUILDBOX_MEM_WAIT_SECONDS BUILDBOX_MEM_POLL BUILDBOX_MAX_OUTPUT_MB
+  BUILDBOX_MAX_TARGET_MB BUILDBOX_MAX_DISK_MB BUILDBOX_MIN_FREE_DISK_MB BUILDBOX_DISK_POLL)
 
 say() { printf '\033[1;34mbuildbox:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31mbuildbox error:\033[0m %s\n' "$*" >&2; exit 2; }
@@ -425,8 +425,7 @@ WRAPPER
     printf '%s\n' "$SUPERVISE_PY" >"$SUPERVISE.new" && mv "$SUPERVISE.new" "$SUPERVISE"
     rm -f "$D/start.log"
     export BUILDBOX_RUNID_LIB=$RUNID_LIB
-    export BUILDBOX_MIN_FREE_MB BUILDBOX_MEM_POLL BUILDBOX_MAX_OUTPUT_MB BUILDBOX_MAX_DISK_MB BUILDBOX_MIN_FREE_DISK_MB BUILDBOX_DISK_POLL
-    export BUILDBOX_DISK_PATHS="$W:$T:$TD"
+    export BUILDBOX_WORKTREE=$W
     setsid bash -c '
       eval "$BUILDBOX_RUNID_LIB"
       unset BUILDBOX_RUNID_LIB
@@ -537,11 +536,13 @@ NAME="$1"
 shift
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || die "the name must match [a-z0-9][a-z0-9_-]* (it names a container and folders)"
 [[ "$RECONNECT" =~ ^[0-9]+$ && "$PAUSE" =~ ^[0-9]+$ ]] || die "BUILDBOX_RECONNECT_SECONDS and BUILDBOX_RECONNECT_PAUSE must be numbers"
-[[ "$MIN_FREE_MB" =~ ^[0-9]+$ && "$MAX_OUTPUT_MB" =~ ^[0-9]+$ && "$MAX_DISK_MB" =~ ^[0-9]+$ && "$MIN_FREE_DISK_MB" =~ ^[0-9]+$ ]] ||
-  die "BUILDBOX_MIN_FREE_MB, BUILDBOX_MAX_OUTPUT_MB, BUILDBOX_MAX_DISK_MB and BUILDBOX_MIN_FREE_DISK_MB must be numbers"
-[[ "$MEM_POLL" =~ ^[0-9]+(\.[0-9]+)?$ && "$DISK_POLL" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
-  die "BUILDBOX_MEM_POLL and BUILDBOX_DISK_POLL must be numbers"
-REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"BUILDBOX_MIN_FREE_MB=$MIN_FREE_MB BUILDBOX_MEM_POLL=$MEM_POLL BUILDBOX_MAX_OUTPUT_MB=$MAX_OUTPUT_MB BUILDBOX_MAX_DISK_MB=$MAX_DISK_MB BUILDBOX_MIN_FREE_DISK_MB=$MIN_FREE_DISK_MB BUILDBOX_DISK_POLL=$DISK_POLL"$'\n'"$REMOTE"
+guards=""
+for g in "${GUARDS[@]}"; do
+  [[ -n "${!g:-}" ]] || continue
+  [[ "${!g}" =~ ^[0-9]{1,9}(\.[0-9]+)?$ ]] || die "$g must be a number"
+  guards+="export $g=${!g}"$'\n'
+done
+REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"$guards$REMOTE"
 LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/buildbox.XXXXXX")"
 TOKEN="" RUN="" FOLLOW="" ATTACH=""
 cleanup() {
@@ -550,19 +551,25 @@ cleanup() {
 }
 trap cleanup EXIT
 start=$SECONDS
+# end_tree PID: ends a process and all below it: an ssh that stays would hold the caller's output open.
+end_tree() {
+  local p
+  for p in $(pgrep -P "$1" || true); do end_tree "$p"; done
+  kill "$1" 2>/dev/null || true
+}
 # A signal stops the command, also when it comes while the server still prepares: without its claim
 # (cleanup) the server starts nothing any more. Under --attach it only detaches (backlog B-78).
 on_signal() {
   if [[ -n "$ATTACH" ]]; then
     say "$NAME: detached; the command goes on (--attach, --status, --kill)"
-    [[ -z "$FOLLOW" ]] || { pkill -P "$FOLLOW" 2>/dev/null || true; kill "$FOLLOW" 2>/dev/null || true; }
+    [[ -z "$FOLLOW" ]] || end_tree "$FOLLOW"
     exit 130
   fi
   say "$NAME: interrupted; stopping the command on the server"
   SSH_EXTRA=(-n)
   [[ -z "$TOKEN" ]] || remote release "$NAME" "$TOKEN" || true
   [[ -z "$RUN$TOKEN" ]] || remote kill "$NAME" "${RUN:-$TOKEN}" || true
-  [[ -z "$FOLLOW" ]] || { pkill -P "$FOLLOW" 2>/dev/null || true; kill "$FOLLOW" 2>/dev/null || true; }
+  [[ -z "$FOLLOW" ]] || end_tree "$FOLLOW"
   exit 130
 }
 

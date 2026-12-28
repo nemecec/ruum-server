@@ -12,6 +12,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 unset BUILDBOX_RUN BUILDBOX_NAME
+# The memory and the disk of the machine that runs these tests decide nothing here.
 export BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0
 KEYS="t$$" # the keys of this test; TMPDIR of a run is /tmp/ruum-bb-<key>
 finish() {
@@ -582,9 +583,11 @@ box "$K" --attach >"$TMP/attach.out" 2>"$TMP/attach.err" &
 attach_pid=$!
 for _ in $(seq 1 100); do grep -q hello "$TMP/attach.out" 2>/dev/null && break; sleep 0.1; done
 grep -q hello "$TMP/attach.out" && ok "control: --attach received output" || bad "control: --attach received no output"
-kill -TERM "$attach_pid" 2>/dev/null || true
+client="$(pgrep -P "$attach_pid" -f box/run.sh | head -1)" # box is a function: its subshell is attach_pid
+kill -TERM "${client:-$attach_pid}" 2>/dev/null || true
 rc=0; wait "$attach_pid" || rc=$?
 is "$rc" 130 "SIGTERM ends --attach"
+pgrep -f "buildbox follow $K " >/dev/null && bad "--attach left its connection behind" || ok "... and its connection"
 has "$(cat "$TMP/attach.err")" "detached; the command goes on" "... and says that the command goes on"
 has "$(box "$K" --status 2>&1)" running "--attach SIGTERM leaves the command running on the server"
 touch "$BOXHOME/attach-done"
@@ -593,56 +596,95 @@ for _ in $(seq 1 50); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
 has "$(box "$K" --status 2>&1)" "ended 0" "... with its own exit status"
 
 echo "== run.sh: waits for free memory (backlog B-78)"
-printf 'MemTotal:        4194304 kB\nMemAvailable:     524288 kB\n' >"$TMP/meminfo"
-rm -f "$BOXHOME/mem-ran" "$TMP/mem.out" "$TMP/mem.err"
+memory() { printf 'MemTotal:       99999999 kB\nMemAvailable:   %s kB\n' "$(($1 * 1024))" >"$TMP/meminfo.new"; mv "$TMP/meminfo.new" "$TMP/meminfo"; }
+until_line() { for _ in $(seq 1 150); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+memory 512
+rm -f "$BOXHOME/mem-ran"
 BOXENV=(BUILDBOX_MIN_FREE_MB=1024 BUILDBOX_MEM_POLL=0.1 BUILDBOX_MEMINFO="$TMP/meminfo")
 box "$K" "$TMP/tree" -- bash -c 'touch "$HOME/mem-ran"; echo mem-ok' >"$TMP/mem.out" 2>"$TMP/mem.err" &
 mem_pid=$!
-for _ in $(seq 1 100); do grep -q "waiting for free memory" "$TMP/mem.err" 2>/dev/null && break; sleep 0.1; done
-grep -q "waiting for free memory" "$TMP/mem.err" && ok "run.sh waits when MemAvailable is below BUILDBOX_MIN_FREE_MB" || bad "no wait message: $(cat "$TMP/mem.err")"
+until_line "512 MiB are free, 1024 MiB needed" "$TMP/mem.err" && ok "a run waits for free memory and says so" || bad "no wait message: $(cat "$TMP/mem.err")"
+sleep 0.5
 [[ ! -e "$BOXHOME/mem-ran" ]] && ok "... and does not start the command yet" || bad "command started while memory was low"
-printf 'MemTotal:        4194304 kB\nMemAvailable:    2097152 kB\n' >"$TMP/meminfo.new"
-mv "$TMP/meminfo.new" "$TMP/meminfo"
+memory 2048
 rc=0; wait "$mem_pid" || rc=$?
-is "$rc:$(cat "$TMP/mem.out")" 0:mem-ok "... and starts the command once memory is free"
-has "$(cat "$TMP/mem.err")" "free memory available" "... and logs that memory is available"
-printf 'MemTotal:        4194304 kB\nMemAvailable:     524288 kB\n' >"$TMP/meminfo"
-rm -f "$BOXHOME/mem-killed-ran"
-box "$K" "$TMP/tree" --detach -- bash -c 'touch "$HOME/mem-killed-ran"' >/dev/null 2>&1
-for _ in $(seq 1 100); do grep -q "waiting for free memory" "$BOXHOME/w/.$K.runs"/*.err 2>/dev/null && break; sleep 0.1; done
+is "$rc:$(cat "$TMP/mem.out")" 0:mem-ok "... and starts it once memory is free"
+memory 512
+rm -f "$BOXHOME/mem-ran"
+box "$K" "$TMP/tree" --detach -- touch "$BOXHOME/mem-ran" >/dev/null 2>&1
 box "$K" --kill >/dev/null 2>&1
-has "$(box "$K" --status 2>&1)" "ended 143" "--kill stops a run while it waits for free memory"
-[[ ! -e "$BOXHOME/mem-killed-ran" ]] && ok "... without starting the command" || bad "command ran despite --kill during memory wait"
-BOXENV=()
+has "$(box "$K" --status 2>&1)" "ended 143" "--kill stops a run that waits for memory"
+rc=0; BOXENV+=(BUILDBOX_MEM_WAIT_SECONDS=1)
+box "$K" "$TMP/tree" -- touch "$BOXHOME/mem-ran" >/dev/null 2>"$TMP/mem.err" || rc=$?
+is "$rc" 125 "the wait for memory has an end"
+has "$(cat "$TMP/mem.err")" "The command did not start; try again" "... with a clear message"
+[[ ! -e "$BOXHOME/mem-ran" ]] && ok "... and neither command ran" || bad "a command ran without memory"
+# Two runs wait; there is memory for one and a half. The second waits until the first shows its use.
+sed -i 's/^START_SECONDS = 60 /START_SECONDS = 4 /' "$TMP/box/supervise.py"
+grep -q '^START_SECONDS = 4 ' "$TMP/box/supervise.py" || bad "control: START_SECONDS is not shorter"
+BOXENV=(BUILDBOX_MIN_FREE_MB=1024 BUILDBOX_MEM_POLL=0.1 BUILDBOX_MEMINFO="$TMP/meminfo")
+rm -f "$BOXHOME/w/.buildbox/starts"
+for n in 1 2; do
+  box "${K}m$n" "$TMP/tree" -- bash -c 'date +%s%N >"$HOME/at.$BUILDBOX_NAME"; sleep 6' >/dev/null 2>"$TMP/mem.err$n" &
+done
+until_line "waiting for free memory" "$TMP/mem.err1" && until_line "waiting for free memory" "$TMP/mem.err2" || bad "control: two runs do not wait"
+memory 1536
+wait
+gap=$(($(cat "$BOXHOME/at.${K}m1") - $(cat "$BOXHOME/at.${K}m2"))); gap=$((${gap#-} / 1000000))
+[[ $gap -ge 3000 ]] && ok "two runs that wait do not start together ($gap ms apart)" || bad "two runs started $gap ms apart"
+box "${K}m1" --stop >/dev/null 2>&1; box "${K}m2" --stop >/dev/null 2>&1
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 
-echo "== run.sh: output and disk limits (backlog O-100)"
+echo "== run.sh: limits of the output and the disk (backlog O-100)"
+limited() { rc=0; box "$K" "$TMP/tree" -- "$@" >/dev/null 2>"$TMP/lim.err" || rc=$?; }
+put='head -c "$1" /dev/zero | tr "\0" x >"$2"; sync "$2"; sleep "$3"'
+mb=1048576
 BOXENV=(BUILDBOX_MAX_OUTPUT_MB=1 BUILDBOX_LIMIT_KILL_GRACE=1)
-rc=0; box "$K" "$TMP/tree" -- python3 -c 'import sys,time; sys.stdout.buffer.write(b"a"*(4*1024*1024)); sys.stdout.buffer.flush(); time.sleep(5)' >"$TMP/lim.out" 2>"$TMP/lim.err" || rc=$?
-[[ $rc -ne 0 ]] && ok "output past BUILDBOX_MAX_OUTPUT_MB stops the command (exit $rc)" || bad "output limit exited 0"
-has "$(cat "$TMP/lim.err")" "output exceeded limit (1 MiB)" "... and names the output limit"
-out_bytes="$(wc -c <"$(ls -t "$BOXHOME/w/.$K.runs"/*.out | head -1)" | tr -d ' ')"
-[[ "$out_bytes" -le 1048576 ]] && ok "... and caps the .out file ($out_bytes <= 1048576 bytes)" || bad ".out grew past 1 MiB ($out_bytes bytes)"
-rc=0; box "$K" "$TMP/tree" -- bash -c 'trap "exit 0" TERM; python3 -c "import sys; sys.stderr.buffer.write(b\"e\"*(3*1024*1024)); sys.stderr.buffer.flush()"' >"$TMP/lim.out" 2>"$TMP/lim.err" || rc=$?
-[[ $rc -ne 0 ]] && ok "stderr past BUILDBOX_MAX_OUTPUT_MB exits non-zero even when SIGTERM is trapped (exit $rc)" || bad "trapped SIGTERM exited 0 past output limit"
-has "$(cat "$TMP/lim.err")" "output exceeded limit (1 MiB)" "... and names the output limit on stderr flood"
-
-# Per-run disk growth limit: pre-existing files do not trip it, new writes past the cap do.
-python3 -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(2 * 1024 * 1024))' "$TMP/tree/existing.bin"
-BOXENV=(BUILDBOX_MAX_DISK_MB=1 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
-rc=0; box "$K" "$TMP/tree" -- sleep 0.4 >/dev/null 2>"$TMP/lim.err" || rc=$?
-is "$rc" 0 "pre-existing files larger than BUILDBOX_MAX_DISK_MB do not trip the per-run growth limit"
-rc=0; box "$K" "$TMP/tree" -- python3 -c 'import os, time; open(os.path.join(os.environ["TMPDIR"], "big.bin"), "wb").write(os.urandom(3 * 1024 * 1024)); time.sleep(5)' >/dev/null 2>"$TMP/lim.err" || rc=$?
-[[ $rc -ne 0 ]] && ok "disk growth past BUILDBOX_MAX_DISK_MB stops the command (exit $rc)" || bad "disk growth limit exited 0"
-has "$(cat "$TMP/lim.err")" "disk usage grew by" "... and names the disk growth limit"
+limited yes
+is "$rc" 125 "a command that writes output without end is stopped"
+has "$(cat "$TMP/lim.err")" "MiB of output (BUILDBOX_MAX_OUTPUT_MB=1)" "... and run.sh says why"
+limited bash -c 'trap "" TERM; (setsid env -i bash -c "trap \"\" TERM; sleep 60" &); yes >&2'
+is "$rc" 125 "... also on standard error, when it ignores SIGTERM"
+is "$(box "$K" --kill 2>&1 | tail -1)" "$K: nothing runs" "... with every process that it started"
+limited head -c 900000 /dev/zero
+is "$rc" 0 "output under the limit is fine"
+head -c $((3 * mb)) /dev/urandom >"$TMP/tree/existing.bin"
+BOXENV=(BUILDBOX_MAX_DISK_MB=1 BUILDBOX_MAX_TARGET_MB=6 BUILDBOX_DISK_POLL=0.2)
+limited sleep 1
+is "$rc" 0 "what is there before the run does not count"
+limited bash -c "$put" put $((3 * mb)) "/tmp/ruum-bb-$K/big" 20
+is "$rc" 125 "a run whose TMPDIR grows past the limit is stopped"
+has "$(cat "$TMP/lim.err")" "worktree and TMPDIR grew by" "... and run.sh says why"
+limited bash -c "$put" put $((3 * mb)) big.log 20
+is "$rc" 125 "... also for a file at the top of the worktree"
+limited bash -c "$put" put $((3 * mb)) "$BOXHOME/targets/$K/obj" 1
+is "$rc" 0 "the cargo target counts apart from the rest"
+limited bash -c "$put" put $((9 * mb)) "$BOXHOME/targets/$K/obj2" 20
+is "$rc" 125 "... with a limit of its own"
+has "$(cat "$TMP/lim.err")" "cargo target grew by" "... and run.sh says which"
 rm -f "$TMP/tree/existing.bin"
-
-# Minimum free disk floor refuses to start when free space is below the threshold.
 BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=999999999)
 rm -f "$BOXHOME/no-disk-ran"
-rc=0; box "$K" "$TMP/tree" -- bash -c 'touch "$HOME/no-disk-ran"' >/dev/null 2>"$TMP/lim.err" || rc=$?
-is "$rc" 125 "free disk below BUILDBOX_MIN_FREE_DISK_MB refuses to start the command"
-has "$(cat "$TMP/lim.err")" "free disk space is too low" "... and says why"
+limited touch "$BOXHOME/no-disk-ran"
+is "$rc" 125 "nothing starts when the disk is almost full"
+has "$(cat "$TMP/lim.err")" "MiB of disk are free" "... and run.sh says why"
 [[ ! -e "$BOXHOME/no-disk-ran" ]] && ok "... and the command never runs" || bad "command ran despite low disk space"
+# The disk gets full under three runs: only the one that grows most is stopped.
+sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return int(open(os.path.expanduser("~/free")).read())#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#' "$TMP/box/supervise.py"
+[[ "$(diff "$HERE/supervise.py" "$TMP/box/supervise.py" | grep -c '^>')" == 2 ]] || bad "control: the free disk is not faked"
+echo $((100 * mb)) >"$BOXHOME/free"
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
+for n in 0 3 9; do
+  (rc=0; box "${K}g$n" "$TMP/tree" -- bash -c "$put" put $((n * mb)) grown 8 >/dev/null 2>"$TMP/lim.err$n" || rc=$?; echo "$rc" >"$TMP/rc$n") &
+done
+for n in 0 3 9; do until_file "$BOXHOME/w/${K}g$n/grown" || bad "control: run $n does not write"; done
+sleep 1.5; echo $((10 * mb)) >"$BOXHOME/free"
+wait
+is "$(cat "$TMP/rc0" "$TMP/rc3" "$TMP/rc9" | tr '\n' ' ')" "0 0 125 " "when the disk gets full, only the run that grows most is stopped"
+has "$(cat "$TMP/lim.err9")" "this run grows most" "... and run.sh says why"
+is "$(find "$BOXHOME/w/.buildbox" -name "growth.*")" "" "... and the runs leave no notes behind"
+for n in 0 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
 echo "== mutation_check.sh: compiler killed vs compile error (backlog B-78)"

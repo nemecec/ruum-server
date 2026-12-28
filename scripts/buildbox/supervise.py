@@ -1,26 +1,34 @@
-# The leader of one run of run.sh on the build server (card OPS-10, backlog B-78, O-100). Linux only.
+# The leader of one run of run.sh on the build server (cards OPS-10 and INFRA-48). Linux only.
 #
 #   supervise.py <run ID> <pid file> <run file> <runs folder> <sweep script> <command...>
 #
-# It waits for free memory when BUILDBOX_MIN_FREE_MB is set, checks free disk space, starts the
-# command, enforces the output and per-run disk limits (BUILDBOX_MAX_OUTPUT_MB,
-# BUILDBOX_MAX_DISK_MB, BUILDBOX_MIN_FREE_DISK_MB), writes the status, and lives until every
-# process that the command started has ended. For that it is a "child subreaper" (prctl(2)): a
-# process whose parent ends becomes a child of this one, whatever it did to its session, process
-# group or environment. So "no child left" means that no descendant is left, and only then does
-# the sweep remove what the run made in Docker. While this process lives, the run is alive
-# (runid.sh): its name stays taken.
+# It starts the command, writes its status, and lives until every process that the command started
+# has ended. For that it is a "child subreaper" (prctl(2)): a process whose parent ends becomes a
+# child of this one, whatever it did to its session, process group or environment. So "no child
+# left" means that no descendant is left, and only then does the sweep remove what the run made in
+# Docker. While this process lives, the run is alive (runid.sh): its name stays taken.
+#
+# Before the start it waits for free memory (backlog B-78). While the command runs it watches what
+# the run writes (backlog O-100). A run that a guard did not start, or stopped, ends with
+# GUARD_STATUS. run.sh describes the settings (BUILDBOX_MIN_FREE_MB and so on); 0 turns a guard off.
 import ctypes
+import fcntl
+import glob
 import os
-import selectors
 import signal
+import stat
 import subprocess
 import sys
 import time
+from collections import deque
 
 PR_SET_CHILD_SUBREAPER = 36
 GRACE_SECONDS = 1  # for processes that are about to end when the command ends
+GUARD_STATUS = 125
 MIB = 1024 * 1024
+START_SECONDS = 60  # a command needs about this long before its memory shows in MemAvailable
+WINDOW_SECONDS = 60  # "grows now" means: in this time
+GROWS_BYTES = 100 * MIB  # less than this in the window is not the run that fills the disk
 
 
 def write(path, text):
@@ -30,167 +38,253 @@ def write(path, text):
     os.rename(path + ".new", path)
 
 
-def env_int(name, default):
-    val = os.environ.get(name, "")
-    return int(val) if val.isdigit() else default
-
-
-def env_float(name, default):
-    val = os.environ.get(name, "")
+def try_write(path, text):
+    """For what only helps other runs: a full disk must not end the leader."""
     try:
-        return float(val) if val else default
-    except ValueError:
-        return default
-
-
-def note(msg):
-    sys.stderr.flush()
-    write_all(2, (msg + "\n").encode("utf-8", "replace"))
-
-
-def write_all(fd, data):
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        view = view[written:]
-
-
-def mem_available_mb(path):
-    """Returns MemAvailable in MiB from /proc/meminfo, or None if unavailable."""
-    try:
-        with open(path, "r") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return int(parts[1]) // 1024
+        write(path, text)
     except OSError:
-        return None
-    return None
+        pass
 
 
-def wait_for_memory(min_free_mb, poll_s, meminfo_path, stopped):
-    if min_free_mb <= 0:
-        return True
-    said = False
+def say(text):
+    print("buildbox: " + text, file=sys.stderr, flush=True)
+
+
+def setting(name, default):
+    return float(os.environ.get(name) or default)
+
+
+def alive(pid):
+    return os.path.exists(f"/proc/{pid}")
+
+
+class Shared:
+    """What the runs of all names tell one another, in a folder of its own. An older run.sh does
+    not write here: its runs are not counted, and nothing here can stop them."""
+
+    def __init__(self):
+        self.dir = os.path.expanduser("~/w/.buildbox")
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        self.growth = f"{self.dir}/growth.{os.getpid()}"
+
+    def lock(self):
+        """Held until the file that it returns is closed."""
+        f = open(f"{self.dir}/lock", "w")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+
+    def starts(self):
+        """The live runs of the last START_SECONDS: lines of "<pid> <time>"."""
+        try:
+            with open(f"{self.dir}/starts") as f:
+                rows = [line.split() for line in f]
+        except OSError:
+            return []
+        now = time.time()
+        return [r for r in rows if len(r) == 2 and alive(r[0]) and 0 <= now - float(r[1]) < START_SECONDS]
+
+    def add_start(self, starts):
+        rows = starts + [[str(os.getpid()), str(time.time())]]
+        try_write(f"{self.dir}/starts", "\n".join(" ".join(r) for r in rows))
+
+    def others_growth(self):
+        most = 0
+        for path in glob.glob(f"{self.dir}/growth.*"):
+            pid = path.rsplit(".", 1)[1]
+            if path == self.growth or not pid.isdigit():
+                continue
+            try:
+                if not alive(pid):
+                    os.unlink(path)
+                elif time.time() - os.stat(path).st_mtime < WINDOW_SECONDS:
+                    with open(path) as f:
+                        most = max(most, int(f.read()))
+            except (OSError, ValueError):
+                pass
+        return most
+
+    def stopped_lately(self):
+        try:
+            return 0 <= time.time() - os.stat(f"{self.dir}/stopped").st_mtime < WINDOW_SECONDS
+        except OSError:
+            return False
+
+
+def mem_available_mb():
+    with open(os.environ.get("BUILDBOX_MEMINFO") or "/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    raise ValueError("no MemAvailable")
+
+
+def wait_for_memory(shared, stopped):
+    """Whether the command may start: False after a signal, or when the wait took too long.
+
+    A run that has just started does not use its memory yet. So each start of the last
+    START_SECONDS reserves the same amount again, and runs that wait do not start all at once."""
+    least = int(setting("BUILDBOX_MIN_FREE_MB", 10240))
+    longest = setting("BUILDBOX_MEM_WAIT_SECONDS", 3600)
+    poll = setting("BUILDBOX_MEM_POLL", 10)
+    began = time.monotonic()
+    said = None
     while not stopped:
-        avail = mem_available_mb(meminfo_path)
-        if avail is None or avail >= min_free_mb:
-            if said:
-                note(f"buildbox: free memory available ({avail} MiB); starting command")
-            return True
-        if not said:
-            note(
-                f"buildbox: waiting for free memory ({avail} MiB available, need {min_free_mb} MiB)"
+        with shared.lock():
+            starts = shared.starts()
+            need = least * (1 + len(starts))
+            free = mem_available_mb()
+            if least == 0 or free >= need:
+                shared.add_start(starts)
+                if said is not None:
+                    say(f"{free} MiB of memory are free now; the command starts")
+                return True
+        now = time.monotonic()
+        state = f"{free} MiB are free, {need} MiB needed ({len(starts)} other runs have just started)"
+        if now - began >= longest:
+            say(
+                f"no free memory for {longest:.0f} s: {state}. The command did not start; try again"
+                " later (BUILDBOX_MEM_WAIT_SECONDS, BUILDBOX_MIN_FREE_MB)"
             )
-            said = True
-        end = time.monotonic() + poll_s
+            return False
+        if said is None or now - said >= 600:
+            say(f"waiting for free memory, for up to {longest:.0f} s: {state}")
+            said = now
+        end = now + poll
         while not stopped and time.monotonic() < end:
-            time.sleep(min(0.1, max(0.01, end - time.monotonic())))
+            time.sleep(0.1)
     return False
 
 
-def free_disk_mb(paths):
-    """Returns the smallest free space in MiB across existing paths, or None."""
-    best = None
-    seen_devs = set()
-    for p in paths:
-        if not p or not os.path.exists(p):
-            continue
+def disk_bytes(paths):
+    """The disk space of the paths and all below them. No symlink is followed, and a file with many
+    links (cargo makes them) counts once."""
+    total, seen, todo = 0, set(), list(paths)
+    while todo:
+        path = todo.pop()
         try:
-            dev = os.stat(p).st_dev
-            if dev in seen_devs:
-                continue
-            seen_devs.add(dev)
-            st = os.statvfs(p)
-            avail = (st.f_bavail * st.f_frsize) // MIB
-            if best is None or avail < best:
-                best = avail
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode):
+                todo += [f"{path}/{name}" for name in os.listdir(path)]
+            elif st.st_nlink == 1 or (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_blocks * 512
         except OSError:
-            continue
-    return best
-
-
-def tree_disk_bytes(paths):
-    """Disk bytes used by files under paths (st_blocks * 512, counting each inode once)."""
-    total = 0
-    seen = set()
-    stack = [p for p in paths if p and os.path.exists(p)]
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-                    else:
-                        key = (st.st_dev, st.st_ino)
-                        if key not in seen:
-                            seen.add(key)
-                            total += st.st_blocks * 512
-        except OSError:
-            continue
+            pass  # gone meanwhile
     return total
 
 
-def descendants(root_pid):
-    """All PIDs whose ancestor chain reaches root_pid, read from /proc without forking."""
-    up = {}
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return []
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        p = int(entry)
-        try:
-            with open(f"/proc/{p}/stat", "rb") as f:
-                s = f.read()
-            idx = s.rfind(b") ")
-            if idx < 0:
-                continue
-            fields = s[idx + 2 :].split()
-            if len(fields) >= 2:
-                up[p] = int(fields[1])
-        except (OSError, ValueError):
-            continue
-    out = []
-    for p in up:
-        q = up[p]
-        steps = 0
-        while q > 1 and q != root_pid and steps < 9999:
-            q = up.get(q, 0)
-            steps += 1
-        if q == root_pid:
-            out.append(p)
-    return out
+class Guard:
+    """Finds the reason to stop the run, if there is one."""
+
+    def __init__(self, shared):
+        self.shared = shared
+        self.worktree = os.environ["BUILDBOX_WORKTREE"]
+        self.target = os.environ["CARGO_TARGET_DIR"]
+        self.tmp = os.environ["TMPDIR"]
+        self.max_output = setting("BUILDBOX_MAX_OUTPUT_MB", 256) * MIB
+        self.max_target = setting("BUILDBOX_MAX_TARGET_MB", 61440) * MIB
+        self.max_disk = setting("BUILDBOX_MAX_DISK_MB", 20480) * MIB
+        self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
+        self.poll = setting("BUILDBOX_DISK_POLL", 10)
+        self.first = self.measure()
+        self.seen = deque([(time.monotonic(), 0)])
+        self.next = time.monotonic() + self.poll
+
+    def measure(self):
+        """Bytes of the cargo targets of this name, and of the rest of what is its own."""
+        if not (self.max_target or self.max_disk or self.min_free):
+            return 0, 0
+        targets, rest = [self.target, self.target + ".work"], [self.tmp]
+        # The targets of mutation checks, but not that of another name, as in `run.sh --stop`.
+        worktrees = os.path.dirname(self.worktree)
+        for path in glob.glob(glob.escape(self.target) + "-mut*"):
+            if not os.path.exists(f"{worktrees}/{os.path.basename(path).removesuffix('.work')}"):
+                targets.append(path)
+        for entry in glob.glob(glob.escape(self.worktree) + "/*") + glob.glob(glob.escape(self.worktree) + "/.*"):
+            (targets if os.path.basename(entry).startswith("target") else rest).append(entry)
+        return disk_bytes(targets), disk_bytes(rest)
+
+    def free(self):
+        st = os.statvfs(self.worktree)
+        return st.f_bavail * st.f_frsize
+
+    def too_much(self):
+        # Standard output and standard error of this process are the files of the run.
+        output = os.fstat(1).st_size + os.fstat(2).st_size
+        if self.max_output and output > self.max_output:
+            return f"it wrote {output // MIB} MiB of output (BUILDBOX_MAX_OUTPUT_MB={self.max_output // MIB:.0f})"
+        if time.monotonic() < self.next:
+            return None
+        target, rest = (now - first for now, first in zip(self.measure(), self.first))
+        now = time.monotonic()
+        self.next = now + self.poll
+        if self.max_target and target > self.max_target:
+            return f"its cargo target grew by {target // MIB} MiB (BUILDBOX_MAX_TARGET_MB={self.max_target // MIB:.0f})"
+        if self.max_disk and rest > self.max_disk:
+            return f"its worktree and TMPDIR grew by {rest // MIB} MiB (BUILDBOX_MAX_DISK_MB={self.max_disk // MIB:.0f})"
+        return self.fills_the_disk(now, target + rest + output) if self.min_free else None
+
+    def fills_the_disk(self, now, total):
+        """Under the floor only the run that grows most now is stopped, one per window."""
+        self.seen.append((now, total))
+        while len(self.seen) > 2 and self.seen[1][0] <= now - WINDOW_SECONDS:
+            self.seen.popleft()
+        grown = total - self.seen[0][1]
+        try_write(self.shared.growth, str(grown))
+        free = self.free()
+        if free >= self.min_free or grown < GROWS_BYTES:
+            return None
+        with self.shared.lock():
+            if self.shared.stopped_lately() or self.shared.others_growth() > grown:
+                return None
+            try_write(f"{self.shared.dir}/stopped", str(os.getpid()))
+        return (
+            f"only {free // MIB} MiB of disk are free (BUILDBOX_MIN_FREE_DISK_MB={self.min_free // MIB:.0f}),"
+            f" and this run grows most: {grown // MIB} MiB in the last minute"
+        )
 
 
-def signal_descendants(sig, extra_pid=None):
-    me = os.getpid()
-    pids = set(descendants(me))
-    if extra_pid is not None and extra_pid != me:
-        pids.add(extra_pid)
-    for p in pids:
-        try:
-            os.kill(p, sig)
-        except OSError:
-            pass
-
-
-def children_left(options=os.WNOHANG):
+def children_left():
     """Reaps what has ended; whether a child still runs."""
     try:
         while True:
-            if os.waitpid(-1, options)[0] == 0:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
                 return True
     except ChildProcessError:
         return False
+
+
+def descendants():
+    """The processes below this one, read without a fork: a fork can fail when memory is short."""
+    parent = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                parent[int(pid)] = int(f.read().rpartition(b") ")[2].split()[1])
+        except (OSError, IndexError, ValueError):
+            pass
+    found, level = [], [os.getpid()]
+    while level:
+        level = [p for p, up in parent.items() if up in level]
+        found += level
+    return found
+
+
+def stop_all(grace):
+    """Ends every process of the run: SIGTERM, then SIGKILL again and again."""
+    sig, end = signal.SIGTERM, time.monotonic() + grace
+    while True:
+        for pid in descendants():
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        while (left := children_left()) and (sig == signal.SIGTERM and time.monotonic() < end):
+            time.sleep(0.05)
+        if not left:
+            return
+        sig = signal.SIGKILL
+        time.sleep(0.1)
 
 
 def main(run, pidfile, runfile, runs, sweep, *command):
@@ -201,206 +295,80 @@ def main(run, pidfile, runfile, runs, sweep, *command):
     # stays to write the status.
     stopped = []
     for s in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, lambda signum, _frame: stopped.append(signum))
+        signal.signal(s, lambda signum, _: stopped.append(signum))
 
     # The run file last: run.sh takes it as "the command starts", and may send a signal then.
     write(pidfile, str(os.getpid()))
     write(runfile, run)
-
     out = os.path.join(runs, run)
-    min_free_mb = env_int("BUILDBOX_MIN_FREE_MB", 4096)
-    mem_poll = env_float("BUILDBOX_MEM_POLL", 10.0)
-    meminfo_path = os.environ.get("BUILDBOX_MEMINFO", "/proc/meminfo")
-    max_output_mb = env_int("BUILDBOX_MAX_OUTPUT_MB", 256)
-    max_output_bytes = max_output_mb * MIB
-    max_disk_mb = env_int("BUILDBOX_MAX_DISK_MB", 20480)
-    max_disk_bytes = max_disk_mb * MIB
-    min_free_disk_mb = env_int("BUILDBOX_MIN_FREE_DISK_MB", 10240)
-    disk_poll = env_float("BUILDBOX_DISK_POLL", 5.0)
-    limit_kill_grace = env_float("BUILDBOX_LIMIT_KILL_GRACE", 5.0)
-    disk_paths = [p for p in os.environ.get("BUILDBOX_DISK_PATHS", "").split(":") if p]
-    free_check_paths = disk_paths + [runs]
 
-    if not wait_for_memory(min_free_mb, mem_poll, meminfo_path, stopped):
-        code = 128 + stopped[0]
+    def end(code):
         subprocess.run(["bash", sweep, "--run", run])
         write(out + ".status", str(code))
         os.unlink(pidfile)
-        return
 
-    if min_free_disk_mb > 0:
-        avail_disk = free_disk_mb(free_check_paths)
-        if avail_disk is not None and avail_disk < min_free_disk_mb:
-            note(
-                f"buildbox: free disk space is too low ({avail_disk} MiB free, need {min_free_disk_mb} MiB); not starting command"
-            )
-            subprocess.run(["bash", sweep, "--run", run])
-            write(out + ".status", "125")
-            os.unlink(pidfile)
-            return
-
-    if stopped:
-        code = 128 + stopped[0]
-        subprocess.run(["bash", sweep, "--run", run])
-        write(out + ".status", str(code))
-        os.unlink(pidfile)
-        return
-
-    start_disk_bytes = tree_disk_bytes(disk_paths) if max_disk_bytes > 0 else 0
+    shared = Shared()
+    if not wait_for_memory(shared, stopped):
+        return end(128 + stopped[0] if stopped else GUARD_STATUS)
+    guard = Guard(shared)
+    if guard.min_free and guard.free() < guard.min_free:
+        say(
+            f"only {guard.free() // MIB} MiB of disk are free, {guard.min_free // MIB:.0f} MiB needed"
+            " (BUILDBOX_MIN_FREE_DISK_MB). The command did not start"
+        )
+        return end(GUARD_STATUS)
 
     # Through bash, so that a command that is not found gives 127 and its usual message.
     child = subprocess.Popen(
-        ["bash", "-c", '"$@"', "buildbox-run", *command],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={**os.environ, "BUILDBOX_RUN": run},
+        ["bash", "-c", '"$@"', "buildbox-run", *command], env={**os.environ, "BUILDBOX_RUN": run}
     )
     if stopped:  # the signal can have come before the child was there
         child.terminate()
 
-    sel = selectors.DefaultSelector()
-    for pipe, target_fd in ((child.stdout, 1), (child.stderr, 2)):
-        os.set_blocking(pipe.fileno(), False)
-        sel.register(pipe, selectors.EVENT_READ, target_fd)
-
-    written_bytes = 0
-    limit_reason = None
-    limit_at = None
-    last_disk_check = time.monotonic()
-    last_free_check = time.monotonic()
-
-    def close_pipes():
-        for key in list(sel.get_map().values()):
-            sel.unregister(key.fileobj)
-            try:
-                key.fileobj.close()
-            except OSError:
-                pass
-
-    def trip_limit(reason):
-        nonlocal limit_reason, limit_at
-        if limit_reason is not None:
-            return
-        limit_reason = reason
-        limit_at = time.monotonic()
-        close_pipes()
-        note(f"buildbox: {reason}; stopping the command")
-        signal_descendants(signal.SIGTERM, child.pid)
-
-    def drain_pipes(timeout):
-        nonlocal written_bytes
-        if not sel.get_map():
-            if timeout > 0:
-                time.sleep(timeout)
-            return False
-        events = sel.select(timeout)
-        if not events:
-            return False
-        for key, _ in events:
-            pipe = key.fileobj
-            target_fd = key.data
-            try:
-                chunk = os.read(pipe.fileno(), 65536)
-            except BlockingIOError:
-                continue
-            except OSError:
-                chunk = b""
-            if not chunk:
-                sel.unregister(pipe)
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-                continue
-            if max_output_bytes > 0 and written_bytes + len(chunk) > max_output_bytes:
-                room = max_output_bytes - written_bytes
-                if room > 0:
-                    write_all(target_fd, chunk[:room])
-                    written_bytes += room
-                trip_limit(f"output exceeded limit ({max_output_mb} MiB)")
-                return True
-            write_all(target_fd, chunk)
-            written_bytes += len(chunk)
-        return True
-
-    child_status = None
-    while child_status is None:
-        drain_pipes(0.1)
-        now = time.monotonic()
-        if limit_reason is None:
-            if min_free_disk_mb > 0 and now - last_free_check >= min(1.0, disk_poll):
-                last_free_check = now
-                avail_disk = free_disk_mb(free_check_paths)
-                if avail_disk is not None and avail_disk < min_free_disk_mb:
-                    trip_limit(
-                        f"free disk space dropped below limit ({avail_disk} MiB free, need {min_free_disk_mb} MiB)"
-                    )
-            if limit_reason is None and max_disk_bytes > 0 and now - last_disk_check >= disk_poll:
-                last_disk_check = now
-                grown = tree_disk_bytes(disk_paths) - start_disk_bytes
-                if grown > max_disk_bytes:
-                    trip_limit(
-                        f"disk usage grew by {grown // MIB} MiB (limit {max_disk_mb} MiB)"
-                    )
-        else:
-            if now - limit_at >= limit_kill_grace:
-                signal_descendants(signal.SIGKILL, child.pid)
+    def stop_when_too_much():
         try:
-            while True:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-                if pid == 0:
-                    break
-                if pid == child.pid:
-                    child_status = status
-        except ChildProcessError:
-            break
+            reason = guard.too_much()
+        except OSError as e:  # the guard fails, not the run
+            say(f"the disk guard failed: {e}")
+            return None
+        if reason:
+            say(f"the command is stopped: {reason}")
+            stop_all(setting("BUILDBOX_LIMIT_KILL_GRACE", 5))
+        return reason
 
-    code = os.waitstatus_to_exitcode(child_status) if child_status is not None else 1
-    code = 128 - code if code < 0 else code
-    if limit_reason is not None and code == 0:
-        code = 125
-
-    if limit_reason is not None:
-        # Stop any lingering background descendants so a runaway child cannot keep writing.
-        end = time.monotonic() + limit_kill_grace
-        while children_left():
-            sig = signal.SIGKILL if time.monotonic() >= end else signal.SIGTERM
-            signal_descendants(sig)
+    code = None
+    while code is None:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid == child.pid:
+            code = os.waitstatus_to_exitcode(status)
+            code = 128 - code if code < 0 else code
+        elif stop_when_too_much():
+            code = GUARD_STATUS
+        elif pid == 0:
             time.sleep(0.1)
-        left = False
-    else:
-        # Drain remaining output from the exited command while waiting up to GRACE_SECONDS for
-        # short-lived children (and pipe EOF).
-        end = time.monotonic() + GRACE_SECONDS
-        while True:
-            left = children_left()
-            if not left and not sel.get_map():
-                break
-            if time.monotonic() >= end:
-                break
-            drain_pipes(0.05)
-        # If no child is left, finish draining any bytes still buffered in the kernel pipe.
-        if not left:
-            while sel.get_map() and drain_pipes(0.05):
-                pass
 
+    until = time.monotonic() + GRACE_SECONDS
+    while (left := children_left()) and time.monotonic() < until:
+        time.sleep(0.05)
     if left:
-        note(
-            "buildbox: the command left processes running; the name and its containers stay"
+        say(
+            "the command left processes running; the name and its containers stay"
             " taken until they end (--kill)"
         )
         write(out + ".status", str(code))
         write(out + ".left", "")  # `follow` does not wait for them
         while children_left():
-            drain_pipes(0.1)
-            if limit_reason is not None and time.monotonic() - limit_at >= limit_kill_grace:
-                signal_descendants(signal.SIGKILL)
-    close_pipes()
-    sel.close()
-    subprocess.run(["bash", sweep, "--run", run])
-    if not left:
-        write(out + ".status", str(code))
-    os.unlink(pidfile)
+            stop_when_too_much()
+            time.sleep(0.2)
+    try:
+        os.unlink(shared.growth)
+    except OSError:
+        pass
+    if left:
+        subprocess.run(["bash", sweep, "--run", run])
+        os.unlink(pidfile)
+    else:
+        end(code)
 
 
 main(*sys.argv[1:])
