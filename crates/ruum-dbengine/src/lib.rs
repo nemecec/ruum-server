@@ -420,6 +420,31 @@ pub trait DatabaseEngine: Send + Sync {
     async fn drop_app_role(&self, role: &RoleRef) -> Result<(), EngineError>;
 }
 
+/// The longest name of a schema, table or column that the platform keeps a class for, in characters
+/// (the identifier limit of Postgres, `NAMEDATALEN - 1`).
+pub const MAX_NAME_CHARS: usize = 63;
+
+/// Every table and column of `catalog` has a name of 1 to [`MAX_NAME_CHARS`] characters. An engine
+/// without this limit of its own (SQLite) checks it on the catalog that a migration leaves, before it
+/// commits: a column without a class row would lose a `secret` class with its rename (card A2W-2).
+/// Not for a view: it holds no values, and SQLite names a column of it after its expression.
+pub(crate) fn check_table_names(catalog: &Catalog) -> Result<(), EngineError> {
+    let tables = catalog.tables.iter();
+    for t in tables.filter(|t| t.kind == RelationKind::Table) {
+        let columns = t.columns.iter().map(|c| ("column", &c.name));
+        for (what, name) in std::iter::once(("table", &t.name)).chain(columns) {
+            if !(1..=MAX_NAME_CHARS).contains(&name.chars().count()) {
+                let start: String = name.chars().take(MAX_NAME_CHARS).collect();
+                return Err(EngineError::StatementNotAllowed(format!(
+                    "the name of a {what} has 1 to {MAX_NAME_CHARS} characters; this one starts \
+                     with \"{start}\""
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The rule that [`DatabaseEngine::truncate_tables`] names when it refuses a table.
 pub const TRUNCATE_PLAIN_TABLES: &str = "truncate_plain_tables";
 

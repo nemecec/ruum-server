@@ -839,6 +839,153 @@ async fn manifest_resets_conform(store: &dyn ColumnStore, tenant: TenantId, node
     assert!(!row(&rows, &note).follows_parent);
 }
 
+/// Both stores persist the effective secret class while the new name awaits confirmation.
+async fn secret_renames_conform(
+    store: &dyn ColumnStore,
+    tenant: TenantId,
+    node: NodeId,
+    user: UserId,
+    version: VersionId,
+) {
+    for identified in [true, false] {
+        let col = |table, name, attnum| {
+            if identified {
+                pg_col(table, name, 111, attnum, 25)
+            } else {
+                lite_col(table, name, "text")
+            }
+        };
+        let old = col("labels", "label", 1);
+        store
+            .sync(tenant, node, std::slice::from_ref(&old), T0)
+            .await
+            .unwrap();
+        let manifest = if identified {
+            HashMap::from([(data_class_key(&old.column), DataClass::Secret)])
+        } else {
+            store
+                .confirm(
+                    &ctx(tenant, user),
+                    node,
+                    &[(old.column.clone(), DataClass::Secret)],
+                    version,
+                )
+                .await
+                .unwrap();
+            HashMap::new()
+        };
+        let new = col("labels", "title", 1);
+        let other = col("labels", "category", 2);
+        store
+            .sync_with(
+                tenant,
+                node,
+                Some(&manifest),
+                &[new.clone(), other.clone()],
+                T1,
+            )
+            .await
+            .unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        assert_eq!(effective_class(row(&rows, &new.column)), DataClass::Secret);
+        assert!(row(&rows, &new.column).confirmed.is_none());
+        assert_eq!(
+            effective_class(row(&rows, &other.column)),
+            if identified {
+                DataClass::Personal
+            } else {
+                DataClass::Secret
+            }
+        );
+        let renamed = col("titles", "title", 1);
+        store
+            .sync(tenant, node, std::slice::from_ref(&renamed), T2)
+            .await
+            .unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        assert_eq!(
+            effective_class(row(&rows, &renamed.column)),
+            DataClass::Secret
+        );
+        // Another sync, and another new column, do not end it.
+        let later = col("titles", "later", 3);
+        let live = [renamed.clone(), later.clone()];
+        store.sync(tenant, node, &live, T2).await.unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        assert_eq!(
+            effective_class(row(&rows, &renamed.column)),
+            DataClass::Secret
+        );
+        assert_eq!(
+            effective_class(row(&rows, &later.column)),
+            DataClass::Personal
+        );
+        // Nor does a table that was made again with the same names.
+        if identified {
+            let again = pg_col("titles", "title", 112, 1, 25);
+            let live = [again, pg_col("titles", "later", 112, 3, 25)];
+            store.sync(tenant, node, &live, T2).await.unwrap();
+            let rows = store.list(tenant, node).await.unwrap();
+            assert_eq!(
+                effective_class(row(&rows, &renamed.column)),
+                DataClass::Secret
+            );
+            assert_eq!(
+                effective_class(row(&rows, &later.column)),
+                DataClass::Personal
+            );
+            store
+                .sync(tenant, node, &[renamed.clone(), later.clone()], T2)
+                .await
+                .unwrap();
+        }
+        // A person's class ends it once and for all: also over later syncs and the next rename.
+        let normal = [(renamed.column.clone(), DataClass::Normal)];
+        store
+            .confirm(&ctx(tenant, user), node, &normal, version)
+            .await
+            .unwrap();
+        store.sync(tenant, node, &live, T2).await.unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        assert!(!row(&rows, &renamed.column).retained_secret);
+        assert_eq!(
+            effective_class(row(&rows, &renamed.column)),
+            DataClass::Normal
+        );
+        let again = col("titles", "heading", 1);
+        store
+            .sync(tenant, node, &[again.clone(), later], T2)
+            .await
+            .unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        assert_eq!(
+            effective_class(row(&rows, &again.column)),
+            DataClass::Personal
+        );
+        // A class that a person decided with the migration that renames holds from its sync on.
+        let marked = [(again.column.clone(), DataClass::Secret)];
+        store
+            .confirm(&ctx(tenant, user), node, &marked, version)
+            .await
+            .unwrap();
+        let moved = col("titles", "caption", 1);
+        let decided = DecidedSecrets {
+            columns: vec![(moved.column.clone(), user)],
+            version,
+        };
+        let live = std::slice::from_ref(&moved);
+        store
+            .sync_decided(tenant, node, None, live, Some(&decided), T2)
+            .await
+            .unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        let r = row(&rows, &moved.column);
+        assert_eq!(effective_class(r), DataClass::Secret);
+        assert!(r.confirmed.is_some() && !r.retained_secret);
+        store.sync(tenant, node, &[], T2).await.unwrap();
+    }
+}
+
 /// Kimi re-check of SQL-SAFE, round 2: a class that a person writes in the manifest after a reset, or
 /// while the sync of it runs, ends the following in the next sync, before the key goes. And a table
 /// whose columns were all dropped is no new table.
@@ -1531,6 +1678,14 @@ async fn memory_store_conforms() {
     .await;
     parents_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     manifest_resets_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
+    secret_renames_conform(
+        &*w.s.databases.deps().columns,
+        w.team.id,
+        id,
+        w.alice,
+        row.desired_version,
+    )
+    .await;
 }
 
 // ------------------------------------------------------------------------ the service
@@ -2064,9 +2219,10 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     unfit_names_conform(&store, ft, fnode).await;
     let (dt, dnode, duser, dv) = seed_pg(&pool).await;
     definitions_conform(&store, dt, dnode, duser, dv).await;
-    let (pt, pnode, _, _) = seed_pg(&pool).await;
+    let (pt, pnode, person, version) = seed_pg(&pool).await;
     parents_conform(&store, pt, pnode).await;
     manifest_resets_conform(&store, pt, pnode).await;
+    secret_renames_conform(&store, pt, pnode, person, version).await;
     // The journal entry is in the tenant's journal, with the envelope's type.
     let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
         .await

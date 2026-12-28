@@ -2103,6 +2103,30 @@ async fn an_approved_rename_stops_when_the_column_becomes_secret_while_it_waits(
     assert_eq!(now.status, ApprovalStatus::Approved);
 }
 
+/// Card A2W-2: a schema change of the query API and a migration never run side by side, so the
+/// classes and the tables that one of them checked stay as they are until it has run.
+#[tokio::test]
+async fn a_schema_change_waits_for_the_migration_lock() {
+    let q = setup().await;
+    let alice = q.alice();
+    let store = q.w.s.databases.deps().store.clone();
+    let lock = store
+        .lock_migrations(q.w.team.id, q.db, Duration::from_secs(1))
+        .await
+        .unwrap();
+    let count = || sql("select count(*) from later");
+    let (made, ()) = tokio::join!(
+        q.run(&alice, write("create table later (id integer)")),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(q.run(&alice, count()).await.is_err(), "it did not wait");
+            lock.release().await;
+        }
+    );
+    made.unwrap();
+    q.run(&alice, count()).await.unwrap();
+}
+
 /// Card A2W (review): an approval of a write to a view does not hold when the view was made again
 /// with another condition, although its trigger is the same.
 #[tokio::test]
