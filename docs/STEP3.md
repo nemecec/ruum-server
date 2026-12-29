@@ -74,6 +74,7 @@ built yet); the card that builds an operation removes its mark and its list entr
 | `apps` | `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments`, `createAppDeployment`, `getAppDeployment`, `publishAppDeployment`, `listAppSecrets`, `setAppSecret` (users only), `rotateAppSecret`, `listAppDomains`, `addAppDomain` (users only), `removeAppDomain`, `listAppApprovals`, `getAppApproval`, `decideAppApproval` (users only) |
 | `roles` | `listAppRoles`, `listAppRoleGrants`, `addAppRoleGrant`, `removeAppRoleGrant` |
 | `apis` | `listAppApiKeys`, `createAppApiKey` (users only), `revokeAppApiKey` |
+| `events` | `listAppEventSubscriptions`, `listAppEventDeliveries`, `redeliverAppEvents`, `replayAppEvents`, `discardAppEvents` (the last three users only); all planned (card R-6d1) |
 | `telemetry` | `searchAppLogs`, `getAppMetrics`, `getAppTrace`, `compareAppDeployment`, `listAppTelemetryFields`, `confirmAppTelemetryFields` (users only), `computeAppPseudonym` (users only) |
 | `issues` | `createIssue`, `listIssues`, `getIssue`, `updateIssue`, `listIssueEvents`, `createIssueRevealRequest` (users only), `resolveIssueReceipt` (public, token), `decideIssueReveal` (public, token) |
 | `templates` | `listTemplates`, `getTemplate`, `createTemplate`, `instantiateTemplate`, `getTemplateSetup` |
@@ -173,7 +174,7 @@ AI-written code is untrusted code (design 9.5). Eight rules, each with a test:
    directly. An app role has `CONNECT` only on its own database (the `pg_hba.conf` lines for the
    app pool name the database together with the role) and **no `EXECUTE` on `ruum_mask.*`**
    (no pseudonym oracle on a masked branch; decisions 0004-24, 0006-8). Never the platform
-   database, SpiceDB, OpenBao, NATS, Garage, the metadata endpoint or another tenant's sandbox.
+   database, SpiceDB, OpenBao, Garage, the metadata endpoint or another tenant's sandbox.
    A hostile test (R-2a) tries each from inside a sandbox and from inside a build.
    **The egress proxy knows an app by its network** (decision 0006). On Kubernetes a network is one
    pod's address, which the next pod can get, so there the proxy also asks for the pod's own
@@ -1691,7 +1692,15 @@ published. The limit of one large cell and the classes of children and partition
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
   0011-4; card R-6, not built: `publishAppEvent` answers `501`).
-  Ruum's own events for nodes in a binding's scope come the same way.
+  Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
+  R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
+  `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five planned
+  operations. Until the later cards: a node22 app with an `events` API or with `events` stays `409
+  runtime_not_ready`; a static app may declare an `events` API, whose publish answers `501`; an
+  agent's publish that adds or changes topics or subscriptions is `409 conflict`, hint
+  `events_need_a_person`, because the approval does not show them; `transports` other than `http` is `409
+  runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4, so approvals from before are stale. An event that an app publishes for a person writes one audit
+  entry (provisional; card R-6b3).
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
 - Calls between tenants only through external APIs.
@@ -3029,8 +3038,9 @@ As built:    run 41, "Scheduled jobs as built". The lease, the due times and the
 ID:          R-6
 Goal:        Event delivery to subscribers (design 9.10): at least once, retries, dead letters,
              replay (rows in Postgres, decision 0011-4), and Ruum's own node events for a binding's
-             scope. Proposed split into cards R-6a1 to R-6g:
-             docs/design-proposals/2026-12-22-app-events.md.
+             scope. Split into cards R-6a1 to R-6g:
+             docs/design-proposals/2026-12-22-app-events.md. Built: R-6a1 (the contract) and
+             R-6a2 (the texts); no event is accepted or delivered yet.
 May change:  crates/ruum-runtime-api/src/events.rs.
 Done when:   a subscriber gets every event at least once; a failing path goes to the dead-letter
              queue after the retries; replay works; an app receives only events of its bindings.

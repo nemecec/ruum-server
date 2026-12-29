@@ -1,6 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A). Section 14 says where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -774,3 +775,18 @@ the test in G-3e shows it. Not read: the store SQL and the tests of R-5 (only th
 the CLI, STATUS, STEP2, `t5-sandbox.md`, `t5-privacy.md`, and the parts of DESIGN and STEP3 outside this subject. The backlog was only
 searched for words, not read row by row. The numbers in section 5 are still guesses. Sections 6.3 and
 6.4 were compared with `design-longrun.md` in part, not line by line.
+
+## 14. As built: R-6a1 and R-6a2 (card EVT-A)
+
+| Subject | This page | Built |
+|---|---|---|
+| The refusal of a topic with an unknown scope | R-6a1 changes only `contracts/` | JSON Schema cannot compare two parts of a manifest. So `apps/manifest.rs` checks that a topic belongs to its API and that its scope is one of the API's |
+| A manifest with events before the switch | refused | A node22 app: refused, as before. A static app could always declare an `events` API (it can never publish); it still can, now with `topics` and `internal` |
+| Old versions without `topics` | not named | They stay live, and a preview from before can still be published. A new deploy needs `topics`. So R-6b3 must take a missing list as "no topics" |
+| Approvals of agents' publishes | not named | `changes` does not show topics and subscriptions. An agent's publish that adds or changes them is `409`, hint `events_need_a_person`. The card that shows them removes this |
+| Old servers during a rollout | not named | `BOUND_VERSION` and `REVIEW_RULES` are 4, so a server of the release before does not use an approval of the new one. Approvals from before are stale: the agent asks again |
+| Cases of the test kit for the five operations | R-6d1 | They exist, planned, with a subscription ID that does not exist. **R-6d1 must** seed subscriptions and deliveries in both workspaces and add the mixed cases: the app of one with the subscription of the other, and `delivery_ids` of another subscription |
+| `transports` | R-6a1 adds the field, G-3f builds it | A value other than `http` is `409 runtime_not_ready` until G-3f |
+| Audit (section 13, open 2) | R-6a2 settles it | One audit entry for an event that is published with a delegated token, none for other events and for deliveries (DESIGN 9.10). Provisional |
+| `redeliverAppEvents`, `replayAppEvents` on an `ended` subscription | not named | `409 conflict` in the contract. Provisional |
+| NATS in the texts | R-6a2 takes it out | The run of card OPS-10 had done most. Two comments in `deploy/staging/talos/patches/` still name it: they belong to a deploy card |

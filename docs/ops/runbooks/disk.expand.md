@@ -12,7 +12,7 @@ This page never overrides the policy. When they differ, the policy wins, and the
 
 ## When
 
-- A persistent volume is above 80 % and the forecast says full within 7 days (CloudNativePG data or WAL, NATS, Loki).
+- A persistent volume is above 80 % and the forecast says full within 7 days (CloudNativePG data or WAL, Loki).
 - Before growing, check for a cause that grows without limit: WAL that does not archive, a log flood. Fix that first.
 
 ## How
