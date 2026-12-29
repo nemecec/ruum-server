@@ -14,8 +14,9 @@
 //! - [`UsageSink::record`] refuses a new counter; a counter of the open batch goes on.
 //! - [`UsageSink::hold`] refuses every event, also of an open counter (backlog T-588). So all
 //!   telemetry of a space is refused while its room is full: nothing of the batch is stored or
-//!   charged, and the sender gets an error that says to try again. It works again after the next
-//!   flush that the store takes.
+//!   charged, and the ingest answers with an error. An OTLP sender gets `503` or `UNAVAILABLE` and
+//!   can try again, and the log shipper reads the lines again. The browser script does not read
+//!   the answer: its batch is lost. Telemetry works again after the next flush that the store takes.
 
 use super::quota::{Quota, Room};
 use super::store::{Batch, Counter, EventRow, Payer, UsageStore};

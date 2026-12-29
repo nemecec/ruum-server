@@ -492,9 +492,11 @@ impl Monitor {
     ///
     /// It fails only before its first write. From the first try to make, reopen or move an issue (or
     /// to take a place for a browser error) on, a failure stops the routing instead (backlog T-589):
-    /// that write may be stored, whatever its answer is. The errors that have no group yet are stored with [`UNMAPPED`], as after an admission timeout, and the next batch with such an
-    /// error makes its issue. So the sender sees a success and does not send the batch again, and
-    /// the batch is charged once.
+    /// that write may be stored, whatever its answer is. The errors that this batch did not route
+    /// yet are stored with [`UNMAPPED`], as after an admission timeout. That includes the errors of
+    /// an issue that exists already, and the issue does not count them. A later batch looks for the
+    /// issues again. So the sender sees a success and does not send the batch again, and the batch
+    /// is charged once.
     pub(super) async fn prepare(
         &self,
         services: &crate::Services,
@@ -755,7 +757,7 @@ impl Monitor {
                     // charged again when the sender sends it again (backlog T-589).
                     Err(e) => {
                         tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
-                            "the routing of a batch failed after its first write; its other new errors are stored without an issue");
+                            "the routing of a batch failed after its first write; its errors that were not routed yet are stored without an issue and not counted");
                         stopped = true;
                         None
                     }

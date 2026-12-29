@@ -4,10 +4,15 @@
 -- before dated invitations by the clock of the server, so one of before a removal can have a later
 -- date. Migration 0090 covered five minutes of that. This follows the audit, as migration 0096
 -- does for role changes: the database dates the entries of both. So `invitations_until` (migration
--- 0099) becomes the newest date of the open invitations that were made before the removal. Their
--- entries may be five minutes later than the removal, because the two did not wait for each other; a
--- new invitation of those five minutes, or one with an earlier date than an older one, does not let
--- the person in: an admin sends it again. An invitation without an entry counts as older.
+-- 0099) becomes the newest date of the open invitations that were made before the removal.
+--
+-- An entry has the time when its transaction began, and the two did not wait for each other. So an
+-- invitation with a later entry than a removal can still be stored before that removal is, and a
+-- removal of many grants can be slow (the request timeout is a setting without a maximum). The audit
+-- cannot order the two then. An invitation counts as new only when its entry is more than a day
+-- later, far more than a removal can take. One of that day, one with an earlier date than an older
+-- one, and one without an entry do not let the person in: an admin sends it again. Other people can
+-- still accept them.
 --
 -- Only an invitation that still works matters, and only the removals since the first of them. So a
 -- tenant without one reads no audit, and the others read their own, by the indexes on actor and time
@@ -45,7 +50,7 @@ with works as materialized (
     select a.tenant_id, a.target_id, a.at
     from (select tenant_id, min(made) as made from open group by tenant_id) t
     join audit a on a.tenant_id = t.tenant_id
-    where a.at >= t.made - interval '5 minutes'
+    where a.at >= t.made - interval '1 day'
       and a.action = 'member.removed'
 ), last_removal as (
     -- The last removal of each user covers all that an earlier one covers.
@@ -57,7 +62,7 @@ with works as materialized (
     select o.tenant_id, o.user_id, o.at,
            max(o.created_at) over (partition by o.tenant_id order by o.at) as newest
     from (
-        select tenant_id, null::uuid as user_id, made - interval '5 minutes' as at, created_at
+        select tenant_id, null::uuid as user_id, made - interval '1 day' as at, created_at
         from open
         union all
         select tenant_id, user_id, at, null from last_removal

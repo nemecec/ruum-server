@@ -1326,8 +1326,9 @@ do not federate in the first version of federation (typed nodes are read-only pl
   stores logs, metrics and traces in this order: a batch that is refused before the metering is not
   charged, one that is cancelled during the routing is; what a store refuses after it is charged (P-98).
   The routing refuses a batch only before its first write. When it fails after it tried to make,
-  reopen or move an issue, the batch is stored and charged once, its other new errors carry
-  `ruum.issue.unmapped`, and the sender sees a success (T-589). `listIssueEvents` reads the classified store only (masked like
+  reopen or move an issue, the batch is stored and charged once, and the sender sees a success.
+  Its errors that were not routed yet, also those of an issue that exists already, carry
+  `ruum.issue.unmapped`, and no issue counts them (T-589). `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
   Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
 - **Reports as built (G-4, run 29; provisional)**: the gateway serves the handoff
@@ -2376,7 +2377,8 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
   another. A batch that cannot be stored for 5 days is given up. While the room of a space is full
   (a long outage of the database), all its telemetry is refused, also for a counter that waits
   already (T-588): nothing of the batch is stored or charged, the collector's answer is `503`
-  (gRPC `UNAVAILABLE`) and says to try again, and the shipper reads the lines again.
+  (gRPC `UNAVAILABLE`) and says to try again, and the shipper reads the lines again. The
+  browser script does not read the answer, so a browser's batch is lost then.
 
 **Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
 0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox

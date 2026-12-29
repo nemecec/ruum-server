@@ -4638,17 +4638,23 @@ mod email_grants {
         /// When the removal was, and for each invitation when the audit entry says it was made,
         /// its own date, and whether the removed user may accept it.
         type Case = (&'static str, &'static [(&'static str, &'static str, bool)]);
-        const CASES: [Case; 4] = [
+        const CASES: [Case; 6] = [
             // A newer invitation works; the older one is dated by a clock four minutes ahead.
             (
-                "1 hour",
+                "72 hours",
                 &[
-                    ("61 minutes", "57 minutes", false),
-                    ("50 minutes", "50 minutes", true),
+                    ("4321 minutes", "4317 minutes", false),
+                    ("47 hours", "47 hours", true),
                 ],
             ),
-            // The clock of the server was a day ahead (past 0090's five-minute window).
-            ("1 hour", &[("2 hours", "-22 hours", false)]),
+            // The removal ran for more than six minutes, and the invitation was stored before it
+            // was: the entry of each has the time when its transaction began. So the audit cannot
+            // say which one was first, and the invitation counts as an older one.
+            ("1 hour", &[("54 minutes", "54 minutes", false)]),
+            // The same at the end of the day for which this holds.
+            ("72 hours", &[("49 hours", "49 hours", false)]),
+            // The clock of the server was two days ahead (past 0090's five-minute window).
+            ("1 hour", &[("2 hours", "-46 hours", false)]),
             // The removal was long ago, and the invitation is still open.
             ("40 days", &[("41 days", "-30 days", false)]),
             // An invitation that the audit does not know counts as an older one.
