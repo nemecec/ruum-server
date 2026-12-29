@@ -830,7 +830,7 @@ impl EventStore for PgEventStore {
                     .bind(now - ERASED_KEPT)
                     .fetch_one(&mut *tx)
                     .await?;
-                    Some(person).filter(|_| !erased)
+                    (!erased).then_some(person)
                 }
             };
             sqlx::query(
