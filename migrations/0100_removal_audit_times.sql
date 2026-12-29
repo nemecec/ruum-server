@@ -8,11 +8,12 @@
 --
 -- An entry has the time when its transaction began, and the two did not wait for each other. So an
 -- invitation with a later entry than a removal can still be stored before that removal is, and a
--- removal of many grants can be slow (the request timeout is a setting without a maximum). The audit
--- cannot order the two then. An invitation counts as new only when its entry is more than a day
--- later, far more than a removal can take. One of that day, one with an earlier date than an older
--- one, and one without an entry do not let the person in: an admin sends it again. Other people can
--- still accept them.
+-- removal of many grants can be slow. The audit cannot order the two then. A removal is always a
+-- request, and it is rolled back when the request ends (RUUM_REQUEST_TIMEOUT_SECONDS, two minutes
+-- unless an installation sets it). So an invitation counts as new only when its entry is more than a
+-- day later; only a server that gave its requests more than a day could have an older one there. One
+-- of that day, one with an earlier date than an older one, and one without an entry do not let the
+-- person in: an admin sends it again. Other people can still accept them.
 --
 -- Only an invitation that still works matters, and only the removals since the first of them. So a
 -- tenant without one reads no audit, and the others read their own, by the indexes on actor and time

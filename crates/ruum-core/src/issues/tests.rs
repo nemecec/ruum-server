@@ -3562,7 +3562,7 @@ mod monitoring {
     }
 
     /// Backlog T-589: when the routing of a batch fails after it wrote an issue, the batch is stored
-    /// and charged once and its other new errors wait for the next batch, so nobody sends it again.
+    /// and charged once and its errors that were not routed yet have no issue, so nobody sends it again.
     /// A batch whose routing fails before any write is refused and not charged (T-202).
     async fn a_failed_routing_after_a_write_keeps_the_batch(
         usage_store: Arc<dyn crate::usage::store::UsageStore>,
