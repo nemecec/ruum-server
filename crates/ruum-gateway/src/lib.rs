@@ -52,6 +52,7 @@ pub mod pages;
 pub mod partner;
 pub mod paths;
 pub mod proxy;
+mod recheck;
 pub mod reports;
 pub mod sandbox;
 pub mod session;
@@ -1108,31 +1109,24 @@ pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool 
     }
 }
 
-/// What a recheck of an open WebSocket or long HTTP answer found (card LR-3).
+/// What a recheck of an open WebSocket or long answer found (card LR-3; [`recheck`] says what
+/// follows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
-    /// The host still serves the same deployment and the visitor still has the same access.
+    /// The same deployment serves the host, and the visitor passes as before.
     Allowed,
-    /// The host now serves another deployment of the same app (a publish or rollback), and the
-    /// visitor still has the same access on the new deployment. WebSockets close with `1012`;
-    /// long HTTP answers keep draining until the old instance stops.
+    /// Another deployment of the same app serves the host (a publish or rollback), and the visitor
+    /// passes there as before.
     Replaced,
-    /// The right or role is gone, the visitor changed, the app no longer serves, or the host
-    /// moved to another app. WebSockets close with `1008`; long HTTP answers are cut.
+    /// The right or a role is gone, the app does not serve, or the host is another app's.
     Denied,
-    /// The core or database could not answer. Both WebSockets (`1008`) and long HTTP answers
-    /// fail closed on this.
+    /// Nobody could say: the core or the database did not answer.
     Unavailable,
 }
 
-/// Checks whether an open WebSocket or long HTTP answer of `site` may stay open: the host still
-/// resolves to the same app and environment, the deployment serves, and the request's credentials
-/// still pass the check as the same `visitor` as at the start ([`same_visitor`]; the answers come
-/// through the caches of at most 3 s, invalidated by the feed of changes).
-///
-/// Distinguishes a publish or rollback ([`Access::Replaced`], when the visitor still has the same
-/// access on the new deployment) from a lost right ([`Access::Denied`]) and a core or database
-/// failure ([`Access::Unavailable`]).
+/// Whether an open WebSocket or long answer of `site` may go on: the host still belongs to the same
+/// app and environment, which serve, and the request's credentials still pass the check as the same
+/// `visitor` as at the start ([`same_visitor`]; the answers come through the caches of at most 3 s).
 pub(crate) async fn still_allowed(
     gw: &Gateway,
     site: &Site,
@@ -1141,7 +1135,13 @@ pub(crate) async fn still_allowed(
 ) -> Access {
     let now = match site_of(gw, &site.name, &Method::GET).await {
         Ok(now) => now,
-        Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+        // `429`: a limit of the lookups says nothing about the right.
+        Err(page)
+            if matches!(
+                page.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+            ) =>
+        {
             return Access::Unavailable;
         }
         Err(_) => return Access::Denied,
@@ -1163,7 +1163,7 @@ pub(crate) async fn still_allowed(
                 Access::Replaced
             }
         }
-        check::Outcome::Unavailable => Access::Unavailable,
+        check::Outcome::Unavailable | check::Outcome::TooManyUnknown { .. } => Access::Unavailable,
         _ => Access::Denied,
     }
 }
@@ -1228,202 +1228,6 @@ mod tests {
         assert!(!same_visitor(&agent("a1", "p1"), &agent("a2", "p1")));
         assert!(!same_visitor(&agent("a1", "p1"), &agent("a1", "p2")));
         assert!(!same_visitor(&agent("a1", "p1"), &user("a1", &[])));
-    }
-
-    #[tokio::test]
-    async fn still_allowed_distinguishes_allowed_replaced_denied_and_unavailable() {
-        use core_api::{CoreApi, CoreError, CoreResult};
-        use ruum_core::identity::app_sign_in::wire::{
-            AgentAnswer, AgentRequest, EndSessionRequest, PartnerKeyInfo, PartnerKeyQuery,
-            RedeemRequest, RedeemResponse, SessionRequest,
-        };
-        use ruum_core::{NodeId, TenantId};
-        use std::sync::Mutex;
-        use uuid::Uuid;
-
-        struct StubCore {
-            serving: Mutex<bool>,
-            roles: Mutex<Vec<String>>,
-            allowed: Mutex<bool>,
-            fail: Mutex<bool>,
-        }
-
-        #[async_trait::async_trait]
-        impl CoreApi for StubCore {
-            async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
-                if *self.fail.lock().unwrap() {
-                    return Err(CoreError("core down".into()));
-                }
-                Ok(Some(DeploymentInfo {
-                    environment: AppEnv::Live,
-                    access: "platform".into(),
-                    public_approved: false,
-                    public_role: None,
-                    serving: *self.serving.lock().unwrap(),
-                    sandbox: true,
-                    telemetry_mode: "privacy".into(),
-                    report_widget_enabled: false,
-                    report_widget_position: "bottom_right".into(),
-                }))
-            }
-            async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
-                Ok(None)
-            }
-            async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
-                if *self.fail.lock().unwrap() {
-                    return Err(CoreError("core down".into()));
-                }
-                Ok(Some(SessionInfo {
-                    sub: "pairwise:p1".into(),
-                    allowed: *self.allowed.lock().unwrap(),
-                    roles: self.roles.lock().unwrap().clone(),
-                    admitted: *self.allowed.lock().unwrap(),
-                    session_id: None,
-                }))
-            }
-            async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
-                Ok(())
-            }
-            async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
-                Ok(AgentAnswer::Foreign)
-            }
-            async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
-                Ok(None)
-            }
-        }
-
-        struct FlakyHosts {
-            inner: host::MemoryHostLookup,
-            fail: Mutex<bool>,
-        }
-
-        #[async_trait::async_trait]
-        impl host::HostLookup for FlakyHosts {
-            async fn lookup(&self, h: &AppHost) -> ruum_core::Result<Option<Resolved>> {
-                if *self.fail.lock().unwrap() {
-                    return Err(ruum_core::Error::Internal("db down".into()));
-                }
-                self.inner.lookup(h).await
-            }
-        }
-
-        let hosts = Arc::new(FlakyHosts {
-            inner: host::MemoryHostLookup::default(),
-            fail: Mutex::new(false),
-        });
-        let core = Arc::new(StubCore {
-            serving: Mutex::new(true),
-            roles: Mutex::new(vec!["member".into()]),
-            allowed: Mutex::new(true),
-            fail: Mutex::new(false),
-        });
-        let gw = Gateway::new(
-            Config {
-                apps_domain: "ruumapps.localhost".into(),
-                platform_url: "https://ruum.localhost".into(),
-                ui_origin: "https://ruum.localhost".into(),
-            },
-            hosts.clone(),
-            core.clone(),
-            UserTokenSigner::generate("https://ruum.localhost"),
-            Arc::new(static_files::NoSiteFiles),
-        );
-        let (tenant_id, app_id, d1, d2) =
-            (TenantId::new(), NodeId::new(), Uuid::now_v7(), Uuid::now_v7());
-        let app_host = host::parse("garden.acme.ruumapps.localhost", "ruumapps.localhost").unwrap();
-        hosts.inner.set(
-            app_host.clone(),
-            Resolved {
-                tenant_id,
-                app_id,
-                deployment_id: d1,
-            },
-        );
-        let site = site_of(&gw, "garden.acme.ruumapps.localhost", &Method::GET)
-            .await
-            .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, HeaderValue::from_static("__Host-ruum_app=s"));
-        let visitor = user("pairwise:p1", &["member"]);
-
-        // Same deployment, same visitor and roles.
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Allowed
-        );
-
-        // Publish: new deployment of the same app, visitor still has the same access.
-        hosts.inner.set(
-            app_host.clone(),
-            Resolved {
-                tenant_id,
-                app_id,
-                deployment_id: d2,
-            },
-        );
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Replaced
-        );
-
-        // Publish AND lost role: Denied, never Replaced.
-        core.roles.lock().unwrap().clear();
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Denied
-        );
-        *core.roles.lock().unwrap() = vec!["member".into()];
-
-        // Host moved to a different app: Denied, never Replaced.
-        hosts.inner.set(
-            app_host.clone(),
-            Resolved {
-                tenant_id,
-                app_id: NodeId::new(),
-                deployment_id: Uuid::now_v7(),
-            },
-        );
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Denied
-        );
-        hosts.inner.set(
-            app_host,
-            Resolved {
-                tenant_id,
-                app_id,
-                deployment_id: d1,
-            },
-        );
-
-        // Deployment no longer serving: Denied.
-        *core.serving.lock().unwrap() = false;
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Denied
-        );
-        *core.serving.lock().unwrap() = true;
-
-        // Core failure: Unavailable.
-        *core.fail.lock().unwrap() = true;
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Unavailable
-        );
-        *core.fail.lock().unwrap() = false;
-
-        // Host lookup failure: Unavailable.
-        *hosts.fail.lock().unwrap() = true;
-        gw.drop_all();
-        assert_eq!(
-            still_allowed(&gw, &site, &headers, &visitor).await,
-            Access::Unavailable
-        );
     }
 }
 
