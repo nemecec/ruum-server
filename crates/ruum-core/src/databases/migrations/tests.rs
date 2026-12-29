@@ -344,6 +344,7 @@ fn touched_columns_are_new_or_reset() {
                 data_type: "text".into(),
                 identity: None,
                 parents: vec![],
+                view: false,
             })
             .collect()
     };
@@ -603,6 +604,100 @@ async fn sqlite_migrations_keep_a_renamed_secret() {
         .iter()
         .find(|r| r.is_live() && r.column.column == "label");
     assert_eq!(effective_class(label.unwrap()), DataClass::Normal);
+}
+
+/// A migration, and a statement, on a real SQLite engine: the `secret` class goes with the values when a
+/// change uses the old name again or swaps two names, and a change that did not commit moves nothing.
+#[tokio::test]
+async fn sqlite_changes_that_use_a_name_again_keep_the_secret() {
+    let w = world().await;
+    let node = database(&w, "Labels", sqlite()).await;
+    let db = &w.s.databases;
+    let person = ctx(w.team.id, w.alice);
+    let init = with_classes(
+        req("0001_labels", "create table labels (title text, note text)"),
+        &[
+            ("main.labels.title", DataClass::Secret),
+            ("main.labels.note", DataClass::Normal),
+        ],
+    );
+    ran(db.apply_migration(&person, node, init, "").await.unwrap());
+    let classes = async || -> Vec<(String, DataClass)> {
+        let rows = db.deps().columns.list(w.team.id, node).await.unwrap();
+        rows.iter()
+            .filter(|r| r.is_live())
+            .map(|r| (r.column.column.clone(), effective_class(r)))
+            .collect()
+    };
+    let is = |c: &str, class| (c.to_string(), class);
+    use DataClass::{Normal, Personal, Secret};
+
+    let swap = "alter table labels rename column title to x; \
+                alter table labels rename column note to title; \
+                alter table labels rename column x to note";
+    // Rolled back: by an error at the end, and by a dry run.
+    let failing = req(
+        "0002_fails",
+        &format!("{swap}; insert into nowhere values (1)"),
+    );
+    db.apply_migration(&person, node, failing, "")
+        .await
+        .unwrap_err();
+    let mut dry = req("0002_dry", swap);
+    dry.dry_run = Some(true);
+    db.apply_migration(&person, node, dry, "").await.unwrap();
+    assert_eq!(classes().await, [is("note", Normal), is("title", Secret)]);
+
+    let swap = req("0002_swap", swap);
+    ran(db.apply_migration(&person, node, swap, "").await.unwrap());
+    assert_eq!(classes().await, [is("note", Secret), is("title", Personal)]);
+    db.sync_columns(w.team.id, node).await.unwrap();
+    assert_eq!(classes().await, [is("note", Secret), is("title", Personal)]);
+
+    let again = req(
+        "0003_again",
+        "alter table labels rename column note to archived; alter table labels add column note text",
+    );
+    ran(db.apply_migration(&person, node, again, "").await.unwrap());
+    let want = [
+        is("archived", Secret),
+        is("note", Personal),
+        is("title", Personal),
+    ];
+    assert_eq!(classes().await, want);
+
+    // A view gets its names from the table (`select *`).
+    let view = with_classes(
+        req(
+            "0004_view",
+            "create view shown as select archived from labels",
+        ),
+        &[("main.shown.archived", DataClass::Secret)],
+    );
+    ran(db.apply_migration(&person, node, view, "").await.unwrap());
+    let all = with_classes(
+        req(
+            "0005_view",
+            "drop view shown; create view shown as select * from labels",
+        ),
+        &[
+            ("main.shown.note", DataClass::Normal),
+            ("main.shown.title", DataClass::Normal),
+        ],
+    );
+    ran(db.apply_migration(&person, node, all, "").await.unwrap());
+    let last = req(
+        "0006_view",
+        "alter table labels rename column archived to kept; alter table labels add column archived text",
+    );
+    ran(db.apply_migration(&person, node, last, "").await.unwrap());
+    let rows = db.deps().columns.list(w.team.id, node).await.unwrap();
+    let kept: Vec<_> = rows
+        .iter()
+        .filter(|r| r.is_live() && r.column.column == "kept")
+        .map(|r| (r.column.table.as_str(), effective_class(r)))
+        .collect();
+    assert_eq!(kept, [("labels", Secret), ("shown", Secret)]);
 }
 
 /// A schema change that leaves a table or column with a name that the column store cannot hold is

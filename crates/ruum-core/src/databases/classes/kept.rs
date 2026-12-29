@@ -209,7 +209,7 @@ pub(super) fn plan_kept(
     version: VersionId,
     now: OffsetDateTime,
 ) -> (Vec<ColumnRow>, Vec<(ColumnRef, DataClass)>, bool) {
-    let p = plan_with_manifest(existing, manifest, live, now);
+    let p = plan_with_manifest(existing, manifest, live, None, now);
     let mut rows = p.rows;
     let raised = apply_kept(&mut rows, kept, restorer, version, now);
     let changed = p.outcome.rows_changed || !raised.is_empty();
@@ -573,6 +573,7 @@ mod tests {
                 definition: None,
             }),
             parents: Vec::new(),
+            view: false,
         }
     }
 

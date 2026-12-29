@@ -4334,8 +4334,10 @@ paths:
         (`personal`), whatever the old class was. So a rename never moves a confirmed `normal`
         class onto `personal` or `secret` data. A `secret` column that gets another name, also
         with its table, counts as `secret` and not as `personal` until a person confirms its
-        class. (SQLite has no identity of a column: when a `secret` column goes away, every column
-        that is new in the same change counts as `secret` until a person confirms it.) The same
+        class. (SQLite has no identity of a column. There the server follows the names through
+        the text of the change, and when a `secret` column goes away, every column that the same change
+        makes, or makes again, counts as `secret` until a person confirms it. A rename or a drop
+        makes the columns of every view again.) The same
         holds for schema changes outside a migration.
 
         `dry_run: true` runs the migration and rolls it back, and reports the new columns. A dry

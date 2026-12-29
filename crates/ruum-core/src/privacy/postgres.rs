@@ -38,7 +38,7 @@
 use super::MaskingRules;
 use crate::databases::DatabaseService;
 use crate::databases::classes::{
-    ColumnRow, ColumnSync, DecidedSecrets, lens_spec, manifest_with_followers,
+    ColumnRow, ColumnSync, DecidedSecrets, NameMoves, lens_spec, manifest_with_followers,
 };
 use crate::databases::query::postgres_mask::{parse_class_key, stricter};
 use crate::databases::query::{class_key, manifest_classes, own_schema};
@@ -66,6 +66,14 @@ impl StrictSync {
     /// `personal`, so the stricter class of the store holds.
     pub(crate) fn deciding(&mut self, decided: DecidedSecrets) {
         self.columns.deciding(decided);
+    }
+
+    /// The text of the schema change that runs with this sync. SQLite has no column identity, so the
+    /// sync follows the names through it (card A2W-2).
+    pub(crate) fn running(&mut self, up: &str) {
+        if self.engine == EngineKind::Sqlite {
+            self.columns.moving(NameMoves::of(up));
+        }
     }
 
     /// The column sync, to call [`ColumnSync::finish`] after the engine call.
@@ -123,6 +131,10 @@ pub fn stricter_spec(
 
 #[async_trait]
 impl CatalogSync for StrictSync {
+    fn up_committed(&self) {
+        self.columns.up_committed();
+    }
+
     async fn sync(&self, catalog: &Catalog) -> std::result::Result<LensSpec, EngineError> {
         let rows = self.columns.sync_rows(catalog).await?;
         let spec = lens_spec(&rows);

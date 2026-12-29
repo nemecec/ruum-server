@@ -348,7 +348,7 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
   parses every DDL statement it runs). A rename, a retype, a table swap or rebuild, and a drop
   followed by an add of the same name return the column to unconfirmed (`personal`). A `secret`
   column that gets another name counts as `secret` until a person confirms it (card A2W-2; SQLite:
-  every column that is new when a `secret` one went away).
+  every column that a change makes, or makes again, when a `secret` one went away).
 - **Agent writes** that read or write a restricted column fail with `403 class_read_required`
   (query layer first, engine second). Masked views never let a write copy a real value.
 - **Agent migrations on real data** (live, or a `full` branch) run as `owner`, so they always

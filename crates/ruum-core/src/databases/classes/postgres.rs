@@ -4,7 +4,7 @@
 
 use super::kept::{KeptClass, plan_kept};
 use super::{
-    ColumnRow, ColumnStore, Confirmation, Confirmed, DecidedSecrets, LiveColumn, Suggestion,
+    ColumnRow, ColumnStore, Confirmation, Confirmed, LiveColumn, RanChange, Suggestion,
     SyncOutcome, UnconfirmedReason, class_name, confirmed_data, no_such_column, parse_class,
     plan_with_manifest,
 };
@@ -228,20 +228,20 @@ async fn lock_database(conn: &mut PgConnection, tenant: TenantId, node: NodeId) 
 
 #[async_trait]
 impl ColumnStore for PgColumnStore {
-    async fn sync_decided(
+    async fn sync_change(
         &self,
         tenant: TenantId,
         node: NodeId,
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
-        decided: Option<&DecidedSecrets>,
+        change: RanChange<'_>,
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
         lock_database(&mut tx, tenant, node).await?;
         let existing = read_rows(&mut tx, tenant, node).await?;
-        let mut p = plan_with_manifest(&existing, manifest, live, now);
-        if let Some(decided) = decided {
+        let mut p = plan_with_manifest(&existing, manifest, live, change.moves, now);
+        if let Some(decided) = change.decided {
             decided.apply(&mut p, now);
         }
         if p.outcome.rows_changed {

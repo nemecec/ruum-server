@@ -435,6 +435,12 @@ impl LensSpec {
 /// the same engine transaction (decision 0004-34 f).
 #[async_trait]
 pub trait CatalogSync: Send + Sync {
+    /// The engine committed the `up` of [`crate::DatabaseEngine::apply_migration`]; it calls this
+    /// before the sync that follows, and never for a dry run or an `up` that was rolled back. An
+    /// engine without column identity must call it: the sync then follows the names through the text
+    /// of `up`.
+    fn up_committed(&self) {}
+
     /// Records the catalog (new, renamed, retyped and dropped columns) and returns the classes
     /// the lens views must use.
     async fn sync(&self, catalog: &Catalog) -> Result<LensSpec, EngineError>;

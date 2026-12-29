@@ -13,10 +13,16 @@
 //!   - **a renamed secret stays `secret`** ([`ColumnRow::retained_secret`]). A column that was
 //!     `secret` (by its confirmation, the manifest or a parent table) and has another name now,
 //!     also because its table was renamed, waits for a person like every renamed column, but
-//!     counts as `secret` until that person confirms a class. Without column identity (SQLite) the
-//!     sync cannot tell which new column has the values, so when a `secret` column went away,
-//!     every column that is new in the same sync counts as `secret` until a person confirms it.
-//!     This can hide a column that has nothing to do with the old one.
+//!     counts as `secret` until that person confirms a class. A column that only follows its
+//!     parent through the rename keeps no class of its own: the class of the parent holds for it,
+//!     and one confirmation of the parent ends both. Without column identity (SQLite) the
+//!     platform follows the names through the text of the change ([`NameMoves`]), so an old name
+//!     that is used again and a swap of two names count as renames too. The columns of a view
+//!     count as made again by such a change. When a `secret` column
+//!     went away there (dropped, or with its table), every column that the same change made, or
+//!     made again, counts as `secret` until a person confirms it. This can hide a column that has
+//!     nothing to do with the old one. A sync without the text of the change (a server that
+//!     stopped between the change and its sync) has the names only.
 //! - **Only a person confirms.** `confirmColumnClasses` is users only (an agent gets `403
 //!   user_required` with the web URL of the database's Columns tab in `hint`, IDs only:
 //!   decision 0004-20, C-16) and needs `manage`. A confirmation writes a new manifest version
@@ -33,9 +39,10 @@
 //!   `recreated`, `redefined`). A `secret` column of a view or a generated one stays `secret` when
 //!   only its definition changed. SQLite has no
 //!   column identity in the engine (`identity: None`): the sync matches by schema, table and
-//!   column name, and a changed declared type counts as `retyped`. The SQLite resets that come
-//!   from parsing the DDL the platform runs (a rename or a table rebuild, decision 0004-5 b)
-//!   come with the SQLite DDL paths (cards D-2 and E-3).
+//!   column name, after the renames that it reads in the text of a change ([`NameMoves`]), and a
+//!   changed declared type counts as `retyped`. The other SQLite resets that come from parsing the
+//!   DDL the platform runs (a column or a table that was made again, decision 0004-5 b) come with
+//!   the SQLite DDL paths (card E-3).
 //! - **A parent shows its children's rows** (deep review 1, SQL-3). On Postgres a read of a table
 //!   returns the rows of its inheritance children and partitions too, so the class that a reader
 //!   gets for a column of a parent is the strictest of its own and of the same column in every
@@ -88,9 +95,12 @@
 //! that added, reset or dropped a column.
 
 pub mod kept;
+mod moves;
 pub mod postgres;
 #[cfg(test)]
 mod tests;
+
+pub use moves::NameMoves;
 
 use super::{DatabaseService, refuse_share_link};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
@@ -104,7 +114,7 @@ use crate::providers::ApplyManifestRequest;
 use async_trait::async_trait;
 use ruum_dbengine::{
     Catalog, CatalogSync, ColumnIdentity, ColumnRef, DataClass, EngineError, EngineKind, LensSpec,
-    raise_classes,
+    RelationKind, raise_classes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -401,6 +411,8 @@ pub struct LiveColumn {
     pub identity: Option<ColumnIdentity>,
     /// The direct parents of its table ([`ruum_dbengine::CatalogTable::parents`]).
     pub parents: Vec<u32>,
+    /// A column of a view (or a materialized one), not of a table.
+    pub view: bool,
 }
 
 /// The columns of `catalog` in `schema` (every relation: tables, views, materialized views,
@@ -420,6 +432,7 @@ pub fn live_columns(catalog: &Catalog, schema: &str) -> Vec<LiveColumn> {
                 data_type: c.data_type.clone(),
                 identity: c.identity,
                 parents: t.parents.clone(),
+                view: t.kind != RelationKind::Table,
             })
         })
         .collect()
@@ -608,15 +621,17 @@ pub fn first_rows(
 /// Without a manifest: for rows that have no reset (a new branch, the first rows of a copy). A sync
 /// runs [`plan_with_manifest`].
 pub fn plan(existing: &[ColumnRow], live: &[LiveColumn], now: OffsetDateTime) -> Plan {
-    plan_with_manifest(existing, None, live, now)
+    plan_with_manifest(existing, None, live, None, now)
 }
 
 /// [`plan`] with the head manifest's `data_classes`: a column of a child that the manifest makes
-/// stricter than the store does not follow its parent after a reset.
+/// stricter than the store does not follow its parent after a reset. `moves`: the renames and drops
+/// of the change that this sync follows, for columns without identity.
 pub fn plan_with_manifest(
     existing: &[ColumnRow],
     manifest: Option<&HashMap<String, DataClass>>,
     live: &[LiveColumn],
+    moves: Option<&NameMoves>,
     now: OffsetDateTime,
 ) -> Plan {
     let live: Vec<LiveColumn> = live
@@ -636,6 +651,17 @@ pub fn plan_with_manifest(
             matched[i] = Some((j, true));
         }
     }
+    // Columns without identity: the one that the change moved to this name is the same column.
+    if let Some(moves) = moves {
+        for (i, j) in moves.origins(existing, live).into_iter().enumerate() {
+            let Some(j) = j else { continue };
+            if live[i].identity.is_none() && existing[j].identity.is_none() && !consumed[j] {
+                consumed[j] = true;
+                matched[i] = Some((j, true));
+            }
+        }
+    }
+    let carried = consumed.clone();
     for (i, l) in live.iter().enumerate() {
         if matched[i].is_some() {
             continue;
@@ -661,6 +687,13 @@ pub fn plan_with_manifest(
             missing_unidentified_secret |= old.identity.is_none();
         }
     }
+    // The change dropped a `secret` column (or its table), also when its name is there again: its
+    // values can be in any column that the change made.
+    let secret_dropped = moves.is_some()
+        && existing.iter().enumerate().any(|(j, old)| {
+            !carried[j] && old.is_live() && old.identity.is_none() && secrets.contains(&old.column)
+        });
+    missing_unidentified_secret |= secret_dropped;
     // Which columns follow the class of their parents (module docs, SQL-3): a column that is new
     // in a relation that was a child from the first sync that saw it, or that came with a new
     // column of the same parents. A relation that was here before with other parents was attached
@@ -760,10 +793,13 @@ pub fn plan_with_manifest(
         let retained_secret = match m {
             Some((j, true)) => {
                 let old = &existing[*j];
-                old.retained_secret || (old.column != l.column && secrets.contains(&old.column))
+                old.retained_secret
+                    || (old.column != l.column && secrets.contains(&old.column) && !follows(l, m))
             }
             // The same name again, also when the table was made again: only a person ends it.
-            Some((j, false)) if existing[*j].is_live() => existing[*j].retained_secret,
+            Some((j, false)) if existing[*j].is_live() => {
+                existing[*j].retained_secret || (secret_dropped && l.identity.is_none())
+            }
             _ => missing_unidentified_secret || (l.identity.is_none() && missing_secret),
         };
         let follows_parent = !retained_secret && follows(l, m);
@@ -817,7 +853,16 @@ pub fn plan_with_manifest(
                         (name_moved && computed && old.confirmed.is_some())
                             .then_some(UnconfirmedReason::Redefined)
                     })
-                    .filter(|r| *r != UnconfirmedReason::Redefined || !is_secret(old, manifest));
+                    .filter(|r| *r != UnconfirmedReason::Redefined || !is_secret(old, manifest))
+                    // Made again while a `secret` column went away, or with values that the text of
+                    // the change does not tell: a class that is not `secret` does not hold for them.
+                    .or_else(|| {
+                        let unsure = retained_secret
+                            || (l.identity.is_none()
+                                && moves.is_some_and(|m| l.view || !m.known()));
+                        (!by_identity && unsure && !is_secret(old, manifest))
+                            .then_some(UnconfirmedReason::Recreated)
+                    });
                 match reason {
                     None => {
                         let mut row = old.clone();
@@ -908,6 +953,15 @@ impl DecidedSecrets {
             }
         }
     }
+}
+
+/// What the sync after a schema change knows about the change, besides the catalog that it left.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RanChange<'a> {
+    /// The `secret` columns that a person decided with it.
+    pub decided: Option<&'a DecidedSecrets>,
+    /// Its renames and drops, on an engine without column identity.
+    pub moves: Option<&'a NameMoves>,
 }
 
 /// The lens of the rows: the class of every live column ([`resolved_classes`]).
@@ -1035,20 +1089,20 @@ pub trait ColumnStore: Send + Sync {
         live: &[LiveColumn],
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
-        self.sync_decided(tenant, node, manifest, live, None, now)
+        self.sync_change(tenant, node, manifest, live, RanChange::default(), now)
             .await
     }
 
-    /// [`ColumnStore::sync_with`] of a migration for which a person decided `secret` columns: a
-    /// new or reset column of `decided` is `secret` from the first moment
-    /// ([`DecidedSecrets::apply`]), in the same transaction.
-    async fn sync_decided(
+    /// [`ColumnStore::sync_with`] after a schema change. A new or reset column of its `decided` is
+    /// `secret` from the first moment ([`DecidedSecrets::apply`]), in the same transaction; its
+    /// `moves` go to [`plan_with_manifest`].
+    async fn sync_change(
         &self,
         tenant: TenantId,
         node: NodeId,
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
-        decided: Option<&DecidedSecrets>,
+        change: RanChange<'_>,
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)>;
 
@@ -1210,19 +1264,19 @@ fn find_live<'a>(rows: &'a mut [ColumnRow], c: &ColumnRef) -> Option<&'a mut Col
 
 #[async_trait]
 impl ColumnStore for MemoryColumnStore {
-    async fn sync_decided(
+    async fn sync_change(
         &self,
         tenant: TenantId,
         node: NodeId,
         manifest: Option<&HashMap<String, DataClass>>,
         live: &[LiveColumn],
-        decided: Option<&DecidedSecrets>,
+        change: RanChange<'_>,
         now: OffsetDateTime,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let mut all = self.lock();
         let existing = all.get(&(tenant, node)).cloned().unwrap_or_default();
-        let mut p = plan_with_manifest(&existing, manifest, live, now);
-        if let Some(decided) = decided {
+        let mut p = plan_with_manifest(&existing, manifest, live, change.moves, now);
+        if let Some(decided) = change.decided {
             decided.apply(&mut p, now);
         }
         all.insert((tenant, node), p.rows.clone());
@@ -1513,10 +1567,19 @@ pub struct ColumnSync {
     schema: &'static str,
     changed: AtomicBool,
     decided: Option<DecidedSecrets>,
+    /// The moves of the change that runs, until a sync after its commit stored them: a second sync
+    /// of this value (a lens that is built again) must not move the names twice.
+    moves: Mutex<Option<NameMoves>>,
+    /// The change is committed ([`CatalogSync::up_committed`]).
+    committed: AtomicBool,
 }
 
 #[async_trait]
 impl CatalogSync for ColumnSync {
+    fn up_committed(&self) {
+        self.committed.store(true, Ordering::SeqCst);
+    }
+
     async fn sync(&self, catalog: &Catalog) -> std::result::Result<LensSpec, EngineError> {
         Ok(lens_spec(&self.sync_rows(catalog).await?))
     }
@@ -1528,11 +1591,26 @@ impl ColumnSync {
         self.decided = Some(decided);
     }
 
+    /// The renames and drops of the change that runs next, on an engine without column identity.
+    pub(crate) fn moving(&mut self, moves: Option<NameMoves>) {
+        self.moves = Mutex::new(moves);
+    }
+
+    fn moves(&self) -> std::sync::MutexGuard<'_, Option<NameMoves>> {
+        self.moves.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// [`CatalogSync::sync`] with the rows of the database after the sync as the answer.
     pub(crate) async fn sync_rows(
         &self,
         catalog: &Catalog,
     ) -> std::result::Result<Vec<ColumnRow>, EngineError> {
+        // A change that was rolled back moved nothing.
+        let moves = if self.committed.load(Ordering::SeqCst) {
+            self.moves().clone()
+        } else {
+            None
+        };
         match self
             .service
             .sync_catalog(
@@ -1540,11 +1618,17 @@ impl ColumnSync {
                 self.node,
                 self.schema,
                 catalog,
-                self.decided.as_ref(),
+                RanChange {
+                    decided: self.decided.as_ref(),
+                    moves: moves.as_ref(),
+                },
             )
             .await
         {
             Ok((rows, outcome)) => {
+                if moves.is_some() {
+                    *self.moves() = None;
+                }
                 if outcome.classes_changed() {
                     self.changed.store(true, Ordering::SeqCst);
                 }
@@ -1608,6 +1692,8 @@ impl DatabaseService {
             schema: user_schema(engine),
             changed: AtomicBool::new(false),
             decided: None,
+            moves: Mutex::new(None),
+            committed: AtomicBool::new(false),
         }
     }
 
@@ -1624,7 +1710,7 @@ impl DatabaseService {
         node: NodeId,
         schema: &str,
         catalog: &Catalog,
-        decided: Option<&DecidedSecrets>,
+        change: RanChange<'_>,
     ) -> Result<(Vec<ColumnRow>, SyncOutcome)> {
         let live = live_columns(catalog, schema);
         let unfit = live.iter().filter(|l| !fits_store(&l.column)).count();
@@ -1644,7 +1730,7 @@ impl DatabaseService {
         let (rows, outcome) = self
             .deps
             .columns
-            .sync_decided(tenant, node, Some(&manifest), &live, decided, crate::now())
+            .sync_change(tenant, node, Some(&manifest), &live, change, crate::now())
             .await?;
         if let Err(e) = self.remove_stale_keys(tenant, node, &rows).await {
             // The store holds the truth; the next sync removes the keys (see the module docs).
@@ -1685,7 +1771,7 @@ impl DatabaseService {
         })?;
         let schema = user_schema(engine.kind());
         let (_, outcome) = self
-            .sync_catalog(tenant, node, schema, &catalog, None)
+            .sync_catalog(tenant, node, schema, &catalog, RanChange::default())
             .await?;
         drop(lock);
         if outcome.classes_changed() {

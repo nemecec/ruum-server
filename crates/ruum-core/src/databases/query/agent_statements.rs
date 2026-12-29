@@ -88,8 +88,10 @@ pub async fn classes_now(
 }
 
 /// `403 class_read_required` for a schema change (or a migration) of an agent that could give the
-/// values of a `secret` column a place or a name without a class: a new or renamed column counts
-/// as `personal` until a person confirms it, and an agent with `read_personal` reads that. The
+/// values of a `secret` column a place without a class: a new column counts as `personal` until a
+/// person confirms it, and an agent with `read_personal` reads that. (A renamed `secret` column stays
+/// `secret`, card A2W-2; the rename is refused all the same, because it takes the class that a person
+/// confirmed.) The
 /// change runs as the owner, so the lens does not help. The dialog cannot show it, so no person
 /// is asked. Refuses too much rather than too little:
 ///

@@ -793,6 +793,7 @@ async fn the_row_and_the_columns_of_a_branch_are_written_together() {
                 data_type: rows[0].data_type.clone(),
                 identity: None,
                 parents: vec![],
+                view: false,
             }],
             crate::now(),
         )

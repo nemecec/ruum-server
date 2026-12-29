@@ -37,6 +37,7 @@ fn pg_col(table: &str, column: &str, rel: u32, attnum: i16, ty: u32) -> LiveColu
             definition: None,
         }),
         parents: vec![],
+        view: false,
     }
 }
 
@@ -63,6 +64,7 @@ fn lite_col(table: &str, column: &str, ty: &str) -> LiveColumn {
         data_type: ty.into(),
         identity: None,
         parents: vec![],
+        view: false,
     }
 }
 
@@ -268,17 +270,17 @@ fn a_redefined_secret_column_stays_secret() {
     // Only the manifest says `secret`: the row keeps its confirmation, and with it the key counts.
     confirm_row(&mut rows, &n, DataClass::Normal);
     let manifest = HashMap::from([(data_class_key(&n), DataClass::Secret)]);
-    let kept = plan_with_manifest(&rows, Some(&manifest), &live, T1);
+    let kept = plan_with_manifest(&rows, Some(&manifest), &live, None, T1);
     assert!(kept.outcome.reset.is_empty(), "{:?}", kept.outcome);
     let manifest = HashMap::from([(data_class_key(&n), DataClass::Normal)]);
-    let reset = plan_with_manifest(&rows, Some(&manifest), &live, T1);
+    let reset = plan_with_manifest(&rows, Some(&manifest), &live, None, T1);
     assert_eq!(reset.outcome.reset.len(), 1, "{:?}", reset.outcome);
     // A person marks the column that was reset: the key stays over the next sync and definition.
     let key = data_class_key(&n);
     let live = [computed_col("x", "n", 30, 2, 9)];
     for (class, stays) in [(DataClass::Secret, true), (DataClass::Normal, false)] {
         let manifest = HashMap::from([(key.clone(), class)]);
-        let next = plan_with_manifest(&reset.rows, Some(&manifest), &live, T2).rows;
+        let next = plan_with_manifest(&reset.rows, Some(&manifest), &live, None, T2).rows;
         let head = json!({ key.as_str(): class_name(class) });
         assert_eq!(
             stale_keys(head.as_object().unwrap(), &next).is_empty(),
@@ -812,7 +814,7 @@ async fn manifest_resets_conform(store: &dyn ColumnStore, tenant: TenantId, node
         let m = Some(&manifest);
         let what = format!("{confirmed:?}, {manifest:?}");
         let live = [parent(2), child(2)];
-        let reset = plan_with_manifest(&rows, m, &live, T1).rows;
+        let reset = plan_with_manifest(&rows, m, &live, None, T1).rows;
         assert_eq!(row(&reset, &note).follows_parent, follows, "{what}");
         let copy = first_rows(&rows, m, &live, T1);
         assert_eq!(row(&copy, &note).follows_parent, follows, "{what}");
@@ -975,7 +977,17 @@ async fn secret_renames_conform(
         };
         let live = std::slice::from_ref(&moved);
         store
-            .sync_decided(tenant, node, None, live, Some(&decided), T2)
+            .sync_change(
+                tenant,
+                node,
+                None,
+                live,
+                RanChange {
+                    decided: Some(&decided),
+                    moves: None,
+                },
+                T2,
+            )
             .await
             .unwrap();
         let rows = store.list(tenant, node).await.unwrap();
@@ -984,6 +996,292 @@ async fn secret_renames_conform(
         assert!(r.confirmed.is_some() && !r.retained_secret);
         store.sync(tenant, node, &[], T2).await.unwrap();
     }
+}
+
+/// A partition that is `secret` only because it follows its parent follows it through a rename too, so
+/// one confirmation of the parent ends both. A class of its own stays with it.
+async fn renamed_partitions_conform(
+    store: &dyn ColumnStore,
+    tenant: TenantId,
+    node: NodeId,
+    user: UserId,
+    version: VersionId,
+) {
+    let person = ctx(tenant, user);
+    let class_of = |rows: &[ColumnRow], c: &ColumnRef| {
+        let all = resolved_classes(rows, None);
+        all.into_iter().find(|(x, _)| x == c).unwrap().1
+    };
+    // Both tables get another column name; only the partition gets another name; the partition has a
+    // class of its own.
+    for (rel, column, partition, own) in [
+        (121, "title", "events_1", false),
+        (123, "token", "events_old", false),
+        (125, "title", "events_1", true),
+    ] {
+        let live = |column: &str, partition: &str| {
+            [
+                pg_col("events", column, rel, 1, 25),
+                child_col(partition, column, rel + 1, 1, &[rel]),
+            ]
+        };
+        let old = live("token", "events_1");
+        store.sync(tenant, node, &old, T0).await.unwrap();
+        let mut marked = vec![(old[0].column.clone(), DataClass::Secret)];
+        if own {
+            marked.push((old[1].column.clone(), DataClass::Secret));
+        }
+        store
+            .confirm(&person, node, &marked, version)
+            .await
+            .unwrap();
+        let new = live(column, partition);
+        store.sync(tenant, node, &new, T1).await.unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        for c in &new {
+            assert_eq!(class_of(&rows, &c.column), DataClass::Secret, "{c:?}");
+        }
+        assert_eq!(row(&rows, &new[1].column).retained_secret, own);
+        let normal = [(new[0].column.clone(), DataClass::Normal)];
+        store
+            .confirm(&person, node, &normal, version)
+            .await
+            .unwrap();
+        store.sync(tenant, node, &new, T2).await.unwrap();
+        let rows = store.list(tenant, node).await.unwrap();
+        // The parent shows the rows of the partition, so it is as strict as that one.
+        let want = if own {
+            DataClass::Secret
+        } else {
+            DataClass::Normal
+        };
+        for c in &new {
+            assert_eq!(class_of(&rows, &c.column), want, "{c:?}");
+        }
+        store.sync(tenant, node, &[], T2).await.unwrap();
+    }
+}
+
+/// SQLite: the classes follow the names through the text of a change. `labels.title` is `secret`,
+/// `labels.note` and `other.title` are `normal`. For each change: the columns that it leaves, and the
+/// ones that are `secret` then.
+#[test]
+fn sqlite_renames_are_followed_through_the_text() {
+    let cols = |names: &[&str]| -> Vec<LiveColumn> {
+        let one = |n: &&str| {
+            let (t, c) = n.split_once('.').unwrap();
+            lite_col(t, c, "text")
+        };
+        names.iter().map(one).collect()
+    };
+    let old = cols(&["labels.title", "labels.note", "other.title"]);
+    let mut rows = plan(&[], &old, T0).rows;
+    confirm_row(&mut rows, &old[0].column, DataClass::Secret);
+    confirm_row(&mut rows, &old[1].column, DataClass::Normal);
+    confirm_row(&mut rows, &old[2].column, DataClass::Normal);
+    let same = &["labels.title", "labels.note", "other.title"][..];
+    for (up, left, secret) in [
+        // The old name is used again.
+        (
+            "alter table labels rename column title to archived; alter table labels add column title text",
+            &[
+                "labels.archived",
+                "labels.title",
+                "labels.note",
+                "other.title",
+            ][..],
+            &["labels.archived"][..],
+        ),
+        // Two columns swap their names, also with other letters and quotes.
+        (
+            "alter table labels rename column title to x; alter table labels rename column note to title; \
+             alter table labels rename column x to note",
+            same,
+            &["labels.note"],
+        ),
+        (
+            "ALTER TABLE LABELS RENAME \"Title\" TO X; alter table [labels] rename note to title; \
+             alter table main.`labels` rename x to note",
+            same,
+            &["labels.note"],
+        ),
+        // Two tables swap their names.
+        (
+            "alter table labels rename to x; alter table other rename to labels; alter table x rename to other",
+            &["other.title", "other.note", "labels.title"],
+            &["other.title"],
+        ),
+        // The name of another column.
+        (
+            "alter table labels drop column note; alter table labels rename column title to note",
+            &["labels.note", "other.title"],
+            &["labels.note"],
+        ),
+        // A `secret` column goes away: all that the change made can have its values.
+        (
+            "create table x (archived text, title text, note text); \
+             insert into x select title, null, note from labels; drop table labels; \
+             alter table x rename to labels",
+            &[
+                "labels.archived",
+                "labels.title",
+                "labels.note",
+                "other.title",
+            ],
+            &["labels.archived", "labels.title", "labels.note"],
+        ),
+        // Not followed: a statement that the parser does not know, and a temporary table.
+        (
+            "alter table labels rename column title to x; reindex",
+            &["labels.x", "labels.note", "other.title"],
+            &["labels.x", "labels.note", "other.title"],
+        ),
+        (
+            "create temp table labels (a text); alter table labels rename to y",
+            same,
+            same,
+        ),
+        // Nothing moves.
+        ("create index i on labels (note)", same, &["labels.title"]),
+        (
+            "drop table other; create table other (title text)",
+            same,
+            &["labels.title"],
+        ),
+    ] {
+        let live = cols(left);
+        let moves = NameMoves::of(up);
+        let rows = plan_with_manifest(&rows, None, &live, moves.as_ref(), T1).rows;
+        // A later sync has no text, and changes nothing.
+        for rows in [&rows, &plan(&rows, &live, T2).rows] {
+            let found: Vec<ColumnRef> = live
+                .iter()
+                .map(|l| l.column.clone())
+                .filter(|c| effective_class(row(rows, c)) == DataClass::Secret)
+                .collect();
+            let want: Vec<ColumnRef> = cols(secret).into_iter().map(|l| l.column).collect();
+            assert_eq!(found, want, "{up}");
+        }
+    }
+    // Without a `secret` column nothing is hidden.
+    let mut open = plan(&[], &old, T0).rows;
+    confirm_row(&mut open, &old[1].column, DataClass::Normal);
+    for (up, note) in [
+        ("drop table other", DataClass::Normal),
+        // Not followed: `note` can be another column.
+        ("drop table other; reindex", DataClass::Personal),
+    ] {
+        let moves = NameMoves::of(up);
+        let rows = plan_with_manifest(&open, None, &old, moves.as_ref(), T1).rows;
+        assert_eq!(effective_class(row(&rows, &old[1].column)), note, "{up}");
+        assert!(rows.iter().all(|r| !r.retained_secret));
+    }
+}
+
+/// SQLite names the columns of a view after its query, so a change of a table can move them.
+#[test]
+fn sqlite_views_are_made_again_by_a_rename() {
+    let view = |c: &str| LiveColumn {
+        view: true,
+        ..lite_col("shown", c, "text")
+    };
+    let table = |c: &str| lite_col("labels", c, "text");
+    let old = [table("title"), table("note"), view("title"), view("note")];
+    for secret in [true, false] {
+        let mut rows = plan(&[], &old, T0).rows;
+        for l in &old {
+            let hidden = secret && l.column.column == "title";
+            let class = if hidden {
+                DataClass::Secret
+            } else {
+                DataClass::Normal
+            };
+            confirm_row(&mut rows, &l.column, class);
+        }
+        let after = |up: &str, live: &[LiveColumn], c: &LiveColumn| {
+            let moves = NameMoves::of(up);
+            let rows = plan_with_manifest(&rows, None, live, moves.as_ref(), T1).rows;
+            effective_class(row(&rows, &c.column))
+        };
+        let unsure = if secret {
+            DataClass::Secret
+        } else {
+            DataClass::Personal
+        };
+        let again = "alter table labels rename column title to archived; \
+                     alter table labels add column title text";
+        let live = [
+            table("archived"),
+            table("title"),
+            table("note"),
+            view("archived"),
+            view("title"),
+            view("note"),
+        ];
+        for c in &live[3..] {
+            assert_eq!(after(again, &live, c), unsure, "{c:?}");
+        }
+        assert_eq!(after(again, &live, &table("note")), DataClass::Normal);
+        let swap = "alter table labels rename column title to x; \
+                    alter table labels rename column note to title; \
+                    alter table labels rename column x to note";
+        assert_eq!(after(swap, &old, &view("note")), unsure);
+        // A new column: only a view that shows it can have other values under its names.
+        let add = "alter table labels add column more text";
+        let mut live = old.to_vec();
+        live.push(table("more"));
+        assert_eq!(after(add, &live, &view("note")), DataClass::Normal);
+        live.push(view("more"));
+        assert_eq!(after(add, &live, &view("note")), unsure);
+        // Nothing that touches a name.
+        let index = "create index i on labels (note)";
+        assert_eq!(after(index, &old, &view("note")), DataClass::Normal);
+    }
+}
+
+/// Both stores take the moves of a change in the transaction of the sync.
+async fn sqlite_moves_conform(
+    store: &dyn ColumnStore,
+    tenant: TenantId,
+    node: NodeId,
+    user: UserId,
+    version: VersionId,
+) {
+    let live = [
+        lite_col("moves", "title", "text"),
+        lite_col("moves", "note", "text"),
+    ];
+    store.sync(tenant, node, &live, T0).await.unwrap();
+    let marked = [
+        (live[0].column.clone(), DataClass::Secret),
+        (live[1].column.clone(), DataClass::Normal),
+    ];
+    store
+        .confirm(&ctx(tenant, user), node, &marked, version)
+        .await
+        .unwrap();
+    let moves = NameMoves::of(
+        "alter table moves rename column title to x; alter table moves rename column note to title; \
+         alter table moves rename column x to note",
+    );
+    let change = RanChange {
+        decided: None,
+        moves: moves.as_ref(),
+    };
+    store
+        .sync_change(tenant, node, None, &live, change, T1)
+        .await
+        .unwrap();
+    let rows = store.list(tenant, node).await.unwrap();
+    assert_eq!(
+        effective_class(row(&rows, &live[0].column)),
+        DataClass::Personal
+    );
+    assert_eq!(
+        effective_class(row(&rows, &live[1].column)),
+        DataClass::Secret
+    );
+    store.sync(tenant, node, &[], T2).await.unwrap();
 }
 
 /// Kimi re-check of SQL-SAFE, round 2: a class that a person writes in the manifest after a reset, or
@@ -999,7 +1297,7 @@ fn a_class_written_after_a_reset_ends_the_following() {
     };
     let note = cref("public", "events_1", "note");
     let rows = plan(&[], &live(1), T0).rows;
-    let reset = plan_with_manifest(&rows, Some(&HashMap::new()), &live(2), T1).rows;
+    let reset = plan_with_manifest(&rows, Some(&HashMap::new()), &live(2), None, T1).rows;
     assert!(row(&reset, &note).follows_parent);
     for class in [DataClass::Personal, DataClass::Secret] {
         let key = data_class_key(&note);
@@ -1010,7 +1308,7 @@ fn a_class_written_after_a_reset_ends_the_following() {
             "the next sync needs it"
         );
         let manifest = HashMap::from([(key.clone(), class)]);
-        let mut next = plan_with_manifest(&reset, Some(&manifest), &live(2), T2).rows;
+        let mut next = plan_with_manifest(&reset, Some(&manifest), &live(2), None, T2).rows;
         assert!(!row(&next, &note).follows_parent);
         assert_eq!(stale_keys(head, &next), [key]);
         confirm_row(
@@ -1486,7 +1784,17 @@ async fn definitions_conform(
         version,
     };
     let (_, o) = store
-        .sync_decided(tenant, node, None, &live(1), Some(&decided), T1)
+        .sync_change(
+            tenant,
+            node,
+            None,
+            &live(1),
+            RanChange {
+                decided: Some(&decided),
+                moves: None,
+            },
+            T1,
+        )
         .await
         .unwrap();
     assert_eq!(o.new, vec![made.clone()]);
@@ -1679,6 +1987,22 @@ async fn memory_store_conforms() {
     parents_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     manifest_resets_conform(&*w.s.databases.deps().columns, w.team.id, id).await;
     secret_renames_conform(
+        &*w.s.databases.deps().columns,
+        w.team.id,
+        id,
+        w.alice,
+        row.desired_version,
+    )
+    .await;
+    renamed_partitions_conform(
+        &*w.s.databases.deps().columns,
+        w.team.id,
+        id,
+        w.alice,
+        row.desired_version,
+    )
+    .await;
+    sqlite_moves_conform(
         &*w.s.databases.deps().columns,
         w.team.id,
         id,
@@ -2223,6 +2547,8 @@ async fn postgres_store_conforms(pool: sqlx::PgPool) {
     parents_conform(&store, pt, pnode).await;
     manifest_resets_conform(&store, pt, pnode).await;
     secret_renames_conform(&store, pt, pnode, person, version).await;
+    renamed_partitions_conform(&store, pt, pnode, person, version).await;
+    sqlite_moves_conform(&store, pt, pnode, person, version).await;
     // The journal entry is in the tenant's journal, with the envelope's type.
     let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
         .await
