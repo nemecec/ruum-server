@@ -1,0 +1,606 @@
+//! The in-memory [`EventStore`] (one process): tests and a server without a database. One lock holds
+//! all rows, so each call is one transaction.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+struct Sub {
+    app: NodeId,
+    wanted: WantedSubscription,
+    ended_at: Option<OffsetDateTime>,
+    active_since: OffsetDateTime,
+    waiting: u32,
+    health: Health,
+}
+
+struct Event {
+    row: StoredEvent,
+    emptied: bool,
+    key_hash: Option<[u8; 32]>,
+    content_hash: [u8; 32],
+    subscribers: u32,
+}
+
+struct Delivery {
+    sub: Uuid,
+    event: Uuid,
+    state: Try,
+    replay: bool,
+    claim: Option<(Uuid, OffsetDateTime)>,
+    started: bool,
+    queued_at: OffsetDateTime,
+}
+
+type Window = (OffsetDateTime, u32);
+
+#[derive(Default)]
+struct Rows {
+    subs: BTreeMap<Uuid, Sub>,
+    events: BTreeMap<Uuid, Event>,
+    deliveries: BTreeMap<Uuid, Delivery>,
+    window: Option<Window>,
+    rates: BTreeMap<NodeId, Window>,
+    erased: BTreeMap<UserId, OffsetDateTime>,
+}
+
+impl Rows {
+    fn stored(&self) -> i64 {
+        let content: usize = self.events.values().map(|e| e.row.content.len()).sum();
+        let rows = self.events.len() + self.deliveries.len();
+        content as i64 + ROW_BYTES * rows as i64
+    }
+
+    /// Whether a waiting, leased or dead delivery needs the event.
+    fn is_open(&self, event: Uuid) -> bool {
+        self.deliveries
+            .values()
+            .any(|d| d.event == event && d.state.state.holds_event())
+    }
+
+    /// The settled events, the oldest first.
+    fn settled(&self) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = self
+            .events
+            .iter()
+            .filter(|(id, _)| !self.is_open(**id))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_by_key(|id| (self.events[id].row.published_at, *id));
+        ids
+    }
+
+    fn remove_deliveries_of(&mut self, event: Uuid) -> u32 {
+        let before = self.deliveries.len();
+        self.deliveries.retain(|_, d| d.event != event);
+        (before - self.deliveries.len()) as u32
+    }
+
+    fn leased(&self) -> u32 {
+        let leased = |d: &&Delivery| d.state.state == DeliveryState::Leased;
+        self.deliveries.values().filter(leased).count() as u32
+    }
+
+    /// The delivery that a claim of the subscription takes now.
+    fn due(&self, sub: Uuid, now: OffsetDateTime) -> Option<Uuid> {
+        let s = self.subs.get(&sub)?;
+        if s.ended_at.is_some() || s.health.until.is_some_and(|u| u > now) {
+            return None;
+        }
+        let mine = || self.deliveries.iter().filter(|(_, d)| d.sub == sub);
+        if mine().any(|(_, d)| d.state.state == DeliveryState::Leased) {
+            return None;
+        }
+        let waiting = mine().filter(|(_, d)| d.state.state == DeliveryState::Waiting);
+        if s.health.pauses > 0 {
+            waiting
+                .min_by_key(|(id, d)| (d.state.last_try, d.queued_at, **id))
+                .map(|(id, _)| *id)
+        } else {
+            waiting
+                .filter(|(_, d)| d.state.next_try <= now)
+                .min_by_key(|(id, d)| (d.state.next_try, **id))
+                .map(|(id, _)| *id)
+        }
+    }
+
+    /// Ends the lease of a delivery. Whether the outcome paused the subscription.
+    fn end(&mut self, id: Uuid, outcome: Outcome, now: OffsetDateTime) -> bool {
+        let Some(d) = self.deliveries.get_mut(&id) else {
+            return false;
+        };
+        let Some(s) = self.subs.get_mut(&d.sub) else {
+            return false;
+        };
+        (d.claim, d.started) = (None, false);
+        let paused = settle(&mut s.health, &mut d.state, outcome, now, rand::random());
+        if d.state.state != DeliveryState::Waiting {
+            s.waiting -= 1;
+        }
+        paused
+    }
+}
+
+/// The in-memory [`EventStore`].
+#[derive(Default)]
+pub struct MemoryEventStore {
+    tenants: Mutex<BTreeMap<TenantId, Rows>>,
+}
+
+impl MemoryEventStore {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, Rows>> {
+        self.tenants.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[async_trait]
+impl EventStore for MemoryEventStore {
+    async fn set_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        wanted: &[WantedSubscription],
+    ) -> Result<u32> {
+        let mut all = self.lock();
+        let rows = all.entry(tenant).or_default();
+        let now = crate::now();
+        for s in rows.subs.values_mut().filter(|s| s.app == app) {
+            if !wanted.iter().any(|w| w.key() == s.wanted.key()) {
+                s.ended_at.get_or_insert(now);
+            }
+        }
+        for w in wanted {
+            let found = rows
+                .subs
+                .values_mut()
+                .find(|s| s.app == app && s.wanted.key() == w.key());
+            match found {
+                Some(s) => {
+                    s.wanted = w.clone();
+                    if s.ended_at.take().is_some() {
+                        (s.active_since, s.health) = (now, Health::default());
+                    }
+                }
+                None => {
+                    let s = Sub {
+                        app,
+                        wanted: w.clone(),
+                        ended_at: None,
+                        active_since: now,
+                        waiting: 0,
+                        health: Health::default(),
+                    };
+                    rows.subs.insert(Uuid::now_v7(), s);
+                }
+            }
+        }
+        let active = |s: &&Sub| s.app == app && s.ended_at.is_none();
+        Ok(rows.subs.values().filter(active).count() as u32)
+    }
+
+    async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
+        let mut all = self.lock();
+        let total = all.values().map(Rows::stored).sum();
+        let rows = all.entry(e.tenant).or_default();
+        let now = crate::now();
+        let never = (OffsetDateTime::UNIX_EPOCH, 0);
+        let window = count(rows.window.unwrap_or(never), limits.tenant_rate, now);
+        let old = rows.rates.get(&e.app).copied().unwrap_or(never);
+        let (window, rate) = match (window, count(old, limits.app_rate, now)) {
+            (Ok(w), Ok(r)) => (w, r),
+            (a, b) => {
+                let wait = a.err().unwrap_or_default().max(b.err().unwrap_or_default());
+                return Ok(Published::RateLimited(wait));
+            }
+        };
+        let same = |o: &&mut Event| e.key_hash.is_some() && o.key_hash == e.key_hash;
+        if let Some(old) = rows
+            .events
+            .values_mut()
+            .filter(|o| o.row.app == e.app)
+            .find(same)
+        {
+            if old.row.published_at + KEY_KEPT <= now {
+                old.key_hash = None;
+            } else if old.content_hash != e.content_hash {
+                return Ok(Published::KeyReused);
+            } else {
+                let answer = Published::Accepted {
+                    event: old.row.id,
+                    subscribers: old.subscribers,
+                    repeated: true,
+                };
+                rows.window = Some(window);
+                rows.rates.insert(e.app, rate);
+                return Ok(answer);
+            }
+        }
+        let subs: Vec<Uuid> = rows
+            .subs
+            .iter()
+            .filter(|(_, s)| {
+                s.ended_at.is_none()
+                    && matches(&s.wanted.topic, &e.topic)
+                    && matches!(&s.wanted.source, EventSource::App { app, scopes, .. }
+                        if *app == e.app && scopes.contains(&e.scope))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if !subs.is_empty() {
+            let cost = e.content.len() as i64 + ROW_BYTES * (1 + subs.len() as i64);
+            let mut need = rows.stored() + cost - limits.bytes(total);
+            // Choose first: a refused publish changes nothing.
+            let mut gone = Vec::new();
+            for id in rows.settled() {
+                let old = &rows.events[&id];
+                if need <= 0 {
+                    break;
+                }
+                if old.emptied {
+                    continue;
+                }
+                let deliveries = rows.deliveries.values().filter(|d| d.event == id).count();
+                let keep = old.key_hash.is_some() && old.row.published_at + KEY_KEPT > now;
+                let rows_gone = deliveries as i64 + i64::from(!keep);
+                need -= old.row.content.len() as i64 + ROW_BYTES * rows_gone;
+                gone.push((id, keep));
+            }
+            if need > 0 {
+                return Ok(Published::StorageFull);
+            }
+            for (id, keep) in gone {
+                rows.remove_deliveries_of(id);
+                if !keep {
+                    rows.events.remove(&id);
+                } else if let Some(old) = rows.events.get_mut(&id) {
+                    old.row.content = Vec::new();
+                    old.emptied = true;
+                }
+            }
+            let person = e
+                .on_behalf_of
+                .filter(|p| rows.erased.get(p).is_none_or(|at| *at + ERASED_KEPT <= now));
+            let row = StoredEvent {
+                id: e.id,
+                app: e.app,
+                topic: e.topic.clone(),
+                scope: e.scope.clone(),
+                on_behalf_of: person,
+                trace: e.trace.clone(),
+                published_at: now,
+                content: e.content.clone(),
+            };
+            let event = Event {
+                row,
+                emptied: false,
+                key_hash: e.key_hash,
+                content_hash: e.content_hash,
+                subscribers: subs.len() as u32,
+            };
+            rows.events.insert(e.id, event);
+            for id in &subs {
+                let Some(s) = rows.subs.get_mut(id) else {
+                    continue;
+                };
+                let full = s.waiting >= limits.waiting;
+                let mut state = Try {
+                    event: e.id,
+                    state: DeliveryState::Waiting,
+                    attempts: 0,
+                    trial: false,
+                    next_try: now,
+                    last_try: None,
+                    status: None,
+                    reason: None,
+                    finished_at: None,
+                };
+                if full {
+                    state.finish(DeliveryState::Dead, Some("backlog_full"), now);
+                } else {
+                    s.waiting += 1;
+                }
+                let delivery = Delivery {
+                    sub: *id,
+                    event: e.id,
+                    state,
+                    replay: false,
+                    claim: None,
+                    started: false,
+                    queued_at: now,
+                };
+                rows.deliveries.insert(Uuid::now_v7(), delivery);
+            }
+        }
+        rows.window = Some(window);
+        rows.rates.insert(e.app, rate);
+        Ok(Published::Accepted {
+            event: e.id,
+            subscribers: subs.len() as u32,
+            repeated: false,
+        })
+    }
+
+    async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)> {
+        let mut all = self.lock();
+        let now = crate::now();
+        let mut due = Vec::new();
+        for (tenant, rows) in all.iter_mut() {
+            let ran_out: Vec<(Uuid, bool)> = rows
+                .deliveries
+                .iter()
+                .filter(|(_, d)| d.claim.is_some_and(|(_, until)| until <= now))
+                .map(|(id, d)| (*id, d.started))
+                .collect();
+            for (id, started) in ran_out {
+                if started {
+                    rows.end(id, LEASE_RAN_OUT, now);
+                } else if let Some(d) = rows.deliveries.get_mut(&id) {
+                    d.claim = None;
+                    (d.state.state, d.state.trial) = (DeliveryState::Waiting, false);
+                }
+            }
+            if round.after.is_none_or(|a| *tenant > a) {
+                let free = round.tenant_leases.saturating_sub(rows.leased());
+                let mut subs: Vec<(OffsetDateTime, Uuid)> = rows
+                    .subs
+                    .keys()
+                    .filter_map(|s| Some((rows.deliveries[&rows.due(*s, now)?].state.next_try, *s)))
+                    .collect();
+                subs.sort_unstable();
+                due.extend(subs.iter().take(free as usize).map(|(_, s)| (*tenant, *s)));
+            }
+        }
+        let (due, next) = in_turns(due, round.limit as usize, None);
+        let mut out = Vec::new();
+        for (tenant, sub) in due {
+            let Some(rows) = all.get_mut(&tenant) else {
+                continue;
+            };
+            let Some(id) = rows.due(sub, now) else {
+                continue;
+            };
+            let (Some(s), Some(d)) = (rows.subs.get(&sub), rows.deliveries.get_mut(&id)) else {
+                continue;
+            };
+            let claim = Uuid::now_v7();
+            d.claim = Some((claim, now + round.lease));
+            (d.state.state, d.state.trial) = (DeliveryState::Leased, s.health.pauses > 0);
+            out.push(Claimed {
+                lease: Lease {
+                    tenant,
+                    subscription: sub,
+                    delivery: id,
+                    claim,
+                },
+                app: s.app,
+                binding: s.wanted.binding.clone(),
+                topic: s.wanted.topic.clone(),
+                target: s.wanted.source.target(),
+                attempts: d.state.attempts,
+                trial: d.state.trial,
+                replay: d.replay,
+            });
+        }
+        Ok((out, next))
+    }
+
+    async fn start(&self, lease: &Lease, extend: Duration) -> Result<Option<Item>> {
+        let mut all = self.lock();
+        let now = crate::now();
+        let Some(rows) = all.get_mut(&lease.tenant) else {
+            return Ok(None);
+        };
+        let active = rows
+            .subs
+            .get(&lease.subscription)
+            .is_some_and(|s| s.ended_at.is_none());
+        let Some(d) = rows.deliveries.get_mut(&lease.delivery) else {
+            return Ok(None);
+        };
+        let current = d
+            .claim
+            .is_some_and(|(c, until)| c == lease.claim && until > now);
+        if !active || !current || d.started {
+            return Ok(None);
+        }
+        d.started = true;
+        d.claim = Some((lease.claim, now + extend));
+        Ok(rows
+            .events
+            .get(&d.event)
+            .map(|e| Item::Event(e.row.clone())))
+    }
+
+    async fn done(&self, lease: &Lease, outcome: Outcome) -> Result<Option<Done>> {
+        let mut all = self.lock();
+        let now = crate::now();
+        let Some(rows) = all.get_mut(&lease.tenant) else {
+            return Ok(None);
+        };
+        let claim = rows.deliveries.get(&lease.delivery).and_then(|d| d.claim);
+        if claim.is_none_or(|(c, _)| c != lease.claim) {
+            return Ok(None);
+        }
+        let paused = rows.end(lease.delivery, outcome, now);
+        Ok(Some(Done {
+            state: rows.deliveries[&lease.delivery].state.state,
+            more: rows.due(lease.subscription, now).is_some(),
+            paused,
+        }))
+    }
+
+    async fn clean(&self, tenant: TenantId, limit: u32) -> Result<u32> {
+        let mut all = self.lock();
+        let now = crate::now();
+        let Some(rows) = all.get_mut(&tenant) else {
+            return Ok(0);
+        };
+        let mut n = 0;
+        for d in rows.deliveries.values_mut() {
+            let old = d.state.state == DeliveryState::Waiting && d.queued_at + EVENT_KEPT <= now;
+            if let Some(s) = rows.subs.get_mut(&d.sub).filter(|_| old && n < limit) {
+                let ended = s.ended_at.is_some();
+                let reason = if ended {
+                    "subscription_ended"
+                } else {
+                    "expired"
+                };
+                d.state.finish(DeliveryState::Dead, Some(reason), now);
+                s.waiting -= 1;
+                n += 1;
+            }
+        }
+        rows.deliveries.retain(|_, d| {
+            let ended = d.state.finished_at.is_some_and(|at| at + DEAD_KEPT <= now);
+            let gone = d.state.state == DeliveryState::Dropped
+                || (d.state.state == DeliveryState::Dead && ended);
+            let now_gone = gone && n < limit;
+            n += u32::from(now_gone);
+            !now_gone
+        });
+        for id in rows.settled() {
+            let e = &rows.events[&id];
+            let kept = if e.emptied { KEY_KEPT } else { EVENT_KEPT };
+            if n < limit && e.row.published_at + kept <= now {
+                n += 1 + rows.remove_deliveries_of(id);
+                rows.events.remove(&id);
+            }
+        }
+        let used: Vec<Uuid> = rows.deliveries.values().map(|d| d.sub).collect();
+        rows.subs.retain(|id, s| {
+            let old = s.ended_at.is_some_and(|at| at + EVENT_KEPT <= now);
+            let gone = old && n < limit && !used.contains(id);
+            n += u32::from(gone);
+            !gone
+        });
+        Ok(n)
+    }
+
+    async fn stored_tenants(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<TenantId>> {
+        Ok(self
+            .lock()
+            .iter()
+            .filter(|(t, _)| after.is_none_or(|a| **t > a))
+            .filter(|(_, rows)| !rows.subs.is_empty() || !rows.events.is_empty())
+            .map(|(t, _)| *t)
+            .take(limit as usize)
+            .collect())
+    }
+
+    async fn purge_app(&self, tenant: TenantId, app: NodeId, _limit: u32) -> Result<u32> {
+        let mut all = self.lock();
+        let Some(rows) = all.get_mut(&tenant) else {
+            return Ok(0);
+        };
+        let size = |r: &Rows| r.subs.len() + r.deliveries.len() + r.events.len() + r.rates.len();
+        let before = size(rows);
+        rows.subs
+            .retain(|_, s| s.app != app && s.wanted.source.target() != app);
+        let subs = &rows.subs;
+        rows.deliveries.retain(|_, d| subs.contains_key(&d.sub));
+        rows.events.retain(|_, e| e.row.app != app);
+        rows.rates.remove(&app);
+        Ok((before - size(rows)) as u32)
+    }
+
+    async fn erase_person(&self, tenant: TenantId, user: UserId, limit: u32) -> Result<u32> {
+        let mut all = self.lock();
+        let rows = all.entry(tenant).or_default();
+        rows.erased.insert(user, crate::now());
+        let mut n = 0;
+        for e in rows.events.values_mut() {
+            if n < limit && e.row.on_behalf_of == Some(user) {
+                e.row.on_behalf_of = None;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Nothing is pending: in memory the caller erases a person at once.
+    async fn erase_pending(&self, _budget: u32) -> Result<bool> {
+        let now = crate::now();
+        for rows in self.lock().values_mut() {
+            rows.erased.retain(|_, at| *at + ERASED_KEPT > now);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+type LookedAt = (
+    Vec<(DeliveryState, Option<String>)>,
+    Vec<(bool, Option<UserId>)>,
+);
+
+#[cfg(test)]
+impl MemoryEventStore {
+    /// The deliveries, the events (whether emptied, and for whom), the number of subscriptions and
+    /// the bytes stored.
+    pub(super) fn look<T>(&self, t: TenantId, f: impl Fn(LookedAt, usize, i64) -> T) -> T {
+        let mut all = self.lock();
+        let rows = all.entry(t).or_default();
+        for (id, s) in &rows.subs {
+            let open = |d: &&Delivery| d.sub == *id && d.state.finished_at.is_none();
+            let n = rows.deliveries.values().filter(open).count();
+            assert_eq!(s.waiting as usize, n, "a kept count is wrong");
+        }
+        let deliveries = rows.deliveries.values();
+        let deliveries = deliveries.map(|d| (d.state.state, d.state.reason.clone()));
+        let events = rows
+            .events
+            .values()
+            .map(|e| (e.emptied, e.row.on_behalf_of));
+        f(
+            (deliveries.collect(), events.collect()),
+            rows.subs.len(),
+            rows.stored(),
+        )
+    }
+
+    pub(super) fn leases(&self, tenant: TenantId) -> Vec<Lease> {
+        let mut all = self.lock();
+        let rows = all.entry(tenant).or_default();
+        let lease = |(id, d): (&Uuid, &Delivery)| {
+            Some(Lease {
+                tenant,
+                subscription: d.sub,
+                delivery: *id,
+                claim: d.claim?.0,
+            })
+        };
+        rows.deliveries.iter().filter_map(lease).collect()
+    }
+
+    /// Lets `by` go by for all rows.
+    pub(super) fn age(&self, by: Duration) {
+        for rows in self.lock().values_mut() {
+            for s in rows.subs.values_mut() {
+                s.active_since -= by;
+                for at in [&mut s.ended_at, &mut s.health.until].into_iter().flatten() {
+                    *at -= by;
+                }
+            }
+            for e in rows.events.values_mut() {
+                e.row.published_at -= by;
+            }
+            for d in rows.deliveries.values_mut() {
+                d.queued_at -= by;
+                d.state.next_try -= by;
+                let times = [&mut d.state.last_try, &mut d.state.finished_at];
+                for at in times.into_iter().flatten() {
+                    *at -= by;
+                }
+                if let Some((_, until)) = &mut d.claim {
+                    *until -= by;
+                }
+            }
+            for (at, _) in rows.window.iter_mut().chain(rows.rates.values_mut()) {
+                *at -= by;
+            }
+            for at in rows.erased.values_mut() {
+                *at -= by;
+            }
+        }
+    }
+}

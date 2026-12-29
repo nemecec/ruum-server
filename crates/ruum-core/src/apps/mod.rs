@@ -52,6 +52,7 @@ pub mod call_rates;
 pub mod check;
 pub mod deployments;
 pub mod domains;
+pub mod events;
 pub mod image_gc;
 pub mod image_heal;
 pub mod jobs;
@@ -405,6 +406,9 @@ pub struct AppParts {
     pub secrets: Arc<dyn secrets::SecretStore>,
     /// The store of custom domains (card W-5): Postgres with a pool, memory without.
     pub domains: Arc<dyn domains::DomainStore>,
+    /// The store of events between apps (card R-6b1): Postgres with a pool, memory without. Only the
+    /// purge of an app uses it yet.
+    pub events: Arc<dyn events::EventStore>,
 }
 
 /// The in-memory runtime driver, metered like the real ones (a static image runs no code and
@@ -433,6 +437,7 @@ impl AppParts {
             api_keys: Arc::new(apis::memory::MemoryApiKeyStore::new(journal.clone())),
             secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
             domains: Arc::new(domains::memory::MemoryDomainStore::new(journal.clone())),
+            events: Arc::new(events::memory::MemoryEventStore::default()),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
             usage: metering.sink.clone(),
             config: AppConfig::default(),
@@ -456,6 +461,7 @@ impl AppParts {
             app_roles: Some(Arc::new(crate::databases::app_roles::PgAppRoleStore::new(
                 pool.clone(),
             ))),
+            events: Arc::new(events::postgres::PgEventStore::new(pool.clone())),
             store: Arc::new(store::postgres::PgAppStore::new(pool)),
             usage: metering.sink.clone(),
             config: AppConfig::from_env(),
@@ -612,6 +618,11 @@ pub fn build(
         .deps
         .tenants
         .set_app_role_cleanup(Arc::new(service.role_member_cleanup()));
+    // A purge deletes the app's events, subscriptions and deliveries (card R-6b1).
+    service
+        .deps
+        .provider
+        .add_purge_hook(Arc::new(events::EventPurge(parts.events)));
     // A copy of an app counts against the plan's app count (card LIMITS-3, T-319).
     let admission: std::sync::Weak<AppService> = Arc::downgrade(&service);
     registry.set_copy_admission(NODE_TYPE, admission);

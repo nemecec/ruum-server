@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A). Section 14 says where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **and card R-6b1** (the store). Sections 14 and 15 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -793,3 +793,36 @@ searched for words, not read row by row. The numbers in section 5 are still gues
 | Audit (section 13, open 2) | R-6a2 settles it | One audit entry for an event that is published with a delegated token, none for other events and for deliveries (DESIGN 9.10). Provisional |
 | `redeliverAppEvents`, `replayAppEvents` on an `ended` subscription | not named | `409 conflict` in the contract. Provisional |
 | NATS in the texts | R-6a2 takes it out | The run of card OPS-10 had done most. Two comments in `deploy/staging/talos/patches/` still name it: they belong to a deploy card |
+
+## 15. As built: R-6b1 (the store; card EVTB1)
+
+Code: `crates/ruum-core/src/apps/events/` (its module docs hold the order of locks), migration `0101_app_events.sql`. Nothing publishes or
+delivers yet. The server calls only the clean-up, the erasure of people and the purge of an app.
+
+| Subject | This page | Built |
+|---|---|---|
+| Tables | four | Seven. `app_event_rates` holds the publish window of one app, so an app's window needs no lock of its own. `app_event_erasure_jobs` and `app_event_erased_people` are for the erasure |
+| Erasure of a person | `on_behalf_of` is removed | Triggers on `memberships` and `users` leave a job (as migration 0031 does for telemetry), and a pass every 5 s clears the ID in batches. For one hour after it, a late event of the person is stored without the ID. So a person who left and joined again within the hour is missing in new events. A server without Postgres has no triggers: R-6b3 must call `erase_person` there if it needs it |
+| Scopes of a subscription | not named | The row holds the scopes that the binding has, because the publish must compare them in its own transaction. **R-6b2 must** fill them, and write them again when the binding changes |
+| The rate | 600 and 1,200 a minute | Fixed windows of a minute: two windows that touch allow twice as many in a short time |
+| Room for new events | the oldest delivered events go | An event with a key that is younger than 24 h keeps its row (512 bytes) without content. So many events with keys can fill the storage with rows for up to 24 h |
+| Backlog of 10,000 | the event starts as a dead letter | It does, and as every dead letter it holds its event. The storage cap covers it |
+| The cap of the platform (2 GiB) | a cap | The sum over all tenants is read at most every 10 s, so it is not exact. The cap of a tenant is exact |
+| A lease that runs out | the delivery goes back | When it was started, it counts as a failure (`lease_ran_out`), so an event that always stops its server becomes a dead letter |
+| Journal retention and `last_seq` | R-6e | Not built. A subscription to a node has its place in the journal already |
+| The warning at 80 % | a warning | Not built: R-6b3 or R-6c, together with the publish |
+
+Measured on 2026-12-29 on the build server (shared with other builds, a test build without optimization, Postgres 17 in a container) with 1,000,000 deliveries
+and 50,000 events of 1 KiB in 10 tenants, half of them waiting (`postgres_measure_with_a_million_rows`, run by hand):
+
+| Call | p50 | p99 |
+|---|---|---|
+| publish to 20 subscribers, 1 publisher | 11 ms | 16 ms |
+| the same, 10 publishers of 10 tenants (340 a second) | 28 ms | 57 ms |
+| publish that must make room | 16 ms | 25 ms |
+| a round of claims with 40 deliveries | 148 ms | 218 ms |
+| start | 3 ms | 6 ms |
+| done | 5 ms | 9 ms |
+| a clean-up step of 1,000 rows | 90 ms | 200 ms |
+
+The purge of an app with 100,000 deliveries took 6.5 s in 110 steps.
