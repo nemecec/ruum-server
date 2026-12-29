@@ -385,7 +385,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     const d = await dialog('Publish request from Claude Code')
     await user.click(within(d).getByRole('button', { name: 'Approve' }))
     expect(await within(d).findByText('Ruum was updated while this page was open. Reload the page and review the request again.')).toBeInTheDocument()
-    expect(seen.find((r) => r.path.endsWith('/decision'))?.body).toEqual({ decision: 'approve', review_rules: 3 })
+    expect(seen.find((r) => r.path.endsWith('/decision'))?.body).toEqual({ decision: 'approve', review_rules: 4 })
   })
 
   it('does not ask to deny an old request that is decided already (N2)', async () => {

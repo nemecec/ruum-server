@@ -3460,6 +3460,33 @@ mod node22_pipeline {
         );
     }
 
+    /// Card EVT-A: `transports` is in the contract before card G-3f builds streams.
+    #[test]
+    fn streams_between_apps_are_refused_until_they_are_built() {
+        for runtime in ["static", "node22"] {
+            let refused = |transports: Value| {
+                let m = serde_json::json!({ "runtime": runtime, "start": "x", "apis": { "orders": {
+                    "visibility": "internal", "protocol": "http", "spec": "o.yaml",
+                    "scopes": ["orders.read"], "transports": transports } } });
+                match crate::apps::deployments::fail_closed(&m, true, true, true, true) {
+                    Ok(()) => None,
+                    Err(Error::Api(a)) => {
+                        assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
+                        Some(a.details.unwrap()["pointer"].as_str().unwrap().to_owned())
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+            };
+            assert_eq!(refused(serde_json::json!(["http"])), None);
+            for more in ["stream", "websocket"] {
+                assert_eq!(
+                    refused(serde_json::json!(["http", more])).as_deref(),
+                    Some("/apis/orders/transports")
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_spec_follows_the_manifest_and_the_plan() {
         let plan = AppPlanLimits::of(crate::tenants::Plan::Free);

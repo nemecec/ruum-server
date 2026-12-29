@@ -283,13 +283,39 @@ paths:
           pattern: '^[a-z][a-z0-9_.]{0,99}$'
     post:
       operationId: publishAppEvent
-      summary: Publish an event to the platform bus
+      summary: Publish an event to the apps that subscribe
       description: |
-        Design 9.10: the topic must be declared in an `events` API of the live manifest. The
-        platform adds `actor`, `on_behalf_of` (from a delegated token) and the trace context,
-        and delivers at least once to the apps bound to the topic, with retries, a dead-letter
-        queue and replay. The payload follows the classes of `telemetry-privacy.yaml` in the
-        platform's own logs of the event.
+        Design 9.10. **Not built yet: every call that passes the checks answers `501`**, and
+        nothing is kept.
+
+        The topic must be in `topics` of an `events` API of the live manifest. Only the live app
+        publishes; a preview gets `403`. Ruum adds the source, `actor`, `on_behalf_of` and the trace
+        context, and delivers the event at least once, in no promised order, to each app whose
+        subscription matches at this moment, with retries, a dead-letter queue and replay
+        (`event.schema.json`). An app that subscribes later does not get it.
+
+        With a delegated token (`exchangeAppUserToken`) the event carries `on_behalf_of`: it says who
+        caused the event and gives the receiver no right to act for that person.
+
+        Send an `Idempotency-Key`, so that you can repeat a call whose answer was lost: without it, a
+        repeat makes a second event. Ruum cannot join this call with a transaction in the app's own
+        database. To lose nothing, write the event to a table of the app in that transaction,
+        publish it from there, and use the ID of the row as the key.
+
+        The content is never in Ruum's logs, lists, errors or audit log.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            1 to 128 visible ASCII characters, kept for 24 hours for each app. The same key with
+            the same topic and content gives the first answer again; with another topic or content it is
+            `409`. A key is not kept when the event had no subscriber.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[!-~]{1,128}$'
       requestBody:
         required: true
         content:
@@ -299,11 +325,31 @@ paths:
               maxProperties: 200
       responses:
         '202':
-          description: Accepted.
+          description: |
+            Accepted and stored for each subscriber. With `subscribers: 0` nothing was stored, and
+            the event cannot be replayed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishedEvent'
+        '400':
+          description: The topic, the key or the body is not valid (a JSON object with at most 200 properties).
+        '401':
+          description: No valid workload token or delegated token.
         '403':
-          description: The topic is not declared by this app.
+          description: The topic is not declared by this app's live manifest, or the caller is a preview.
+        '409':
+          description: The `Idempotency-Key` was used for another event.
         '413':
           description: The event is larger than 256 KiB.
+        '429':
+          description: |
+            The app or the workspace is over its rate of events, or the workspace has no room for more
+            (`hint` is `event_storage_full`); see `Retry-After`. Nothing was stored.
+        '501':
+          description: Events are not available yet (`not_implemented`, `hint` is `event_delivery_not_ready`). Nothing was stored.
+        '503':
+          description: Ruum cannot answer now, and it is unknown whether the event was accepted. Try again with the same `Idempotency-Key`.
 components:
   securitySchemes:
     workloadToken:
@@ -317,6 +363,18 @@ components:
       bearerFormat: JWT
       description: The token of `exchangeAppUserToken` (`contracts/apps/delegated-token.schema.json`, `typ` `app_delegated`), for the bindings it names, for 5 minutes.
   schemas:
+    PublishedEvent:
+      type: object
+      required: [event_id, subscribers]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+          description: The `id` that every subscriber gets.
+        subscribers:
+          type: integer
+          minimum: 0
+          description: How many subscriptions get the event. It does not say which apps they are.
     AppSelf:
       type: object
       required: [app_id, deployment_id, environment, tenant_slug, bindings, roles]
@@ -412,7 +470,7 @@ components:
       properties:
         access_token:
           type: string
-          description: Short-lived EdDSA JWT (`typ` `app_binding`, `aud` `app:<target-app-id>`) for `Authorization: Bearer` against the called app's gateway host. Its claims are in `binding-token.schema.json`; apps never parse it.
+          description: 'Short-lived EdDSA JWT (`typ` `app_binding`, `aud` `app:<target-app-id>`) for `Authorization: Bearer` against the called app''s gateway host. Its claims are in `binding-token.schema.json`; apps never parse it.'
         expires_in:
           type: integer
           description: Lifetime in seconds (at most 60).

@@ -530,6 +530,26 @@ pub(crate) fn fail_closed(
     if non_empty("jobs") && !jobs_on {
         return Err(not_ready("scheduled jobs", "runtime_not_ready", "/jobs"));
     }
+    // Card EVT-A: the contract has `transports`, and card G-3f builds them. An app that asks for a
+    // stream must not go live with an API that answers whole.
+    for (name, api) in m
+        .get("apis")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let more = api
+            .get("transports")
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.iter().any(|t| t.as_str() != Some("http")));
+        if more {
+            return Err(not_ready(
+                "streams and WebSockets between apps",
+                "runtime_not_ready",
+                &format!("/apis/{name}/transports"),
+            ));
+        }
+    }
     // `migrations` run on a preview's branch (card W-2d) and on live at publish (card W-3a-m).
     if non_empty("secrets") {
         if !secrets_on {

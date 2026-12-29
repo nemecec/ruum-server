@@ -15,7 +15,7 @@ import type { AppApiTerms, AppApproval, Deployment } from './api'
  * updated. The same number as `REVIEW_RULES` in the core (`apps/approvals.rs`): raise it only together
  * with the lines that show the new parts, and never read it from an answer.
  */
-export const REVIEW_RULES = 3
+export const REVIEW_RULES = 4
 
 /**
  * Database branch -> the database it copies (`branch_of`), for the branches that a preview's

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/apps/user-token.schema.json",
   "title": "Ruum-User token claims",
-  "description": "The claims of the signed token that the app gateway sends to an app in the header `Ruum-User` (docs/DESIGN.md section 9.4; the design text calls it `Platform-User`). A JWT (EdDSA) signed with the platform's app-token keys (`<issuer>/.well-known/app-jwks.json`, a key set apart from the API keys). The app checks it with the Ruum SDK: signature, `iss` = `RUUM_ISSUER`, `aud` = `RUUM_AUDIENCE` (its own app ID, or for a preview the preview audience), `typ` = `app_user`, `env` = `RUUM_ENV`, `exp`. It holds only the facts this app may know. It is made for each request (or cached for at most 5 seconds), so a removed role stops working at once; the app should not keep its own copy of roles. The same format identifies calls from other apps (`actor: app`, design 9.10) and from partners (`actor: partner`). **Open for later steps** (contracts/apps/README.md): apps and the SDK ignore claims they do not know and accept new `sub` prefixes; they never reject a token for an extra claim. A later step may add values of `actor`: the SDK refuses a token with an `actor` it does not know unless the app allows it (`allowUnknownActors`). The runtime puts the public keys into the sandbox as the file `RUUM_APP_JWKS_FILE` (`runtime.openapi.yaml`). DRAFT for review (step 3 specify phase, docs/STEP3.md).",
+  "description": "The claims of the signed token that the app gateway sends to an app in the header `Ruum-User` (docs/DESIGN.md section 9.4; the design text calls it `Platform-User`). A JWT (EdDSA) signed with the platform's app-token keys (`<issuer>/.well-known/app-jwks.json`, a key set apart from the API keys). The app checks it with the Ruum SDK: signature, `iss` = `RUUM_ISSUER`, `aud` = `RUUM_AUDIENCE` (its own app ID, or for a preview the preview audience), `typ` = `app_user`, `env` = `RUUM_ENV`, `exp`. It holds only the facts this app may know. It is made for each request (or cached for at most 5 seconds), so a removed role stops working at once; the app should not keep its own copy of roles. The same format identifies calls from other apps (`actor: app`, design 9.10), from partners (`actor: partner`) and deliveries of events (`actor: event`; Ruum delivers none yet). **Open for later steps** (contracts/apps/README.md): apps and the SDK ignore claims they do not know and accept new `sub` prefixes; they never reject a token for an extra claim. A later step may add values of `actor`: the SDK refuses a token with an `actor` it does not know unless the app allows it (`allowUnknownActors`). The runtime puts the public keys into the sandbox as the file `RUUM_APP_JWKS_FILE` (`runtime.openapi.yaml`). DRAFT for review (step 3 specify phase, docs/STEP3.md).",
   "type": "object",
   "required": [
     "iss",
@@ -43,7 +43,7 @@
     "sub": {
       "type": "string",
       "pattern": "^[a-z][a-z_]{0,31}:[A-Za-z0-9_-]{1,64}$",
-      "description": "`pairwise:<id>`: a person or an agent, stable for this app and different for every other app, so two apps cannot join their user lists. `app:<id>`: a calling app of the same tenant. `partner:<key-id>`: a partner API key. `anonymous:<id>`: a visitor of a public app without sign-in; the ID is new for each request, so never keep anything under it. Later steps may add prefixes (federation: `remote:`); apps treat an unknown prefix as an opaque ID."
+      "description": "`pairwise:<id>`: a person or an agent, stable for this app and different for every other app, so two apps cannot join their user lists. `app:<id>`: a calling app of the same tenant. `partner:<key-id>`: a partner API key. `platform:ruum`: Ruum itself, for its own events (`actor: event`). `anonymous:<id>`: a visitor of a public app without sign-in; the ID is new for each request, so never keep anything under it. Later steps may add prefixes (federation: `remote:`); apps treat an unknown prefix as an opaque ID."
     },
     "tenant": {
       "type": "string",
@@ -84,19 +84,23 @@
     "actor": {
       "type": "string",
       "pattern": "^[a-z][a-z_]{0,31}$",
-      "description": "Who sends the request. Known values: `user`, `agent` (an agent acting for a user; its user's pairwise ID is `on_behalf_of`; in step 3 only on preview hosts), `app`, `partner`, `anonymous`. An open set: the SDK refuses an unknown value by default, and an app that allows it treats it like `anonymous` for its own decisions.",
+      "description": "Who sends the request. Known values: `user`, `agent` (an agent acting for a user; its user's pairwise ID is `on_behalf_of`; in step 3 only on preview hosts), `app`, `partner`, `anonymous`, `event` (Ruum delivers an event; `sub` is the app that published it, or `platform:ruum`; the claim `event` names it, and there is no `api`, no `scopes` and no role, so an event is never a call of an API). An open set: the SDK refuses an unknown value by default, and an app that allows it treats it like `anonymous` for its own decisions.",
       "examples": [
         "user",
         "agent",
         "app",
         "partner",
-        "anonymous"
+        "anonymous",
+        "event"
       ]
+    },
+    "event": {
+      "description": "Only for `actor: event`: the event that this request delivers, with the same values as the body (`event.schema.json`). The app compares `id` and `topic` with the body. Other actors do not get it from Ruum; its shape is in `then` below, so that the claims of the other actors stay open."
     },
     "on_behalf_of": {
       "type": "string",
       "pattern": "^pairwise:[A-Za-z0-9_-]{1,64}$",
-      "description": "The user that an agent or a calling app acts for (a delegation chain, design 9.10)."
+      "description": "The user that an agent or a calling app acts for (a delegation chain, design 9.10). For `actor: event`: the person who caused the event. It is information only and gives no right to act for that person."
     },
     "chain": {
       "type": "array",
@@ -130,7 +134,83 @@
       "type": "string"
     }
   },
+  "if": {
+    "required": [
+      "actor"
+    ],
+    "properties": {
+      "actor": {
+        "const": "event"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "event"
+    ],
+    "properties": {
+      "sub": {
+        "pattern": "^(app:[0-9a-f-]{36}|platform:ruum)$"
+      },
+      "env": {
+        "const": "live"
+      },
+      "roles": {
+        "maxItems": 0
+      },
+      "node_roles": {
+        "maxProperties": 0
+      },
+      "api": false,
+      "scopes": false,
+      "chain": false,
+      "event": {
+        "type": "object",
+        "required": [
+          "id",
+          "topic",
+          "binding"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "topic": {
+            "type": "string",
+            "maxLength": 100,
+            "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$"
+          },
+          "binding": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          }
+        }
+      }
+    }
+  },
   "examples": [
+    {
+      "iss": "https://ruum.space",
+      "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+      "typ": "app_user",
+      "env": "live",
+      "sub": "app:0190b6c4-a00e-7cc1-9a4b-1f2e3d4c5b7e",
+      "tenant": "acme",
+      "roles": [],
+      "node_roles": {},
+      "actor": "event",
+      "event": {
+        "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+        "topic": "orders.created",
+        "binding": "shop"
+      },
+      "on_behalf_of": "pairwise:6f2c9a81d4",
+      "iat": 1762379940,
+      "exp": 1762380000,
+      "jti": "01J9ZK3Q7X"
+    },
     {
       "iss": "https://ruum.space",
       "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
