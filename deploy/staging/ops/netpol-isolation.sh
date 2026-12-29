@@ -18,15 +18,13 @@
 # app's launch data only when its network policies hold, and says so in the first line of the pod's
 # log with the time that it took (crates/ruum-runtime/supervisor/src/policies.rs). Tested with a pod
 # that is only the live release's supervisor: an app could print the line itself.
-# Uses probe, check, pod_probe, inside, sandbox_spec, run_probe_pod, pod_no_room, IMG, fail, unrun,
-# ROOM_WAIT, ROOM_PAUSE and NODE22_BASE of netpol-probe.sh.
-# Makes short pods: sandbox-peer (ends itself after 15 minutes when its delete is lost, and is
-# deleted and confirmed gone before sandbox-wait-* starts; card OPS-13),
+# Uses probe, check, pod_probe, inside, sandbox_spec, run_probe_pod, make_pod, drop_pod, pod_no_room,
+# room_again, IMG, fail, unrun, ROOM_WAIT and NODE22_BASE of netpol-probe.sh.
+# Makes short pods: sandbox-peer (ends itself when its delete is lost),
 # sandbox-probe-iso-<node> and sandbox-wait-<node> (2 minutes) in ruum-apps and build-probe in ruum-builds.
 
 # iso_cmd <targets...>: a shell line like probe_cmd's that tries all targets at once (a refused
-# path takes the whole 3 s of nc's timeout) and prints the answers together at the end: kubectl run
-# -i shows only what a pod prints after it attached. It tries them at the container's first moment
+# path takes the whole 3 s of nc's timeout) and prints the answers together at the end. It tries them at the container's first moment
 # (an answer "<target> open-at-start") and again after that: see the build probe below.
 iso_cmd() {
   local s="" first="" t
@@ -49,15 +47,13 @@ iso_sandbox() {
   local name="$1" node="$2" spec
   shift 2
   spec="$(sandbox_spec "$(iso_cmd "$@")" | jq -c --arg n "$node" '.spec.nodeName = $n')"
-  run_probe_pod ruum-apps "$name" sandbox-probe "$node" \
-    kubectl -n ruum-apps run "$name" --image="$IMG" --restart=Never --overrides="$spec"
+  run_probe_pod ruum-apps "$name" sandbox-probe "$node" --image="$IMG" --overrides="$spec"
 }
 
 # iso_build_spec <targets...>: the pod overrides of a build probe: the shape that the admission
 # rules of ruum-builds want (k8s/manifests/builds-admission.yaml): the node22 base image, whose
 # Node.js runs the probe.
-# The program prints every answer together at the end: kubectl run -i shows only what a pod prints
-# after it attached. It tries the targets twice: at its first moment (an answer "<target> open-at-start",
+# The program prints every answer together at the end. It tries the targets twice: at its first moment (an answer "<target> open-at-start",
 # only a WARNING below) and after 2 s, the answer that counts. Found on staging 2026-12-22 (card
 # SBX-2): the policy agent lets a new pod's connections of its first 100 ms or so pass.
 # shellcheck disable=SC2016
@@ -97,58 +93,40 @@ iso_build_spec() {
 iso_build() {
   local name="$1"
   shift
-  run_probe_pod ruum-builds "$name" build-probe - \
-    kubectl -n ruum-builds run "$name" --image="$NODE22_BASE" --restart=Never --overrides="$(iso_build_spec "$@")"
+  run_probe_pod ruum-builds "$name" build-probe - --image="$NODE22_BASE" --overrides="$(iso_build_spec "$@")"
 }
 
-# iso_peer <node>: a sandbox on that node that listens on 8080, and prints its address.
-# Exit 0 on ready (prints podIP); 3 when the node had no room to the end (reason in $KREAD_ERR);
-# 1 on another error (detail in $KREAD_ERR).
+# iso_peer <node>: a sandbox on that node that listens on 8080, and prints its address. Exit 3 when
+# the node had no room to the end, 1 on another error; the reason is in $KREAD_ERR. It outlives the
+# probes that find it closed, also when they wait for room: a dead peer would look closed.
 iso_peer() {
-  local node="$1" spec began now waited=0 why="" pod_json i state room_wait="${ROOM_WAIT:-240}" room_pause="${ROOM_PAUSE:-15}"
+  local node="$1" spec json why err state i
   spec="$(sandbox_spec 'while :; do nc -l -p 8080 </dev/null >/dev/null 2>&1; done' |
-    jq -c --arg n "$node" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = 900 | .spec.terminationGracePeriodSeconds = 0')"
-  began="$(date +%s)"
+    jq -c --arg n "$node" --argjson d "$((900 + ROOM_WAIT))" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = $d | .spec.terminationGracePeriodSeconds = 0')"
   while :; do
     pod_gone ruum-apps sandbox-peer || return 1
-    if ! kubectl -n ruum-apps run sandbox-peer --image="$IMG" --restart=Never --overrides="$spec" >/dev/null 2>"$KREAD_ERR" </dev/null; then
-      pod_gone ruum-apps sandbox-peer >/dev/null 2>&1 || true
-      return 1
-    fi
-    why=""
+    make_pod ruum-apps sandbox-peer --image="$IMG" --overrides="$spec" || { drop_pod ruum-apps sandbox-peer; return 1; }
+    why="" err=""
     for ((i = 1; i <= 45; i++)); do
-      if pod_json="$(kubectl -n ruum-apps get pod sandbox-peer -o json 2>"$KREAD_ERR")" && [[ -n "${pod_json//[[:space:]]/}" ]]; then
-        why="$(pod_no_room "$pod_json")"
+      if json="$(kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o json)"; then
+        why="$(pod_no_room "$json")"
         [[ -z "$why" ]] || break
-        state="$(jq -r '"\(.status.phase // "") \([.status.conditions[]? | select(.type == "Ready") | .status] | first // "")"' <<<"$pod_json" 2>/dev/null)"
+        state="$(jq -r '"\(.status.phase // "") \([.status.conditions[]? | select(.type == "Ready") | .status] | first // "")"' <<<"$json" 2>/dev/null)"
+        err="the pod is not ready (phase ${state%% *})"
         case "$state" in
-          *" True"*)
-            kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o jsonpath='{.status.podIP}'
-            return
-            ;;
-          Succeeded* | Failed*)
-            printf 'pod ruum-apps/sandbox-peer ended (%s)\n' "${state%% *}" >"$KREAD_ERR"
-            pod_gone ruum-apps sandbox-peer >/dev/null 2>&1 || true
-            return 1
-            ;;
+          *" True") kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o jsonpath='{.status.podIP}'; return ;;
+          Succeeded* | Failed*) break ;;
         esac
+      else
+        err="$(kread_err)"
       fi
-      ((i < 45)) && sleep "${KUBE_POLL:-2}"
+      ((i < 45)) && sleep "$KUBE_POLL"
     done
-    if [[ -n "$why" ]]; then
-      pod_gone ruum-apps sandbox-peer >/dev/null 2>&1 || true
-      now="$(date +%s)"
-      if ((now - began < room_wait && waited < room_wait)); then
-        echo "WAIT ruum-apps/sandbox-peer: waiting for room on $node ($why); trying again in ${room_pause}s (at most ${room_wait}s in all)" >&4
-        sleep "$room_pause"
-        waited=$((waited + room_pause))
-        continue
-      fi
-      printf '%s\n' "$why" >"$KREAD_ERR"
-      return 3
-    fi
-    pod_gone ruum-apps sandbox-peer >/dev/null 2>&1 || true
-    return 1
+    drop_pod ruum-apps sandbox-peer
+    [[ -n "$why" ]] || { printf '%s\n' "$err" >"$KREAD_ERR"; return 1; }
+    room_again ruum-apps/sandbox-peer "$node" "$why" && continue
+    printf '%s\n' "$why" >"$KREAD_ERR"
+    return 3
   done
 }
 
@@ -158,65 +136,53 @@ iso_ip() { kread --nonempty kubectl -n "$1" get service "$2" -o jsonpath='{.spec
 # iso_wait <node> <image> <listener ip:port>: a sandbox on that node that is only the live release's
 # supervisor, started as in a real sandbox, but with an identity file that does not exist: after its
 # wait it never sends a request. No code of an app is in the pod, so nobody else writes its log.
-# Keeps the real sandbox shape (requests, runtimeClassName, policies); when the node has no room
-# (OutOfcpu, OutOfmemory, Unschedulable), deletes the pod and tries again after a wait (card OPS-13).
+# It asks for the room of a real sandbox, more than the other probes: without room it is made again
+# (room_again), never made smaller (card OPS-13).
 iso_wait() {
-  local node="$1" name="sandbox-wait-$1" spec line="" i began now waited=0 why="" pod_json phase err=""
-  local room_wait="${ROOM_WAIT:-240}" room_pause="${ROOM_PAUSE:-15}"
+  local node="$1" name="sandbox-wait-$1" spec line why err json phase i
   spec="$(sandbox_spec true | jq -c --arg n "$node" --arg i "$2" --arg u "http://$3" '.spec.nodeName = $n
     | .spec.activeDeadlineSeconds = 120 | .spec.terminationGracePeriodSeconds = 0
     | .spec.containers[0] += {image: $i, command: ["/ruum-supervisor", "run", "--launch-url", $u, "--identity-file", "/ruum/id/none", "--token-file", "/ruum/none"],
         resources: {requests: {cpu: "250m", memory: "32Mi"}, limits: {cpu: "250m", memory: "32Mi"}}}')"
-  began="$(date +%s)"
   while :; do
     if ! pod_gone ruum-apps "$name"; then
       echo "FAIL the wait of a sandbox@$node: a leftover pod ruum-apps/$name could not be removed: $(kread_err)"; unrun=1
       return
     fi
-    if ! kubectl -n ruum-apps run "$name" --image="$2" --restart=Never --overrides="$spec" >/dev/null 2>"$KREAD_ERR" </dev/null; then
+    if ! make_pod ruum-apps "$name" --image="$2" --overrides="$spec"; then
       echo "FAIL the wait of a sandbox@$node: its pod was not made: $(kread_err)"; unrun=1
-      # The API server can have made it although the answer was lost.
-      pod_gone ruum-apps "$name" || true
+      drop_pod ruum-apps "$name"
       return
     fi
-    line="" why=""
-    # The start of the pod (an image to pull) and at most 10 s of the wait.
+    line="" why="" phase=""
+    # The start of the pod (an image to pull) and at most 10 s of the wait. The log is read after
+    # the pod's end too, once.
     for ((i = 0; i < 30; i++)); do
       line="$(kubectl -n ruum-apps logs "$name" -c sandbox-probe 2>"$KREAD_ERR" | head -n 1)"
-      [[ -z "$line" ]] || break
-      if pod_json="$(kubectl -n ruum-apps get pod "$name" -o json 2>/dev/null)" && [[ -n "${pod_json//[[:space:]]/}" ]]; then
-        why="$(pod_no_room "$pod_json")"
+      [[ -z "$line" && "$phase" != Succeeded && "$phase" != Failed ]] || break
+      if json="$(kubectl -n ruum-apps get pod "$name" -o json 2>/dev/null)"; then
+        why="$(pod_no_room "$json")"
         [[ -z "$why" ]] || break
-        phase="$(jq -r '.status.phase // ""' <<<"$pod_json" 2>/dev/null)"
-        if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then
-          # One last log read in case the pod ended right after the check above.
-          line="$(kubectl -n ruum-apps logs "$name" -c sandbox-probe 2>"$KREAD_ERR" | head -n 1)"
-          break
-        fi
+        phase="$(jq -r '.status.phase // ""' <<<"$json" 2>/dev/null)"
       fi
-      sleep "${KUBE_POLL:-2}"
+      sleep "$KUBE_POLL"
     done
-    err="$(kread_err)"
-    pod_gone ruum-apps "$name" || echo "WARNING ruum-apps/$name: could not confirm the finished probe pod is gone: $(kread_err)" >&4
-    if [[ -n "$why" ]]; then
-      now="$(date +%s)"
-      if ((now - began < room_wait && waited < room_wait)); then
-        echo "WAIT ruum-apps/$name: waiting for room on $node ($why); trying again in ${room_pause}s (at most ${room_wait}s in all)" >&4
-        sleep "$room_pause"
-        waited=$((waited + room_pause))
-        continue
-      fi
-      echo "FAIL the wait of a sandbox@$node: not checked: no room on $node ($why)"; unrun=1
-      return
-    fi
-    break
+    err=""
+    [[ ! -s "$KREAD_ERR" ]] || err="$(kread_err)"
+    drop_pod ruum-apps "$name"
+    [[ -n "$why" ]] || break
+    room_again "ruum-apps/$name" "$node" "$why" && continue
+    echo "FAIL the wait of a sandbox@$node: not checked: no room on $node ($why)"; unrun=1
+    return
   done
   if [[ "$line" =~ ^ruum-supervisor:\ the\ network\ policies\ hold\ after\ [0-9]+\ ms ]]; then
     echo "PASS the wait of a sandbox@$node: ${line#ruum-supervisor: }"
   elif [[ -n "$line" ]]; then
     echo "FAIL the wait of a sandbox@$node: $line"; fail=1
+  elif [[ -n "$err" ]]; then
+    echo "FAIL the wait of a sandbox@$node: not checked: the log of its pod could not be read (the pod did not start, or a cluster read failed): $err"; unrun=1
   else
-    echo "FAIL the wait of a sandbox@$node: the supervisor of the live release says nothing about the network policies (a release from before card SBX-3, or a pod that did not start): $err"; fail=1
+    echo "FAIL the wait of a sandbox@$node: the supervisor of the live release says nothing about the network policies (a release from before card SBX-3)"; fail=1
   fi
 }
 
@@ -328,7 +294,7 @@ isolation() {
   done
 
   # A build pod, while the release runs the builder (it mirrors the base image). Runs before
-  # iso_waits while sandbox-peer is still up so the build pod checks the path to it too.
+  # iso_waits, so that no other probe pod holds room then (card OPS-13).
   if ! dep="$(kread --nonempty kubectl -n ruum get deployment ruum-server -o json)" ||
     ! builder="$(jq -er '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // ""' <<<"$dep" 2>&1)"; then
     echo "FAIL the isolation of builds: cannot read the live release (deployment ruum/ruum-server): $(kread_err)"; unrun=1
@@ -351,9 +317,8 @@ isolation() {
     [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; a build runs no code until they are closed; not in this probe's result)"
   fi
 
-  # Remove sandbox-peer and wait until it is gone before iso_waits starts (card OPS-13): every
-  # earlier probe pod on the nodes is gone before sandbox-wait-* asks for its node's CPU.
-  pod_gone ruum-apps sandbox-peer || echo "WARNING ruum-apps/sandbox-peer: could not confirm the peer sandbox is gone before the wait check: $(kread_err)" >&4
+  # No earlier probe pod may hold the room that sandbox-wait-* asks for (card OPS-13).
+  drop_pod ruum-apps sandbox-peer
   iso_waits "${nodes[0]}" "${nodes[1]}"
 }
 isolation

@@ -18,7 +18,9 @@ ok() { printf 'ok   %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; failed=1; }
 
 mkdir -p "$TMP/bin"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+# The clock moves only when somebody sleeps: the waiting for room ends by the clock.
+printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n' >"$TMP/bin/sleep"
+printf '#!/usr/bin/env bash\necho $((1000 + $(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0)))\n' >"$TMP/bin/date"
 cat >"$TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 # Fake kubectl for tests/netpol-probe.sh. State in $FAKE_STATE.
@@ -50,7 +52,7 @@ answer() {
 }
 is_no_room() {
   local pod="$1" runs
-  [[ "$pod" == "${FAKE_NO_ROOM_POD:-}" ]] || return 1
+  [[ "$pod" == ${FAKE_NO_ROOM_POD:-} ]] || return 1 # a pattern
   runs="$(cat "$S/runs-$pod" 2>/dev/null || echo 1)"
   [[ "${FAKE_NO_ROOM_N:-0}" == 0 || "$runs" -le "${FAKE_NO_ROOM_N:-0}" ]]
 }
@@ -76,11 +78,15 @@ case "$1 $2" in
   "get pod")
     # pod_gone's read-back of a fixed-name probe pod (card OPS-8): FAKE_LEFTOVER stays.
     if [[ "$*" == *"--ignore-not-found -o name"* ]]; then
-      [[ "$3" == "${FAKE_LEFTOVER:-}" ]] && echo "pod/$3"
+      # FAKE_STAYS cannot be removed once it was made.
+      [[ "$3" == "${FAKE_LEFTOVER:-}" || ("$3" == "${FAKE_STAYS:-}" && -e "$S/pod-cmd-$3") ]] && echo "pod/$3"
       exit 0
     fi
     if [[ "$*" == *"-o json"* && "$*" != *"-o jsonpath"* ]]; then
-      if is_no_room "$3"; then no_room_json; else echo '{"status":{"phase":"Succeeded"}}'; fi
+      if is_no_room "$3"; then no_room_json
+      elif [[ "$3" == "${FAKE_RUNNING:-}" ]]; then echo '{"status":{"phase":"Running"}}'
+      elif [[ "$3" == "${FAKE_EVICTED:-}" ]]; then echo '{"status":{"phase":"Failed","reason":"Evicted","message":"low on memory"}}'
+      else echo '{"status":{"phase":"Succeeded"}}'; fi
       exit 0
     fi
     echo -n Completed ;;
@@ -230,6 +236,18 @@ code 1 "a wrong answer next to a check that could not run exits 1"
 has "FAIL ruum-server -> zitadel.auth.svc.cluster.local:8080: got 'open' (try 1), want closed" "keeps the wrong answer FAIL line"
 has "FAIL unknown-pod -> pg-rw.data.svc.cluster.local:5432: not checked: no room on any node" "keeps the no-room FAIL line"
 has "netpol probe: FAILED (a path got a wrong answer, and a check could not run)" "the last line names both"
+
+echo "== netpol-probe.sh: probe pods that do not end well (card OPS-13)"
+probe running FAKE_RUNNING=probe -- 'unknown mailpit.ops.svc.cluster.local:8025'
+code 1 "what a pod answered before it hung still counts"
+has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1), want closed" "its wrong answer is a FAIL line"
+probe evicted FAKE_EVICTED=probe FAKE_SILENT_WHO=unknown
+code 2 "a pod that the node ended without an answer is an infrastructure error"
+has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 3 tries (not a policy result): the probe pod netpol-probe/probe did not run to its end (phase Failed, Evicted: low on memory)" "and the line names the reason"
+probe stays FAKE_STAYS=probe KUBE_READ_TRIES=2
+code 0 "a finished pod that cannot be removed does not change the result"
+has "WARNING the probe pod netpol-probe/probe could not be removed: the pod netpol-probe/probe is still there after its delete" "and is a warning that names it"
+[[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: every path passes" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
 
 echo "== netpol-probe.sh: settings"
 probe badtries NETPOL_PROBE_TRIES=0

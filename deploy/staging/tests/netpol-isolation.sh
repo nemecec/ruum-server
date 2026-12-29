@@ -16,7 +16,9 @@ ok() { printf 'ok   %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; failed=1; }
 
 mkdir -p "$TMP/bin"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+# The clock moves only when somebody sleeps: the waiting for room ends by the clock.
+printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n' >"$TMP/bin/sleep"
+printf '#!/usr/bin/env bash\necho $((1000 + $(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0)))\n' >"$TMP/bin/date"
 # nc -z -w 3 HOST PORT and node -e JS TARGETS...: open when "$WHO TARGET" is in the list.
 cat >"$TMP/bin/nc" <<'EOF2'
 #!/usr/bin/env bash
@@ -31,13 +33,14 @@ all="$*"
 answer() { WHO="$1" OPEN="$S/open" bash -c "$2"; }
 is_no_room() {
   local pod="$1" runs
-  [[ "$pod" == "${FAKE_NO_ROOM_POD:-}" ]] || return 1
+  [[ "$pod" == ${FAKE_NO_ROOM_POD:-} ]] || return 1 # a pattern
   runs="$(cat "$S/runs-$pod" 2>/dev/null || echo 1)"
   [[ "${FAKE_NO_ROOM_N:-0}" == 0 || "$runs" -le "${FAKE_NO_ROOM_N:-0}" ]]
 }
 no_room_json() {
   local reason="${FAKE_NO_ROOM_REASON:-OutOfcpu}"
-  local msg="${FAKE_NO_ROOM_MSG:-Node didn't have enough resource: cpu, requested: 300, used: 1750, capacity: 1950}"
+  local msg="Node didn't have enough resource: cpu, requested: 300, used: 1750, capacity: 1950"
+  msg="${FAKE_NO_ROOM_MSG:-$msg}"
   if [[ "$reason" == Unschedulable ]]; then
     jq -nc --arg m "$msg" '{status:{phase:"Pending",conditions:[{type:"PodScheduled",status:"False",reason:"Unschedulable",message:$m}]}}'
   else
@@ -68,11 +71,14 @@ case "$1 $2" in
       *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
     esac ;;
   "get pod") case "$all" in
-      *"--ignore-not-found -o name"*) ;; # pod_gone: gone
+      # pod_gone: gone, but FAKE_STAYS once it was made.
+      *"--ignore-not-found -o name"*) [[ "$3" != "${FAKE_STAYS:-}" || ! -e "$S/pod-$3" ]] || echo "pod/$3" ;;
       *podIP*) echo -n 10.244.1.9 ;;
       *"-o json")
         if is_no_room "$3"; then
           no_room_json
+        elif [[ "$3" == sandbox-peer && -n "${FAKE_PEER_PENDING:-}" ]]; then
+          echo '{"status":{"phase":"Pending"}}'
         elif [[ "$3" == sandbox-peer ]]; then
           echo '{"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}'
         else
@@ -103,6 +109,7 @@ case "$1 $2" in
       echo "Error from server (BadRequest): container \"sandbox-probe\" in pod \"$2\" is waiting to start" >&2
       exit 1
     fi
+    [[ -z "${FAKE_LOG_LOST:-}" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }
     printf '%s\n' "${FAKE_WAIT-ruum-supervisor: the network policies hold after 412 ms (before: the refused path x answered)}" ;;
   logs\ build-probe*)
     for t in $(jq -r '.spec.containers[0].command[3:][]' "$S/pod-build-probe"); do
@@ -293,6 +300,30 @@ has "WAIT ruum-builds/build-probe: waiting for room on any node (Unschedulable: 
 has "FAIL build-pod -> 10.96.1.1:3128: not checked: no room on any node (Unschedulable: 0/3 nodes are available: 3 Insufficient memory.)" "build-probe fails with 'not checked: no room on any node'"
 hasnt "PASS build-pod" "no PASS line for unchecked build-pod"
 has "fail=0 unrun=1 infra=0" "build-probe no room to the end is unrun=1"
+
+section peer_pending FAKE_PEER_PENDING=1
+has "FAIL the isolation of sandboxes: the other sandbox (ruum-apps/sandbox-peer) did not start: the pod is not ready (phase Pending)" "a peer that never gets ready fails with the reason"
+has "fail=0 unrun=1 infra=0" "and is unrun=1"
+
+section loglost FAKE_LOG_LOST=1
+has "FAIL the wait of a sandbox@n1: not checked: the log of its pod could not be read (the pod did not start, or a cluster read failed): Unable to connect to the server: EOF" "a log that cannot be read is not a wrong answer"
+has "fail=0 unrun=1 infra=0" "and is unrun=1"
+
+# One waiting for the whole run, not one for each pod.
+section noroom_all "FAKE_NO_ROOM_POD=*"
+[[ "$(grep -c '^WAIT ' <<<"$OUT")" == 2 ]] && ok "netpol-isolation: all pods without room share one waiting of 30 s" || bad "netpol-isolation: $(grep -c '^WAIT ' <<<"$OUT") WAIT lines when no pod finds room, want 2"
+[[ "$(grep '^PASS' <<<"$OUT" | grep -vc 'the policy agent of')" == 0 ]] && ok "netpol-isolation: and no path passes" || bad "netpol-isolation: a path passes without a pod"
+has "fail=0 unrun=1 infra=0" "and the section is unrun=1"
+
+# The peer outlives the waiting: a dead one would look closed.
+section deadline NETPOL_PROBE_ROOM_WAIT=1020
+[[ "$(jq -r .spec.activeDeadlineSeconds "$S/pod-sandbox-peer")" == 1920 ]] && ok "netpol-isolation: the other sandbox lives as long as the probes can wait for room" || bad "netpol-isolation: the other sandbox can end before the probes that find it closed"
+
+section stays FAKE_STAYS=sandbox-probe-iso-n1 KUBE_READ_TRIES=2
+has "WARNING the probe pod ruum-apps/sandbox-probe-iso-n1 could not be removed: " "a finished pod that stays is a warning"
+has "WARNING the probe pod ruum-apps/sandbox-probe-iso-n1 is still there: " "the end of the run tries again and names it"
+has "fail=0 unrun=0 infra=0" "and does not change the result"
+jq -e '.spec.activeDeadlineSeconds == 300' "$S/pod-sandbox-probe-iso-n1" >/dev/null && ok "netpol-isolation: and such a pod ends itself" || bad "netpol-isolation: a probe pod has no deadline"
 
 section nodriver FAKE_SUPERVISOR=
 has "SKIP the wait of the sandboxes: the live release does not run the Kubernetes driver" "a release without the driver skips the wait"
