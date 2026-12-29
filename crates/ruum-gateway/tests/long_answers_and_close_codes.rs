@@ -384,7 +384,15 @@ async fn a_cut_download_never_looks_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_right_ends_an_answer_that_nobody_reads() {
     let (w, a, user, host, cookie) = soon().await;
-    let (mut s, _) = open_stream(w.gateway, &host, "/flood", Some(&cookie), "fff").await;
+    let mut s = TcpStream::connect(w.gateway).await.unwrap();
+    // The second request is of somebody else: the edge shares its connections. It waits until the
+    // first answer has ended, so it changes nothing.
+    let requests = format!(
+        "GET /flood HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n\
+         GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"
+    );
+    s.write_all(requests.as_bytes()).await.unwrap();
+    until("open requests", 1, || w.gw.sandboxes.open_requests()).await;
     // Its buffers are full by then, and a reader that only waits keeps its place.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(w.gw.sandboxes.open_requests(), 1);
