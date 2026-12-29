@@ -58,6 +58,28 @@ pub(crate) async fn record_about(
     Ok(())
 }
 
+/// The most sign-ins to apps that the end of one platform session names.
+pub(crate) const MAX_SIGN_OUT_ROWS: i64 = 10_000;
+
+/// Names every live sign-in to an app that ends with the platform session `platform`. One statement
+/// with a limit: the caller holds the lock of the session, and a sign-out must not fail because a
+/// person signed in to apps very often. What is over the limit ends with the time limits of the
+/// gateways.
+pub(crate) async fn record_sign_out(conn: &mut PgConnection, platform: Uuid) -> Result<()> {
+    sqlx::query(
+        "insert into gateway_invalidations (tenant_id, kind, app_id, target_id) \
+         select tenant_id, $2, app_node_id, id from app_sessions \
+         where platform_session_id = $1 and ended_at is null and expires_at > now() \
+         limit $3 on conflict do nothing",
+    )
+    .bind(platform)
+    .bind(InvalidationKind::AppSessionEnded.as_i16())
+    .bind(MAX_SIGN_OUT_ROWS)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The custom domains of a workspace whose apps may be back from the trash. A gateway keeps "no such
 /// domain" and "nobody can activate it" by the host only, so no other row reaches these. An app has
 /// at most [`crate::apps::domains::MAX_DOMAINS_PER_APP`], and only the restore of a folder or of an

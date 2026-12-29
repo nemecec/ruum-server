@@ -1212,10 +1212,56 @@ mod conformance {
         assert!(redeem.await.unwrap().unwrap().is_none());
     }
 
+    /// A sign-out works however often the person signed in to apps: it names a limited number of
+    /// sign-ins for the gateways, and all of them have ended.
+    async fn a_sign_out_with_very_many_sign_ins(a: Area) {
+        use crate::gateway_invalidations::postgres::MAX_SIGN_OUT_ROWS;
+        let Some(pool) = a.pool.clone() else { return };
+        let (u, t, ps) = person(&a, "many").await;
+        let b = AppBinding::live(t, NodeId::new());
+        let c = code(&a, b, u, ps).await;
+        let got = a.identity.redeem_app_code(&b, &c, "the-state").await;
+        let (_, secret) = got.unwrap().unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into app_sessions (tenant_id, id, secret_hash, user_id, platform_session_id, \
+             app_node_id, environment, expires_at) \
+             select s.tenant_id, gen_random_uuid(), sha256(convert_to(i::text, 'UTF8')), s.user_id, \
+             s.platform_session_id, s.app_node_id, s.environment, s.expires_at \
+             from app_sessions s, generate_series(1, $2) i where s.platform_session_id = $1",
+        )
+        .bind(ps)
+        .bind(MAX_SIGN_OUT_ROWS as i32 + 5)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        a.identity.end_session(u, ps).await.unwrap();
+        assert!(a.identity.app_session(t, &secret).await.unwrap().is_none());
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let named: i64 =
+            sqlx::query_scalar("select count(*) from gateway_invalidations where tenant_id = $1")
+                .bind(t)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(named, MAX_SIGN_OUT_ROWS);
+    }
+
     crate::conformance!(
         codes_are_bound_and_used_once,
         app_sessions_end_with_the_platform_session,
         a_code_waits_for_a_sign_out,
+        a_sign_out_with_very_many_sign_ins,
         an_expired_code_is_refused,
     );
 }

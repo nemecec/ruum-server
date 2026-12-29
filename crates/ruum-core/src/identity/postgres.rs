@@ -804,22 +804,7 @@ impl IdentityStore for PgIdentityStore {
         .await?
         .rows_affected();
         if n > 0 {
-            let ended: Vec<(TenantId, NodeId, Uuid)> = sqlx::query_as(
-                "select tenant_id, app_node_id, id from app_sessions \
-                 where platform_session_id = $1 and ended_at is null and expires_at > now()",
-            )
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
-            for (tenant, app, session) in ended {
-                crate::gateway_invalidations::postgres::record_in(
-                    &mut tx,
-                    &crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                        tenant, app, session,
-                    ),
-                )
-                .await?;
-            }
+            crate::gateway_invalidations::postgres::record_sign_out(&mut tx, id).await?;
         }
         tx.commit().await?;
         if n == 0 {
