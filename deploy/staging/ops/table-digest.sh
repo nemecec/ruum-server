@@ -14,9 +14,14 @@
 #   - a generated column is not in a COPY, and an unlogged table is in no backup.
 # The rows come in the order on the disk, which a physical restore keeps (synchronize_seqscans=off: from the
 # first block). An error prints its SQLSTATE only: a message would name a customer's table.
+# A customer's session can hold a lock on a table for as long as it likes. The reader waits for it
+# LOCK_TIMEOUT_S seconds (default 60) and then fails with 55P03 (backlog T-538); PGOPTIONS wins over a
+# setting of the database.
 set -euo pipefail
+LOCK_TIMEOUT_S="${LOCK_TIMEOUT_S:-60}"
+[[ "$LOCK_TIMEOUT_S" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "table-digest: LOCK_TIMEOUT_S is not a number of seconds" >&2; exit 64; }
 [[ "${1:-}" =~ ^d_[0-9a-f]{16}$ ]] || { echo "table-digest: not the name of a customer's database" >&2; exit 64; }
-export PGOPTIONS='-c search_path=pg_catalog,pg_temp -c row_security=off -c synchronize_seqscans=off'
+export PGOPTIONS='-c search_path=pg_catalog,pg_temp -c row_security=off -c synchronize_seqscans=off -c lock_timeout='"${LOCK_TIMEOUT_S}s"
 psql -U postgres -d "$1" -XAtq -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -f - <<'SQL' | {
 \set tables 'from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = ''r'' and c.relpersistence = ''p'' and n.nspname <> ''information_schema'' and n.nspname !~ ''^pg_'''
 select count(*) :tables;
