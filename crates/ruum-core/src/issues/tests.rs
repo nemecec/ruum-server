@@ -30,6 +30,7 @@ struct World {
     /// A guest with `view` on `folder`.
     viewer: UserId,
     folder: NodeId,
+    mem_nodes: Arc<crate::nodes::memory::MemoryNodeStore>,
 }
 
 fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -61,7 +62,7 @@ fn gallery() -> Arc<TemplateService> {
 }
 
 async fn world() -> World {
-    let mut s = Services::in_memory();
+    let (mut s, handles) = Services::in_memory_with_handles();
     s.templates = gallery();
     let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
     let member = s
@@ -131,6 +132,7 @@ async fn world() -> World {
         commenter: commenter.id,
         viewer: viewer.id,
         folder,
+        mem_nodes: handles.nodes,
     }
 }
 
@@ -3650,6 +3652,15 @@ mod monitoring {
         let now = groups(&w, id.app).await;
         let again = now.iter().find(|i| i.node.id == filed[0].node.id);
         assert_eq!(again.unwrap().content.status, IssueStatus::Regressed);
+
+        // A node that is stored although its creation answers with an error is a write too, for the
+        // first batch and for the next one, which finds the node there.
+        w.mem_nodes.fail_next_create_after_commit();
+        for n in 1..=2 {
+            total += send(&["FifthError"], None).await.unwrap();
+            assert_eq!(charged().await, total);
+            assert_eq!(stored().await, (7 + n, 3 + n));
+        }
     }
 
     #[tokio::test]

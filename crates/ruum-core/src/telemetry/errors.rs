@@ -490,9 +490,9 @@ impl Monitor {
 
     /// Finds or makes the issue of each error of a batch and marks its records.
     ///
-    /// It fails only while it has written nothing. After the first issue that it made, reopened or
-    /// moved, a failure stops the routing instead (backlog T-589): the errors that have no group yet
-    /// are stored with [`UNMAPPED`], as after an admission timeout, and the next batch with such an
+    /// It fails only before its first write. From the first try to make, reopen or move an issue (or
+    /// to take a place for a browser error) on, a failure stops the routing instead (backlog T-589):
+    /// that write may be stored, whatever its answer is. The errors that have no group yet are stored with [`UNMAPPED`], as after an admission timeout, and the next batch with such an
     /// error makes its issue. So the sender sees a success and does not send the batch again, and
     /// the batch is charged once.
     pub(super) async fn prepare(
@@ -527,7 +527,7 @@ impl Monitor {
         let mut admission_skipped = 0usize;
         // The hour's overflow issue was looked for without success and cannot be made now.
         let mut no_overflow = false;
-        // An issue was made, reopened or moved: from here on the batch is no longer refused.
+        // A write was tried and may be stored: from here on the batch is no longer refused.
         let mut wrote = false;
         // The routing failed after such a write: no other error of the batch looks for a group.
         let mut stopped = false;
@@ -755,7 +755,7 @@ impl Monitor {
                     // charged again when the sender sends it again (backlog T-589).
                     Err(e) => {
                         tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
-                            "the routing of a batch failed after it wrote an issue; its other new errors are stored without an issue");
+                            "the routing of a batch failed after its first write; its other new errors are stored without an issue");
                         stopped = true;
                         None
                     }

@@ -895,19 +895,6 @@ impl IssueService {
         node: Option<NodeId>,
         req: PlatformIssue,
     ) -> Result<Written<Issue>> {
-        self.file_platform_issue_tracked(s, tenant, app, node, req, None)
-            .await
-    }
-
-    pub(crate) async fn file_platform_issue_tracked(
-        &self,
-        s: &Services,
-        tenant: TenantId,
-        app: NodeId,
-        node: Option<NodeId>,
-        req: PlatformIssue,
-        wrote: Option<&mut bool>,
-    ) -> Result<Written<Issue>> {
         if !matches!(req.source, IssueSource::Monitoring | IssueSource::Report) {
             return Err(Error::Internal(
                 "the platform files only monitoring and report issues".into(),
@@ -995,9 +982,6 @@ impl IssueService {
         let written = self
             .make(s, &ctx, req.parent_id, node, &content, owner)
             .await?;
-        if let Some(wrote) = wrote {
-            *wrote = true;
-        }
         let issue = self.view(written.value, content, None, None).await?;
         Ok(Written {
             value: issue,
