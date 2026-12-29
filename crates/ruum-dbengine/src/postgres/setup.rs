@@ -180,7 +180,8 @@ fn schemas_sql(roles: &[EngineRole], extensions: &[String]) -> String {
          revoke all on schema ruum_meta, ruum_mask, ruum_masked, ruum_nosecret, extensions from public;\n\
          create table ruum_meta.ident (id int primary key check (id = 1), tenant_id uuid not null, \
            node_id uuid not null, state text not null check (state in ('live', 'snapshot')));\n\
-         create table ruum_meta.roles (kind text not null, binding uuid, role_name text not null);\n\
+         create table ruum_meta.roles (kind text not null, binding uuid, role_name text not null, \
+           second boolean not null default false);\n\
          create table ruum_meta.restore_points (at timestamptz primary key, lsn text, \
            snapshot text not null);\n\
          create table ruum_meta.lens (id int primary key check (id = 1), spec jsonb not null);\n\

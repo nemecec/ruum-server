@@ -1003,6 +1003,11 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - An app without a database binding is never replaced for this reason.
 - The clock of the data cluster ends the password. The clocks of the servers may differ from it and
   from each other by up to 45 minutes (an hour is left at 23 hours).
+- A role that goes from one version of an app to another gets a new name (card DB-GATE), so a login of the
+  version before that is still in progress is refused at its end. A start never waits for such a login. The
+  rights stay: they belong to the role, not to its name.
+- Each repair ends the sessions on a password that has ended. Sessions that do not end are an error of the
+  repair, after the rest of its work. A role or a database whose repair fails does not stop the others.
 
 **Making and copying a database (card DBCOPY; the numbers are provisional).** Each new database, branch
 or copy has one row in `database_copy_jobs` (migration 0094) until it is made. So a server that stops in

@@ -697,6 +697,41 @@ pub fn app_binding_json(b: &BindingRow) -> Value {
 
 // ---------------------------------------------------------------------------- the service
 
+/// What one page of the binding repair did: the fixes, the cursor of the next page, and the first
+/// error. A target that fails does not stop the others.
+struct RepairPage<C> {
+    fixed: usize,
+    next: Option<C>,
+    failed: Option<Error>,
+}
+
+impl<C> RepairPage<C> {
+    fn new() -> Self {
+        RepairPage {
+            fixed: 0,
+            next: None,
+            failed: None,
+        }
+    }
+
+    fn add(&mut self, one: Result<usize>) {
+        match one {
+            Ok(n) => self.fixed += n,
+            Err(e) => {
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+
+    /// The fixes and the cursor, or the first error.
+    fn all(self) -> Result<(usize, Option<C>)> {
+        match self.failed {
+            Some(e) => Err(e),
+            None => Ok((self.fixed, self.next)),
+        }
+    }
+}
+
 impl AppService {
     /// The deployer's right on `node` ([`intersect`] of its user's graph role and
     /// [`scope_cap`]).
@@ -1670,18 +1705,31 @@ impl AppService {
         after: Option<NodeId>,
         budget: u32,
     ) -> Result<(usize, Option<NodeId>)> {
-        let d = self.deps();
-        let mut fixed = self.end_preview_bindings(tenant, None).await?;
-        let targets = d.store.binding_targets(tenant, after, budget).await?;
+        self.repair_page(tenant, after, budget).await?.all()
+    }
+
+    /// [`Self::repair_bindings`], with the cursor also when a target failed: a target that fails
+    /// each time must not keep the repair from the targets after it.
+    async fn repair_page(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        budget: u32,
+    ) -> Result<RepairPage<NodeId>> {
+        let mut page = RepairPage::new();
+        page.add(self.end_preview_bindings(tenant, None).await);
+        let targets = self
+            .deps()
+            .store
+            .binding_targets(tenant, after, budget)
+            .await?;
         for target in &targets {
-            fixed += self.repair_target(tenant, *target).await?;
+            page.add(self.repair_target(tenant, *target).await);
         }
-        let next = if targets.len() as u32 >= budget {
-            targets.last().copied()
-        } else {
-            None
-        };
-        Ok((fixed, next))
+        if targets.len() as u32 >= budget {
+            page.next = targets.last().copied();
+        }
+        Ok(page)
     }
 
     /// The slow repair pass for one tenant (Kimi re-checks of the run 13 B-1 fixes): it
@@ -1700,6 +1748,16 @@ impl AppService {
         after: Option<Uuid>,
         budget: u32,
     ) -> Result<(usize, Option<Uuid>)> {
+        self.repair_revoked_page(tenant, after, budget).await?.all()
+    }
+
+    /// [`Self::repair_revoked_targets`], with the cursor also when a target failed.
+    async fn repair_revoked_page(
+        &self,
+        tenant: TenantId,
+        after: Option<Uuid>,
+        budget: u32,
+    ) -> Result<RepairPage<Uuid>> {
         let store = &self.deps().store;
         let page = store
             .list_bindings(
@@ -1712,13 +1770,15 @@ impl AppService {
             )
             .await?;
         let mut seen = std::collections::HashSet::new();
-        let (mut fixed, mut repaired, mut checked) = (0, 0u32, 0u32);
+        let mut answer = RepairPage::new();
+        let (mut repaired, mut checked) = (0u32, 0u32);
         let mut last = after;
         for b in &page {
             if !b.is_active() && !seen.contains(&b.target_node_id) {
                 if repaired >= budget || checked >= budget.saturating_mul(5) {
                     // The next round starts at this row.
-                    return Ok((fixed, last));
+                    answer.next = last;
+                    return Ok(answer);
                 }
                 seen.insert(b.target_node_id);
                 checked += 1;
@@ -1734,7 +1794,7 @@ impl AppService {
                     )
                     .await?;
                 if active.is_empty() {
-                    fixed += self.repair_target(tenant, b.target_node_id).await?;
+                    answer.add(self.repair_target(tenant, b.target_node_id).await);
                     repaired += 1;
                     // A preview's branch that its end could not trash (card B-1d).
                     if let Some(db) = self.db() {
@@ -1750,12 +1810,10 @@ impl AppService {
             }
             last = Some(b.id);
         }
-        let next = if page.len() as u32 >= ROWS_PER_QUERY {
-            last
-        } else {
-            None
-        };
-        Ok((fixed, next))
+        if page.len() as u32 >= ROWS_PER_QUERY {
+            answer.next = last;
+        }
+        Ok(answer)
     }
 
     async fn repair_target(&self, tenant: TenantId, target: NodeId) -> Result<usize> {
@@ -2091,13 +2149,16 @@ impl AppService {
             for t in &tenants {
                 let cursor = repair_cursors().get(t).copied();
                 match self
-                    .repair_bindings(*t, cursor, REPAIR_TARGETS_PER_TENANT)
+                    .repair_page(*t, cursor, REPAIR_TARGETS_PER_TENANT)
                     .await
                 {
-                    Ok((n, next)) => {
-                        fixed += n;
+                    Ok(page) => {
+                        fixed += page.fixed;
+                        if let Some(e) = page.failed {
+                            tracing::warn!(tenant = %t, error = %e, "the binding repair failed");
+                        }
                         let mut c = repair_cursors();
-                        match next {
+                        match page.next {
                             Some(n) => c.insert(*t, n),
                             None => c.remove(t),
                         };
@@ -2108,13 +2169,17 @@ impl AppService {
                 }
                 let cursor = revoked_cursors().get(t).copied();
                 match self
-                    .repair_revoked_targets(*t, cursor, REPAIR_REVOKED_TARGETS_PER_TENANT)
+                    .repair_revoked_page(*t, cursor, REPAIR_REVOKED_TARGETS_PER_TENANT)
                     .await
                 {
-                    Ok((n, next)) => {
-                        fixed += n;
+                    Ok(page) => {
+                        fixed += page.fixed;
+                        if let Some(e) = page.failed {
+                            tracing::warn!(tenant = %t, error = %e,
+                            "the binding repair of revoked targets failed");
+                        }
                         let mut c = revoked_cursors();
-                        match next {
+                        match page.next {
                             Some(n) => c.insert(*t, n),
                             None => c.remove(t),
                         };

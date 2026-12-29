@@ -799,6 +799,8 @@ async fn change_data(
                 check_planned_from(&mut conn, plan).await?;
                 empty_tables(&mut conn).await?;
                 drop_secret_defaults(&mut conn, plan).await?;
+                drop_domain_defaults(&mut conn, plan).await?;
+                clear_missing_values(&mut conn, None).await?;
                 clear_statistics(&mut conn).await?;
                 MaskOutcome::default()
             }
@@ -971,6 +973,118 @@ async fn drop_secret_defaults(conn: &mut PgConnection, plan: &MaskPlan) -> Resul
     .map_err(|e| internal("list the defaults of the secret columns", e))?;
     for row in rows {
         run(conn, "drop the default of a secret column", row.get(0)).await?;
+    }
+    leave_catalog_path(conn, &old).await
+}
+
+/// The default of a domain is the default of each column of that type without one of its own. So the
+/// domains of the columns of `plan` (also a domain over a domain) lose theirs, for every column that
+/// uses them, and so does a domain that no column of a table uses: it can be left from a column that
+/// is gone. The domains of an extension belong to `ruum_dbhost` and hold no value of the tenant.
+async fn drop_domain_defaults(conn: &mut PgConnection, plan: &MaskPlan) -> Result<(), EngineError> {
+    let (tables, columns): (Vec<String>, Vec<String>) = plan
+        .columns
+        .iter()
+        .map(|(c, _)| c)
+        .filter(|c| c.schema == "public")
+        .map(|c| (format!("public.{}", ident(&c.table)), c.column.clone()))
+        .unzip();
+    let old = enter_catalog_path(conn).await?;
+    let rows = sqlx::query(
+        "with recursive used(oid, planned) as (
+           select a.atttypid,
+                  exists (select 1 from rows from (unnest($1::text[]), unnest($2::text[])) as m(t, c)
+                           where a.attrelid = to_regclass(m.t) and a.attname = m.c)
+             from pg_attribute a join pg_class c on c.oid = a.attrelid
+            where c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped
+           union
+           select t.typbasetype, used.planned
+             from pg_type t join used on t.oid = used.oid where t.typtype = 'd')
+         select format('alter domain %s drop default', t.oid::regtype)
+           from pg_type t
+          where t.typtype = 'd' and t.typdefault is not null
+            and t.typowner = (select oid from pg_roles where rolname = current_user)
+            and not exists (select 1 from used
+                             where used.oid = t.oid and not used.planned
+                               and not exists (select 1 from used u where u.oid = t.oid and u.planned))
+          order by 1",
+    )
+    .persistent(false)
+    .bind(&tables)
+    .bind(&columns)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| internal("list the defaults of the domains", e))?;
+    for row in rows {
+        run(conn, "drop the default of a domain", row.get(0)).await?;
+    }
+    leave_catalog_path(conn, &old).await
+}
+
+/// The catalog keeps the default that a column had when it was added to a table with rows
+/// (`pg_attribute.attmissingval`), also after the default is gone and the table is empty (backlog
+/// T-585). It goes for every column of a table that Postgres writes anew. So each such table gets a
+/// column that has another value for each row, which makes Postgres write it, and loses it again.
+/// Nothing that reads the table (a view, a policy, a key) is in the way. A partition gets its columns
+/// from its topmost parent only. A table that cannot be written anew (another table has a column of
+/// its row type) refuses the copy, with its name.
+///
+/// `only`: the columns that count (table and number), for a masked copy. Its tables have rows, so
+/// writing one runs its index expressions: [`refuse_code_in_the_masking`] has checked those of the
+/// tables of masked columns, and of no others.
+async fn clear_missing_values(
+    conn: &mut PgConnection,
+    only: Option<&[(i64, i16)]>,
+) -> Result<(), EngineError> {
+    const LEFT: &str = "
+        select distinct c.oid::regclass::text,
+               (case when c.relispartition then pg_partition_root(c.oid) else c.oid end)::regclass::text
+          from pg_attribute a join pg_class c on c.oid = a.attrelid
+         where a.atthasmissing and c.relkind in ('r', 'p')
+           and c.relowner = (select oid from pg_roles where rolname = current_user)
+           and ($1::int8[] is null
+                or exists (select 1 from rows from (unnest($1::int8[]), unnest($2::int2[])) as o(rel, num)
+                            where o.rel = a.attrelid::int8 and o.num = a.attnum))
+         order by 1";
+    let (rels, nums): (Option<Vec<i64>>, Option<Vec<i16>>) = match only {
+        Some(only) => {
+            let (rels, nums) = only.iter().copied().unzip();
+            (Some(rels), Some(nums))
+        }
+        None => (None, None),
+    };
+    let old = enter_catalog_path(conn).await?;
+    let mut last: Option<String> = None;
+    loop {
+        let next = sqlx::query(LEFT)
+            .persistent(false)
+            .bind(&rels)
+            .bind(&nums)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| internal("list the tables with values of old defaults", e))?;
+        let Some(next) = next else { break };
+        let (table, root): (String, String) = (next.get(0), next.get(1));
+        let refuse = |why: String| {
+            EngineError::Unsupported(format!(
+                "a masked or schema_only copy clears the old column defaults of {table}, and cannot: {why}"
+            ))
+        };
+        if last.as_ref() == Some(&table) {
+            return Err(refuse("they stay".to_string()));
+        }
+        let column = ident(&super::neutral_name("ruum_"));
+        run(
+            conn,
+            "write a table anew",
+            format!(
+                "alter table {root} add column {column} uuid default gen_random_uuid();\n\
+                 alter table {root} drop column {column}"
+            ),
+        )
+        .await
+        .map_err(|e| refuse(e.to_string()))?;
+        last = Some(table);
     }
     leave_catalog_path(conn, &old).await
 }
@@ -1509,6 +1623,7 @@ async fn mask_columns(
     // No code of the tenant may run while values are still in clear (FU1-R10-1 of the Kimi
     // review of run 10): the statements below would run it on every table they change.
     refuse_code_in_the_masking(conn, &found).await?;
+    drop_domain_defaults(conn, plan).await?;
     // Keys, `UNIQUE` and exclusion constraints and unique indexes that hold a masked column:
     // dropped now and built again after the masking, so a pseudonym collision (or a NULL in a
     // key on a secret column) leaves out the one key, not the whole copy. Only after the
@@ -1598,6 +1713,13 @@ async fn mask_columns(
             }
         }
     }
+    // The type of a secret column stays, so the catalog still has the default that it once had.
+    let secret: Vec<(i64, i16)> = found
+        .iter()
+        .filter(|f| f.how == MaskAs::Null)
+        .map(|f| (f.rel, f.attnum))
+        .collect();
+    clear_missing_values(conn, Some(&secret)).await?;
     let mut refresh = Vec::new();
     for v in &views {
         v.make_again(conn).await?;
