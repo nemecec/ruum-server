@@ -145,7 +145,7 @@ create index app_event_deliveries_expired_idx on app_event_deliveries (lease_unt
 create index app_event_deliveries_queued_idx on app_event_deliveries (tenant_id, queued_at)
     where state = 'waiting';
 create index app_event_deliveries_ended_idx on app_event_deliveries (tenant_id, finished_at)
-    where state in ('dead', 'dropped');
+    where state in ('dead', 'dropped') or (state = 'delivered' and event_id is null);
 create index app_event_deliveries_event_idx on app_event_deliveries (tenant_id, event_id);
 create index app_event_deliveries_subscription_idx
     on app_event_deliveries (tenant_id, subscription_id, id);
