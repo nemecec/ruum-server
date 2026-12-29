@@ -1007,8 +1007,8 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - A role that goes from one version of an app to another gets a new name (card DB-GATE), so a login of the
   version before that is still in progress is refused at its end. A start never waits for such a login. The
   rights stay: they belong to the role, not to its name.
-- While the password of one version works, each repair ends the sessions on the ended password of the other
-  version (more in backlog T-621). Sessions that do not end are an error of the repair, after
+- Each repair ends the sessions on a password that has ended, also when no other password of the app works: an
+  app whose instance could not be replaced in time loses its database (T-621). Sessions that do not end are an error of the repair, after
   the rest of its work. A role or a database whose repair fails does not stop the others.
 
 **Making and copying a database (card DBCOPY; the numbers are provisional).** Each new database, branch

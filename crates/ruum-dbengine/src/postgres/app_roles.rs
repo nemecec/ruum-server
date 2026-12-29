@@ -56,7 +56,8 @@
 //! are in the role's comment, which only `ruum_dbhost` can write ([`role_comment`]). The time only
 //! orders the passwords of a binding, so it always grows, also when the clock goes back.
 //! [`end_older`] shortens the life of the other password once the new version is the live one,
-//! and each repair ends the sessions that outlive it. The second role is not counted in the
+//! and each repair ends the sessions that outlive a password, whichever role has it
+//! ([`end_outlived`], backlog T-621). The second role is not counted in the
 //! budget (it is there for the short time of a release): for that time a binding can hold twice
 //! its connection limit. In the worst case (a release of every app at the same moment, with a full
 //! budget) app roles may ask for twice the budget (provisional).
@@ -824,9 +825,15 @@ async fn create_locked(
         let rows = read_rows(&mut conn).await?;
         let first = first_of(&rows, kind, binding);
         let second = match &first {
-            Some(first) => tidy_second(engine, &mut conn, &rows, first, &mut left).await?,
+            Some(first) => tidy_second(engine, &mut conn, &rows, first).await?,
             None => None,
         };
+        let names: Vec<String> = [&first, &second]
+            .into_iter()
+            .flatten()
+            .map(|r| r.role_name.clone())
+            .collect();
+        end_outlived(engine, &names, &mut left).await?;
         let row = match first {
             Some(row) => row,
             None => {
@@ -996,16 +1003,13 @@ async fn role_states(
 }
 
 /// Keeps the second role of a binding in order (part of `create_app_role`, so of every
-/// repair): a row whose role was never made (a crash in between) goes; when the password of
-/// one of the two roles has ended and the other's works, the sessions that the old version
-/// left on the ended one end too, in every repair, so also one whose login ended after the last
-/// one. An end that fails goes to `left`. The second role, when there is one.
+/// repair): a row whose role was never made (a crash in between) goes. The second role, when there
+/// is one.
 async fn tidy_second(
     engine: &PostgresEngine,
     conn: &mut PgConnection,
     rows: &[AppRow],
     first: &AppRow,
-    left: &mut Option<EngineError>,
 ) -> Result<Option<AppRow>, EngineError> {
     let Some(row) = rows
         .iter()
@@ -1024,17 +1028,27 @@ async fn tidy_second(
             .map_err(|e| internal("forget a second role that was not made", e))?;
         return Ok(None);
     }
-    let states = role_states(engine, &[first.role_name.clone(), second]).await?;
-    if !states.iter().any(|s| s.in_use) {
-        return Ok(Some(row));
-    }
-    for ended in states.iter().filter(|s| !s.in_use) {
+    Ok(Some(row))
+}
+
+/// Ends the sessions of each of the roles `names` whose password has ended, in every repair, so also
+/// one whose login ended after the last one (backlog T-621). Postgres looks at the password only at the login. Also
+/// when it is the only role of the binding, and when no password of the binding works any more: an app
+/// whose instance could not be replaced in time loses its database, which is the safe side. An end
+/// that fails goes to `left`.
+async fn end_outlived(
+    engine: &PostgresEngine,
+    names: &[String],
+    left: &mut Option<EngineError>,
+) -> Result<(), EngineError> {
+    let states = role_states(engine, names).await?;
+    for ended in states.iter().filter(|s| !s.in_use && !s.fresh) {
         // Also without a session to see: a login can be in progress since before the end.
         if let Err(e) = end_sessions(engine, std::slice::from_ref(&ended.name), None).await {
             left.get_or_insert(e);
         }
     }
-    Ok(Some(row))
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------- passwords
