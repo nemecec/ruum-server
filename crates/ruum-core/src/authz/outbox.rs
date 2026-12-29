@@ -1986,7 +1986,8 @@ mod tests {
         let (t, u) = pg_tenant(&pool).await;
         let app = pg_app_node(&pool, t, u).await;
         let on_the_app = viewer(&app.to_string(), "u1");
-        // The worker cannot see an app that is younger than its snapshot, so it does not ask.
+        // The worker cannot tell a workspace without apps from one whose first app is younger than
+        // its snapshot, so both get the row.
         assert_eq!(
             news(&pool, t, std::slice::from_ref(&on_the_app)).await,
             ["tenant_access_changed"],

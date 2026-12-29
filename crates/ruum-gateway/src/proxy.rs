@@ -52,7 +52,7 @@
 //!   [`ProxyConfig::answer_recheck_after`] is checked again as an open WebSocket is
 //!   ([`crate::recheck`]); a short one costs no question. When the right is gone, the body fails:
 //!   the gateway sends every answer without a length, so the client sees a broken transfer, never a
-//!   complete file. An app that begins its answer later than that is checked before the visitor
+//!   complete file. The connection of a visitor that does not read ends too ([`Cut`]). An app that begins its answer later than that is checked before the visitor
 //!   gets the head. A publish or rollback does not cut an answer: it goes on until the old instance
 //!   stops, with the right checked against the new deployment.
 //!
@@ -100,7 +100,7 @@
 
 use crate::activity::{EventLines, Meter};
 use crate::check::Visitor;
-use crate::connections::{Client, Exchange, Warning};
+use crate::connections::{Client, Cut, Exchange, Warning};
 use crate::reports::address;
 use crate::sandbox::Places;
 use crate::uploads::{self, Upload};
@@ -564,6 +564,8 @@ pub struct Outgoing {
     pub body: Option<Body>,
     /// The visitor's side of a WebSocket upgrade.
     pub upgrade: Option<hyper::upgrade::OnUpgrade>,
+    /// Ends the visitor's connection when it does not read (card LR-3).
+    cut: Option<Arc<Cut>>,
     chunked: bool,
     /// It was sent once more already ([`may_retry_closed`]). The caller can send it to another address
     /// after that, and there it has no further try: an app gets a request twice at most.
@@ -575,6 +577,7 @@ impl Outgoing {
     pub fn new(mut req: Request, site: &Site, max_body: u64) -> Result<Self, Box<Response>> {
         let upgrade =
             is_websocket_upgrade(req.method(), req.headers()).then(|| hyper::upgrade::on(&mut req));
+        let cut = req.extensions_mut().remove::<Arc<Cut>>();
         let (parts, body) = req.into_parts();
         let chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
         let length = parts
@@ -597,6 +600,7 @@ impl Outgoing {
             body: has_body.then_some(body),
             upgrade,
             chunked,
+            cut,
             sent_again: false,
         })
     }
@@ -972,6 +976,7 @@ pub async fn send(
             from.visitor.clone(),
             started,
             first,
+            out.cut.take(),
         );
         // The app took long to begin: nothing of its answer goes out before the first recheck.
         if first <= tokio::time::Instant::now() {
@@ -1234,7 +1239,7 @@ async fn splice(
     let mut tick = tokio::time::interval(cfg.ws_recheck);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first question at once: the handshake can have taken long.
-    let mut watch = recheck::watch(gw, site, headers, visitor, allowed_at, started);
+    let mut watch = recheck::watch(gw, site, headers, visitor, allowed_at, started, None);
     // When the WebSocket closes because the host serves another deployment. A right that ends
     // before that closes it at once.
     let mut restart_at: Option<tokio::time::Instant> = None;
@@ -1246,6 +1251,19 @@ async fn splice(
             }
         };
         tokio::select! {
+            biased;
+            // First: a lost right decides the close code, also when the time of a restart is there.
+            state = watch.changed() => match state {
+                recheck::State::New | recheck::State::Held => {}
+                recheck::State::Same => restart_at = None,
+                recheck::State::Replaced => {
+                    let wait = cfg.ws_restart_spread.mul_f64(rand::random());
+                    restart_at = Some(tokio::time::Instant::now() + wait);
+                }
+                recheck::State::Denied | recheck::State::Silent => {
+                    break (Some(CLOSE_POLICY), false);
+                }
+            },
             visitor_ended = &mut up => break (None, !visitor_ended.unwrap_or(true)),
             _ = &mut down => break (None, false),
             () = restart => {
@@ -1260,17 +1278,6 @@ async fn splice(
                     break (Some(CLOSE_IDLE), false);
                 }
             }
-            state = watch.changed() => match state {
-                recheck::State::New | recheck::State::Held => {}
-                recheck::State::Same => restart_at = None,
-                recheck::State::Replaced => {
-                    let wait = cfg.ws_restart_spread.mul_f64(rand::random());
-                    restart_at = Some(tokio::time::Instant::now() + wait);
-                }
-                recheck::State::Denied | recheck::State::Silent => {
-                    break (Some(CLOSE_POLICY), false);
-                }
-            },
         }
     };
     up.abort();
