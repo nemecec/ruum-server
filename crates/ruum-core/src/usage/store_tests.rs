@@ -516,6 +516,47 @@ async fn suspensions_and_locks(store: Arc<dyn UsageStore>) {
     store.lock_space(tenant).await.unwrap();
 }
 
+/// Backlog T-588: when a space's buffer is full, `hold` still accepts counters that wait in its
+/// open batch (while refusing new counters and per-event actions), without blocking other spaces
+/// or exceeding the room across a flush.
+async fn full_buffer_holds_open_counters(store: Arc<dyn UsageStore>) {
+    let room = Room {
+        all: 3,
+        shared: 2,
+        tenant: 2,
+        reserved: 1,
+    };
+    let sink = BufferedSink::with_room(store.clone(), room);
+    let (a, b) = (TenantId::new(), TenantId::new());
+    let apps = [NodeId::new(), NodeId::new(), NodeId::new()];
+    let tele = |t, app| event(t, app, Charged::App, Meter::TelemetryBytes, 1);
+    sink.record(tele(a, apps[0])).await.unwrap();
+    sink.record(tele(a, apps[1])).await.unwrap();
+    // Space `a` is at its share: a new counter or a per-event action is refused.
+    assert!(sink.hold(tele(a, apps[2])).await.is_err());
+    let cert = event(a, apps[0], Charged::App, Meter::DomainCertificates, 1);
+    assert!(sink.hold(cert).await.is_err());
+    // Counters already waiting in `a`'s open batch can still be held; a dropped hold adds nothing.
+    let h1 = sink.hold(tele(a, apps[0])).await.unwrap();
+    let h2 = sink.hold(tele(a, apps[1])).await.unwrap();
+    drop(h2);
+    h1.commit();
+    // A flush while a zero-row hold is live still flushes other spaces and marks `a`'s open batch
+    // draining so the next flush cannot be starved.
+    sink.record(tele(b, apps[2])).await.unwrap();
+    let h3 = sink.hold(tele(a, apps[0])).await.unwrap();
+    assert_eq!(sink.flush().await.stored, 1);
+    assert_eq!((bytes(&*store, a).await, bytes(&*store, b).await), (0, 1));
+    assert!(sink.hold(tele(a, apps[0])).await.is_err());
+    h3.commit();
+    assert_eq!(sink.flush().await.stored, 1);
+    assert_eq!(bytes(&*store, a).await, 4);
+    // Once flushed, new counters have room again.
+    sink.hold(tele(a, apps[2])).await.unwrap().commit();
+    assert_eq!(sink.flush().await.stored, 1);
+    assert_eq!(bytes(&*store, a).await, 5);
+}
+
 macro_rules! both {
     ($($case:ident),* $(,)?) => {
         mod in_memory {
@@ -544,6 +585,7 @@ both!(
     gives_up_old_batches,
     counts_requests_once,
     counts_runs_once,
+    full_buffer_holds_open_counters,
 );
 
 /// Only the app or a deployer pays: any other principal (a visitor's share link, an app) is

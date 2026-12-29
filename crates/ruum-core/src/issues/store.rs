@@ -684,6 +684,10 @@ pub trait IssueStore: Send + Sync {
     #[cfg(test)]
     fn set_test_fail_error_groups(&self, _fail: bool) {}
 
+    /// Fails [`IssueStore::error_group`] after `after` successful calls (`None` clears it).
+    #[cfg(test)]
+    fn set_test_fail_error_groups_after(&self, _after: Option<usize>) {}
+
     /// The calls of [`IssueStore::error_group`] so far (the in-memory store counts them).
     #[cfg(test)]
     fn test_error_group_reads(&self) -> usize {

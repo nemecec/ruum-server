@@ -619,6 +619,18 @@ impl TenantStore for MemoryTenantStore {
         let (ended_agents, invitations, waiting_invitations): (Vec<AgentId>, usize, usize) = {
             let mut st = self.area.lock();
             let now = crate::now();
+            // Never before the newest open invitation in the tenant, as in Postgres (cards
+            // PEOPLE, SMALL-49 / T-594).
+            let newest_open = st
+                .invitations
+                .values()
+                .filter(|r| {
+                    r.inv.tenant_id == ctx.tenant
+                        && r.inv.accepted_at.is_none()
+                        && r.revoked_at.is_none()
+                })
+                .map(|r| r.inv.created_at)
+                .max();
             // With an open invitation of their own, the person could come back, also as an admin
             // (card MAIL-1, AUTH-3).
             let invitations = revoke_invitations(&mut st, ctx.tenant, |inv| {
@@ -633,7 +645,13 @@ impl TenantStore for MemoryTenantStore {
                 st.principal_names.insert((ctx.tenant, user.0), name);
             }
             st.memberships.remove(&(ctx.tenant, user));
-            st.left_at.insert((ctx.tenant, user), now);
+            let left = st
+                .left_at
+                .get(&(ctx.tenant, user))
+                .copied()
+                .max(newest_open)
+                .map_or(now, |t| now.max(t));
+            st.left_at.insert((ctx.tenant, user), left);
             let mut ended = Vec::new();
             for a in st.agents.values_mut() {
                 if a.tenant_id == ctx.tenant && a.owner_id == user {
@@ -703,16 +721,23 @@ impl TenantStore for MemoryTenantStore {
         }
         let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
-            // Later than each role change that is already stored, and the end counts from now, as
-            // in Postgres (card INV-ROLE).
+            // Later than each role change and each removal that is already stored, and the end
+            // counts from now, as in Postgres (cards INV-ROLE, SMALL-49 / T-594).
             let lowered = st
                 .memberships
                 .iter()
                 .filter(|((t, _), _)| *t == ctx.tenant)
                 .filter_map(|(_, m)| m.role_lowered_at)
                 .max();
+            let removed = st
+                .left_at
+                .iter()
+                .filter(|((t, _), _)| *t == ctx.tenant)
+                .map(|(_, at)| *at)
+                .max();
+            let floor = lowered.max(removed);
             let now = crate::now();
-            let made = lowered.map_or(now, |l| now.max(l + time::Duration::microseconds(1)));
+            let made = floor.map_or(now, |f| now.max(f + time::Duration::microseconds(1)));
             require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let t = st
                 .tenants

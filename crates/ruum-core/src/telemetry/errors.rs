@@ -488,6 +488,7 @@ impl Monitor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare(
         &self,
         services: &crate::Services,
@@ -496,6 +497,7 @@ impl Monitor {
         matcher: &secrets::SecretMatcher,
         privacy: &HmacPseudonymizer,
         visitor: Visitor<'_>,
+        wrote: &mut bool,
     ) -> Result<Rows> {
         let mut rows = Rows::new();
         if !logs.iter().any(eligible) {
@@ -671,7 +673,7 @@ impl Monitor {
                             Admit::Held => {
                                 let t = services
                                     .issues
-                                    .more_errors(services, id, received, &mut parents)
+                                    .more_errors(services, id, received, &mut parents, wrote)
                                     .await?;
                                 more = Some(Target {
                                     node: t.node,
@@ -715,6 +717,7 @@ impl Monitor {
                                         created < MAX_NEW_GROUPS_PER_BATCH,
                                         &mut parents,
                                         known,
+                                        wrote,
                                     )
                                     .await?,
                             ),

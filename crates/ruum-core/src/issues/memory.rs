@@ -51,6 +51,8 @@ pub struct MemoryIssueStore {
     #[cfg(test)]
     fail_error_groups: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    fail_error_groups_after: Mutex<Option<usize>>,
+    #[cfg(test)]
     error_group_reads: std::sync::atomic::AtomicUsize,
     inner: Mutex<Inner>,
 }
@@ -71,6 +73,8 @@ impl MemoryIssueStore {
             admission_pool: Mutex::new(None),
             #[cfg(test)]
             fail_error_groups: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_error_groups_after: Mutex::new(None),
             #[cfg(test)]
             error_group_reads: Default::default(),
             inner: Mutex::new(Inner::default()),
@@ -198,6 +202,19 @@ impl IssueStore for MemoryIssueStore {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(Error::Internal("simulated monitoring store failure".into()));
+        }
+        #[cfg(test)]
+        {
+            let mut left = self
+                .fail_error_groups_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = left.as_mut() {
+                if *n == 0 {
+                    return Err(Error::Internal("simulated monitoring store failure".into()));
+                }
+                *n -= 1;
+            }
         }
         Ok(self
             .lock()
@@ -798,6 +815,14 @@ impl IssueStore for MemoryIssueStore {
     fn set_test_fail_error_groups(&self, fail: bool) {
         self.fail_error_groups
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn set_test_fail_error_groups_after(&self, after: Option<usize>) {
+        *self
+            .fail_error_groups_after
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = after;
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
