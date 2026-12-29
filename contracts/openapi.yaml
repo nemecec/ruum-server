@@ -12270,8 +12270,10 @@ components:
           $ref: '#/components/schemas/Uuid'
         binding:
           type: string
+          x-ruum-content-trust: untrusted
         topic:
           type: string
+          x-ruum-content-trust: untrusted
           description: The topic, or a pattern that ends in `.*`.
         source:
           type: string
@@ -12282,6 +12284,7 @@ components:
           description: The bound app, file or folder.
         api:
           type: [string, 'null']
+          x-ruum-content-trust: untrusted
           description: The API of the bound app; `null` for `node`.
         state:
           type: string
@@ -12344,6 +12347,7 @@ components:
           description: The `id` that the app gets. The same in each try and each replay.
         topic:
           type: string
+          x-ruum-content-trust: untrusted
         state:
           $ref: '#/components/schemas/AppEventDeliveryState'
         reason:

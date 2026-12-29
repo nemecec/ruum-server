@@ -1696,10 +1696,14 @@ published. The limit of one large cell and the classes of children and partition
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
   `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five planned
   operations. Until the later cards: a node22 app with an `events` API or with `events` stays `409
-  runtime_not_ready`; a static app may declare an `events` API, whose publish answers `501`; an
+  runtime_not_ready`; the same holds for a static app whose manifest has `topics`, so for each new `events` API (a
+  version from before, without topics, stays live, and its publish answers `501`); an
   agent's publish that adds or changes topics or subscriptions is `409 conflict`, hint
   `events_need_a_person`, because the approval does not show them; `transports` other than `http` is `409
-  runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4, so approvals from before are stale. An event that an app publishes for a person writes one audit
+  runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4, so approvals from before are stale.
+  **The switch for topics (`AppService::set_events_enabled`, no server sets it) may go on only in a release after
+  this one, when no server of the release before runs**: such a server publishes a stored preview without a
+  look at its topics, and shows them to nobody. An event that an app publishes for a person writes one audit
   entry (provisional; card R-6b3).
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).

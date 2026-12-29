@@ -2657,6 +2657,7 @@ async fn a_request_names_offered_apis_and_binds_them() {
         ("protocol", events, events_terms),
     ] {
         let w = world().await;
+        w.s.apps.set_events_enabled(true);
         let app = w.app(&format!("Apis {case_name}")).await;
         let folder = w
             .node(w.folder, &format!("apis-{case_name}"), NodeKind::Folder)
@@ -2796,6 +2797,7 @@ async fn a_publish_with_new_topics_needs_a_person() {
     const PLAIN: &str = "runtime: static\n";
     const EVENTS: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: o.yaml\n    scopes: [orders.read]\n    topics:\n      orders.created: { scope: orders.read }\n";
     let w = world().await;
+    w.s.apps.set_events_enabled(true);
     let app = w.app("Topics").await;
     let folder = w.node(w.folder, "topics-source", NodeKind::Folder).await;
     let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
@@ -2835,6 +2837,55 @@ async fn a_publish_with_new_topics_needs_a_person() {
     let e = w.publish(&agent, app, next, Some(id)).await.unwrap_err();
     assert_eq!(hint(&e).as_deref(), Some("events_need_a_person"), "{e:?}");
     assert_eq!(w.live(app).await, live);
+}
+
+/// Card EVT-A (Kimi, final review): a server of the release before would publish a stored preview with
+/// topics and show nobody the topics. So a server without the switch makes no such preview, also for a
+/// person, and publishes none that a later server with the switch made.
+#[tokio::test]
+async fn no_preview_has_topics_before_the_switch() {
+    const EVENTS: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: o.yaml\n    scopes: [orders.read]\n    topics:\n      orders.created: { scope: orders.read }\n";
+    let w = world().await;
+    let app = w.app("Switch").await;
+    let folder = w.node(w.folder, "switch-source", NodeKind::Folder).await;
+    for (name, content) in [
+        ("app.yaml", EVENTS.as_bytes()),
+        ("index.html", INDEX),
+        ("o.yaml", b"asyncapi: 3.0.0\n".as_slice()),
+    ] {
+        let node = w.node(folder, name, NodeKind::File).await;
+        w.s.transfers
+            .put_content(&w.o(), node, bytes::Bytes::from_static(content), None, None)
+            .await
+            .unwrap();
+    }
+    let agent = w.agent(w.owner).await;
+    let request = || CreateDeployment {
+        source: SourceRequest {
+            kind: "folder".into(),
+            node_id: folder,
+            version_id: None,
+        },
+        label: None,
+        draft: None,
+    };
+    for who in [&w.o(), &agent] {
+        let e =
+            w.s.apps
+                .create_deployment(who, app, request())
+                .await
+                .unwrap_err();
+        assert_eq!(hint(&e).as_deref(), Some("runtime_not_ready"), "{e:?}");
+    }
+    // A later server with the switch makes the preview; this one publishes it for nobody.
+    w.s.apps.set_events_enabled(true);
+    let dep = w.preview(&agent, app, folder).await;
+    w.s.apps.set_events_enabled(false);
+    let e = w.publish(&w.o(), app, dep, None).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("runtime_not_ready"), "{e:?}");
+    let e = w.publish(&agent, app, dep, None).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("events_need_a_person"), "{e:?}");
+    assert_eq!(w.live(app).await, None);
 }
 
 /// Card APPROVER: an agent's approval is bound to `secrets_added` (if the live version drops a

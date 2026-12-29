@@ -33,6 +33,10 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppDeployment.source.files.path", // file paths in the deployed folder
     "AppDeploymentComparison.new_issues.title",
     "AppDeploymentStage.message",
+    "AppEventDelivery.topic", // from the manifest of the app that publishes (card EVT-A)
+    "AppEventSubscription.api",
+    "AppEventSubscription.binding",
+    "AppEventSubscription.topic",
     "AppLogRecord.fields",
     "AppLogRecord.message",
     "AppLogRecord.route",

@@ -709,6 +709,8 @@ pub struct AppService {
     /// The server runs scheduled jobs (card R-5); without it a manifest with `jobs` is
     /// `runtime_not_ready`.
     jobs_enabled: std::sync::atomic::AtomicBool,
+    /// The server takes manifests with `topics` (card EVT-A); no server sets it yet.
+    events_enabled: std::sync::atomic::AtomicBool,
     /// The DNS resolver used by the custom-domain verifier (card W-5).
     domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
@@ -843,6 +845,7 @@ impl AppService {
             tombstone_erase,
             delete_legacy_static,
             jobs_enabled: std::sync::atomic::AtomicBool::new(false),
+            events_enabled: std::sync::atomic::AtomicBool::new(false),
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
             )),
@@ -950,6 +953,20 @@ impl AppService {
     pub(crate) fn enable_jobs(&self) {
         self.jobs_enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the server takes manifests whose `events` APIs have `topics` (card EVT-A).
+    pub fn events_enabled(&self) -> bool {
+        self.events_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes manifests with `topics`. Only tests call it. The cards R-6 make it a setting of the
+    /// server, which may be on only when every running server is of the release of card EVT-A or later:
+    /// an older one publishes topics that no person saw (`deployments::fail_closed`).
+    pub fn set_events_enabled(&self, enabled: bool) {
+        self.events_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sets the [`domains::resolver::DomainResolver`] used by the custom-domain verifier.
