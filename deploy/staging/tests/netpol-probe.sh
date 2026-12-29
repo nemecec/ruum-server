@@ -81,6 +81,11 @@ case "$1 $2" in
     if [[ "$*" == *"--ignore-not-found -o name"* ]]; then
       # FAKE_STAYS cannot be removed once it was made.
       # A pod whose creation was lost is there until its delete.
+      # FAKE_RUN_LATER: the lost first creation makes its pod after the second one was read as gone.
+      if [[ "$3" == "${FAKE_RUN_LATER:-}" && ! -e "$S/made-$3" && "$(cat "$S/runs-$3" 2>/dev/null)" == 2 && ! -e "$S/later-done" ]]; then
+        touch "$S/made-$3" "$S/later-done"
+        exit 0
+      fi
       [[ -e "$S/made-$3" || "$3" == "${FAKE_LEFTOVER:-}" || ("$3" == "${FAKE_STAYS:-}" && -e "$S/pod-cmd-$3") ]] && echo "pod/$3"
       exit 0
     fi
@@ -99,7 +104,7 @@ case "$1 $2" in
     echo "$runs" >"$S/runs-$2"
     # FAKE_RUN_REFUSED: the first creation makes no pod. FAKE_RUN_LOST: it makes the pod, which
     # answers with FAKE_LOST_OPEN also open, but the client gets an error.
-    if [[ "$2" == "${FAKE_RUN_REFUSED:-}" && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
+    if [[ ("$2" == "${FAKE_RUN_REFUSED:-}" || "$2" == "${FAKE_RUN_LATER:-}") && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
     [[ "$2" == "${FAKE_RUN_LATE:-}" && $runs == 1 ]] && echo "$2" >"$S/late" || touch "$S/made-$2"
     jq -r '.spec.containers[0].command[2]' <<<"$overrides" >"$S/pod-cmd-$2"
     if [[ ("$2" == "${FAKE_RUN_LOST:-}" || "$2" == "${FAKE_RUN_LATE:-}") && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi ;;
@@ -259,6 +264,10 @@ has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1),
 probe runlate FAKE_RUN_LATE=probe NETPOL_PROBE_PAUSE=7 FAKE_LOST_OPEN='unknown mailpit.ops.svc.cluster.local:8025'
 code 1 "a pod that appears only after the read that did not find it still counts"
 has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 2), want closed" "its wrong answer is a FAIL line of the next try"
+probe runlater FAKE_RUN_LATER=probe
+code 3 "a pod that appears only after the next try has answered does not let the run pass"
+has "FAIL the probe pod netpol-probe/probe: not checked: a creation that had failed made it after its probe" "and is named"
+[[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: the paths themselves pass" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
 probe runrefused FAKE_RUN_REFUSED=probe
 code 0 "a pod that was really not made is made again"
 has "RETRY pod_probe probe -: 9 of 9 paths without an answer (try 1 of 3): the probe pod netpol-probe/probe was not made: Unable to connect to the server: EOF" "and the retry names the error"

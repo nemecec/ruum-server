@@ -160,6 +160,18 @@ drop_pod() {
   printf '%s' "$keep" >"$KREAD_ERR"
 }
 
+# late_pods: after the last probe: a creation that failed and showed no pod can have made its pod
+# after a later try of the same name had answered and was removed. Nobody read the answers of such a
+# pod, so the run does not pass (unrun=1); probe_exit removes it.
+late_pods() {
+  local ns name
+  while read -r ns name <&5; do
+    not_made "$ns" "$name" && continue
+    echo "FAIL the probe pod $ns/$name: not checked: a creation that had failed made it after its probe (or it could not be read), and nobody read its answers"
+    unrun=1
+  done 5< <(sort -u "$UNSURE" 2>/dev/null)
+}
+
 # probe_exit: removes what drop_pod could not (or a stopped run left), and the files. The pods of
 # the namespace netpol-probe go with it.
 probe_exit() {
@@ -167,7 +179,7 @@ probe_exit() {
   while read -r ns name <&5; do
     [[ "$ns" == netpol-probe ]] || pod_gone "$ns" "$name" ||
       echo "WARNING the probe pod $ns/$name is still there: $(kread_err). Remove it: kubectl -n $ns delete pod $name" >&2
-  done 5< <(sort -u "$PODS" 2>/dev/null)
+  done 5< <(cat "$PODS" "$UNSURE" 2>/dev/null | sort -u) # one of the files may be missing
   rm -f "$ROOM_END" "$PODS" "$UNSURE"
   kread_cleanup
 }
@@ -178,7 +190,8 @@ probe_exit() {
 # (<reason>)". Not `kubectl run --rm -i`: that loses the reason why a pod did not start. The log is
 # read on every way out: what a broken try answered counts. So does a pod that the API server makes
 # late, after the error of its creation and the read that did not find it: the next try deletes
-# nothing first, its creation then fails because the pod is there, and that pod's log is read.
+# nothing first, its creation then fails because the pod is there, and that pod's log is read. One
+# that comes even later is found by late_pods.
 run_probe_pod() {
   local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc err
   shift 4
@@ -584,6 +597,7 @@ fi
 # shellcheck source=netpol-isolation.sh
 . "$(dirname "${BASH_SOURCE[0]}")/netpol-isolation.sh"
 
+late_pods
 if [[ $fail != 0 && $unrun != 0 ]]; then
   echo "netpol probe: FAILED (a path got a wrong answer, and a check could not run)"
   exit 1
