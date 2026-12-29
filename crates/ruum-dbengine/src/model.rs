@@ -199,6 +199,27 @@ pub struct Catalog {
     pub tables: Vec<CatalogTable>,
 }
 
+/// The code of a database that a change can start ([`crate::DatabaseEngine::code_sites`]): the
+/// functions of the tenant, and the places that call one without a word of it in the statement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeSites {
+    /// The names of the functions, procedures and aggregates that can read anything.
+    pub functions: std::collections::BTreeSet<String>,
+    /// The OIDs of the relations where a write can start such a function (a trigger, a default, a
+    /// check, a policy, an index) or that have a rule.
+    pub relations: std::collections::BTreeSet<u32>,
+    /// An operator, a cast, a type or the check of a domain calls one: any statement can start it.
+    pub anywhere: bool,
+    /// The database has an enabled event trigger: every schema change starts it.
+    pub events: bool,
+}
+
+impl CodeSites {
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty() && self.relations.is_empty() && !self.anywhere && !self.events
+    }
+}
+
 impl Catalog {
     /// The table `schema.name`, if the catalog has it.
     pub fn table(&self, schema: &str, name: &str) -> Option<&CatalogTable> {

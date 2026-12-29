@@ -1417,6 +1417,18 @@ async fn run(
         )
         .await?;
         let schema = agent_statements::schema_fingerprint(engine, &req.sql, &catalog, &views);
+        if schema_change {
+            // Before a person is asked, and again before the run (T-573).
+            let classes = agent_statements::classes_now(svc, ctx.tenant, id, engine).await?;
+            agent_statements::check_code_reach(
+                engine,
+                &req.sql,
+                &classes,
+                &**engine_impl,
+                &row.database_ref(),
+            )
+            .await?;
+        }
         let Some(approval_id) = req.approval_id else {
             let reasons = agent_statements::approval_reasons(
                 schema_change,

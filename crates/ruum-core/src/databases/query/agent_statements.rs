@@ -34,8 +34,9 @@ use crate::databases::{DatabaseRow, DatabaseService};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use ruum_dbengine::{
-    Catalog, CatalogTable, DatabaseEngine, DatabaseRef, EngineKind, ForeignKey, PseudonymKey,
-    RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest, Value, ViewDefinition,
+    Catalog, CatalogTable, CodeSites, DatabaseEngine, DatabaseRef, EngineKind, ForeignKey,
+    PseudonymKey, RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest, Value,
+    ViewDefinition,
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -70,6 +71,10 @@ pub fn truncate_refusal() -> Refusal {
 pub const HINT_SECRET_REACH: &str = "a person with manage makes this change; to copy rows, create \
      the table with its columns and use INSERT ... SELECT without the secret column";
 
+/// The hint of [`check_code_reach`].
+pub const HINT_CODE_REACH: &str = "a person with manage makes this change; leave the function and the \
+     tables with such a trigger, default or check out of it";
+
 /// The classes of the database's columns as they are now.
 pub async fn classes_now(
     svc: &DatabaseService,
@@ -100,7 +105,7 @@ pub async fn classes_now(
 ///   (a view or a function can bring its values);
 /// - a rename or a retype: when a table that it can mean has one;
 /// - rows in a migration: the same, or when it can mean a view, also a materialized one (`db`; without it, any column).
-///   Not seen: a function that the database already had and that reads the column (as D2-8).
+/// - code that the database had already ([`check_code_reach`]), with `db`.
 pub async fn check_secret_reach(
     engine: EngineKind,
     sql: &str,
@@ -134,7 +139,10 @@ pub async fn check_secret_reach(
         (SecretReach::Rows, None) | (SecretReach::Everything, _) => true,
     };
     if !refused {
-        return Ok(());
+        return match db {
+            Some((e, db)) => check_code_reach(engine, sql, classes, e, db).await,
+            None => Ok(()),
+        };
     }
     Err(Error::Api(
         ApiError::new(
@@ -144,6 +152,106 @@ pub async fn check_secret_reach(
         )
         .with_hint(HINT_SECRET_REACH),
     ))
+}
+
+/// `403 class_read_required` for a schema change or a migration of an agent that can start a function
+/// which the database had before, while a column is `secret` (backlog T-573). The function runs as the
+/// owner and can write the values of the column anywhere; neither the change nor its approval shows
+/// that, so, as in [`check_secret_reach`], no person is asked. Refused:
+///
+/// - a change that names such a function where it can be a call ([`rules::called_names`]);
+/// - rows, a rename or a retype in a table where a write starts one (a trigger, a rule, a default, a
+///   check, an index), also in the tables that the change goes on to through foreign keys and in child
+///   tables;
+/// - when an operator, a cast or a type calls one: every change but a drop, a comment and a view;
+/// - when the database has an event trigger: every change.
+///
+/// Not refused: a trigger that only stamps the new row (`updated_at`), and a change that reaches none
+/// of them. Not seen: a function of an extension of the allow-list.
+pub async fn check_code_reach(
+    engine: EngineKind,
+    sql: &str,
+    classes: &ClassMap,
+    e: &dyn DatabaseEngine,
+    db: &DatabaseRef,
+) -> Result<()> {
+    let secret = classes.has_secret(None);
+    if !secret {
+        return Ok(());
+    }
+    let sites = e
+        .code_sites(db)
+        .await
+        .map_err(|e| super::engine_problem(e, false))?;
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let text = sql.to_string();
+    let (reach, words, called) = tokio::task::spawn_blocking(move || {
+        (
+            rules::secret_reach(engine, &text),
+            rules::statement_words(engine, &text),
+            rules::called_names(engine, &text),
+        )
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+    let starts = match starts_code(&sites, reach, called.as_ref()) {
+        Some(starts) => starts,
+        None => {
+            let catalog = e
+                .catalog(db)
+                .await
+                .map_err(|e| super::engine_problem(e, false))?;
+            reaches_code(&sites, &words, &catalog)
+        }
+    };
+    if !starts {
+        return Ok(());
+    }
+    Err(Error::Api(
+        ApiError::new(
+            ErrorCode::ClassReadRequired,
+            "this change can start a function that the database has already (by its name, or through \
+             a trigger, a default or a check of a table), and such a function can read a secret \
+             column; nothing ran",
+        )
+        .with_hint(HINT_CODE_REACH),
+    ))
+}
+
+/// Whether a change starts a function of the database, as far as its words say; `None` when the tables
+/// that it names decide ([`reaches_code`]).
+fn starts_code(
+    sites: &CodeSites,
+    reach: SecretReach,
+    called: Option<&BTreeSet<String>>,
+) -> Option<bool> {
+    if sites.events {
+        return Some(true);
+    }
+    let Some(called) = called else {
+        return Some(false);
+    };
+    // `Everything`: the words do not say all. A migration never comes so far (`check_secret_reach`).
+    if sites.anywhere
+        || reach == SecretReach::Everything
+        || sites
+            .functions
+            .iter()
+            .any(|f| called.contains(&f.to_lowercase()))
+    {
+        return Some(true);
+    }
+    (reach == SecretReach::Nothing).then_some(false)
+}
+
+/// Whether a write to a table that `words` can mean starts code. In every schema: a change can name a
+/// table with its schema.
+fn reaches_code(sites: &CodeSites, words: &BTreeSet<String>, catalog: &Catalog) -> bool {
+    let named = |t: &CatalogTable| words.contains(&t.name.to_lowercase());
+    reached_relations(catalog, named)
+        .any(|t| t.oid.is_none_or(|oid| sites.relations.contains(&oid)))
 }
 
 /// The definitions of the views that a statement names and of the views that they read, for
@@ -284,6 +392,26 @@ pub fn schema_fingerprint(
     let own = own_schema(engine);
     let named =
         |t: &CatalogTable| unread || t.schema == own && words.contains(&t.name.to_lowercase());
+    let mut forms: Vec<String> = reached_relations(catalog, named)
+        .map(|t| format!("{t:?}"))
+        .collect();
+    // What a view selects, so that a view made again with another condition is another form.
+    forms.extend(views.iter().map(|v| format!("{v:?}")));
+    forms.sort();
+    let mut h = blake3::Hasher::new();
+    for f in &forms {
+        h.update(&(f.len() as u64).to_le_bytes());
+        h.update(f.as_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// The relations that `named` picks, and from there at every depth the child tables and the tables that
+/// refer to one with a foreign key.
+fn reached_relations(
+    catalog: &Catalog,
+    named: impl Fn(&CatalogTable) -> bool,
+) -> impl Iterator<Item = &CatalogTable> {
     let mut picked: Vec<bool> = catalog.tables.iter().map(named).collect();
     // Until nothing is added: the children of a picked table, and the tables that refer to one (a
     // delete can go on from table to table through `ON DELETE CASCADE`).
@@ -310,22 +438,12 @@ pub fn schema_fingerprint(
             break;
         }
     }
-    let mut forms: Vec<String> = catalog
+    catalog
         .tables
         .iter()
-        .zip(&picked)
-        .filter(|(_, p)| **p)
-        .map(|(t, _)| format!("{t:?}"))
-        .collect();
-    // What a view selects, so that a view made again with another condition is another form.
-    forms.extend(views.iter().map(|v| format!("{v:?}")));
-    forms.sort();
-    let mut h = blake3::Hasher::new();
-    for f in &forms {
-        h.update(&(f.len() as u64).to_le_bytes());
-        h.update(f.as_bytes());
-    }
-    *h.finalize().as_bytes()
+        .zip(picked)
+        .filter(|(_, p)| *p)
+        .map(|(t, _)| t)
 }
 
 /// The access of an agent right before its approval is taken: the checks of the start of the call
@@ -665,6 +783,60 @@ mod tests {
             |engine| rules::statement_words(engine, "insert into sink select k from 'Keys'");
         assert!(classes.has_secret(Some(&words(EngineKind::Sqlite))));
         assert!(!classes.has_secret(Some(&words(EngineKind::Postgres))));
+    }
+
+    /// T-573: what decides without the catalog. An event trigger counts for every change, also for
+    /// one that starts nothing by itself.
+    #[test]
+    fn the_words_say_whether_a_change_starts_code() {
+        use SecretReach::{Everything, Names, Nothing, Rows};
+        let set = |names: &[&str]| BTreeSet::from_iter(names.iter().map(|n| n.to_string()));
+        let (none, leak) = (set(&[]), set(&["leak"]));
+        let code = |events, anywhere| CodeSites {
+            functions: leak.clone(),
+            events,
+            anywhere,
+            ..CodeSites::default()
+        };
+        for (sites, reach, called, want) in [
+            (code(false, false), Nothing, None, Some(false)),
+            (code(false, false), Nothing, Some(&none), Some(false)),
+            (code(false, false), Nothing, Some(&leak), Some(true)),
+            (code(false, false), Names, Some(&none), None),
+            (code(false, false), Rows, Some(&none), None),
+            (code(false, false), Everything, Some(&none), Some(true)),
+            (code(false, true), Nothing, None, Some(false)),
+            (code(false, true), Nothing, Some(&none), Some(true)),
+            (code(true, false), Nothing, None, Some(true)),
+        ] {
+            assert_eq!(
+                starts_code(&sites, reach, called),
+                want,
+                "{sites:?} {reach:?} {called:?}"
+            );
+        }
+    }
+
+    /// T-573: a table of another schema counts too, and only the tables that the change can mean.
+    #[test]
+    fn code_on_a_table_of_any_schema_is_reached() {
+        let other = CatalogTable {
+            schema: "h".into(),
+            ..table(2, "pots", &["id"], &[])
+        };
+        let catalog = Catalog {
+            tables: vec![table(1, "notes", &["id"], &[]), other],
+        };
+        let sites = CodeSites {
+            relations: [2].into(),
+            ..CodeSites::default()
+        };
+        let reached = |sql: &str| {
+            let words = rules::statement_words(EngineKind::Postgres, sql);
+            reaches_code(&sites, &words, &catalog)
+        };
+        assert!(reached("insert into h.pots (id) values (1)"));
+        assert!(!reached("insert into notes (id) values (1)"));
     }
 
     /// Defaults of another table, which the approval does not bind.

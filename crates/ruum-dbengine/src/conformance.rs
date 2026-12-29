@@ -1457,6 +1457,10 @@ pub async fn tenant_code(engine: &dyn DatabaseEngine) {
         engine.tenant_code_on_live(f.db()).await.unwrap(),
         "an engine with a lens finds the tenant's trigger (it must not keep the trait's default)"
     );
+    assert!(
+        !engine.code_sites(f.db()).await.unwrap().is_empty(),
+        "an engine with a lens finds where the tenant's code runs (T-573)"
+    );
 }
 
 /// The app roles of a binding (card D-5; decisions 0004-14 and 0004-32): one role per

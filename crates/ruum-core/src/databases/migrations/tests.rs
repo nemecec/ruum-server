@@ -3074,6 +3074,138 @@ async fn an_agents_migration_never_moves_a_secret_on_postgres() {
     pg_drop(&w, &[node]).await;
 }
 
+/// T-573: a function that the database had before can read a `secret` column and write it elsewhere.
+/// An agent's change that can start one is refused, by its name or through a table; a change that
+/// reaches none still only waits for a person.
+#[tokio::test]
+async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() {
+    use crate::databases::query::{QueryRequest, query};
+    let Some((w, _engine)) = pg_world().await else {
+        return;
+    };
+    let node = pg_database(&w, "pg code reach").await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let init = with_classes(
+        req(
+            "0001_init",
+            "create table keys (id integer primary key, k text);\n\
+             create table plants (id integer primary key, name text, updated_at timestamptz);\n\
+             create function leak() returns text language sql volatile as $$ select max(k) from keys $$;\n\
+             create function copy_key() returns trigger language plpgsql as \
+               $$ begin new.name := leak(); return new; end $$;\n\
+             create function stamp() returns trigger language plpgsql as \
+               $$ begin new.updated_at := now(); return new; end $$;\n\
+             create trigger stamp before update on plants for each row execute function stamp();\n\
+             create table pots (id integer primary key, name text);\n\
+             create trigger pots_copy before insert or update on pots for each row execute function copy_key();\n\
+             create table lids (id integer primary key, pot integer references pots on delete cascade);\n\
+             create table boxes (id integer primary key);\n\
+             create table beds (id integer primary key, box integer references boxes on delete set null, name text);\n\
+             create trigger beds_copy before update on beds for each row execute function copy_key();\n\
+             create table tags (id integer primary key, name text default leak());\n\
+             create table notes (id integer primary key, name text)",
+        ),
+        &[("public.keys.k", DataClass::Secret)],
+    );
+    ran(db.apply_migration(&a, node, init, "").await.unwrap());
+    let agent = agent_of(&w, w.alice, Role::Manage).await;
+    let ac = agent_ctx(&agent);
+    give_write_live(&w, node, &agent).await;
+    for up in [
+        // By name.
+        "insert into notes select 1, leak()",
+        "insert into notes select 1, \"leak\" /* a */ ()",
+        "insert into notes select 1, LEAK()",
+        "alter table notes alter column name set default leak()",
+        "create table more (id integer, name text default leak())",
+        "alter table notes add constraint c check (name <> leak())",
+        // Through the table.
+        "insert into pots values (1, 'a')",
+        "insert into tags (id) values (1)",
+        "alter table pots rename column name to title",
+        // Through a foreign key: the delete updates `beds`.
+        "delete from boxes where id = 1",
+    ] {
+        let r = db
+            .apply_migration(&ac, node, req("0002_code", up), "")
+            .await;
+        let (status, name, text) = code(r);
+        assert_eq!(
+            (status, name.as_str()),
+            (403, "class_read_required"),
+            "{up}"
+        );
+        assert!(text.contains("leave the function"), "{up}: {text}");
+    }
+    for (name, up) in [
+        ("0003_stamped", "update plants set name = 'x' where id = 1"),
+        ("0004_plain", "insert into notes values (1, 'a')"),
+        ("0005_column", "alter table pots add column size integer"),
+        ("0006_drop", "drop trigger pots_copy on pots"),
+        ("0007_child", "insert into lids (id) values (1)"),
+    ] {
+        approval(
+            db.apply_migration(&ac, node, req(name, up), "")
+                .await
+                .unwrap(),
+        );
+    }
+    // An operator can start one in any expression, so only a drop, a comment or a view waits.
+    let operator = "create operator ## (rightarg = text, function = shown)";
+    let shown = "create function shown(text) returns text language sql as $$ select leak() $$";
+    let own = req("0002_operator", &format!("{shown};\n{operator}"));
+    ran(db.apply_migration(&a, node, own, "").await.unwrap());
+    let up = "alter table notes add constraint c check (## name <> 'x')";
+    let r = db
+        .apply_migration(&ac, node, req("0008_check", up), "")
+        .await;
+    assert_eq!(code(r).1, "class_read_required");
+    let up = "comment on table notes is 'x'";
+    approval(
+        db.apply_migration(&ac, node, req("0009_comment", up), "")
+            .await
+            .unwrap(),
+    );
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            req("0010_operator", "drop operator ## (none, text)"),
+            "",
+        )
+        .await
+        .unwrap());
+    // A schema change through `queryDatabase`: refused before a person is asked.
+    let statement = |sql: &str| QueryRequest {
+        sql: sql.into(),
+        params: Vec::new(),
+        mode: Some(StatementMode::Write),
+        max_rows: None,
+        timeout_ms: None,
+        approval_id: None,
+    };
+    let e = query(
+        db,
+        &ac,
+        node,
+        statement("alter table notes alter column name set default leak()"),
+    )
+    .await
+    .unwrap_err()
+    .to_api();
+    assert_eq!(e.code, ErrorCode::ClassReadRequired, "{e:?}");
+    query(
+        db,
+        &ac,
+        node,
+        statement("alter table notes add column size integer"),
+    )
+    .await
+    .unwrap();
+    pg_drop(&w, &[node]).await;
+}
+
 /// D2-5: direct `applyDatabaseMigration` writes an open-outcome intent row before running `up`
 /// and resolves it once the outcome is known (clean apply or clean SQL failure); an unresolved
 /// intent row stays visible in `listDatabaseMigrations` and blocks a subsequent publish batch.

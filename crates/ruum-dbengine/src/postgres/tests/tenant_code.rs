@@ -619,12 +619,15 @@ async fn an_event_trigger_of_the_owner_counts_as_tenant_code_and_stops_masked_wr
         },
         "the event trigger sets the event_triggers clause alone"
     );
+    let sites = engine.code_sites(f.db()).await.unwrap();
+    assert!(sites.events && !sites.is_empty(), "{sites:?}");
     masked_writes_are_refused(&engine, &f, "an event trigger").await;
     superuser(
         &db,
         "DROP EVENT TRIGGER ruum_test_evt; DROP SCHEMA ruum_test_su CASCADE;",
     );
     assert_eq!(found(&engine, &f).await, TenantCode::default(), "dropped");
+    assert!(engine.code_sites(f.db()).await.unwrap().is_empty());
 }
 
 /// Each function slot of a type (decision 0004-39 (e); STATUS "Next cards" 0): a type whose
@@ -724,5 +727,121 @@ async fn each_function_slot_of_a_type_is_checked() {
             ),
         );
         assert!(!unvetted("public.slot_r").await, "{slot}: put back");
+    }
+}
+
+/// T-573: where a write starts a function of the tenant, one place at a time. A stamp trigger, a
+/// built-in function and the functions of an extension are no such place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_place_that_starts_a_function_is_found() {
+    let Some(engine) = engine().await else { return };
+    let f = plain_fixture(&engine, &["citext"]).await;
+    as_owner(
+        &engine,
+        &f,
+        "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN NEW.n := 0; RETURN NEW; END $$; \
+         CREATE TRIGGER stamp BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION stamp(); \
+         ALTER TABLE t ADD COLUMN at timestamptz DEFAULT now(); \
+         CREATE VIEW plain AS SELECT id, upper(body) AS b FROM t",
+    )
+    .await;
+    assert!(engine.code_sites(f.db()).await.unwrap().is_empty());
+    as_owner(
+        &engine,
+        &f,
+        "CREATE FUNCTION f(x integer) RETURNS integer LANGUAGE plpgsql IMMUTABLE AS \
+           $$ BEGIN RETURN x; END $$; \
+         CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN PERFORM f(1); RETURN NEW; END $$",
+    )
+    .await;
+    let sites = engine.code_sites(f.db()).await.unwrap();
+    assert_eq!(
+        sites
+            .functions
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["f", "trg"]
+    );
+    assert!(sites.relations.is_empty() && !sites.anywhere, "{sites:?}");
+    let oid = {
+        let catalog = engine.catalog(f.db()).await.unwrap();
+        catalog.table("public", "t").unwrap().oid.unwrap()
+    };
+    // The table `t`, or (`None`) no table that can be named.
+    let cases: [(&str, &str, Option<u32>); 12] = [
+        (
+            "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW WHEN (f(NEW.n) > 0) \
+             EXECUTE FUNCTION stamp()",
+            "DROP TRIGGER x ON t",
+            Some(oid),
+        ),
+        (
+            "CREATE TRIGGER x AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION trg()",
+            "DROP TRIGGER x ON t",
+            Some(oid),
+        ),
+        (
+            "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION \
+             tsvector_update_trigger(tsv, 'pg_catalog.simple', body)",
+            "DROP TRIGGER x ON t",
+            Some(oid),
+        ),
+        (
+            "CREATE RULE x AS ON INSERT TO t DO ALSO INSERT INTO audit VALUES ('x')",
+            "DROP RULE x ON t",
+            Some(oid),
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN n SET DEFAULT f(1)",
+            "ALTER TABLE t ALTER COLUMN n DROP DEFAULT",
+            Some(oid),
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN body SET DEFAULT table_to_xml('audit', true, true, '')::text",
+            "ALTER TABLE t ALTER COLUMN body DROP DEFAULT",
+            Some(oid),
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT x CHECK (f(n) >= 0)",
+            "ALTER TABLE t DROP CONSTRAINT x",
+            Some(oid),
+        ),
+        ("CREATE INDEX x ON t (f(n))", "DROP INDEX x", Some(oid)),
+        (
+            "ALTER TABLE t ADD COLUMN g integer GENERATED ALWAYS AS (f(n)) STORED",
+            "ALTER TABLE t DROP COLUMN g",
+            Some(oid),
+        ),
+        (
+            "CREATE DOMAIN x AS integer CHECK (f(VALUE) > 0)",
+            "DROP DOMAIN x",
+            None,
+        ),
+        (
+            "CREATE OPERATOR ## (RIGHTARG = integer, FUNCTION = f)",
+            "DROP OPERATOR ## (NONE, integer)",
+            None,
+        ),
+        (
+            "CREATE TYPE pair AS (a integer); CREATE FUNCTION p(x pair) RETURNS integer LANGUAGE sql \
+             IMMUTABLE AS $$ SELECT 1 $$; CREATE CAST (pair AS integer) WITH FUNCTION p(pair)",
+            "DROP CAST (pair AS integer); DROP FUNCTION p(pair); DROP TYPE pair",
+            None,
+        ),
+    ];
+    for (make, drop, want) in cases {
+        as_owner(&engine, &f, make).await;
+        let sites = engine.code_sites(f.db()).await.unwrap();
+        assert_eq!(sites.relations.iter().next().copied(), want, "{make}");
+        assert_eq!(sites.anywhere, want.is_none(), "{make}");
+        as_owner(&engine, &f, drop).await;
+        let sites = engine.code_sites(f.db()).await.unwrap();
+        assert!(
+            sites.relations.is_empty() && !sites.anywhere,
+            "{drop}: {sites:?}"
+        );
     }
 }
