@@ -25,6 +25,7 @@
 mod allow;
 mod app_roles;
 mod catalog;
+mod code_sites;
 mod copy;
 mod depends;
 mod errors;
@@ -628,6 +629,15 @@ impl DatabaseEngine for PostgresEngine {
         let out = depends::tenant_code(&mut conn, state.meta.role(RoleKind::Owner)).await;
         let _ = sqlx::Connection::close(conn).await;
         Ok(out?.any())
+    }
+
+    async fn code_sites(&self, db: &DatabaseRef) -> Result<CodeSites, EngineError> {
+        let state = self.resolve(db).await?;
+        let _gate = self.enter(&state).await?;
+        let mut conn = self.dbhost(&state.name).await?;
+        let out = code_sites::read(&mut conn, state.meta.role(RoleKind::Owner)).await;
+        let _ = sqlx::Connection::close(conn).await;
+        out
     }
 
     async fn size_bytes(&self, db: &DatabaseRef) -> Result<u64, EngineError> {

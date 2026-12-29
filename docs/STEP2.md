@@ -353,6 +353,10 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
   (query layer first, engine second). Masked views never let a write copy a real value.
 - **Agent migrations on real data** (live, or a `full` branch) run as `owner`, so they always
   wait for an approval by a person (reason `migration`), on top of `write_live`.
+- **Code that the database has already** (decision 0004-41, backlog T-573). While a column is `secret`, a
+  migration or a schema change of an agent that can start a function of the tenant is refused with
+  `403 class_read_required`: by its name, or through a trigger, a rule, a default, a check or an index of a
+  table that it reaches. A person with `manage` makes that change.
 - **Errors are sanitized** for agents and for people without `manage`: the SQLSTATE, a fixed
   text per SQLSTATE and object names; never `DETAIL`, `HINT` or `CONTEXT`. Status messages and
   stored migration errors are sanitized for everyone.

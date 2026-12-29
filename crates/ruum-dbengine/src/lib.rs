@@ -136,6 +136,15 @@ pub trait DatabaseEngine: Send + Sync {
         Ok(false)
     }
 
+    /// The functions of the tenant and where a write starts them: an agent's change that reaches
+    /// one is refused while the database has a `secret` column (backlog T-573). The default (none)
+    /// is right only for an engine without a lens, as for [`Self::tenant_code_on_live`]; the same
+    /// conformance case checks it.
+    async fn code_sites(&self, db: &DatabaseRef) -> Result<CodeSites, EngineError> {
+        let _ = db;
+        Ok(CodeSites::default())
+    }
+
     /// The size of the database in bytes (`databases.size_bytes`).
     async fn size_bytes(&self, db: &DatabaseRef) -> Result<u64, EngineError>;
 

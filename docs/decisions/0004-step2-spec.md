@@ -1394,3 +1394,36 @@ fail that test. For (i): one API case that sends `classes: []` and gets `422`.
 **Changes.** `crates/ruum-core/src/databases/access/approvals/mod.rs` (the read path and the
 decision), the description of `DatabaseApproval.statement` in `contracts/openapi.yaml`, the card
 text of A-2 in `docs/STEP2.md`, the tests and the mutation above. All of this is in card A-2.
+
+## 41. An agent's change never starts code of the database beside a `secret` column (backlog T-573)
+
+Status: `provisional` (design 18.9). Built with card DB-GATE-2; it carries 38 and decision A2W-2 on to
+functions.
+
+**Problem.** A migration of an agent on real data, and a schema change of an agent through the query API,
+run as the owner of the tables and wait for a person. A change that can move a `secret` value is refused,
+because the approval does not show it. But the check read the change only. A function that the database had
+before can read a `secret` column too, and the change shows only its name, or not even that: a trigger, a
+default or a check of a table starts it.
+
+**Decision.**
+
+- (a) **Refused, not asked** (`403 class_read_required`). Neither the change nor its approval shows what the
+  function reads, so a person cannot decide it. This is the rule for changes that move a `secret` value.
+- (b) **Only while the database has a `secret` column.** Without one, nothing changes.
+- (c) **Two ways to start a function count.** The change names one where it can be a call, or it writes rows,
+  renames or retypes in a table where a write starts one: a trigger, a rule, a default, a check, a generated
+  column, an index. Foreign keys and child tables count at every depth. When an operator, a cast or a type
+  calls a function, no name shows it, so then only a drop, a comment or a view waits for a person. An event
+  trigger (only a superuser can make one) starts with every schema change, so with one nothing waits.
+- (d) **What a function reads is not judged.** Its body is text. One form is known to read nothing: a trigger
+  that only sets columns of the new row to a constant, the time or a random ID (`updated_at`). It does not count.
+- (e) **Few false refusals.** A change that adds a table or a column, drops something, or writes rows in a table
+  without such code waits for a person as before.
+
+**Open.** The rule has edges that it does not cover, and SQLite has no rule yet; both are rows of
+`docs/backlog/2027-01-04-dbgate2.md` (DG2-1, DG2-2).
+
+**Tests.** `an_agents_change_never_starts_a_function_beside_a_secret_on_postgres` (core),
+`each_place_that_starts_a_function_is_found` and `only_a_body_that_reads_nothing_is_harmless` (engine), and five
+mutations (`databases-query-code-reach-*`, `dbengine-code-sites-*`).
