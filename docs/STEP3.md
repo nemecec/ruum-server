@@ -3972,6 +3972,18 @@ Choices of run 49 (TELE-KEEP, T-508, DBCOPY, DB-CLASSES, INV-ROLE; provisional, 
 Milestones after run 49: unchanged from run 48. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
 not built.
 
+Choices of run 50 (SMALL-48, WEB-48, A2W-2, GW-FEED; provisional, `docs/digests/2027-01-03-run50.md`):
+
+- **Migrations 0097** (A2W-2: a column with a constant default) and **0098** (GW-FEED: two tables and two functions). The release before (run 49) works with both.
+- **SMALL-48**: the browser keeps the address of a sign-in for 4 hours, the sign-in itself 20 minutes (P-285). The version of a template of the own space also holds the hash of its content.
+- **WEB-48**: a manager confirms or changes the class of a log field in the settings of the app (P-286).
+- **A2W-2**: a renamed secret column stays secret until a person confirms its class (P-287). **The data cluster does not go on next to a server older than run 50**, also not after a rollback, and not before T-595 and T-604.
+- **GW-FEED**: a gateway hears of a change within a second; without the feed the 3 seconds of the caches hold (P-288).
+- **The integration**: a sign-out names its sign-ins to apps in one statement, at most 10,000.
+
+Milestones after run 50: unchanged from run 49. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
+not built.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
