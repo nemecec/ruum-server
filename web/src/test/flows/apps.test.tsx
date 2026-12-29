@@ -415,6 +415,7 @@ describe('apps (card UI-APPS)', () => {
     }
     preview.bindings = [{ name: 'garden', kind: 'database_branch', target_node_id: appIds.site, target_name: 'garden.db', role: 'view', api: null, scopes: [], granted_by: byUser() }]
     preview.migrations = [{ binding: 'garden', database_id: appIds.site, name: '0001_favourites', status: 'applied' }]
+    s.publishMigrations = [{ ...preview.migrations[0], closed_to_public: ['table public.favourites', 'routine public.count()'] }]
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
@@ -426,7 +427,12 @@ describe('apps (card UI-APPS)', () => {
     expect(within(changes).getAllByText('Added:').length).toBeGreaterThan(0)
     expect(within(d).getByText('Ruum opened 3 pages in a browser: no errors.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Publish' }))
-    expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
+    expect(await screen.findByText('Garden planner is live! Version 3. Its database is less open now.')).toBeInTheDocument()
+    // The version page names what the migration closed.
+    await user.click(screen.getByRole('button', { name: 'Show details' }))
+    expect(
+      await screen.findByText('After migration garden/0001_favourites, only connected apps and people with access can use: table public.favourites, routine public.count().'),
+    ).toBeInTheDocument()
   })
 
   it('names the internet addresses and the scheduled jobs at a first publish, never "Only the code is new" (card PUBLISH-2)', async () => {

@@ -87,6 +87,8 @@ export function Dialog(props: {
 export function ConfirmDialog(props: {
   title: string
   message: ReactNode
+  /** Supplementary controls outside the accessible description. */
+  children?: ReactNode
   confirmLabel: string
   /** True while the person cannot confirm yet (the message still loads). */
   confirmDisabled?: boolean
@@ -102,6 +104,7 @@ export function ConfirmDialog(props: {
     <Dialog title={props.title} open onClose={() => !busy && props.onClose()} describedBy={messageId} closeDisabled={busy}>
       <Stack gap={4}>
         <div id={messageId}>{props.message}</div>
+        {props.children}
         <ErrorNote error={error} />
         <Actions>
           <Button disabled={busy} onClick={props.onClose}>{t('ui.cancel')}</Button>

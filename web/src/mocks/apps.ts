@@ -23,6 +23,8 @@ type AppState = {
   settings: Schemas['AppSettings']
   slug: string
   deployments: Deployment[]
+  /** Results from the mock live database for the next publish. */
+  publishMigrations?: Deployment['migrations']
   liveId: string | null
   roles: Schemas['AppRole'][]
   grants: Schemas['AppRoleGrant'][]
@@ -555,6 +557,16 @@ function mockCanManageRoles(s: AppState): boolean {
   )
 }
 
+function withoutClosedNames(run: Deployment['migrations'][number]) {
+  const result = { ...run }
+  delete result.closed_to_public
+  return result
+}
+
+function deploymentView(d: Deployment, s: AppState): Deployment {
+  return s.perms.deploy ? d : { ...d, migrations: d.migrations.map(withoutClosedNames) }
+}
+
 function view(node: Node, s: AppState): App {
   const live = s.deployments.find((d) => d.id === s.liveId) ?? null
   const updating = s.deployments.some((d) => d.environment === 'live' && d.state === 'running')
@@ -565,8 +577,8 @@ function view(node: Node, s: AppState): App {
     slug: s.slug,
     url: address(s),
     status: { state, reason: live ? null : 'no_deployment', message: null, at: live?.published_at ?? node.created_at },
-    live_deployment: live,
-    previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready'),
+    live_deployment: live && deploymentView(live, s),
+    previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready').map((d) => deploymentView(d, s)),
     my_permissions: { ...s.perms, manage_roles: mockCanManageRoles(s) },
   }
 }
@@ -598,6 +610,8 @@ function goLive(node: Node, s: AppState, from: Deployment): Deployment {
     created_at: at,
     published_at: at,
   }
+  live.migrations = (from.environment === 'preview' && s.publishMigrations) || from.migrations.map(withoutClosedNames)
+  delete s.publishMigrations
   live.url = address(s, live)
   s.deployments.unshift(live)
   s.logs.set(live.id, [logLine(live, at, 'switched the address to this version')])
@@ -746,7 +760,7 @@ export const appHandlers: HttpHandler[] = [
     advance(s)
     const env = query.get('environment')
     return page(
-      s.deployments.filter((d) => !env || d.environment === env),
+      s.deployments.filter((d) => !env || d.environment === env).map((d) => deploymentView(d, s)),
       query,
     )
   }),
@@ -803,12 +817,13 @@ export const appHandlers: HttpHandler[] = [
     advance(s)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
-    return d
+    return deploymentView(d, s)
   }),
   route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, body, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
+    if (!s.perms.publish) throw new Fail(403, 'permission_denied', 'Publishing needs edit on the app.')
     if (d.id === s.liveId) return d
     const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
     if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')

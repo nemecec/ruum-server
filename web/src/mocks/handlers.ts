@@ -5,10 +5,25 @@ import { http, HttpResponse, type HttpHandler } from 'msw'
 import { blake3Hex } from '../upload/chunker'
 import type { paths, Schemas } from '../api/client'
 import { type CreateUploadRequest, type Upload } from '../api/uploads'
+import { endsSentInvitations, grantsMore, invitationAddress, sentBy, type MemberAccess } from '../pages/admin/memberAccess'
 import { databaseHandlers } from './databases'
 import { platformHandlers } from './platform'
 import { WEB_VERSION } from '../app/version'
 import { byUser, db, ids, userRef } from './db'
+
+function openInvitation(i: Schemas['Invitation']): boolean {
+  return !i.accepted_at && Date.parse(i.expires_at) > Date.now()
+}
+
+/** Members in the mock data have verified addresses. */
+function endMemberInvitations(member: Schemas['Member'], before: MemberAccess, target: MemberAccess | null) {
+  const address = invitationAddress(member.email)
+  db.invitations = db.invitations.filter((i) => {
+    if (i.tenant_id !== member.tenant_id || !openInvitation(i)) return true
+    if (endsSentInvitations(before, target) && sentBy(i, member)) return false
+    return invitationAddress(i.email) !== address || !grantsMore(i, target)
+  })
+}
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete'
 type Op<P extends keyof paths, M extends Method> = NonNullable<paths[P][M]>
@@ -523,14 +538,10 @@ export const handlers: HttpHandler[] = [
     // The content role applies only to members (decision 0003-1): another role clears it, a member
     // who stays a member keeps it when it is left out, and it is refused with another role.
     if (body.content_role && body.role !== 'member') throw new Fail(422, 'validation_failed', 'content_role needs role member.')
-    const oldRole = m.role
+    const previous = { ...m }
     m.content_role = body.role === 'member' ? (body.content_role ?? (m.role === 'member' ? (m.content_role ?? 'manage') : 'manage')) : null
     m.role = body.role
-    if ((oldRole === 'admin' || oldRole === 'owner') && body.role !== 'admin' && body.role !== 'owner') {
-      db.invitations = db.invitations.filter(
-        (i) => i.tenant_id !== params.tenant_id || (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) !== m.user_id,
-      )
-    }
+    if (grantsMore(previous, m)) endMemberInvitations(m, previous, m)
     return m
   }),
   route('delete', '/v1/tenants/{tenant_id}/members/{user_id}', ({ params }) => {
@@ -539,13 +550,11 @@ export const handlers: HttpHandler[] = [
     if (!m) throw notFound('Member')
     if (m.role === 'owner') throw new Fail(409, 'conflict', 'Make another member the owner first.')
     db.members = db.members.filter((x) => x !== m)
-    db.invitations = db.invitations.filter(
-      (i) => i.tenant_id !== params.tenant_id || (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) !== m.user_id,
-    )
+    endMemberInvitations(m, m, null)
   }),
   route('get', '/v1/tenants/{tenant_id}/invitations', ({ params, query }) => {
     requireAdmin(params.tenant_id)
-    return page(db.invitations.filter((i) => i.tenant_id === params.tenant_id && !i.accepted_at), query)
+    return page(db.invitations.filter((i) => i.tenant_id === params.tenant_id && openInvitation(i)), query)
   }),
   route(
     'post',
@@ -571,7 +580,7 @@ export const handlers: HttpHandler[] = [
   ),
   route('delete', '/v1/tenants/{tenant_id}/invitations/{invitation_id}', ({ params }) => {
     requireAdmin(params.tenant_id)
-    db.invitations = db.invitations.filter((i) => i.id !== params.invitation_id)
+    db.invitations = db.invitations.filter((i) => i.tenant_id !== params.tenant_id || i.id !== params.invitation_id)
   }),
   route(
     'post',

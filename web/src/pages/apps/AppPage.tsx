@@ -503,6 +503,7 @@ export function PublishDialog(props: {
 }) {
   const { d, app, numbers, back } = props
   const { toast } = useToast()
+  const navigate = useNavigate()
   const { tenant, isAdmin } = useTenant()
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -663,6 +664,17 @@ export function PublishDialog(props: {
     }
     props.onClose()
     props.onDone(res)
+    const published = res
+    if (!back && published?.migrations.some((m) => m.closed_to_public?.length)) {
+      // The version page names what each migration closed: too long for a toast.
+      toast(t('apps.publish.doneClosed', { app: appName, n: next }), {
+        action: {
+          label: t('apps.publish.showVersion'),
+          run: () => navigate(tenantPath(tenant.id, 'apps', app.node.id, 'versions', published.id)),
+        },
+      })
+      return
+    }
     toast(
       back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: appName, n: next }),
       back && live

@@ -459,7 +459,7 @@ function seed() {
       role: 'member',
       invited_by: byUser(),
       created_at: '2026-11-01T10:00:00Z',
-      expires_at: '2026-11-15T10:00:00Z',
+      expires_at: new Date(Date.now() + 14 * 86400_000).toISOString(),
       accepted_at: null,
     },
   ]

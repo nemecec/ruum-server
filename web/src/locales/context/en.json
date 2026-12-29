@@ -1694,6 +1694,16 @@
       "tone": "playful",
       "maxLength": 60
     },
+    "apps.publish.doneClosed": {
+      "description": "Toast after a publish whose migrations closed tables or routines that every user of the database could use before. The button beside it (apps.publish.showVersion) opens the version, which names them. {app} is the app, {n} the version.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.publish.showVersion": {
+      "description": "Button in the toast apps.publish.doneClosed: opens the page of the new version.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
     "apps.publish.first": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog text for the first publish.",
       "tone": "calm",
@@ -3908,6 +3918,11 @@
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database that is updating.",
       "tone": "neutral",
       "maxLength": 80
+    },
+    "database.migration.closed": {
+      "description": "Page of an app version: what a migration of its publish closed. Before it, every user of the database could use these; now only the apps that are connected to the database and people who have access to it. {migration} is the name of the connection and of the migration; {objects} lists tables and routines as the database names them.",
+      "tone": "calm",
+      "maxLength": 150
     },
     "database.migration.status": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status badge of a migration in the list.",
@@ -6204,6 +6219,21 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "members.invitations.higher": {
+      "description": "Dialog that lowers the role of a person: heading of the open invitations in this space, to anyone, that give more than the new role. The admin can cancel them there.",
+      "tone": "calm",
+      "maxLength": 65
+    },
+    "members.invitations.others": {
+      "description": "Dialog that removes a person: heading of the open invitations in this space, to anyone, that do not end because this person sent them. The admin can cancel them there.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "members.invitations.waiting": {
+      "description": "Dialog that removes a person or lowers their role. {n} counts the open invitations to their {email} that give more than the new role, without those the person sent. They end only when a sign-in provider verified the address, and the page does not know whether it did.",
+      "tone": "calm",
+      "maxLength": 140
+    },
     "members.locked.lastOwner": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Why the role cannot change: a space needs one owner.",
       "tone": "calm",
@@ -6218,6 +6248,21 @@
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Why the role cannot change: nobody changes their own role.",
       "tone": "calm",
       "maxLength": 90
+    },
+    "members.lower.confirm": {
+      "description": "Confirmation button for lowering a member’s access.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "members.lower.message": {
+      "description": "Lower-access confirmation. {name} names the member and {role} is the selected space role or content role label.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "members.lower.title": {
+      "description": "Confirmation title for lowering a role or content role. {name} is the person affected.",
+      "tone": "calm",
+      "maxLength": 85
     },
     "members.more": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Accessible name of the more button of {name}.",
@@ -6235,12 +6280,12 @@
       "maxLength": 110
     },
     "members.invitations.counting": {
-      "description": "Members tab, dialog that removes a person or lowers their role: shown for a few seconds while the open invitations the person sent are counted. The button waits.",
+      "description": "Dialog that removes a person or lowers their role: shown while the open invitations of the space load. The button does not wait.",
       "tone": "calm",
-      "maxLength": 60
+      "maxLength": 50
     },
     "members.invitations.unknown": {
-      "description": "Members tab, dialog that removes a person or lowers their role: shown when the open invitations the person sent could not be counted in time. The person can go on.",
+      "description": "Dialog that removes a person or lowers their role: the open invitations could not be loaded. {sent} is yes when the change also cancels the invitations that the person sent.",
       "tone": "calm",
       "maxLength": 110
     },
