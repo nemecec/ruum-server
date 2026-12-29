@@ -1091,16 +1091,22 @@ impl Footprint {
         let is_column = |t: &T| t.name(fold).is_some_and(|n| tables.has_column(&n));
         f.destructive_reasons = destructive_reasons(&ts, fold, &is_column);
         use crate::databases::access::approvals::ApprovalReason;
-        if ts
+        let deletes = ts
             .windows(2)
-            .any(|w| w[0].is_kw("THEN") && w[1].is_kw("DELETE"))
-            && !f
-                .destructive_reasons
-                .contains(&ApprovalReason::DeleteWithoutWhere)
-            && merge_needs_approval(engine, sql, &is_column)
-        {
-            f.destructive_reasons
-                .push(ApprovalReason::DeleteWithoutWhere);
+            .any(|w| w[0].is_kw("THEN") && w[1].is_kw("DELETE"));
+        let updates = ts
+            .windows(3)
+            .any(|w| w[0].is_kw("THEN") && w[1].is_kw("UPDATE") && w[2].is_kw("SET"));
+        for (there, reason) in [
+            (deletes, ApprovalReason::DeleteWithoutWhere),
+            (updates, ApprovalReason::UpdateWithoutWhere),
+        ] {
+            if there
+                && !f.destructive_reasons.contains(&reason)
+                && merge_needs_approval(engine, sql, reason, &is_column)
+            {
+                f.destructive_reasons.push(reason);
+            }
         }
         f.destructive = !f.destructive_reasons.is_empty();
         f.writes = writes(&ts);
@@ -1883,12 +1889,15 @@ fn destructive_reasons(
     out
 }
 
-/// A matched deletion needs a condition on the target, in the join or in its own clause.
+/// Whether a clause of a `MERGE` that deletes or updates (`reason`) has no condition on the target:
+/// neither in the join (which counts for the rows that it finds) nor in its own clause.
 fn merge_needs_approval(
     engine: EngineKind,
     sql: &str,
+    reason: crate::databases::access::approvals::ApprovalReason,
     is_column: &(dyn Fn(&T) -> bool + Sync),
 ) -> bool {
+    use crate::databases::access::approvals::ApprovalReason;
     use sqlparser::ast::{Expr, MergeAction, MergeClauseKind, Statement, TableFactor};
 
     fn collect<'a>(s: &'a Statement, merges: &mut Vec<&'a sqlparser::ast::Merge>) {
@@ -1929,7 +1938,12 @@ fn merge_needs_approval(
                 };
                 let join_restricts = restricted(&m.on);
                 m.clauses.iter().any(|clause| {
-                    matches!(clause.action, MergeAction::Delete { .. })
+                    let concerned = match clause.action {
+                        MergeAction::Delete { .. } => reason == ApprovalReason::DeleteWithoutWhere,
+                        MergeAction::Update(_) => reason == ApprovalReason::UpdateWithoutWhere,
+                        _ => false,
+                    };
+                    concerned
                         && !(clause.clause_kind == MergeClauseKind::Matched && join_restricts)
                         && !clause.predicate.as_ref().is_some_and(restricted)
                 })
@@ -2763,6 +2777,12 @@ mod tests {
             ("when not matched by source then delete", true),
             ("when not matched by source and o.id = 1 then delete", false),
             ("when matched then update set id = 2", false),
+            ("when not matched by source then update set id = 2", true),
+            (
+                "when not matched by source and o.id = 1 then update set id = 2",
+                false,
+            ),
+            ("when not matched then insert (id) values (1)", false),
             (
                 "when matched and o.id = 1 then delete when not matched by source then delete",
                 true,
@@ -2777,6 +2797,60 @@ mod tests {
         let inside = "with gone as (merge into orders o using people p on true when matched then \
                       delete returning 1) select count(*) from gone";
         assert!(Footprint::of(EngineKind::Postgres, inside, &classes).destructive());
+    }
+
+    /// A `MERGE` that updates follows the rule of an `UPDATE`, and says so with the same reason.
+    #[test]
+    fn matched_updates_need_a_target_condition() {
+        use crate::databases::access::approvals::ApprovalReason::{
+            DeleteWithoutWhere, UpdateWithoutWhere,
+        };
+        let classes = map();
+        let reasons = |sql: &str| {
+            Footprint::of(EngineKind::Postgres, sql, &classes)
+                .destructive_reasons
+                .clone()
+        };
+        let merge = "merge into orders o using people p on";
+        let change = "then update set amount = 0";
+        for (rest, want) in [
+            (
+                format!("true when matched {change}"),
+                vec![UpdateWithoutWhere],
+            ),
+            (
+                format!("1 = 1 when matched and p.id > 0 {change}"),
+                vec![UpdateWithoutWhere],
+            ),
+            (
+                format!("o.id = p.id or true when matched {change}"),
+                vec![UpdateWithoutWhere],
+            ),
+            (format!("o.id = p.id when matched {change}"), vec![]),
+            (format!("true when matched and o.id = 1 {change}"), vec![]),
+            (
+                format!("o.id = p.id when not matched by source {change}"),
+                vec![UpdateWithoutWhere],
+            ),
+            (
+                format!("true when matched and o.id = 1 then delete when matched {change}"),
+                vec![UpdateWithoutWhere],
+            ),
+            (
+                format!("true when matched and p.id = 1 then delete when matched {change}"),
+                vec![DeleteWithoutWhere, UpdateWithoutWhere],
+            ),
+            ("true when matched then do nothing".to_string(), vec![]),
+        ] {
+            let sql = format!("{merge} {rest}");
+            for sql in [
+                sql.clone(),
+                format!("explain analyze {sql}"),
+                format!("with done as ({sql} returning 1) select count(*) from done"),
+            ] {
+                assert_eq!(reasons(&sql), want, "{sql}");
+            }
+        }
     }
 
     #[test]

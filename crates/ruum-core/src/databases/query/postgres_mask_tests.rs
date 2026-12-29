@@ -3129,6 +3129,16 @@ async fn agent_statement_approvals_end_to_end_on_postgres() {
         )
         .await;
     assert_eq!(matched.reasons, [ApprovalReason::DeleteWithoutWhere]);
+    let matched = pg
+        .pending_approval(
+            &agent,
+            write(
+                "merge into orders using orders as source on true \
+                 when matched then update set label = 'all'",
+            ),
+        )
+        .await;
+    assert_eq!(matched.reasons, [ApprovalReason::UpdateWithoutWhere]);
 
     let approve = |id: Uuid| {
         let s = pg.w.s.databases.clone();

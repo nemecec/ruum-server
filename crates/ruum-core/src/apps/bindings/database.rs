@@ -160,6 +160,9 @@ pub struct DatabaseBindings {
     /// Test seam: the next [`Self::drop_roles`] fails.
     #[cfg(test)]
     pub(crate) fail_next_drop: std::sync::atomic::AtomicBool,
+    /// Every repair of this target fails (card DB-GATE).
+    #[cfg(test)]
+    pub(crate) fail_target: std::sync::Mutex<Option<NodeId>>,
     /// Test seam: the next end waits here after it dropped the roles, before it revokes the
     /// rows.
     #[cfg(test)]
@@ -225,6 +228,8 @@ impl DatabaseBindings {
             fail_next_row: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_drop: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_target: std::sync::Mutex::new(None),
             #[cfg(test)]
             pause_after_drop: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -533,6 +538,10 @@ impl DatabaseBindings {
         tenant: TenantId,
         target: NodeId,
     ) -> Result<usize> {
+        #[cfg(test)]
+        if *self.fail_target.lock().unwrap() == Some(target) {
+            return Err(Error::Internal("test: the repair of a target".into()));
+        }
         let current = match self.row(tenant, target).await? {
             Some(r) if r.engine != EngineKind::Sqlite => self.is_current(tenant, &r, false).await?,
             _ => return Ok(0),
@@ -557,20 +566,33 @@ impl DatabaseBindings {
             .filter(|r| !want.contains_key(&r.binding_id))
             .map(|r| r.binding_id)
             .collect();
+        // A role that fails does not stop the others or the steps after it; the first error is the
+        // answer.
+        let mut failed = None;
         for binding in orphans {
-            self.roles.revoke_binding(tenant, binding).await?;
-            fixed += 1;
+            match self.roles.revoke_binding(tenant, binding).await {
+                Ok(()) => fixed += 1,
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
         for b in want.values() {
             let kind = role_kind(b.role.unwrap_or(Role::View));
             if !have.iter().any(|r| r.binding_id == b.id && r.kind == kind) {
-                self.ensure_role(store, b).await?;
-                fixed += 1;
+                match self.ensure_role(store, b).await {
+                    Ok(_) => fixed += 1,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
             }
         }
         // The engine and the role rows agree (an engine role without a row goes, a row whose
         // engine role is gone gets one again).
-        self.roles.repair_node(tenant, target).await?;
+        if let Err(e) = self.roles.repair_node(tenant, target).await {
+            failed.get_or_insert(e);
+        }
         // `repair_node` makes a role again for each role row it read; on another replica an
         // end may have dropped that role and revoked its row in between (Kimi run 17 B-1d
         // re-check, finding 1). So the role rows and then the binding rows once more: a role
@@ -595,13 +617,17 @@ impl DatabaseBindings {
             .map(|r| r.binding_id)
             .collect();
         for binding in late {
-            self.roles.revoke_binding(tenant, binding).await?;
-            fixed += 1;
+            match self.roles.revoke_binding(tenant, binding).await {
+                Ok(()) => fixed += 1,
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
         if fixed > 0 {
             tracing::warn!(%tenant, %target, fixes = fixed, "the binding repair fixed app roles");
         }
-        Ok(fixed)
+        failed.map_or(Ok(fixed), Err)
     }
 }
 

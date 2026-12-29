@@ -1687,6 +1687,246 @@ async fn a_schema_only_copy_keeps_no_statistics_of_the_source() {
     close(owner).await;
 }
 
+/// Backlog T-585: a copy without the values of a `secret` column keeps none of its defaults in the
+/// catalog either: not the one of now, and not one that the source had when the column came to a table
+/// with rows. Also with a view on the column, for partitions, and for a table that inherits. The
+/// tables have the same columns afterwards. The source has the values (control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_keeps_no_old_default_of_a_secret_column() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let sync = ClassSync {
+        personal: vec![],
+        secret: vec!["token", "former"],
+    };
+    let migrate = async |up: &str| {
+        let request = MigrationRequest {
+            up: up.into(),
+            timeout: Duration::from_secs(10),
+            dry_run: false,
+        };
+        engine
+            .apply_migration(f.db(), &f.key, &request, &sync)
+            .await
+            .expect("migration");
+    };
+    migrate(
+        "CREATE TABLE plain (id integer PRIMARY KEY);
+         CREATE TABLE parted (id integer NOT NULL) PARTITION BY RANGE (id);
+         CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+         CREATE TABLE parted_1_1 PARTITION OF parted_1 FOR VALUES FROM (0) TO (50);
+         CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM (100) TO (200);
+         CREATE TABLE base (id integer);
+         CREATE TABLE child (extra integer) INHERITS (base);
+         CREATE TABLE own (id integer) INHERITS (base);
+         INSERT INTO plain VALUES (1); INSERT INTO parted VALUES (1), (100);
+         INSERT INTO base VALUES (1); INSERT INTO child VALUES (1, 1); INSERT INTO own VALUES (1);",
+    )
+    .await;
+    migrate(
+        "ALTER TABLE plain ADD COLUMN token text DEFAULT 'tok_now', ADD COLUMN former text DEFAULT 'tok_former';
+         ALTER TABLE parted ADD COLUMN token text DEFAULT 'tok_now', ADD COLUMN former text DEFAULT 'tok_former';
+         ALTER TABLE base ADD COLUMN token text DEFAULT 'tok_now', ADD COLUMN former text DEFAULT 'tok_former';
+         ALTER TABLE own ADD COLUMN more text;
+         ALTER TABLE plain ALTER COLUMN former DROP DEFAULT;
+         ALTER TABLE parted ALTER COLUMN former DROP DEFAULT;
+         ALTER TABLE base ALTER COLUMN former DROP DEFAULT;
+         ALTER TABLE parted_2 ALTER COLUMN token SET DEFAULT 'tok_partition';
+         CREATE VIEW seen AS SELECT id, token, former FROM plain;
+         CREATE VIEW seen_again AS SELECT token FROM seen;
+         CREATE DOMAIN inner_key AS text DEFAULT 'tok_inner';
+         CREATE DOMAIN outer_key AS inner_key DEFAULT 'tok_outer';
+         CREATE DOMAIN other AS text DEFAULT 'normal';
+         CREATE DOMAIN left_over AS text DEFAULT 'tok_left';
+         CREATE TABLE typed (id integer, token outer_key, kind other);",
+    )
+    .await;
+    const KEPT: &str = "select coalesce(string_agg(x, ' ' order by x), '') from ( \
+         select attrelid::regclass || '.' || attname || '=' || attmissingval::text as x \
+           from pg_attribute where attmissingval is not null \
+         union all \
+         select adrelid::regclass || ' default ' || pg_get_expr(adbin, adrelid) from pg_attrdef \
+          where adrelid in (select oid from pg_class where relnamespace = 'public'::regnamespace) \
+         union all \
+         select typname || ' default ' || typdefault from pg_type \
+          where typtype = 'd' and typdefault like '%tok%') o";
+    const COLUMNS: &str = "select string_agg(table_name || '.' || column_name, ' ' \
+         order by table_name, ordinal_position) from information_schema.columns \
+         where table_schema = 'public'";
+    let mut source = session(&engine, f.db(), RoleKind::Owner).await;
+    let before = psql(&mut source, KEPT).await.unwrap();
+    for table in ["plain", "parted_1_1", "parted_2", "base", "child", "own"] {
+        for value in ["token={tok_now}", "former={tok_former}"] {
+            let want = format!("{table}.{value}");
+            assert!(before.contains(&want), "the source has {want}: {before}");
+        }
+    }
+    for domain in ["inner_key", "outer_key", "left_over"] {
+        assert!(before.contains(&format!("{domain} default")), "{before}");
+    }
+    let columns = psql(&mut source, COLUMNS).await.unwrap();
+    close(source).await;
+    let tables = [
+        "typed",
+        "plain",
+        "parted",
+        "parted_1",
+        "parted_1_1",
+        "parted_2",
+        "base",
+        "child",
+        "own",
+    ];
+    let plan = MaskPlan {
+        columns: tables
+            .iter()
+            .flat_map(|t| ["token", "former"].map(|c| (*t, c)))
+            .map(|(table, column)| {
+                let column = ColumnRef {
+                    schema: "public".into(),
+                    table: table.into(),
+                    column: column.into(),
+                };
+                (column, MaskAs::Null)
+            })
+            .collect(),
+        planned_from: None,
+    };
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::SchemaOnly(plan),
+            &key,
+        )
+        .await
+        .expect("the copy goes through");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(psql(&mut owner, KEPT).await.unwrap(), "");
+    assert_eq!(psql(&mut owner, COLUMNS).await.unwrap(), columns);
+    psql(
+        &mut owner,
+        "INSERT INTO plain VALUES (1); INSERT INTO parted VALUES (1), (100); INSERT INTO own VALUES (1);
+         INSERT INTO typed VALUES (1)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select coalesce(token::text, '-') || kind from typed"
+        )
+        .await
+        .unwrap(),
+        "-normal"
+    );
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select (select count(*) from seen where token is null)::text || '|' || \
+                    (select count(*) from seen_again)::text || '|' || \
+                    (select count(*) from parted where token is null and former is null)::text || '|' || \
+                    (select count(*) from base where token is null)::text",
+        )
+        .await
+        .unwrap(),
+        "1|1|2|1"
+    );
+    close(owner).await;
+}
+
+/// Backlog T-585: the same for the `secret` columns of a masked copy, which keeps its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_masked_copy_keeps_no_old_default_of_a_secret_column() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE plain (id integer PRIMARY KEY); INSERT INTO plain VALUES (1), (2)")
+        .await
+        .expect("migration");
+    f.migrate("CREATE TABLE gone (id integer); INSERT INTO gone VALUES (1)")
+        .await
+        .expect("migration");
+    f.migrate(
+        "ALTER TABLE gone ADD COLUMN token text DEFAULT 'tok_gone'; ALTER TABLE gone DROP COLUMN token; \
+         CREATE DOMAIN inner_key AS text DEFAULT 'tok_domain'; \
+         CREATE DOMAIN left_over AS text DEFAULT 'tok_left'; \
+         CREATE DOMAIN other AS text DEFAULT 'normal'; \
+         ALTER TABLE plain ADD COLUMN typed inner_key; \
+         ALTER TABLE plain ADD COLUMN token text DEFAULT 'tok_now', ADD COLUMN kind other; \
+         CREATE VIEW seen AS SELECT id, token FROM plain;",
+    )
+    .await
+    .expect("migration");
+    let plan = MaskPlan {
+        columns: ["token", "typed"]
+            .map(|column| {
+                let column = ColumnRef {
+                    schema: "public".into(),
+                    table: "plain".into(),
+                    column: column.into(),
+                };
+                (column, MaskAs::Null)
+            })
+            .to_vec(),
+        planned_from: None,
+    };
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Masked(plan),
+            &key,
+        )
+        .await
+        .expect("the copy goes through");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select ((select count(*) from pg_attribute where attmissingval::text like '%tok_%') \
+                   + (select count(*) from pg_type where typdefault like '%tok_%'))::text \
+                 || '|' || (select string_agg(id || coalesce(token, '-') || kind, ',' order by id) from plain)",
+        )
+        .await
+        .unwrap(),
+        "0|1-normal,2-normal"
+    );
+    close(owner).await;
+}
+
+/// Backlog T-585: a table that cannot lose its old defaults refuses the copy, with its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_cannot_lose_an_old_default_is_refused() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE plain (id integer); INSERT INTO plain VALUES (1)")
+        .await
+        .expect("migration");
+    f.migrate(
+        "ALTER TABLE plain ADD COLUMN token text DEFAULT 'tok_now'; CREATE TABLE holder (p plain)",
+    )
+    .await
+    .expect("migration");
+    let (key, _) = conformance::test_key();
+    let answer = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::SchemaOnly(MaskPlan::default()),
+            &key,
+        )
+        .await;
+    match answer {
+        Err(EngineError::Unsupported(m)) => assert!(m.contains("plain"), "{m}"),
+        other => panic!("the copy kept an old default: {other:?}"),
+    }
+}
+
 /// Kimi review of D-3b on `main`, finding 5: a masked copy whose plan has no column still makes
 /// its materialized views again, so a stale fill (here a value the source's table no longer
 /// has) is not copied.

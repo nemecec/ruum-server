@@ -127,6 +127,10 @@ pub struct MemoryEngine {
     fail_restore_in_place: AtomicUsize,
     /// Fault injection for tests (card DBCOPY): next N `copy_database` calls fail half way.
     fail_copy: AtomicUsize,
+    /// Fault injection for tests (card DB-GATE): next N `create_app_role` calls fail.
+    fail_app_role: AtomicUsize,
+    /// Fault injection for tests (card DB-GATE): next N `drop_app_role` calls fail.
+    fail_app_role_drop: AtomicUsize,
     /// Calls of `reopen_after_interrupted_restore`, for tests (card DBCOPY).
     reopened: AtomicUsize,
 }
@@ -293,6 +297,16 @@ impl MemoryEngine {
     /// process that cannot clean up behind itself (tests, card DBCOPY).
     pub fn fail_next_copy(&self, count: usize) {
         self.fail_copy.store(count, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` calls to `create_app_role` (tests, card DB-GATE).
+    pub fn fail_next_app_role(&self, count: usize) {
+        self.fail_app_role.store(count, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` calls to `drop_app_role` (tests, card DB-GATE).
+    pub fn fail_next_app_role_drop(&self, count: usize) {
+        self.fail_app_role_drop.store(count, Ordering::SeqCst);
     }
 
     /// How often a database was opened again after an interrupted operation (tests).
@@ -748,6 +762,11 @@ impl DatabaseEngine for MemoryEngine {
                 kind.as_str()
             )));
         }
+        if take_fault(&self.fail_app_role) {
+            return Err(EngineError::Internal(
+                "the app role failed by the test".into(),
+            ));
+        }
         let mut held = self.lock(db).await?;
         if let Some(r) = held
             .app_roles
@@ -830,6 +849,11 @@ impl DatabaseEngine for MemoryEngine {
 
     async fn drop_app_role(&self, role: &RoleRef) -> Result<(), EngineError> {
         let (kind, binding) = app_key(role)?;
+        if take_fault(&self.fail_app_role_drop) {
+            return Err(EngineError::Internal(
+                "the app role failed by the test".into(),
+            ));
+        }
         let mut held = self.lock(role.database()).await?;
         held.app_roles
             .retain(|r| !(r.kind == kind && r.binding == binding));
