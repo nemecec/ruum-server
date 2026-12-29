@@ -87,6 +87,14 @@ export function agentPerson(a: Approval): string | null {
   return name ? shownName(name) : null
 }
 
+/**
+ * The version of the review rules that this code shows for an agent's statement or migration (T-576).
+ * An approval sends it, so the server refuses one from a page that stayed open while Ruum was updated.
+ * The same number as `REVIEW_RULES` in the core (`databases/access/approvals/mod.rs`): raise it only
+ * together with the lines that show the new parts, and never read it from an answer.
+ */
+export const REVIEW_RULES = 1
+
 /** The reasons that need `manage` (`ApprovalReason::changes_schema` of the server); `truncate` is a data write. */
 const SCHEMA_REASONS = new Set(['drop', 'schema_change', 'migration'])
 

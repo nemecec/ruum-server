@@ -385,7 +385,11 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             t.database_approval
         )))
         .tenant(tid)
-        .json(json!({ "decision": "approve", "comment": "ok, the old rows can go" })),
+        .json(json!({
+            "decision": "approve",
+            "comment": "ok, the old rows can go",
+            "review_rules": ruum_core::databases::access::approvals::REVIEW_RULES,
+        })),
 
         // ------------------------------------------------------------ apps (step 3, planned)
         "createApp" => RequestSpec::post("/v1/apps").tenant(tid).json(json!({

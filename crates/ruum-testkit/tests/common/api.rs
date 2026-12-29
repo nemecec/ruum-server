@@ -169,7 +169,10 @@ pub fn decide(
     decision: &str,
     classes: Option<Value>,
 ) -> RequestSpec {
-    let mut body = json!({ "decision": decision });
+    let mut body = json!({
+        "decision": decision,
+        "review_rules": ruum_core::databases::access::approvals::REVIEW_RULES,
+    });
     if let Some(c) = classes {
         body["classes"] = c;
     }
