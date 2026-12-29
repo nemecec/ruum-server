@@ -225,8 +225,8 @@ fn dialect(engine: EngineKind) -> Box<dyn Dialect> {
 }
 
 /// The most work, in tokens that the parser reads, of one statement (see
-/// [`parse_work_is_bounded`]). Provisional: it is well above the 100 000 characters that a query
-/// may have with three levels of nested `IN (...)`.
+/// [`parse_work_is_bounded`]). Measured (docs/STEP2.md, "The numbers of SQL-SAFE"): it takes the
+/// 100 000 characters that a query may have with three levels of nested `IN (...)`, in under 0.1 s.
 const PARSE_WORK_LIMIT: u64 = 500_000;
 /// A longer text (a migration) may cost this many reads of each token.
 const PARSE_WORK_PER_TOKEN: u64 = 8;
@@ -3214,6 +3214,70 @@ mod tests {
         // A long migration is over the fixed limit and has no nesting: the parser may read it.
         let word = Token::Number("1".into(), false);
         assert!(parse_work_is_bounded(&vec![word; 600_000]));
+    }
+
+    /// T-481: what the limit of the parser's work costs. Prints a table and checks nothing; the results
+    /// are in docs/STEP2.md, "The numbers of SQL-SAFE". By hand: `cargo test --release -p ruum-core
+    /// --lib measure_the_work -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, by hand"]
+    fn measure_the_work_of_the_parser() {
+        let ids = |n: usize| vec!["12345"; n].join(", ");
+        let nested = |levels: usize, inner: &str| {
+            let open = "id in (select id from t where ".repeat(levels);
+            format!("select 1 from t where {open}{inner}{}", ")".repeat(levels))
+        };
+        println!("characters | tokens | read | allowed | ms | statement");
+        let mut cases = vec![
+            (
+                "a flat list".to_string(),
+                format!("select 1 from t where id in ({})", ids(14_000)),
+            ),
+            (
+                "a flat insert".to_string(),
+                format!(
+                    "insert into t values {}",
+                    vec!["(1, 'a', null)"; 6_000].join(", ")
+                ),
+            ),
+        ];
+        for levels in [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18] {
+            // The longest list at the deepest level that the limit still takes.
+            let (mut low, mut high) = (0usize, 14_000usize);
+            let sql = |n: usize| nested(levels, &format!("id in ({})", ids(n.max(1))));
+            let fits = |n: usize| {
+                let sql = sql(n);
+                let tokens = Tokenizer::new(&*dialect(PG), &sql).tokenize().unwrap();
+                sql.len() <= 100_000 && parse_work_is_bounded(&tokens)
+            };
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                if fits(mid) { low = mid } else { high = mid - 1 }
+            }
+            cases.push((format!("{levels} levels, a list of {low}"), sql(low)));
+        }
+        for levels in [15, 16, 17, 18] {
+            cases.push((
+                format!("{levels} nested parentheses of IN"),
+                format!("select {}1{}", "1 in (".repeat(levels), ")".repeat(levels)),
+            ));
+        }
+        for (what, sql) in cases {
+            let tokens = Tokenizer::new(&*dialect(PG), &sql).tokenize().unwrap();
+            let read = tokens
+                .iter()
+                .filter(|t| !matches!(t, Token::Whitespace(_)))
+                .count();
+            let allowed = parse_work_is_bounded(&tokens);
+            let start = std::time::Instant::now();
+            let verdict = analyze(PG, &sql).verdict.is_ok();
+            let ms = start.elapsed().as_millis();
+            println!(
+                "{} | {} | {read} | {allowed} {verdict} | {ms} | {what}",
+                sql.len(),
+                tokens.len()
+            );
+        }
     }
 
     /// The normalized statement holds no literal of the statement as sent.

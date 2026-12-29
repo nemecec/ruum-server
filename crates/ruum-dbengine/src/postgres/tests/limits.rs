@@ -435,3 +435,108 @@ async fn one_session_cannot_take_the_memory_of_the_cluster() {
     close(conn).await;
     assert_eq!(psql(&mut other, started).await.unwrap(), before);
 }
+
+/// T-481: the numbers behind the limits of one statement, on the data cluster of the machine. Prints a
+/// table and checks nothing; the results are in docs/STEP2.md, "The numbers of SQL-SAFE". By hand:
+/// `cargo test --release -p ruum-dbengine measure_ -- --ignored --nocapture`. The process keeps memory
+/// that it freed, so the memory is right only for the first statement of a process: `MEASURE_LINE=<n>`
+/// runs the n-th line alone (from 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, by hand"]
+async fn measure_the_memory_and_the_margin_of_a_result() {
+    /// The most memory of this process so far, in bytes, after the mark was put back.
+    fn peak() -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = s.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kb * 1024
+    }
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    let role = f.role(RoleKind::Owner);
+    let wide = |cell: &str, n: usize| vec![cell; n].join(", ");
+    let rows = |cells: &str| format!("select {cells} from generate_series(1, 10000) g");
+    let long = |cell: &str, n: u64| format!("select {cell} from generate_series(1, {n}) g");
+    let only = std::env::var("MEASURE_LINE").ok();
+    let only: Option<usize> = only.map(|n| n.parse().unwrap());
+    let mut line = 0;
+    println!("cap kB | result kB | rows | truncated | peak MB | ms | statement");
+    for (what, sql) in [
+        ("1 int", rows("g")),
+        ("20 int", rows(&wide("g", 20))),
+        ("100 int", rows(&wide("g", 100))),
+        ("20 null", rows(&wide("null::text", 20))),
+        ("50 null", rows(&wide("null::text", 50))),
+        ("100 null", rows(&wide("null::text", 100))),
+        ("20 bool", rows(&wide("true", 20))),
+        ("20 text of 1", rows(&wide("'x'::text", 20))),
+        ("20 text of 20", rows(&wide("repeat('x', 20)", 20))),
+        ("1 text of 400", rows("repeat('x', 400)")),
+        ("20 numeric", rows(&wide("(g * 1.01)", 20))),
+        ("20 uuid", rows(&wide("gen_random_uuid()", 20))),
+        ("20 timestamptz", rows(&wide("now()", 20))),
+        (
+            "10 jsonb of 4 keys",
+            rows(&wide(
+                "jsonb_build_object('a', g, 'b', 'x', 'c', null, 'd', true)",
+                10,
+            )),
+        ),
+        ("int[] of 20", rows("array_fill(g, array[20])")),
+        // One cell near the cap: what a message has on top.
+        ("one text, 4000 kB", long("repeat('x', 4096000)", 1)),
+        (
+            "one bytea, 4000 kB",
+            long("decode(repeat('00', 4096000), 'hex')", 1),
+        ),
+        (
+            "one int[] of 400 000",
+            long("array_fill(7, array[400000])", 1),
+        ),
+        (
+            "one int[] of 600 000",
+            long("array_fill(7, array[600000])", 1),
+        ),
+        (
+            "one int[] of 700 000",
+            long("array_fill(7, array[700000])", 1),
+        ),
+        (
+            "one text[] of 800 000",
+            long("array_fill('x'::text, array[800000])", 1),
+        ),
+        (
+            "one jsonb, 200 000 keys",
+            "select jsonb_object_agg(g, g) from generate_series(1, 200000) g".into(),
+        ),
+        ("1600 int", format!("select {}", wide("1", 1600))),
+    ] {
+        for cap in [256 * 1024, 4 * 1024 * 1024] {
+            line += 1;
+            if only.is_some_and(|n| n + 1 != line) {
+                continue;
+            }
+            let mut request = request(&sql, StatementMode::Read, Some(cap));
+            request.max_rows = 10_000;
+            std::fs::write("/proc/self/clear_refs", "5").unwrap();
+            let before = peak();
+            let start = std::time::Instant::now();
+            let out = engine.execute(&role, &f.key, &request).await;
+            let ms = start.elapsed().as_millis();
+            let more = peak().saturating_sub(before) as f64 / 1e6;
+            match out {
+                Ok(o) => {
+                    let bytes: u64 = o.rows.iter().flatten().map(Value::size_bytes).sum();
+                    println!(
+                        "{} | {} | {} | {} | {more:.0} | {ms} | {what}",
+                        cap / 1024,
+                        bytes / 1024,
+                        o.rows.len(),
+                        o.truncated,
+                    );
+                }
+                Err(e) => println!("{} | {e} | {what}", cap / 1024),
+            }
+        }
+    }
+}
