@@ -154,6 +154,7 @@ impl IssueService {
         group: &Group<'_>,
         deployment: Option<Uuid>,
         parent: Option<NodeId>,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         let folder = self
             .store()
@@ -169,10 +170,11 @@ impl IssueService {
             fields.insert("where".into(), Value::from(location.clone()));
         }
         let issue = self
-            .file_platform_issue(
+            .file_platform_issue_tracked(
                 s,
                 id.tenant,
                 id.app,
+                None,
                 PlatformIssue {
                     parent_id: folder,
                     source: IssueSource::Monitoring,
@@ -185,6 +187,7 @@ impl IssueService {
                     deployment_id: deployment,
                     error_reference: None,
                 },
+                Some(wrote),
             )
             .await?;
         self.store()
@@ -200,6 +203,7 @@ impl IssueService {
         fp: &str,
         title: &str,
         deployment: Option<Uuid>,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         if let Some(row) = self.store().error_group(id.tenant, id.app, fp).await? {
             return Ok(row);
@@ -217,6 +221,7 @@ impl IssueService {
             },
             deployment,
             None,
+            wrote,
         )
         .await
     }
@@ -228,11 +233,12 @@ impl IssueService {
         parents: &mut Parents,
         fp: &str,
         title: &str,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         if let Some(row) = parents.get(fp) {
             return Ok(row.clone());
         }
-        let row = self.parent(s, id, fp, title, None).await?;
+        let row = self.parent(s, id, fp, title, None, wrote).await?;
         parents.insert(fp.to_owned(), row.clone());
         Ok(row)
     }
@@ -245,12 +251,13 @@ impl IssueService {
         id: &SourceIdentity,
         received: OffsetDateTime,
         parents: &mut Parents,
+        wrote: &mut bool,
     ) -> Result<Target> {
         let row = self
-            .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
+            .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE, wrote)
             .await?;
         if row.status == IssueStatus::Closed {
-            self.edit_group(s, &app_context(id), row.node_id, None, Some(received))
+            self.edit_group(s, &app_context(id), row.node_id, None, Some(received), wrote)
                 .await?;
         }
         Ok(Target {
@@ -277,6 +284,7 @@ impl IssueService {
         allow_new: bool,
         parents: &mut Parents,
         known: Option<IssueRow>,
+        wrote: &mut bool,
     ) -> Result<Target> {
         let st = self.store();
         let ctx = app_context(id);
@@ -293,12 +301,19 @@ impl IssueService {
         let row = if let Some(row) = known {
             row
         } else if !allow_new {
-            self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
+            self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE, wrote)
                 .await?
         } else if g.browser && !st.browser_slot(id.tenant, id.app, hour, g.fp).await? {
             let fp = parent_fp('f', &hour.to_string());
-            self.cached_parent(s, id, parents, &fp, "Additional browser errors this hour")
-                .await?
+            self.cached_parent(
+                s,
+                id,
+                parents,
+                &fp,
+                "Additional browser errors this hour",
+                wrote,
+            )
+            .await?
         } else {
             let parent = if window {
                 let children = st
@@ -314,6 +329,7 @@ impl IssueService {
                             &deployment_fp,
                             "New errors after publish",
                             Some(id.deployment),
+                            wrote,
                         )
                         .await?,
                     ),
@@ -321,7 +337,7 @@ impl IssueService {
                 };
                 if let Some(p) = &parent {
                     for child in children {
-                        self.edit_group(s, &ctx, child.node_id, Some(p.node_id), None)
+                        self.edit_group(s, &ctx, child.node_id, Some(p.node_id), None, wrote)
                             .await?;
                     }
                 }
@@ -330,11 +346,11 @@ impl IssueService {
                 None
             };
             created = true;
-            self.file_group(s, id, g, window.then_some(id.deployment), parent)
+            self.file_group(s, id, g, window.then_some(id.deployment), parent, wrote)
                 .await?
         };
         if row.status == IssueStatus::Closed {
-            self.edit_group(s, &ctx, row.node_id, None, Some(received))
+            self.edit_group(s, &ctx, row.node_id, None, Some(received), wrote)
                 .await?;
         }
         if row.deployment_id == Some(id.deployment) {
@@ -357,6 +373,7 @@ impl IssueService {
         node: NodeId,
         parent: Option<NodeId>,
         received: Option<OffsetDateTime>,
+        wrote: &mut bool,
     ) -> Result<()> {
         for _ in 0..3 {
             if !self.store().is_live(ctx.tenant, node).await? {
@@ -414,6 +431,7 @@ impl IssueService {
             match self.store().write_version(ctx, w).await {
                 Err(e) if is_changed(&e) => continue,
                 Ok(written) => {
+                    *wrote = true;
                     if sync_hold {
                         self.sync_hold(s, ctx.tenant, node).await;
                     }

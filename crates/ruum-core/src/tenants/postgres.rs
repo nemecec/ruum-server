@@ -998,7 +998,8 @@ impl PgTenantStore {
               and accepted_at is null and revoked_at is null)) \
              from users u where u.id = $2 \
              on conflict (tenant_id, principal_id) do update \
-             set display_name = excluded.display_name, updated_at = excluded.updated_at",
+             set display_name = excluded.display_name, \
+                 updated_at = greatest(principal_names.updated_at, excluded.updated_at)",
         )
         .bind(t)
         .bind(user)
@@ -1817,16 +1818,21 @@ impl TenantStore for PgTenantStore {
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
         // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
         // insert, as it dates a removal: an accept compares the two (`left_at`). It is always later
-        // than each role change that is already stored: such a time can be ahead of the clock,
-        // because it covers the invitations of before the change (card INV-ROLE). The end does not
-        // follow that time: an invitation works for `INVITATION_DAYS` from now.
+        // than each role change and each removal that is already stored: such a time can be ahead
+        // of the clock, because it covers the invitations of before the change or removal (cards
+        // INV-ROLE, SMALL-49 / T-594). The end does not follow that time: an invitation works for
+        // `INVITATION_DAYS` from now.
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
              select $1, $2, $3, $4, $5, c.at, $6, $7, $8, n.at + make_interval(days => $9), $10 \
              from (select clock_timestamp() as at) n cross join lateral \
-             (select greatest(n.at, (select max(m.role_lowered_at) + interval '1 microsecond' \
-              from memberships m where m.tenant_id = $2)) as at) c returning {INVITATION_COLS}"
+             (select greatest(n.at, \
+              (select max(m.role_lowered_at) + interval '1 microsecond' \
+               from memberships m where m.tenant_id = $2), \
+              (select max(p.updated_at) + interval '1 microsecond' \
+               from principal_names p where p.tenant_id = $2 and p.principal_kind = 'user')) \
+              as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)

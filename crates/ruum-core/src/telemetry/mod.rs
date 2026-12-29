@@ -1248,8 +1248,9 @@ impl PipelineIngest {
 
     /// Routes the errors of `out` to their issues, charges the batch and stores it.
     ///
-    /// - **Routing before charging** (backlog T-202): a batch that is refused because its errors
-    ///   cannot be routed is not charged.
+    /// - **Routing before charging** (backlog T-202, T-589): a batch that is refused before any
+    ///   issue is made, reopened or moved is not charged. Once routing writes an issue, a later
+    ///   error still charges the batch so no issue is left behind uncharged.
     /// - **Room for the charge before routing**: a full meter refuses the batch before any issue is
     ///   made, reopened or moved, because the routing cannot be undone.
     /// - **A cancelled batch is charged** (the sender's timeout) once its routing has begun: it may
@@ -1290,9 +1291,18 @@ impl PipelineIngest {
                 let monitor = &s.telemetry.monitor;
                 // Queue space first, so a busy queue leaves no issue write behind.
                 let reserved = monitor.reserve(s, identity, &out.logs).await?;
+                let mut wrote = false;
                 let charge = ChargeUnlessRefused(Some(charge));
                 match monitor
-                    .prepare(s, identity, &mut out.logs, matcher, pseudonymizer, visitor)
+                    .prepare(
+                        s,
+                        identity,
+                        &mut out.logs,
+                        matcher,
+                        pseudonymizer,
+                        visitor,
+                        &mut wrote,
+                    )
                     .await
                 {
                     Ok(counts) => {
@@ -1300,7 +1310,9 @@ impl PipelineIngest {
                         Some((monitor, counts, reserved))
                     }
                     Err(e) => {
-                        charge.refuse();
+                        if !wrote {
+                            charge.refuse();
+                        }
                         return Err(e);
                     }
                 }
@@ -1368,8 +1380,9 @@ impl PipelineIngest {
 }
 
 /// The charge of a batch whose errors are being routed. It is recorded when this is dropped, also
-/// when the request is cancelled in the middle: a sender with a short timeout gets no issues for
-/// free. Only a batch that is refused is not charged ([`Self::refuse`]).
+/// when the request is cancelled in the middle or fails after writing an issue (backlog T-589): a
+/// sender gets no issues for free. Only a batch refused before any issue write is not charged
+/// ([`Self::refuse`]).
 struct ChargeUnlessRefused<'a>(Option<Box<dyn HeldUsage + 'a>>);
 
 impl ChargeUnlessRefused<'_> {

@@ -2117,6 +2117,80 @@ async fn memory_a_role_lowering_covers_an_invitation_dated_later() {
     assert_eq!(raised.role, MemberRole::Admin);
 }
 
+/// Backlog T-594: when an older open invitation was dated ahead of the clock before a removal,
+/// the removal covers that invitation, and a new invitation sent right after the removal is dated
+/// after it (while still expiring in `INVITATION_DAYS` from now) so the removed person can accept
+/// it at once. Another tenant's invitations keep the wall clock.
+async fn removal_with_clock_ahead_invitation_allows_new_invitation<F, Fut>(
+    a: &Area,
+    set_created_at: F,
+) where
+    F: FnOnce(InvitationId, time::OffsetDateTime) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let t = team(a).await;
+    let (oc, me) = (ctx(t.tenant.id, t.owner.id), Actor::user(t.member.id));
+    let (inv, older) = a
+        .tenants
+        .invite(&oc, "second@example.test".into(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    let later = time::OffsetDateTime::from_unix_timestamp(crate::now().unix_timestamp()).unwrap()
+        + time::Duration::days(400);
+    set_created_at(inv.id, later).await;
+    a.tenants.remove_member(&oc, t.member.id).await.unwrap();
+    assert_eq!(
+        code(a.tenants.accept_invitation(&me, &older).await),
+        ErrorCode::NotFound
+    );
+    let (sent, new) = a
+        .tenants
+        .invite(&oc, t.member.email.clone(), MemberRole::Admin, None)
+        .await
+        .unwrap();
+    assert!(
+        sent.created_at > later,
+        "new invitation must postdate left_at"
+    );
+    ends_after_the_usual_days(&sent);
+    let rejoined = a.tenants.accept_invitation(&me, &new).await.unwrap();
+    assert_eq!(rejoined.role, MemberRole::Admin);
+
+    // Another tenant's removal timestamps do not affect this tenant's new invitations.
+    let other = team(a).await;
+    let other_ctx = ctx(other.tenant.id, other.owner.id);
+    let (other_inv, _) = a
+        .tenants
+        .invite(
+            &other_ctx,
+            "other-space@example.test".into(),
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .unwrap();
+    let skew = (other_inv.created_at - crate::now()).abs();
+    assert!(skew < time::Duration::minutes(5), "{skew}");
+}
+
+#[tokio::test]
+async fn memory_a_removal_covers_an_invitation_dated_later_and_allows_a_new_one() {
+    let (a, state) = crate::identity::tests::memory_with_area();
+    removal_with_clock_ahead_invitation_allows_new_invitation(&a, |id, later| {
+        let state = state.clone();
+        async move {
+            state
+                .lock()
+                .invitations
+                .get_mut(&id)
+                .unwrap()
+                .inv
+                .created_at = later;
+        }
+    })
+    .await;
+}
+
 /// Card INV-ROLE: whichever way a person comes to a lower role, an invitation of before that does
 /// not raise it, also after they came back or rose a step since; one that is sent at once after it
 /// works.
@@ -3955,6 +4029,24 @@ mod email_grants {
         assert_eq!(code(back), ErrorCode::NotFound);
     }
 
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_removal_covers_an_invitation_dated_later_and_allows_a_new_one(
+        pool: sqlx::PgPool,
+    ) {
+        let a = postgres(pool.clone());
+        removal_with_clock_ahead_invitation_allows_new_invitation(&a, |id, later| async move {
+            let mut tx = system(&pool).await;
+            sqlx::query("update invitations set created_at = $2 where id = $1")
+                .bind(id)
+                .bind(later)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+        .await;
+    }
+
     /// Card INV-ROLE: `role_lowered_at` covers an open invitation dated ahead of the database
     /// clock, so accepting that invitation does not raise the lowered member's role.
     #[sqlx::test(migrations = "../../migrations")]
@@ -4536,6 +4628,131 @@ mod email_grants {
         let me = Actor::user(who);
         let accepted = a.tenants.accept_invitation(&me, &invitation).await;
         assert_eq!(code(accepted), ErrorCode::NotFound);
+    }
+
+    /// Backlog T-592: migration 0099 moves older removals past open invitations made before them
+    /// according to the audit, whatever the invitation's own clock says and however long ago the
+    /// removal was, while leaving newer invitations working and remaining idempotent on re-run.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_migration_follows_the_audit_for_older_removals(pool: sqlx::PgPool) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0099_removal_audit_times.sql");
+        /// When the removal was, and for each invitation when the audit entry says it was made,
+        /// its own date, and whether the removed user may accept it.
+        type Case = (&'static str, &'static [(&'static str, &'static str, bool)]);
+        const CASES: [Case; 4] = [
+            // A newer invitation works; the older one is dated by a clock four minutes ahead.
+            (
+                "1 hour",
+                &[
+                    ("61 minutes", "57 minutes", false),
+                    ("50 minutes", "50 minutes", true),
+                ],
+            ),
+            // The clock of the server was a day ahead (past 0090's five-minute window).
+            ("1 hour", &[("2 hours", "-22 hours", false)]),
+            // The removal was long ago, and the invitation is still open.
+            ("40 days", &[("41 days", "-30 days", false)]),
+            // An invitation that the audit does not know counts as an older one.
+            ("1 hour", &[("", "10 minutes", false)]),
+        ];
+        let a = postgres(pool.clone());
+        for (removed, invitations) in CASES {
+            let t = team(&a).await;
+            let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+            let who = t.member.id;
+            let mut sent = Vec::new();
+            for n in 0..invitations.len() {
+                let to = format!("open-rem-{n}@example.test");
+                let invited = a.tenants.invite(&oc, to, MemberRole::Admin, None).await;
+                sent.push(invited.unwrap());
+            }
+            a.tenants.remove_member(&oc, who).await.unwrap();
+            let mut tx = system(&pool).await;
+            sqlx::query(
+                "update principal_names set updated_at = now() - $2::interval \
+                 where tenant_id = $1 and principal_id = $3",
+            )
+            .bind(tid)
+            .bind(removed)
+            .bind(who)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "update audit set at = now() - $2::interval \
+                 where tenant_id = $1 and action = 'member.removed'",
+            )
+            .bind(tid)
+            .bind(removed)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            for ((inv, _), (made, dated, _)) in sent.iter().zip(invitations) {
+                sqlx::query(
+                    "update invitations set created_at = now() - $2::interval where id = $1",
+                )
+                .bind(inv.id)
+                .bind(dated)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                let known = "update audit set at = now() - $2::interval where target_id = $1";
+                let q = match *made {
+                    "" => sqlx::query("delete from audit where target_id = $1")
+                        .bind(inv.id.to_string()),
+                    made => sqlx::query(known).bind(inv.id.to_string()).bind(made),
+                };
+                assert_eq!(q.execute(&mut *tx).await.unwrap().rows_affected(), 1);
+            }
+            tx.commit().await.unwrap();
+
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+
+            let mut tx = system(&pool).await;
+            let first: time::OffsetDateTime = sqlx::query_scalar(
+                "select updated_at from principal_names \
+                 where tenant_id = $1 and principal_id = $2",
+            )
+            .bind(tid)
+            .bind(who)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            drop(tx);
+
+            // Running the migration a second time changes nothing.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = system(&pool).await;
+            let second: time::OffsetDateTime = sqlx::query_scalar(
+                "select updated_at from principal_names \
+                 where tenant_id = $1 and principal_id = $2",
+            )
+            .bind(tid)
+            .bind(who)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            drop(tx);
+            assert_eq!(second, first, "migration must be idempotent");
+
+            let me = Actor::user(who);
+            for ((_, token), (_, _, works)) in sent.iter().zip(invitations) {
+                let accepted = a.tenants.accept_invitation(&me, token).await;
+                if *works {
+                    assert_eq!(accepted.unwrap().role, MemberRole::Admin);
+                } else {
+                    assert_eq!(
+                        code(accepted),
+                        ErrorCode::NotFound,
+                        "{removed} {invitations:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Kimi's PEOPLE-R5-1 and R5-2: the address changes at the provider while a bind or a removal
