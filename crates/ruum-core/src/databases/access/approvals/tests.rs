@@ -214,9 +214,12 @@ fn planned_columns_of_a_postgres_migration() {
 /// column, the column is planned.
 #[test]
 fn a_column_that_is_there_is_not_planned_as_added() {
-    let existing = std::collections::HashSet::from(["public.users.email".to_string()]);
     let plan = |up: &str| {
-        let p = planned_columns_on(EngineKind::Postgres, up, &HashMap::new(), &existing).unwrap();
+        let mut live = live(
+            EngineKind::Postgres,
+            &[("users", "email", DataClass::Personal)],
+        );
+        let p = planned_columns_on(EngineKind::Postgres, up, &HashMap::new(), &mut live).unwrap();
         p.into_iter().map(|c| c.column).collect::<Vec<_>>()
     };
     let none: [&str; 0] = [];
@@ -237,6 +240,179 @@ fn a_column_that_is_there_is_not_planned_as_added() {
         plan("alter table users alter column email type varchar(5)"),
         ["email"]
     );
+}
+
+fn live(engine: EngineKind, columns: &[(&str, &str, DataClass)]) -> LiveColumns {
+    let column = |(table, column, class): &(&str, &str, DataClass)| {
+        let c = ColumnRef {
+            schema: own_schema(engine).into(),
+            table: (*table).into(),
+            column: (*column).into(),
+        };
+        (c, *class)
+    };
+    LiveColumns::new(engine, columns.iter().map(column))
+}
+
+/// T-595: each planned column says the class that applies now to the column that it was, through
+/// renames, swaps, drops and tables that are made again.
+#[test]
+fn a_planned_column_says_the_class_of_now() {
+    use DataClass::{Normal, Personal, Secret};
+    let columns = [
+        ("users", "token", Secret),
+        ("users", "name", Normal),
+        ("users", "email", Personal),
+    ];
+    let plan = |engine: EngineKind, up: &str| {
+        let mut live = live(engine, &columns);
+        planned_columns_on(engine, up, &HashMap::new(), &mut live)
+            .unwrap()
+            .into_iter()
+            .map(|c| (format!("{}.{}", c.table, c.column), c.current_class))
+            .collect::<Vec<_>>()
+    };
+    type Shown<'a> = &'a [(&'a str, Option<DataClass>)];
+    let cases: [(&str, Shown); 15] = [
+        (
+            "alter table users rename column token to label",
+            &[("users.label", Some(Secret))],
+        ),
+        (
+            "alter table users rename column name to label",
+            &[("users.label", Some(Normal))],
+        ),
+        (
+            "alter table users add column phone text",
+            &[("users.phone", None)],
+        ),
+        ("create table beds (token text)", &[("beds.token", None)]),
+        // The table has another name first.
+        (
+            "alter table users rename to people; alter table people rename column token to label",
+            &[("people.label", Some(Secret))],
+        ),
+        // Two steps, and a name that is used again.
+        (
+            "alter table users rename column token to a; alter table users rename column a to b; \
+             alter table users add column token text",
+            &[
+                ("users.a", Some(Secret)),
+                ("users.b", Some(Secret)),
+                ("users.token", Some(Secret)),
+            ],
+        ),
+        // A swap.
+        (
+            "alter table users rename column token to x; alter table users rename column name to token; \
+             alter table users rename column x to name",
+            &[
+                ("users.x", Some(Secret)),
+                ("users.token", Some(Normal)),
+                ("users.name", Some(Secret)),
+            ],
+        ),
+        // A copy that takes the name.
+        (
+            "alter table users add column c text; update users set c = token; \
+             alter table users drop column token; alter table users rename column c to token",
+            &[("users.c", None), ("users.token", Some(Secret))],
+        ),
+        // A copy that takes the name and then gets another one.
+        (
+            "alter table users rename column token to old; alter table users add column token text; \
+             update users set token = old; alter table users drop column old; \
+             alter table users rename column token to copied",
+            &[
+                ("users.old", Some(Secret)),
+                ("users.token", Some(Secret)),
+                ("users.copied", Some(Secret)),
+            ],
+        ),
+        (
+            "alter table users drop column token; alter table users add column token text; \
+             alter table users rename to people; alter table people rename column token to label",
+            &[
+                ("people.token", Some(Secret)),
+                ("people.label", Some(Secret)),
+            ],
+        ),
+        // Dropped and made again, also with IF NOT EXISTS.
+        (
+            "alter table users drop column token; alter table users add column token text",
+            &[("users.token", Some(Secret))],
+        ),
+        (
+            "drop table users; create table if not exists users (token text, other text)",
+            &[("users.token", Some(Secret)), ("users.other", None)],
+        ),
+        // The table is made again under another name: planned under the name that it has at the end.
+        (
+            "create table users_new (token text, name text); drop table users; \
+             alter table users_new rename to users",
+            &[("users.token", Some(Secret)), ("users.name", Some(Normal))],
+        ),
+        (
+            "alter table users rename to old; create table users (token text)",
+            &[("users.token", Some(Secret))],
+        ),
+        // A rename in a table of another name says nothing about this one.
+        (
+            "create table beds (label text); alter table beds rename column label to token",
+            &[("beds.label", None), ("beds.token", None)],
+        ),
+    ];
+    for (up, want) in cases {
+        for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
+            let want: Vec<_> = want.iter().map(|(c, k)| (c.to_string(), *k)).collect();
+            assert_eq!(plan(engine, up), want, "{engine:?}: {up}");
+        }
+    }
+    assert_eq!(
+        plan(
+            EngineKind::Postgres,
+            "alter table users alter column token type varchar(9)"
+        ),
+        [("users.token".to_string(), Some(Secret))]
+    );
+    // SQLite compares names without case, Postgres does not when they are quoted.
+    let up = r#"alter table "Users" rename column "Token" to label"#;
+    assert_eq!(plan(EngineKind::Sqlite, up)[0].1, Some(Secret));
+    assert_eq!(plan(EngineKind::Postgres, up)[0].1, None);
+    // The next migration of the same publish goes on from here.
+    let mut l = live(EngineKind::Postgres, &columns);
+    let mut next = |up: &str| {
+        planned_columns_on(EngineKind::Postgres, up, &HashMap::new(), &mut l).unwrap()[0]
+            .current_class
+    };
+    assert_eq!(
+        next("alter table users rename column token to a"),
+        Some(Secret)
+    );
+    assert_eq!(next("alter table users rename column a to b"), Some(Secret));
+}
+
+/// The author can name a column of a table that is made again with either name of the table.
+#[test]
+fn a_table_made_again_takes_the_authors_classes_and_the_decision() {
+    let up = "create table t_new (a text, b text); drop table t; alter table t_new rename to t";
+    let classes = HashMap::from([
+        ("public.t.a".to_string(), DataClass::Secret),
+        ("public.t_new.b".to_string(), DataClass::Normal),
+    ]);
+    let mut p = planned_columns(EngineKind::Postgres, up, &classes).unwrap();
+    let suggested: Vec<_> = p.iter().map(|c| c.suggested_class).collect();
+    assert_eq!(
+        suggested,
+        [Some(DataClass::Secret), Some(DataClass::Normal)]
+    );
+    let decided = DecidedClass {
+        schema: "public".into(),
+        table: "t".into(),
+        column: "b".into(),
+        class: DataClass::Secret,
+    };
+    assert_eq!(apply_classes(&mut p, &[decided]), 1);
 }
 
 #[test]
@@ -1651,6 +1827,71 @@ async fn statements_and_migrations_wait_for_a_person() {
         took.planned_columns[0].decided_class,
         Some(DataClass::Personal)
     );
+}
+
+/// T-595: a request says the class that applies when it is read, not only when it was made.
+#[tokio::test]
+async fn a_request_shows_a_class_that_changed_after_it() {
+    use crate::databases::classes::ConfirmRequest;
+    use crate::databases::query::{QueryRequest, query};
+    use ruum_dbengine::StatementMode;
+    let w = world().await;
+    let node = database(&w, "garden").await;
+    let db = &w.s.databases;
+    let alice = ctx(w.team.id, w.alice);
+    let create = |sql: &str| QueryRequest {
+        sql: sql.into(),
+        params: Vec::new(),
+        mode: Some(StatementMode::Write),
+        max_rows: None,
+        timeout_ms: None,
+        approval_id: None,
+    };
+    let sql = "create table plants (id integer primary key, name text)";
+    query(db, &alice, node, create(sql)).await.unwrap();
+    let agent = agent_of(&w, w.alice, Role::Manage, None).await;
+    let ac = agent_ctx(&agent);
+    let row = db.deps().store.get(w.team.id, node).await.unwrap().unwrap();
+    let up = "alter table plants rename column name to label";
+    let (m, _) = db
+        .request_migration(&ac, &row, "0002_label", up, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        m.planned_columns[0].current_class,
+        Some(DataClass::Personal)
+    );
+    // Somebody makes the table of a second request, which then has nothing more to plan.
+    let up = "create table if not exists beds (email text)";
+    let (beds, _) = db
+        .request_migration(&ac, &row, "0003_beds", up, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(beds.planned_columns[0].current_class, None);
+    let sql = "create table beds (email text)";
+    query(db, &alice, node, create(sql)).await.unwrap();
+    let secret = |(table, column): (&str, &str)| ConfirmItem {
+        schema: "main".into(),
+        table: table.into(),
+        column: column.into(),
+        class: DataClass::Secret,
+    };
+    let columns = [("plants", "name"), ("beds", "email")].map(secret).to_vec();
+    db.confirm_columns(&alice, "", node, ConfirmRequest { columns }, None)
+        .await
+        .unwrap();
+    let read = db.get_approval(&alice, node, m.id).await.unwrap();
+    assert_eq!(
+        read.planned_columns[0].current_class,
+        Some(DataClass::Secret)
+    );
+    let beds = db.get_approval(&alice, node, beds.id).await.unwrap();
+    assert_eq!(
+        beds.planned_columns[0].current_class,
+        Some(DataClass::Secret)
+    );
+    let view = read.view("https://ruum.test", crate::now());
+    assert_eq!(view["planned_columns"][0]["current_class"], "secret");
 }
 
 /// A database under the team's root with `engine`, ready; Bob gets `view` on it only.

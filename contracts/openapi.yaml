@@ -10840,6 +10840,16 @@ components:
               oneOf:
                 - $ref: '#/components/schemas/DataClass'
                 - type: 'null'
+            current_class:
+              description: |
+                The class that applies now to the column that this one was before the migration (a
+                renamed column has another name there), or to the column that had this name. `null`
+                for a column that is only new. Start with it, and warn before a person chooses a
+                lower class: a class that a person confirms for this column replaces it. Left out by
+                servers of earlier releases.
+              oneOf:
+                - $ref: '#/components/schemas/DataClass'
+                - type: 'null'
     GrantRequestDetails:
       type: object
       required: [kind, duration_minutes, reason]

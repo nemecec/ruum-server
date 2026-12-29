@@ -120,7 +120,7 @@ use crate::actor::Context;
 use crate::authz::{self, Role};
 use crate::blobs::{Manifest as BlobManifest, ManifestFormat};
 use crate::databases::DatabaseRow;
-use crate::databases::access::approvals::planned_columns_on;
+use crate::databases::access::approvals::{LiveColumns, planned_columns_on};
 use crate::databases::migrations::{
     DecidedElsewhere, MigrationRun, PublishAuth, PublishMigration, PublishMigrationStatus,
     PublishOf, PublishRollback, checksum,
@@ -133,7 +133,7 @@ use crate::usage::{Charged, Meter, UsageEvent};
 use futures::TryStreamExt;
 use ruum_dbengine::{DataClass, EngineKind};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -197,14 +197,14 @@ struct ColumnPlan {
 }
 
 impl ColumnPlan {
-    /// `existing`: the live columns of `db` ([`planned_columns_on`]).
+    /// `live`: the columns of `db` before this migration ([`planned_columns_on`]).
     fn add(
         &mut self,
         db: &DatabaseRow,
         m: &PlannedMigration,
-        existing: &HashSet<String>,
+        live: &mut LiveColumns,
     ) -> Result<()> {
-        for col in planned_columns_on(db.engine, &m.up, &m.classes, existing)? {
+        for col in planned_columns_on(db.engine, &m.up, &m.classes, live)? {
             let item = json!({
                 "database_id": db.node_id,
                 "schema": col.schema,
@@ -213,6 +213,7 @@ impl ColumnPlan {
                 "change": col.change,
                 "type": col.data_type,
                 "suggested_class": col.suggested_class,
+                "current_class": col.current_class,
             });
             let key = (db.node_id.0, col.schema, col.table, col.column);
             match self.positions.get(&key) {
@@ -962,10 +963,7 @@ impl AppService {
         let mut columns = ColumnPlan::default();
 
         for (live_db, list) in targets {
-            let existing = db_bindings
-                .databases
-                .live_column_keys(ctx.tenant, live_db.node_id)
-                .await?;
+            let mut live = db_bindings.databases.live_columns(&live_db).await?;
             for m in list {
                 let applied = store
                     .applied_migration(ctx.tenant, live_db.node_id, &m.name)
@@ -995,7 +993,7 @@ impl AppService {
                     "name": m.name,
                     "status": "pending",
                 }));
-                columns.add(&live_db, m, &existing)?;
+                columns.add(&live_db, m, &mut live)?;
             }
         }
         let unconfirmed = columns.items.len();
@@ -1031,12 +1029,9 @@ impl AppService {
                 let Some(names) = allowed.get(&live_db.node_id) else {
                     continue;
                 };
-                let existing = db_bindings
-                    .databases
-                    .live_column_keys(ctx.tenant, live_db.node_id)
-                    .await?;
+                let mut live = db_bindings.databases.live_columns(&live_db).await?;
                 for m in list.into_iter().filter(|m| names.contains(&m.name)) {
-                    columns.add(&live_db, m, &existing)?;
+                    columns.add(&live_db, m, &mut live)?;
                 }
             }
         }
