@@ -18,6 +18,7 @@ ok() { printf 'ok   %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; failed=1; }
 
 mkdir -p "$TMP/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
 cat >"$TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 # Fake kubectl for tests/netpol-probe.sh. State in $FAKE_STATE.
@@ -47,6 +48,21 @@ answer() {
   fi
   WHO="$who" OPEN="$S/open" bash -c 'nc() { grep -qxF "$WHO $4:$5" "$OPEN"; }; '"$cmd"
 }
+is_no_room() {
+  local pod="$1" runs
+  [[ "$pod" == "${FAKE_NO_ROOM_POD:-}" ]] || return 1
+  runs="$(cat "$S/runs-$pod" 2>/dev/null || echo 1)"
+  [[ "${FAKE_NO_ROOM_N:-0}" == 0 || "$runs" -le "${FAKE_NO_ROOM_N:-0}" ]]
+}
+no_room_json() {
+  local reason="${FAKE_NO_ROOM_REASON:-Unschedulable}"
+  local msg="${FAKE_NO_ROOM_MSG:-0/3 nodes are available: 3 Insufficient cpu.}"
+  if [[ "$reason" == Unschedulable ]]; then
+    jq -nc --arg m "$msg" '{status:{phase:"Pending",conditions:[{type:"PodScheduled",status:"False",reason:"Unschedulable",message:$m}]}}'
+  else
+    jq -nc --arg r "$reason" --arg m "$msg" '{status:{phase:"Failed",reason:$r,message:$m}}'
+  fi
+}
 case "$1 $2" in
   "create namespace" | "label namespace" | "delete namespace" | "delete pod") exit 0 ;;
   "get pods")
@@ -63,22 +79,32 @@ case "$1 $2" in
       [[ "$3" == "${FAKE_LEFTOVER:-}" ]] && echo "pod/$3"
       exit 0
     fi
+    if [[ "$*" == *"-o json"* && "$*" != *"-o jsonpath"* ]]; then
+      if is_no_room "$3"; then no_room_json; else echo '{"status":{"phase":"Succeeded"}}'; fi
+      exit 0
+    fi
     echo -n Completed ;;
   run\ *)
     overrides="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
-    answer unknown "$(jq -r '.spec.containers[0].command[2]' <<<"$overrides")" ;;
+    runs=$(($(cat "$S/runs-$2" 2>/dev/null || echo 0) + 1))
+    echo "$runs" >"$S/runs-$2"
+    jq -r '.spec.containers[0].command[2]' <<<"$overrides" >"$S/pod-cmd-$2" ;;
   debug\ *)
     pod="$2" name=""
     while [[ $# -gt 0 && "$1" != -- ]]; do [[ "$1" == -c ]] && name="$2"; shift; done
     printf '%s\n' "$4" >"$S/cmd-$name"
     echo "${pod%-0}" >"$S/who-$name" ;;
   logs\ *)
-    name="$4"
-    answer "$(cat "$S/who-$name")" "$(cat "$S/cmd-$name")" ;;
+    if [[ -e "$S/pod-cmd-$2" ]]; then
+      answer unknown "$(cat "$S/pod-cmd-$2")"
+    else
+      name="$4"
+      answer "$(cat "$S/who-$name")" "$(cat "$S/cmd-$name")"
+    fi ;;
   *) echo "fake kubectl: unexpected $*" >&2; exit 9 ;;
 esac
 EOF
-chmod +x "$TMP/bin/kubectl"
+chmod +x "$TMP/bin/"*
 
 # The open paths of the policy; every other path of the probe is closed.
 OPEN_PATHS='ruum-server pg-rw.data.svc.cluster.local:5432
@@ -100,7 +126,7 @@ probe() {
   printf '%s\n' "$OPEN_PATHS" >"$S/open"
   [[ -z "$extra" ]] || printf '%s\n' "$extra" >>"$S/open"
   RC=0
-  OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 KUBE_READ_PAUSE=0 ${envs[@]+"${envs[@]}"} bash "$PROBE" 2>&1)" || RC=$?
+  OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 NETPOL_PROBE_ROOM_WAIT=30 NETPOL_PROBE_ROOM_PAUSE=15 KUBE_READ_PAUSE=0 KUBE_POLL=0 ${envs[@]+"${envs[@]}"} bash "$PROBE" 2>&1)" || RC=$?
 }
 code() { [[ $RC == "$1" ]] && ok "netpol-probe: $2" || { bad "netpol-probe: $2 (exit $RC, want $1)"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
 has() { [[ "$OUT" == *"$1"* ]] && ok "netpol-probe: $2" || { bad "netpol-probe: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
@@ -176,10 +202,81 @@ has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 2 t
 hasnt "FAIL" "no FAIL line"
 [[ "$(cat "$S/answered" 2>/dev/null | grep -cx unknown)" == 0 ]] && ok "netpol-probe: the probe does not run over the leftover" || bad "netpol-probe: the probe ran over the leftover"
 
+echo "== netpol-probe.sh: no room on a node (card OPS-13)"
+probe noroom_recovers FAKE_NO_ROOM_POD=probe FAKE_NO_ROOM_REASON=Unschedulable FAKE_NO_ROOM_N=2
+code 0 "an Unschedulable probe pod waits, is made again, and passes when room opens"
+has "WAIT netpol-probe/probe: waiting for room on any node (Unschedulable: 0/3 nodes are available: 3 Insufficient cpu.)" "prints a WAIT line saying what it waits for"
+[[ "$(count '^WAIT ')" == 2 ]] && ok "netpol-probe: two WAIT lines for two Unschedulable tries" || bad "netpol-probe: $(count '^WAIT ') WAIT lines, want 2"
+[[ "$(cat "$S/runs-probe" 2>/dev/null)" == 3 ]] && ok "netpol-probe: probe pod was made 3 times" || bad "netpol-probe: probe pod was made $(cat "$S/runs-probe" 2>/dev/null) times, want 3"
+[[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: all 23 paths pass once room opens" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
+hasnt "RETRY" "no tunnel RETRY line during a room wait"
+hasnt "FAIL" "no FAIL line when room opens in time"
+
+probe noroom_end FAKE_NO_ROOM_POD=probe FAKE_NO_ROOM_REASON=Unschedulable
+code 3 "no room to the end exits 3 (a check could not run, not a wrong answer)"
+has "WAIT netpol-probe/probe: waiting for room on any node (Unschedulable:" "waits before giving up"
+[[ "$(cat "$S/runs-probe" 2>/dev/null)" == 3 ]] && ok "netpol-probe: bounded retries when room never opens" || bad "netpol-probe: probe pod ran $(cat "$S/runs-probe" 2>/dev/null) times, want 3"
+[[ "$(count '^FAIL unknown-pod -> .*: not checked: no room on any node (Unschedulable:')" == 9 ]] &&
+  ok "netpol-probe: every unchecked path is FAIL with 'not checked: no room on ...'" || bad "netpol-probe: $(count '^FAIL unknown-pod -> ') no-room FAIL lines, want 9"
+hasnt "PASS unknown-pod" "no PASS line for an unchecked pod"
+hasnt "SKIP unknown-pod" "no SKIP line for an unchecked pod"
+hasnt "INFRA" "no room is FAILED (not checked), not INFRA"
+has "netpol probe: FAILED (a check could not run)" "the last line says a check could not run"
+hasnt "a path got a wrong answer" "the last line does not claim a wrong answer"
+[[ "$(count '^PASS ')" == 14 ]] && ok "netpol-probe: the other paths still pass" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 14"
+
+probe noroom_and_wrong FAKE_NO_ROOM_POD=probe FAKE_NO_ROOM_REASON=Unschedulable -- 'ruum-server zitadel.auth.svc.cluster.local:8080'
+code 1 "a wrong answer next to a check that could not run exits 1"
+has "FAIL ruum-server -> zitadel.auth.svc.cluster.local:8080: got 'open' (try 1), want closed" "keeps the wrong answer FAIL line"
+has "FAIL unknown-pod -> pg-rw.data.svc.cluster.local:5432: not checked: no room on any node" "keeps the no-room FAIL line"
+has "netpol probe: FAILED (a path got a wrong answer, and a check could not run)" "the last line names both"
+
 echo "== netpol-probe.sh: settings"
 probe badtries NETPOL_PROBE_TRIES=0
 code 64 "NETPOL_PROBE_TRIES=0 is refused (a usage error, exit 64)"
 [[ ! -s "$S/calls" ]] && ok "netpol-probe: nothing runs with a bad setting" || bad "netpol-probe: kubectl ran with a bad setting"
+probe badroomwait NETPOL_PROBE_ROOM_WAIT=x
+code 64 "NETPOL_PROBE_ROOM_WAIT=x is refused (exit 64)"
+[[ ! -s "$S/calls" ]] && ok "netpol-probe: nothing runs with bad NETPOL_PROBE_ROOM_WAIT" || bad "netpol-probe: kubectl ran with bad NETPOL_PROBE_ROOM_WAIT"
+probe badroompause NETPOL_PROBE_ROOM_PAUSE=-1
+code 64 "NETPOL_PROBE_ROOM_PAUSE=-1 is refused (exit 64)"
+[[ ! -s "$S/calls" ]] && ok "netpol-probe: nothing runs with bad NETPOL_PROBE_ROOM_PAUSE" || bad "netpol-probe: kubectl ran with bad NETPOL_PROBE_ROOM_PAUSE"
+
+echo "== status.sh --netpol: tells a wrong answer from a check that could not run (card OPS-13)"
+W="$TMP/stg"
+mkdir -p "$W/ops"
+cp "$HERE/../status.sh" "$W/status.sh"
+cat >"$W/lib.sh" <<'EOF'
+STG_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STG_TUNNEL_KEY=/dev/null STG_TUNNEL_KNOWN_HOSTS=/dev/null
+stg_tunnel_up() { :; }
+stg_warn() { :; }
+EOF
+cat >"$W/tool.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${FAKE_NETPOL_LINE:-netpol probe: all paths as expected}"
+exit "${FAKE_NETPOL_RC:-0}"
+EOF
+chmod +x "$W/tool.sh"
+st() {
+  RC=0
+  OUT="$(env FAKE_NETPOL_RC="$1" FAKE_NETPOL_LINE="$2" bash "$W/status.sh" --netpol 2>&1)" || RC=$?
+}
+st 0 "netpol probe: all paths as expected"
+code 0 "status.sh --netpol exits 0 when the probe passes"
+hasnt "status.sh --netpol:" "prints no failure message on exit 0"
+st 1 "netpol probe: FAILED (a path got a wrong answer)"
+code 1 "status.sh --netpol exits 1 on a wrong answer"
+has "status.sh --netpol: FAILED (a path got a wrong answer, or the probe did not start)" "names a wrong answer on exit 1"
+st 2 "netpol probe: INCOMPLETE (no wrong answer, but some paths had no answer: an infrastructure error; run it again)"
+code 2 "status.sh --netpol exits 2 on an infrastructure error"
+has "status.sh --netpol: INCOMPLETE (no wrong answer, an infrastructure error; run it again)" "names an infrastructure error on exit 2"
+st 3 "netpol probe: FAILED (a check could not run)"
+code 3 "status.sh --netpol exits 3 when a check could not run"
+has "status.sh --netpol: FAILED (a check could not run; no path got a wrong answer)" "says a check could not run and no path got a wrong answer on exit 3"
+st 64 "netpol probe: NETPOL_PROBE_TRIES must be 1-99"
+code 64 "status.sh --netpol exits 64 on a bad setting"
+has "status.sh --netpol: bad NETPOL_PROBE_* or KUBE_* setting (exit 64)" "names a bad setting on exit 64"
 
 [[ $failed == 0 ]] && echo "netpol-probe: all passed"
 exit "$failed"

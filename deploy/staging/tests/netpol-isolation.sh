@@ -29,6 +29,21 @@ printf 'kubectl %s\n' "$*" >>"$S/calls"
 if [[ "$1" == -n ]]; then ns="$2"; shift 2; fi
 all="$*"
 answer() { WHO="$1" OPEN="$S/open" bash -c "$2"; }
+is_no_room() {
+  local pod="$1" runs
+  [[ "$pod" == "${FAKE_NO_ROOM_POD:-}" ]] || return 1
+  runs="$(cat "$S/runs-$pod" 2>/dev/null || echo 1)"
+  [[ "${FAKE_NO_ROOM_N:-0}" == 0 || "$runs" -le "${FAKE_NO_ROOM_N:-0}" ]]
+}
+no_room_json() {
+  local reason="${FAKE_NO_ROOM_REASON:-OutOfcpu}"
+  local msg="${FAKE_NO_ROOM_MSG:-Node didn't have enough resource: cpu, requested: 300, used: 1750, capacity: 1950}"
+  if [[ "$reason" == Unschedulable ]]; then
+    jq -nc --arg m "$msg" '{status:{phase:"Pending",conditions:[{type:"PodScheduled",status:"False",reason:"Unschedulable",message:$m}]}}'
+  else
+    jq -nc --arg r "$reason" --arg m "$msg" '{status:{phase:"Failed",reason:$r,message:$m}}'
+  fi
+}
 case "$1 $2" in
   "delete pod") exit 0 ;;
   "get nodes")
@@ -55,33 +70,50 @@ case "$1 $2" in
   "get pod") case "$all" in
       *"--ignore-not-found -o name"*) ;; # pod_gone: gone
       *podIP*) echo -n 10.244.1.9 ;;
+      *"-o json")
+        if is_no_room "$3"; then
+          no_room_json
+        elif [[ "$3" == sandbox-peer ]]; then
+          echo '{"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}'
+        else
+          echo '{"status":{"phase":"Succeeded"}}'
+        fi ;;
       *Ready*) echo -n "Running True" ;;
       *) echo -n Completed ;;
     esac ;;
   run\ *)
     o="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     printf '%s\n' "$o" >"$S/pod-$2"
+    runs=$(($(cat "$S/runs-$2" 2>/dev/null || echo 0) + 1))
+    echo "$runs" >"$S/runs-$2"
     case "$ns/$2" in
       ruum-apps/sandbox-peer) exit 0 ;;
       # FAKE_RUN_LOST: the pod is made, but the answer is lost.
       ruum-apps/sandbox-wait-*) [[ -z "${FAKE_RUN_LOST:-}" ]] || { echo "unexpected EOF" >&2; exit 1; } ;;
-      ruum-builds/build-probe)
-        for t in $(jq -r '.spec.containers[0].command[3:][]' <<<"$o"); do
-          if grep -qxF "build $t" "$S/open"; then echo "$t open"; else echo "$t closed"; fi
-        done
-        [[ -z "${FAKE_START:-}" ]] || echo "$FAKE_START open-at-start" ;;
-      ruum-apps/*)
-        [[ -z "${FAKE_SANDBOX_START:-}" ]] || echo "$FAKE_SANDBOX_START open-at-start"
-        answer "sandbox@$(jq -r .spec.nodeName <<<"$o")" "$(jq -r '.spec.containers[0].command[2]' <<<"$o")" ;;
-      netpol-probe/*) answer unknown "$(jq -r '.spec.containers[0].command[2]' <<<"$o")" ;;
+      ruum-builds/build-probe | ruum-apps/* | netpol-probe/*) exit 0 ;;
       *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
     esac ;;
   debug\ *)
     name=""
     while [[ $# -gt 0 && "$1" != -- ]]; do [[ "$1" == -c ]] && name="$2"; shift; done
     printf '%s\n' "$4" >"$S/cmd-$name" ;;
-  # The supervisor's own pod: what FAKE_WAIT says.
-  logs\ sandbox-wait-*) printf '%s\n' "${FAKE_WAIT-ruum-supervisor: the network policies hold after 412 ms (before: the refused path x answered)}" ;;
+  # The supervisor's own pod: empty when no room (container never started), else what FAKE_WAIT says.
+  logs\ sandbox-wait-*)
+    if is_no_room "$2"; then
+      echo "Error from server (BadRequest): container \"sandbox-probe\" in pod \"$2\" is waiting to start" >&2
+      exit 1
+    fi
+    printf '%s\n' "${FAKE_WAIT-ruum-supervisor: the network policies hold after 412 ms (before: the refused path x answered)}" ;;
+  logs\ build-probe*)
+    for t in $(jq -r '.spec.containers[0].command[3:][]' "$S/pod-build-probe"); do
+      if grep -qxF "build $t" "$S/open"; then echo "$t open"; else echo "$t closed"; fi
+    done
+    [[ -z "${FAKE_START:-}" ]] || echo "$FAKE_START open-at-start" ;;
+  logs\ sandbox-probe-iso-*)
+    [[ -z "${FAKE_SANDBOX_START:-}" ]] || echo "$FAKE_SANDBOX_START open-at-start"
+    answer "sandbox@$(jq -r .spec.nodeName "$S/pod-$2")" "$(jq -r '.spec.containers[0].command[2]' "$S/pod-$2")" ;;
+  logs\ probe-iso*)
+    answer unknown "$(jq -r '.spec.containers[0].command[2]' "$S/pod-$2")" ;;
   logs\ *) answer gateway "$(cat "$S/cmd-$4")" ;;
   *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
 esac
@@ -92,7 +124,7 @@ chmod +x "$TMP/bin/"*
 {
   sed -n '1,/^ALL=(/p' "$OPS/netpol-probe.sh" | sed '$d'
   sed -n '/^inside() {/,/^}/p;/^NODE22_BASE=/p' "$OPS/netpol-probe.sh"
-  printf '. "$OPS/netpol-isolation.sh"\necho "fail=$fail infra=$infra"\n'
+  printf '. "$OPS/netpol-isolation.sh"\necho "fail=$fail unrun=$unrun infra=$infra"\n'
 } | sed 's#\$(dirname "\${BASH_SOURCE\[0\]}")#$OPS#' >"$TMP/section.sh"
 grep -qF '. "$OPS/kube-read.sh"' "$TMP/section.sh" || bad "netpol-isolation: the functions of netpol-probe.sh were not found"
 
@@ -116,14 +148,14 @@ section() {
     +*) echo "${change#+}" >>"$S/open" ;;
     -*) grep -vxF -- "${change#-}" "$S/open" >"$S/open2"; mv "$S/open2" "$S/open" ;;
   esac
-  OUT="$(env PATH="$TMP/bin:$PATH" OPS="$OPS" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 KUBE_READ_PAUSE=0 KUBE_POLL=0 ${envs[@]+"${envs[@]}"} bash "$TMP/section.sh" 2>&1)"
+  OUT="$(env PATH="$TMP/bin:$PATH" OPS="$OPS" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 NETPOL_PROBE_ROOM_WAIT=30 NETPOL_PROBE_ROOM_PAUSE=15 KUBE_READ_PAUSE=0 KUBE_POLL=0 ${envs[@]+"${envs[@]}"} bash "$TMP/section.sh" 2>&1)"
 }
 has() { [[ "$OUT" == *"$1"* ]] && ok "netpol-isolation: $2" || { bad "netpol-isolation: $2 (no '$1')"; grep -v '^PASS' <<<"$OUT" | head -8 | sed 's/^/     /'; }; }
 hasnt() { [[ "$OUT" != *"$1"* ]] && ok "netpol-isolation: $2" || { bad "netpol-isolation: $2 ('$1' in the output)"; grep -F -- "$1" <<<"$OUT" | head -5 | sed 's/^/     /'; }; }
 
 echo "== netpol-isolation.sh: every path answers as the policies say"
 section good
-has "fail=0 infra=0" "all paths as expected"
+has "fail=0 unrun=0 infra=0" "all paths as expected"
 hasnt "FAIL" "no FAIL line"
 miss=""
 for who in sandbox@n1 sandbox@n2 build-pod; do
@@ -138,7 +170,18 @@ for t in 10.96.1.2:8494 10.96.1.3:8491 10.96.1.4:8493 10.96.1.5:80 10.96.1.6:543
 done
 [[ -z "$miss" ]] && ok "netpol-isolation: every node port, the API, the other sandbox and the Services are tried from each side" || bad "netpol-isolation: paths not checked:$miss"
 [[ "$(jq -r .spec.nodeName "$S/pod-sandbox-peer")" == n1 ]] && ok "netpol-isolation: the other sandbox is on the first sandbox's node and not on the second's" || bad "netpol-isolation: the other sandbox is on an unexpected node"
-grep -q 'delete pod sandbox-peer --ignore-not-found --wait=false' "$S/calls" && ok "netpol-isolation: the other sandbox is deleted at the end" || bad "netpol-isolation: the other sandbox stays"
+# Every earlier probe pod is deleted (--wait=true) and read back as gone before sandbox-wait-n1 starts (card OPS-13).
+wait_start="$(grep -n 'run sandbox-wait-n1 ' "$S/calls" | head -n 1 | cut -d: -f1)"
+gone_before() {
+  local pod="$1" run del get
+  run="$(grep -n "run $pod " "$S/calls" | tail -n 1 | cut -d: -f1)"
+  del="$(grep -n "delete pod $pod --ignore-not-found --wait=true" "$S/calls" | tail -n 1 | cut -d: -f1)"
+  get="$(grep -n "get pod $pod --ignore-not-found -o name" "$S/calls" | tail -n 1 | cut -d: -f1)"
+  [[ -n "$run" && -n "$del" && -n "$get" && -n "$wait_start" && "$run" -lt "$del" && "$del" -lt "$get" && "$get" -lt "$wait_start" ]]
+}
+gone_before sandbox-peer && ok "netpol-isolation: the other sandbox is deleted and confirmed gone before sandbox-wait-n1 starts" || bad "netpol-isolation: sandbox-peer was not gone before sandbox-wait-n1"
+gone_before probe-iso && gone_before sandbox-probe-iso-n1 && gone_before sandbox-probe-iso-n2 && gone_before build-probe &&
+  ok "netpol-isolation: probe-iso, sandbox-probe-iso-* and build-probe are gone before sandbox-wait-n1 starts" || bad "netpol-isolation: an earlier probe pod was not confirmed gone before sandbox-wait-n1"
 # The build probe has the shape that the admission rules of ruum-builds want (builds-admission.yaml).
 jq -e '.spec | .runtimeClassName == "gvisor" and .serviceAccountName == "ruum-build" and .automountServiceAccountToken == false
   and .restartPolicy == "Never" and .activeDeadlineSeconds <= 3600 and (.volumes | not) and (.initContainers | not) and (.containers | length) == 1
@@ -168,36 +211,97 @@ section notready FAKE_AGENT_READY=False
 has "FAIL the policy agent of n2: no ready agent runs there" "a node without a ready agent fails"
 section start FAKE_START=10.20.1.1:6443
 has "WARNING build-pod: 1 refused paths were open in the pod's first moment" "a path open to a build only at its start is a warning (known, N-1)"
-has "fail=0 infra=0" "and no failure"
+has "fail=0 unrun=0 infra=0" "and no failure"
 section sbstart FAKE_SANDBOX_START=10.20.1.1:6443
 has "WARNING sandbox@n1: refused paths were open in the container's first moment, before the policy agent knew the pod: 10.20.1.1:6443 " "a path open to a pod without the wait only at its start is a warning (decision of run 46)"
 has "PASS the wait of a sandbox@n1: " "and the strict proof is the wait of the supervisor"
-has "fail=0 infra=0" "and no failure"
+has "fail=0 unrun=0 infra=0" "and no failure"
 section sbstartnowait FAKE_SANDBOX_START=10.20.1.1:6443 FAKE_WAIT=
 has "FAIL the wait of a sandbox@n1" "with a supervisor that does not wait the same path fails the probe"
 has "fail=1" "by the row of the wait"
 echo "== netpol-isolation.sh: the wait of the sandboxes"
 section waits
 for n in n1 n2; do has "PASS the wait of a sandbox@$n: the network policies hold after 412 ms (before: " "the wait on $n is read from the log of the supervisor's own pod"; done
-jq -e '.spec | .nodeName == "n1" and .runtimeClassName == "gvisor" and .serviceAccountName == "ruum-sandbox" and (.containers | length) == 1
+jq -e '.spec | .nodeName == "n1" and .runtimeClassName == "gvisor" and .serviceAccountName == "ruum-sandbox"
+  and .automountServiceAccountToken == false and (.initContainers | length) == 1 and .initContainers[0].name == "ruum-supervisor"
+  and (.containers | length) == 1
   and .containers[0].image == "r/sup@sha256:new" and .containers[0].command[0:4] == ["/ruum-supervisor", "run", "--launch-url", "http://10.96.1.10:8091"]
-  and .containers[0].command[4:6] == ["--identity-file", "/ruum/id/none"]' "$S/pod-sandbox-wait-n1" >/dev/null &&
-  ok "netpol-isolation: that pod is only the live release's supervisor, without an identity" || bad "netpol-isolation: the pod of the wait has an unexpected shape"
-grep -q 'delete pod sandbox-wait-n2 --ignore-not-found --wait=false' "$S/calls" && ok "netpol-isolation: and is deleted at the end" || bad "netpol-isolation: the pod of the wait stays"
+  and .containers[0].command[4:6] == ["--identity-file", "/ruum/id/none"]
+  and .containers[0].resources.requests.cpu == "250m" and .containers[0].resources.requests.memory == "32Mi"
+  and .containers[0].resources.limits.cpu == "250m" and .containers[0].resources.limits.memory == "32Mi"' "$S/pod-sandbox-wait-n1" >/dev/null &&
+  ok "netpol-isolation: that pod keeps the full sandbox shape (requests, gvisor, supervisor, no identity)" || bad "netpol-isolation: the pod of the wait has an unexpected shape"
+grep -q 'delete pod sandbox-wait-n2 --ignore-not-found --wait=true' "$S/calls" && ok "netpol-isolation: and is deleted and waited on at the end" || bad "netpol-isolation: the pod of the wait stays"
 section waitfails "FAKE_WAIT=ruum-supervisor: the launch failed: the network policies do not hold for this sandbox after 10 s"
 has "FAIL the wait of a sandbox@n1: ruum-supervisor: the launch failed: the network policies do not hold" "policies that do not hold fail"
 has "fail=1" "and fail the probe"
 section nowait FAKE_WAIT=
 has "FAIL the wait of a sandbox@n1: the supervisor of the live release says nothing about the network policies" "a supervisor without the wait fails"
+has "fail=1" "and marks fail=1"
 section runlost FAKE_RUN_LOST=1
 has "FAIL the wait of a sandbox@n1: its pod was not made" "a pod whose creation has no answer fails"
-grep -q 'delete pod sandbox-wait-n1 --ignore-not-found --wait=false' "$S/calls" && ok "netpol-isolation: and is deleted all the same" || bad "netpol-isolation: a pod whose creation has no answer stays"
+has "fail=0 unrun=1 infra=0" "a pod that could not be made is unrun, not a wrong answer"
+grep -q 'delete pod sandbox-wait-n1 --ignore-not-found --wait=true' "$S/calls" && ok "netpol-isolation: and is deleted all the same" || bad "netpol-isolation: a pod whose creation has no answer stays"
+
+echo "== netpol-isolation.sh: no room on a node (card OPS-13)"
+section wait_outofcpu_ok FAKE_NO_ROOM_POD=sandbox-wait-n1 FAKE_NO_ROOM_REASON=OutOfcpu FAKE_NO_ROOM_N=2
+has "WAIT ruum-apps/sandbox-wait-n1: waiting for room on n1 (OutOfcpu: Node didn't have enough resource: cpu, requested: 300, used: 1750, capacity: 1950)" "prints a WAIT line with the node and OutOfcpu reason"
+[[ "$(cat "$S/runs-sandbox-wait-n1" 2>/dev/null)" == 3 ]] && ok "netpol-isolation: sandbox-wait-n1 was made 3 times until room opened" || bad "netpol-isolation: sandbox-wait-n1 ran $(cat "$S/runs-sandbox-wait-n1" 2>/dev/null) times, want 3"
+has "PASS the wait of a sandbox@n1:" "passes once room opens on n1"
+has "fail=0 unrun=0 infra=0" "no failure when room opens in time"
+
+section wait_outofcpu_end FAKE_NO_ROOM_POD=sandbox-wait-n1 FAKE_NO_ROOM_REASON=OutOfcpu
+has "WAIT ruum-apps/sandbox-wait-n1: waiting for room on n1 (OutOfcpu:" "waits for room on n1"
+[[ "$(cat "$S/runs-sandbox-wait-n1" 2>/dev/null)" == 3 ]] && ok "netpol-isolation: bounded retries when OutOfcpu stays to the end" || bad "netpol-isolation: sandbox-wait-n1 ran $(cat "$S/runs-sandbox-wait-n1" 2>/dev/null) times, want 3"
+has "FAIL the wait of a sandbox@n1: not checked: no room on n1 (OutOfcpu: Node didn't have enough resource: cpu, requested: 300, used: 1750, capacity: 1950)" "fails with 'not checked: no room on n1' when OutOfcpu stays"
+hasnt "PASS the wait of a sandbox@n1" "never PASS when no room to the end"
+hasnt "SKIP the wait" "never skipped when no room to the end"
+has "PASS the wait of a sandbox@n2:" "still checks n2"
+has "fail=0 unrun=1 infra=0" "sets unrun=1 (not fail=1) when no room to the end"
+
+section wait_outofmem_end FAKE_NO_ROOM_POD=sandbox-wait-n1 FAKE_NO_ROOM_REASON=OutOfmemory "FAKE_NO_ROOM_MSG=Node didn't have enough resource: memory"
+has "WAIT ruum-apps/sandbox-wait-n1: waiting for room on n1 (OutOfmemory: Node didn't have enough resource: memory)" "waits on OutOfmemory"
+has "FAIL the wait of a sandbox@n1: not checked: no room on n1 (OutOfmemory: Node didn't have enough resource: memory)" "fails with 'not checked: no room on n1' on OutOfmemory"
+has "fail=0 unrun=1 infra=0" "OutOfmemory to the end is unrun=1"
+
+section wait_unsched_end FAKE_NO_ROOM_POD=sandbox-wait-n1 FAKE_NO_ROOM_REASON=Unschedulable "FAKE_NO_ROOM_MSG=0/3 nodes are available: 1 Insufficient cpu."
+has "WAIT ruum-apps/sandbox-wait-n1: waiting for room on n1 (Unschedulable: 0/3 nodes are available: 1 Insufficient cpu.)" "waits on Unschedulable"
+has "FAIL the wait of a sandbox@n1: not checked: no room on n1 (Unschedulable: 0/3 nodes are available: 1 Insufficient cpu.)" "fails with 'not checked: no room on n1' on Unschedulable"
+has "fail=0 unrun=1 infra=0" "Unschedulable to the end is unrun=1"
+
+section iso_sandbox_ok FAKE_NO_ROOM_POD=sandbox-probe-iso-n1 FAKE_NO_ROOM_REASON=OutOfcpu FAKE_NO_ROOM_N=1
+has "WAIT ruum-apps/sandbox-probe-iso-n1: waiting for room on n1 (OutOfcpu:" "iso_sandbox waits on OutOfcpu"
+[[ "$(cat "$S/runs-sandbox-probe-iso-n1" 2>/dev/null)" == 2 ]] && ok "netpol-isolation: sandbox-probe-iso-n1 was made again after waiting" || bad "netpol-isolation: sandbox-probe-iso-n1 ran $(cat "$S/runs-sandbox-probe-iso-n1" 2>/dev/null) times, want 2"
+has "fail=0 unrun=0 infra=0" "iso_sandbox passes once room opens"
+
+section iso_sandbox_end FAKE_NO_ROOM_POD=sandbox-probe-iso-n1 FAKE_NO_ROOM_REASON=OutOfcpu
+has "FAIL sandbox@n1 -> 10.96.1.1:3128: not checked: no room on n1 (OutOfcpu:" "iso_sandbox fails with 'not checked: no room on n1' when room never opens"
+hasnt "PASS sandbox@n1" "no PASS line for unchecked sandbox@n1"
+hasnt "INFRA sandbox@n1" "no INFRA line for no-room sandbox@n1"
+has "fail=0 unrun=1 infra=0" "iso_sandbox no room to the end is unrun=1"
+
+section peer_ok FAKE_NO_ROOM_POD=sandbox-peer FAKE_NO_ROOM_REASON=OutOfmemory FAKE_NO_ROOM_N=1
+has "WAIT ruum-apps/sandbox-peer: waiting for room on n1 (OutOfmemory:" "sandbox-peer waits on OutOfmemory"
+has "PASS gateway (control) -> 10.244.1.9:8080 open" "sandbox-peer passes once room opens"
+has "fail=0 unrun=0 infra=0" "no failure once sandbox-peer gets room"
+
+section peer_end FAKE_NO_ROOM_POD=sandbox-peer FAKE_NO_ROOM_REASON=OutOfcpu
+has "FAIL the isolation of sandboxes: not checked: no room on n1 (OutOfcpu:" "sandbox-peer fails with 'not checked: no room on n1' when room never opens"
+has "fail=0 unrun=1 infra=0" "sandbox-peer no room to the end is unrun=1"
+
+section build_unsched_end FAKE_NO_ROOM_POD=build-probe FAKE_NO_ROOM_REASON=Unschedulable "FAKE_NO_ROOM_MSG=0/3 nodes are available: 3 Insufficient memory."
+has "WAIT ruum-builds/build-probe: waiting for room on any node (Unschedulable: 0/3 nodes are available: 3 Insufficient memory.)" "build-probe waits on Unschedulable"
+has "FAIL build-pod -> 10.96.1.1:3128: not checked: no room on any node (Unschedulable: 0/3 nodes are available: 3 Insufficient memory.)" "build-probe fails with 'not checked: no room on any node'"
+hasnt "PASS build-pod" "no PASS line for unchecked build-pod"
+has "fail=0 unrun=1 infra=0" "build-probe no room to the end is unrun=1"
+
 section nodriver FAKE_SUPERVISOR=
 has "SKIP the wait of the sandboxes: the live release does not run the Kubernetes driver" "a release without the driver skips the wait"
 section nonodes FAKE_NO_NODES=1
 has "FAIL the isolation of sandboxes and builds: the nodes could not be read" "an unread node list fails"
+has "fail=0 unrun=1 infra=0" "an unread node list is unrun=1"
 section onenode FAKE_NODES=1
 has "FAIL the isolation of sandboxes: one node only" "one node fails (no path to another node)"
+has "fail=0 unrun=1 infra=0" "one node only is unrun=1"
 section nobuilder FAKE_BUILDER=
 has "SKIP the isolation of builds" "a release without the builder skips the builds"
 has "PASS sandbox@n1 -> 10.244.1.9:8080 closed" "and still checks the sandboxes"

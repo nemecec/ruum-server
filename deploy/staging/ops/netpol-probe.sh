@@ -13,11 +13,19 @@
 # is an infrastructure error, not a policy result: an INFRA line with the probe's last error line
 # (card REL-2). Every answer of every try counts: a wrong answer in a try that lost the tunnel half
 # way is still a FAIL, also when a later try answers right (the nc in the cluster ran; the tunnel
-# only carries its output). Exit 1 on any FAIL (a wrong answer), else 2 on any INFRA line, else 0.
+# only carries its output).
+# A probe pod that finds no room on its node (OutOfcpu, OutOfmemory, Unschedulable; card OPS-13) is
+# deleted and made again after NETPOL_PROBE_ROOM_PAUSE seconds (default 15), at most
+# NETPOL_PROBE_ROOM_WAIT seconds in all (default 240), with a WAIT line saying what it waits for.
+# When there is still no room to the end, the check FAILS with "not checked: no room on <node>"
+# (never PASS or SKIP).
+# Exit 1 on any FAIL from a wrong answer (or policy failure), else 3 when a check could not run
+# (for example no room on a node, or a cluster read failed), else 2 on any INFRA line, else 0.
 # A bad NETPOL_PROBE_* setting exits 64 (a usage error, not the infrastructure).
 # The probe pods have fixed names: a pod of the same name that a dropped tunnel left behind is
-# deleted, and read as gone, before each try makes it again (card OPS-8, ops/kube-read.sh
-# pod_gone); a leftover that cannot be removed leaves that try without an answer.
+# deleted, and read as gone, before each try makes it again, and each finished probe pod is deleted
+# and read as gone before the next one starts (cards OPS-8 and OPS-13, ops/kube-read.sh pod_gone);
+# a leftover that cannot be removed leaves that try without an answer.
 # Not read-only: it creates the namespace netpol-probe (deleted on exit), a short sandbox pod in
 # ruum-apps, and adds an ephemeral container to one ruum-server pod, one edge pod and one gateway
 # pod (Kubernetes keeps finished ephemeral
@@ -26,14 +34,21 @@
 set -uo pipefail
 IMG=busybox:1.37.0
 fail=0
+unrun=0
 infra=0
 TRIES="${NETPOL_PROBE_TRIES:-3}"
 PAUSE="${NETPOL_PROBE_PAUSE:-5}"
+ROOM_WAIT="${NETPOL_PROBE_ROOM_WAIT:-240}"
+ROOM_PAUSE="${NETPOL_PROBE_ROOM_PAUSE:-15}"
 [[ "$TRIES" =~ ^[1-9][0-9]?$ ]] || { echo "netpol probe: NETPOL_PROBE_TRIES must be 1-99"; exit 64; }
 [[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 64; }
+[[ "$ROOM_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "netpol probe: NETPOL_PROBE_ROOM_WAIT must be 0-9999"; exit 64; }
+[[ "$ROOM_PAUSE" =~ ^[0-9]{1,4}$ ]] || { echo "netpol probe: NETPOL_PROBE_ROOM_PAUSE must be 0-9999"; exit 64; }
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
 trap kread_cleanup EXIT
+# Live WAIT lines and cleanup warnings go to fd 4 so $(probe ...) and $(iso_peer ...) never swallow them.
+exec 4>&2
 T_PG=pg-rw.data.svc.cluster.local:5432
 T_SPICE_HTTP=spicedb.authz.svc.cluster.local:8443
 T_SPICE_GRPC=spicedb.authz.svc.cluster.local:50051
@@ -65,15 +80,104 @@ answers() {
     $1 == t && NF == 2 && ($2 == "open" || $2 == "closed") { print (try == "" ? 1 : try), $2 }' <<<"$1"
 }
 
-# The marker line `probe` prints before the output of each try. It has more than two fields, so it
-# is never an answer.
+# The marker lines `probe` and `run_probe_pod` print. Each has more than two fields, so it is never
+# an answer.
 TRY_MARK="--- netpol-probe try"
+NO_ROOM_MARK="--- netpol-probe no-room"
+
+# pod_no_room <pod json>: prints "<Reason>: <message>" when the pod found no room on a node
+# (kubelet OutOfcpu or OutOfmemory on a pinned pod, or scheduler PodScheduled=False Unschedulable),
+# else nothing.
+pod_no_room() {
+  jq -r '
+    def clean: gsub("[\r\n\t]+"; " ");
+    if .status.reason == "OutOfcpu" or .status.reason == "OutOfmemory" then
+      "\(.status.reason)\(if (.status.message // "") != "" then ": \(.status.message | clean)" else "" end)"
+    else
+      ([.status.conditions[]? | select(.type == "PodScheduled" and .status == "False" and .reason == "Unschedulable")
+        | "\(.reason)\(if (.message // "") != "" then ": \(.message | clean)" else "" end)"] | first // "")
+    end' <<<"$1" 2>/dev/null
+}
+
+# no_room_reason <output>: the "not checked: no room on ..." line from a probe that found no room
+# to the end, else nothing.
+no_room_reason() {
+  awk -v m="$NO_ROOM_MARK" '$0 == m { if (getline > 0) print; exit }' <<<"$1"
+}
+
+# run_probe_pod <namespace> <name> <container> <node or -> <kubectl run command...>:
+# runs a one-shot probe pod: removes any leftover first, creates the pod, polls until it ends,
+# prints its container log, and deletes and confirms the pod is gone before returning. When the pod
+# finds no room (OutOfcpu, OutOfmemory, Unschedulable), it is deleted and made again after
+# ROOM_PAUSE seconds, at most ROOM_WAIT seconds in all, with a WAIT line on fd 4. When there is
+# still no room to the end, it prints NO_ROOM_MARK and "not checked: no room on <where> (<reason>)"
+# and returns 3.
+run_probe_pod() {
+  local ns="$1" name="$2" container="$3" node="$4" where began now waited=0
+  local run_out pod_json why phase read_fail i log_rc
+  shift 4
+  where="$node"
+  [[ "$where" != - && -n "$where" ]] || where="any node"
+  began="$(date +%s)"
+  while :; do
+    if ! pod_gone "$ns" "$name"; then
+      echo "could not remove a leftover probe pod $ns/$name: $(kread_err)"
+      return 1
+    fi
+    if ! run_out="$("$@" 2>&1 </dev/null)"; then
+      printf '%s\n' "$run_out"
+      # The API server can have made it although the answer was lost.
+      pod_gone "$ns" "$name" >/dev/null 2>&1 || true
+      return 1
+    fi
+    why="" phase="" read_fail=0
+    for ((i = 1; i <= 60; i++)); do
+      if pod_json="$(kubectl -n "$ns" get pod "$name" -o json 2>"$KREAD_ERR")" && [[ -n "${pod_json//[[:space:]]/}" ]]; then
+        read_fail=0
+        why="$(pod_no_room "$pod_json")"
+        [[ -z "$why" ]] || break
+        phase="$(jq -r '.status.phase // ""' <<<"$pod_json" 2>/dev/null)"
+        [[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+      else
+        [[ -s "$KREAD_ERR" ]] || printf 'kubectl get pod %s/%s answered nothing\n' "$ns" "$name" >"$KREAD_ERR"
+        read_fail=$((read_fail + 1))
+        if ((read_fail >= 3)); then
+          printf '%s\n' "$(kread_err)"
+          pod_gone "$ns" "$name" >/dev/null 2>&1 || true
+          return 1
+        fi
+      fi
+      ((i < 60)) && sleep "${KUBE_POLL:-2}"
+    done
+    if [[ -n "$why" ]]; then
+      pod_gone "$ns" "$name" >/dev/null 2>&1 || true
+      now="$(date +%s)"
+      if ((now - began < ROOM_WAIT && waited < ROOM_WAIT)); then
+        echo "WAIT $ns/$name: waiting for room on $where ($why); trying again in ${ROOM_PAUSE}s (at most ${ROOM_WAIT}s in all)" >&4
+        sleep "$ROOM_PAUSE"
+        waited=$((waited + ROOM_PAUSE))
+        continue
+      fi
+      printf '%s\nnot checked: no room on %s (%s)\n' "$NO_ROOM_MARK" "$where" "$why"
+      return 3
+    fi
+    if [[ "$phase" != Succeeded && "$phase" != Failed ]]; then
+      echo "probe pod $ns/$name did not end in time (phase: ${phase:-unknown})"
+      pod_gone "$ns" "$name" >/dev/null 2>&1 || true
+      return 1
+    fi
+    log_rc=0
+    kubectl -n "$ns" logs "$name" -c "$container" 2>&1 </dev/null || log_rc=$?
+    pod_gone "$ns" "$name" || echo "WARNING $ns/$name: could not confirm the finished probe pod is gone: $(kread_err)" >&4
+    return "$log_rc"
+  done
+}
 
 # probe <function> <args...> -- <targets...>: runs `<function> <args...> <targets...>` and prints
 # the output of every try, each after a marker line "$TRY_MARK <n>"; runs it again (at most TRIES
 # times in all) while a target has no answer in any try. The outputs of all tries are kept, so a
 # wrong answer of a broken try is not lost. Each function cleans up what a broken earlier try left
-# behind.
+# behind. When a try already waited out ROOM_WAIT for room on a node, do not repeat the whole wait.
 probe() {
   local fn="$1" args=() targets=() out="" one t i missing
   shift
@@ -86,6 +190,7 @@ probe() {
     missing=0
     for t in "${targets[@]}"; do [[ -n "$(answers "$out" "$t")" ]] || missing=$((missing + 1)); done
     [[ $missing == 0 ]] && break
+    [[ -z "$(no_room_reason "$one")" ]] || break
     if ((i < TRIES)); then
       echo "RETRY $fn ${args[*]-}: $missing of ${#targets[@]} paths without an answer (try $i of $TRIES): $(last_error "$one")" >&2
       sleep "$PAUSE"
@@ -94,37 +199,43 @@ probe() {
   printf '%s' "$out"
 }
 
-# last_error <output>: the last line of the output that is neither an answer nor a try marker (a
+# last_error <output>: the last line of the output that is neither an answer nor a marker (a
 # kubectl or tunnel error), or a note that the probe printed nothing else.
 last_error() {
   local e
-  e="$(awk -v m="$TRY_MARK" '!(NF == 2 && ($2 == "open" || $2 == "closed")) && $0 !~ "^" m " [0-9]+$" && NF > 0' <<<"$1" | tail -n 1)"
+  e="$(awk -v m="$TRY_MARK" -v r="$NO_ROOM_MARK" '!(NF == 2 && ($2 == "open" || $2 == "closed")) && $0 !~ "^" m " [0-9]+$" && $0 != r && NF > 0' <<<"$1" | tail -n 1)"
   printf '%s' "${e:-the probe printed no answer and no error}"
 }
 
-# check <who> <output> <target> <want>: FAIL when any try answered other than <want> (a wrong
-# answer is never retried away), INFRA when no try answered, else PASS.
+# check <who> <output> <target> <want>: FAIL (fail=1) when any try answered other than <want> (a
+# wrong answer is never retried away); FAIL (unrun=1) when no try answered because the probe pod
+# had no room to the end; INFRA when no try answered for another reason; else PASS.
 check() {
-  local all wrong
+  local all wrong noroom
   all="$(answers "$2" "$3")"
   wrong="$(awk -v w="$4" '$2 != w { printf "%s\x27%s\x27 (try %s)", (n++ ? ", " : ""), $2, $1 }' <<<"$all")"
   if [[ -z "$all" ]]; then
-    echo "INFRA $1 -> $3: no answer after $TRIES tries (not a policy result): $(last_error "$2")"; infra=1
+    noroom="$(no_room_reason "$2")"
+    if [[ -n "$noroom" ]]; then
+      echo "FAIL $1 -> $3: $noroom"; unrun=1
+    else
+      echo "INFRA $1 -> $3: no answer after $TRIES tries (not a policy result): $(last_error "$2")"; infra=1
+    fi
   elif [[ -n "$wrong" ]]; then
     echo "FAIL $1 -> $3: got $wrong, want $4"; fail=1
   else echo "PASS $1 -> $3 $4"; fi
 }
 
 # pod_probe <name> <node or -> <targets...>: an unknown pod in netpol-probe (on that node, unless
-# -) that probes the targets. A pod of the same name that a dropped tunnel left behind goes first.
+# -) that probes the targets.
 pod_probe() {
   local name="$1" node="$2" spec
   shift 2
-  pod_gone netpol-probe "$name" || { echo "could not remove a leftover probe pod netpol-probe/$name: $(kread_err)"; return 1; }
   spec='{"spec":{'
   [[ "$node" == - ]] || spec+='"nodeName":"'"$node"'",'
   spec+='"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"'"$name"'","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$@")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
-  kubectl -n netpol-probe run "$name" --image=$IMG --restart=Never --rm -i --quiet --overrides="$spec" 2>&1
+  run_probe_pod netpol-probe "$name" "$name" "$node" \
+    kubectl -n netpol-probe run "$name" --image=$IMG --restart=Never --overrides="$spec"
 }
 
 # sandbox_probe <name> <targets...>: a sandbox pod in ruum-apps (sandbox_spec) that probes the
@@ -132,9 +243,9 @@ pod_probe() {
 sandbox_probe() {
   local name="$1" sb_spec
   shift
-  pod_gone ruum-apps "$name" || { echo "could not remove a leftover probe pod ruum-apps/$name: $(kread_err)"; return 1; }
   sb_spec="$(sandbox_spec "$(probe_cmd "$@")")"
-  kubectl -n ruum-apps run "$name" --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1
+  run_probe_pod ruum-apps "$name" sandbox-probe - \
+    kubectl -n ruum-apps run "$name" --image=$IMG --restart=Never --overrides="$sb_spec"
 }
 
 # sandbox_spec <shell command>: the pod overrides of a sandbox probe in ruum-apps. The admission
@@ -275,7 +386,7 @@ else
   # core's internal listener (8493: its Service and a server pod's own address); the runtime API
   # reaches that listener and nothing else of the platform; nobody else reaches the runtime API.
   if ! rsvc="$(kubectl -n ruum get service ruum-runtime-api --ignore-not-found -o name 2>&1)"; then
-    echo "FAIL the runtime API: cannot read the Service ruum/ruum-runtime-api: $rsvc"; fail=1
+    echo "FAIL the runtime API: cannot read the Service ruum/ruum-runtime-api: $rsvc"; unrun=1
   elif [[ -z "$rsvc" ]]; then
     # The app runtime runs (this branch): its runtime API must too (Kimi review 1 of RT-DEPLOY).
     echo "FAIL the runtime API: no Service ruum/ruum-runtime-api while the app runtime runs (runtimeApi.enabled false or a broken deploy)"; fail=1
@@ -308,7 +419,7 @@ else
     # gateway and a sandbox are refused, by its Service and by a server pod's own address (the
     # policy is on the pod's port, so the Service is no way around it).
     if ! psvc="$(kubectl -n ruum get service ruum-server-peer-tenant --ignore-not-found -o name 2>&1)"; then
-      echo "FAIL the peer tenant listener: cannot read the Service ruum/ruum-server-peer-tenant: $psvc"; fail=1
+      echo "FAIL the peer tenant listener: cannot read the Service ruum/ruum-server-peer-tenant: $psvc"; unrun=1
     elif [[ -z "$psvc" ]]; then
       echo "FAIL the peer tenant listener: no Service ruum/ruum-server-peer-tenant (a release from before card RT-SEC, expected after a rollback to it, not a broken deploy)"; fail=1
     else
@@ -342,7 +453,7 @@ fi
 # those everywhere but in kube-system and local-path-storage (checked here).
 NODE22_BASE=registry.ruum.internal:5000/ruum-base/node22@sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c
 if ! svc="$(kubectl -n ruum-registry get service ruum-registry --ignore-not-found -o name 2>&1)"; then
-  echo "FAIL the cluster registry: cannot read the Service ruum-registry/ruum-registry: $svc"; fail=1
+  echo "FAIL the cluster registry: cannot read the Service ruum-registry/ruum-registry: $svc"; unrun=1
 elif [[ -z "$svc" ]]; then
   echo "SKIP the cluster registry: no Service ruum-registry/ruum-registry (registry.enabled false)"
 else
@@ -350,10 +461,10 @@ else
   # Every node, read once and checked (ops/node-snapshot.sh): a failed read, an empty list or a
   # node without one InternalIP fails the probe instead of skipping nodes.
   if ! nodes_snap="$(bash "$(dirname "${BASH_SOURCE[0]}")/node-snapshot.sh")"; then
-    echo "FAIL the cluster registry: the nodes could not be read, so the per-node paths were not checked"; fail=1
+    echo "FAIL the cluster registry: the nodes could not be read, so the per-node paths were not checked"; unrun=1
     nodes_snap=""
   fi
-  [[ "$T_REG" =~ ^[0-9.]+:5000$ ]] || { echo "FAIL the cluster registry: odd Service address '$T_REG'"; fail=1; }
+  [[ "$T_REG" =~ ^[0-9.]+:5000$ ]] || { echo "FAIL the cluster registry: odd Service address '$T_REG'"; unrun=1; }
   # The node list comes on fd 3: kubectl run -i reads stdin and would eat the rest of the list.
   probed=0
   while read -r node _ <&3; do
@@ -363,7 +474,7 @@ else
     check "unknown-pod@$node" "$out" "$T_REG" closed
   done 3<<<"$nodes_snap"
   [[ -z "$nodes_snap" || "$probed" == "$(grep -c . <<<"$nodes_snap")" ]] ||
-    { echo "FAIL the cluster registry: probed $probed of $(grep -c . <<<"$nodes_snap") nodes"; fail=1; }
+    { echo "FAIL the cluster registry: probed $probed of $(grep -c . <<<"$nodes_snap") nodes"; unrun=1; }
   out="$(probe inside edge app=ruum-edge -- "$T_REG")"
   check edge "$out" "$T_REG" closed
   out="$(probe inside ruum app=ruum-server -- "$T_REG")"
@@ -379,10 +490,10 @@ else
   elif grep -q 'PodSecurity' <<<"$out"; then
     echo "PASS Pod Security refuses a host-network pod in an ordinary namespace"
   else
-    echo "FAIL the host-network dry run failed for another reason: $out"; fail=1
+    echo "FAIL the host-network dry run failed for another reason: $out"; unrun=1
   fi
   if ! weak="$(kubectl get namespaces -o json 2>&1 | jq -r '.items[] | select((.metadata.labels["pod-security.kubernetes.io/enforce"] // "restricted") != "restricted") | .metadata.name' 2>&1)"; then
-    echo "FAIL cannot read the namespaces' Pod Security levels: $weak"; fail=1
+    echo "FAIL cannot read the namespaces' Pod Security levels: $weak"; unrun=1
   elif [[ "$(grep -vxE 'kube-system|local-path-storage' <<<"$weak" | grep -c .)" != 0 ]]; then
     echo "FAIL namespaces below Pod Security restricted (host-network pods possible): $(grep -vxE 'kube-system|local-path-storage' <<<"$weak" | tr '\n' ' ')"; fail=1
   else
@@ -393,14 +504,14 @@ else
   # A failed read or parse fails; only a release that answers without RUUM_BUILDER=kubernetes
   # skips.
   if ! dep="$(kubectl -n ruum get deployment ruum-server -o json 2>&1)"; then
-    echo "FAIL cannot read the live release (deployment ruum/ruum-server): $dep"; fail=1
+    echo "FAIL cannot read the live release (deployment ruum/ruum-server): $dep"; unrun=1
   elif ! builder="$(jq -er '.spec.template.spec.containers | if type == "array" then ([.[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // "") else error("no containers") end' <<<"$dep" 2>&1)"; then
-    echo "FAIL cannot read the live release's settings: $builder"; fail=1
+    echo "FAIL cannot read the live release's settings: $builder"; unrun=1
   elif [[ "$builder" != kubernetes ]]; then
     echo "SKIP the nodes' pulls from the registry: the live release runs no Kubernetes builder (no base image to pull)"
   else
     export TALOSCONFIG="${TALOSCONFIG:-${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/talosconfig}"
-    [[ -n "$nodes_snap" ]] || { echo "FAIL the nodes' pulls from the registry: no node snapshot"; fail=1; }
+    [[ -n "$nodes_snap" ]] || { echo "FAIL the nodes' pulls from the registry: no node snapshot"; unrun=1; }
     while read -r node ip <&3; do
       [[ -n "$node" ]] || continue
       if out="$(talosctl -n "$ip" image pull "$NODE22_BASE" 2>&1 </dev/null)"; then
@@ -421,9 +532,18 @@ fi
 # shellcheck source=netpol-isolation.sh
 . "$(dirname "${BASH_SOURCE[0]}")/netpol-isolation.sh"
 
-if [[ $fail != 0 ]]; then
+if [[ $fail != 0 && $unrun != 0 ]]; then
+  echo "netpol probe: FAILED (a path got a wrong answer, and a check could not run)"
+  exit 1
+elif [[ $fail != 0 ]]; then
   echo "netpol probe: FAILED (a path got a wrong answer)"
   exit 1
+elif [[ $unrun != 0 && $infra != 0 ]]; then
+  echo "netpol probe: FAILED (a check could not run, and some paths had no answer)"
+  exit 3
+elif [[ $unrun != 0 ]]; then
+  echo "netpol probe: FAILED (a check could not run)"
+  exit 3
 elif [[ $infra != 0 ]]; then
   echo "netpol probe: INCOMPLETE (no wrong answer, but some paths had no answer: an infrastructure error; run it again)"
   exit 2
