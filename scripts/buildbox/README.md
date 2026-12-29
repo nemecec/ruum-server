@@ -112,13 +112,14 @@ scripts/buildbox/run.sh <name> --stop
 
   | Setting | Default | What it does |
   |---|---|---|
-  | `BUILDBOX_MIN_FREE_MB` | 10240 | The command waits for this much free memory. Each other start of the last minute needs the same again. |
+  | `BUILDBOX_MIN_FREE_MB` | 10240 | The command waits for this much free memory. Each other start of the last minute needs the same again, and runs that waited start 5 s apart. |
   | `BUILDBOX_MEM_WAIT_SECONDS` | 3600 | The end of that wait. |
   | `BUILDBOX_MAX_OUTPUT_MB` | 256 | The output of one run (a full check writes under 1 MB). |
   | `BUILDBOX_MAX_TARGET_MB` | 102400 | The growth of its cargo targets (targets of 33 to 56 GB were measured). |
   | `BUILDBOX_MAX_DISK_MB` | 20480 | The growth of the rest of its worktree and of its `TMPDIR` (up to 1.5 GB was measured). |
   | `BUILDBOX_MIN_FREE_DISK_MB` | 10240 | With less free disk nothing starts, and only the run that grows most in that minute is stopped. |
 
+  A light command (`df`, `cargo fmt`) need not wait for memory: `BUILDBOX_MIN_FREE_MB=0 run.sh ...`.
   What a run writes in its databases (Docker volumes) is not measured. The runs tell one another what
   they need in `~/w/.buildbox/`; runs of an older `run.sh` do not take part.
 - **A dropped SSH connection does not stop the command** (B-70). It runs in a session of its own and

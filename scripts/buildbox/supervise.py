@@ -26,9 +26,11 @@ PR_SET_CHILD_SUBREAPER = 36
 GRACE_SECONDS = 1  # for processes that are about to end when the command ends
 GUARD_STATUS = 125
 MIB = 1024 * 1024
+APART_SECONDS = 5  # runs that waited for memory start at least this far apart
 START_SECONDS = 60  # a command needs about this long before its memory shows in MemAvailable
 WINDOW_SECONDS = 60  # "grows now" means: in this time
 GROWS_BYTES = 100 * MIB  # less than this in the window is not the run that fills the disk
+ANSWER_SECONDS = 30  # under the floor, so long at most for every other run to say what it wrote
 
 
 def write(path, text):
@@ -39,7 +41,12 @@ def write(path, text):
 
 
 def say(text):
-    print("buildbox: " + text, file=sys.stderr, flush=True)
+    # Standard error is a file on the disk that may be full. A message is never worth the guard, and
+    # a buffer that cannot be written would change the exit status at the end.
+    try:
+        os.write(2, f"buildbox: {text}\n".encode())
+    except OSError:
+        pass
 
 
 def setting(name, default):
@@ -48,6 +55,18 @@ def setting(name, default):
 
 def alive(pid):
     return os.path.exists(f"/proc/{pid}")
+
+
+def wrote(pid, path):
+    """Whether the live process `pid` can have written the file. PIDs come back: a process that
+    started after the file was written (with a minute of room for the clock) is another one."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            started = int(f.read().rpartition(b") ")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
+        written = time.time() - os.stat(path).st_mtime
+    except (OSError, IndexError, ValueError):
+        return False
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - started > written - 60
 
 
 class Shared:
@@ -59,19 +78,23 @@ class Shared:
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.growth = f"{self.dir}/growth.{os.getpid()}"
         self.stopped = f"{self.dir}/stopped"  # its time: when a run was stopped last
-        try:
-            os.close(os.open(self.stopped, os.O_CREAT | os.O_EXCL, 0o600))
-            os.utime(self.stopped, (0, 0))
-        except FileExistsError:
-            pass
+        self.started = f"{self.dir}/started"  # its time: when a command that needs memory started last
+        for path in (self.stopped, self.started):
+            try:
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL, 0o600))
+                os.utime(path, (0, 0))
+            except FileExistsError:
+                pass
         self.start = f"{self.dir}/start.{os.getpid()}"  # its time: when the command started
         write(self.start, "")
         os.utime(self.start, (0, 0))
         write(self.growth, f"{0:020d}")
         self.growth_fd = os.open(self.growth, os.O_WRONLY)
 
-    def tell_growth(self, grown):
+    def tell_growth(self, grown, looked):
+        """`looked`: when the look began that found it. It becomes the time of the note."""
         os.pwrite(self.growth_fd, f"{max(grown, 0):020d}".encode(), 0)
+        os.utime(self.growth_fd, (looked, looked))
 
     def forget(self):
         for path in (self.growth, self.start):
@@ -94,7 +117,7 @@ class Shared:
                     pid = f.read().strip()
             except OSError:
                 continue
-            if pid.isdigit() and alive(pid) and not os.path.exists(f"{self.dir}/growth.{pid}"):
+            if pid.isdigit() and wrote(pid, path) and not os.path.exists(f"{self.dir}/growth.{pid}"):
                 yield path
 
     def other_starts(self):
@@ -134,6 +157,24 @@ class Shared:
                 pass
         return most
 
+    def all_told(self, since):
+        """Whether every other run whose command runs has looked at its disk after `since`."""
+        for path in glob.glob(f"{self.dir}/growth.*"):
+            pid = path.rsplit(".", 1)[1]
+            if path == self.growth or not pid.isdigit() or not wrote(pid, path):
+                continue
+            try:
+                # The start note has the time 0 until the command starts.
+                if os.stat(f"{self.dir}/start.{pid}").st_mtime > 0 and os.stat(path).st_mtime < since:
+                    return False
+            except OSError:
+                pass  # it ended meanwhile
+        return True
+
+    def started_lately(self):
+        """Also true when that run has ended already."""
+        return time.time() - os.stat(self.started).st_mtime < APART_SECONDS
+
     def stopped_lately(self):
         return time.time() - os.stat(self.stopped).st_mtime < WINDOW_SECONDS
 
@@ -150,7 +191,8 @@ def wait_for_memory(shared, stopped):
     """Whether the command may start: False after a signal, or when the wait took too long.
 
     A run that has just started does not use its memory yet. So each start of the last
-    START_SECONDS reserves the same amount again, and runs that wait do not start all at once."""
+    START_SECONDS reserves the same amount again. Runs that waited also start APART_SECONDS from any
+    other start, however much memory is free."""
     least = int(setting("BUILDBOX_MIN_FREE_MB", 10240))
     longest = setting("BUILDBOX_MEM_WAIT_SECONDS", 3600)
     poll = setting("BUILDBOX_MEM_POLL", 10)
@@ -161,8 +203,12 @@ def wait_for_memory(shared, stopped):
             starts = shared.other_starts()
             need = least * (1 + starts)
             free = mem_available_mb()
-            if least == 0 or free >= need:
+            late = time.monotonic() - began >= longest
+            apart = said is None or late or not shared.started_lately()
+            if least == 0 or (free >= need and apart):
                 os.utime(shared.start)
+                if least:
+                    os.utime(shared.started)
                 if said is not None:
                     say(f"{free} MiB of memory are free now; the command starts")
                 return True
@@ -216,7 +262,7 @@ class Guard:
         self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
         self.poll = setting("BUILDBOX_DISK_POLL", 10)
         self.said_older = False
-        self.low = False  # whether the last look found less free disk than the floor
+        self.asked = None  # under the floor: since when this run waits for new notes of the others
         self.first = self.measure()
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
@@ -246,6 +292,7 @@ class Guard:
             return f"it wrote {output // MIB} MiB of output (BUILDBOX_MAX_OUTPUT_MB={self.max_output // MIB:.0f})"
         if time.monotonic() < self.next:
             return None
+        looked = time.time()
         target, rest = (now - first for now, first in zip(self.measure(), self.first))
         now = time.monotonic()
         self.next = now + self.poll
@@ -253,20 +300,27 @@ class Guard:
             return f"its cargo target grew by {target // MIB} MiB (BUILDBOX_MAX_TARGET_MB={self.max_target // MIB:.0f})"
         if self.max_disk and rest > self.max_disk:
             return f"its worktree and TMPDIR grew by {rest // MIB} MiB (BUILDBOX_MAX_DISK_MB={self.max_disk // MIB:.0f})"
-        return self.fills_the_disk(now, target + rest + output) if self.min_free else None
+        return self.fills_the_disk(now, looked, target + rest + output) if self.min_free else None
 
-    def fills_the_disk(self, now, total):
+    def fills_the_disk(self, now, looked, total):
         """Under the floor only the run that grows most now is stopped, one per window."""
         self.seen.append((now, total))
         while len(self.seen) > 2 and self.seen[1][0] <= now - WINDOW_SECONDS:
             self.seen.popleft()
         grown = total - self.seen[0][1]
-        self.shared.tell_growth(grown)
+        self.shared.tell_growth(grown, looked)
         free = self.free()
-        low, self.low = self.low, free < self.min_free
-        # Not at the first look: at the second one every other run has told what it wrote since.
-        if not (low and self.low) or grown < GROWS_BYTES:
+        if free >= self.min_free or grown < GROWS_BYTES:
+            self.asked = None
             return None
+        # Not at this look: every other run must first tell what it wrote until now. One that does not
+        # (its look takes long, or its floor is off) counts with its last note.
+        if self.asked is None:
+            self.asked = time.time()
+            return None
+        if time.time() - self.asked < ANSWER_SECONDS and not self.shared.all_told(self.asked):
+            return None
+        self.asked = None  # the next decision needs new notes again
         with self.shared.lock():
             if self.shared.stopped_lately() or self.shared.others_growth() > grown:
                 return None

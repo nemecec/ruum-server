@@ -119,13 +119,12 @@ trap cleanup EXIT
 # Backlog O-101: dbhost_check.sh checks a fresh data cluster. Leftover databases or per-database
 # roles from earlier engine tests give ruum_dbhost memberships in pg_auth_members (and are touched
 # when 10-ruum-data.sh runs again), so the checks below would fail on a used cluster.
-if su_sql postgres "select (select count(*) from pg_database where datname not in ('postgres', 'template0', 'template1')) || '|' || (select count(*) from pg_roles where rolname ~ '^r_[0-9a-f]{16}\$')"; then
-  OLD_DBS="${OUT%%|*}"
-  OLD_ROLES="${OUT#*|}"
-  if [[ "$OLD_DBS" =~ ^[0-9]+$ && "$OLD_ROLES" =~ ^[0-9]+$ ]] && (( OLD_DBS > 0 || OLD_ROLES > 0 )); then
-    die "data cluster $PGC is not fresh ($OLD_DBS database(s) and $OLD_ROLES per-database role(s) already exist, likely left by earlier engine tests; backlog O-101). Start from a fresh cluster (on the build server: scripts/buildbox/run.sh <name> <worktree> --reset-db -- scripts/dbhost_check.sh; locally: recreate postgres-data)"
-  fi
-fi
+su_sql postgres "select (select count(*) from pg_database where datname not in ('postgres', 'template0', 'template1')) || '|' || (select count(*) from pg_roles where rolname ~ '^r_[0-9a-f]{16}\$')" ||
+  die "cannot tell whether data cluster $PGC is fresh: $OUT"
+[[ "$OUT" =~ ^([0-9]+)\|([0-9]+)$ ]] || die "cannot tell whether data cluster $PGC is fresh: $OUT"
+OLD_DBS="${BASH_REMATCH[1]}" OLD_ROLES="${BASH_REMATCH[2]}"
+[[ "$OLD_DBS|$OLD_ROLES" == "0|0" ]] ||
+  die "data cluster $PGC is not fresh ($OLD_DBS database(s) and $OLD_ROLES per-database role(s) already exist, likely left by earlier engine tests; backlog O-101). Start from a fresh cluster (on the build server: scripts/buildbox/run.sh <name> <worktree> --reset-db -- scripts/dbhost_check.sh; locally: recreate postgres-data)"
 
 echo "== the cluster (as the superuser, inspection only)"
 su_sql postgres "show server_version_num"

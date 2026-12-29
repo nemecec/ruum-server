@@ -640,7 +640,18 @@ memory 1536
 wait
 gap=$(($(cat "$BOXHOME/at.${K}m1") - $(cat "$BOXHOME/at.${K}m2"))); gap=$((${gap#-} / 1000000))
 [[ $gap -ge 3000 ]] && ok "two runs that wait do not start together ($gap ms apart)" || bad "two runs started $gap ms apart"
-box "${K}m1" --stop >/dev/null 2>&1; box "${K}m2" --stop >/dev/null 2>&1
+# Memory for all of them: runs that waited still do not start in the same second.
+memory 512
+for n in 1 2 3; do
+  box "${K}m$n" "$TMP/tree" -- bash -c 'date +%s%N >"$HOME/at.$BUILDBOX_NAME"' >/dev/null 2>"$TMP/mem.err$n" &
+done
+for n in 1 2 3; do until_line "waiting for free memory" "$TMP/mem.err$n" || bad "control: run $n does not wait"; done
+memory 99999
+wait
+gaps="$(sort -n "$BOXHOME/at.${K}m1" "$BOXHOME/at.${K}m2" "$BOXHOME/at.${K}m3" | awk 'NR > 1 { printf "%d ", ($1 - last) / 1000000 } { last = $1 }')"
+read -r gap1 gap2 <<<"$gaps"
+[[ ${gap1:-0} -ge 4000 && ${gap2:-0} -ge 4000 ]] && ok "runs that waited start apart also with much memory ($gaps ms)" || bad "runs that waited started $gaps ms apart"
+for n in 1 2 3; do box "${K}m$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 
 echo "== run.sh: limits of the output and the disk (backlog O-100)"
@@ -654,7 +665,7 @@ has "$(cat "$TMP/lim.err")" "MiB of output (BUILDBOX_MAX_OUTPUT_MB=1)" "... and 
 limited bash -c 'trap "" TERM; (setsid env -i bash -c "trap \"\" TERM; sleep 60" &); yes >&2'
 is "$rc" 125 "... also on standard error, when it ignores SIGTERM"
 is "$(box "$K" --kill 2>&1 | tail -1)" "$K: nothing runs" "... with every process that it started"
-limited bash -c '(sleep 2; exec yes) & exit 0'
+limited bash -c '(sleep 6; exec yes) & exit 0'
 is "$rc" 0 "a process that the command left does not change the status that the caller gets"
 for _ in $(seq 1 150); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
 has "$(box "$K" --status 2>&1)" "ended 125" "... but it is stopped at the limit, and --status says so"
@@ -717,6 +728,33 @@ wait
 is "$(cat "$TMP/rc3" "$TMP/rc9" | tr '\n' ' ')" "0 125 " "the run that began to write last and writes most is the one that is stopped"
 for n in 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
+# The other run looks rarely, so its last note says "nothing": the decision waits for its next look.
+sed -i 's#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#; s#^        return st.f_bavail \* st.f_frsize$#        return int(open(os.path.expanduser("~/free")).read())#' "$TMP/box/supervise.py"
+echo $((100 * mb)) >"$BOXHOME/free"; rm -f "$BOXHOME/w/.buildbox/stopped"
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=6)
+(rc=0; box "${K}g9" "$TMP/tree" -- bash -c "$put" put $((9 * mb)) grown 14 >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/rc9") &
+until_file "$BOXHOME/w/${K}g9/grown" || bad "control: the run that looks rarely does not write"
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
+(rc=0; box "${K}g3" "$TMP/tree" -- bash -c "$put" put $((3 * mb)) grown 14 >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/rc3") &
+until_file "$BOXHOME/w/${K}g3/grown" || bad "control: the run that looks often does not write"
+echo $((10 * mb)) >"$BOXHOME/free"
+wait
+is "$(cat "$TMP/rc3" "$TMP/rc9" | tr '\n' ' ')" "0 125 " "an old note of another run stops nobody in its place"
+for n in 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
+# Standard error is a file on the full disk: the message is lost, the guard is not.
+full_err() { # <command...>: the leader itself, with /dev/full as standard error
+  local d="$TMP/fullerr"
+  rm -rf "$d"; mkdir -p "$d/runs" "$d/w" "$d/tmp" "$d/target"
+  rc=0
+  env HOME="$BOXHOME" BUILDBOX_WORKTREE="$d/w" CARGO_TARGET_DIR="$d/target" TMPDIR="$d/tmp" "${BOXENV[@]}" \
+    timeout -k 2 30 python3 -I "$TMP/box/supervise.py" full "$d/pid" "$d/run" "$d/runs" /dev/null "$@" >"$d/out" 2>/dev/full || rc=$?
+}
+BOXENV=(BUILDBOX_MAX_OUTPUT_MB=1 BUILDBOX_LIMIT_KILL_GRACE=1)
+full_err bash -c 'echo $$ >"$TMPDIR/pid"; head -c 3000000 /dev/zero; exec sleep 60'
+is "$rc:$(cat "$TMP/fullerr/runs/full.status" 2>&1)" 0:125 "a limit stops the command when no message can be written"
+kill -0 "$(cat "$TMP/fullerr/tmp/pid")" 2>/dev/null && bad "the command goes on without its leader" || ok "... and the command is gone"
+[[ ! -e "$TMP/fullerr/pid" && -z "$(find "$BOXHOME/w/.buildbox" -name "*.[0-9]*")" ]] && ok "... and nothing is left behind" || bad "the PID file or notes are left"
 # The disk is full to the last byte when the command ends: the status still comes.
 cat >"$TMP/nospace" <<'PY'
 def full(path, mode="r"):
@@ -748,9 +786,13 @@ BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
 limited bash -c "$put" put $((9 * mb)) grown 2
 is "$rc" 0 "the floor stops nothing while an older run.sh runs"
 has "$(cat "$TMP/lim.err")" "${K}old runs with an older run.sh" "... and run.sh says so"
-kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
+full_err bash -c "$put" put $((9 * mb)) "$TMP/fullerr/w/grown" 2
+is "$rc:$(cat "$TMP/fullerr/runs/full.status" 2>&1)" 0:0 "... and the run keeps its status when no message can be written"
+# The PID file is old: its run is gone, and another process has its PID now.
+touch -d '1 hour ago' "$BOXHOME/w/.${K}old.pid"
 limited bash -c "$put" put $((9 * mb)) grown2 20
-is "$rc" 125 "control: without it the run is stopped"
+is "$rc" 125 "a process that only got the PID of an older run does not turn the floor off"
+kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
@@ -862,6 +904,7 @@ mkdir -p "$DBBIN"
 cat >"$DBBIN/docker" <<'FAKEDOCKER'
 #!/usr/bin/env bash
 if [[ "$*" == *"pg_database where datname not in"* ]]; then
+  [[ "$(cat "$FAKE_DBHOST_COUNTS")" != down ]] || { echo "no such container" >&2; exit 1; }
   cat "$FAKE_DBHOST_COUNTS"
   exit 0
 fi
@@ -884,6 +927,10 @@ has "$out" "--reset-db" "... and explains how to start from a fresh cluster"
 rc=0; out="$(run_dbhost "0|7")" || rc=$?
 is "$rc" 2 "dbhost_check.sh exits 2 when leftover per-database roles exist"
 has "$out" "is not fresh (0 database(s) and 7 per-database role(s)" "... and names the leftover roles"
+for answer in down "" "0|" "0|0 and more"; do
+  rc=0; out="$(run_dbhost "$answer")" || rc=$?
+  is "$rc:$(grep -c "cannot tell whether" <<<"$out")" 2:1 "dbhost_check.sh stops when the answer is '$answer'"
+done
 out="$(run_dbhost "0|0")" || true
 [[ "$out" == *"== the cluster"* && "$out" != *"is not fresh"* ]] && ok "dbhost_check.sh proceeds on a fresh cluster (0|0)" || bad "dbhost_check.sh refused a fresh cluster: $out"
 
