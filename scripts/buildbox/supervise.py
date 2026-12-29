@@ -192,6 +192,7 @@ def disk_bytes(paths):
         try:
             st = os.lstat(path)
             if stat.S_ISDIR(st.st_mode):
+                total += st.st_blocks * 512
                 todo += [f"{path}/{name}" for name in os.listdir(path)]
             elif st.st_nlink == 1 or (st.st_dev, st.st_ino) not in seen:
                 seen.add((st.st_dev, st.st_ino))
@@ -344,10 +345,12 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         f.write(" " * 8)
 
     def write_status(code):
-        with open(out + ".status.new", "r+") as f:
+        # Later again: the file has its place already, so it is written where it is.
+        path = out + (".status.new" if os.path.exists(out + ".status.new") else ".status")
+        with open(path, "r+") as f:
             f.write(f"{code}\n")
             f.truncate()
-        os.rename(out + ".status.new", out + ".status")
+        os.rename(path, out + ".status")
 
     def end(code):
         subprocess.run(["bash", sweep, "--run", run])
@@ -415,7 +418,8 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         write_status(code)
         os.close(os.open(out + ".left", os.O_CREAT, 0o600))  # `follow` does not wait for them
         while children_left():
-            stop_when_too_much()
+            if stop_when_too_much():  # the caller may have the first status; --status says this one
+                write_status(GUARD_STATUS)
             time.sleep(0.2)
     if left:
         subprocess.run(["bash", sweep, "--run", run])

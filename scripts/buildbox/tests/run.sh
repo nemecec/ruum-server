@@ -654,6 +654,10 @@ has "$(cat "$TMP/lim.err")" "MiB of output (BUILDBOX_MAX_OUTPUT_MB=1)" "... and 
 limited bash -c 'trap "" TERM; (setsid env -i bash -c "trap \"\" TERM; sleep 60" &); yes >&2'
 is "$rc" 125 "... also on standard error, when it ignores SIGTERM"
 is "$(box "$K" --kill 2>&1 | tail -1)" "$K: nothing runs" "... with every process that it started"
+limited bash -c '(sleep 2; exec yes) & exit 0'
+is "$rc" 0 "a process that the command left does not change the status that the caller gets"
+for _ in $(seq 1 150); do [[ -s "$BOXHOME/w/.$K.pid" ]] || break; sleep 0.1; done
+has "$(box "$K" --status 2>&1)" "ended 125" "... but it is stopped at the limit, and --status says so"
 limited head -c 900000 /dev/zero
 is "$rc" 0 "output under the limit is fine"
 head -c $((3 * mb)) /dev/urandom >"$TMP/tree/existing.bin"
@@ -665,6 +669,9 @@ is "$rc" 125 "a run whose TMPDIR grows past the limit is stopped"
 has "$(cat "$TMP/lim.err")" "worktree and TMPDIR grew by" "... and run.sh says why"
 limited bash -c "$put" put $((3 * mb)) big.log 20
 is "$rc" 125 "... also for a file at the top of the worktree"
+limited bash -c 'mkdir -p "$TMPDIR/many" && cd "$TMPDIR/many" && seq 1 3000 | xargs mkdir; sleep 20'
+[[ "$(stat -c %b "/tmp/ruum-bb-$K/many/1")" == 0 ]] && ok "skipped: folders take no blocks on this file system" || is "$rc" 125 "... also for folders without a file"
+rm -rf "/tmp/ruum-bb-$K/many"
 limited bash -c "$put" put $((3 * mb)) "$BOXHOME/targets/$K/obj" 1
 is "$rc" 0 "the cargo target counts apart from the rest"
 limited bash -c "$put" put $((9 * mb)) "$BOXHOME/targets/$K/obj2" 20
