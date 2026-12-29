@@ -1835,6 +1835,20 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     let exp_r = send_bearer(shop_host.clone(), exp_tok.expose().to_string()).await;
     assert_eq!(exp_r.status, 401);
     assert_eq!(echo_shop.hits(), hits_before_refusals);
+    // The core refuses it by itself too, not only the gateway. For a call that is open it passes
+    // (card LR-3).
+    for recheck in [false, true] {
+        use ruum_core::identity::app_sign_in::wire::AppBindingAnswer;
+        let answer = rt_svc
+            .verify_gateway_binding_token(acme_tid, shop_id, exp_tok.expose(), recheck)
+            .await
+            .unwrap();
+        match answer {
+            AppBindingAnswer::Unauthorized => assert!(!recheck),
+            AppBindingAnswer::Allowed(_) => assert!(recheck, "an ended token began a call"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     // 7. Deleting the SpiceDB `app_api_scope#consumer` tuple immediately rejects the token (403),
     // even while the binding row is still active; restoring it allows calls again.
