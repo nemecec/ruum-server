@@ -211,7 +211,7 @@ class Guard:
         self.target = os.environ["CARGO_TARGET_DIR"]
         self.tmp = os.environ["TMPDIR"]
         self.max_output = setting("BUILDBOX_MAX_OUTPUT_MB", 256) * MIB
-        self.max_target = setting("BUILDBOX_MAX_TARGET_MB", 61440) * MIB
+        self.max_target = setting("BUILDBOX_MAX_TARGET_MB", 102400) * MIB
         self.max_disk = setting("BUILDBOX_MAX_DISK_MB", 20480) * MIB
         self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
         self.poll = setting("BUILDBOX_DISK_POLL", 10)

@@ -59,8 +59,8 @@
 #     ruum_core takes up to 8 GB. Each other start of the last minute needs the same again, because
 #     its memory does not show yet. The wait ends after BUILDBOX_MEM_WAIT_SECONDS (3600).
 #   - The command is stopped when it writes more than BUILDBOX_MAX_OUTPUT_MB (256) of output, when
-#     its cargo targets grow by more than BUILDBOX_MAX_TARGET_MB (61440; a cold full check takes 35
-#     GB), or when the rest of its worktree and TMPDIR grow by more than BUILDBOX_MAX_DISK_MB (20480).
+#     its cargo targets grow by more than BUILDBOX_MAX_TARGET_MB (102400; targets of 33 to 56
+#     GB were measured), or when the rest of its worktree and TMPDIR grow by more than BUILDBOX_MAX_DISK_MB (20480).
 #   - With less than BUILDBOX_MIN_FREE_DISK_MB (10240) of free disk nothing starts, and of the runs
 #     that go on only the one that grows most in that minute is stopped. What a run writes in a
 #     Docker volume (its databases) is not measured.
