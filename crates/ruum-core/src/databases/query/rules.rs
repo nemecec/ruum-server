@@ -398,6 +398,56 @@ pub fn statement_words(engine: EngineKind, sql: &str) -> std::collections::BTree
         .collect()
 }
 
+/// Whether a name has Unicode escapes, so that no check of words knows what it means. A query with one
+/// never runs ([`check_unicode_names`]); a migration of an agent with `manage` can have one.
+fn has_escaped_name(engine: EngineKind, sql: &str) -> bool {
+    engine == EngineKind::Postgres
+        && Tokenizer::new(&*dialect(engine), sql)
+            .with_unescape(false)
+            .tokenize()
+            .is_ok_and(|tokens| check_unicode_names(&tokens).is_err())
+}
+
+/// The names that a change can use as a function, in lower case: a name before `(`, or after a dot
+/// (`t.f` is `f(t)` on Postgres) or `=` (the parts of a type). A name of a table or a column that has
+/// the form counts too: too much, never too little. `None` for a change that starts no function: it
+/// only drops things, comments on them or makes views (the lens reads a view with a function of the
+/// tenant as refused).
+pub fn called_names(engine: EngineKind, sql: &str) -> Option<std::collections::BTreeSet<String>> {
+    let starts_nothing = read_statements(engine, sql, |all| {
+        all.iter().all(|s| match s {
+            Statement::CreateView(c) => !c.materialized,
+            Statement::Drop { .. }
+            | Statement::DropFunction(_)
+            | Statement::DropTrigger(_)
+            | Statement::DropDomain(_)
+            | Statement::Comment { .. } => true,
+            _ => false,
+        })
+    });
+    if starts_nothing == Some(true) {
+        return None;
+    }
+    let tokens = Tokenizer::new(&*dialect(engine), sql)
+        .with_unescape(true)
+        .tokenize()
+        .unwrap_or_default();
+    let tokens = significant(&tokens);
+    let names = (0..tokens.len())
+        .filter_map(|i| {
+            let name = match tokens[i] {
+                Token::Word(w) => &w.value,
+                Token::DoubleQuotedString(s) => s,
+                _ => return None,
+            };
+            let called = matches!(tokens.get(i + 1), Some(Token::LParen))
+                || i > 0 && matches!(tokens[i - 1], Token::Period | Token::Eq);
+            called.then(|| stored_length(engine, name).to_lowercase())
+        })
+        .collect();
+    Some(names)
+}
+
 /// Whether the statement holds the word `CASCADE` outside `ON DELETE CASCADE` and `ON UPDATE
 /// CASCADE` (card A2W). A new column with this name counts too: that refuses too much, never too
 /// little.
@@ -434,6 +484,9 @@ pub enum SecretReach {
 /// The [`SecretReach`] of the statements of `sql`: a list of the forms that are known to be safe;
 /// every other form, and a text that does not parse, is [`SecretReach::Everything`].
 pub fn secret_reach(engine: EngineKind, sql: &str) -> SecretReach {
+    if has_escaped_name(engine, sql) {
+        return SecretReach::Everything;
+    }
     read_statements(engine, sql, |all| {
         all.iter()
             .map(statement_reach)
@@ -3462,6 +3515,46 @@ mod tests {
             );
         }
         assert_eq!(analyze(PG, "delete from a").truncate, None);
+    }
+
+    /// T-573: the names that a change can use as a function.
+    #[test]
+    fn names_that_can_be_calls() {
+        for (sql, want) in [
+            (
+                "insert into a select f(1), \"G\" /* x */ (2) from b",
+                Some(vec!["f", "g"]),
+            ),
+            ("insert into a select b.f from b", Some(vec!["f"])),
+            (
+                "alter table a alter column b set default f()",
+                Some(vec!["f"]),
+            ),
+            ("update a set b = c", Some(vec!["c"])),
+            ("alter table a add column b text", Some(vec![])),
+            ("drop function f(integer)", None),
+            ("create view v as select f(1) as x", None),
+            (
+                "drop function f(integer); insert into a select f(1)",
+                Some(vec!["f"]),
+            ),
+        ] {
+            let got = called_names(PG, sql);
+            let got: Option<Vec<&str>> = got.as_ref().map(|names| {
+                let names = names.iter().map(String::as_str);
+                names.filter(|n| *n != "a").collect()
+            });
+            assert_eq!(got, want, "{sql}");
+        }
+        // A text that does not parse: the words still count.
+        assert!(called_names(PG, "do $$ $$ f(1) (").is_some_and(|n| n.contains("f")));
+        // An escaped name is any name.
+        for sql in [
+            r#"insert into a select U&"\0066"(1)"#,
+            r#"alter table a add constraint c check (u&"\0066"(b) > 0)"#,
+        ] {
+            assert_eq!(secret_reach(PG, sql), SecretReach::Everything, "{sql}");
+        }
     }
 
     /// Card A2W (review): only known forms of a schema change move no value.
