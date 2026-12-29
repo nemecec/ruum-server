@@ -156,6 +156,7 @@ async fn decide(w: &World, node: NodeId, id: Uuid, classes: Vec<(&str, &str, &st
                 decision: DecisionKind::Approve,
                 comment: None,
                 classes: (!classes.is_empty()).then_some(classes),
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
@@ -2952,6 +2953,7 @@ async fn an_approved_migration_needs_the_right_of_its_approver() {
         decision: DecisionKind::Approve,
         comment: None,
         classes: None,
+        review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
     };
     db.decide_approval(
         &ctx(w.team.id, w.bob),

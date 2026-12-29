@@ -40,7 +40,11 @@ fn decide(cx: &Ctx, approval: &str, decision: &str) -> RequestSpec {
         &format!("/approvals/{approval}/decision"),
     ))
     .tenant(cx.a().id)
-    .json(json!({ "decision": decision, "comment": "card A-2 test" }))
+    .json(json!({
+        "decision": decision,
+        "comment": "card A-2 test",
+        "review_rules": ruum_core::databases::access::approvals::REVIEW_RULES,
+    }))
 }
 
 fn get(cx: &Ctx, approval: &str) -> RequestSpec {

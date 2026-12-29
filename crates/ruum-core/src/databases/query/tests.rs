@@ -1579,6 +1579,7 @@ async fn agent_statement_approvals_follow_every_rule() {
                 decision: DecisionKind::Approve,
                 comment: Some("go ahead".into()),
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
@@ -1672,6 +1673,7 @@ async fn agent_statement_approvals_follow_every_rule() {
                 decision: DecisionKind::Deny,
                 comment: Some("keep the rows".into()),
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
@@ -1741,6 +1743,7 @@ async fn agent_statement_approvals_follow_every_rule() {
                 decision: DecisionKind::Approve,
                 comment: None,
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
@@ -1825,6 +1828,7 @@ async fn an_approval_holds_only_while_every_right_and_the_tables_hold() {
             decision: DecisionKind::Approve,
             comment: None,
             classes: None,
+            review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
         };
         db.decide_approval(who, agents, q.db, id, req)
             .await
@@ -2060,6 +2064,7 @@ async fn an_approved_rename_stops_when_the_column_becomes_secret_while_it_waits(
         decision: DecisionKind::Approve,
         comment: None,
         classes: None,
+        review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
     };
     db.decide_approval(&alice, agents, q.db, a.id, req)
         .await
@@ -2161,6 +2166,7 @@ async fn an_approval_of_a_view_ends_when_the_view_is_made_again() {
         decision: DecisionKind::Approve,
         comment: None,
         classes: None,
+        review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
     };
     db.decide_approval(&alice, agents, q.db, a.id, req)
         .await

@@ -209,7 +209,7 @@ describe('request dialog', () => {
     expect(await within(d).findByText(/^Ada Lovelace approved this at /)).toBeInTheDocument()
     const sent = decisions(seen)
     expect(sent).toHaveLength(1)
-    expect(sent[0].body).toEqual({ decision: 'approve' })
+    expect(sent[0].body).toEqual({ decision: 'approve', review_rules: 1 })
     expect(sent[0].headers.get('Idempotency-Key')).toBeTruthy()
     expect(await screen.findByText('Approved. Claude Desktop can make the change now.')).toBeInTheDocument()
     expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
@@ -274,6 +274,7 @@ describe('request dialog', () => {
     expect(decisions(seen).map((r) => r.body)).toEqual([
       {
         decision: 'approve',
+        review_rules: 1,
         classes: [
           { schema: 'public', table: 'customers', column: 'name', class: 'personal' },
           { schema: 'public', table: 'customers', column: 'email', class: 'personal' },
@@ -321,6 +322,22 @@ describe('request dialog', () => {
     expect(await within(d).findByText('This request has ended. Claude Desktop can ask again.')).toBeInTheDocument()
     expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
     expect(decisions(seen)).toHaveLength(1)
+  })
+
+  it('asks for a reload when Ruum was updated while the page was open (T-576)', async () => {
+    server.use(
+      http.post('*/v1/databases/:id/approvals/:a/decision', () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'old page', hint: 'approval_stale', details: { reason: 'review_rules' } } },
+          { status: 409 },
+        ),
+      ),
+    )
+    const { user } = renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    await user.click(within(d).getByRole('button', { name: 'Approve' }))
+    expect(await within(d).findByText(/Reload the page and review the request again/)).toBeInTheDocument()
+    expect(within(d).queryByText(/approved this at/)).toBeNull()
   })
 
   it('does not say that a request has ended when a 409 leaves it waiting (A2W)', async () => {
@@ -470,6 +487,7 @@ describe('who may decide, and which agents can get access (review U-2a)', () => 
     await within(d).findByText(/approved this at/)
     expect(decisions(seen)[0].body).toEqual({
       decision: 'approve',
+      review_rules: 1,
       classes: [
         { schema: 'public', table: 'a.b', column: 'c', class: 'normal' },
         { schema: 'public', table: 'a', column: 'b.c', class: 'secret' },
@@ -610,6 +628,7 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     await within(d).findByText(/approved this at/)
     expect(decisions(seen)[0].body).toEqual({
       decision: 'approve',
+      review_rules: 1,
       classes: [
         { schema: 'public', table: 'customers', column: 'email​', class: 'secret' },
         { schema: 'public', table: 'customers', column: 'email‍', class: 'normal' },
