@@ -385,9 +385,16 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(ConnectInfo::<SocketAddr>(peer));
                     let cut = Arc::new(Cut::default());
-                    *current.lock().unwrap_or_else(|e| e.into_inner()) = cut.clone();
-                    req.extensions_mut().insert(cut);
-                    app.clone().oneshot(req.map(Body::new))
+                    req.extensions_mut().insert(cut.clone());
+                    let (answer, current) =
+                        (app.clone().oneshot(req.map(Body::new)), current.clone());
+                    async move {
+                        let answer = answer.await;
+                        // Only now: hyper can take a request while it still writes the answer before,
+                        // and takes no answer before that one's body is gone.
+                        *current.lock().unwrap_or_else(|e| e.into_inner()) = cut;
+                        answer
+                    }
                 },
             );
             let _ = hyper::server::conn::http1::Builder::new()
@@ -423,8 +430,8 @@ impl Cut {
     }
 }
 
-/// The [`Cut`] of the request that a connection serves now. Each has its own, so one that comes late
-/// does not reach the next request, which can be another visitor's (the edge shares connections).
+/// The [`Cut`] of the answer that a connection writes now. Each has its own, so one that comes late
+/// does not reach the next answer, which can be another visitor's (the edge shares connections).
 type Current = Arc<Mutex<Arc<Cut>>>;
 
 /// A visitor's connection with its place under the cap: a write that waits longer than `limit`,
