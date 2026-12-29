@@ -595,6 +595,15 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     })
   })
 
+  it('quotes the grant reason and shows hidden characters inside it', async () => {
+    const a = databaseState().approvals.find((request) => request.id === dbIds.grantRequest)!
+    a.grant_request!.reason = 'check\u200bhere'
+    renderApp(`${access}?request=${dbIds.grantRequest}`)
+    const d = await dialog('Review the request from Claude Desktop')
+    expect(within(d).getByRole('blockquote')).toHaveTextContent('check⟨U+200B⟩here')
+    expect(within(d).getByText("Reason from Claude Desktop (Ruum didn't check this):")).toBeInTheDocument()
+  })
+
   it('shows no note when the agent text has no hidden characters', async () => {
     renderApp(`${access}?request=${dbIds.statement}`)
     const d = await dialog('Review the change from Claude Desktop')

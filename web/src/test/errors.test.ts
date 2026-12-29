@@ -75,6 +75,8 @@ describe('error copy (copy.md section 4)', () => {
       expect(errorText(error('quota_exceeded', '', { scope: 'app_images' }))).toMatch(/storage limit for app images/)
       expect(errorText(error('conflict', '', { reason: 'registry_full' }))).toContain('Storage for app images is full')
       expect(errorText(error('conflict', '', { reason: 'registry_unavailable' }))).toContain('Storage for app images is unavailable')
+      expect(errorText(error('conflict', '', { reason: 'version_reclaimed' }))).toBe('Ruum removed this version to free up space. Choose another version or make a new preview.')
+      expect(errorText(error('conflict', '', { reason: 'version_files_gone' }))).toBe('Files for this version are missing. Choose another version or make a new preview.')
       expect(errorText(error('conflict', '', { reason: 'image_gone' }))).toMatch(/Make a new preview/)
       expect(appErrorText(error('conflict', 'secret_missing', { secret: 'MAIL_KEY' }), '')).toContain('Enter the secret MAIL_KEY')
       expect(appErrorText(error('validation_failed', 'manifest_not_utf8'), '', true)).toContain('UTF-8')

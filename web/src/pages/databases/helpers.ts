@@ -3,8 +3,11 @@
 
 import type { Schemas } from '../../api/client'
 import { tenantPath } from '../../app/tenant'
+import { shownName } from '../../ui/untrusted/hidden'
 import { t, type MessageKey } from '../../i18n'
 import type { Agent, Approval, Database, Grant, GrantKind } from './api'
+
+export { hasHidden, revealHidden, shownName } from '../../ui/untrusted/hidden'
 
 /** True for a node that the database page shows (`kind: typed`, `type: database`). */
 export function isDatabaseNode(node: { kind: string; type?: string | null }): boolean {
@@ -71,48 +74,6 @@ export function durationChoices(asked: number | null): number[] {
   const list: number[] = [...DURATIONS]
   if (asked !== null && !list.includes(asked)) list.push(asked)
   return list.sort((x, y) => x - y)
-}
-
-/**
- * Characters that change how text reads without being seen (Trojan Source, review U-2a): format
- * and direction controls (U+202A..U+202E, U+2066..U+2069, U+200E/F), zero-width characters and
- * the other default-ignorable characters (fillers, variation selectors), control characters,
- * separators, and spaces other than U+0020.
- * U+27E8, the bracket of the marker below, is in the list so that agent text cannot fake a marker.
- */
-const HIDDEN_ALL = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/gu
-const HIDDEN_ONE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/u
-const KEEP = new Set([' ', '\n', '\t'])
-/** In a name (`strict`), only a single space between other characters stays as it is. */
-const KEEP_NAME = new Set([' '])
-const MARKER = (c: string) => `\u27E8U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}\u27E9` // i18n-ignore
-/** Spaces a page would collapse or hide in a name: all but the last of a run, a leading or trailing one. */
-const LOOSE_SPACE = / (?= )|^ | $/g
-
-/**
- * Agent text as it is shown: each hidden character (see `HIDDEN_ALL`) as a visible marker
- * "⟨U+200B⟩", so that two names that differ only in such a character look different and the
- * shown SQL reads in the order it is stored. A carriage return is marked too: inside a quoted SQL
- * string it is part of the value. For display only: requests send the server's values.
- */
-export function revealHidden(text: string, strict = false): string {
-  const keep = strict ? KEEP_NAME : KEEP
-  const shown = text.replace(HIDDEN_ALL, (c) => (keep.has(c) ? c : MARKER(c)))
-  // A name shows in one line of normal text, where tabs, line breaks and runs of spaces collapse:
-  // there they are marked too, so `a<TAB>b`, `a  b` and `a b` look different.
-  return strict ? shown.replace(LOOSE_SPACE, MARKER) : shown
-}
-
-/** True when `revealHidden(text, strict)` would mark something in `text`. */
-export function hasHidden(text: string | null | undefined, strict = false): boolean {
-  if (!text) return false
-  const keep = strict ? KEEP_NAME : KEEP
-  return [...text].some((c) => !keep.has(c) && HIDDEN_ONE.test(c)) || (strict && new RegExp(LOOSE_SPACE.source).test(text))
-}
-
-/** A name written by an agent or its user, as shown: hidden characters and loose spaces marked. */
-export function shownName(name: string): string {
-  return revealHidden(name, true)
 }
 
 /** The agent's name of a request, from the server's names (never an ID), hidden characters shown. */

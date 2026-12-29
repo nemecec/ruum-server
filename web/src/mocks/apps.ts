@@ -906,6 +906,32 @@ export const appHandlers: HttpHandler[] = [
       .map((f) => ({ ...f, confirmable_classes: confirmableClasses(f.field, f.kind) }))
     return page(items, query)
   }),
+  route('post', '/v1/apps/{node_id}/telemetry-fields/confirm', ({ params, body, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Confirming log fields needs manage on the app.')
+    const items = body.fields.map((field, i) => {
+      const classes = confirmableClasses(field.field, field.kind)
+      if (!classes.includes(field.class)) {
+        throw new Fail(422, 'validation_failed', 'This field cannot have this class.', undefined, { pointer: `/fields/${i}/class` })
+      }
+      const existing = s.telemetryFields.find((f) => f.field === field.field && f.kind === field.kind)
+      return {
+        ...field,
+        confirmed: true,
+        confirmable_classes: classes,
+        first_seen_at: existing?.first_seen_at ?? null,
+        suggested_class: null,
+        suggestion_reason: null,
+      }
+    })
+    for (const item of items) {
+      const index = s.telemetryFields.findIndex((f) => f.field === item.field && f.kind === item.kind)
+      if (index < 0) s.telemetryFields.push(item)
+      else s.telemetryFields[index] = item
+    }
+    record('app.telemetry_fields_confirmed', params.node_id, tenant)
+    return { items, next_cursor: null }
+  }),
   route('post', '/v1/apps/{node_id}/pseudonyms', ({ params, body, tenant }) => {
     const { s } = findApp(params.node_id, tenant)
     if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Computing a pseudonym needs edit on the app.')
@@ -1051,7 +1077,7 @@ export const appHandlers: HttpHandler[] = [
     }
     for (const [i, tf] of (body.telemetry_fields ?? []).entries()) {
       if (!confirmableClasses(tf.field, tf.kind).includes(tf.class)) {
-        throw new Fail(422, 'validation_failed', 'This field cannot have this class.', `/telemetry_fields/${i}/class`)
+        throw new Fail(422, 'validation_failed', 'This field cannot have this class.', undefined, { pointer: `/telemetry_fields/${i}/class` })
       }
     }
     const at = now()

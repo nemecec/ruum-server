@@ -1,6 +1,6 @@
 // The classification review row (design-system 4.22): one column or field, its privacy class as a
 // radio group, the suggestion under it and a warning when the person chooses a class lower than
-// the suggestion (or than Personal when there is none). Used by the database request dialog (S5)
+// the suggestion (or than Personal when there is none) or than the class that applies now. Used by the database request dialog (S5)
 // and the publish approval of an app (apps/screens.md A6, design 8.5). Names and reasons come
 // from an agent's archive: they render as text only, with hidden characters shown.
 
@@ -19,9 +19,13 @@ export function ClassChoice(props: {
   name: string
   detail?: string
   subject: string
-  agent: string
   suggested: DataClass | null
   reason?: string | null
+  /** A person confirmed the class before: then no line says what holds until somebody chooses. */
+  confirmed?: boolean
+  /** The class that applies now. A confirmation clears the suggestion, so Secret to Personal is a
+      lower class also when nothing is suggested. */
+  current?: DataClass
   /** The classes to choose from (default: all). */
   classes?: readonly DataClass[]
   value: DataClass
@@ -48,12 +52,14 @@ export function ClassChoice(props: {
           />
         ))}
       </Row>
-      <Text size="sm" tone="muted">
-        {suggested ? t('database.column.suggested', { agent: props.agent, cls: suggested }) : t('database.column.noSuggestion')}
-        {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
-      </Text>
+      {(suggested || (!props.confirmed && (!props.classes || props.classes.includes('personal')))) && (
+        <Text size="sm" tone="muted">
+          {suggested ? t('database.column.suggested', { cls: suggested }) : t('database.column.noSuggestion')}
+          {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
+        </Text>
+      )}
       {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: props.subject })}</Note>}
-      {value === 'personal' && suggested === 'secret' && (
+      {value === 'personal' && (suggested === 'secret' || props.current === 'secret') && (
         <Note tone="warning">{t('database.column.warnPersonal', { column: props.subject })}</Note>
       )}
     </Fieldset>
@@ -63,7 +69,6 @@ export function ClassChoice(props: {
 /** One planned column of a migration: its name, type and change, then the class choice. */
 export function ColumnChoice(props: {
   c: PlannedColumn
-  agent: string
   value: DataClass
   disabled: boolean
   onChange: (v: DataClass) => void
@@ -77,7 +82,6 @@ export function ColumnChoice(props: {
       name={props.scope ? `class-${props.scope}-${columnKey(c)}` : `class-${columnKey(c)}`}
       detail={`${c.type ? `${shownName(c.type)} · ` : ''}${t('database.column.change', { change: c.change })}`}
       subject={sqlName(c.column)}
-      agent={props.agent}
       suggested={c.suggested_class}
       value={props.value}
       disabled={props.disabled}

@@ -324,7 +324,7 @@ Journeys J7 to J14 (`databases/journeys.md`), screens S1 to S10 (`databases/scre
 | Class choices | Normal: Agents see the real value. For amounts, dates, plant names. / Personal: Agents see a stand-in like person 8f3a91. For names, emails, phones, addresses and notes. / Secret: Only people who can manage see it; agents see "hidden". For passwords, tokens and keys. |
 | Filter | All columns / Only not confirmed (*3*) |
 | Column state | confirmed / not confirmed / Personal until you confirm |
-| Suggestion | Suggested by *Agent*: *reason*. / Suggested by Ruum: *reason*. / No suggestion. Personal until you choose. |
+| Suggestion | Suggested class: *class*. *reason* / No suggestion. Personal until you choose. |
 | Rule reasons | the name looks like an email column / a phone column / a name column / an address column / a password or token column / a notes column |
 | Lowered warning | Agents will see the real values of *phone*. / Agents will see stand-ins for *token* instead of hiding it. |
 | Reset by rename | Renamed from *mail* on *6 Nov*. Choose again. |

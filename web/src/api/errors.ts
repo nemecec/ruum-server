@@ -38,6 +38,8 @@ export function imageErrorKey(code: string, scope: unknown, reason: unknown): Me
   switch (reason) {
     case 'registry_full': return 'error.registryFull'
     case 'registry_unavailable': return 'error.registryUnavailable'
+    case 'version_reclaimed': return 'error.versionReclaimed'
+    case 'version_files_gone': return 'error.versionFilesGone'
     case 'image_gone': return 'error.imageGone'
     default: return null
   }
