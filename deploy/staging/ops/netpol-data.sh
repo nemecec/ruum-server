@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# shellcheck disable=SC2034 # fail is netpol-probe.sh's
+# shellcheck disable=SC2034 # fail and unrun are netpol-probe.sh's
 # Section 5b of ops/netpol-probe.sh (card DATA-STG), sourced by it: the paths of the data cluster. A
 # sandbox reaches the pooler and never Postgres itself; ruum-server reaches Postgres and not the pooler;
 # nobody else reaches either; and Postgres reaches no service of the platform.
@@ -22,7 +22,7 @@ data_paths() {
   # Off after on keeps the cluster and its Service: nothing of it is in use, and no app reaches the pooler.
   if [[ "$on" == off ]]; then echo "SKIP the data cluster: DATA_CLUSTER is off (versions.env)"; return; fi
   if ! svc="$(kread kubectl -n ruum-data get service data-rw data-pooler --ignore-not-found -o name)"; then
-    echo "FAIL the data cluster: cannot read its Services: $(kread_err)"; fail=1; return
+    echo "FAIL the data cluster: cannot read its Services: $(kread_err)"; unrun=1; return
   fi
   if [[ "$(grep -c . <<<"$svc")" != 2 ]]; then
     echo "FAIL the data cluster: DATA_CLUSTER is '$on', and the Services data-rw and data-pooler of ruum-data are not both there"; fail=1
@@ -36,7 +36,7 @@ data_paths() {
     s_pg="$(kread --nonempty kubectl -n data get service pg-rw -o 'jsonpath={.spec.clusterIP}')" &&
     s_srv="$(kread --nonempty kubectl -n ruum get service ruum-server-internal -o 'jsonpath={.spec.clusterIP}')" &&
     s_spice="$(kread --nonempty kubectl -n authz get service spicedb -o 'jsonpath={.spec.clusterIP}')" ||
-    { echo "FAIL the data cluster: cannot read an address: $(kread_err)"; fail=1; return; }
+    { echo "FAIL the data cluster: cannot read an address: $(kread_err)"; unrun=1; return; }
   s_data+=:5432 s_pool+=:5432 p_data+=:5432 p_pool+=:5432 s_pg+=:5432 s_srv+=:8493 s_spice+=:8443
   s_api="${p_data%:*}:8000"
   out="$(probe sandbox_probe sandbox-probe-data -- "$s_pool" "$p_pool" "$s_data" "$p_data" "$s_api")"

@@ -211,9 +211,9 @@ order "push origin $SHA:refs/heads/main" "--workflow ci.yml --branch main" "main
 order "--workflow images.yml --branch main" "secrets-push.sh platform APPLY=yes" "the platform step comes after the images"
 called "secrets-push.sh platform APPLY=yes" "the platform step runs with RUUM_STAGING_APPLY=yes"
 order "secrets-push.sh platform" "deploy.sh $SHA --acme zerossl" "deploy.sh <sha> --acme zerossl after the platform step"
-order "deploy.sh $SHA" "status.sh --checks" "status.sh --checks after the deploy"
-order "status.sh --checks" "status.sh --netpol" "status.sh --netpol after the checks"
-order "status.sh --netpol" "tool.sh bash deploy/staging/ops/rbac-check.sh live" "the live rbac check last"
+order "deploy.sh $SHA" "status.sh --netpol" "status.sh --netpol after the deploy"
+order "status.sh --netpol" "status.sh --checks" "status.sh --netpol before the checks, which wake test apps (card OPS-13)"
+order "status.sh --checks" "tool.sh bash deploy/staging/ops/rbac-check.sh live" "the live rbac check last"
 not_called "gh workflow run" "no workflow_dispatch when the images run came"
 not_called "gh run rerun" "no rerun of green runs"
 [[ "$OUT" != *"$TOKEN"* ]] && ! grep -qF "$TOKEN" "$S/calls" && ok "release: the GitHub token is never printed or passed on a command line" || bad "release: the token leaked"
@@ -822,13 +822,13 @@ printf 'smoke: ...\nFAIL https://staging.ruum.space/healthz: 502\nsmoke: FAILED\
 release ops/x
 code 1 "a FAIL line of status.sh --checks stops the release (status.sh itself exits 0)"
 has "FAIL https://staging.ruum.space/healthz: 502" "shows the failed check"
-not_called "status.sh --netpol" "no netpol probe after failed checks"
+not_called "rbac-check.sh live" "no rbac check after failed checks"
 setup checkscrash
 printf 'smoke-apps: all checks passed\nerror-log-check: no message templates (crates/ not found)\n' >"$S/checks-out"
 release ops/x
 code 1 "status.sh --checks without FAIL lines but without the smoke summary stops the release (review 2)"
 has "no line matching ^smoke: all checks passed" "names the missing success line"
-not_called "status.sh --netpol" "no netpol probe after a crashed check"
+not_called "rbac-check.sh live" "no rbac check after a crashed check"
 setup checksnoerrlog
 printf 'smoke: all checks passed\nsmoke-apps: all checks passed\nerror-log-check: RUUM_STAGING_ERRORS_MAX must be a number\n' >"$S/checks-out"
 release ops/x
@@ -839,7 +839,7 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR
 release ops/x
 code 1 "a runtime API check that did not finish (no success line) stops the release (card RT-DEPLOY)"
 has "no line matching ^runtime-api-check: all checks passed" "names the missing runtime API success line"
-not_called "status.sh --netpol" "no netpol probe after an unfinished runtime API check"
+not_called "rbac-check.sh live" "no rbac check after an unfinished runtime API check"
 setup rtapifail
 printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nFAIL the copied token from another pod answered status 200, want status 401\nruntime-api-check: FAILED\n' >"$S/checks-out"
 release ops/x
@@ -962,6 +962,7 @@ setup netpolfail
 echo 1 >"$S/netpol-rc"
 release ops/x
 code 1 "a failed netpol probe stops the release"
+not_called "status.sh --checks" "no other check after a failed netpol probe"
 not_called "rbac-check.sh live" "no rbac check after a failed netpol probe"
 has "status.sh --netpol failed (exit 1)" "a failed netpol probe (a wrong answer) says it failed"
 setup rbacfail
@@ -1018,6 +1019,17 @@ release ops/x
 code 1 "a netpol probe without every answer (exit 2) stops the release"
 has "an infrastructure error, the admin tunnel or the API, not a policy failure" "names the netpol probe's exit 2 as an infrastructure error"
 not_called "rbac-check.sh live" "no rbac check after an incomplete netpol probe"
+has "the other checks of this step did not run: run deploy/staging/status.sh --checks" "says that the other checks are still to do"
+setup netpolunrun
+echo 3 >"$S/netpol-rc"
+release ops/x
+code 1 "a netpol probe with a check that could not run (exit 3) stops the release (card OPS-13)"
+has "could not run every check (exit 3: for example no room on a node for a probe pod" "names the netpol probe's exit 3 as a check that did not look"
+has "no path got a wrong answer" "says that no path got a wrong answer"
+has "the other checks of this step did not run: run deploy/staging/status.sh --checks" "says that the other checks are still to do after exit 3"
+[[ "$OUT" != *"status.sh --netpol failed (exit"* ]] && ok "release: exit 3 is not told as a wrong answer" || bad "release: exit 3 is told as a wrong answer"
+not_called "status.sh --checks" "no other check after a netpol probe that could not run"
+not_called "rbac-check.sh live" "no rbac check after a netpol probe that could not run"
 
 echo "== release.sh: a failed read of a run's state (card OPS-4)"
 setup viewonce
@@ -1091,7 +1103,7 @@ release ops/x "$SHA"
 code 1 "a test app without a place in its space stops the release (card OPS-12)"
 has "a test app got no place in its space (not a check result): let other apps of the space sleep" "says what to do, and that it is not a check result"
 has "BLOCKED node22: caller.x did not start" "names the app"
-not_called "status.sh --netpol" "no netpol probe after checks that could not look"
+not_called "rbac-check.sh live" "no rbac check after checks that could not look"
 setup checksasked
 printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nNOTE app call: https://caller.x/rtdeploy was asked 2 times in 15 s before it gave an answer to check; its first answer: HTTP 502 without the expected content\nruntime-api-check: all checks passed\negress-check: all checks passed\njobs-check: all checks passed\nreport replicas: all checks passed\nreport edge: all checks passed\n' >"$S/checks-out"
 release ops/x "$SHA"

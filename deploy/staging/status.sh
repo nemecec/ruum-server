@@ -20,7 +20,9 @@
 #                                       report request through the edge that the gateway counts by
 #                                       its client address (ops/report-edge-check.sh, backlog T-348)
 #   deploy/staging/status.sh --netpol   only the network policy probe (ops/netpol-probe.sh; not
-#                                       read-only: a temporary namespace and ephemeral containers)
+#                                       read-only: a temporary namespace and ephemeral containers;
+#                                       exit 1 a wrong answer, 2 infrastructure error, 3 a check
+#                                       could not run)
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -31,7 +33,17 @@ else
   stg_warn "no admin tunnel (ops/tunnel-setup.sh); the cluster part will fail"
 fi
 if [[ "${1:-}" == --netpol ]]; then
-  exec bash "$STG_HERE/tool.sh" bash "$STG_HERE/ops/netpol-probe.sh"
+  rc=0
+  bash "$STG_HERE/tool.sh" bash "$STG_HERE/ops/netpol-probe.sh" || rc=$?
+  case "$rc" in
+    0) exit 0 ;;
+    1) echo "status.sh --netpol: FAILED (a path got a wrong answer, or the probe did not start)" >&2 ;;
+    2) echo "status.sh --netpol: INCOMPLETE (no wrong answer, an infrastructure error; run it again)" >&2 ;;
+    3) echo "status.sh --netpol: FAILED (a check could not run; no path got a wrong answer)" >&2 ;;
+    64) echo "status.sh --netpol: bad NETPOL_PROBE_* or KUBE_* setting (exit 64)" >&2 ;;
+    *) echo "status.sh --netpol: failed (exit $rc)" >&2 ;;
+  esac
+  exit "$rc"
 fi
 stg_secret_stream "${STG_NAMES_TOFU[@]}" | stg_run ro status "$@"
 if [[ "${1:-}" == --checks ]]; then

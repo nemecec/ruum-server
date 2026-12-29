@@ -30,17 +30,19 @@
 #   7. RUUM_STAGING_APPLY=yes secrets-push.sh platform (repeated up to two times after a network
 #      error, but never when its output has a FAIL line of a check: a check result is final);
 #   8. deploy.sh <sha> --acme zerossl;
-#   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
+#   9. status.sh --netpol, before the other checks: those wake test apps that then hold the room of its
+#      probe pods. Its exit 2 (paths without an answer after its retries: the admin tunnel or the
+#      API) is named as an infrastructure error, and its exit 3 (a check could not run, for example
+#      no room on a node; card OPS-13) as a check that did not look: neither is a policy failure,
+#      and both stop the release too (card REL-2);
+#      status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
 #      ops/error-log-check.sh, ops/egress-check.sh (card EGRESS-1), ops/runtime-api-check.sh (card
 #      RT-DEPLOY: the runtime API on the real cluster; a probe that fails fails the release),
 #      ops/jobs-check.sh (card JOBS-1; it may SKIP its test app, with a warning), ops/report-replicas-check.sh or
 #      ops/report-edge-check.sh (the last two need STG_SMOKE_REPORT_HOST in secrets.env;
 #      their SKIP stops the release): a check that crashed prints no FAIL line);
-#      status.sh --netpol;
-#      tool.sh bash deploy/staging/ops/rbac-check.sh live. The netpol probe's exit 2 (paths
-#      without an answer after its retries: the admin tunnel or the API) is named as an
-#      infrastructure error, not a policy failure; it stops the release too (card REL-2).
+#      tool.sh bash deploy/staging/ops/rbac-check.sh live.
 # A failed run of ci or images is run again once (gh run rerun --failed) when every failed job
 # failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
 # (the Docker sandbox memory check, backlog T-75, T-78, T-109; the timing test
@@ -653,6 +655,18 @@ GH_TOKEN="$token" run_logged deploy bash "$HERE/deploy.sh" "$sha" --acme zerossl
   die "deploy.sh $sha --acme zerossl failed (exit $?); its output: $out"
 
 step "9. checks of staging"
+# The network check runs before the other checks: those wake test apps, which then hold the room of
+# its probe pods for 15 minutes (card OPS-13, backlog O-108).
+rest="the other checks of this step did not run: run deploy/staging/status.sh --checks and tool.sh bash deploy/staging/ops/rbac-check.sh live too"
+rc=0
+run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
+if [[ $rc == 2 ]]; then
+  die "status.sh --netpol could not probe every path (exit 2: an infrastructure error, the admin tunnel or the API, not a policy failure; its INFRA lines say which): run deploy/staging/status.sh --netpol again; $rest; its output: $out"
+elif [[ $rc == 3 ]]; then
+  die "status.sh --netpol could not run every check (exit 3: for example no room on a node for a probe pod, or a cluster read that failed; no path got a wrong answer; its lines with \"not checked\" say which): let test apps sleep (15 minutes without a visit), then run deploy/staging/status.sh --netpol again; $rest; its output: $out"
+elif [[ $rc != 0 ]]; then
+  die "status.sh --netpol failed (exit $rc): with FAIL lines a path got a wrong answer, without them status.sh or tool.sh itself failed (for example the admin tunnel is not up; exit 64 is a bad NETPOL_PROBE_* setting); its output: $out"
+fi
 run_logged checks bash "$HERE/status.sh" --checks || die "status.sh --checks failed (exit $?); its output: $out"
 rc=0
 fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
@@ -720,13 +734,6 @@ notes="$(grep -E '^NOTE jobs: ' < <(tr -d '\r' <"$out") || true)"
 # gateway log a lot; card REPORT-6): the release says so.
 notes="$(grep -E '^NOTE report edge: ' < <(tr -d '\r' <"$out") || true)"
 [[ -z "$notes" ]] || sed 's/^/WARNING: /' <<<"$notes" >&2
-rc=0
-run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
-if [[ $rc == 2 ]]; then
-  die "status.sh --netpol could not probe every path (exit 2: an infrastructure error, the admin tunnel or the API, not a policy failure; its INFRA lines say which): run deploy/staging/status.sh --netpol again; its output: $out"
-elif [[ $rc != 0 ]]; then
-  die "status.sh --netpol failed (exit $rc): with FAIL lines a path got a wrong answer, without them status.sh or tool.sh itself failed (for example the admin tunnel is not up; exit 64 is a bad NETPOL_PROBE_* setting); its output: $out"
-fi
 run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
   die "the live rbac check failed (exit $?); its output: $out"
 
