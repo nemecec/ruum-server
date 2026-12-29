@@ -103,7 +103,7 @@ Rules from the contract review (all areas):
 | Implements (OpenAPI) | tags `changes`, `audit`: `listChanges` (cursor, long poll, `cursor_expired`), `getLatestCursor`, `listAudit` (also NDJSON export) |
 | Contract | `contracts/events/journal-entry.schema.json` and all event schemas (every entry must validate) |
 | Tables | `journal` (per-tenant `seq` from `ruum_next_seq`), `audit` |
-| Notes | Appends go through `journal::postgres::append(&mut PgConnection, ...)` in the caller's transaction (in memory: `MemoryJournal::append`); the `Journal` trait is the read side. Entries carry the node `revision`. The changes feed checks visibility before and after each change and adds per-caller `resync` markers (`ResyncMarker`) when access to a subtree changes; a contract test validates a `/v1/changes` response against `journal-entry.schema.json`. The outbox to NATS comes later. |
+| Notes | Appends go through `journal::postgres::append(&mut PgConnection, ...)` in the caller's transaction (in memory: `MemoryJournal::append`); the `Journal` trait is the read side. Entries carry the node `revision`. The changes feed checks visibility before and after each change and adds per-caller `resync` markers (`ResyncMarker`) when access to a subtree changes; a contract test validates a `/v1/changes` response against `journal-entry.schema.json`. The delivery of events to apps comes later, from Postgres (decision 0011-4, card R-6). |
 
 ### 6. MCP server and CLI
 
