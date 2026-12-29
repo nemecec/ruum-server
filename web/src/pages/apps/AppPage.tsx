@@ -58,6 +58,7 @@ import { changeTexts, deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
+import { migrationResult } from '../databases/migrationResult'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
@@ -663,8 +664,11 @@ export function PublishDialog(props: {
     }
     props.onClose()
     props.onDone(res)
+    const result = back
+      ? t('apps.back.done', { name })
+      : [t('apps.publish.done', { app: appName, n: next }), ...(res?.migrations ?? []).map(migrationResult)].filter(Boolean).join(' ')
     toast(
-      back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: appName, n: next }),
+      result,
       back && live
         ? {
             undo: async () => {

@@ -1,6 +1,6 @@
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { db, userRef } from '../../mocks/db'
 import { server } from '../../mocks/node'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
@@ -48,11 +48,10 @@ describe('tenant admin', () => {
     await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
     const d = await dialog('Remove Grace Hopper from Analytical Engines?')
     expect(within(d).getByText(/Their files stay\./)).toBeInTheDocument()
-    expect(within(d).getByRole('button', { name: 'Remove Grace Hopper' })).toBeDisabled()
-    release()
-    await within(d).findByText('No open invitations from this person will be cancelled.')
+    expect(within(d).getByRole('button', { name: 'Remove Grace Hopper' })).toBeEnabled()
     await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
     await waitFor(() => expect(screen.queryByRole('rowheader', { name: /^Grace Hopper/ })).not.toBeInTheDocument())
+    release()
   })
 
   it('removes a member when the invitations cannot be counted', async () => {
@@ -60,34 +59,70 @@ describe('tenant admin', () => {
     const { user } = renderApp(`${team}/admin/members`)
     await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
     const d = await dialog('Remove Grace Hopper from Analytical Engines?')
-    await within(d).findByText("Any open invitations they sent will also be cancelled. We don't know how many there are.")
+    await within(d).findByText("Open invitations could not be loaded. Open invitations they sent will still end.")
     await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
     await waitFor(() => expect(screen.queryByRole('rowheader', { name: /^Grace Hopper/ })).not.toBeInTheDocument())
   })
 
-  it.each([
-    ['removal', 'More actions for Grace Hopper', 'Remove from Analytical Engines', 'Remove Grace Hopper from Analytical Engines?', 'Remove Grace Hopper'],
-    ['demotion', /Role of Grace Hopper/, /^Member/, 'Make Grace Hopper a member?', 'Make member'],
-  ])('waits only a few seconds for the count of invitations: %s', async (_what, menu, item, title, button) => {
+  it('lowers a role while the invitation list is still loading', async () => {
     db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!.role = 'admin'
-    // The server never answers.
-    server.use(http.get('*/v1/tenants/:id/invitations', () => new Promise<never>(() => {})))
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    server.use(http.get('*/v1/tenants/:id/invitations', async () => {
+      await waiting
+      return HttpResponse.json({ items: [], next_cursor: null })
+    }))
     const { user } = renderApp(`${team}/admin/members`)
-    await screen.findByRole('rowheader', { name: /^Grace Hopper/ })
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true })
-    try {
-      await choose(user, menu, item)
-      const d = await dialog(title)
-      expect(within(d).getByText('Counting the open invitations they sent...')).toBeInTheDocument()
-      expect(within(d).getByRole('button', { name: button })).toBeDisabled()
-      await act(() => vi.advanceTimersByTimeAsync(5000))
-      expect(within(d).getByText(/We don't know how many there are\./)).toBeInTheDocument()
-      expect(within(d).getByRole('button', { name: button })).toBeEnabled()
-      await user.click(within(d).getByRole('button', { name: button }))
-      await waitFor(() => expect(d).not.toBeInTheDocument())
-    } finally {
-      vi.useRealTimers()
-    }
+    await choose(user, /Role of Grace Hopper/, /^Member/)
+    const d = await dialog('Make Grace Hopper a member?')
+    expect(within(d).getByText('Loading open invitations...')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Make member' }))
+    await screen.findByText('Grace Hopper is now member.')
+    release()
+  })
+
+  it('includes guest invitations on removal and counts a self-addressed invitation only once', async () => {
+    const base = db.invitations[0]
+    db.invitations.push(
+      { ...base, id: crypto.randomUUID(), role: 'guest', email: 'grace@example.com' },
+      { ...base, id: crypto.randomUUID(), email: 'GRACE@example.com', invited_by: { actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude Desktop' }, on_behalf_of: ids.grace } },
+      { ...base, id: crypto.randomUUID(), tenant_id: ids.personal, email: 'grace@example.com' },
+    )
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
+    const d = await dialog('Remove Grace Hopper from Analytical Engines?')
+    await within(d).findByText('1 open invitation they sent will also be cancelled.')
+    expect(within(d).getByText('1 invitation to grace@example.com will end if this is their verified email.')).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Cancel invitation: grace@example.com' })).toBeEnabled()
+    await user.click(within(d).getByRole('button', { name: 'Remove Grace Hopper' }))
+    await screen.findByText('Removed Grace Hopper from Analytical Engines.')
+    expect(db.invitations.filter((i) => i.tenant_id === ids.team)).toEqual([base])
+    expect(db.invitations.some((i) => i.tenant_id === ids.personal)).toBe(true)
+  })
+
+  it('updates the higher invitation list and recipient count as the new content role changes', async () => {
+    db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!.role = 'admin'
+    const base = db.invitations[0]
+    db.invitations.push(
+      { ...base, id: crypto.randomUUID(), email: 'GRACE@example.com', content_role: 'edit' },
+      { ...base, id: crypto.randomUUID(), email: 'viewer@example.com', content_role: 'view' },
+    )
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, /Role of Grace Hopper/, /^Member/)
+    const d = await dialog('Make Grace Hopper a member?')
+    await within(d).findByText('No other invitations to grace@example.com will end.')
+    await user.click(within(d).getByRole('radio', { name: 'Can comment' }))
+    expect(within(d).getByText('1 invitation to grace@example.com will end if this is their verified email.')).toBeInTheDocument()
+    expect(within(d).queryByText('viewer@example.com')).not.toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Cancel invitation: alan@example.com' }))
+    await user.click(within(await dialog('Cancel this invitation?')).getByRole('button', { name: 'Cancel invitation' }))
+    await waitFor(() => {
+      expect(within(d).getByRole('button', { name: 'Cancel invitation: GRACE@example.com' })).toBeEnabled()
+      expect(within(d).queryByRole('button', { name: 'Cancel invitation: alan@example.com' })).not.toBeInTheDocument()
+    })
+    await user.click(within(d).getByRole('button', { name: 'Make member' }))
+    await screen.findByText('Grace Hopper is now member.')
+    expect(db.invitations.map((i) => i.email)).toEqual(['viewer@example.com'])
   })
 
   it('invites someone and revokes an invitation', async () => {
@@ -203,6 +238,7 @@ describe('tenant admin', () => {
       'Sees everything in Analytical Engines, changes nothing. To show only some folders, make them a guest.',
     )
     await user.click(within(menu).getByRole('menuitemradio', { name: /^Can view/ }))
+    await user.click(within(await dialog('Lower access for Grace Hopper?')).getByRole('button', { name: 'Lower access' }))
     expect(await screen.findByText('Grace Hopper: can view in Analytical Engines now.')).toBeInTheDocument()
     expect(seen.find((r) => r.method === 'PATCH' && r.path.endsWith(`/members/${ids.grace}`))?.body).toEqual({ role: 'member', content_role: 'view' })
     expect(await screen.findByText('Shares to everyone in the space still apply.')).toBeInTheDocument()
@@ -437,7 +473,7 @@ describe('tenant admin', () => {
       content_role: null,
       invited_by: { actor: { kind: 'user', id: ids.grace, display_name: 'Grace Hopper' }, on_behalf_of: null },
       created_at: '2026-11-05T10:00:00Z',
-      expires_at: '2026-11-19T10:00:00Z',
+      expires_at: new Date(Date.now() + 86400_000).toISOString(),
       accepted_at: null,
     })
     const { user } = renderApp(`${team}/admin/members`)
@@ -470,7 +506,7 @@ describe('tenant admin', () => {
         content_role: null,
         invited_by: { actor: { kind: 'user', id: sender, display_name: 'Somebody' }, on_behalf_of: null },
         created_at: '2026-11-05T10:00:00Z',
-        expires_at: '2026-11-19T10:00:00Z',
+        expires_at: new Date(Date.now() + 86400_000).toISOString(),
         accepted_at: null,
       })
     }

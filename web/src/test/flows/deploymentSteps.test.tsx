@@ -42,6 +42,20 @@ function line(d: Deployment, second: number, message: string, level: Schemas['Lo
 }
 
 describe('deployment steps (card UX-4)', () => {
+  it.each([true, false])('shows only the migration names returned for a published version (edit %s)', async (edit) => {
+    const state = appState(appIds.app)
+    const live = state.deployments.find((d) => d.id === appIds.live2)!
+    live.migrations = [{
+      binding: 'garden', database_id: appIds.site, name: 'add_beds', status: 'applied', closed_to_public: ['table public.beds'],
+    }]
+    state.perms.deploy = edit
+    renderApp(`${app}/versions/${live.id}`)
+    await screen.findByText('This version is live: people who use the app get it.')
+    const result = screen.queryByText('garden/add_beds removed PUBLIC access to table public.beds.')
+    if (edit) expect(result).toBeInTheDocument()
+    else expect(result).not.toBeInTheDocument()
+  })
+
   it('numbers the steps, marks the running one and says "Samm 3/6" in a status region', async () => {
     db.preferences = { locale: 'et' }
     serve(

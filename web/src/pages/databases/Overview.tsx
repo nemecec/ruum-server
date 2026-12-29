@@ -6,6 +6,7 @@ import { t, tr } from '../../i18n'
 import { Badge, Card, Fact, Facts, Grow, List, ListEmpty, ListRow, Loaded, Meter, Note, Stack, Text } from '../../ui'
 import { listBranches, listMigrations, type Approval, type Database } from './api'
 import { accessSentence, databasePath, shownName } from './helpers'
+import { migrationResult } from './migrationResult'
 import { RequestCard } from './RequestCard'
 
 /** How many migrations and branches the Overview lists (journeys J8 step 4). */
@@ -66,6 +67,7 @@ function Migrations({ db, tenantId, version }: { db: Database; tenantId: string;
                   <Badge tone={m.status === 'failed' ? 'danger' : m.status === 'applied' ? 'success' : 'neutral'}>
                     {t('database.migration.status', { status: m.status })}
                   </Badge>
+                  {m.closed_to_public?.length ? <Text as="span" size="sm" block>{migrationResult(m)}</Text> : null}
                   <Text as="span" tone="muted" size="sm" block>
                     <Actor pair={m.by} />
                   </Text>

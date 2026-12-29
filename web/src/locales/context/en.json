@@ -3909,6 +3909,11 @@
       "tone": "neutral",
       "maxLength": 80
     },
+    "database.migration.closed": {
+      "description": "Database migration or publish result. {migration} is a migration name (prefixed by the binding for a publish). {objects} lists PostgreSQL tables or routines. PUBLIC is the PostgreSQL role for everyone.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "database.migration.status": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status badge of a migration in the list.",
       "tone": "neutral",
@@ -6204,6 +6209,16 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "members.invitations.higher": {
+      "description": "Heading above invitations in this space that grant more access than the selected new role.",
+      "tone": "calm",
+      "maxLength": 65
+    },
+    "members.invitations.waiting": {
+      "description": "Member change dialog. {n} counts open invitations to the displayed {email} that exceed the new access, excluding those already counted as sent by the person. The member response does not say whether the address is verified.",
+      "tone": "calm",
+      "maxLength": 155
+    },
     "members.locked.lastOwner": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Why the role cannot change: a space needs one owner.",
       "tone": "calm",
@@ -6218,6 +6233,21 @@
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Why the role cannot change: nobody changes their own role.",
       "tone": "calm",
       "maxLength": 90
+    },
+    "members.lower.confirm": {
+      "description": "Confirmation button for lowering a member’s access.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "members.lower.message": {
+      "description": "Lower-access confirmation. {name} names the member and {role} is the selected space role or content role label.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "members.lower.title": {
+      "description": "Confirmation title for lowering a role or content role. {name} is the person affected.",
+      "tone": "calm",
+      "maxLength": 85
     },
     "members.more": {
       "description": "Space settings, Members tab: people of the space, their roles, removing them. Accessible name of the more button of {name}.",
@@ -6235,12 +6265,12 @@
       "maxLength": 110
     },
     "members.invitations.counting": {
-      "description": "Members tab, dialog that removes a person or lowers their role: shown for a few seconds while the open invitations the person sent are counted. The button waits.",
+      "description": "Member change dialog. Invitation details load independently of the confirmation button.",
       "tone": "calm",
-      "maxLength": 60
+      "maxLength": 50
     },
     "members.invitations.unknown": {
-      "description": "Members tab, dialog that removes a person or lowers their role: shown when the open invitations the person sent could not be counted in time. The person can go on.",
+      "description": "Member change dialog. Invitation details failed to load. When {sent} is yes, the change still cancels open invitations sent by this person.",
       "tone": "calm",
       "maxLength": 110
     },

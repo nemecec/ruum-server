@@ -43,6 +43,7 @@ import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, ty
 import { AppErrorNote } from './AppError'
 import { stepErrorReport, stepProblem, stepWaitingFor } from './stepErrors'
 import { useSession } from '../../app/useSession'
+import { migrationResult } from '../databases/migrationResult'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
 import { folderChain } from './folderPaths'
@@ -248,6 +249,10 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
           </Fact>
         )}
       </Facts>
+      {d.migrations.map((run, i) => {
+        const line = migrationResult(run)
+        return line && <Text key={i} size="sm">{line}</Text>
+      })}
       <StepsSection d={d} steps={steps} />
       {d.check && (
         <section aria-labelledby="check-title">
