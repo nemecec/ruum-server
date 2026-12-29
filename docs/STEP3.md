@@ -1007,8 +1007,9 @@ binding (`apps/renewal.rs`); its age is the time in its ID:
 - A role that goes from one version of an app to another gets a new name (card DB-GATE), so a login of the
   version before that is still in progress is refused at its end. A start never waits for such a login. The
   rights stay: they belong to the role, not to its name.
-- Each repair ends the sessions on a password that has ended. Sessions that do not end are an error of the
-  repair, after the rest of its work. A role or a database whose repair fails does not stop the others.
+- While the password of one version works, each repair ends the sessions on the ended password of the other
+  version (more in backlog T-621). Sessions that do not end are an error of the repair, after
+  the rest of its work. A role or a database whose repair fails does not stop the others.
 
 **Making and copying a database (card DBCOPY; the numbers are provisional).** Each new database, branch
 or copy has one row in `database_copy_jobs` (migration 0094) until it is made. So a server that stops in
@@ -4006,6 +4007,16 @@ Choices of run 50 (SMALL-48, WEB-48, A2W-2, GW-FEED; provisional, `docs/digests/
 
 Milestones after run 50: unchanged from run 49. M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); R-6 and R-4 are
 not built.
+
+Choices of run 51 (INFRA-48, WEB-49, EVT-A, DB-GATE; provisional, `docs/digests/2027-01-04-run51.md`):
+
+- **No migration.** The files are `0001` to `0098`. The table of roles inside the data cluster gets a column by itself when it is first needed (DB-GATE).
+- **WEB-49**: a lower role asks first only when an open invitation ends with it (P-289).
+- **EVT-A**: the contract of events between apps is there and everything is off (P-290, P-291). `BOUND_VERSION` is 4. **The switch for topics goes on in a later release than this one.**
+- **DB-GATE**: a database role gets a new name when it goes to the next version of an app; a copy without rows, or with masked ones, keeps no old default of a hidden column. **The data cluster does not go on next to a server older
+  than this release**, also not after a rollback. The open conditions are in `docs/backlog/2027-01-04-run51.md` (P-293).
+
+Milestones after run 51: M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); of R-6 only the contract is built (R-6a1, R-6a2); R-4 is not built.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
