@@ -78,7 +78,7 @@ class Shared:
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.growth = f"{self.dir}/growth.{os.getpid()}"
         self.stopped = f"{self.dir}/stopped"  # its time: when a run was stopped last
-        self.started = f"{self.dir}/started"  # its time: when a command that needs memory started last
+        self.started = f"{self.dir}/started"  # its time: when a run that had waited for memory started last
         for path in (self.stopped, self.started):
             try:
                 os.close(os.open(path, os.O_CREAT | os.O_EXCL, 0o600))
@@ -191,8 +191,8 @@ def wait_for_memory(shared, stopped):
     """Whether the command may start: False after a signal, or when the wait took too long.
 
     A run that has just started does not use its memory yet. So each start of the last
-    START_SECONDS reserves the same amount again. Runs that waited also start APART_SECONDS from any
-    other start, however much memory is free."""
+    START_SECONDS reserves the same amount again. Runs that waited also start APART_SECONDS
+    from one another, however much memory is free."""
     least = int(setting("BUILDBOX_MIN_FREE_MB", 10240))
     longest = setting("BUILDBOX_MEM_WAIT_SECONDS", 3600)
     poll = setting("BUILDBOX_MEM_POLL", 10)
@@ -206,9 +206,8 @@ def wait_for_memory(shared, stopped):
             apart = said is None or not shared.started_lately()
             if least == 0 or (free >= need and apart):
                 os.utime(shared.start)
-                if least:
+                if said is not None:  # one that did not wait must not put off those that do
                     os.utime(shared.started)
-                if said is not None:
                     say(f"{free} MiB of memory are free now; the command starts")
                 return True
         now = time.monotonic()
