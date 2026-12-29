@@ -23,7 +23,7 @@ import {
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
 import { agentName, canDecide, durationText, hasHidden, REASON_MAX, shownName, timeLeft, useNow, type AgentContext } from './helpers'
 import { ColumnChoice } from './ClassChoice'
-import { columnKey } from './classes'
+import { columnKey, startClass } from './classes'
 import { RequestAgent, RequestSentence } from './RequestCard'
 
 type Column = Approval['planned_columns'][number]
@@ -118,7 +118,7 @@ function RequestBody(props: {
   const decide = canDecide(a, db, props.meId, props.ctx)
   const columns = a.subject === 'migration' ? a.planned_columns : []
   // U2A-D1: a column without a suggestion starts as Personal, never lower than the server's default.
-  const classOf = (c: Column): DataClass => chosen[columnKey(c)] ?? c.suggested_class ?? 'personal'
+  const classOf = (c: Column): DataClass => chosen[columnKey(c)] ?? startClass(c)
   const readOnly = !pending || !decide.ok
   // The agent's text holds characters that are not seen: they show as markers, and a note says so.
   const hidden =

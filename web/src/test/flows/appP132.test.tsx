@@ -72,6 +72,26 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     direct.unmount()
   })
 
+  it('starts with the class that a renamed column has now (T-595)', async () => {
+    const approval = addMockAppApproval(appIds.app, {})
+    approval.changes = {
+      ...approval.changes,
+      planned_columns: [
+        { database_id: ids.teamRoot, schema: 'public', table: 'orders', column: 'label', change: 'renamed', type: null, suggested_class: 'personal', current_class: 'secret' },
+      ],
+    }
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    const col = within(d).getByRole('group', { name: 'orders.label' })
+    expect(within(col).getByText('Class now: Secret.')).toBeInTheDocument()
+    expect(within(col).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(d).getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText('Approved. Claude Code can publish it in the next 15 minutes.')).toBeInTheDocument()
+    const decision = seen.find((r) => r.method === 'POST' && r.path.endsWith(`/approvals/${approval.id}/decision`))
+    expect(decision?.body).toMatchObject({ classes: [{ column: 'label', class: 'secret' }] })
+  })
+
   it('confirms unconfirmed log fields with the suggestion, its reason and the lowering warning', async () => {
     const s = appState(appIds.app)
     s.telemetryFields.push({

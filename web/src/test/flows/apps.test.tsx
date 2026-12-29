@@ -479,6 +479,35 @@ describe('apps (card UI-APPS)', () => {
     ])
   })
 
+  it('starts with the class that a renamed column has now, and warns before a lower one (T-595)', async () => {
+    const s = appState(appIds.app)
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    preview.manifest = { ...preview.manifest, migrations: { garden: 'migrations' } }
+    const column = { database_id: appIds.site, schema: 'public', table: 'signups', change: 'renamed' as const, type: null }
+    s.newColumns = [
+      { ...column, column: 'pin', suggested_class: null, current_class: 'secret' },
+      { ...column, column: 'code', suggested_class: 'normal', current_class: 'secret' },
+    ]
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    const pin = await within(d).findByRole('group', { name: 'signups.pin' })
+    expect(within(pin).getByText('Class now: Secret.')).toBeInTheDocument()
+    expect(within(pin).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    expect(within(pin).queryByText(/No suggestion|Agents will see/)).not.toBeInTheDocument()
+    await user.click(within(pin).getByRole('radio', { name: 'Personal' }))
+    expect(within(pin).getByText('Agents will see stand-ins for pin instead of hiding it.')).toBeInTheDocument()
+    // The suggestion of the author lowers nothing by itself.
+    const code = within(d).getByRole('group', { name: 'signups.code' })
+    expect(within(code).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
+    const bodies = seen.filter((r) => r.method === 'POST' && r.path.endsWith('/publish')).map((r) => r.body)
+    expect(bodies[1]).toMatchObject({ classes: [{ column: 'pin', class: 'personal' }, { column: 'code', class: 'secret' }] })
+  })
+
   it('keeps Publish off while the preview\'s app.yaml is not read', async () => {
     appState(appIds.app).deployments.find((d) => d.id === appIds.preview)!.manifest = null
     const { user } = renderApp(app)

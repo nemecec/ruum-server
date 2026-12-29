@@ -26,6 +26,8 @@ export function ClassChoice(props: {
   /** The class that applies now. A confirmation clears the suggestion, so Secret to Personal is a
       lower class also when nothing is suggested. */
   current?: DataClass
+  /** Says the class that applies now in a line of its own (a planned column, T-595). */
+  now?: DataClass
   /** The classes to choose from (default: all). */
   classes?: readonly DataClass[]
   value: DataClass
@@ -52,6 +54,7 @@ export function ClassChoice(props: {
           />
         ))}
       </Row>
+      {props.now && <Text size="sm">{t('database.column.classNow', { cls: props.now })}</Text>}
       {(suggested || (!props.confirmed && (!props.classes || props.classes.includes('personal')))) && (
         <Text size="sm" tone="muted">
           {suggested ? t('database.column.suggested', { cls: suggested }) : t('database.column.noSuggestion')}
@@ -83,6 +86,9 @@ export function ColumnChoice(props: {
       detail={`${c.type ? `${shownName(c.type)} · ` : ''}${t('database.column.change', { change: c.change })}`}
       subject={sqlName(c.column)}
       suggested={c.suggested_class}
+      confirmed={!!c.current_class}
+      current={c.current_class ?? undefined}
+      now={c.current_class ?? undefined}
       value={props.value}
       disabled={props.disabled}
       onChange={props.onChange}

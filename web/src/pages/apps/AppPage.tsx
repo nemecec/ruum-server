@@ -50,6 +50,7 @@ import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote } from './AppError'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
+import { startClass } from '../databases/classes'
 import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
@@ -643,7 +644,7 @@ export function PublishDialog(props: {
             schema: c.schema,
             table: c.table,
             column: c.column,
-            class: colClasses[newColumnKey(c)] ?? c.suggested_class ?? 'personal',
+            class: colClasses[newColumnKey(c)] ?? startClass(c),
           }))
         : undefined
       const answer = await publish(app.node.id, d.id, force, classes)
@@ -721,7 +722,7 @@ export function PublishDialog(props: {
                   key={key}
                   c={c}
                   scope={c.database_id}
-                  value={colClasses[key] ?? c.suggested_class ?? 'personal'}
+                  value={colClasses[key] ?? startClass(c)}
                   disabled={busy}
                   onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
                 />

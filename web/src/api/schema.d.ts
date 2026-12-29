@@ -6934,6 +6934,14 @@ export interface components {
             type: string | null;
             /** @description The class in the migration's `data_classes`, or `null`. */
             suggested_class: components["schemas"]["DataClass"] | null;
+            /**
+             * @description The class that applies now to the column that this one was before the migration (a
+             *     renamed column has another name there), or to the column that had this name. `null`
+             *     for a column that is only new. Start with it, and warn before a person chooses a
+             *     lower class: a class that a person confirms for this column replaces it. Left out by
+             *     servers of earlier releases.
+             */
+            current_class?: components["schemas"]["DataClass"] | null;
         };
         GrantRequestDetails: {
             kind: components["schemas"]["DatabaseAccessGrantKind"];

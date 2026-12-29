@@ -40,6 +40,7 @@ import {
 import { timeLeft, useNow } from '../../components/countdown'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
+import { startClass } from '../databases/classes'
 import {
   decideAppApproval,
   getAppApproval,
@@ -274,7 +275,7 @@ function ApprovalBody({
             schema: c.schema,
             table: c.table,
             column: c.column,
-            class: colClasses[colKey(c)] ?? c.suggested_class ?? 'personal',
+            class: colClasses[colKey(c)] ?? startClass(c),
           }))
         }
         const fields = tfItems.flatMap((f) => {
@@ -431,7 +432,7 @@ function ApprovalBody({
                 key={key}
                 c={c}
                 scope={c.database_id}
-                value={colClasses[key] ?? c.suggested_class ?? 'personal'}
+                value={colClasses[key] ?? startClass(c)}
                 disabled={busy}
                 onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
               />
