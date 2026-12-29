@@ -2327,6 +2327,60 @@ not set the variable, so staging keeps `off`.
 An agent whose scope is a purged folder does not stop a purge. It keeps the ID of the folder and
 reaches nothing; the audit log has `agent.updated` with `scope_root_purged`.
 
+### Switching the data cluster on (backlog DS-2, card DB-GATE-2)
+
+The checklist for the day on which customer databases go on. Nobody has done it on the real nodes yet. The commands are
+in `deploy/staging/README.md`, "Turning it on". Do the steps in this order; when a check fails, stop and go back
+as the step says.
+
+**Before: what the owner confirms.** Ask all four in one message.
+
+| Question | What it is |
+|---|---|
+| P-283 | After a migration only the bound apps and the people with rights may call or read what was open to everybody in the database. |
+| P-287 | A renamed secret column stays secret until a person confirms its class. |
+| P-293 | Databases of the team's own test apps may go on on staging (question 38; the volume was approved on 2026-12-23). |
+| DS-3 | The owner makes a backup key and a bucket for the data cluster only. Without them its backups go to the bucket of the platform, with the key of the platform. Best before step 3, at the latest before customers outside the team. |
+
+**Before: what must be true.** Check each one on the day, not from memory.
+
+- [ ] The backlog has no open row that says "before the data cluster goes on".
+- [ ] The live release AND the release before it contain runs 50 and 51 and card DB-GATE-2. The platform step checks
+      it by the label `space.ruum.data-cluster` of both images (`pooler-2`) and refuses an older one. So two releases
+      with `DATA_CLUSTER=off` come first (DBR-6: a server of an older release does not know which version of an
+      app holds a role).
+- [ ] Every pod of ruum-server runs the live release: `kubectl -n ruum get pods -o wide` shows one image and no old pod.
+- [ ] No database has a restore point from before migration 0086 (T-555). On a cluster that was never on there is none.
+- [ ] The data cluster holds nothing of an older release. On a new cluster this is true. If one of an older release is
+      used again, first list the databases `d_...` that no row of `databases` names, and decide about each one.
+- [ ] `status.sh --checks` has no FAIL; the disk of the data node has the room that the README asks for.
+
+**The steps.**
+
+| # | Do | Check before you go on | Way back |
+|---|---|---|---|
+| 1 | Run `secrets-init.sh`. Make the package `ruum-postgres-data` public (the person, once). | The two `STG_PG_DATA_...` values exist (names only; do not print them). | Nothing to undo. |
+| 2 | Run `scripts/pooler_check.sh` on the image that `DATA_POSTGRES_IMAGE` will name. | "all checks passed". It covers the set-up, the pooler and the reader of the restore test. | Nothing to undo. |
+| 3 | On main: `DATA_CLUSTER=on` and the digest of `DATA_POSTGRES_IMAGE`. Then `up.sh` (the plan only). | The plan shows ONE new volume and a changed machine config of the data node. Nothing is replaced or deleted. | Revert the commit. |
+| 4 | `RUUM_STAGING_APPLY=yes up.sh --apply`. | The volume is `ready` on a disk of its own. The set-up of the cluster (`GRANT SET ON PARAMETER temp_file_limit`, the roles) runs BEFORE ruum-server gets the address (T-483): the platform step does it in this order and gives no address when the set-up or its check fails. | `DATA_CLUSTER=off` and the platform step. |
+| 5 | Wait until ruum-server has restarted with the address. | Every pod is Ready and `ops/data-cluster-check.sh` has no FAIL. A NOTE about the restore test is right at this point. | As step 4. |
+| 6 | Make a full base backup (`check-backup.sh` with `CHECK_BACKUP_CLUSTER=ruum-data/data`). | It ends without an error; the newest base backup is in the bucket. | As step 4. |
+| 7 | `status.sh --netpol`. | No path to the data cluster is open that must be closed. This is the first run under the real network policies. | As step 4. **At once**: an open path is a hole. |
+| 8 | The test app (README, "The test app"): make, migrate, branch, publish. Then `ops/data-app-check.sh`. | All checks pass: verify-full, no other database, the memory limit, stand-ins in the preview. | Delete the test app and its databases, then step 4. |
+| 9 | `kubectl -n ruum exec <pod of ruum-server> -- /usr/lib/postgresql/17/bin/pg_dump --version` (DS-4). | It says 17, the same major version as the data cluster. No operation of the API calls the export of the engine yet; CI exports a database with the program of the image. | The switch can stay on. |
+| 10 | As an agent: a destructive statement, and a migration that renames a secret column. As a person: a preview whose migration renames that column, up to its publish dialog. | The statement waits for a person. The migration of the agent is refused (`403 class_read_required`). The publish dialog shows the class that the column has now, Secret (T-595). | As step 4 when one of them ran without a person. |
+| 11 | A restore in place (`--delete-rows`, then `--expect-rows N`), then `ops/restore-test-data.sh`. | The rows are back; the restore test passes; the NOTE of step 5 is gone. | As step 4. No customer data before the restore test passed. |
+| 12 | Look again after one night: `status.sh --checks`. | A base backup younger than 26 hours, the WAL is archived, the disk under 80 %. | As step 4. |
+
+**After: the rules while it is on.**
+
+- A rollback goes to the release before, and not further. An older server must never run next to the data cluster, also
+  not for a minute. If a release must go back further, first switch the data cluster off.
+- **The way back** is always the same: `DATA_CLUSTER=off` on main and the platform step. ruum-server then has no
+  databases, and apps that use one do not start. The databases, the backups and the volume stay. To switch it on
+  again, start at step 4.
+- Before customers outside the team: DS-3 (when it is still open), DS-5, DS-6, DS-7 with T-495, DS-8 and T-584.
+
 ## Costs and metering (design 21)
 
 | Meter | Level (21.2) | Charged to | Source |

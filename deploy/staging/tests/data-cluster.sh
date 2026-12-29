@@ -124,7 +124,7 @@ apply() { # apply FUNCTION [VAR=VALUE...]: runs it with fakes; $OUT, the calls i
       . "$STG/ops/image-check.sh"
       cosign_verify_provenance() { [[ -z "${FAKE_UNSIGNED:-}" ]]; }
       ghcr_digest() { [[ -z "${NO_IMAGE:-}" ]] || return 1; [[ "$1 $2" == "nemecec/ruum-server $(printf "%040d" 2)" ]] && printf "sha256:%064d" 2; }
-      ghcr_label() { [[ "$2" == space.ruum.data-cluster && "$1" != "${UNREADABLE:-}" ]] || return 1; [[ "$1" == *"${OLD:-none}" ]] || echo pooler; }
+      ghcr_label() { [[ "$2" == space.ruum.data-cluster && "$1" != "${UNREADABLE:-}" ]] || return 1; [[ "$1" == *"${OLD:-none}" ]] || echo "${LABEL:-pooler-2}"; }
       . "$HERE/apply-data.sh"
       "$FN"' 2>&1)"
   RC=$?
@@ -132,8 +132,8 @@ apply() { # apply FUNCTION [VAR=VALUE...]: runs it with fakes; $OUT, the calls i
 apply data_cluster_check
 [[ $RC == 0 ]] && ok "the check passes with the image, the secrets and the volume" || bad "the check fails: $OUT"
 for v in NO_RELEASE=1 PREVIOUS=; do apply data_cluster_check "$v"; [[ $RC == 0 ]] && ok "and with $v (a new cluster)" || bad "the check fails with $v: $OUT"; done
-grep -qxF 'LABEL space.ruum.data-cluster="pooler"' "$ROOT/deploy/images/ruum-server.Dockerfile" && ok "the server image says that it knows the pooler" || bad "ruum-server.Dockerfile lacks the label space.ruum.data-cluster"
-for v in "OLD=$(printf '%064d' 1)" "OLD=$(printf '%064d' 2)" "UNREADABLE=ghcr.io/nemecec/ruum-server@sha256:$(printf '%064d' 2)" NO_IMAGE=1 PREVIOUS=main "DATA_POSTGRES_IMAGE=" "DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data:main" "FAKE_UNSIGNED=1" "STG_PG_DATA_DBHOST_PASSWORD=" "STG_PG_DATA_POOLER_PASSWORD=short" \
+grep -qxF 'LABEL space.ruum.data-cluster="pooler-2"' "$ROOT/deploy/images/ruum-server.Dockerfile" && ok "the server image says that it knows the pooler" || bad "ruum-server.Dockerfile lacks the label space.ruum.data-cluster"
+for v in LABEL=pooler "OLD=$(printf '%064d' 1)" "OLD=$(printf '%064d' 2)" "UNREADABLE=ghcr.io/nemecec/ruum-server@sha256:$(printf '%064d' 2)" NO_IMAGE=1 PREVIOUS=main "DATA_POSTGRES_IMAGE=" "DATA_POSTGRES_IMAGE=ghcr.io/nemecec/ruum-postgres-data:main" "FAKE_UNSIGNED=1" "STG_PG_DATA_DBHOST_PASSWORD=" "STG_PG_DATA_POOLER_PASSWORD=short" \
   "FAKE_VOL=" "FAKE_VOL=waiting /dev/sdb1" "FAKE_VOL=ready /dev/sda6" "FAKE_VOL=ready null" "DATA_CLUSTER=" "DATA_CLUSTER=yes"; do
   apply data_cluster_check "$v"
   [[ $RC != 0 && "$OUT" == *DIE* ]] && ! grep -qE 'apply|create|secret ' "$TMP/calls" && ok "stops before any change: ${v:0:60}" || bad "goes on with $v: $OUT"

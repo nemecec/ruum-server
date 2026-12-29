@@ -43,7 +43,8 @@ data_cluster_check() {
 }
 
 # data_cluster_releases: the live release and the one before it, where a rollback goes (design 12.7), know
-# the pooler: an older server starts no app that has a database. The image says it (the label of
+# the data cluster as it is now: an older server starts no app that has a database, or takes the roles of
+# apps by rules that no longer hold (backlog DBR-6). The image says it (the label of
 # deploy/images/ruum-server.Dockerfile), because the chart can be newer than the image. A new cluster has no
 # release yet.
 data_cluster_releases() {
@@ -59,8 +60,8 @@ data_cluster_releases() {
   for image in "$@"; do
     [[ "$image" =~ $RUUM_IMAGE_RE ]] || die "cannot tell the server image of the live release or of the one before it"
     label="$(ghcr_label "$image" space.ruum.data-cluster)" || die "cannot read the labels of $image (a registry or network error)"
-    [[ "$label" == pooler ]] ||
-      die "$image is from before card DATA-STG, and it is live or the target of a rollback: make two releases with that code and DATA_CLUSTER=off first (README \"The data cluster\")"
+    [[ "$label" == pooler-2 ]] ||
+      die "$image is from before card DB-GATE-2, and it is live or the target of a rollback: make two releases with that code and DATA_CLUSTER=off first (README \"The data cluster\")"
   done
 }
 
