@@ -145,6 +145,10 @@ async fn streaming_app(label: &'static str) -> String {
                 };
                 r.body(Body::from_stream(stream)).unwrap()
             }
+            // More than the buffers on the way hold, as fast as the visitor takes it.
+            "/flood" => Response::new(Body::from_stream(futures::stream::repeat_with(|| {
+                Ok::<_, std::io::Error>(FILE_PART)
+            }))),
             // An app that holds the request before it answers.
             "/late" => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -373,6 +377,33 @@ async fn a_cut_download_never_looks_complete() {
             "a cut download looked complete after {got} bytes"
         );
     }
+}
+
+/// A visitor that does not read loses its answer and its place too: hyper asks nothing of the body
+/// while it waits for the visitor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_right_ends_an_answer_that_nobody_reads() {
+    let (w, a, user, host, cookie) = soon().await;
+    let (mut s, _) = open_stream(w.gateway, &host, "/flood", Some(&cookie), "fff").await;
+    // Its buffers are full by then, and a reader that only waits keeps its place.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(w.gw.sandboxes.open_requests(), 1);
+    w.revoke(&user, &a, &Relation::Role("member".into()))
+        .await
+        .unwrap();
+    let lost = Instant::now();
+    until("open requests", 0, || w.gw.sandboxes.open_requests()).await;
+    assert!(
+        lost.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        lost.elapsed()
+    );
+    // What was on its way comes, and then a broken end.
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(T, s.read_to_end(&mut rest))
+        .await
+        .expect("the connection is still open");
+    assert!(!rest.ends_with(b"0\r\n\r\n"));
 }
 
 /// The same behind Caddy, the edge of Ruum, where browsers speak HTTP/2. Needs Docker with the host

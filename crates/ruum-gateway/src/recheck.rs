@@ -28,7 +28,7 @@
 //! [`ProxyConfig::recheck_hold`]: crate::proxy::ProxyConfig::recheck_hold
 
 use crate::check::Visitor;
-use crate::connections::Warning;
+use crate::connections::{Cut, Warning};
 use crate::{Access, Gateway, Site};
 use axum::body::Body;
 use futures::StreamExt;
@@ -109,7 +109,7 @@ fn next(asked: Instant, every: Duration, answered: bool) -> Instant {
 }
 
 /// Rechecks the access of `visitor` to `site` from `first` on. `allowed_at`: when the visitor
-/// passed the check.
+/// passed the check. `cut`: what ends with the access when the visitor does not read.
 pub(crate) fn watch(
     gw: Arc<Gateway>,
     site: Site,
@@ -117,6 +117,7 @@ pub(crate) fn watch(
     visitor: Visitor,
     allowed_at: Instant,
     first: Instant,
+    cut: Option<Arc<Cut>>,
 ) -> Watch {
     let (tell, state) = watch::channel(State::New);
     let hold = gw
@@ -160,6 +161,9 @@ pub(crate) fn watch(
             tell.send_if_modified(|s| std::mem::replace(s, found) != found);
             if found.is_end() {
                 log_end(found);
+                if let Some(cut) = &cut {
+                    cut.cut();
+                }
                 return;
             }
             allowed_at = now;
@@ -384,6 +388,7 @@ mod tests {
                 self.visitor.clone(),
                 Instant::now(),
                 first,
+                None,
             )
         }
     }
@@ -506,6 +511,7 @@ mod tests {
                 b.visitor.clone(),
                 allowed_at,
                 old,
+                None,
             )
         };
         assert_eq!(from(old).changed().await, State::Same);
