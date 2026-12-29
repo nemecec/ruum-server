@@ -92,7 +92,7 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # Run 46 adds 50 mutations to the prefixes of rest: "files" and "records" are new.
 # Times of run 51484972857 (run 46): core took 4 h 18 min with 86 mutations and apps 2 h 14 min with 42. Run 47
 # brings 38 more to apps and 32 to the gateway, so "apps-publish", "tree" and "gateway" are new.
-# Card R-6b1 brings 38 with the new prefix "apps-events".
+# Card R-6b1 brings 39 with the new prefix "apps-events".
 shards="
 databases=databases
 databases-query=databases-query public

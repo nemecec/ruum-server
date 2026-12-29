@@ -508,17 +508,47 @@ impl PgEventStore {
         Ok(freed)
     }
 
-    /// The next jobs of erasure: person, home tenant, whether for all tenants, how far, generation.
-    async fn erasure_jobs(&self) -> Result<Vec<ErasureJob>> {
+    /// The next jobs of erasure after `after`, the oldest first: home tenant, person, whether for all
+    /// tenants, how far, generation.
+    async fn erasure_jobs(&self, after: Option<i64>) -> Result<Vec<ErasureJob>> {
         let mut tx = self.system().await?;
         let rows = sqlx::query_as(
             "select tenant_id, user_id, all_tenants, after_tenant, generation \
-             from app_event_erasure_jobs order by all_tenants, generation limit 64",
+             from app_event_erasure_jobs where $1::bigint is null or generation > $1 \
+             order by generation limit 64",
         )
+        .bind(after)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(rows)
+    }
+
+    /// The newest job.
+    async fn last_erasure_job(&self) -> Result<Option<i64>> {
+        let mut tx = self.system().await?;
+        let last = sqlx::query_scalar("select max(generation) from app_event_erasure_jobs")
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(last)
+    }
+
+    /// Puts a job that failed at the end of the queue. It goes on from where it was.
+    async fn requeue(&self, job: &ErasureJob) -> Result<()> {
+        let mut tx = self.tenant(job.0).await?;
+        sqlx::query(
+            "update app_event_erasure_jobs set generation = default where tenant_id = $1 \
+             and user_id = $2 and all_tenants = $3 and generation = $4",
+        )
+        .bind(job.0)
+        .bind(job.1)
+        .bind(job.2)
+        .bind(job.4)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn erase_whole_person(&self, tenant: TenantId, user: UserId) -> Result<()> {
@@ -1170,15 +1200,17 @@ impl EventStore for PgEventStore {
     async fn purge_app(&self, tenant: TenantId, app: NodeId, limit: u32) -> Result<u32> {
         let mut tx = self.tenant(tenant).await?;
         lock_usage(&mut tx, tenant).await?;
+        let mut left = i64::from(limit);
         // Every event of the app went to subscriptions that name it as their target. No new
         // delivery comes to an ended subscription.
         let subs: Vec<Uuid> = sqlx::query_scalar(
             "select id from app_event_subscriptions where tenant_id = $1 \
                and (app_node_id = $2 or target_app_id = $2 or target_node_id = $2) \
-             order by id for no key update",
+             order by id limit $3 for no key update",
         )
         .bind(tenant)
         .bind(app)
+        .bind(left)
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
@@ -1197,11 +1229,11 @@ impl EventStore for PgEventStore {
         )
         .bind(tenant)
         .bind(&subs)
-        .bind(i64::from(limit))
+        .bind(left)
         .fetch_all(&mut *tx)
         .await?;
-        let mut n = gone.len() as u32;
-        let mut freed = ROW_BYTES * i64::from(n);
+        left -= gone.len() as i64;
+        let mut freed = ROW_BYTES * gone.len() as i64;
         let (mut held, mut waiting) = (Vec::new(), Vec::new());
         for (event, sub, state) in gone {
             let state = DeliveryState::parse(&state)?;
@@ -1222,7 +1254,20 @@ impl EventStore for PgEventStore {
         .bind(waiting)
         .execute(&mut *tx)
         .await?;
-        if n < limit {
+        left -= sqlx::query(
+            "delete from app_event_subscriptions s where s.tenant_id = $1 and s.id in ( \
+                 select x.id from unnest($2::uuid[]) as x (id) \
+                 where not exists (select 1 from app_event_deliveries d \
+                     where d.tenant_id = $1 and d.subscription_id = x.id) limit $3)",
+        )
+        .bind(tenant)
+        .bind(&subs)
+        .bind(left)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+        // Without a subscription to the app, none of its events has a delivery.
+        if subs.is_empty() {
             let events: Vec<i32> = sqlx::query_scalar(
                 "delete from app_events where tenant_id = $1 and id in ( \
                      select id from app_events where tenant_id = $1 and source_app_id = $2 \
@@ -1230,28 +1275,28 @@ impl EventStore for PgEventStore {
             )
             .bind(tenant)
             .bind(app)
-            .bind(i64::from(limit - n))
+            .bind(left)
             .fetch_all(&mut *tx)
             .await?;
-            n += events.len() as u32;
+            left -= events.len() as i64;
             freed += events
                 .iter()
                 .map(|b| ROW_BYTES + i64::from(*b))
                 .sum::<i64>();
-        }
-        if n < limit {
-            for sql in [
-                "delete from app_event_subscriptions where tenant_id = $1 \
-                 and (app_node_id = $2 or target_app_id = $2 or target_node_id = $2)",
-                "delete from app_event_rates where tenant_id = $1 and app_node_id = $2",
-            ] {
-                let done = sqlx::query(sql).bind(tenant).bind(app).execute(&mut *tx);
-                n += done.await?.rows_affected() as u32;
+            if left > 0 {
+                left -= sqlx::query(
+                    "delete from app_event_rates where tenant_id = $1 and app_node_id = $2",
+                )
+                .bind(tenant)
+                .bind(app)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as i64;
             }
         }
         free_bytes(&mut tx, tenant, freed).await?;
         tx.commit().await?;
-        Ok(n)
+        Ok(u32::try_from(i64::from(limit) - left).unwrap_or(0))
     }
 
     async fn erase_person(&self, tenant: TenantId, user: UserId, limit: u32) -> Result<u32> {
@@ -1281,16 +1326,34 @@ impl EventStore for PgEventStore {
     async fn erase_pending(&self, budget: u32) -> Result<bool> {
         let mut budget = budget;
         let mut pending = false;
-        for job in self.erasure_jobs().await? {
-            match self.erase_job(&job, &mut budget).await {
-                Ok(finished) => pending |= !finished,
-                Err(e) => {
-                    pending = true;
-                    let error = crate::providers::store::error_text(&e);
-                    tracing::warn!(tenant = %job.0, error = %error, "a person is not erased from all app events yet; it will retry");
+        let (mut after, mut last) = (None, None);
+        while budget > 0 {
+            let jobs = self.erasure_jobs(after).await?;
+            // The jobs that were there at the start: one that failed goes to the end of the queue,
+            // so that it never holds up the others, and waits for the next pass.
+            if last.is_none() {
+                last = self.last_erasure_job().await?;
+            }
+            after = jobs.last().map(|j| j.4);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.iter().filter(|j| Some(j.4) <= last) {
+                match self.erase_job(job, &mut budget).await {
+                    Ok(finished) => pending |= !finished,
+                    Err(e) => {
+                        pending = true;
+                        let error = crate::providers::store::error_text(&e);
+                        tracing::warn!(tenant = %job.0, error = %error, "a person is not erased from all app events yet; it will retry");
+                        self.requeue(job).await?;
+                    }
                 }
             }
+            if after > last {
+                break;
+            }
         }
+        pending |= budget == 0;
         let mut tx = self.system().await?;
         sqlx::query(
             "delete from app_event_erased_people where (tenant_id, user_id) in ( \
