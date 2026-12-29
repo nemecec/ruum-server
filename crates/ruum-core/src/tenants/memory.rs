@@ -619,8 +619,8 @@ impl TenantStore for MemoryTenantStore {
         let (ended_agents, invitations, waiting_invitations): (Vec<AgentId>, usize, usize) = {
             let mut st = self.area.lock();
             let now = crate::now();
-            // Never before the newest open invitation in the tenant, as in Postgres (cards
-            // PEOPLE, SMALL-49 / T-594).
+            // The time of the removal is never before the newest open invitation, as in Postgres
+            // (backlog T-594).
             let newest_open = st
                 .invitations
                 .values()
@@ -645,12 +645,7 @@ impl TenantStore for MemoryTenantStore {
                 st.principal_names.insert((ctx.tenant, user.0), name);
             }
             st.memberships.remove(&(ctx.tenant, user));
-            let left = st
-                .left_at
-                .get(&(ctx.tenant, user))
-                .copied()
-                .max(newest_open)
-                .map_or(now, |t| now.max(t));
+            let left = newest_open.map_or(now, |open| now.max(open));
             st.left_at.insert((ctx.tenant, user), left);
             let mut ended = Vec::new();
             for a in st.agents.values_mut() {
@@ -722,7 +717,7 @@ impl TenantStore for MemoryTenantStore {
         let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
             // Later than each role change and each removal that is already stored, and the end
-            // counts from now, as in Postgres (cards INV-ROLE, SMALL-49 / T-594).
+            // counts from now, as in Postgres (card INV-ROLE, backlog T-594).
             let lowered = st
                 .memberships
                 .iter()

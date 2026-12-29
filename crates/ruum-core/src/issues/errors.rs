@@ -257,8 +257,15 @@ impl IssueService {
             .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE, wrote)
             .await?;
         if row.status == IssueStatus::Closed {
-            self.edit_group(s, &app_context(id), row.node_id, None, Some(received), wrote)
-                .await?;
+            self.edit_group(
+                s,
+                &app_context(id),
+                row.node_id,
+                None,
+                Some(received),
+                wrote,
+            )
+            .await?;
         }
         Ok(Target {
             node: row.node_id,

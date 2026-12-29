@@ -2117,10 +2117,9 @@ async fn memory_a_role_lowering_covers_an_invitation_dated_later() {
     assert_eq!(raised.role, MemberRole::Admin);
 }
 
-/// Backlog T-594: when an older open invitation was dated ahead of the clock before a removal,
-/// the removal covers that invitation, and a new invitation sent right after the removal is dated
-/// after it (while still expiring in `INVITATION_DAYS` from now) so the removed person can accept
-/// it at once. Another tenant's invitations keep the wall clock.
+/// Backlog T-594: a removal covers every open invitation, also one with a later date, and an
+/// invitation that is sent after it is a new one: it works at once and ends after the usual days.
+/// Another tenant's invitations keep the time of the clock.
 async fn removal_with_clock_ahead_invitation_allows_new_invitation<F, Fut>(
     a: &Area,
     set_created_at: F,
@@ -4630,12 +4629,12 @@ mod email_grants {
         assert_eq!(code(accepted), ErrorCode::NotFound);
     }
 
-    /// Backlog T-592: migration 0099 moves older removals past open invitations made before them
-    /// according to the audit, whatever the invitation's own clock says and however long ago the
-    /// removal was, while leaving newer invitations working and remaining idempotent on re-run.
+    /// Backlog T-592: the migration covers each open invitation that the audit has before a removal
+    /// of an older release, whatever its own date says and however long ago the removal was. A
+    /// newer invitation still works, and a second run changes nothing.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn postgres_the_migration_follows_the_audit_for_older_removals(pool: sqlx::PgPool) {
-        const MIGRATION: &str = include_str!("../../../../migrations/0099_removal_audit_times.sql");
+    async fn postgres_the_migration_follows_the_audit_for_removals(pool: sqlx::PgPool) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0100_removal_audit_times.sql");
         /// When the removal was, and for each invitation when the audit entry says it was made,
         /// its own date, and whether the removed user may accept it.
         type Case = (&'static str, &'static [(&'static str, &'static str, bool)]);
@@ -4706,38 +4705,11 @@ mod email_grants {
             }
             tx.commit().await.unwrap();
 
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
-
-            let mut tx = system(&pool).await;
-            let first: time::OffsetDateTime = sqlx::query_scalar(
-                "select updated_at from principal_names \
-                 where tenant_id = $1 and principal_id = $2",
-            )
-            .bind(tid)
-            .bind(who)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-            drop(tx);
-
-            // Running the migration a second time changes nothing.
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
-            let mut tx = system(&pool).await;
-            let second: time::OffsetDateTime = sqlx::query_scalar(
-                "select updated_at from principal_names \
-                 where tenant_id = $1 and principal_id = $2",
-            )
-            .bind(tid)
-            .bind(who)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-            drop(tx);
-            assert_eq!(second, first, "migration must be idempotent");
+            run_migration(&pool, MIGRATION).await;
+            let first = invitations_until(&pool, tid, who).await;
+            assert!(first.is_some());
+            run_migration(&pool, MIGRATION).await;
+            assert_eq!(invitations_until(&pool, tid, who).await, first);
 
             let me = Actor::user(who);
             for ((_, token), (_, _, works)) in sent.iter().zip(invitations) {
@@ -4753,6 +4725,137 @@ mod email_grants {
                 }
             }
         }
+    }
+
+    async fn run_migration(pool: &sqlx::PgPool, sql: &'static str) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn invitations_until(
+        pool: &sqlx::PgPool,
+        tenant: TenantId,
+        user: UserId,
+    ) -> Option<time::OffsetDateTime> {
+        let mut tx = system(pool).await;
+        sqlx::query_scalar(
+            "select invitations_until from principal_names \
+             where tenant_id = $1 and principal_id = $2",
+        )
+        .bind(tenant)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    }
+
+    /// Backlog T-592: the time that the migration finds counts for invitations only. A grant on a
+    /// node and an app role that an admin gave to the address after the removal still bind, and a
+    /// new invitation works at once (T-594).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_migration_of_removals_keeps_newer_rights(pool: sqlx::PgPool) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0100_removal_audit_times.sql");
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
+        let (who, address) = (t.member.id, t.member.email.clone());
+        let (inv, older) = a
+            .tenants
+            .invite(&oc, "second@example.test".into(), MemberRole::Admin, None)
+            .await
+            .unwrap();
+        a.tenants.remove_member(&oc, who).await.unwrap();
+        let grant = email_grant(&pool, &t, &address, "view").await;
+        let app = crate::apps::roles::conformance::tests::pg_app(&pool, tid, t.owner.id).await;
+        let role = email_role(&pool, &t, app, &address).await;
+        // As an older release left it: the clock of its server was a day ahead.
+        let later: time::OffsetDateTime = {
+            let mut tx = system(&pool).await;
+            let later = sqlx::query_scalar(
+                "update invitations set created_at = now() + interval '1 day' where id = $1 \
+                 returning created_at",
+            )
+            .bind(inv.id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            later
+        };
+        run_migration(&pool, MIGRATION).await;
+        assert_eq!(invitations_until(&pool, tid, who).await, Some(later));
+
+        let (session, _) = a.identity.create_session(who, None).await.unwrap();
+        let bound = a.identity.bind_email_grants(who, session.id, true).await;
+        assert_eq!(bound.unwrap(), 2);
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("user"));
+        assert_eq!(
+            role_grantee_kind(&pool, role).await.as_deref(),
+            Some("user")
+        );
+
+        let me = Actor::user(who);
+        let refused = a.tenants.accept_invitation(&me, &older).await;
+        assert_eq!(code(refused), ErrorCode::NotFound);
+        let sent = a
+            .tenants
+            .invite(&oc, address, MemberRole::Admin, None)
+            .await;
+        let (sent, new) = sent.unwrap();
+        assert!(sent.created_at > later);
+        ends_after_the_usual_days(&sent);
+        let joined = a.tenants.accept_invitation(&me, &new).await.unwrap();
+        assert_eq!(joined.role, MemberRole::Admin);
+    }
+
+    /// Backlog T-592, as `postgres_the_migration_of_the_role_changes_is_quick`: 40 000 open
+    /// invitations of one person and 40 000 removals take a few seconds.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_migration_of_the_removals_is_quick(pool: sqlx::PgPool) {
+        const MIGRATION: &str = include_str!("../../../../migrations/0100_removal_audit_times.sql");
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let mut tx = system(&pool).await;
+        for q in [
+            "insert into invitations (id, tenant_id, email, role, created_kind, created_by, \
+             expires_at) select gen_random_uuid(), $1, 'n' || n || '@example.test', 'admin', \
+             'user', $2, now() + interval '1 day' from generate_series(1, 40000) n",
+            "insert into audit (id, tenant_id, action, actor_kind, actor, target_type, target_id, \
+             at) select gen_random_uuid(), $1, 'invitation.created', 'user', $2, 'invitation', \
+             id::text, now() - interval '2 hours' from invitations where tenant_id = $1 \
+             and created_by = $2 and accepted_at is null",
+            "insert into principal_names (tenant_id, principal_id, principal_kind, display_name, \
+             updated_at) select $1, gen_random_uuid(), 'user', 'n' || n, \
+             now() - interval '1 hour' from generate_series(1, 40000) n where $2 is not null",
+            "insert into audit (id, tenant_id, action, actor_kind, actor, target_type, target_id, \
+             at) select gen_random_uuid(), $1, 'member.removed', 'user', $2, 'member', \
+             principal_id::text, now() - interval '1 hour' from principal_names \
+             where tenant_id = $1",
+        ] {
+            sqlx::query(q)
+                .bind(t.tenant.id)
+                .bind(t.owner.id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local statement_timeout = '20s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+        let dated: i64 = sqlx::query_scalar(
+            "select count(*) from principal_names \
+             where tenant_id = $1 and invitations_until is not null",
+        )
+        .bind(t.tenant.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(dated >= 40_000, "{dated}");
     }
 
     /// Kimi's PEOPLE-R5-1 and R5-2: the address changes at the provider while a bind or a removal
