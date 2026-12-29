@@ -681,7 +681,7 @@ has "$(cat "$TMP/lim.err")" "MiB of disk are free" "... and run.sh says why"
 sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return int(open(os.path.expanduser("~/free")).read())#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#' "$TMP/box/supervise.py"
 [[ "$(diff "$HERE/supervise.py" "$TMP/box/supervise.py" | grep -c '^>')" == 2 ]] || bad "control: the free disk is not faked"
 echo $((100 * mb)) >"$BOXHOME/free"
-touch -d @0 "$BOXHOME/w/.buildbox/stopped"
+rm -rf "$BOXHOME/w/.buildbox" # as on a server that never had it
 BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
 for n in 0 3 9; do
   (rc=0; box "${K}g$n" "$TMP/tree" -- bash -c "$put" put $((n * mb)) grown 8 >/dev/null 2>"$TMP/lim.err$n" || rc=$?; echo "$rc" >"$TMP/rc$n") &
@@ -697,12 +697,26 @@ cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
 # The disk is full to the last byte when the command ends: the status still comes.
-sed 's#^    child = subprocess.Popen($#    def write(*_): raise OSError(28, "No space left on device")\n&#' "$HERE/supervise.py" >"$TMP/box/supervise.py"
-sed -i 's#^def main(run,#def nospace(*_):\n    raise OSError(28, "No space left on device")\n\n\n&#; s#^    def write(\*_).*#    globals()["write"] = nospace#' "$TMP/box/supervise.py"
-grep -q 'globals()\["write"\] = nospace' "$TMP/box/supervise.py" || bad "control: writes do not fail"
+cat >"$TMP/nospace" <<'PY'
+def full(path, mode="r"):
+    if "w" in mode:
+        raise OSError(28, "No space left on device", path)
+    return __builtins__.open(path, mode)
+
+
+PY
+python3 - "$HERE/supervise.py" "$TMP/nospace" "$TMP/box/supervise.py" <<'PY' || bad "control: writes do not fail"
+import sys
+s, full = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+spawn = "    child = subprocess.Popen(\n"
+assert s.count("def main(run,") == 1 and s.count(spawn) == 1
+s = s.replace("def main(run,", full + "def main(run,").replace(spawn, '    globals()["open"] = full\n' + spawn)
+open(sys.argv[3], "w").write(s)
+PY
 BOXENV=(BUILDBOX_MAX_OUTPUT_MB=1 BUILDBOX_LIMIT_KILL_GRACE=1)
 limited yes
 is "$rc" 125 "a run that filled the disk still gets its status"
+[[ ! -e "$BOXHOME/w/.$K.pid" && -z "$(find "$BOXHOME/w/.buildbox" -name "*.[0-9]*")" ]] && ok "... and leaves nothing behind" || bad "a full disk leaves the PID file or notes"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 # A run of an older run.sh writes, and nobody knows how much: then the floor stops nothing.
 sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return 1#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#; s#guard.free() < guard.min_free#False#' "$TMP/box/supervise.py"
@@ -768,6 +782,7 @@ if [[ "$*" == *"--no-run"* ]]; then
       always_137)
         exit 137 ;;
       compile_error_with_literal)
+        echo "error: process didn't exit successfully: (signal: 9, SIGKILL: kill)" >&2
         echo "error: fatal error: Cannot allocate memory" >&2 # compile_error!("fatal error: ...")
         echo "error[E0425]: cannot find value \`missing\` in this scope" >&2
         echo "  --> src/lib.rs:1:1" >&2

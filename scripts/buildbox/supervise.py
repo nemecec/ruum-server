@@ -59,7 +59,11 @@ class Shared:
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.growth = f"{self.dir}/growth.{os.getpid()}"
         self.stopped = f"{self.dir}/stopped"  # its time: when a run was stopped last
-        os.close(os.open(self.stopped, os.O_CREAT, 0o600))
+        try:
+            os.close(os.open(self.stopped, os.O_CREAT | os.O_EXCL, 0o600))
+            os.utime(self.stopped, (0, 0))
+        except FileExistsError:
+            pass
         self.start = f"{self.dir}/start.{os.getpid()}"  # its time: when the command started
         write(self.start, "")
         os.utime(self.start, (0, 0))
