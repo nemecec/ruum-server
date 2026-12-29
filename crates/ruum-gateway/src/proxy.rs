@@ -48,6 +48,12 @@
 //!   are gone. An answer has no total time limit, so apps may stream for hours; the shares bound
 //!   how many such answers are open. An upgrade that the app answers with an ordinary answer
 //!   keeps its WebSocket slot the same way.
+//! - **Recheck of long answers** (card LR-3, finding F-2). An app answer that stays open past
+//!   [`ProxyConfig::answer_recheck_after`] gets the same access recheck as a WebSocket every
+//!   [`ProxyConfig::ws_recheck`], through the caches that the invalidation feed drops. Short
+//!   answers end before that and cost no recheck. A publish or rollback lets an open HTTP answer
+//!   drain until the old instance stops, checking the visitor's right against the new deployment;
+//!   a lost right or a core failure cuts the body (fail closed).
 //!
 //! # WebSockets
 //!
@@ -67,18 +73,23 @@
 //!   the `503` page before the app is asked.
 //! - **A removed right ends an open WebSocket.** While a WebSocket is open, the gateway checks the
 //!   host and the access again every [`ProxyConfig::ws_recheck`] (1 s; the answers come through
-//!   `CoreCache`, which keeps them at most 3 s). The recheck must find **the same visitor** as
-//!   the handshake (review-g1b 1): the same person with the same app roles (what the handshake's
-//!   `Ruum-User` token said), the same agent for the same person, or anonymous again. So on a
-//!   public app a sign-out (the visitor would now pass as anonymous) or a removed role (the
-//!   person would pass with other roles) closes it too. When the right or role is gone, the user
-//!   signed out of Ruum, the public approval was withdrawn, the host serves another deployment,
-//!   or the core cannot answer (fail closed), the gateway writes a close frame (`1008`) to the
-//!   visitor and drops both connections: within 5 s of the change. The close frame is written
-//!   only between two frames of the app ([`FrameTracker`]); in the middle of a frame the
-//!   connections are dropped without it. Each direction is copied by its own task, so a side
-//!   that stops reading cannot hold back the recheck or the idle close; a visitor that does not
-//!   take the close frame within [`CLOSE_GRACE`] is dropped without it.
+//!   `CoreCache`, which keeps them at most 3 s and drops changed entries on the invalidation feed).
+//!   The recheck must find **the same visitor** as the handshake (review-g1b 1): the same person
+//!   with the same app roles (what the handshake's `Ruum-User` token said), the same agent for the
+//!   same person, or anonymous again. So on a public app a sign-out (the visitor would now pass as
+//!   anonymous) or a removed role (the person would pass with other roles) closes it too. When the
+//!   right or role is gone, the user signed out of Ruum, the public approval was withdrawn, or the
+//!   core cannot answer (fail closed), the gateway writes a close frame (`1008`) to the visitor at
+//!   once and drops both connections: within 5 s of the change. When a publish or rollback
+//!   replaces the deployment while the visitor still has the same access, the gateway closes with
+//!   `1012` (service restart), spread over [`ProxyConfig::ws_restart_spread`] so clients do not
+//!   reconnect all at once while still closing within 5 s (card LR-3). When the app's side ends
+//!   without a close frame of its own (sleep, crash or daily replacement), the gateway writes
+//!   `1001` (going away). Every gateway close frame is written only between two frames of the app
+//!   and never after the app already sent its own close frame ([`FrameTracker`]); in the middle of
+//!   a frame the connections are dropped without one. Each direction is copied by its own task, so
+//!   a side that stops reading cannot hold back the recheck or the idle close; a visitor that does
+//!   not take the close frame within [`CLOSE_GRACE`] is dropped without it.
 //! - **Idle.** A WebSocket without a byte either way for [`ProxyConfig::ws_idle`]
 //!   (`RUUM_GATEWAY_WS_IDLE`) closes the same way (`1001`).
 //!
@@ -105,6 +116,7 @@ use hyper_util::client::legacy;
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -452,9 +464,17 @@ pub struct ProxyConfig {
     /// A WebSocket without traffic closes after this long (`RUUM_GATEWAY_WS_IDLE`, default
     /// 10 min).
     pub ws_idle: Duration,
-    /// How often an open WebSocket's access is checked again (at most 1 s, so a removed right
-    /// ends it within 5 s together with the 3 s cache).
+    /// How often an open WebSocket's or long answer's access is checked again (at most 1 s, so a
+    /// removed right ends it within 5 s together with the 3 s cache).
     pub ws_recheck: Duration,
+    /// How long an HTTP answer may stay open before the gateway starts rechecking its access
+    /// (card LR-3). Short answers end before this and cost no recheck; default 4 s (`CHECK_TTL` +
+    /// `ws_recheck`, so a right removed right after the request starts still ends the answer
+    /// within 5 s even without the invalidation feed).
+    pub answer_recheck_after: Duration,
+    /// How widely WebSocket `1012` closes are spread after a publish or rollback (card LR-3), so
+    /// clients do not reconnect all at once while every socket still closes within 5 s.
+    pub ws_restart_spread: Duration,
     pub max_body: u64,
 }
 
@@ -469,6 +489,8 @@ impl Default for ProxyConfig {
             read_idle: Duration::from_secs(300),
             ws_idle: Duration::from_secs(600),
             ws_recheck: Duration::from_secs(1),
+            answer_recheck_after: Duration::from_secs(4),
+            ws_restart_spread: Duration::from_secs(3),
             max_body: MAX_FORWARD_BODY,
         }
     }
@@ -738,6 +760,73 @@ fn event_lines(headers: &HeaderMap) -> Option<EventLines> {
     (plain && is(header::CONTENT_TYPE, "text/event-stream")).then(EventLines::default)
 }
 
+/// State of [`rechecked`], an open HTTP answer whose access is rechecked once it outlives
+/// [`ProxyConfig::answer_recheck_after`] (card LR-3).
+struct RecheckedAnswer {
+    data: axum::body::BodyDataStream,
+    gw: Arc<Gateway>,
+    site: Site,
+    headers: HeaderMap,
+    visitor: Visitor,
+    every: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+/// `body`, rechecking the visitor's access once it stays open past
+/// [`ProxyConfig::answer_recheck_after`] and then every [`ProxyConfig::ws_recheck`] (card LR-3,
+/// F-2). Short answers end before that and cost no recheck. A publish or rollback
+/// ([`crate::Access::Replaced`]) lets the answer drain until the old instance stops, while still
+/// checking the visitor's right against the new deployment; a lost right or a core failure cuts
+/// the body (fail closed).
+fn rechecked(
+    body: Body,
+    gw: Arc<Gateway>,
+    site: Site,
+    headers: HeaderMap,
+    visitor: Visitor,
+    started: tokio::time::Instant,
+) -> Body {
+    let every = gw.proxy.ws_recheck;
+    let after = gw.proxy.answer_recheck_after;
+    let state = RecheckedAnswer {
+        data: body.into_data_stream(),
+        gw,
+        site,
+        headers,
+        visitor,
+        every,
+        sleep: Box::pin(tokio::time::sleep_until(started + after)),
+    };
+    let stream = futures::stream::try_unfold(state, |mut state| async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = state.sleep.as_mut() => {
+                    match crate::still_allowed(&state.gw, &state.site, &state.headers, &state.visitor).await {
+                        crate::Access::Allowed | crate::Access::Replaced => {
+                            state.sleep.as_mut().reset(tokio::time::Instant::now() + state.every);
+                        }
+                        crate::Access::Denied | crate::Access::Unavailable => {
+                            tracing::info!(
+                                target: "ruum::gateway",
+                                "an open answer lost its access"
+                            );
+                            return Err(std::io::Error::other("the access ended"));
+                        }
+                    }
+                }
+                next = state.data.next() => {
+                    return match next {
+                        None => Ok(None),
+                        Some(chunk) => Ok(Some((chunk.map_err(std::io::Error::other)?, state))),
+                    };
+                }
+            }
+        }
+    });
+    Body::from_stream(stream)
+}
+
 /// Sends a request that passed the check to `upstream` (`http://<host>:<port>`), cleaned both
 /// ways (see the module docs). A WebSocket upgrade that the app accepts is joined here.
 pub async fn send(
@@ -748,6 +837,7 @@ pub async fn send(
     upstream: &str,
 ) -> Sent {
     let cfg = &gw.proxy;
+    let started = tokio::time::Instant::now();
     if out.upgrade.is_some() && !websocket_origin_ok(&out.headers, &site.name, from.visitor) {
         tracing::warn!(
             target: "ruum::security",
@@ -977,6 +1067,14 @@ pub async fn send(
     let lines = event_lines(up.headers());
     let answer = bounded(Body::new(up.into_body()), cfg.read_idle);
     let answer = metered(answer, meter, lines);
+    let answer = rechecked(
+        answer,
+        gw.clone(),
+        site.clone(),
+        out.headers,
+        from.visitor.clone(),
+        started,
+    );
     let mut r = Response::new(holding(answer, slot));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
@@ -985,24 +1083,35 @@ pub async fn send(
 
 /// The close frame `1008` (policy violation): the access ended.
 pub const CLOSE_POLICY: [u8; 4] = [0x88, 0x02, 0x03, 0xF0];
-/// The close frame `1001` (going away): idle.
+/// The close frame `1001` (going away): idle, or the app's side ended without a close frame of its
+/// own (sleep, crash or daily replacement; card LR-3).
 pub const CLOSE_IDLE: [u8; 4] = [0x88, 0x02, 0x03, 0xE9];
+/// The close frame `1012` (service restart): the host now serves another deployment after a
+/// publish or rollback (card LR-3).
+pub const CLOSE_RESTART: [u8; 4] = [0x88, 0x02, 0x03, 0xF4];
 
 /// Follows the frame borders of a WebSocket byte stream (RFC 6455 5.2), so the gateway writes
-/// its own close frame only between two frames of the app, and tells data frames from control
-/// frames (card LR-2).
+/// its own close frame only between two frames of the app and never after a close frame that the
+/// app already sent (card LR-3), and tells data frames from control frames (card LR-2).
 #[derive(Debug, Default)]
 pub struct FrameTracker {
     head: Vec<u8>,
     remaining: u64,
     /// The payload that `remaining` counts is of a data frame.
     data: bool,
+    /// Whether a close frame (opcode 8) was seen on this stream.
+    saw_close: bool,
 }
 
 impl FrameTracker {
     /// Whether the stream is between two frames.
     pub fn at_border(&self) -> bool {
         self.head.is_empty() && self.remaining == 0
+    }
+
+    /// Whether the stream already carried a close frame (opcode 8).
+    pub fn saw_close(&self) -> bool {
+        self.saw_close
     }
 
     /// The length of a frame head and of its payload, once the head says both.
@@ -1048,6 +1157,7 @@ impl FrameTracker {
                 && self.head.len() == head
             {
                 self.data = matches!(self.head[0] & 0x0f, 0..=2);
+                self.saw_close |= self.head[0] & 0x0f == 8;
                 moved |= self.data;
                 self.head.clear();
                 self.remaining = payload;
@@ -1100,17 +1210,19 @@ async fn splice(
         }
     };
     let (close_tx, mut close_rx) = tokio::sync::watch::channel::<Option<[u8; 4]>>(None);
+    // Returns `true` when the visitor's side ended, `false` when writing to the app failed (so
+    // `down` may still be forwarding the app's own close frame or writing `1001`).
     let mut up = tokio::spawn({
         let (touch, meter) = (touch.clone(), meter.clone());
         async move {
             let mut frames = FrameTracker::default();
             let mut buf = vec![0u8; 16 * 1024];
-            loop {
+            let visitor_ended = loop {
                 match vr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => break true,
                     Ok(n) => {
                         if aw.write_all(&buf[..n]).await.is_err() || aw.flush().await.is_err() {
-                            break;
+                            break false;
                         }
                         touch();
                         if frames.feed(&buf[..n])
@@ -1120,8 +1232,9 @@ async fn splice(
                         }
                     }
                 }
-            }
+            };
             let _ = aw.shutdown().await;
+            visitor_ended
         }
     });
     let mut down = tokio::spawn(async move {
@@ -1134,7 +1247,9 @@ async fn splice(
                     break if changed.is_ok() { *close_rx.borrow() } else { None };
                 }
                 r = ar.read(&mut buf) => match r {
-                    Ok(0) | Err(_) => break None,
+                    // The app's side ended (sleep, crash or replacement): send `1001` when between
+                    // two frames and the app has not sent its own close frame (card LR-3).
+                    Ok(0) | Err(_) => break Some(CLOSE_IDLE),
                     Ok(n) => {
                         let data = frames.feed(&buf[..n]);
                         if vw.write_all(&buf[..n]).await.is_err() || vw.flush().await.is_err() {
@@ -1148,31 +1263,74 @@ async fn splice(
                 },
             }
         };
-        // The close frame only between two frames of the app (see the module docs).
+        // The close frame only between two frames of the app, and never a second one after the
+        // app's own close frame (card LR-3).
         if let Some(frame) = close
             && frames.at_border()
+            && !frames.saw_close()
         {
-            let _ = vw.write_all(&frame).await;
-            let _ = vw.flush().await;
+            let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                let _ = vw.write_all(&frame).await;
+                let _ = vw.flush().await;
+            })
+            .await;
         }
         let _ = vw.shutdown().await;
     });
     let mut tick = tokio::time::interval(cfg.ws_recheck);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let close = loop {
+    // After a publish or rollback, close with `1012` at a random point in `ws_restart_spread` so
+    // clients do not reconnect all at once. Rechecks still run meanwhile, so a lost right closes
+    // at once with `1008`.
+    let mut restart_at: Option<tokio::time::Instant> = None;
+    let (close, wait_down) = loop {
+        let wait_restart = async {
+            match restart_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = &mut up => break None,
-            _ = &mut down => break None,
+            r = &mut up => {
+                let visitor_ended = r.unwrap_or(true);
+                break (None, !visitor_ended);
+            }
+            _ = &mut down => break (None, false),
+            () = wait_restart => {
+                tracing::info!(
+                    target: "ruum::gateway",
+                    "an open WebSocket closed after a new release"
+                );
+                break (Some(CLOSE_RESTART), false);
+            }
             _ = tick.tick() => {
                 let idle_ms = u64::try_from(started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)
                     .saturating_sub(last.load(Ordering::Relaxed));
                 if Duration::from_millis(idle_ms) >= cfg.ws_idle {
-                    break Some(CLOSE_IDLE);
+                    break (Some(CLOSE_IDLE), false);
                 }
-                if !crate::still_allowed(&gw, &site, &headers, &visitor).await {
-                    tracing::info!(target: "ruum::gateway", "an open WebSocket lost its access");
-                    break Some(CLOSE_POLICY);
+                match crate::still_allowed(&gw, &site, &headers, &visitor).await {
+                    crate::Access::Allowed => {
+                        restart_at = None;
+                    }
+                    crate::Access::Replaced => {
+                        if restart_at.is_none() {
+                            let delay = cfg.ws_restart_spread.mul_f64(rand::random());
+                            if delay.is_zero() {
+                                tracing::info!(
+                                    target: "ruum::gateway",
+                                    "an open WebSocket closed after a new release"
+                                );
+                                break (Some(CLOSE_RESTART), false);
+                            }
+                            restart_at = Some(tokio::time::Instant::now() + delay);
+                        }
+                    }
+                    crate::Access::Denied | crate::Access::Unavailable => {
+                        tracing::info!(target: "ruum::gateway", "an open WebSocket lost its access");
+                        break (Some(CLOSE_POLICY), false);
+                    }
                 }
             }
         }
@@ -1183,6 +1341,8 @@ async fn splice(
         if tokio::time::timeout(CLOSE_GRACE, &mut down).await.is_err() {
             tracing::info!(target: "ruum::gateway", "a WebSocket visitor did not take the close");
         }
+    } else if wait_down && !down.is_finished() {
+        let _ = tokio::time::timeout(CLOSE_GRACE, &mut down).await;
     }
     // An aborted copy drops its halves, and so both connections (a finished one did already).
     down.abort();
@@ -1318,6 +1478,240 @@ mod tests {
         }
         assert!(t.feed(&[control.as_slice(), &[0x81, 0x00]].concat()));
         assert!(t.at_border());
+    }
+
+    #[test]
+    fn close_frames_are_tracked_and_close_codes_match_rfc() {
+        for (frame, code) in [
+            (CLOSE_IDLE, 1001u16),
+            (CLOSE_POLICY, 1008u16),
+            (CLOSE_RESTART, 1012u16),
+        ] {
+            assert_eq!(frame[0], 0x88);
+            assert_eq!(frame[1], 0x02);
+            assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), code);
+        }
+
+        // Data and ping/pong frames never count as a close frame.
+        let mut t = FrameTracker::default();
+        assert!(t.at_border() && !t.saw_close());
+        t.feed(&[0x81, 0x02, b'h', b'i', 0x89, 0x00, 0x8a, 0x00]);
+        assert!(t.at_border() && !t.saw_close());
+
+        // An empty close frame sets saw_close and stays at a border.
+        t.feed(&[0x88, 0x00]);
+        assert!(t.at_border() && t.saw_close());
+
+        // A close frame with a code, fed byte by byte.
+        let mut t = FrameTracker::default();
+        for b in [0x88u8, 0x02, 0x03] {
+            t.feed(&[b]);
+            assert!(!t.at_border());
+        }
+        t.feed(&[0xE8]);
+        assert!(t.at_border() && t.saw_close());
+
+        // A truncated close frame is not at a border.
+        let mut t = FrameTracker::default();
+        t.feed(&[0x88, 0x02, 0x03]);
+        assert!(!t.at_border());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_answer_costs_no_recheck_and_long_answer_stops_on_denial() {
+        use crate::Config;
+        use crate::core_api::{CoreApi, CoreError, CoreResult};
+        use crate::host::{MemoryHostLookup, Resolved};
+        use crate::static_files::NoSiteFiles;
+        use crate::token::UserTokenSigner;
+        use ruum_core::identity::app_sign_in::AppEnv;
+        use ruum_core::identity::app_sign_in::wire::{
+            AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest,
+            PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo,
+            SessionRequest,
+        };
+        use ruum_core::{NodeId, TenantId};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        struct StubCore {
+            deployments: AtomicUsize,
+            sessions: AtomicUsize,
+            allowed: Mutex<bool>,
+            fail: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl CoreApi for StubCore {
+            async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+                self.deployments.fetch_add(1, Ordering::SeqCst);
+                if *self.fail.lock().unwrap() {
+                    return Err(CoreError("core down".into()));
+                }
+                Ok(Some(DeploymentInfo {
+                    environment: AppEnv::Live,
+                    access: "platform".into(),
+                    public_approved: false,
+                    public_role: None,
+                    serving: true,
+                    sandbox: true,
+                    telemetry_mode: "privacy".into(),
+                    report_widget_enabled: false,
+                    report_widget_position: "bottom_right".into(),
+                }))
+            }
+            async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+                Ok(None)
+            }
+            async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+                self.sessions.fetch_add(1, Ordering::SeqCst);
+                if *self.fail.lock().unwrap() {
+                    return Err(CoreError("core down".into()));
+                }
+                let ok = *self.allowed.lock().unwrap();
+                Ok(Some(SessionInfo {
+                    sub: "pairwise:p1".into(),
+                    allowed: ok,
+                    roles: if ok { vec!["member".into()] } else { vec![] },
+                    admitted: ok,
+                    session_id: None,
+                }))
+            }
+            async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
+                Ok(AgentAnswer::Foreign)
+            }
+            async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+                Ok(None)
+            }
+        }
+
+        let hosts = Arc::new(MemoryHostLookup::default());
+        let core = Arc::new(StubCore {
+            deployments: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
+            allowed: Mutex::new(true),
+            fail: Mutex::new(false),
+        });
+        let gw = Arc::new(Gateway::new(
+            Config {
+                apps_domain: "ruumapps.localhost".into(),
+                platform_url: "https://ruum.localhost".into(),
+                ui_origin: "https://ruum.localhost".into(),
+            },
+            hosts.clone(),
+            core.clone(),
+            UserTokenSigner::generate("https://ruum.localhost"),
+            Arc::new(NoSiteFiles),
+        ));
+        let (tenant_id, app_id, d1, d2) =
+            (TenantId::new(), NodeId::new(), Uuid::now_v7(), Uuid::now_v7());
+        let app_host =
+            crate::host::parse("garden.acme.ruumapps.localhost", "ruumapps.localhost").unwrap();
+        hosts.set(
+            app_host.clone(),
+            Resolved {
+                tenant_id,
+                app_id,
+                deployment_id: d1,
+            },
+        );
+        let site = crate::site_of(&gw, "garden.acme.ruumapps.localhost", &Method::GET)
+            .await
+            .unwrap();
+        gw.drop_all();
+        let before_d = core.deployments.load(Ordering::SeqCst);
+        let before_s = core.sessions.load(Ordering::SeqCst);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("__Host-ruum_app=s"));
+        let visitor = Visitor::User {
+            info: SessionInfo {
+                sub: "pairwise:p1".into(),
+                allowed: true,
+                roles: vec!["member".into()],
+                admitted: true,
+                session_id: None,
+            },
+            session: "s".into(),
+        };
+
+        // A short answer ends before `answer_recheck_after` and costs no recheck.
+        let started = tokio::time::Instant::now();
+        let short = rechecked(
+            Body::from("ok"),
+            gw.clone(),
+            site.clone(),
+            headers.clone(),
+            visitor.clone(),
+            started,
+        );
+        let bytes = axum::body::to_bytes(short, 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"ok");
+        assert_eq!(core.deployments.load(Ordering::SeqCst), before_d);
+        assert_eq!(core.sessions.load(Ordering::SeqCst), before_s);
+
+        // A long answer survives a publish (`Access::Replaced`) and stops on denial.
+        let drip = || {
+            Body::from_stream(futures::stream::unfold(0u32, |n| async move {
+                if n > 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(format!("c{n}"))),
+                    n + 1,
+                ))
+            }))
+        };
+        let started = tokio::time::Instant::now();
+        let mut stream = rechecked(
+            drip(),
+            gw.clone(),
+            site.clone(),
+            headers.clone(),
+            visitor.clone(),
+            started,
+        )
+        .into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), bytes::Bytes::from("c0"));
+        // Publish a new deployment: the long answer must keep flowing past `answer_recheck_after`.
+        hosts.set(
+            app_host,
+            Resolved {
+                tenant_id,
+                app_id,
+                deployment_id: d2,
+            },
+        );
+        gw.drop_all();
+        for i in 1..=6u32 {
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                bytes::Bytes::from(format!("c{i}"))
+            );
+        }
+        assert!(core.sessions.load(Ordering::SeqCst) > before_s);
+        // Revoke access: the stream ends on the next recheck.
+        *core.allowed.lock().unwrap() = false;
+        gw.drop_all();
+        assert!(stream.next().await.unwrap().is_err());
+
+        // Core failure during recheck fails closed (safe side for design-longrun open point 1).
+        *core.allowed.lock().unwrap() = true;
+        *core.fail.lock().unwrap() = true;
+        gw.drop_all();
+        let started = tokio::time::Instant::now();
+        let mut quiet = rechecked(
+            Body::from_stream(futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>()),
+            gw.clone(),
+            site,
+            headers,
+            visitor,
+            started,
+        )
+        .into_data_stream();
+        assert!(quiet.next().await.unwrap().is_err());
     }
 
     #[test]
