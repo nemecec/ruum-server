@@ -3784,7 +3784,9 @@ export interface paths {
          *     An approval is used once, within 15 minutes, only by the agent that asked, for exactly
          *     this deployment: its archive hash, its parsed manifest and the binding targets resolved
          *     at preview time. A publish that resolves anything differently fails (`409 conflict`,
-         *     hint `approval_stale`) and asks again. An approved publish also covers the database
+         *     hint `approval_stale`) and asks again. The approval does not show topics and event
+         *     subscriptions yet, so an agent's publish that adds or changes them is `409 conflict`, hint
+         *     `events_need_a_person`: a person publishes such a version. An approved publish also covers the database
          *     migration approvals of its migrations (the D-2 rules, including `write_live` for an
          *     agent): the person decides once.
          *
@@ -4320,6 +4322,165 @@ export interface paths {
          * @description Needs `manage`. The gateway refuses the key within a few seconds. Writes `app.api_key_revoked`.
          */
         delete: operations["revokeAppApiKey"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/event-subscriptions": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the event subscriptions of an app
+         * @description What the app subscribes to (`events.subscribes` of the live app.yaml, design 9.10), with the
+         *     state and the counts of each subscription. Never the content of an event. Needs `edit` on
+         *     the app that receives the events.
+         */
+        get: operations["listAppEventSubscriptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/event-subscriptions/{subscription_id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the event deliveries of a subscription
+         * @description The deliveries that wait, run, ended or failed for good (dead letters), with times, tries and
+         *     the reason. Never the content of an event. Needs `edit` on the app that receives the events.
+         */
+        get: operations["listAppEventDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/event-subscriptions/{subscription_id}/redeliver": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send dead letters again
+         * @description Puts dead letters of the subscription back to waiting, with the same event ID and new tries:
+         *     the ones in `delivery_ids`, or with `all` up to 1,000 (`more` says that there are others).
+         *     The app can do a real action again, such as an e-mail or an order, so only a person with
+         *     `manage` on the app that receives the events may call it. The rights of the app are checked again
+         *     before each delivery. `409 conflict` when the subscription has ended. Writes
+         *     `app.events_redelivered`.
+         */
+        post: operations["redeliverAppEvents"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/event-subscriptions/{subscription_id}/replay": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the events of a time range again
+         * @description Sends the events that the subscription got between `from` and `to` again, with the same event
+         *     ID and `replay: true`, after the events that wait: at most the last 7 days, 10,000 events, and
+         *     never an event from before `active_since`. With `dry_run` it only counts. More than 10,000
+         *     events are `422`: choose a shorter range. Users only; needs `manage` on the app that receives
+         *     the events. `409 conflict` when the subscription has ended. Writes `app.events_replayed`
+         *     (not for a dry run).
+         */
+        post: operations["replayAppEvents"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/event-subscriptions/{subscription_id}/discard": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete dead letters
+         * @description Deletes dead letters of the subscription: the ones in `delivery_ids`, or with `all` up to
+         *     1,000 (`more` says that there are others). There is no way back. Users only; needs `manage` on the app
+         *     that receives the events. Writes `app.events_discarded`.
+         */
+        post: operations["discardAppEvents"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6150,7 +6311,7 @@ export interface components {
          *     to members), and gives no `resync` marker for it.
          * @enum {string}
          */
-        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
+        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.events_redelivered" | "app.events_replayed" | "app.events_discarded" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
         /** @description One change. The envelope is `contracts/events/journal-entry.schema.json`; `data` follows `contracts/events/<type>.schema.json`. */
         JournalEntry: {
             tenant_id: components["schemas"]["Uuid"];
@@ -6895,6 +7056,27 @@ export interface components {
             egress_bytes: number;
             /** Format: int64 */
             telemetry_bytes: number;
+            /**
+             * @description Events between apps (design 9.10). A server that delivers no events yet leaves it out. The
+             *     sandboxes that events wake are in `instance_seconds` of the app that receives them.
+             */
+            events?: {
+                /**
+                 * Format: int64
+                 * @description Events that apps published and that had a subscriber.
+                 */
+                accepted: number;
+                /**
+                 * Format: int64
+                 * @description Tries to deliver an event, also the failed ones.
+                 */
+                deliveries: number;
+                /**
+                 * Format: int64
+                 * @description Events that are kept now, with a fixed size for each row.
+                 */
+                stored_bytes: number;
+            };
         };
         /**
          * @description `live`: the published deployment. `preview`: a deployment that only people with `edit` reach, on database branches (design 9.1, decision 30).
@@ -7532,6 +7714,100 @@ export interface components {
             items: components["schemas"]["AppApiKey"][];
             next_cursor: components["schemas"]["NextCursor"];
         };
+        /** @description One entry of `events.subscribes` of an app (design 9.10). Step 3, planned. */
+        AppEventSubscription: {
+            id: components["schemas"]["Uuid"];
+            binding: string;
+            /** @description The topic, or a pattern that ends in `.*`. */
+            topic: string;
+            /**
+             * @description `app`: the topics of a bound app. `node`: Ruum's own events of a bound file or folder.
+             * @enum {string}
+             */
+            source: "app" | "node";
+            /** @description The bound app, file or folder. */
+            target_node_id: components["schemas"]["Uuid"];
+            /** @description The API of the bound app; `null` for `node`. */
+            api: string | null;
+            /**
+             * @description `active`. `paused`: the last 5 failures, with no success between, were of 5 different events;
+             *     Ruum tries one event at a time, at most an hour apart, until one succeeds. `ended`: the live
+             *     version has no such entry or the binding ended; no new events come.
+             * @enum {string}
+             */
+            state: "active" | "paused" | "ended";
+            /** @description The subscription gets no event from before this time, also not with a replay. */
+            active_since: components["schemas"]["Timestamp"];
+            /** @description The time of the next try while `paused`. */
+            paused_until: components["schemas"]["Timestamp"] | null;
+            ended_at: components["schemas"]["Timestamp"] | null;
+            /** @description Deliveries that wait or run. */
+            waiting: number;
+            /** @description Dead letters. */
+            dead: number;
+            oldest_waiting_at: components["schemas"]["Timestamp"] | null;
+            created_at: components["schemas"]["Timestamp"];
+        };
+        AppEventSubscriptionPage: {
+            items: components["schemas"]["AppEventSubscription"][];
+            next_cursor: components["schemas"]["NextCursor"];
+        };
+        /**
+         * @description `waiting`: for its first or its next try. `delivering`: a try runs. `delivered`: the app
+         *     answered `2xx`. `dead`: a dead letter; it is not tried again until a person sends it again.
+         * @enum {string}
+         */
+        AppEventDeliveryState: "waiting" | "delivering" | "delivered" | "dead";
+        /** @description One event for one subscription, without its content. Step 3, planned. */
+        AppEventDelivery: {
+            id: components["schemas"]["Uuid"];
+            /** @description The `id` that the app gets. The same in each try and each replay. */
+            event_id: components["schemas"]["Uuid"];
+            topic: string;
+            state: components["schemas"]["AppEventDeliveryState"];
+            /**
+             * @description Why the last try failed or the delivery is a dead letter, for example `app_error` (a status
+             *     other than `2xx`), `no_answer`, `timeout`, `expired` (it waited 7 days), `backlog_full` or
+             *     `subscription_ended`. An open set.
+             */
+            reason: string | null;
+            /** @description The tries that counted. A wait for an app that cannot start does not count. */
+            attempts: number;
+            /** @description The HTTP status of the app's last answer. */
+            last_status: number | null;
+            replay: boolean;
+            event_at: components["schemas"]["Timestamp"];
+            last_try_at: components["schemas"]["Timestamp"] | null;
+            next_try_at: components["schemas"]["Timestamp"] | null;
+            finished_at: components["schemas"]["Timestamp"] | null;
+            /** @description When Ruum deletes the delivery, for one that is `delivered` or `dead`. */
+            removed_at: components["schemas"]["Timestamp"] | null;
+        };
+        AppEventDeliveryPage: {
+            items: components["schemas"]["AppEventDelivery"][];
+            next_cursor: components["schemas"]["NextCursor"];
+        };
+        /** @description Dead letters of one subscription. Send exactly one of `delivery_ids` and `all`. */
+        AppEventSelection: {
+            delivery_ids?: components["schemas"]["Uuid"][];
+            /** @enum {boolean} */
+            all?: true;
+        } & (unknown | unknown);
+        ReplayAppEventsRequest: {
+            from: components["schemas"]["Timestamp"];
+            to: components["schemas"]["Timestamp"];
+            /**
+             * @description Only count the events.
+             * @default false
+             */
+            dry_run: boolean;
+        };
+        AppEventActionResult: {
+            /** @description The events that the call changed, or with `dry_run` would send again. */
+            count: number;
+            /** @description Other dead letters are left (only with `all`). */
+            more: boolean;
+        };
         CreateAppApiKeyRequest: {
             name: string;
             api: string;
@@ -8118,6 +8394,7 @@ export interface components {
         DomainId: components["schemas"]["Uuid"];
         RoleGrantId: components["schemas"]["Uuid"];
         ApiKeyId: components["schemas"]["Uuid"];
+        EventSubscriptionId: components["schemas"]["Uuid"];
         TraceId: components["schemas"]["TraceIdValue"];
         /** @description The node ID of a template folder of the tenant, or `gallery:<slug>` for a template of the Ruum gallery. */
         TemplateId: string;
@@ -13584,6 +13861,210 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    listAppEventSubscriptions: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of subscriptions, active ones first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppEventSubscriptionPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listAppEventDeliveries: {
+        parameters: {
+            query?: {
+                state?: components["schemas"]["AppEventDeliveryState"];
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of deliveries, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppEventDeliveryPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    redeliverAppEvents: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppEventSelection"];
+            };
+        };
+        responses: {
+            /** @description The dead letters wait again. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppEventActionResult"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    replayAppEvents: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplayAppEventsRequest"];
+            };
+        };
+        responses: {
+            /** @description The events wait, or with `dry_run` their count. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppEventActionResult"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    discardAppEvents: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                subscription_id: components["parameters"]["EventSubscriptionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppEventSelection"];
+            };
+        };
+        responses: {
+            /** @description The dead letters are gone. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppEventActionResult"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
         };
     };
     searchAppLogs: {

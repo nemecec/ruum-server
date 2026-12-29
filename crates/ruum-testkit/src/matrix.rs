@@ -45,6 +45,10 @@ pub const USER_ONLY_OPERATIONS: &[&str] = &[
     "addAppDomain",
     "decideAppApproval",
     "createAppApiKey",
+    // Card EVT-A (R-6a1): sending an event again can repeat a real action.
+    "redeliverAppEvents",
+    "replayAppEvents",
+    "discardAppEvents",
     "confirmAppTelemetryFields",
     "computeAppPseudonym",
     "updateProjectPublication",
@@ -82,6 +86,12 @@ pub fn is_batch(method: &str, uri: &str) -> bool {
 /// operation removes its mark in the contract and its name here (a test keeps the two equal).
 pub const PLANNED_OPERATIONS: &[&str] = &[
     // Step 3 (web apps, issues, templates; docs/STEP3.md).
+    // Events between apps: card R-6d1 builds them.
+    "listAppEventSubscriptions",
+    "listAppEventDeliveries",
+    "redeliverAppEvents",
+    "replayAppEvents",
+    "discardAppEvents",
 ];
 
 /// The operations that a share-link bearer may call (the `Users only` section of

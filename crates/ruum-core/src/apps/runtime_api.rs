@@ -710,10 +710,17 @@ fn is_not_found(e: &Error) -> bool {
     matches!(e, Error::Api(a) if a.code == ErrorCode::NotFound)
 }
 
-/// Whether `topic` is declared by an `events` API of `manifest`. The manifest has no list of
-/// topics in step 3 (they are in the AsyncAPI file of the archive, which card R-6 reads); until
-/// then a topic is declared by the `events` API whose name is the topic or its first part
-/// (`orders` declares `orders` and `orders.created`).
+/// Whether `topic` can be a topic of the API `api`: its name, or its name and a dot at the start
+/// (`orders` and `orders.created` of `orders`). So two APIs never share a topic.
+pub(crate) fn topic_of_api(api: &str, topic: &str) -> bool {
+    topic
+        .strip_prefix(api)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Whether `topic` belongs to an `events` API of `manifest` ([`topic_of_api`]). Card R-6b3, which
+/// builds the publish, asks the list `topics` of the API here: a live version from before card
+/// EVT-A has no list, and until then a declared topic only gets `501`.
 pub fn topic_declared(manifest: &Value, topic: &str) -> bool {
     manifest
         .get("apis")
@@ -721,10 +728,7 @@ pub fn topic_declared(manifest: &Value, topic: &str) -> bool {
         .is_some_and(|apis| {
             apis.iter().any(|(name, api)| {
                 api.get("protocol").and_then(Value::as_str) == Some("events")
-                    && (topic == name
-                        || topic
-                            .strip_prefix(name.as_str())
-                            .is_some_and(|rest| rest.starts_with('.')))
+                    && topic_of_api(name, topic)
             })
         })
 }

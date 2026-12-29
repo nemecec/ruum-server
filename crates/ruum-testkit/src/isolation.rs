@@ -1116,6 +1116,8 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         | "listAppApprovals"
         | "getAppApproval"
         | "listAppApiKeys"
+        | "listAppEventSubscriptions"
+        | "listAppEventDeliveries"
         | "searchAppLogs"
         | "getAppMetrics"
         | "getAppTrace"
@@ -1278,6 +1280,10 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
                 .unchanged(o, std_req("getAppApproval", a)),
             );
             plain("addressed resource of tenant A", p)
+        }
+        // Planned (card R-6d1), which adds a subscription of tenant A under B's app.
+        "redeliverAppEvents" | "replayAppEvents" | "discardAppEvents" => {
+            addressed_case(NotFound, Some(("getApp", o)))
         }
         "createAppApiKey" => addressed_case(NotFound, Some(("listAppApiKeys", o))),
         "revokeAppApiKey" => {

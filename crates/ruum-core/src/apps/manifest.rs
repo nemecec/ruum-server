@@ -12,6 +12,9 @@
 //! - `public_role`, if present, names a role of the manifest.
 //! - `preview_scopes` of an API is a subset of its `scopes`; `granted_by` names a role of the
 //!   manifest.
+//! - A topic of an `events` API is the name of the API or starts with it and a dot, and its scope
+//!   is one of the API's `scopes` (card EVT-A). The schema asks for `topics` and for `visibility:
+//!   internal` there. What `events.subscribes` names is checked at the deploy (card R-6b2).
 //! - The schedule of a job is one that cron can read, is due at all, and is due at most every 5
 //!   minutes (card R-5, `super::jobs`).
 //! - The runtime `python3.13` waits for its card (R-4): it fails validation in this step.
@@ -222,6 +225,29 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
                 format!("{role} is not a role of this app"),
             ));
         }
+        for (topic, t) in api
+            .get("topics")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty)
+        {
+            let pointer = format!("/apis/{}/topics/{}", token(name), token(topic));
+            if !super::runtime_api::topic_of_api(name, topic) {
+                problems.push(problem(
+                    pointer.clone(),
+                    "topic_not_of_api",
+                    format!("{topic} is not {name} and does not start with \"{name}.\""),
+                ));
+            }
+            if let Some(s) = t.get("scope").and_then(Value::as_str)
+                && !scopes.contains(s)
+            {
+                problems.push(problem(
+                    format!("{pointer}/scope"),
+                    "topic_scope_unknown",
+                    format!("{s} is not one of the scopes of the API"),
+                ));
+            }
+        }
         if api.get("visibility").and_then(Value::as_str) == Some("internal")
             && api.get("audience").is_some()
         {
@@ -392,6 +418,132 @@ mod tests {
             assert_eq!(p, ["/resources/min_instances"], "{plan:?}");
         }
         assert!(validate(&always_on, &team()).valid);
+    }
+
+    fn with_api(api: Value) -> Value {
+        json!({ "runtime": "node22", "start": "node s.js", "apis": { "orders": api } })
+    }
+
+    fn events_api() -> Value {
+        json!({
+            "visibility": "internal", "protocol": "events", "spec": "o.yaml",
+            "scopes": ["orders.read"],
+            "topics": { "orders": { "scope": "orders.read" }, "orders.created": { "scope": "orders.read" } },
+        })
+    }
+
+    /// Card EVT-A (R-6a1): what an `events` API must say.
+    #[test]
+    fn an_events_api_names_its_topics_and_their_scopes() {
+        assert_eq!(pointers(with_api(events_api())), Vec::<String>::new());
+        let api = |change: &dyn Fn(&mut Value)| {
+            let mut a = events_api();
+            change(&mut a);
+            pointers(with_api(a))
+        };
+        // Without topics, with none, or open to the outside.
+        assert_eq!(
+            api(&|a| {
+                a.as_object_mut().unwrap().remove("topics");
+            }),
+            ["/apis/orders"]
+        );
+        assert_eq!(api(&|a| a["topics"] = json!({})), ["/apis/orders/topics"]);
+        assert_eq!(
+            api(&|a| a["visibility"] = json!("external")),
+            ["/apis/orders/visibility"]
+        );
+        // A star, an empty part and a trailing dot are no topic names.
+        for bad in ["orders.*", "orders..x", "orders.", "Orders", ""] {
+            assert_eq!(
+                api(&|a| a["topics"] = json!({ bad: { "scope": "orders.read" } })),
+                ["/apis/orders/topics"],
+                "{bad:?}"
+            );
+        }
+        // The topic of another API, and a scope that the API lacks.
+        for other in ["ordersx", "orders_created", "stock.created"] {
+            assert_eq!(
+                api(&|a| a["topics"] = json!({ other: { "scope": "orders.read" } })),
+                [format!("/apis/orders/topics/{other}")]
+            );
+        }
+        assert_eq!(
+            api(&|a| a["topics"]["orders.created"]["scope"] = json!("orders.finance")),
+            ["/apis/orders/topics/orders.created/scope"]
+        );
+        // At most 50 topics.
+        let many = |n: usize| -> Value {
+            (0..n)
+                .map(|i| (format!("orders.t{i}"), json!({ "scope": "orders.read" })))
+                .collect::<Map<_, _>>()
+                .into()
+        };
+        assert!(api(&|a| a["topics"] = many(50)).is_empty());
+        assert_eq!(api(&|a| a["topics"] = many(51)), ["/apis/orders/topics"]);
+        // `topics` is only for events, `transports` only for http.
+        assert_eq!(
+            api(&|a| a["protocol"] = json!("http")),
+            ["/apis/orders/topics"]
+        );
+        assert_eq!(
+            api(&|a| a["transports"] = json!(["http"])),
+            ["/apis/orders/transports"]
+        );
+    }
+
+    #[test]
+    fn the_transports_of_an_api_hold_http() {
+        let api = |t: Value| {
+            pointers(with_api(json!({
+                "visibility": "internal", "protocol": "http", "spec": "o.yaml",
+                "scopes": ["orders.read"], "transports": t,
+            })))
+        };
+        assert!(api(json!(["http"])).is_empty());
+        assert!(api(json!(["http", "stream", "websocket"])).is_empty());
+        for bad in [json!([]), json!(["stream"]), json!(["http", "http"])] {
+            assert_eq!(api(bad.clone()), ["/apis/orders/transports"], "{bad}");
+        }
+        assert_eq!(api(json!(["http", "ftp"])), ["/apis/orders/transports/1"]);
+    }
+
+    /// Card EVT-A (R-6a1): the topic of a subscription is a name, or a pattern with `.*` at the end.
+    #[test]
+    fn a_subscription_has_a_star_only_at_the_end() {
+        let topic = |t: &str| {
+            pointers(json!({
+                "runtime": "node22", "start": "node s.js",
+                "bindings": { "shop": { "node": "../shop", "api": "orders", "scopes": ["orders.read"] } },
+                "events": { "subscribes": [{ "binding": "shop", "topic": t, "path": "/hooks/order" }] },
+            }))
+        };
+        for ok in [
+            "orders",
+            "orders.created",
+            "orders.*",
+            "orders.eu.*",
+            "node.created",
+        ] {
+            assert!(topic(ok).is_empty(), "{ok}");
+        }
+        assert!(topic(&format!("o.{}", "a".repeat(98))).is_empty());
+        for bad in [
+            "*",
+            "orders*",
+            "orders.*.created",
+            "*.created",
+            "orders.**",
+            "orders.",
+            "orders..*",
+            ".orders",
+            &format!("o.{}", "a".repeat(99)),
+        ] {
+            assert_eq!(topic(bad), ["/events/subscribes/0/topic"], "{bad}");
+        }
+        // A static app has no server that could receive an event.
+        let m = json!({ "runtime": "static", "events": { "subscribes": [] } });
+        assert_eq!(pointers(m), ["/"]);
     }
 
     #[test]

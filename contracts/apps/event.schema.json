@@ -1,0 +1,458 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ruum.space/contracts/apps/event.schema.json",
+  "title": "An event as an app receives it",
+  "description": "The body of the `POST` that delivers an event to the path of a subscription (`events.subscribes` in app.yaml; docs/DESIGN.md section 9.10). Ruum delivers each event at least once and in no promised order: the same `id` can come more than once, so the app drops a repeat. The path is an ordinary path of the app that everybody who may use the app can call: first check the `Ruum-User` token (`actor` is `event`, and `event.id` and `event.topic` are those of the body). Ignore fields that you do not know. Any `2xx` answer is success. Not built yet: Ruum delivers no events. DRAFT for review (step 3 specify phase, docs/STEP3.md).",
+  "type": "object",
+  "required": [
+    "id",
+    "topic",
+    "binding",
+    "source",
+    "at",
+    "actor",
+    "on_behalf_of",
+    "attempt",
+    "replay",
+    "data"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The event. The same in each try and each replay."
+    },
+    "topic": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$",
+      "description": "The exact topic, also when the subscription is a pattern."
+    },
+    "binding": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+      "description": "The binding of the receiving app that the event came through."
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^(ruum|app:[0-9a-f-]{36})$",
+      "description": "`app:<app-node-id>`: the app that published the event. `ruum`: Ruum's own event about a file or folder."
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When Ruum accepted the event, or when the change happened. RFC 3339, UTC."
+    },
+    "actor": {
+      "type": "string",
+      "pattern": "^[a-z][a-z_]{0,31}:[A-Za-z0-9_-]{1,64}$",
+      "description": "Who caused the event: `app:<app-node-id>` for an event of an app; for Ruum's own events `pairwise:<id>`, a person or an agent as the receiving app knows it, never a name or a platform ID. An open set of prefixes: treat one that you do not know as an opaque ID."
+    },
+    "on_behalf_of": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^pairwise:[A-Za-z0-9_-]{1,64}$",
+      "description": "The person that the actor acted for, as the receiving app knows them; `null` when there is none. It is information only and gives no right to act for that person."
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The number of this try, from 1."
+    },
+    "replay": {
+      "type": "boolean",
+      "description": "`true` when a person sent an old event again."
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Only for Ruum's own events: the number of the change of this node. An app that needs the order of the changes of one node compares it."
+    },
+    "data": {
+      "type": "object",
+      "maxProperties": 200,
+      "description": "For an event of an app: what the publisher sent, untrusted text. For Ruum's own events: the state of the node when the event is delivered, not when it happened. The fields for each topic are in `$defs`."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "const": "ruum"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "topic": {
+            "$ref": "#/$defs/node_topic"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "revision": false
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "source",
+          "topic"
+        ],
+        "properties": {
+          "source": {
+            "const": "ruum"
+          },
+          "topic": {
+            "enum": [
+              "node.created",
+              "node.copied",
+              "node.renamed",
+              "node.restored"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/node_state"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "source",
+          "topic"
+        ],
+        "properties": {
+          "source": {
+            "const": "ruum"
+          },
+          "topic": {
+            "enum": [
+              "version.created"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/version_state"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "source",
+          "topic"
+        ],
+        "properties": {
+          "source": {
+            "const": "ruum"
+          },
+          "topic": {
+            "const": "node.moved"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/node_state"
+              },
+              {
+                "$ref": "#/$defs/node_gone"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "source",
+          "topic"
+        ],
+        "properties": {
+          "source": {
+            "const": "ruum"
+          },
+          "topic": {
+            "enum": [
+              "node.trashed"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/node_gone"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "node_topic": {
+      "description": "The topics of Ruum's own events. A file that is copied into a folder gives `node.copied`, one that is moved in gives `node.moved`, a new one gives `node.created`. One change of a folder is one event for the folder, not one for each file in it.",
+      "enum": [
+        "node.created",
+        "node.copied",
+        "version.created",
+        "node.renamed",
+        "node.moved",
+        "node.trashed",
+        "node.restored"
+      ]
+    },
+    "node_state": {
+      "type": "object",
+      "required": [
+        "node_id",
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "kind": {
+          "type": "string",
+          "description": "`file`, `folder`, `link` or `typed` (an open set)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Untrusted text."
+        },
+        "parent_id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The folder of the node. Left out when it is outside the bound folder."
+        },
+        "gone": false
+      }
+    },
+    "version_state": {
+      "description": "`node_state` with the new version of the file.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/node_state"
+        },
+        {
+          "required": [
+            "version_id"
+          ],
+          "properties": {
+            "version_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      ]
+    },
+    "node_gone": {
+      "description": "The node left the bound folder (`node.trashed`, or `node.moved` to a place outside). The body does not say where it went or what its name is now.",
+      "type": "object",
+      "required": [
+        "node_id",
+        "gone"
+      ],
+      "properties": {
+        "node_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "gone": {
+          "const": true
+        },
+        "kind": false,
+        "name": false,
+        "parent_id": false
+      }
+    }
+  },
+  "examples": [
+    {
+      "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "orders.created",
+      "binding": "shop",
+      "source": "app:0190b6c4-a00e-7cc1-9a4b-1f2e3d4c5b7e",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "app:0190b6c4-a00e-7cc1-9a4b-1f2e3d4c5b7e",
+      "on_behalf_of": "pairwise:6f2c9a81d4",
+      "attempt": 1,
+      "replay": false,
+      "data": {
+        "order": "A-1042",
+        "total_cents": 1990
+      }
+    },
+    {
+      "id": "0194a1c2-3b01-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.created",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 1,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71"
+      }
+    },
+    {
+      "id": "0194a1c2-3b02-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.copied",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 2,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71"
+      }
+    },
+    {
+      "id": "0194a1c2-3b03-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "version.created",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 3,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71",
+        "version_id": "0190b6c4-9000-7cc1-9a4b-1f2e3d4c5b72"
+      }
+    },
+    {
+      "id": "0194a1c2-3b04-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.renamed",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 4,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71"
+      }
+    },
+    {
+      "id": "0194a1c2-3b05-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.moved",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 5,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71"
+      }
+    },
+    {
+      "id": "0194a1c2-3b06-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.moved",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": false,
+      "revision": 6,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "gone": true
+      }
+    },
+    {
+      "id": "0194a1c2-3b07-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.trashed",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 3,
+      "replay": false,
+      "revision": 7,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "gone": true
+      }
+    },
+    {
+      "id": "0194a1c2-3b08-7cc1-9a4b-1f2e3d4c5b80",
+      "topic": "node.restored",
+      "binding": "invoices",
+      "source": "ruum",
+      "at": "2026-12-22T10:00:00Z",
+      "actor": "pairwise:6f2c9a81d4",
+      "on_behalf_of": null,
+      "attempt": 1,
+      "replay": true,
+      "revision": 8,
+      "data": {
+        "node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+        "kind": "file",
+        "name": "invoice-17.pdf",
+        "parent_id": "0190b6c4-8a01-7cc1-9a4b-1f2e3d4c5b71"
+      }
+    }
+  ]
+}

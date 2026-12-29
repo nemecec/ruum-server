@@ -1727,7 +1727,7 @@ async fn holders_are_pairwise_and_bounded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_wait_for_delivery() {
     let w = World::new().await.unwrap();
-    let extra = "apis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: events.yaml\n    scopes: [\"read\"]\n";
+    let extra = "apis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: events.yaml\n    scopes: [\"read\"]\n    topics:\n      orders.created: { scope: read }\n";
     let app = w.seed_with("acme", "garden", &[], extra).await.unwrap();
     let wt = w.workload_token(&app, Env::Live).await.unwrap();
     let post = |topic: &str, t: &str, body: Vec<u8>| {

@@ -2150,16 +2150,24 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     };
     let e = check_bound(&a, &d.archive.content_hash, &before).unwrap_err();
     assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
-    // Also a server of the PUBLISH-2 release (`ruum approval 2\n`) computes a different hash.
-    let mut v2_hasher = blake3::Hasher::new();
-    v2_hasher.update(b"ruum approval 2\n");
-    v2_hasher.update(&canonical);
-    let publish2 = Requested {
-        manifest_hash: *v2_hasher.finalize().as_bytes(),
-        ..before.clone()
-    };
-    let e = check_bound(&a, &d.archive.content_hash, &publish2).unwrap_err();
-    assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
+    // Also the servers of PUBLISH-2 (2) and APPROVER (3) compute a different hash. The second does
+    // not know that an agent cannot publish events that nobody saw (card EVT-A).
+    let mut e = e;
+    for version in [2, 3] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(format!("ruum approval {version}\n").as_bytes());
+        hasher.update(&canonical);
+        let older = Requested {
+            manifest_hash: *hasher.finalize().as_bytes(),
+            ..before.clone()
+        };
+        e = check_bound(&a, &d.archive.content_hash, &older).unwrap_err();
+        assert_eq!(
+            hint(&e).as_deref(),
+            Some("approval_stale"),
+            "{version}: {e:?}"
+        );
+    }
     // The agent reads that it has to ask again, not that somebody changed its app.yaml.
     let said = e.to_string();
     assert!(said.contains("Ruum was updated"), "{said}");
@@ -2603,7 +2611,11 @@ async fn a_request_names_offered_apis_and_binds_them() {
     );
     let no_granter = FULL.replace("    granted_by: approver\n", "");
     let preview = format!("{FULL}    preview_scopes: [orders.read]\n");
-    let events = FULL.replace("protocol: http", "protocol: events");
+    // An `events` API is always internal and names its topics (card EVT-A).
+    let events = format!(
+        "{}    topics:\n      orders.created: {{ scope: orders.read }}\n",
+        internal.replace("protocol: http", "protocol: events")
+    );
     let full_terms = json!({
         "visibility": "external",
         "protocol": "http",
@@ -2620,6 +2632,8 @@ async fn a_request_names_offered_apis_and_binds_them() {
     };
     let mut internal_terms = with("visibility", json!("internal"));
     internal_terms["audience"] = json!([]);
+    let mut events_terms = internal_terms.clone();
+    events_terms["protocol"] = json!("events");
 
     for (case_name, live_yaml, expected_from) in [
         ("brought_back", removed.to_owned(), Value::Null),
@@ -2640,7 +2654,7 @@ async fn a_request_names_offered_apis_and_binds_them() {
             preview,
             with("preview_scopes", json!(["orders.read"])),
         ),
-        ("protocol", events, with("protocol", json!("events"))),
+        ("protocol", events, events_terms),
     ] {
         let w = world().await;
         let app = w.app(&format!("Apis {case_name}")).await;
@@ -2710,6 +2724,117 @@ async fn a_request_names_offered_apis_and_binds_them() {
             "{case_name}"
         );
     }
+}
+
+/// Card EVT-A: the request does not show topics and event subscriptions, so an agent cannot ask for a
+/// publish that adds or changes them. What the live version has already, and what goes away with
+/// its API (`apis_changed` shows that), does not stop it.
+#[test]
+fn an_agent_cannot_publish_events_that_the_request_does_not_show() {
+    let api = |topics: Value| {
+        json!({ "visibility": "internal", "protocol": "events", "spec": "o.yaml",
+            "scopes": ["orders.read", "orders.finance"], "topics": topics })
+    };
+    let topics = json!({ "orders.created": { "scope": "orders.read" } });
+    let with = json!({ "apis": { "orders": api(topics.clone()) } });
+    let none = json!({ "runtime": "static" });
+    let http = json!({ "apis": { "orders": { "visibility": "internal", "protocol": "http",
+        "spec": "o.yaml", "scopes": ["orders.read"] } } });
+    let subs = |topic: &str| {
+        json!({ "events": { "subscribes": [
+        { "binding": "shop", "topic": topic, "path": "/hooks" }] } })
+    };
+    let refused = |new: &Value, live: Option<&Value>| -> Option<String> {
+        let e = refuse_unshown_events(new, live).err()?;
+        assert_eq!(e.http_status(), 409);
+        assert_eq!(hint(&e).as_deref(), Some("events_need_a_person"));
+        let details = e.to_api().details.expect("details");
+        Some(details["pointer"].as_str().unwrap().to_owned())
+    };
+    // Nothing about events, the same as live, or an API that goes away.
+    assert_eq!(refused(&none, None), None);
+    assert_eq!(refused(&http, Some(&none)), None);
+    assert_eq!(refused(&with, Some(&with)), None);
+    assert_eq!(refused(&none, Some(&with)), None);
+    assert_eq!(refused(&http, Some(&with)), None);
+    assert_eq!(refused(&subs("orders.*"), Some(&subs("orders.*"))), None);
+    // A new API, another protocol, another topic, a topic that moves to another scope.
+    let orders = Some("/apis/orders".to_owned());
+    for live in [None, Some(&none), Some(&http)] {
+        assert_eq!(refused(&with, live), orders);
+    }
+    for changed in [
+        json!({ "orders.created": { "scope": "orders.finance" } }),
+        json!({ "orders.created": { "scope": "orders.read" }, "orders.paid": { "scope": "orders.finance" } }),
+        json!({ "orders.paid": { "scope": "orders.read" } }),
+    ] {
+        let new = json!({ "apis": { "orders": api(changed) } });
+        assert_eq!(refused(&new, Some(&with)), orders);
+    }
+    // A live version from before the list of topics.
+    let mut old = with.clone();
+    old["apis"]["orders"]
+        .as_object_mut()
+        .unwrap()
+        .remove("topics");
+    assert_eq!(refused(&with, Some(&old)), orders);
+    // A subscription that is new, changes or ends.
+    let events = Some("/events/subscribes".to_owned());
+    assert_eq!(refused(&subs("orders.*"), None), events);
+    assert_eq!(refused(&subs("orders.*"), Some(&none)), events);
+    assert_eq!(
+        refused(&subs("orders.*"), Some(&subs("orders.paid"))),
+        events
+    );
+    assert_eq!(refused(&none, Some(&subs("orders.*"))), events);
+}
+
+/// Card EVT-A: the refusal stands in the request and in the use. A person publishes the version, and
+/// then an agent's publish that leaves the topics as they are works again.
+#[tokio::test]
+async fn a_publish_with_new_topics_needs_a_person() {
+    const PLAIN: &str = "runtime: static\n";
+    const EVENTS: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: o.yaml\n    scopes: [orders.read]\n    topics:\n      orders.created: { scope: orders.read }\n";
+    let w = world().await;
+    let app = w.app("Topics").await;
+    let folder = w.node(w.folder, "topics-source", NodeKind::Folder).await;
+    let yaml = w.node(folder, "app.yaml", NodeKind::File).await;
+    let idx = w.node(folder, "index.html", NodeKind::File).await;
+    let spec = w.node(folder, "o.yaml", NodeKind::File).await;
+    let put = async |node, content: &'static [u8]| {
+        w.s.transfers
+            .put_content(&w.o(), node, bytes::Bytes::from_static(content), None, None)
+            .await
+            .unwrap();
+    };
+    put(idx, INDEX).await;
+    put(spec, b"asyncapi: 3.0.0\n").await;
+    put(yaml, PLAIN.as_bytes()).await;
+    let plain = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, plain, None).await.unwrap();
+    put(yaml, EVENTS.as_bytes()).await;
+    let agent = w.agent(w.owner).await;
+    let dep = w.preview(&agent, app, folder).await;
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, dep, None).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("events_need_a_person"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
+
+    // A person publishes it; the agent can ask for the next version with the same topics.
+    w.publish(&w.o(), app, dep, None).await.unwrap();
+    let next = w.preview(&agent, app, folder).await;
+    let id = w.ask(&agent, app, next).await;
+    w.decide(&w.o(), app, id, json!({ "decision": "approve" }))
+        .await
+        .unwrap();
+    // Live loses the topics between the decision and the use: they would be new again.
+    put(yaml, PLAIN.as_bytes()).await;
+    let without = w.preview(&w.o(), app, folder).await;
+    w.publish(&w.o(), app, without, None).await.unwrap();
+    let live = w.live(app).await;
+    let e = w.publish(&agent, app, next, Some(id)).await.unwrap_err();
+    assert_eq!(hint(&e).as_deref(), Some("events_need_a_person"), "{e:?}");
+    assert_eq!(w.live(app).await, live);
 }
 
 /// Card APPROVER: an agent's approval is bound to `secrets_added` (if the live version drops a

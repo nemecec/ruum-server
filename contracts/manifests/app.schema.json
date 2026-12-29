@@ -175,7 +175,7 @@
         "properties": {
           "visibility": { "type": "string", "enum": ["internal", "external"] },
           "protocol": {
-            "description": "`http` (OpenAPI file) or `events` (AsyncAPI file, NATS JetStream subjects through the platform bus).",
+            "description": "`http` (OpenAPI file) or `events` (AsyncAPI file): the topics in `topics`, which Ruum keeps and delivers to the apps that subscribe (design 9.10). An `events` API needs `topics` and `visibility: internal`: events never leave the workspace. Ruum delivers no events yet.",
             "type": "string", "enum": ["http", "events"]
           },
           "spec": { "type": "string", "$ref": "#/$defs/archive_path" },
@@ -193,6 +193,32 @@
             "uniqueItems": true,
             "items": { "$ref": "#/$defs/scope" }
           },
+          "topics": {
+            "description": "`events` only, and required there: the topics that this app publishes, each with the scope that a subscriber needs. A topic is the name of the API, or starts with it and a dot (`orders.created` of the API `orders`), so two APIs never share a topic. The deploy refuses a scope that is not in `scopes`. This list counts, not the AsyncAPI file.",
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 50,
+            "propertyNames": { "$ref": "#/$defs/topic" },
+            "additionalProperties": {
+              "type": "object",
+              "required": ["scope"],
+              "additionalProperties": false,
+              "properties": {
+                "scope": {
+                  "description": "The scope of this API that a binding needs to get the topic.",
+                  "type": "string", "$ref": "#/$defs/scope"
+                }
+              }
+            }
+          },
+          "transports": {
+            "description": "`http` only: how bound apps may call the API. `http` (always in the list): a request and one whole answer. `stream`: also an answer that arrives in parts (`text/event-stream`, or without `Content-Length`). `websocket`: also a WebSocket. Default `[http]`. `stream` and `websocket` are not available yet: the deploy refuses them.",
+            "type": "array",
+            "maxItems": 3,
+            "uniqueItems": true,
+            "contains": { "const": "http" },
+            "items": { "type": "string", "enum": ["http", "stream", "websocket"] }
+          },
           "granted_by": {
             "description": "An app role of this app whose holders may grant the scopes to other apps, besides people with `manage` on this app (design 9.10).",
             "type": "string",
@@ -204,15 +230,22 @@
             "uniqueItems": true,
             "items": { "type": "string", "enum": ["users", "agents", "partners", "public"] }
           }
-        }
+        },
+        "if": { "required": ["protocol"], "properties": { "protocol": { "const": "events" } } },
+        "then": {
+          "required": ["topics"],
+          "properties": { "visibility": { "const": "internal" }, "transports": false }
+        },
+        "else": { "properties": { "topics": false } }
       }
     },
     "events": {
-      "description": "Topics of the platform bus (design 9.10). `publishes`: the topics this app writes (declared in an `events` API). `subscribes`: Ruum's own events for nodes in a binding's scope (`node.created` below a bound folder) and topics of bound apps, by binding name.",
+      "description": "The events this app receives (design 9.10), by binding name: topics of bound apps, and Ruum's own events for the bound file or folder and all below it. The topics that this app publishes are in `apis.<name>.topics`. Only the live app receives events. Not available yet: the deploy refuses a manifest with `events`.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "subscribes": {
+          "description": "One entry for each binding and topic.",
           "type": "array",
           "maxItems": 20,
           "items": {
@@ -221,9 +254,12 @@
             "additionalProperties": false,
             "properties": {
               "binding": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
-              "topic": { "type": "string", "pattern": "^[a-z][a-z0-9_.*]{0,99}$" },
+              "topic": {
+                "description": "A topic of the bound app's API (`orders.created`), or a pattern that ends in `.*` (`orders.*`: one or more further parts); a `*` in another place is refused. A pattern gives only topics whose scope the binding has. For a binding to a file or folder one of `node.created`, `node.copied`, `version.created`, `node.renamed`, `node.moved`, `node.trashed`, `node.restored`. The body of each event: `contracts/apps/event.schema.json`.",
+                "type": "string", "maxLength": 100, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*(\\.\\*)?$"
+              },
               "path": {
-                "description": "The path of this app that receives the events (POST, at least once, with retries and a dead-letter queue).",
+                "description": "The path of this app that receives the events (POST, at least once, in no promised order, with retries and a dead-letter queue). Everybody who may use the app can call the same path, so the app checks that the token has `actor: event`.",
                 "type": "string", "pattern": "^/[A-Za-z0-9._~/-]{0,200}$"
               }
             }
@@ -297,6 +333,7 @@
     },
     "secret_name": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "not": { "pattern": "^(RUUM_|PORT$)" } },
     "scope": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
+    "topic": { "type": "string", "maxLength": 100, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$" },
     "node_binding": {
       "type": "object",
       "required": ["node", "role"],
@@ -388,6 +425,36 @@
     {
       "runtime": "static",
       "static": { "root": "dist", "spa_fallback": "index.html" }
+    },
+    {
+      "runtime": "node22",
+      "start": "node server.js",
+      "apis": {
+        "orders": {
+          "visibility": "internal",
+          "protocol": "events",
+          "spec": "api/orders.asyncapi.yaml",
+          "scopes": ["orders.read", "orders.finance"],
+          "topics": {
+            "orders.created": { "scope": "orders.read" },
+            "orders.paid": { "scope": "orders.finance" }
+          }
+        }
+      }
+    },
+    {
+      "runtime": "node22",
+      "start": "node server.js",
+      "bindings": {
+        "shop": { "node": "../../shop/shop", "api": "orders", "scopes": ["orders.read"] },
+        "invoices": { "node": "/Invoices", "role": "view" }
+      },
+      "events": {
+        "subscribes": [
+          { "binding": "shop", "topic": "orders.*", "path": "/hooks/order" },
+          { "binding": "invoices", "topic": "node.created", "path": "/hooks/invoice" }
+        ]
+      }
     }
   ]
 }
