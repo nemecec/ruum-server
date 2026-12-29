@@ -3468,7 +3468,7 @@ mod node22_pipeline {
                 let m = serde_json::json!({ "runtime": runtime, "start": "x", "apis": { "orders": {
                     "visibility": "internal", "protocol": "http", "spec": "o.yaml",
                     "scopes": ["orders.read"], "transports": transports } } });
-                match crate::apps::deployments::fail_closed(&m, true, true, true, true) {
+                match crate::apps::deployments::fail_closed(&m, true, true, true, true, true) {
                     Ok(()) => None,
                     Err(Error::Api(a)) => {
                         assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
@@ -3485,6 +3485,33 @@ mod node22_pipeline {
                 );
             }
         }
+    }
+
+    /// Card EVT-A: no preview has `topics` before the switch, and none is released: a server of the
+    /// release before would publish it without showing them. A version from before has no list.
+    #[test]
+    fn topics_are_refused_until_the_switch() {
+        let m = |topics: Option<Value>| {
+            let mut api = serde_json::json!({ "visibility": "internal", "protocol": "events",
+                "spec": "o.yaml", "scopes": ["orders.read"] });
+            if let Some(t) = topics {
+                api["topics"] = t;
+            }
+            serde_json::json!({ "runtime": "static", "apis": { "orders": api } })
+        };
+        let check = |m: &Value, events_on| {
+            crate::apps::deployments::fail_closed(m, true, true, true, events_on, true)
+        };
+        let with = m(Some(
+            serde_json::json!({ "orders.created": { "scope": "orders.read" } }),
+        ));
+        let Err(Error::Api(a)) = check(&with, false) else {
+            panic!("topics must wait for the switch");
+        };
+        assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
+        assert_eq!(a.details.unwrap()["pointer"], "/apis/orders/topics");
+        assert!(check(&with, true).is_ok());
+        assert!(check(&m(None), false).is_ok());
     }
 
     #[test]
