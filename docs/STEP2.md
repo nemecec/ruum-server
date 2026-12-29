@@ -274,7 +274,7 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
    are `personal` until a person confirms them: one that was dropped and added in the child alone,
    and one that lost a confirmation as `personal` or `secret` in a reset. A copy takes from its
    source which columns follow; in a restore into a new database none does.
-   **Limits of one statement** (card SQL-SAFE; provisional numbers). While an untrusted statement
+   **Limits of one statement** (card SQL-SAFE; measured, see "The numbers of SQL-SAFE" below). While an untrusted statement
    runs, the driver refuses a server message longer than the byte cap of the request plus 1 MiB (64
    MiB for a statement of `up`) by its header, before it is in memory
    (`third_party/sqlx-postgres`): a read ends as `truncated`, a write or an error text fails with
@@ -370,6 +370,65 @@ layer (`sqlparser`) are a first line only; each rule below holds in the engine i
   match.
 - **Agents dry-run migrations only on draft branches** (decision 0004-26): a dry run runs as
   `owner` and takes the migration's locks.
+
+### The numbers of SQL-SAFE (backlog T-481, card DB-GATE-2)
+
+Measured on 2026-12-29 on the build server (16 cores, Neoverse-N1, other builds running) against Postgres 17 with
+the image of the data cluster. **No limit changes.** To measure again: the two ignored tests `measure_the_work_of_the_parser`
+(core) and `measure_the_memory_and_the_margin_of_a_result` (engine).
+
+**The work of the parser** (500,000 token reads, or 8 reads for each token of a longer text). A query has at most
+100,000 characters. The slowest one that passes takes 69 ms, with the checks of the core in a build without
+optimization. What passes:
+
+| Nested `IN (SELECT ...)` | Values in the innermost list |
+|---|---|
+| 1 to 3 | 14,000 (the limit of characters comes first) |
+| 4 | 7,808 |
+| 5 | 3,901 |
+| 6 | 1,948 |
+| 8 | 483 |
+| 10 | 117 |
+| 14 | 3 |
+| 16 | refused |
+
+A higher limit would help only a long list below four or more levels.
+
+**The margin of a message** (the byte cap plus 1 MiB). With a cap of 4 MiB, one value of 4,000 kB arrives whole
+as `text` and `bytea`, and so do an `integer[]` of 400,000 values and a `jsonb` with 200,000 keys. By
+calculation the margin cuts a result below the cap only for an array of about a million very short values
+(each has 4 bytes more in the message). It then ends as `truncated`, as it must.
+
+**The memory of a value** (16 times the byte cap, at least 8 MiB). The most memory that one statement added to the
+process, each in a process of its own:
+
+| 10,000 rows, or one value | Cap 256 KiB: rows, memory | Cap 4 MiB: rows, memory |
+|---|---|---|
+| 20 `integer` | 1,638, 1 MB | 10,000, 7 MB |
+| 100 `integer` | 327, 1 MB | 5,242, 17 MB |
+| 100 `NULL` | 1,310, 4 MB | 10,000, 33 MB |
+| 20 `text` of one character | 6,452, 9 MB | 10,000, 13 MB |
+| 10 `jsonb` with 4 keys | 741, 6 MB | 5,929, 50 MB |
+| one `text[]` of 800,000 values | 0, 0 MB | 1, 84 MB |
+
+The charge ends a result before its byte cap only for rows of many `NULL`s or very short values, and for `jsonb`
+with many small keys. For these the memory is real: 50 MB for a result of 2 MB. So the factor stays.
+
+**Temporary files** (256 MB for the query kinds, 8 GB for `owner`). `work_mem` 4 MB, `maintenance_work_mem` 64 MB,
+no parallel workers, rows of about 200 bytes. The numbers are the sum of all files of the statement, so the
+most at one time is this or less:
+
+| Table | Sort of whole rows | `DISTINCT` on whole rows | Join with itself on whole rows | `CREATE INDEX` on a text of 32 characters |
+|---|---|---|---|---|
+| 102 MB | 91 MB, 1.7 s | 89 MB, 1.7 s | 176 MB, 1.0 s | 0, 1.7 s |
+| 204 MB | 182 MB, 3.6 s | 196 MB, 1.5 s | 364 MB, 2.5 s | 52 MB, 3.8 s |
+| 307 MB | 273 MB, 6.8 s | 330 MB, 2.7 s | 555 MB, 5.3 s | 78 MB, 5.8 s |
+| 1,024 MB | 911 MB, 30.8 s | 1,056 MB, 15.0 s | 2,783 MB, 22.1 s | 260 MB, 25.0 s |
+
+So a query reaches its limit when it sorts about 290 MB of rows, which takes a few seconds of the 30 that it has.
+A sort of one short column of the largest table needs 215 MB and passes. An index on a database of 10 GiB needs
+about 2.6 GB (by calculation), so 8 GB for `owner` is enough. A migration that joins several GB with themselves can
+reach it, and fails with `53400`.
 
 ### Accepted risk
 
