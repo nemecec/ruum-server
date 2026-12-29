@@ -1275,6 +1275,56 @@ async fn postgres_an_old_key_locks_its_event_last(pool: sqlx::PgPool) {
     assert_eq!(h.seen(t).await.events, 2);
 }
 
+/// A place in the journal goes through the queue as an event does, and the clean-up removes it when it
+/// was delivered seven days ago.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_place_in_the_journal_is_delivered_and_cleaned(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [folder, app] = h.apps(t, u).await;
+    let node = WantedSubscription {
+        binding: "files".into(),
+        topic: "node.created".into(),
+        source: EventSource::Node(folder),
+    };
+    h.a.set_subscriptions(t, app, &[node]).await.unwrap();
+    let mut tx = system(&pool).await;
+    sqlx::query(
+        "with s as (update app_event_subscriptions set waiting = 2 where tenant_id = $1 returning id), \
+              u as (insert into app_event_usage (tenant_id, stored_bytes) values ($1, 1024)) \
+         insert into app_event_deliveries (tenant_id, id, subscription_id, seq, next_try, queued_at) \
+         select $1, gen_random_uuid(), s.id, n, now(), now() from s, generate_series(7, 8) n",
+    )
+    .bind(t)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut places = Vec::new();
+    for outcome in [Outcome::Delivered, Outcome::SubscriptionEnded] {
+        let c = h.claim(4).await.remove(0);
+        let Some(Item::Journal(seq)) = h.a.start(&c.lease, LONG).await.unwrap() else {
+            panic!("no place");
+        };
+        places.push(seq);
+        h.a.done(&c.lease, outcome).await.unwrap().unwrap();
+    }
+    places.sort();
+    assert_eq!(places, [7, 8]);
+    h.age(DAY * 7 - Duration::from_secs(60)).await;
+    assert_eq!(h.a.clean(t, 10).await.unwrap(), 0);
+    h.age(Duration::from_secs(120)).await;
+    assert_eq!(h.a.clean(t, 10).await.unwrap(), 1);
+    let seen = h.seen(t).await;
+    assert_eq!(
+        (seen.count(DeliveryState::Dead), seen.stored),
+        (1, ROW_BYTES)
+    );
+    h.age(DAY * 7).await;
+    assert_eq!(h.a.clean(t, 10).await.unwrap(), 1);
+    assert_eq!(h.seen(t).await.stored, 0);
+}
+
 /// Two apps that listen to each other sync at the same time: each holds its own row `for no key update`
 /// and takes `for key share` on the other one, which do not block each other.
 #[sqlx::test(migrations = "../../migrations")]

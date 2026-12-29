@@ -1103,17 +1103,21 @@ impl EventStore for PgEventStore {
             .await?;
         }
 
-        // 2. Old dead letters, and what was dropped.
+        // 2. Old dead letters, what was dropped, and delivered places of the journal, which have no
+        // event that takes them along.
         let gone: Vec<(Option<Uuid>, bool)> = sqlx::query_as(
-            "delete from app_event_deliveries where tenant_id = $1 and state in ('dead', 'dropped') \
+            "delete from app_event_deliveries where tenant_id = $1 and finished_at is not null \
                and id in (select id from app_event_deliveries where tenant_id = $1 \
-                   and state in ('dead', 'dropped') and (state = 'dropped' or finished_at <= $2) \
+                   and (state in ('dead', 'dropped') or (state = 'delivered' and event_id is null)) \
+                   and (state = 'dropped' or finished_at <= \
+                        case state when 'dead' then $2::timestamptz else $4::timestamptz end) \
                    order by finished_at limit $3) \
              returning event_id, state = 'dead'",
         )
         .bind(tenant)
         .bind(now - DEAD_KEPT)
         .bind(left)
+        .bind(now - EVENT_KEPT)
         .fetch_all(&mut *tx)
         .await?;
         left -= gone.len() as i64;
