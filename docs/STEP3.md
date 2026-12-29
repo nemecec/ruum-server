@@ -1324,7 +1324,10 @@ do not federate in the first version of federation (typed nodes are read-only pl
   a worker per tenant coalesces counts for up to 1 s, one transaction per group per flush; a
   stored batch never fails for its counts. The ingest takes room for the charge and queue space, routes, meters, then
   stores logs, metrics and traces in this order: a batch that is refused before the metering is not
-  charged, one that is cancelled during the routing is; what a store refuses after it is charged (P-98). `listIssueEvents` reads the classified store only (masked like
+  charged, one that is cancelled during the routing is; what a store refuses after it is charged (P-98).
+  The routing refuses a batch only while it has written nothing. When it fails after it made,
+  reopened or moved an issue, the batch is stored and charged once, its other new errors carry
+  `ruum.issue.unmapped`, and the sender sees a success (T-589). `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
   Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
 - **Reports as built (G-4, run 29; provisional)**: the gateway serves the handoff
@@ -2370,7 +2373,10 @@ an ID and counts once, also when it is sent again. A process that crashes loses 
 - **Room in memory**: what waits for the store is bounded per space (20,000 rows) and in all
   (200,000, a hard ceiling). A space may use half of that freely; the other half is kept for the
   first 100 rows of each space, so one space never stops the metering or the telemetry of
-  another. A batch that cannot be stored for 5 days is given up.
+  another. A batch that cannot be stored for 5 days is given up. While the room of a space is full
+  (a long outage of the database), all its telemetry is refused, also for a counter that waits
+  already (T-588): nothing of the batch is stored or charged, the collector's answer is `503`
+  (gRPC `UNAVAILABLE`) and says to try again, and the shipper reads the lines again.
 
 **Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
 0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox

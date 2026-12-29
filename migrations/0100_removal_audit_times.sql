@@ -1,29 +1,29 @@
--- The members removed before this release whose open invitations were dated by a server clock
--- (card SMALL-49, backlog T-592).
+-- The members who were removed before this release (card SMALL-49, backlog T-592).
 --
--- Migration 0090 moved `principal_names.updated_at` across a five-minute window only, so an open
--- invitation dated further ahead by a server clock could still look newer than an older removal.
--- This runs the same audit-based rule as migration 0096 once for removals (`member.removed`): the
--- database dates both `invitation.created` and `member.removed` in `audit`, so each removal's
--- `principal_names.updated_at` moves on to the newest `created_at` of open unexpired invitations
--- made before it (with a five-minute window for concurrent transactions that did not wait for each
--- other). An invitation without an `invitation.created` audit entry counts as older.
+-- `acceptInvitation` compares the time of an invitation with the person's last removal. A release of
+-- before dated invitations by the clock of the server, so one of before a removal can have a later
+-- date. Migration 0090 covered five minutes of that. This follows the audit, as migration 0096
+-- does for role changes: the database dates the entries of both. So `invitations_until` (migration
+-- 0099) becomes the newest date of the open invitations that were made before the removal. Their
+-- entries may be five minutes later than the removal, because the two did not wait for each other; a
+-- new invitation of those five minutes, or one with an earlier date than an older one, does not let
+-- the person in: an admin sends it again. An invitation without an entry counts as older.
 --
--- Only an invitation that still works matters, and only removals since the first of them. So a
--- tenant without one reads no audit, and the others read their own by the indexes on actor and
--- time and on tenant and time.
+-- Only an invitation that still works matters, and only the removals since the first of them. So a
+-- tenant without one reads no audit, and the others read their own, by the indexes on actor and time
+-- and on tenant and time.
 --
--- Locks only the rows of `principal_names` whose time moves on; `lock_timeout` ends the step
--- instead of a long wait, and the next run tries again. It can run again at any time: a time only
--- moves on. Expand only (design 12.7, decision 42): no schema change, only times that the previous
--- release never reads.
+-- A step of its own, so the lock that adds the column is not held while this reads. It locks only
+-- the rows that it changes; `lock_timeout` ends it instead of a long wait, and the next run tries
+-- again. It can run again at any time: a time only moves on. Expand only (design 12.7, decision 42):
+-- the previous release never reads the column.
 set local lock_timeout = '10s';
 
 -- The tables force row-level security; the migration works on all tenants.
 select set_config('ruum.system', 'on', true);
 
--- Each audit entry is read once, and what belongs together is found by sorting: no step looks
--- through one list for each row of another, whatever the planner knows about the tables.
+-- Each audit entry is read once, and what belongs together is found by sorting: no step looks through
+-- one list for each row of another, whatever the planner knows about the tables.
 with works as materialized (
     select tenant_id, id, created_by, created_at from invitations
     where accepted_at is null and revoked_at is null and expires_at > now()
@@ -67,9 +67,9 @@ with works as materialized (
     where user_id is not null
 )
 update principal_names p
-set updated_at = greatest(p.updated_at, r.at)
+set invitations_until = greatest(p.invitations_until, r.at)
 from removed r
 where p.tenant_id = r.tenant_id
   and p.principal_id = r.user_id
   and p.principal_kind = 'user'
-  and r.at > p.updated_at;
+  and r.at > greatest(p.updated_at, p.invitations_until);

@@ -488,7 +488,13 @@ impl Monitor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Finds or makes the issue of each error of a batch and marks its records.
+    ///
+    /// It fails only while it has written nothing. After the first issue that it made, reopened or
+    /// moved, a failure stops the routing instead (backlog T-589): the errors that have no group yet
+    /// are stored with [`UNMAPPED`], as after an admission timeout, and the next batch with such an
+    /// error makes its issue. So the sender sees a success and does not send the batch again, and
+    /// the batch is charged once.
     pub(super) async fn prepare(
         &self,
         services: &crate::Services,
@@ -497,7 +503,6 @@ impl Monitor {
         matcher: &secrets::SecretMatcher,
         privacy: &HmacPseudonymizer,
         visitor: Visitor<'_>,
-        wrote: &mut bool,
     ) -> Result<Rows> {
         let mut rows = Rows::new();
         if !logs.iter().any(eligible) {
@@ -514,13 +519,19 @@ impl Monitor {
         let mut created = 0;
         let mut parents = crate::issues::errors::Parents::new();
         let mut more: Option<Target> = None;
-        // Fingerprints of unmapped frames or timed-out admission without a group, and their records.
+        // Fingerprints without a group (unmapped frames, a timed-out admission, a failed routing), and
+        // their records.
         let mut unrouted: BTreeSet<String> = BTreeSet::new();
         let mut skipped = 0usize;
         let mut admission_timed_out = false;
         let mut admission_skipped = 0usize;
         // The hour's overflow issue was looked for without success and cannot be made now.
         let mut no_overflow = false;
+        // An issue was made, reopened or moved: from here on the batch is no longer refused.
+        let mut wrote = false;
+        // The routing failed after such a write: no other error of the batch looks for a group.
+        let mut stopped = false;
+        let mut stopped_skipped = 0usize;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -640,88 +651,113 @@ impl Monitor {
                 // Each fingerprint of the batch counts, also one that found no group: a batch
                 // looks for at most this many, whatever the admission lock does. Only the first
                 // new one is read twice (again under the lock).
-                let target = if targets.len() + unrouted.len() >= MAX_ROUTED_PER_BATCH {
-                    if unmapped || no_overflow {
-                        None
-                    } else if let Some(t) = &more {
-                        Some(Target {
-                            node: t.node,
-                            created: false,
-                            fingerprint: t.fingerprint.clone(),
-                            publish: None,
-                        })
-                    } else {
-                        // The hour's overflow issue is a known group once it exists, and then
-                        // needs no admission lock (backlog T-202).
-                        let overflow = crate::issues::errors::more_fp(received);
-                        if !parents.contains_key(&overflow)
-                            && let Some(row) = self.known_group(services, id, &overflow).await?
-                        {
-                            parents.insert(overflow.clone(), row);
-                        }
-                        let admitted = if parents.contains_key(&overflow) {
-                            Admit::Held
-                        } else {
-                            self.admit(services, id, &mut guards, &mut admission_timed_out)
-                                .await?
-                        };
-                        match admitted {
-                            Admit::TimedOut => {
-                                no_overflow = true;
-                                None
-                            }
-                            Admit::Held => {
-                                let t = services
-                                    .issues
-                                    .more_errors(services, id, received, &mut parents, wrote)
-                                    .await?;
-                                more = Some(Target {
-                                    node: t.node,
-                                    created: false,
-                                    fingerprint: t.fingerprint.clone(),
-                                    publish: None,
-                                });
-                                Some(t)
-                            }
-                        }
+                let routed: Result<Option<Target>> = async {
+                    if stopped {
+                        return Ok(None);
                     }
-                } else {
-                    // A known group needs no admission lock (review of O-3a, finding 3): the
-                    // lock is taken only for a fingerprint without a group, and route_error
-                    // looks again under it.
-                    let known = if guards.is_none() || unmapped {
-                        self.known_group(services, id, &fp).await?
-                    } else {
-                        None
-                    };
-                    if unmapped && known.is_none() {
-                        None
-                    } else {
-                        let admitted = if known.is_some() {
-                            Admit::Held
+                    Ok(if targets.len() + unrouted.len() >= MAX_ROUTED_PER_BATCH {
+                        if unmapped || no_overflow {
+                            None
+                        } else if let Some(t) = &more {
+                            Some(Target {
+                                node: t.node,
+                                created: false,
+                                fingerprint: t.fingerprint.clone(),
+                                publish: None,
+                            })
                         } else {
-                            self.admit(services, id, &mut guards, &mut admission_timed_out)
-                                .await?
-                        };
-                        match admitted {
-                            Admit::TimedOut => None,
-                            Admit::Held => Some(
-                                services
-                                    .issues
-                                    .route_error(
-                                        services,
-                                        id,
-                                        &group,
-                                        received,
-                                        dep.published,
-                                        created < MAX_NEW_GROUPS_PER_BATCH,
-                                        &mut parents,
-                                        known,
-                                        wrote,
-                                    )
-                                    .await?,
-                            ),
+                            // The hour's overflow issue is a known group once it exists, and then
+                            // needs no admission lock (backlog T-202).
+                            let overflow = crate::issues::errors::more_fp(received);
+                            if !parents.contains_key(&overflow)
+                                && let Some(row) = self.known_group(services, id, &overflow).await?
+                            {
+                                parents.insert(overflow.clone(), row);
+                            }
+                            let admitted = if parents.contains_key(&overflow) {
+                                Admit::Held
+                            } else {
+                                self.admit(services, id, &mut guards, &mut admission_timed_out)
+                                    .await?
+                            };
+                            match admitted {
+                                Admit::TimedOut => {
+                                    no_overflow = true;
+                                    None
+                                }
+                                Admit::Held => {
+                                    let t = services
+                                        .issues
+                                        .more_errors(
+                                            services,
+                                            id,
+                                            received,
+                                            &mut parents,
+                                            &mut wrote,
+                                        )
+                                        .await?;
+                                    more = Some(Target {
+                                        node: t.node,
+                                        created: false,
+                                        fingerprint: t.fingerprint.clone(),
+                                        publish: None,
+                                    });
+                                    Some(t)
+                                }
+                            }
                         }
+                    } else {
+                        // A known group needs no admission lock (review of O-3a, finding 3): the
+                        // lock is taken only for a fingerprint without a group, and route_error
+                        // looks again under it.
+                        let known = if guards.is_none() || unmapped {
+                            self.known_group(services, id, &fp).await?
+                        } else {
+                            None
+                        };
+                        if unmapped && known.is_none() {
+                            None
+                        } else {
+                            let admitted = if known.is_some() {
+                                Admit::Held
+                            } else {
+                                self.admit(services, id, &mut guards, &mut admission_timed_out)
+                                    .await?
+                            };
+                            match admitted {
+                                Admit::TimedOut => None,
+                                Admit::Held => Some(
+                                    services
+                                        .issues
+                                        .route_error(
+                                            services,
+                                            id,
+                                            &group,
+                                            received,
+                                            dep.published,
+                                            created < MAX_NEW_GROUPS_PER_BATCH,
+                                            &mut parents,
+                                            known,
+                                            &mut wrote,
+                                        )
+                                        .await?,
+                                ),
+                            }
+                        }
+                    })
+                }
+                .await;
+                let target = match routed {
+                    Ok(target) => target,
+                    // Nothing is written: the batch is refused, and the sender sends it again.
+                    Err(e) if !wrote => return Err(e),
+                    // A refusal would leave the issue without its records, and the batch would be
+                    // charged again when the sender sends it again (backlog T-589).
+                    Err(e) => {
+                        tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
+                            "the routing of a batch failed after it wrote an issue; its other new errors are stored without an issue");
+                        stopped = true;
+                        None
                     }
                 };
                 match target {
@@ -736,7 +772,9 @@ impl Monitor {
             }
             if unrouted.contains(&fp) {
                 r.attributes.push(StoredAttribute::text(UNMAPPED, "true"));
-                if admission_timed_out && !unmapped {
+                if stopped && !unmapped {
+                    stopped_skipped += 1;
+                } else if admission_timed_out && !unmapped {
                     admission_skipped += 1;
                 } else {
                     skipped += 1;
@@ -782,6 +820,10 @@ impl Monitor {
         if admission_skipped > 0 {
             tracing::warn!(tenant = %id.tenant, app = %id.app, records = admission_skipped,
                 "error group admission timed out; unrouted records were stored without an issue");
+        }
+        if stopped_skipped > 0 {
+            tracing::warn!(tenant = %id.tenant, app = %id.app, records = stopped_skipped,
+                "records after a failed routing were stored without an issue");
         }
         Ok(rows)
     }

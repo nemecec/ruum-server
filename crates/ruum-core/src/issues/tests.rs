@@ -3559,10 +3559,10 @@ mod monitoring {
         assert!(usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes) > 0);
     }
 
-    /// Backlog T-589: a batch that fails mid-routing after filing or reopening an issue is still
-    /// charged so no issue write is left behind uncharged, whereas a batch that fails after only
-    /// reading an already-open group stays uncharged (T-202).
-    async fn mid_routing_failure_charges_when_issues_were_written(
+    /// Backlog T-589: when the routing of a batch fails after it wrote an issue, the batch is stored
+    /// and charged once and its other new errors wait for the next batch, so nobody sends it again.
+    /// A batch whose routing fails before any write is refused and not charged (T-202).
+    async fn a_failed_routing_after_a_write_keeps_the_batch(
         usage_store: Arc<dyn crate::usage::store::UsageStore>,
     ) {
         use crate::usage::Meter;
@@ -3571,116 +3571,98 @@ mod monitoring {
         let mut w = world().await;
         let sink = Arc::new(BufferedSink::new(usage_store.clone()));
         let keys = (*w.s.tenant_keys).clone();
-        w.s.telemetry = Arc::new(t::query::TelemetryService::memory(
-            keys,
-            sink.clone(),
-            None,
-        ));
+        w.s.telemetry = Arc::new(t::query::TelemetryService::memory(keys, sink.clone(), None));
         let id = source(&w).await;
         let charged = || async {
             sink.flush().await;
             let now = crate::now();
-            let from = now - time::Duration::hours(2);
-            let to = now + time::Duration::hours(2);
-            usage_store
-                .totals(id.tenant, from, to)
-                .await
-                .unwrap()
-                .get(Meter::TelemetryBytes)
+            let hours = time::Duration::hours(2);
+            let totals = usage_store.totals(id.tenant, now - hours, now + hours);
+            totals.await.unwrap().get(Meter::TelemetryBytes)
         };
-        let typed = |kind: &str| {
-            let mut r = exception(kind);
-            r.attributes[0] = Attribute::new("exception.type", kind);
-            r
+        let stored = || async {
+            let filter = t::TelemetryFilter::app(id.app);
+            let all =
+                w.s.telemetry
+                    .store()
+                    .read(id.tenant, &filter)
+                    .await
+                    .unwrap();
+            let unmapped = all.logs.iter().filter(|l| {
+                let mut a = l.attributes.iter();
+                a.any(|a| a.key == "ruum.issue.unmapped" && a.value.as_text() == Some("true"))
+            });
+            (all.logs.len(), unmapped.count())
+        };
+        // Sends one batch with an error of each kind; the search for a group fails after `reads`.
+        let send = |kinds: &'static [&'static str], reads: Option<usize>| {
+            let w = &w;
+            async move {
+                let logs = kinds.iter().map(|kind| {
+                    let mut r = exception("o-1");
+                    r.attributes[0] = Attribute::new("exception.type", *kind);
+                    r
+                });
+                let batch = Batch {
+                    logs: logs.collect(),
+                    ..Default::default()
+                };
+                let store = w.s.issues.store();
+                store.set_test_fail_error_groups_after(reads);
+                let sent = w.s.telemetry.ingest(&w.s, &id, batch).await;
+                store.set_test_fail_error_groups_after(None);
+                sent.map(|r| r.bytes as i64)
+            }
         };
 
-        // 1. First new error creates an issue (2 `error_group` reads: before and under the lock),
-        //    then the second new error fails on its `error_group` read. The issue stays and the
-        //    batch is charged.
-        w.s.issues.store().set_test_fail_error_groups_after(Some(2));
-        let err =
-            w.s.telemetry
-                .ingest(
-                    &w.s,
-                    &id,
-                    Batch {
-                        logs: vec![typed("FirstError"), typed("SecondError")],
-                        ..Default::default()
-                    },
-                )
-                .await;
-        assert!(err.is_err(), "second error lookup must fail the batch");
-        w.s.issues.store().set_test_fail_error_groups_after(None);
+        // The first error makes its issue (read before and under the lock); the search for the
+        // second one fails, and the third is not looked for.
+        let first = send(&["FirstError", "SecondError", "ThirdError"], Some(2)).await;
+        let mut total = first.expect("a batch that made an issue is not refused");
+        assert!(total > 0);
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (3, 2));
         let filed = groups(&w, id.app).await;
-        assert_eq!(filed.len(), 1, "first error already filed its issue");
-        let after_create = charged().await;
-        assert!(
-            after_create > 0,
-            "a batch that filed an issue before failing must be charged"
-        );
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].counts.as_ref().unwrap().occurrences, 1);
 
-        // 2. First error matches the already-open group (1 `error_group` read, no write), then
-        //    the second fails: nothing was written, so no charge is added (T-202).
-        w.s.issues.store().set_test_fail_error_groups_after(Some(1));
-        let err =
-            w.s.telemetry
-                .ingest(
-                    &w.s,
-                    &id,
-                    Batch {
-                        logs: vec![typed("FirstError"), typed("ThirdError")],
-                        ..Default::default()
-                    },
-                )
-                .await;
-        assert!(err.is_err());
-        w.s.issues.store().set_test_fail_error_groups_after(None);
-        assert_eq!(
-            charged().await,
-            after_create,
-            "failing after a read-only hit on an open group must not charge"
-        );
+        // A group that is only read is no write: the batch is refused, stores nothing and costs
+        // nothing.
+        let refused = send(&["FirstError", "SecondError"], Some(1)).await;
+        assert!(refused.is_err());
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (3, 2));
+        // The sender sends it again: it is charged once, and the second error gets its issue.
+        total += send(&["FirstError", "SecondError"], None).await.unwrap();
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (5, 2));
+        assert_eq!(groups(&w, id.app).await.len(), 2);
 
-        // 3. Close the existing issue, then fail after reopening it on the first error: the
-        //    reopen wrote a new version, so the batch is charged.
+        // A closed issue that the batch opens again is a write too.
         let closed = w
             .update(&w.m(), filed[0].node.id, json!({ "status": "closed" }))
             .await
             .unwrap();
         assert_eq!(closed.content.status, IssueStatus::Closed);
-        w.s.issues.store().set_test_fail_error_groups_after(Some(1));
-        let err =
-            w.s.telemetry
-                .ingest(
-                    &w.s,
-                    &id,
-                    Batch {
-                        logs: vec![typed("FirstError"), typed("FourthError")],
-                        ..Default::default()
-                    },
-                )
-                .await;
-        assert!(err.is_err());
-        w.s.issues.store().set_test_fail_error_groups_after(None);
-        let after_reopen = groups(&w, id.app).await;
-        assert_eq!(after_reopen[0].content.status, IssueStatus::Regressed);
-        assert!(
-            charged().await > after_create,
-            "a batch that reopened an issue before failing must be charged"
-        );
+        total += send(&["FirstError", "FourthError"], Some(1)).await.unwrap();
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (7, 3));
+        let now = groups(&w, id.app).await;
+        let again = now.iter().find(|i| i.node.id == filed[0].node.id);
+        assert_eq!(again.unwrap().content.status, IssueStatus::Regressed);
     }
 
     #[tokio::test]
-    async fn mid_routing_failure_charges_in_memory() {
-        mid_routing_failure_charges_when_issues_were_written(Arc::new(
+    async fn a_failed_routing_after_a_write_keeps_the_batch_in_memory() {
+        a_failed_routing_after_a_write_keeps_the_batch(Arc::new(
             crate::usage::memory::MemoryUsageStore::new(),
         ))
         .await;
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn mid_routing_failure_charges_in_postgres(pool: sqlx::PgPool) {
-        mid_routing_failure_charges_when_issues_were_written(Arc::new(
+    async fn a_failed_routing_after_a_write_keeps_the_batch_in_postgres(pool: sqlx::PgPool) {
+        a_failed_routing_after_a_write_keeps_the_batch(Arc::new(
             crate::usage::postgres::PgUsageStore::new(pool),
         ))
         .await;
