@@ -619,6 +619,9 @@ pub enum Sent {
 pub struct Sender<'a> {
     pub visitor: &'a Visitor,
     pub strip_authorization: bool,
+    /// When the check of the request began, so its "yes" is not younger. The request can wait for its
+    /// app after that, and be sent twice: the recheck counts from here (card LR-3).
+    pub allowed_at: tokio::time::Instant,
     /// [`visitor_key`] of the request.
     pub key: Uuid,
 }
@@ -773,7 +776,6 @@ pub async fn send(
     upstream: &str,
 ) -> Sent {
     let cfg = &gw.proxy;
-    let started = tokio::time::Instant::now();
     if out.upgrade.is_some() && !websocket_origin_ok(&out.headers, &site.name, from.visitor) {
         tracing::warn!(
             target: "ruum::security",
@@ -963,33 +965,36 @@ pub async fn send(
     };
     upload.answered();
     let status = up.status();
-    // The right of a long answer is checked again (card LR-3); [`splice`] does it for a WebSocket.
-    let watch = if status == StatusCode::SWITCHING_PROTOCOLS {
-        None
-    } else {
-        let early = cfg.ws_recheck.mul_f64(rand::random());
-        let first = started + cfg.answer_recheck_after.saturating_sub(early);
-        let mut watch = recheck::watch(
-            gw.clone(),
-            site.clone(),
-            std::mem::take(&mut out.headers),
-            from.visitor.clone(),
-            started,
-            first,
-            out.cut.take(),
-        );
-        // The app took long to begin: nothing of its answer goes out before the first recheck.
-        if first <= tokio::time::Instant::now() {
-            match watch.changed().await {
-                recheck::State::Denied => return Sent::Answer(pages::forbidden(site.look())),
-                recheck::State::Silent => return Sent::Answer(pages::unavailable(site.look())),
-                _ => {}
-            }
+    // The right of a long answer or WebSocket is checked again (card LR-3).
+    let upgraded = status == StatusCode::SWITCHING_PROTOCOLS;
+    let early = cfg.ws_recheck.mul_f64(rand::random());
+    let first = from.allowed_at + cfg.answer_recheck_after.saturating_sub(early);
+    let mut watch = recheck::watch(
+        gw.clone(),
+        site.clone(),
+        std::mem::take(&mut out.headers),
+        from.visitor.clone(),
+        from.allowed_at,
+        // A WebSocket is meant to stay open: it asks at once.
+        if upgraded {
+            first.min(tokio::time::Instant::now())
+        } else {
+            first
+        },
+        // [`splice`] ends a WebSocket itself.
+        out.cut.take().filter(|_| !upgraded),
+    );
+    // It took long to begin (the app slept or held the request): nothing of the app goes out before
+    // the first recheck.
+    if first <= tokio::time::Instant::now() {
+        match watch.changed().await {
+            recheck::State::Denied => return Sent::Answer(pages::forbidden(site.look())),
+            recheck::State::Silent => return Sent::Answer(pages::unavailable(site.look())),
+            _ => {}
         }
-        Some(watch)
-    };
+    }
     let mut headers = clean_response(up.headers(), site.frame(), &gw.config.ui_origin);
-    if status == StatusCode::SWITCHING_PROTOCOLS {
+    if upgraded {
         let Some(visitor_side) = out.upgrade.take() else {
             // A 101 to a request that asked for no upgrade.
             gw.metrics.record_gateway_5xx(site, from.visitor);
@@ -1000,14 +1005,11 @@ pub async fn send(
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         tokio::spawn(splice(
             gw.clone(),
-            site.clone(),
-            out.headers,
-            from.visitor.clone(),
             visitor_side,
             hyper::upgrade::on(up),
             slot,
             meter,
-            started,
+            watch,
         ));
         let mut r = Response::new(Body::empty());
         *r.status_mut() = status;
@@ -1029,10 +1031,7 @@ pub async fn send(
     let lines = event_lines(up.headers());
     let answer = bounded(Body::new(up.into_body()), cfg.read_idle);
     let answer = metered(answer, meter, lines);
-    let answer = match watch {
-        Some(watch) => recheck::guarded(answer, watch),
-        None => answer,
-    };
+    let answer = recheck::guarded(answer, watch);
     let mut r = Response::new(holding(answer, slot));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
@@ -1136,17 +1135,13 @@ pub const CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// the idle limit (review-g1b 2). So a side that stops reading stalls only its own copy: the
 /// recheck and the idle close still run on time, and closing aborts both copies, which frees the
 /// WebSocket slot.
-#[allow(clippy::too_many_arguments)]
 async fn splice(
     gw: Arc<Gateway>,
-    site: Site,
-    headers: HeaderMap,
-    visitor: Visitor,
     visitor_side: hyper::upgrade::OnUpgrade,
     app_side: hyper::upgrade::OnUpgrade,
     _slot: Arc<Places>,
     meter: Option<Arc<Meter>>,
-    allowed_at: tokio::time::Instant,
+    mut watch: recheck::Watch,
 ) {
     let cfg = gw.proxy.clone();
     let (app, visitor_io) = match tokio::join!(app_side, visitor_side) {
@@ -1238,11 +1233,15 @@ async fn splice(
     });
     let mut tick = tokio::time::interval(cfg.ws_recheck);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first question at once: the handshake can have taken long.
-    let mut watch = recheck::watch(gw, site, headers, visitor, allowed_at, started, None);
     // When the WebSocket closes because the host serves another deployment. A right that ends
     // before that closes it at once.
-    let mut restart_at: Option<tokio::time::Instant> = None;
+    let restart_time =
+        || Some(tokio::time::Instant::now() + cfg.ws_restart_spread.mul_f64(rand::random()));
+    // A late handshake waited for the first answer, so [`recheck::Watch::changed`] has told it.
+    let mut restart_at = match watch.state() {
+        recheck::State::Replaced => restart_time(),
+        _ => None,
+    };
     let (close, wait_down) = loop {
         let restart = async {
             match restart_at {
@@ -1256,10 +1255,7 @@ async fn splice(
             state = watch.changed() => match state {
                 recheck::State::New | recheck::State::Held => {}
                 recheck::State::Same => restart_at = None,
-                recheck::State::Replaced => {
-                    let wait = cfg.ws_restart_spread.mul_f64(rand::random());
-                    restart_at = Some(tokio::time::Instant::now() + wait);
-                }
+                recheck::State::Replaced => restart_at = restart_time(),
                 recheck::State::Denied | recheck::State::Silent => {
                     break (Some(CLOSE_POLICY), false);
                 }

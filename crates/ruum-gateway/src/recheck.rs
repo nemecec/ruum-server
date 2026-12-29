@@ -16,13 +16,21 @@
 //!   3 s of the cache + 10 s = 13 s, or 15 s when its last answer took the 5 s that the gateway
 //!   waits for one. (Before LR-3 a WebSocket ended after 4 s at a core that refuses connections, and
 //!   after up to 14 s at one that takes them and does not answer; a long answer never ended.)
+//! - **It counts from the check of the request**, also when the app had to wake first or was asked
+//!   twice. What begins more than about 4 s after it (an answer or the `101` of a WebSocket) waits for
+//!   one question: a visitor that lost the right meanwhile gets the `403` and nothing of the app.
+//! - **A credential that ends is not always a right that ends.** The 60 s token of a calling app says
+//!   who may begin a call: the call goes on after it, and over a release of the calling app that
+//!   keeps the binding. A revoked binding or scope ends it. A sign-in, a partner key and an agent's
+//!   token end with their time ([`crate::check::recheck`] says why).
 //! - **The questions are spread.** Each connection has its own beginning and draws each pause anew
 //!   (75 to 100 % of `ws_recheck`), so connections that opened together drift apart.
 //! - **What it costs.** 1024 open answers of 1024 signed-in people ask the core 307 questions a
 //!   second, at most 119 in 100 ms; of anonymous visitors of 16 apps 6 a second
 //!   (`measure_recheck_load_at_open_request_cap`). One core with its 10 database connections
 //!   answers about as many as the first (`recheck_load.rs` of the testkit). A connection has one
-//!   question on its way at a time, so a slow core gets fewer.
+//!   question on its way at a time, and a pause after each answer, so a slow core gets fewer. A
+//!   recheck of a calling app keeps its "yes" for the same 3 s as the others.
 //!
 //! [`ProxyConfig::ws_recheck`]: crate::proxy::ProxyConfig::ws_recheck
 //! [`ProxyConfig::recheck_hold`]: crate::proxy::ProxyConfig::recheck_hold
@@ -78,6 +86,10 @@ impl Drop for Watch {
 }
 
 impl Watch {
+    pub(crate) fn state(&self) -> State {
+        *self.state.borrow()
+    }
+
     /// The next change of the state. Cancel safe.
     pub(crate) async fn changed(&mut self) -> State {
         match self.state.changed().await {
@@ -97,19 +109,20 @@ impl Watch {
     }
 }
 
-/// The time of the next question after one at `asked`.
-fn next(asked: Instant, every: Duration, answered: bool) -> Instant {
+/// The time of the next question: a pause after an answer at `from`, or after a question at `from`
+/// that nobody answered.
+fn next(from: Instant, every: Duration, answered: bool) -> Instant {
     let part = if answered {
         0.75 + 0.25 * rand::random::<f64>()
     } else {
         // Not all at once at a core that comes back.
         1.0 + rand::random::<f64>()
     };
-    asked + every.mul_f64(part)
+    from + every.mul_f64(part)
 }
 
-/// Rechecks the access of `visitor` to `site` from `first` on. `allowed_at`: when the visitor
-/// passed the check. `cut`: what ends with the access when the visitor does not read.
+/// Rechecks the access of `visitor` to `site` from `first` on. `allowed_at`: when the check that the
+/// visitor passed began, not when the app was reached. `cut`: what ends with the access when the visitor does not read.
 pub(crate) fn watch(
     gw: Arc<Gateway>,
     site: Site,
@@ -167,7 +180,8 @@ pub(crate) fn watch(
                 return;
             }
             allowed_at = now;
-            tokio::time::sleep_until(next(asked, gw.proxy.ws_recheck, true)).await;
+            // From the answer on: a slow core gets a pause too.
+            tokio::time::sleep_until(next(now, gw.proxy.ws_recheck, true)).await;
         }
     });
     Watch { state, task }

@@ -3,6 +3,6 @@
 # replaced live deployment cannot read what the new deployment binds.
 DESCRIPTION="a live token of a replaced deployment still serves"
 FILE="crates/ruum-core/src/apps/runtime_api.rs"
-PERL='s/Some\(d\) if d == c\.deployment_id => d,/Some(d) => d,/'
+PERL='s/Some\(d\) if any_release \|\| d == c\.deployment_id => d,/Some(d) => d,/'
 TESTS="-p ruum-runtime-api --test t6_world"
 PLACEHOLDER=0

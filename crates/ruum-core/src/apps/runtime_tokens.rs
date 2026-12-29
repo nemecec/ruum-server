@@ -201,6 +201,20 @@ fn times_and_kind(
     issuer: &str,
     max_life: i64,
 ) -> Result<(i64, i64), TokenError> {
+    let (iat, exp) = times_and_kind_ever(c, typ, issuer, max_life)?;
+    if exp <= now() {
+        return Err(bad("exp has passed"));
+    }
+    Ok((iat, exp))
+}
+
+/// [`times_and_kind`] of a token that may have ended.
+fn times_and_kind_ever(
+    c: &Value,
+    typ: &str,
+    issuer: &str,
+    max_life: i64,
+) -> Result<(i64, i64), TokenError> {
     if c.get("typ").and_then(Value::as_str) != Some(typ) {
         return Err(bad(format!("typ is not {typ}")));
     }
@@ -214,9 +228,6 @@ fn times_and_kind(
         return Err(bad("iat and exp must both be numbers"));
     };
     let t = now();
-    if exp <= t {
-        return Err(bad("exp has passed"));
-    }
     if iat > t + SKEW_SECONDS {
         return Err(bad("iat is in the future"));
     }
@@ -538,7 +549,24 @@ pub fn verify_binding_token(
 ) -> Result<BindingToken, TokenError> {
     let c = keys.verify(token)?;
     let (_, exp) = times_and_kind(&c, BINDING_TYP, issuer, BINDING_TOKEN_SECONDS)?;
-    let aud = string(&c, "aud")?;
+    binding_token(&c, exp)
+}
+
+/// [`verify_binding_token`] for a call that began while the token was good and is still open (card
+/// LR-3): the same checks, but the token may have ended since. The token is good for beginning a
+/// call; the caller of this function checks the right itself again. Never for a new call.
+pub fn verify_binding_token_of_open_call(
+    token: &str,
+    keys: &KeySet,
+    issuer: &str,
+) -> Result<BindingToken, TokenError> {
+    let c = keys.verify(token)?;
+    let (_, exp) = times_and_kind_ever(&c, BINDING_TYP, issuer, BINDING_TOKEN_SECONDS)?;
+    binding_token(&c, exp)
+}
+
+fn binding_token(c: &Value, exp: i64) -> Result<BindingToken, TokenError> {
+    let aud = string(c, "aud")?;
     let target_app = aud
         .strip_prefix("app:")
         .and_then(|s| {
@@ -548,9 +576,9 @@ pub fn verify_binding_token(
         })
         .map(NodeId)
         .ok_or_else(|| bad("aud is not app:<uuid>"))?;
-    let caller = principal_claims(&c)?;
-    let binding_id = uuid(&c, "bid")?;
-    let api = string(&c, "api")?.to_string();
+    let caller = principal_claims(c)?;
+    let binding_id = uuid(c, "bid")?;
+    let api = string(c, "api")?.to_string();
     if !valid_binding_name(&api) {
         return Err(bad("api is not a valid API name"));
     }
@@ -571,16 +599,16 @@ pub fn verify_binding_token(
     }
     let user = match c.get("on_behalf_of") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(uuid(&c, "on_behalf_of")?),
+        Some(_) => Some(uuid(c, "on_behalf_of")?),
     };
     let agent = match c.get("agent") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(uuid(&c, "agent")?),
+        Some(_) => Some(uuid(c, "agent")?),
     };
     if agent.is_some() && user.is_none() {
         return Err(bad("agent requires on_behalf_of"));
     }
-    let chain = parse_chain(&c)?;
+    let chain = parse_chain(c)?;
     if !chain.is_empty() && user.is_none() {
         return Err(bad("chain requires on_behalf_of"));
     }
@@ -594,7 +622,7 @@ pub fn verify_binding_token(
         agent,
         chain,
         exp,
-        jti: string(&c, "jti")?.to_string(),
+        jti: string(c, "jti")?.to_string(),
     })
 }
 
@@ -1041,6 +1069,28 @@ mod tests {
         expired.exp -= 120;
         let expired_tok = i.sign_binding_token(&expired).unwrap();
         assert!(verify_binding_token(expired_tok.expose(), &ks, ISS).is_err());
+
+        // For a call that is open (card LR-3) only that one fault is none.
+        let open = |c: &BindingTokenClaims| {
+            let tok = i.sign_binding_token(c).unwrap();
+            verify_binding_token_of_open_call(tok.expose(), &ks, ISS)
+        };
+        assert_eq!(open(&expired).unwrap().binding_id, bid);
+        assert!(open(&claims).is_ok());
+        let wrong: [fn(&mut BindingTokenClaims); 4] = [
+            |c| c.exp = c.iat + BINDING_TOKEN_SECONDS + 1,
+            |c| (c.iat, c.exp) = (c.iat + 300, c.exp + 300),
+            |c| c.typ = "app_workload".into(),
+            |c| c.iss = "https://other.example".into(),
+        ];
+        for spoil in wrong {
+            let mut c = expired.clone();
+            spoil(&mut c);
+            assert!(open(&c).is_err(), "{c:?}");
+        }
+        let other = WorkloadTokenIssuer::generate(ISS);
+        let foreign = other.sign_binding_token(&expired).unwrap();
+        assert!(verify_binding_token_of_open_call(foreign.expose(), &ks, ISS).is_err());
 
         // Lifetime longer than BINDING_TOKEN_SECONDS (60 s) is refused.
         let mut long = claims.clone();

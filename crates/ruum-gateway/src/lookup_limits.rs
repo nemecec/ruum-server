@@ -30,8 +30,9 @@
 //!   up without end.
 //!
 //! The source belongs to the request ([`with_source`], a task-local value). A task that the request
-//! starts has none and is not limited: only the recheck of an open WebSocket looks up anything
-//! there, once a second and with the values that the handshake proved.
+//! starts has none and is not limited: only the recheck of an open WebSocket or long answer
+//! ([`crate::recheck`]) looks up anything there, once a second and with the values that the request
+//! proved.
 //!
 //! All numbers are provisional: chosen without real traffic, for the owner to confirm.
 

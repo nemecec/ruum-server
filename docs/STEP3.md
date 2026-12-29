@@ -1088,6 +1088,31 @@ Measured on the build server (debug build, Postgres, the in-memory runtime, 8 it
 work for a report of 256 active apps takes 0.6 s, and 0.9 s on a replica that never saw them. The calls to
 Kubernetes come on top; they are not measured.
 
+**Open connections and a removed right (card LR-3; the numbers are provisional).** The gateway asks again
+about every second whether an open WebSocket, or an answer that is open for more than about 4 s, is still
+allowed (`crates/ruum-gateway/src/recheck.rs`).
+
+- **A removed right ends it within 5 s**: a role, a sign-in, a public approval, a partner key or a binding.
+  An answer breaks off, so a download never looks complete (an HTTP/1.0 client cannot tell). A visitor
+  that lost the right while the app woke up or held the request gets the `403` and nothing of the app.
+- **The exception is a core that answers nobody.** The last "yes" then holds for 7 to 10 s, so that a
+  rollout of the core cuts nothing. A right that was removed just before ends after at most 13 s, or 15 s
+  when the last answer of the core took its full 5 s. New requests get `503` in this time.
+- **A release does not cut an answer.** It ends when the old instance stops. A WebSocket closes with
+  `1012` within 3 s after the gateway sees the release, so that not all clients come back at once.
+- **A call of another app goes on when its 60 s `app_binding` token ends**, and over a release of the
+  calling app that keeps the binding: the token says who may begin a call. A new call with it gets `401`.
+- **The token of an agent (15 minutes, previews only) does end its open answers.** The core does not ask
+  at each check whether the agent's key or sign-in was withdrawn, so the token's end is that limit.
+
+| Close code of the gateway | When |
+|---|---|
+| `1001` | the app went to sleep or ended without a close frame, or 10 minutes without traffic |
+| `1008` | the right is gone, or the core answered nobody for too long |
+| `1012` | the address serves another release now: connect again |
+
+The app's own close frame goes through as it is, and no second one follows.
+
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when
