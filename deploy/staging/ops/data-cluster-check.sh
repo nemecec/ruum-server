@@ -13,6 +13,7 @@
 #    Postgres process has its memory limit. A NOTE while no restore test of the
 #    backup generation of now has passed in 35 days, a FAIL
 #    when one left its copy of the customers' data behind (the cluster data-restore, older than 3 hours).
+#    A NOTE for its Lease when that is older than 3 hours: the next restore test does not start (T-575).
 # Prints PASS, NOTE, FAIL or SKIP lines; exit 1 on a FAIL. No name of a customer's database.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -96,5 +97,11 @@ if ! copy="$(kread kubectl -n ruum-data get cluster data-restore --ignore-not-fo
 elif copy="${copy//[[:space:]]/}"; [[ -n "$copy" ]]; then
   if jq -en --arg t "$copy" 'now - ($t | fromdateiso8601) < 3 * 3600' >/dev/null 2>&1; then note "data cluster: a restore test runs since $copy"
   else bad "data cluster: a restore test left its copy of the customers' data (since $copy): kubectl -n ruum-data delete cluster data-restore"; fi
+fi
+if ! lease="$(kread kubectl -n ruum-data get lease data-restore-test --ignore-not-found -o 'jsonpath={.spec.acquireTime}')"; then
+  bad "data cluster: cannot look for a left Lease of a restore test: $(kread_err)"
+elif lease="${lease//[[:space:]]/}"; [[ -n "$lease" ]] &&
+  ! jq -en --arg t "$lease" 'now - ($t | sub("\\.[0-9]+"; "") | fromdateiso8601) | . >= 0 and . < 3 * 3600' >/dev/null 2>&1; then
+  note "data cluster: a restore test that was killed left its Lease (since $lease), so the next one does not start. When none runs: kubectl -n ruum-data delete lease data-restore-test"
 fi
 finish

@@ -208,6 +208,7 @@ case "$all" in
   *proxy/configz*) printf '%s' "${CONFIGZ-{\"kubeletconfig\":{\"imageGCHighThresholdPercent\":75,\"imageGCLowThresholdPercent\":65\}\}}" ;;
   *"get cluster data -o json") echo "{\"spec\":{\"plugins\":[{\"parameters\":{\"serverName\":\"data-202612010000\"}}]},\"status\":{\"currentPrimary\":\"data-1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"${READY:-True}\"},{\"type\":\"ContinuousArchiving\",\"status\":\"${ARCH:-True}\"}]}}" ;;
   *"get cluster data-restore"*) printf '%s' "${RESTORING:-}" ;;
+  *"get lease data-restore-test"*) [[ -z "${LEASE_ERR:-}" ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }; printf '%s' "${LEASE:-}" ;;
   *"get cluster data"*) printf data-1 ;;
   *"get backups"*) echo "{\"items\":[{\"spec\":{\"cluster\":{\"name\":\"${BACKUP_OF:-data}\"}},\"status\":{\"phase\":\"completed\",\"stoppedAt\":\"${BACKUP_AT:-$(now)}\"}}]}" ;;
   *"df -P"*) printf '%s /dev/sdb1\n%s\n' "${USED:-12}" "${LIMIT-134217728}" ;;
@@ -234,11 +235,13 @@ chmod +x "$TMP/bin/kubectl"
 run() { local s="$1"; shift; local e=(); while [[ "${1:-}" == *=* && "${1:-}" != --* ]]; do e+=("$1"); shift; done; OUT="$(env PATH="$TMP/bin:$PATH" KUBECONFIG=/none KUBE_READ_TRIES=1 KUBE_READ_PAUSE=0 ${e[@]+"${e[@]}"} bash "$STG/ops/$s" "$@" 2>&1)"; RC=$?; }
 run data-cluster-check.sh DATA_CLUSTER=on
 [[ $RC == 0 ]] && ! grep -qE 'FAIL|NOTE' <<<"$OUT" && ok "the check of a healthy cluster passes" || bad "the check of a healthy cluster: $OUT"
-for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "CONFIGZ=" "CONFIGZ=not json" 'CONFIGZ={"kubeletconfig":{}}' "RESTORING=2026-01-01T00:00:00Z" "RESTORING=x" "DATA_CLUSTER=maybe"; do
+for v in "READY=False" "ARCH=False" "BACKUP_AT=2026-01-01T00:00:00.123Z" "BACKUP_OF=data-restore" "USED=80" "LIMIT=unlimited" "LIMIT=" "POOLERS=" "KEYS=RUUM_DBHOST_URL " "NODE_FREE=2300000000" "CONFIGZ=" "CONFIGZ=not json" 'CONFIGZ={"kubeletconfig":{}}' "RESTORING=2026-01-01T00:00:00Z" "RESTORING=x" LEASE_ERR=1 "DATA_CLUSTER=maybe"; do
   run data-cluster-check.sh DATA_CLUSTER=on "$v"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the check fails with $v" || bad "the check passes with $v: $OUT"
 done
 run data-cluster-check.sh DATA_CLUSTER=on "RESTORING=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; goes_on "NOTE data cluster: a restore test runs" "a restore test that runs is a NOTE"
+for v in 2026-01-01T00:00:00.000000Z 2999-01-01T00:00:00.000000Z x; do run data-cluster-check.sh DATA_CLUSTER=on "LEASE=$v"; goes_on "NOTE data cluster: a restore test that was killed left its Lease (since $v)" "a left Lease is a NOTE ($v, T-575)"; done
+run data-cluster-check.sh DATA_CLUSTER=on "LEASE=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)"; [[ $RC == 0 && "$OUT" != *Lease* ]] && ok "the Lease of a restore test that runs is no NOTE" || bad "a fresh Lease: $OUT"
 run data-cluster-check.sh DATA_CLUSTER=on TESTED=; goes_on "NOTE data cluster: no restore test" "no restore test is a NOTE"
 for v in "TESTED=2026-01-01T00:00:00Z" "TESTED=2999-01-01T00:00:00Z"; do run data-cluster-check.sh DATA_CLUSTER=on "$v"; goes_on "NOTE data cluster: no restore test" "nor does one count with $v"; done
 for v in "TESTED_GEN=data-202611010000" TESTED_GEN=; do run data-cluster-check.sh DATA_CLUSTER=on "$v"; goes_on "was for another generation of the backups" "a restore test of another generation is a NOTE ($v)"; done
@@ -287,6 +290,9 @@ cap 1x; [[ $RC != 0 ]] && ok "an unreadable quantity stops the check" || bad "ch
 rt="$STG/ops/restore-test-data.sh"
 [[ "$(grep -cE '\(tables "\$(live|restored)" "\$db"\)' "$rt")" == 2 ]] && ! grep -qE 'q "\$[a-z]+" "?\$db' "$rt" && ok "the restore test reads customers' databases through table-digest.sh only" || bad "the restore test queries a customer's database"
 bash "$STG/ops/table-digest.sh" postgres >/dev/null 2>&1; [[ $? == 64 ]] && ok "table-digest.sh takes the name of a customer's database only" || bad "table-digest.sh takes any database"
+
+grep -qF 'LOCK_TIMEOUT_S="${LOCK_TIMEOUT_S:-60}"' "$STG/ops/table-digest.sh" && ok "table-digest.sh waits for a customer's lock for one minute (T-538; the wait itself: pooler_check.sh)" || bad "table-digest.sh has another time for a lock"
+for v in 0 1000 "1s -c x=y"; do LOCK_TIMEOUT_S="$v" bash "$STG/ops/table-digest.sh" d_00000000000000aa >/dev/null 2>&1; [[ $? == 64 ]] && ok "table-digest.sh refuses LOCK_TIMEOUT_S=$v" || bad "table-digest.sh takes LOCK_TIMEOUT_S=$v"; done
 
 # The restore test against a cluster in files (card REVIEW-46): one run at a time, and a run deletes only
 # what it made. The stand-in of check-backup.sh runs between the marker and the restore.
