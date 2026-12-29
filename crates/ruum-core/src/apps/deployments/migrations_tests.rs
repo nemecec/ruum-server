@@ -1995,6 +1995,7 @@ async fn live_publish_checks_secret_classes(w: &World) {
         data_type: "text".into(),
         identity: None,
         parents: vec![],
+        view: false,
     };
     deps.columns
         .sync(w.team.id, live, std::slice::from_ref(&column), crate::now())

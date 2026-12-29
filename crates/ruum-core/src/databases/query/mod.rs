@@ -1493,7 +1493,9 @@ async fn run(
     // 8. A schema change by a person with manage, or the approved one of an agent: the migration
     // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W).
     if schema_change && (kind == RoleKind::Owner || trace.spent) {
-        let sync = crate::privacy::postgres::strict_sync(svc, ctx.tenant, id, row.engine).await?;
+        let mut sync =
+            crate::privacy::postgres::strict_sync(svc, ctx.tenant, id, row.engine).await?;
+        sync.running(&req.sql);
         run_schema_change_with(
             &**engine_impl,
             &row.database_ref(),

@@ -4318,6 +4318,7 @@ mod tests {
                 definition: None,
             }),
             parents: vec![],
+            view: false,
         }];
         let mut columns = plan(&[], &live, now).rows;
         columns[0].unconfirmed_reason = None;

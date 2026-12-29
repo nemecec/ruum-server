@@ -675,6 +675,7 @@ async fn a_failed_lens_does_not_keep_the_role_on_an_outdated_branch() {
         data_type: "text".into(),
         identity: None,
         parents: Vec::new(),
+        view: false,
     };
     deps.columns
         .sync_with(w.team.id, live, None, &[note], crate::now())

@@ -102,6 +102,52 @@ async fn a_migration_drops_the_lens_then_syncs_and_rebuilds_also_after_a_failure
     assert_eq!(tables, ["t"]);
 }
 
+/// Counts [`CatalogSync::up_committed`], and how often it came before the first sync.
+#[derive(Default)]
+struct CommitSync {
+    committed: std::sync::atomic::AtomicUsize,
+    before_sync: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl CatalogSync for CommitSync {
+    fn up_committed(&self) {
+        self.committed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn sync(&self, _catalog: &Catalog) -> Result<LensSpec, EngineError> {
+        self.before_sync
+            .store(self.committed.load(Ordering::SeqCst), Ordering::SeqCst);
+        Ok(LensSpec::default())
+    }
+}
+
+/// The sync hears of a commit before it runs, and never of a rollback.
+#[tokio::test]
+async fn the_sync_knows_whether_up_was_committed() {
+    let engine = MemoryEngine::new();
+    let f = Fixture::new(&engine).await;
+    for (up, dry_run, want) in [
+        ("CREATE TABLE t (x integer);", true, 0),
+        ("CREATE TABLE t (x integer); SELECT nope FROM t;", false, 0),
+        ("CREATE TABLE t (x integer);", false, 1),
+    ] {
+        let request = MigrationRequest {
+            up: up.into(),
+            timeout: Duration::from_secs(5),
+            dry_run,
+        };
+        let sync = CommitSync::default();
+        let _ = engine
+            .apply_migration(f.db(), &f.key, &request, &sync)
+            .await;
+        assert_eq!(sync.committed.load(Ordering::SeqCst), want, "{up}");
+        assert_eq!(sync.before_sync.load(Ordering::SeqCst), want, "{up}");
+        engine.sync_lens(f.db(), &f.key, &sync).await.unwrap();
+        assert_eq!(sync.committed.load(Ordering::SeqCst), want, "{up}");
+    }
+}
+
 struct FailingSync;
 
 #[async_trait]

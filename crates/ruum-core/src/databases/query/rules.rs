@@ -460,7 +460,7 @@ fn takes_defaults(c: &sqlparser::ast::CreateTable) -> bool {
 
 /// `read` over the parsed statements, on a stack that a hostile text does not overflow. `None` when
 /// it does not parse.
-pub(super) fn read_statements<R: Send>(
+pub(in crate::databases) fn read_statements<R: Send>(
     engine: EngineKind,
     sql: &str,
     read: impl FnOnce(&[Statement]) -> R + Send,

@@ -495,6 +495,7 @@ impl DatabaseEngine for MemoryEngine {
         let guard = self.lock(db).await?;
         let key = key.clone();
         let request = request.clone();
+        let dry_run = request.dry_run;
         // 1. Drop the lens views; 2. run `up` as owner in one transaction.
         let (guard, up) = blocking(guard, move |db| {
             db.connection_key = Some(key);
@@ -504,6 +505,9 @@ impl DatabaseEngine for MemoryEngine {
             up
         })
         .await?;
+        if up.is_ok() && !dry_run {
+            sync.up_committed();
+        }
         // 3. Sync the catalog and rebuild the lens views, also after a failed `up`.
         let synced = Self::sync_and_rebuild(guard, sync).await;
         match (up, synced) {

@@ -2078,6 +2078,7 @@ impl DatabaseService {
         let before = d.columns.list(tenant, node).await?;
         let key = d.queries.keys.engine_key(tenant, db.key_node_id).await?;
         let mut sync = crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await?;
+        sync.running(&run.up);
         if !run.dry_run
             && !secrets.is_empty()
             && let Some(typed) = d.typed.get(tenant, node).await?
