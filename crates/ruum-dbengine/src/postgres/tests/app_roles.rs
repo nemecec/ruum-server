@@ -901,6 +901,58 @@ async fn sessions_that_do_not_end_fail_the_repair() {
     assert!(psql(&mut old, "SELECT 1").await.is_err());
 }
 
+/// Backlog T-621: no session outlives the password of its role past the next repair, also when the
+/// binding has only one role and when no password of its two roles works any more. A role that never
+/// had a password is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_session_outlives_the_last_password_of_a_binding() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let life = Duration::from_secs(3);
+    for roles in [1, 2] {
+        let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+        engine.fail_end.store(true, SeqCst);
+        let fresh = repair(&f, &role).await;
+        engine.fail_end.store(false, SeqCst);
+        fresh.expect("nothing to end on a new role");
+        let mut open = Vec::new();
+        let mut used = Vec::new();
+        for _ in 0..roles {
+            let c = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+            open.push(login(&engine, &c, None).await.unwrap());
+            used.push(c);
+        }
+        used.dedup_by(|a, b| a.role_name == b.role_name);
+        assert_eq!(used.len(), roles, "a role of its own for each holder");
+        repair(&f, &role).await.unwrap();
+        for s in &mut open {
+            ok(s, "SELECT 1").await;
+        }
+        tokio::time::sleep(life + Duration::from_millis(300)).await;
+        // An end that fails is the error of the repair, and the next repair tries again.
+        engine.fail_end.store(true, SeqCst);
+        let answer = repair(&f, &role).await;
+        engine.fail_end.store(false, SeqCst);
+        assert!(
+            matches!(answer, Err(EngineError::Internal(_))),
+            "{roles}: {answer:?}"
+        );
+        // Control: Postgres itself does not end them.
+        for s in &mut open {
+            ok(s, "SELECT 1").await;
+        }
+        repair(&f, &role).await.expect("the next repair");
+        for s in &mut open {
+            assert!(psql(s, "SELECT 1").await.is_err(), "{roles}");
+        }
+        let c = creds(&engine, &role, Duration::from_secs(300)).await;
+        let mut s = login(&engine, &c, None).await.expect("a new password");
+        repair(&f, &role).await.unwrap();
+        assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
+        close(s).await;
+    }
+}
+
 /// Tables of a later schema change reach the app role through the default privileges (an
 /// `owner` statement, no migration), and a migration that drops or revokes keeps the grants
 /// (the engine grants again after it).
