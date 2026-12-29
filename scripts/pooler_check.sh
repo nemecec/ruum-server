@@ -226,6 +226,17 @@ grep -qE '^[0-9a-f]{64} 6$' <<<"$two" && [[ "$two" != "$one" ]] && pass "one cha
 # A view in the place of a table, as when the owner swaps them after the list was read. COPY refuses it.
 no "a COPY of a view is refused" 'cannot copy from view' "$(su -d "$HOSTILE" -c 'copy h.looks to stdout' 2>&1)"
 yes "and does not run it" 0 "$(su -d "$HOSTILE" -c 'select count(*) from h.ran')"
+# A lock that a customer's session keeps (T-538): the reader stops by itself, also when the database says
+# that nobody stops waiting.
+su -d postgres -c "alter database $HOSTILE set lock_timeout = 0" >/dev/null
+su -d "$HOSTILE" -c 'begin' -c 'lock table h.guarded in access exclusive mode' -c 'select pg_sleep(40)' >/dev/null 2>&1 &
+locker=$!
+for _ in $(seq 1 50); do [[ "$(su -d "$HOSTILE" -c "select count(*) from pg_locks where relation = 'h.guarded'::regclass and mode = 'AccessExclusiveLock' and granted")" == 1 ]] && break; sleep 0.2; done
+before=$SECONDS
+out="$(docker exec -i -e PGHOST=/tmp -e LOCK_TIMEOUT_S=2 "$id-pg" timeout 30 bash -s -- "$HOSTILE" <"$ROOT/deploy/staging/ops/table-digest.sh" 2>&1)" && fail "the reader passes a locked table" ||
+  { [[ "$out" == *55P03* ]] && ((SECONDS - before < 20)) && pass "the restore test's reader does not wait for a customer's lock (55P03)" || fail "the reader at a locked table: $(cut -c1-200 <<<"$out")"; }
+su -d postgres -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = '$HOSTILE' and pid <> pg_backend_pid()" >/dev/null
+wait "$locker" 2>/dev/null || true
 # The proof that the traps work: only planning a query as the superuser springs the one of the index.
 su -d "$HOSTILE" -c 'explain select * from h.people' >/dev/null
 [[ "$(su -d "$HOSTILE" -c "select count(*) > 0 from h.ran where who = 'index'")" == t ]] && pass "the trap of the hostile database works (a planned query springs it)" || fail "the trap does not work, so the checks above prove nothing"

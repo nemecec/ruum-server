@@ -122,7 +122,7 @@ n=0 total=0
 for db in $databases; do
   [[ "$db" =~ ^d_[0-9a-f]{16}$ ]] || die "a database has an unexpected name"
   b="$(tables "$restored" "$db")" || die "a restored database cannot be read (number $((n + 1)))"
-  a="$(tables "$live" "$db")" || die "a live database cannot be read (number $((n + 1)))"
+  a="$(tables "$live" "$db")" || die "a live database cannot be read (number $((n + 1))); with 55P03 above, a customer held a lock on a table for a minute: run it again"
   [[ "$a" =~ ^[0-9a-f]{64}\ [0-9]+$ ]] || die "no digest of database number $((n + 1))"
   [[ "$a" == "$b" ]] || die "the tables of database number $((n + 1)) differ (${a#* } live, ${b#* } restored); when a customer wrote meanwhile, run it again"
   n=$((n + 1)) total=$((total + ${a#* }))
