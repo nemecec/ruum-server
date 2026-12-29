@@ -14,15 +14,29 @@ type Key = (TenantId, Uuid);
 /// The in-memory custom domain store.
 pub struct MemoryDomainStore {
     journal: Option<Arc<MemoryJournal>>,
-    rows: Mutex<BTreeMap<Key, DomainRow>>,
+    rows: Arc<Mutex<BTreeMap<Key, DomainRow>>>,
 }
 
 impl MemoryDomainStore {
     pub fn new(journal: Option<Arc<MemoryJournal>>) -> Self {
-        Self {
-            journal,
-            rows: Mutex::new(BTreeMap::new()),
+        let rows = Arc::new(Mutex::new(BTreeMap::<Key, DomainRow>::new()));
+        if let Some(feed) = journal.as_ref().and_then(|j| j.invalidations()) {
+            let rows = rows.clone();
+            feed.set_domains(Box::new(move |tenant| {
+                let rows = rows.lock().unwrap_or_else(|e| e.into_inner());
+                rows.values()
+                    .filter(|r| r.tenant_id == tenant)
+                    .filter(|r| {
+                        matches!(
+                            r.state,
+                            DomainState::Active | DomainState::PendingCertificate
+                        )
+                    })
+                    .map(|r| (r.app_node_id, r.host.clone()))
+                    .collect()
+            }));
         }
+        Self { journal, rows }
     }
 
     fn rows(&self) -> std::sync::MutexGuard<'_, BTreeMap<Key, DomainRow>> {

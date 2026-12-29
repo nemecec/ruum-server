@@ -144,9 +144,7 @@ async fn steps(cx: &Ctx, postgres: bool) -> Result<(), Fail> {
             .any(|i| i.kind == "app_changed" && i.app_id == Some(app)),
         "{items:?}"
     );
-    if postgres {
-        assert!(items.iter().all(|i| i.tenant_slug.is_some()), "{items:?}");
-    }
+    assert!(items.iter().all(|i| i.tenant_slug.is_some()), "{items:?}");
     let role = remove_role_grant(cx, app, a.app_role_grant);
     cx.ok(Who::Member, role, &[200, 204]).await?;
     feed.made("the end of a role", &["app_roles_changed"], true)
@@ -205,10 +203,8 @@ async fn steps(cx: &Ctx, postgres: bool) -> Result<(), Fail> {
         cx.ok(Who::Owner, req, &[200]).await?;
         let items = feed.news().await;
         assert!(items.iter().any(|i| i.kind == "tenant_apps_changed"));
-        if postgres {
-            let host = |i: &InvalidationItem| i.host.as_deref() == Some(row.host.as_str());
-            assert_eq!(items.iter().any(host), back, "{step}: {items:?}");
-        }
+        let host = |i: &InvalidationItem| i.host.as_deref() == Some(row.host.as_str());
+        assert_eq!(items.iter().any(host), back, "{step}: {items:?}");
     }
     let now = next();
     let lost = CheckUpdate::ActiveCnameLost {

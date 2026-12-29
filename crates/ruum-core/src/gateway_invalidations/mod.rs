@@ -63,9 +63,13 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const SWEEP_TURNS: usize = 200;
 /// The most open transactions in a snapshot. A database has at most as many as connections.
 const MAX_OPEN: usize = 1024;
-/// The longest cursor: [`MAX_OPEN`] numbers of 20 digits.
+/// The longest cursor: [`MAX_OPEN`] numbers of 20 digits, and the origin.
 pub const MAX_CURSOR_LEN: usize = 24_576;
-const CURSOR_VERSION: &str = "gw1.";
+/// `gw1.` had no origin. A server of another release answers a cursor of this one with "drop
+/// everything", so a gateway goes on over a rollout.
+const CURSOR_VERSION: &str = "gw2.";
+/// The longest name of an origin ([`Place::origin`]).
+const MAX_ORIGIN_LEN: usize = 64;
 
 /// What a gateway must drop. Stored as a number, sent as [`InvalidationKind::as_str`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -357,16 +361,46 @@ impl Snapshot {
     fn covers(&self, other: &Self) -> bool {
         self.xmax >= other.xmax && !self.open.iter().any(|&x| other.sees(x))
     }
+}
+
+/// How far a reader has read, and in which database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Which run of which database gave out the numbers of `seen`. A restored database gives out
+    /// numbers again that a reader has seen, so the numbers of two origins say nothing about each
+    /// other. Letters, digits and `-`.
+    pub origin: String,
+    pub seen: Snapshot,
+}
+
+impl Place {
+    /// Whether everything that `other` has seen is seen here too.
+    fn covers(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.seen.covers(&other.seen)
+    }
 
     fn cursor(&self) -> String {
-        format!("{CURSOR_VERSION}{}", self.format())
+        format!("{CURSOR_VERSION}{}.{}", self.origin, self.seen.format())
+    }
+
+    /// Reads what follows the version in a cursor.
+    fn parse(raw: &str) -> Option<Self> {
+        let (origin, seen) = raw.split_once('.')?;
+        let good = (1..=MAX_ORIGIN_LEN).contains(&origin.len())
+            && origin
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        Some(Self {
+            origin: good.then(|| origin.to_owned())?,
+            seen: Snapshot::parse(seen)?,
+        })
     }
 }
 
 /// A cursor from a gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cursor {
-    After(Snapshot),
+    After(Place),
     /// Of another release of the server.
     Unknown,
     Invalid,
@@ -378,7 +412,7 @@ impl Cursor {
             return Self::Invalid;
         }
         match raw.strip_prefix(CURSOR_VERSION) {
-            Some(rest) => Snapshot::parse(rest).map_or(Self::Invalid, Self::After),
+            Some(rest) => Place::parse(rest).map_or(Self::Invalid, Self::After),
             None => match raw.strip_prefix("gw").and_then(|r| r.split_once('.')) {
                 Some((n, _)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
                     Self::Unknown
@@ -410,8 +444,9 @@ pub enum Found {
 /// One look of a store.
 #[derive(Clone, Debug)]
 pub struct Look {
-    /// The moment of the look. `found` has everything between the asked snapshot and this one.
-    pub now: Snapshot,
+    /// The moment of the look. `found` has everything between the asked snapshot and this one,
+    /// when the asked one is of the same origin.
+    pub now: Place,
     /// The rows that this snapshot sees may be gone.
     pub swept: Option<Snapshot>,
     pub found: Found,
@@ -430,7 +465,7 @@ pub trait GatewayInvalidationStore: Send + Sync {
 
 /// What one look for all found: everything between `from` and `look.now`.
 struct Shared {
-    from: Snapshot,
+    from: Place,
     look: Look,
     at: Instant,
 }
@@ -446,7 +481,7 @@ enum Told {
 }
 
 impl Shared {
-    fn tell(&self, after: &Snapshot) -> Told {
+    fn tell(&self, after: &Place) -> Told {
         if *after == self.look.now {
             Told::Nothing
         } else if after.covers(&self.from) && self.look.now.covers(after) {
@@ -463,7 +498,7 @@ pub struct GatewayFeed {
     /// The last look for all.
     shared: watch::Sender<Option<Arc<Shared>>>,
     /// Held by the waiting request that looks for all of them; what it saw last, and when.
-    looker: Mutex<Option<(Snapshot, Instant)>>,
+    looker: Mutex<Option<(Place, Instant)>>,
     resyncs: AtomicU64,
     looks: AtomicU64,
 }
@@ -479,9 +514,9 @@ impl GatewayFeed {
         }
     }
 
-    async fn look(&self, after: Option<&Snapshot>) -> Result<Look> {
+    async fn look(&self, after: Option<&Place>) -> Result<Look> {
         self.looks.fetch_add(1, Ordering::Relaxed);
-        self.store.look(after).await
+        self.store.look(after.map(|p| &p.seen)).await
     }
 
     /// A cursor that begins now.
@@ -497,7 +532,7 @@ impl GatewayFeed {
     /// What is new since `cursor`. Waits up to `wait` when nothing is.
     pub async fn wait_after(&self, cursor: &str, wait: Duration) -> Result<FeedPage> {
         let mut after = match Cursor::read(cursor) {
-            Cursor::After(snapshot) => snapshot,
+            Cursor::After(place) => place,
             Cursor::Unknown => {
                 let latest = self.latest().await?;
                 return Ok(self.resync(latest.cursor));
@@ -559,7 +594,7 @@ impl GatewayFeed {
             if let Some((_, at)) = &from {
                 tokio::time::sleep_until(*at + LOOK_EVERY).await;
             }
-            let from = from.map(|(snapshot, _)| snapshot);
+            let from = from.map(|(place, _)| place);
             match self.look(from.as_ref()).await {
                 Ok(look) => {
                     let at = Instant::now();
@@ -580,7 +615,7 @@ impl GatewayFeed {
         }
     }
 
-    fn page(&self, after: &Snapshot, look: &Look) -> FeedPage {
+    fn page(&self, after: &Place, look: &Look) -> FeedPage {
         let cursor = look.now.cursor();
         if is_lost(after, look) {
             return self.resync(cursor);
@@ -645,10 +680,13 @@ impl GatewayFeed {
     }
 }
 
-/// Whether a reader at `after` can have missed something: rows that it did not see are swept, or
-/// it is ahead of the database (which was restored, or is another one).
-fn is_lost(after: &Snapshot, look: &Look) -> bool {
-    after.xmax > look.now.xmax || look.swept.as_ref().is_some_and(|s| !after.covers(s))
+/// Whether a reader at `place` can have missed something: rows that it did not see are swept, or
+/// its numbers are not of this run of this database (which was restored, or is another one).
+fn is_lost(place: &Place, look: &Look) -> bool {
+    let after = &place.seen;
+    place.origin != look.now.origin
+        || after.xmax > look.now.seen.xmax
+        || look.swept.as_ref().is_some_and(|s| !after.covers(s))
 }
 
 #[cfg(test)]
@@ -690,35 +728,59 @@ mod tests {
         assert_eq!(Snapshot::parse(&too_many.format()), None);
         // The longest cursor is one that the server takes back.
         let top = u64::MAX - MAX_OPEN as u64;
-        let longest = Snapshot::new(u64::MAX, (top..u64::MAX).collect());
+        let longest = Place {
+            origin: "9".repeat(MAX_ORIGIN_LEN),
+            seen: Snapshot::new(u64::MAX, (top..u64::MAX).collect()),
+        };
         assert_eq!(Cursor::read(&longest.cursor()), Cursor::After(longest));
     }
 
     #[test]
     fn a_cursor_of_another_release_is_not_an_error() {
-        let s = Snapshot::parse("100:104:100,103").unwrap();
+        let s = Place::parse("17-5.100:104:100,103").unwrap();
+        assert_eq!(s.cursor(), "gw2.17-5.100:104:100,103");
         assert_eq!(Cursor::read(&s.cursor()), Cursor::After(s));
-        assert_eq!(Cursor::read("gw2.whatever"), Cursor::Unknown);
-        for bad in ["", "gw", "gw.", "gwx.1", "gw1.", "gw1.1:2", "latest", "%%%"] {
+        assert_eq!(Cursor::read("gw1.100:104:100,103"), Cursor::Unknown);
+        let long_origin = format!("gw2.{}.1:2:", "a".repeat(MAX_ORIGIN_LEN + 1));
+        for bad in [
+            "",
+            "gw",
+            "gw.",
+            "gwx.1",
+            "gw2.",
+            "gw2.1:2",
+            "gw2.1:2:",
+            "gw2..1:2:",
+            "gw2.a_b.1:2:",
+            "gw2.a.1:2",
+            &long_origin,
+            "latest",
+            "%%%",
+        ] {
             assert_eq!(Cursor::read(bad), Cursor::Invalid, "{bad:?}");
         }
-        let long = format!("gw1.1:2:{}", "1".repeat(MAX_CURSOR_LEN));
+        let long = format!("gw2.a.1:2:{}", "1".repeat(MAX_CURSOR_LEN));
         assert_eq!(Cursor::read(&long), Cursor::Invalid);
     }
 
     #[test]
     fn a_reader_is_lost_only_when_something_it_did_not_see_is_swept() {
         let snap = |s: &str| Snapshot::parse(s).unwrap();
-        let lost = |after: &str, now: &str, swept: Option<&str>| {
+        let at = |origin: &str, s: &str| Place {
+            origin: origin.into(),
+            seen: snap(s),
+        };
+        let lost_in = |origin: &str, after: &str, now: &str, swept: Option<&str>| {
             is_lost(
-                &snap(after),
+                &at(origin, after),
                 &Look {
-                    now: snap(now),
+                    now: at("a", now),
                     swept: swept.map(snap),
                     found: Found::Items(vec![]),
                 },
             )
         };
+        let lost = |after: &str, now: &str, swept: Option<&str>| lost_in("a", after, now, swept);
         assert!(!lost("10:10:", "20:20:", None));
         assert!(!lost("10:10:", "20:20:", Some("10:10:")));
         assert!(lost("10:10:", "20:20:", Some("11:11:")));
@@ -729,6 +791,9 @@ mod tests {
         assert!(!lost("7:19:7", "7:20:7", Some("7:15:7")));
         // From the future.
         assert!(lost("21:21:", "20:20:", None));
+        // Of the database before it was restored; the new one has gone past the number since.
+        assert!(lost_in("b", "10:10:", "20:20:", None));
+        assert!(!at("a", "20:20:").covers(&at("b", "10:10:")));
     }
 
     #[test]

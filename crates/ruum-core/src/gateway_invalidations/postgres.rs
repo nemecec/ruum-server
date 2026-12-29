@@ -2,7 +2,7 @@
 
 use super::{
     Found, GatewayInvalidationStore, InvalidationItem, InvalidationKind, Look, MAX_ITEMS, MAX_SCAN,
-    NewInvalidation, Snapshot,
+    NewInvalidation, Place, Snapshot,
 };
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};
@@ -16,6 +16,30 @@ use uuid::Uuid;
 /// the workspace of the row or for the system.
 pub async fn record_in(conn: &mut PgConnection, inv: &NewInvalidation) -> Result<()> {
     record_about(conn, inv, &[]).await
+}
+
+/// The row of a change of rights that the checks see from now on, about `nodes` (none named: any).
+/// It does not ask whether the workspace has an app: the worker of the outbox reads in the snapshot
+/// of its beginning, and the first app of the workspace can be younger.
+pub(crate) async fn record_applied_rights(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    nodes: &[Uuid],
+) -> Result<()> {
+    sqlx::query(
+        "insert into gateway_invalidations (tenant_id, kind) select $1, $2 \
+         where cardinality($3::uuid[]) = 0 or exists ( \
+             select 1 from unnest($3::uuid[]) c (id) \
+             left join nodes n on n.tenant_id = $1 and n.id = c.id \
+             where n.id is null or n.kind not in ('file', 'link')) \
+         on conflict do nothing",
+    )
+    .bind(tenant.0)
+    .bind(InvalidationKind::TenantAccessChanged.as_i16())
+    .bind(nodes)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// [`record_in`] for a change of `nodes`. The kinds that name a whole workspace make a row only
@@ -146,16 +170,21 @@ fn snapshot(raw: &str) -> Result<Snapshot> {
 #[async_trait]
 impl GatewayInvalidationStore for PgGatewayInvalidations {
     async fn look(&self, after: Option<&Snapshot>) -> Result<Look> {
-        let (now, swept, how, items): (String, Option<String>, i32, serde_json::Value) =
-            sqlx::query_as(
-                "select snap, swept_snap, how, items \
+        type Read = (String, String, Option<String>, i32, serde_json::Value);
+        // The origin: a database that is restored runs in a server that started later, also when it
+        // is restored in place, and a promoted standby is another server.
+        let (origin, now, swept, how, items): Read = sqlx::query_as(
+            "select (extract(epoch from pg_postmaster_start_time()) * 1000000)::bigint::text \
+                        || '-' || (select oid::text from pg_database \
+                                   where datname = current_database()), \
+                        snap, swept_snap, how, items \
                  from ruum_gateway_invalidations_read($1::text::pg_snapshot, $2, $3)",
-            )
-            .bind(after.map(Snapshot::format))
-            .bind(self.max_items as i32)
-            .bind(self.max_scan as i32)
-            .fetch_one(&self.pool)
-            .await?;
+        )
+        .bind(after.map(Snapshot::format))
+        .bind(self.max_items as i32)
+        .bind(self.max_scan as i32)
+        .fetch_one(&self.pool)
+        .await?;
         let found = match how {
             0 => Found::Items(
                 rows::<Row>(items)?
@@ -176,7 +205,10 @@ impl GatewayInvalidationStore for PgGatewayInvalidations {
             _ => Found::TooMany,
         };
         Ok(Look {
-            now: snapshot(&now)?,
+            now: Place {
+                origin,
+                seen: snapshot(&now)?,
+            },
             swept: swept.as_deref().map(snapshot).transpose()?,
             found,
         })
