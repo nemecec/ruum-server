@@ -15,7 +15,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p ruum-server && \
     install -D -m 0755 target/release/ruum-server /out/ruum-server
 
+# pg_dump 17 for the export of a customer database (card DS-4; crates/ruum-dbengine export.rs): the
+# client, and the libraries that it needs and that distroless does not have, from the packages of Debian 12
+# and PostgreSQL. ruum-server-pg-dump.sh also takes the record of each package, so that the scan
+# knows it, and its licence.
+FROM postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8 AS pgdump
+COPY deploy/images/ruum-server-pg-dump.sh /tmp/collect.sh
+RUN bash /tmp/collect.sh /out
+
 FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=pgdump /out/ /
+ENV RUUM_PG_DUMP=/usr/lib/postgresql/17/bin/pg_dump
+# The build stops here when a library is missing.
+RUN ["/usr/lib/postgresql/17/bin/pg_dump", "--version"]
 COPY --from=build /out/ruum-server /app/ruum-server
 COPY migrations /app/migrations
 ENV RUUM_MIGRATIONS_DIR=/app/migrations RUUM_BIND=0.0.0.0:8491 RUUM_DAV_BIND=0.0.0.0:8492
