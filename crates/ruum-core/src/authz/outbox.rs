@@ -1370,12 +1370,8 @@ async fn apply_rows(
     {
         // The gateways heard of the change when it was committed. What they asked since then got
         // the rights of before: the checks see the change only from here on (card GW-FEED).
-        crate::gateway_invalidations::postgres::record_about(
-            &mut *conn,
-            &crate::gateway_invalidations::NewInvalidation::tenant_access_changed(tenant),
-            &nodes,
-        )
-        .await?;
+        crate::gateway_invalidations::postgres::record_applied_rights(&mut *conn, tenant, &nodes)
+            .await?;
     }
     Ok(out)
 }
@@ -1964,7 +1960,7 @@ mod tests {
 
     /// The checks see a change of rights only when the outbox applied it. A gateway that asked
     /// between the commit and then got the rights of before, so it hears of the change again. A
-    /// new node, a file, and a workspace without apps are no news (card GW-FEED).
+    /// new node and a file are no news (card GW-FEED).
     #[sqlx::test(migrations = "../../migrations")]
     async fn an_applied_change_of_rights_tells_the_gateways(pool: PgPool) {
         use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
@@ -1974,7 +1970,7 @@ mod tests {
 
         async fn news(pool: &PgPool, t: TenantId, updates: &[RelationshipUpdate]) -> Vec<String> {
             let feed = PgGatewayInvalidations::new(pool.clone());
-            let before = feed.look(None).await.unwrap().now;
+            let before = feed.look(None).await.unwrap().now.seen;
             let mut tx = ttx(pool, t).await;
             let id = enqueue(&mut tx, t, updates).await.unwrap();
             tx.commit().await.unwrap();
@@ -1990,11 +1986,11 @@ mod tests {
         let (t, u) = pg_tenant(&pool).await;
         let app = pg_app_node(&pool, t, u).await;
         let on_the_app = viewer(&app.to_string(), "u1");
-        assert!(
-            news(&pool, t, std::slice::from_ref(&on_the_app))
-                .await
-                .is_empty(),
-            "no app yet"
+        // The worker cannot see an app that is younger than its snapshot, so it does not ask.
+        assert_eq!(
+            news(&pool, t, std::slice::from_ref(&on_the_app)).await,
+            ["tenant_access_changed"],
+            "no app that the worker sees"
         );
         let mut tx = ttx(&pool, t).await;
         sqlx::query("insert into apps (tenant_id, node_id, slug) values ($1, $2, 'news')")
