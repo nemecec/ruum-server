@@ -1325,8 +1325,8 @@ do not federate in the first version of federation (typed nodes are read-only pl
   stored batch never fails for its counts. The ingest takes room for the charge and queue space, routes, meters, then
   stores logs, metrics and traces in this order: a batch that is refused before the metering is not
   charged, one that is cancelled during the routing is; what a store refuses after it is charged (P-98).
-  The routing refuses a batch only while it has written nothing. When it fails after it made,
-  reopened or moved an issue, the batch is stored and charged once, its other new errors carry
+  The routing refuses a batch only before its first write. When it fails after it tried to make,
+  reopen or move an issue, the batch is stored and charged once, its other new errors carry
   `ruum.issue.unmapped`, and the sender sees a success (T-589). `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
   Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
