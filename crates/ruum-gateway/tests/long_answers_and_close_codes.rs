@@ -1,5 +1,6 @@
 //! Recheck of long HTTP answers and WebSocket close codes (card LR-3, finding F-2), against the
-//! T-6 world of `tests/support` and a counted core.
+//! T-6 world of `tests/support` and a counted core. The rules of a silent core are in
+//! `ruum_gateway`'s `recheck`.
 
 mod support;
 
@@ -16,7 +17,7 @@ use ruum_core::identity::app_sign_in::wire::{
     PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
-use ruum_gateway::core_api::{CHECK_TTL, CoreApi, CoreResult};
+use ruum_gateway::core_api::{CHECK_TTL, CoreApi, CoreResult, HttpCore};
 use ruum_gateway::host::{MemoryHostLookup, Resolved, parse};
 use ruum_gateway::invalidations::Changes;
 use ruum_gateway::proxy::ProxyConfig;
@@ -37,6 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 const T: Duration = Duration::from_secs(20);
+const FILE_PART: bytes::Bytes = bytes::Bytes::from_static(&[b'f'; 1000]);
 
 async fn send(w: &World, req: Req) -> Resp {
     gateway::http::send(w.gateway, &req, T)
@@ -90,7 +92,7 @@ async fn recv_close(
     bound: Duration,
 ) -> Option<(WsFrame, Duration)> {
     while since.elapsed() < bound {
-        let left = bound.saturating_duration_since(since.elapsed());
+        let left = bound.saturating_sub(since.elapsed());
         match c.recv(left.min(Duration::from_millis(500))).await {
             Ok(Some(f)) if f.opcode == 8 => return Some((f, since.elapsed())),
             Ok(Some(_)) => {}
@@ -128,6 +130,26 @@ async fn streaming_app(label: &'static str) -> String {
                     .body(Body::from_stream(first.chain(futures::stream::pending())))
                     .unwrap()
             }
+            // A file that says its length, or not, and takes a minute.
+            path @ ("/file" | "/file-with-length") => {
+                let stream = futures::stream::unfold(0u32, |n| async move {
+                    if n > 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    (n < 600).then(|| (Ok::<_, std::io::Error>(FILE_PART), n + 1))
+                });
+                let r = Response::builder().header("content-type", "application/octet-stream");
+                let r = match path {
+                    "/file" => r,
+                    _ => r.header("content-length", 600 * FILE_PART.len()),
+                };
+                r.body(Body::from_stream(stream)).unwrap()
+            }
+            // An app that holds the request before it answers.
+            "/late" => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Response::new(Body::from("late news"))
+            }
             _ => Response::new(Body::from(label)),
         }
     });
@@ -149,9 +171,8 @@ async fn open_stream(
 ) -> (TcpStream, Vec<u8>) {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let cookie_line = cookie.map_or_else(String::new, |c| format!("Cookie: {c}\r\n"));
-    let head = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\n{cookie_line}Connection: close\r\n\r\n"
-    );
+    let head =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{cookie_line}Connection: close\r\n\r\n");
     s.write_all(head.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     let deadline = Instant::now() + T;
@@ -188,7 +209,7 @@ async fn stream_closed_within(
     let mut seen = Vec::new();
     let mut chunk = [0u8; 4096];
     while since.elapsed() < bound {
-        let left = bound.saturating_duration_since(since.elapsed());
+        let left = bound.saturating_sub(since.elapsed());
         match tokio::time::timeout(left, s.read(&mut chunk)).await {
             Ok(Ok(0)) | Ok(Err(_)) => return Some((since.elapsed(), seen)),
             Ok(Ok(n)) => seen.extend_from_slice(&chunk[..n]),
@@ -275,6 +296,356 @@ async fn a_removed_role_ends_an_open_stream_within_5_seconds() {
 
     // Positive control: the other person's stream keeps going over the same time.
     assert_stream_keeps_going(&mut kept_s, Duration::from_secs(6), "kept stream").await;
+}
+
+/// The end of a download as a client sees it: the bytes, and whether it says that all arrived.
+async fn download(url: &str, client: &reqwest::Client, cookie: &str) -> (usize, bool) {
+    let mut r = client
+        .get(url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let mut got = 0;
+    loop {
+        match r.chunk().await {
+            Ok(Some(c)) => got += c.len(),
+            Ok(None) => return (got, true),
+            Err(_) => return (got, false),
+        }
+    }
+}
+
+/// An app with a member, on a gateway that rechecks soon.
+async fn soon() -> (World, App, User, String, String) {
+    let w = World::with(Opts {
+        proxy: ProxyConfig {
+            answer_recheck_after: Duration::from_millis(500),
+            ws_recheck: Duration::from_millis(250),
+            ..ProxyConfig::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let url = streaming_app("live").await;
+    let t = w.seed_tenant("acme").await.unwrap();
+    let a = w.seed_app(&t, "garden", Access::Platform).await.unwrap();
+    let d = w.seed_node_deployment(&a, Env::Live, &url).await.unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let user = w.seed_user(&t, "mari").await.unwrap();
+    let member = Relation::Role("member".into());
+    w.grant(&user, &a, &member).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+    let cookie = session(&w, &user, &host).await;
+    (w, a, user, host, cookie)
+}
+
+/// A download that is cut is broken for the client, never a complete file: with the app's
+/// `Content-Length` and without, straight from the gateway (HTTP/1.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_download_never_looks_complete() {
+    let (w, a, user, host, cookie) = soon().await;
+    let client = reqwest::Client::builder()
+        .resolve(&host, w.gateway)
+        .build()
+        .unwrap();
+    let port = w.gateway.port();
+    let cut = |path: &'static str| {
+        let (url, client, cookie) = (
+            format!("http://{host}:{port}{path}"),
+            client.clone(),
+            cookie.clone(),
+        );
+        tokio::spawn(async move { download(&url, &client, &cookie).await })
+    };
+    let downloads = [cut("/file"), cut("/file-with-length")];
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.revoke(&user, &a, &Relation::Role("member".into()))
+        .await
+        .unwrap();
+    for d in downloads {
+        let (got, complete) = d.await.unwrap();
+        assert!(got > 0 && got < 600 * FILE_PART.len(), "{got}");
+        assert!(
+            !complete,
+            "a cut download looked complete after {got} bytes"
+        );
+    }
+}
+
+/// The same behind Caddy, the edge of Ruum, where browsers speak HTTP/2. Needs Docker with the host
+/// network (the build server):
+/// `cargo test -p ruum-gateway --test long_answers_and_close_codes behind_caddy -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker"]
+async fn a_cut_download_never_looks_complete_behind_caddy() {
+    struct Caddy(String);
+    impl Drop for Caddy {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "-f", &self.0])
+                .output();
+        }
+    }
+    let (w, a, user, host, cookie) = soon().await;
+    let port = listen().await.local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("lr3-caddy-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Caddyfile");
+    std::fs::write(
+        &file,
+        format!(
+            "{{\n\tadmin off\n\tskip_install_trust\n\tauto_https disable_redirects\n}}\n\
+             https://{host}:{port} {{\n\ttls internal\n\treverse_proxy {}\n}}\n",
+            w.gateway
+        ),
+    )
+    .unwrap();
+    let versions = include_str!("../../../deploy/staging/versions.env");
+    let version = versions
+        .lines()
+        .find_map(|l| l.strip_prefix("CADDY_VERSION="))
+        .unwrap()
+        .trim_matches('"');
+    let caddy = Caddy(format!("lr3-caddy-{}", Uuid::now_v7().simple()));
+    let started = std::process::Command::new("docker")
+        .args(["run", "-d", "--network", "host", "--name", &caddy.0, "-v"])
+        .arg(format!("{}:/etc/caddy/Caddyfile:ro", file.display()))
+        .arg(format!("caddy:{version}-alpine"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+
+    let builder = || {
+        reqwest::Client::builder()
+            .tls_danger_accept_invalid_certs(true)
+            .resolve(&host, SocketAddr::from(([127, 0, 0, 1], port)))
+    };
+    let clients = [
+        (http::Version::HTTP_2, builder().build().unwrap()),
+        (
+            http::Version::HTTP_11,
+            builder().http1_only().build().unwrap(),
+        ),
+    ];
+    let mut downloads = Vec::new();
+    for (version, client) in clients {
+        let base = format!("https://{host}:{port}");
+        let end = Instant::now() + T;
+        let r = loop {
+            match client.get(&base).header("cookie", &cookie).send().await {
+                Ok(r) => break r,
+                Err(e) => assert!(Instant::now() < end, "{e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!((r.status().as_u16(), r.version()), (200, version));
+        for path in ["/file", "/file-with-length"] {
+            let (url, client, cookie) = (format!("{base}{path}"), client.clone(), cookie.clone());
+            let d = tokio::spawn(async move { download(&url, &client, &cookie).await });
+            downloads.push((format!("{version:?} {path}"), d));
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.revoke(&user, &a, &Relation::Role("member".into()))
+        .await
+        .unwrap();
+    for (what, d) in downloads {
+        let (got, complete) = d.await.unwrap();
+        println!("{what}: {got} bytes, complete: {complete}");
+        assert!(got > 0 && got < 600 * FILE_PART.len(), "{what}: {got}");
+        assert!(!complete, "{what}: looked complete after {got} bytes");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An app that holds a request for long: a right that is gone when it answers gets nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_answer_is_checked_before_it_goes_out() {
+    let (w, a, user, host, cookie) = soon().await;
+    let get = || send(&w, Req::get(&host, "/late").header("Cookie", &cookie));
+    let r = get().await;
+    assert_eq!((r.status, r.text().as_str()), (200, "late news"));
+    let lose = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.revoke(&user, &a, &Relation::Role("member".into()))
+            .await
+            .unwrap();
+        w.gw.drop_all();
+    };
+    let (r, ()) = tokio::join!(get(), lose);
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(!r.text().contains("late news"));
+}
+
+/// What the gateway meets on its way to the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Road {
+    Open,
+    /// Every connection ends and no new one works: the core restarts.
+    Closed,
+    /// Connections work, and nothing comes back.
+    Silent,
+}
+
+/// A relay to the core at `to` whose road the test changes.
+async fn relay(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<Road>) {
+    let (set, road) = tokio::sync::watch::channel(Road::Open);
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let mut road = road.clone();
+            tokio::spawn(async move {
+                let now = *road.borrow_and_update();
+                match now {
+                    Road::Closed => {}
+                    Road::Silent => {
+                        let _ = road.wait_for(|r| *r == Road::Closed).await;
+                    }
+                    Road::Open => {
+                        let mut core = TcpStream::connect(to).await.unwrap();
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut from, &mut core) => return,
+                            _ = road.changed() => {}
+                        }
+                        // A silent core keeps its connections.
+                        if *road.borrow() == Road::Silent {
+                            let _ = road.wait_for(|r| *r == Road::Closed).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, set)
+}
+
+/// A rollout of the core under open answers and WebSockets (run 76, point 1): a short silence cuts
+/// none, new requests get `503` meanwhile, a right that ended is cut when the core is back, and a
+/// core that stays away ends all of them within the agreed time, not all at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollout_of_the_core_cuts_nothing_and_a_long_silence_everything() {
+    const EACH: usize = 12;
+    let w = World::new().await.unwrap();
+    let echo = WsEcho::start().await;
+    let stream_url = streaming_app("live").await;
+    let t = w.seed_tenant("acme").await.unwrap();
+    let member = Relation::Role("member".into());
+    let (kept, lost) = (
+        w.seed_user(&t, "kept").await.unwrap(),
+        w.seed_user(&t, "lost").await.unwrap(),
+    );
+    let (to_core, road) = relay(w.internal).await;
+    let gw = Arc::new(Gateway::new(
+        Config {
+            apps_domain: APPS_DOMAIN.into(),
+            platform_url: ISSUER.into(),
+            ui_origin: ISSUER.into(),
+        },
+        w.hosts.clone(),
+        Arc::new(HttpCore::new(&format!("http://{to_core}")).unwrap()),
+        UserTokenSigner::generate(ISSUER),
+        Arc::new(NoSiteFiles),
+    ));
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(ruum_gateway::serve(listener, gw.clone()));
+    let mut cookies = Vec::new();
+    let mut apps = Vec::new();
+    for (slug, url) in [("stream", &stream_url), ("socket", &echo.url)] {
+        let a = w.seed_app(&t, slug, Access::Platform).await.unwrap();
+        let d = w.seed_node_deployment(&a, Env::Live, url).await.unwrap();
+        w.set_live(&a, &d).await.unwrap();
+        gw.upstreams.set(d.id.parse().unwrap(), url);
+        let host = format!("{slug}.acme.{APPS_DOMAIN}");
+        for user in [&kept, &lost] {
+            w.grant(user, &a, &member).await.unwrap();
+            cookies.push(session(&w, user, &host).await);
+        }
+        apps.push((a, host));
+    }
+    let (stream_host, socket_host) = (&apps[0].1, &apps[1].1);
+    let mut kept_streams = Vec::new();
+    let mut kept_sockets = Vec::new();
+    for _ in 0..EACH {
+        let (s, _) = open_stream(addr, stream_host, "/stream", Some(&cookies[0]), "live-0").await;
+        kept_streams.push(s);
+        let req = upgrade(socket_host, "/ws").header("Cookie", &cookies[2]);
+        kept_sockets.push(open_ws(addr, req).await);
+    }
+    let (mut lost_stream, _) =
+        open_stream(addr, stream_host, "/stream", Some(&cookies[1]), "live-0").await;
+    let mut lost_socket = open_ws(
+        addr,
+        upgrade(socket_host, "/ws").header("Cookie", &cookies[3]),
+    )
+    .await;
+    let all_go_on = async |streams: &mut Vec<TcpStream>, sockets: &mut Vec<WsClient>| {
+        for s in streams {
+            assert_stream_keeps_going(s, Duration::from_millis(250), "over a rollout").await;
+        }
+        for s in sockets {
+            assert!(echoes(s, "still here").await, "a WebSocket closed");
+        }
+    };
+    all_go_on(&mut kept_streams, &mut kept_sockets).await;
+
+    // The core is away for 5 s.
+    road.send_replace(Road::Closed);
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    let req = Req::get(stream_host, "/").header("Cookie", &cookies[0]);
+    let r = gateway::http::send(addr, &req, T).await.unwrap();
+    assert_eq!(r.status, 503);
+    // The right ends in this time; nobody can tell the gateway.
+    for (a, _) in &apps {
+        w.revoke(&lost, a, &member).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    road.send_replace(Road::Open);
+    let back = Instant::now();
+    let (stream, socket) = tokio::join!(
+        stream_closed_within(&mut lost_stream, back, Duration::from_secs(5)),
+        recv_close(&mut lost_socket, back, Duration::from_secs(5)),
+    );
+    assert!(stream.is_some(), "an answer outlived its right");
+    assert_eq!(socket.unwrap().0.close_code(), Some(1008));
+    all_go_on(&mut kept_streams, &mut kept_sockets).await;
+
+    // The core takes questions and answers none.
+    road.send_replace(Road::Silent);
+    let from = Instant::now();
+    let bound = Duration::from_secs(15);
+    let (streams, sockets) = tokio::join!(
+        futures::future::join_all(
+            kept_streams
+                .iter_mut()
+                .map(|s| stream_closed_within(s, from, bound))
+        ),
+        futures::future::join_all(kept_sockets.iter_mut().map(|s| recv_close(s, from, bound))),
+    );
+    let mut ends: Vec<Duration> = streams.into_iter().map(|s| s.unwrap().0).collect();
+    for s in sockets {
+        let (frame, took) = s.unwrap();
+        assert_eq!(frame.close_code(), Some(1008));
+        ends.push(took);
+    }
+    ends.sort();
+    println!("a silent core: ends {ends:?}");
+    assert!(ends[0] >= Duration::from_secs(6), "{:?}", ends[0]);
+    // 3 s of the cache, 10 s of the last yes.
+    assert!(
+        ends[2 * EACH - 1] <= Duration::from_millis(13_500),
+        "{ends:?}"
+    );
+    assert!(
+        ends[2 * EACH - 1] - ends[0] >= Duration::from_secs(1),
+        "{ends:?}"
+    );
+    until("open requests", 0, || gw.sandboxes.open_requests()).await;
+    server.abort();
 }
 
 /// Uses the invalidation feed (card GW-FEED) together with the recheck: once a stream is already
@@ -528,8 +899,12 @@ async fn a_download_goes_on_over_a_publish_until_the_old_instance_stops() {
     assert!(took <= bound, "{took:?}");
 
     // The kept person's download is still alive until the old instance stops.
-    assert_stream_keeps_going(&mut kept_dl, Duration::from_secs(1), "kept download before stop")
-        .await;
+    assert_stream_keeps_going(
+        &mut kept_dl,
+        Duration::from_secs(1),
+        "kept download before stop",
+    )
+    .await;
     w.stop_instance(&v1).await.unwrap();
     let (closed, _) = stream_closed_within(&mut kept_dl, Instant::now(), Duration::from_secs(5))
         .await
@@ -658,11 +1033,7 @@ async fn websockets_close_with_1012_on_publish_1008_on_lost_right_and_1001_on_sl
         assert!(echoes(&mut s, &format!("s{i}")).await);
         sockets.push(s);
     }
-    let mut control = open_ws(
-        w.gateway,
-        upgrade(&other_host, "/ws").header("Cookie", &c2),
-    )
-    .await;
+    let mut control = open_ws(w.gateway, upgrade(&other_host, "/ws").header("Cookie", &c2)).await;
     assert!(echoes(&mut control, "ctrl").await);
 
     // 1. Publish v2: every socket on `garden` closes with 1012 within 5 s; `orchard` stays open.
@@ -831,6 +1202,7 @@ fn percentiles(what: &str, mut times: Vec<Duration>) {
 ///
 /// Run on the build server:
 /// ```sh
+/// ulimit -n 65536 # each open answer needs 4 of them here
 /// cargo test -p ruum-gateway --release --test long_answers_and_close_codes \
 ///   measure_recheck_load_at_open_request_cap -- --ignored --nocapture
 /// ```
@@ -898,14 +1270,8 @@ async fn measure_recheck_load_at_open_request_cap() {
                 let cookie = (!public).then(|| format!("__Host-ruum_app=s-{app_idx}-{u}"));
                 let host_name = host_name.clone();
                 async move {
-                    let (s, _) = open_stream(
-                        gw_addr,
-                        &host_name,
-                        "/quiet",
-                        cookie.as_deref(),
-                        "open",
-                    )
-                    .await;
+                    let (s, _) =
+                        open_stream(gw_addr, &host_name, "/quiet", cookie.as_deref(), "open").await;
                     s
                 }
             }))
@@ -923,7 +1289,19 @@ async fn measure_recheck_load_at_open_request_cap() {
         let d0 = core.deployments.load(Ordering::SeqCst);
         let s0 = core.sessions.load(Ordering::SeqCst);
         let started = Instant::now();
-        tokio::time::sleep(window).await;
+        // The most questions in any 100 ms: rechecks are spread, not all at once.
+        let asked = || {
+            hosts.lookups()
+                + core.deployments.load(Ordering::SeqCst)
+                + core.sessions.load(Ordering::SeqCst)
+        };
+        let (mut last, mut peak) = (asked(), 0);
+        while started.elapsed() < window {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = asked();
+            peak = peak.max(now - last);
+            last = now;
+        }
         let elapsed = started.elapsed().as_secs_f64();
         let dh = hosts.lookups() - h0;
         let dd = core.deployments.load(Ordering::SeqCst) - d0;
@@ -931,7 +1309,8 @@ async fn measure_recheck_load_at_open_request_cap() {
         assert_eq!(gw.sandboxes.open_requests(), CAP);
         println!(
             "{mode}: open={CAP} window={elapsed:.2}s host_lookups={dh} ({:.1}/s) \
-             deployments={dd} ({:.1}/s) sessions={ds} ({:.1}/s)",
+             deployments={dd} ({:.1}/s) sessions={ds} ({:.1}/s) \
+             peak={peak} in 100 ms",
             dh as f64 / elapsed,
             dd as f64 / elapsed,
             ds as f64 / elapsed,
@@ -940,7 +1319,8 @@ async fn measure_recheck_load_at_open_request_cap() {
         // Free one slot and measure short-request probe latency while 1023 streams recheck.
         streams.pop();
         until("open requests", CAP - 1, || gw.sandboxes.open_requests()).await;
-        let probe_host = &app_hosts[0];
+        // In the workspace with the free place: the others have their share.
+        let probe_host = app_hosts.last().unwrap();
         let mut latencies = Vec::with_capacity(50);
         for _ in 0..50 {
             let mut req = Req::get(probe_host, "/");
