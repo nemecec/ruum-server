@@ -370,7 +370,9 @@ pub trait EventStore: Send + Sync {
     /// subscription is active.
     async fn start(&self, lease: &Lease, extend: Duration) -> Result<Option<Item>>;
 
-    /// Ends a try. `None`: the lease is not the current one any more, and nothing changed.
+    /// Ends a try. `None`: the lease is not the current one any more, and nothing changed. A lease
+    /// that ran out is the current one until a round of claims ends it: nobody else has the
+    /// delivery until then, and to take the late answer saves the receiver a repeat.
     async fn done(&self, lease: &Lease, outcome: Outcome) -> Result<Option<Done>>;
 
     /// One step of the clean-up of a tenant: about `limit` rows. How many rows it changed; less

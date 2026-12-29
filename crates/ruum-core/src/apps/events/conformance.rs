@@ -683,11 +683,15 @@ async fn leases(h: &Pair) {
     let done = h.a.done(&c.lease, Outcome::Delivered).await.unwrap();
     assert!(done.is_none(), "a repeated answer changes nothing");
 
+    // A late answer counts while no round of claims has ended the lease.
+    h.b.start(&claimed[3].lease, LONG).await.unwrap().unwrap();
     // The leases run out: one that never started goes back as it was, a started one failed.
     h.b.start(&claimed[1].lease, LONG).await.unwrap().unwrap();
     h.age(LONG + Duration::from_secs(1)).await;
     let late = h.a.start(&claimed[2].lease, LONG).await.unwrap();
     assert!(late.is_none(), "too late to start");
+    let done = h.a.done(&claimed[3].lease, Outcome::Delivered).await;
+    assert_eq!(done.unwrap().unwrap().state, DeliveryState::Delivered);
     assert_eq!(h.claim(6).await.len(), 6);
     let done = h.a.done(&claimed[2].lease, Outcome::Delivered).await;
     assert!(done.unwrap().is_none(), "a late answer after a new lease");
@@ -877,8 +881,12 @@ async fn purge(h: &Pair) {
     let leased = h.claim(4).await;
     assert_eq!(leased.len(), 3);
     let purge = async |app| {
-        while h.b.purge_app(t, app, 3).await.unwrap() > 0 {}
-        h.seen(t).await
+        loop {
+            match h.b.purge_app(t, app, 2).await.unwrap() {
+                0 => return h.seen(t).await,
+                n => assert!(n <= 2, "a step is small"),
+            }
+        }
     };
     // The receiver: the events of `other` stay for the other subscription.
     let seen = purge(app).await;
@@ -900,6 +908,13 @@ async fn purge(h: &Pair) {
                 .expect("nothing refers to the app any more");
         }
     }
+    // What comes late finds no app.
+    let p = h.a.publish(&event(t, shop), &limits()).await.unwrap();
+    assert_eq!(p, Published::NoApp);
+    assert_eq!(h.a.set_subscriptions(t, app, &both).await.unwrap(), 0);
+    let [new] = h.apps(t, u).await;
+    assert_eq!(h.a.set_subscriptions(t, new, &both).await.unwrap(), 0);
+    assert_eq!(h.seen(t).await, Seen::default());
 }
 
 async fn erasure(h: &Pair) {
@@ -1197,6 +1212,53 @@ async fn postgres_triggers_erase_people(pool: sqlx::PgPool) {
     assert_eq!(left().await, 0);
     publish().await;
     assert_eq!(left().await, 0, "a late event does not bring the ID back");
+    let mut tx = system(&pool).await;
+    let jobs: i64 = sqlx::query_scalar("select count(*) from app_event_erasure_jobs")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+}
+
+/// The jobs of erasure are done in the order that they came: many new ones do not hold up a deleted
+/// account, and one that cannot go on does not hold up the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_erasures_take_turns(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [shop, app] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[app], TOPIC).await;
+    let (stuck, next) = (UserId::new(), UserId::new());
+    for user in [stuck, next] {
+        let e = NewEvent {
+            on_behalf_of: Some(user),
+            ..event(t, shop)
+        };
+        h.a.publish(&e, &limits()).await.unwrap();
+    }
+    let mut tx = system(&pool).await;
+    let job =
+        "insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants) values ($1, $2, $3)";
+    let newer = (0..100).map(|_| (UserId::new(), false));
+    for (user, all) in [(stuck, false), (next, true)].into_iter().chain(newer) {
+        let done = sqlx::query(job).bind(t).bind(user).bind(all);
+        done.execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // Somebody holds the event of the first person.
+    let mut held = system(&pool).await;
+    sqlx::query("select 1 from app_events where on_behalf_of = $1 for update")
+        .bind(stuck)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    // One step for the first person, and the walk of the account over its tenant.
+    assert!(h.a.erase_pending(3).await.unwrap());
+    assert_eq!(h.seen(t).await.people, [stuck]);
+    held.rollback().await.unwrap();
+    // More than one page of jobs in one pass.
+    h.a.erase_pending(300).await.unwrap();
+    assert_eq!(h.seen(t).await.people, []);
     let mut tx = system(&pool).await;
     let jobs: i64 = sqlx::query_scalar("select count(*) from app_event_erasure_jobs")
         .fetch_one(&mut *tx)

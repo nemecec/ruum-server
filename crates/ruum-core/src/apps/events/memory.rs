@@ -2,7 +2,7 @@
 //! all rows, so each call is one transaction.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 struct Sub {
@@ -42,6 +42,8 @@ struct Rows {
     window: Option<Window>,
     rates: BTreeMap<NodeId, Window>,
     erased: BTreeMap<UserId, OffsetDateTime>,
+    /// The purged apps: this store cannot ask whether an app exists.
+    purged: HashSet<NodeId>,
 }
 
 impl Rows {
@@ -143,6 +145,9 @@ impl EventStore for MemoryEventStore {
     ) -> Result<u32> {
         let mut all = self.lock();
         let rows = all.entry(tenant).or_default();
+        if rows.purged.contains(&app) {
+            return Ok(0);
+        }
         let now = crate::now();
         for s in rows.subs.values_mut().filter(|s| s.app == app) {
             if !wanted.iter().any(|w| w.key() == s.wanted.key()) {
@@ -150,6 +155,9 @@ impl EventStore for MemoryEventStore {
             }
         }
         for w in wanted {
+            if rows.purged.contains(&w.source.target()) {
+                continue;
+            }
             let found = rows
                 .subs
                 .values_mut()
@@ -182,6 +190,9 @@ impl EventStore for MemoryEventStore {
         let mut all = self.lock();
         let total = all.values().map(Rows::stored).sum();
         let rows = all.entry(e.tenant).or_default();
+        if rows.purged.contains(&e.app) {
+            return Ok(Published::NoApp);
+        }
         let now = crate::now();
         let never = (OffsetDateTime::UNIX_EPOCH, 0);
         let window = count(rows.window.unwrap_or(never), limits.tenant_rate, now);
@@ -487,20 +498,41 @@ impl EventStore for MemoryEventStore {
             .collect())
     }
 
-    async fn purge_app(&self, tenant: TenantId, app: NodeId, _limit: u32) -> Result<u32> {
+    async fn purge_app(&self, tenant: TenantId, app: NodeId, limit: u32) -> Result<u32> {
         let mut all = self.lock();
-        let Some(rows) = all.get_mut(&tenant) else {
-            return Ok(0);
+        let rows = all.entry(tenant).or_default();
+        rows.purged.insert(app);
+        let gone = |s: &Sub| s.app == app || s.wanted.source.target() == app;
+        let subs: Vec<Uuid> = rows
+            .subs
+            .iter()
+            .filter(|(_, s)| gone(s))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut n = 0;
+        let mut take = |yes: bool| {
+            let yes = yes && n < limit;
+            n += u32::from(yes);
+            yes
         };
-        let size = |r: &Rows| r.subs.len() + r.deliveries.len() + r.events.len() + r.rates.len();
-        let before = size(rows);
+        rows.deliveries.retain(|_, d| {
+            let yes = take(subs.contains(&d.sub));
+            if let Some(s) = rows.subs.get_mut(&d.sub)
+                && yes
+                && d.state.finished_at.is_none()
+            {
+                s.waiting -= 1;
+            }
+            !yes
+        });
+        let used: HashSet<Uuid> = rows.deliveries.values().map(|d| d.sub).collect();
         rows.subs
-            .retain(|_, s| s.app != app && s.wanted.source.target() != app);
-        let subs = &rows.subs;
-        rows.deliveries.retain(|_, d| subs.contains_key(&d.sub));
-        rows.events.retain(|_, e| e.row.app != app);
-        rows.rates.remove(&app);
-        Ok((before - size(rows)) as u32)
+            .retain(|id, s| !take(gone(s) && !used.contains(id)));
+        if !rows.subs.values().any(gone) {
+            rows.events.retain(|_, e| !take(e.row.app == app));
+            rows.rates.retain(|a, _| !take(*a == app));
+        }
+        Ok(n)
     }
 
     async fn erase_person(&self, tenant: TenantId, user: UserId, limit: u32) -> Result<u32> {
