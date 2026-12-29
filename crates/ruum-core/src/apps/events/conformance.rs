@@ -797,8 +797,13 @@ async fn clean_up(h: &Pair) {
     h.subscribe(t, shop, &[app, gone], TOPIC).await;
     let clean = async |limit: u32| {
         let mut n = 0;
-        while h.b.clean(t, limit).await.unwrap() > 0 {
+        loop {
+            let changed = h.b.clean(t, limit).await.unwrap();
+            if changed == 0 {
+                break;
+            }
             n += 1;
+            assert!(changed <= limit, "a step is small");
             assert!(n < 100, "the clean-up ends");
         }
         h.seen(t).await
@@ -1218,6 +1223,49 @@ async fn postgres_triggers_erase_people(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(jobs, 0);
+}
+
+/// A publish with an old key does not hold that key's event while it waits for a subscription: the end
+/// of a try holds the subscription and then needs the event.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_old_key_locks_its_event_last(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [shop, app] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[app], TOPIC).await;
+    let e = NewEvent {
+        key_hash: Some([4; 32]),
+        ..event(t, shop)
+    };
+    h.a.publish(&e, &limits()).await.unwrap();
+    h.age(DAY * 2).await;
+    let mut done = system(&pool).await;
+    sqlx::raw_sql(
+        "set local lock_timeout = '300ms'; \
+         select 1 from app_event_subscriptions for no key update",
+    )
+    .execute(&mut *done)
+    .await
+    .unwrap();
+    let (store, again) = (
+        h.b.clone(),
+        NewEvent {
+            id: Uuid::now_v7(),
+            ..e.clone()
+        },
+    );
+    let publish = tokio::spawn(async move { store.publish(&again, &limits()).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!publish.is_finished(), "it waits for the subscription");
+    sqlx::query("update app_events set open = open where tenant_id = $1 and id = $2")
+        .bind(t)
+        .bind(e.id)
+        .execute(&mut *done)
+        .await
+        .expect("nobody holds the event");
+    done.commit().await.unwrap();
+    assert_eq!(subscribers(publish.await.unwrap().unwrap()), 1);
+    assert_eq!(h.seen(t).await.events, 2);
 }
 
 /// The jobs of erasure are done in the order that they came: many new ones do not hold up a deleted

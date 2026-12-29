@@ -1,5 +1,6 @@
 //! The in-memory [`EventStore`] (one process): tests and a server without a database. One lock holds
-//! all rows, so each call is one transaction.
+//! all rows, so each call is one transaction. A call looks at all rows, whatever its limit: this
+//! store is for few rows.
 
 use super::*;
 use std::collections::{BTreeMap, HashSet};
@@ -72,10 +73,8 @@ impl Rows {
         ids
     }
 
-    fn remove_deliveries_of(&mut self, event: Uuid) -> u32 {
-        let before = self.deliveries.len();
+    fn remove_deliveries_of(&mut self, event: Uuid) {
         self.deliveries.retain(|_, d| d.event != event);
-        (before - self.deliveries.len()) as u32
     }
 
     fn leased(&self) -> u32 {
@@ -472,8 +471,18 @@ impl EventStore for MemoryEventStore {
         for id in rows.settled() {
             let e = &rows.events[&id];
             let kept = if e.emptied { KEY_KEPT } else { EVENT_KEPT };
-            if n < limit && e.row.published_at + kept <= now {
-                n += 1 + rows.remove_deliveries_of(id);
+            if e.row.published_at + kept > now {
+                continue;
+            }
+            let mut rest = 0;
+            rows.deliveries.retain(|_, d| {
+                let gone = d.event == id && n < limit;
+                n += u32::from(gone);
+                rest += u32::from(d.event == id && !gone);
+                !gone
+            });
+            if rest == 0 && n < limit {
+                n += 1;
                 rows.events.remove(&id);
             }
         }
@@ -503,7 +512,7 @@ impl EventStore for MemoryEventStore {
         let rows = all.entry(tenant).or_default();
         rows.purged.insert(app);
         let gone = |s: &Sub| s.app == app || s.wanted.source.target() == app;
-        let subs: Vec<Uuid> = rows
+        let subs: HashSet<Uuid> = rows
             .subs
             .iter()
             .filter(|(_, s)| gone(s))
