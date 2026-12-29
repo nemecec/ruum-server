@@ -902,7 +902,7 @@ documentation; linear. Conflicts: only the generated files (made again). **Migra
 - **WEB-48**: the settings of an app show its log fields, and a manager confirms their classes; dialogs say how many invitations end.
 - **A2W-2**: a renamed secret column stays secret, on every path of an agent.
 - **GW-FEED**: the app gateways hear of a change within a second.
-- **Integration**: both web pages shorten the long version of a template; a sign-out names its sign-ins to apps in one statement with a limit. Kimi's review of the integrated tip: being finished.
+- **Integration**: both web pages shorten the long version of a template; a sign-out names its sign-ins to apps in one statement with a limit. Kimi's review of the integrated tip: CHANGES (2, both known limits of the rollout), then **APPROVE** twice, the last on `2879311a`.
 
 Step 3 status after run 50 (`docs/STEP3.md` milestones): as after run 49.
 
@@ -911,7 +911,7 @@ Step 3 status after run 50 (`docs/STEP3.md` milestones): as after run 49.
 | run 49 (`c759fb31`) | 3513 / 0 / 17 | 520 passed | 2720 passed | 103 planned / 53 passed, 50 planned | 112 | browser 254 passed, 2 skipped; smoke 59 |
 | run 50 (`d2b424a3`) | **3572 / 0 / 18** | 520 passed | 2720 passed | 103 planned / 53 passed, 50 planned | 112 | browser **254 passed**, 2 skipped; smoke **59** |
 
-Web 895 and 487; staging as code all checks ok; no file of `deploy/` changed. Strict mutation check: the 403 mutations of the changed files run now. On `d2b424a3` 11 of 12 jobs and the images are green; one test of the supervisor that measures time failed on a slow runner (see T-612).
+Web 895 and 487; staging as code all checks ok; no file of `deploy/` changed. Strict mutation check: all **403** mutations of the changed files are noticed (36 of them are new or changed); the other 1035 of the 1438 are in files that did not change and did not run for this release. All 12 jobs and the images are green on `2879311a`; after it only numbers in the documentation changed. On `d2b424a3` one test of the supervisor that measures time failed on a slow runner (T-612); it passed on `2879311a` and six times in a row on the build server.
 
 ## Checks (2026-12-25 to 2027-01-02, `main` after the integration of run 49, on the build server)
 
