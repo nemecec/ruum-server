@@ -4223,227 +4223,179 @@ mod email_grants {
         }
     }
 
-    /// Backlog T-619: for role changes from before `role_lowered_at` was recorded at write time,
-    /// an open invitation counts as new only when its audit entry is more than a day later than
-    /// the role change. A second run changes nothing, and role changes made by the current code
-    /// are left untouched.
+    async fn apply_migration(pool: &sqlx::PgPool, sql: &'static str) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// The members of a tenant with the time of their last change to a lower role.
+    async fn lowered_times(
+        pool: &sqlx::PgPool,
+        t: TenantId,
+    ) -> std::collections::HashMap<UserId, Option<time::OffsetDateTime>> {
+        let mut tx = system(pool).await;
+        sqlx::query_as("select user_id, role_lowered_at from memberships where tenant_id = $1")
+            .bind(t)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    /// Dates the role changes of `who` as a server without `role_lowered_at` wrote them.
+    async fn as_an_older_server(pool: &sqlx::PgPool, t: TenantId, who: UserId, ago: &str) {
+        let mut tx = system(pool).await;
+        sqlx::query(
+            "update memberships set role_lowered_at = null where tenant_id = $1 and user_id = $2",
+        )
+        .bind(t)
+        .bind(who)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let n = sqlx::query(
+            "update audit set at = now() - $3::interval, data = data - 'waiting_invitations_ended' \
+             where tenant_id = $1 and action = 'member.role_changed' and target_id = $2",
+        )
+        .bind(t)
+        .bind(who.to_string())
+        .bind(ago)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert!(n > 0);
+        tx.commit().await.unwrap();
+    }
+
+    /// Dates an invitation and its audit entry.
+    async fn invited_ago(pool: &sqlx::PgPool, inv: Uuid, ago: &str) {
+        let mut tx = system(pool).await;
+        for q in [
+            "update invitations set created_at = now() - $2::interval where id::text = $1",
+            "update audit set at = now() - $2::interval where target_id = $1",
+        ] {
+            let q = sqlx::query(q).bind(inv.to_string()).bind(ago);
+            assert_eq!(q.execute(&mut *tx).await.unwrap().rows_affected(), 1);
+        }
+        tx.commit().await.unwrap();
+    }
+
+    /// Backlog T-619: for the role changes of a server without `role_lowered_at`, an open invitation
+    /// counts as new only when its audit entry is more than a day later. The changes of this release
+    /// keep their exact time, nobody loses a role, and a second run changes nothing.
     #[sqlx::test(migrations = "../../migrations")]
-    async fn postgres_the_migration_applies_the_one_day_rule_to_prior_role_changes(
-        pool: sqlx::PgPool,
-    ) {
-        const MIGRATION_0096: &str =
-            include_str!("../../../../migrations/0096_role_lowered_times.sql");
+    async fn postgres_the_migration_gives_older_role_changes_a_day(pool: sqlx::PgPool) {
+        const BEFORE: &str = include_str!("../../../../migrations/0096_role_lowered_times.sql");
         const MIGRATION: &str =
-            include_str!("../../../../migrations/0110_role_lowered_audit_times.sql");
-        /// When the change was, and for each invitation when the audit entry says it was made,
-        /// its own date, and whether it may raise the role.
-        type Case = (&'static str, &'static [(&'static str, &'static str, bool)]);
-        const CASES: [Case; 4] = [
-            // 6 minutes after the change: refused.
-            ("72 hours", &[("4314 minutes", "4314 minutes", false)]),
-            // 23 hours after the change: refused.
-            ("72 hours", &[("49 hours", "49 hours", false)]),
-            // 25 hours after the change: works.
-            ("72 hours", &[("47 hours", "47 hours", true)]),
-            // 23 hours refused while 25 hours works in the same tenant.
-            (
-                "72 hours",
-                &[
-                    ("49 hours", "49 hours", false),
-                    ("47 hours", "47 hours", true),
-                ],
-            ),
+            include_str!("../../../../migrations/0099_role_lowered_audit_times.sql");
+        /// The change was 72 hours ago. For each invitation when it was made, and whether it may
+        /// raise the role.
+        const CASES: [&[(&str, bool)]; 5] = [
+            &[("4314 minutes", false)], // 6 minutes after the change
+            &[("49 hours", false)],
+            &[("47 hours", true)],
+            &[("49 hours", false), ("47 hours", true)],
+            &[("73 hours", false)], // before the change
         ];
         let a = postgres(pool.clone());
-        for (changed, invitations) in CASES {
+        for invitations in CASES {
             let t = team(&a).await;
             let (tid, oc) = (t.tenant.id, ctx(t.tenant.id, t.owner.id));
-            let (prior, current, raised) = (
-                t.member.id,
-                joined(&a, &oc, "current").await,
-                joined(&a, &oc, "raised").await,
-            );
-            let mut sent = Vec::new();
-            for n in 0..invitations.len() {
-                let to = format!("open-t619-{n}@example.test");
-                let invited = a.tenants.invite(&oc, to, MemberRole::Admin, None).await;
-                sent.push(invited.unwrap());
-            }
-            for (who, role, content_role) in [
-                (prior, MemberRole::Admin, None),
-                (prior, MemberRole::Member, None),
-                (raised, MemberRole::Admin, None),
-            ] {
-                a.tenants
-                    .update_member(&oc, who, role, content_role)
-                    .await
-                    .unwrap();
-            }
-
-            let mut tx = system(&pool).await;
-            // Simulate `prior` and `raised` as role changes from before `role_lowered_at`:
-            // no `waiting_invitations_ended` in the audit entry, and `role_lowered_at` cleared
-            // before running 0096.
-            sqlx::query(
-                "update memberships set role_lowered_at = null \
-                 where tenant_id = $1 and user_id = $2",
-            )
-            .bind(tid)
-            .bind(prior)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update audit set at = now() - $2::interval, \
-                 data = data - 'waiting_invitations_ended' \
-                 where tenant_id = $1 and action = 'member.role_changed' \
-                   and target_id in ($3, $4)",
-            )
-            .bind(tid)
-            .bind(changed)
-            .bind(prior.to_string())
-            .bind(raised.to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-
-            for ((inv, _), (made, dated, _)) in sent.iter().zip(invitations) {
-                sqlx::query(
-                    "update invitations set created_at = now() - $2::interval where id = $1",
-                )
-                .bind(inv.id)
-                .bind(dated)
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-                let n = sqlx::query(
-                    "update audit set at = now() - $2::interval where target_id = $1",
-                )
-                .bind(inv.id.to_string())
-                .bind(made)
-                .execute(&mut *tx)
-                .await
-                .unwrap()
-                .rows_affected();
-                assert_eq!(n, 1);
-            }
-            tx.commit().await.unwrap();
-
-            // Run 0096 first, as in production before the new code writes further changes.
-            {
-                let mut tx = pool.begin().await.unwrap();
-                sqlx::raw_sql(MIGRATION_0096).execute(&mut *tx).await.unwrap();
-                tx.commit().await.unwrap();
-            }
-
-            // Now `current` is lowered by the current code (after 0096), followed by a new
-            // invitation 1 minute later.
-            for role in [MemberRole::Admin, MemberRole::Member] {
-                a.tenants
-                    .update_member(&oc, current, role, None)
-                    .await
-                    .unwrap();
-            }
-            let (after_current, after_current_token) = a
-                .tenants
-                .invite(
-                    &oc,
-                    "after-current@example.test".into(),
-                    MemberRole::Admin,
-                    None,
-                )
-                .await
-                .unwrap();
-            let mut tx = system(&pool).await;
-            let current_lowered_before: time::OffsetDateTime = sqlx::query_scalar(
-                "update memberships set role_lowered_at = now() - interval '2 hours' \
-                 where tenant_id = $1 and user_id = $2 returning role_lowered_at",
-            )
-            .bind(tid)
-            .bind(current)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update audit set at = now() - interval '2 hours' \
-                 where tenant_id = $1 and action = 'member.role_changed' and target_id = $2",
-            )
-            .bind(tid)
-            .bind(current.to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update invitations set created_at = now() - interval '119 minutes' where id = $1",
-            )
-            .bind(after_current.id)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            sqlx::query(
-                "update audit set at = now() - interval '119 minutes' where target_id = $1",
-            )
-            .bind(after_current.id.to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            tx.commit().await.unwrap();
-
-            // Run 0110, check state, then run it a second time.
-            {
-                let mut tx = pool.begin().await.unwrap();
-                sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
-                tx.commit().await.unwrap();
-            }
-            let lowered_at = |user: UserId| {
-                let pool = pool.clone();
-                async move {
-                    let mut tx = system(&pool).await;
-                    sqlx::query_scalar::<_, Option<time::OffsetDateTime>>(
-                        "select role_lowered_at from memberships \
-                         where tenant_id = $1 and user_id = $2",
-                    )
-                    .bind(tid)
-                    .bind(user)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .unwrap()
+            let prior = t.member.id;
+            let rollout = joined(&a, &oc, "rollout").await;
+            let regained = joined(&a, &oc, "regained").await;
+            let raised = joined(&a, &oc, "raised").await;
+            let current = joined(&a, &oc, "current").await;
+            let change = async |who, roles: &[MemberRole]| {
+                for role in roles {
+                    let done = a.tenants.update_member(&oc, who, *role, None).await;
+                    assert_eq!(done.unwrap().role, *role);
                 }
             };
-            let prior_first = lowered_at(prior).await;
-            assert!(prior_first.is_some());
-            assert_eq!(lowered_at(current).await, Some(current_lowered_before));
-            assert_eq!(lowered_at(raised).await, None);
-
-            // A second run changes nothing.
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
+            let invite = async |to: String| {
+                let sent = a.tenants.invite(&oc, to, MemberRole::Admin, None).await;
+                sent.unwrap()
+            };
+            use MemberRole::{Admin, Member};
+            let mut sent = Vec::new();
+            for (n, (made, _)) in invitations.iter().enumerate() {
+                let (inv, token) = invite(format!("open-day-{n}@example.test")).await;
+                invited_ago(&pool, inv.id.into(), made).await;
+                sent.push(token);
+            }
+            change(prior, &[Admin, Member]).await;
+            change(regained, &[Admin, Member, Admin]).await;
+            change(raised, &[Admin]).await;
+            for who in [prior, regained, raised] {
+                as_an_older_server(&pool, tid, who, "72 hours").await;
+            }
+            apply_migration(&pool, BEFORE).await;
+            // After that migration: an older server during the rolling update, and one of now, whose
+            // change is followed by an invitation a minute later.
+            change(rollout, &[Admin, Member]).await;
+            as_an_older_server(&pool, tid, rollout, "72 hours").await;
+            change(current, &[Admin, Member]).await;
+            let (after, after_token) = invite("after-current@example.test".into()).await;
+            invited_ago(&pool, after.id.into(), "119 minutes").await;
+            let mut tx = system(&pool).await;
+            for q in [
+                "update memberships set role_lowered_at = now() - interval '2 hours' \
+                 where tenant_id = $1 and user_id::text = $2",
+                "update audit set at = now() - interval '2 hours' \
+                 where tenant_id = $1 and target_id = $2 and action = 'member.role_changed'",
+            ] {
+                let q = sqlx::query(q).bind(tid).bind(current.to_string());
+                assert!(q.execute(&mut *tx).await.unwrap().rows_affected() > 0);
+            }
             tx.commit().await.unwrap();
-            assert_eq!(lowered_at(prior).await, prior_first);
-            assert_eq!(lowered_at(current).await, Some(current_lowered_before));
-            assert_eq!(lowered_at(raised).await, None);
+            let before = lowered_times(&pool, tid).await;
+            assert!(before[&rollout].is_none());
 
-            let me = Actor::user(prior);
-            for ((_, token), (_, _, works)) in sent.iter().zip(invitations) {
-                let accepted = a.tenants.accept_invitation(&me, token).await;
+            apply_migration(&pool, MIGRATION).await;
+            let first = lowered_times(&pool, tid).await;
+            // Only a change that an open invitation can be older than needs a time.
+            let needed = invitations.iter().any(|(_, works)| !works);
+            for who in [prior, rollout, regained] {
+                assert_eq!(first[&who].is_some(), needed, "{invitations:?}");
+                assert!(first[&who] >= before[&who]);
+            }
+            assert_eq!(first[&current], before[&current]);
+            assert_eq!(first[&raised], None);
+            apply_migration(&pool, MIGRATION).await;
+            assert_eq!(lowered_times(&pool, tid).await, first);
+            let role = async |who| a.tenants.role_of(tid, who).await.unwrap();
+            assert_eq!(role(regained).await, Some(Admin));
+            assert_eq!(role(raised).await, Some(Admin));
+
+            // `rollout` tries those that `prior` may not use; an accepted one is gone.
+            for (token, (made, works)) in sent.iter().zip(invitations) {
+                if !works {
+                    let other = a
+                        .tenants
+                        .accept_invitation(&Actor::user(rollout), token)
+                        .await;
+                    assert_eq!(code(other), ErrorCode::NotFound, "{made} {invitations:?}");
+                }
+                let accepted = a
+                    .tenants
+                    .accept_invitation(&Actor::user(prior), token)
+                    .await;
                 if *works {
-                    assert_eq!(accepted.unwrap().role, MemberRole::Admin);
+                    assert_eq!(accepted.unwrap().role, Admin, "{made} {invitations:?}");
                 } else {
                     assert_eq!(
                         code(accepted),
                         ErrorCode::NotFound,
-                        "{changed} {invitations:?}"
+                        "{made} {invitations:?}"
                     );
                 }
             }
-            // `current` can still accept the invitation created 1 minute after its new-code
-            // role change.
-            let accepted_current = a
-                .tenants
-                .accept_invitation(&Actor::user(current), &after_current_token)
-                .await
-                .unwrap();
-            assert_eq!(accepted_current.role, MemberRole::Admin);
+            let me = Actor::user(current);
+            let accepted = a.tenants.accept_invitation(&me, &after_token).await;
+            assert_eq!(accepted.unwrap().role, Admin);
         }
     }
 
@@ -4453,6 +4405,7 @@ mod email_grants {
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_the_migration_of_the_role_changes_is_quick(pool: sqlx::PgPool) {
         const MIGRATION: &str = include_str!("../../../../migrations/0096_role_lowered_times.sql");
+        const NEXT: &str = include_str!("../../../../migrations/0099_role_lowered_audit_times.sql");
         let a = postgres(pool.clone());
         let t = team(&a).await;
         let mut tx = system(&pool).await;
@@ -4487,15 +4440,23 @@ mod email_grants {
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::raw_sql(MIGRATION).execute(&mut *tx).await.unwrap();
-        let dated: i64 = sqlx::query_scalar(
-            "select count(*) from memberships where tenant_id = $1 and role_lowered_at is not null",
-        )
-        .bind(t.tenant.id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        assert!(dated >= 40_000, "{dated}");
+        for migration in [MIGRATION, NEXT] {
+            sqlx::query("update memberships set role_lowered_at = null where tenant_id = $1")
+                .bind(t.tenant.id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::raw_sql(migration).execute(&mut *tx).await.unwrap();
+            let dated: i64 = sqlx::query_scalar(
+                "select count(*) from memberships \
+                 where tenant_id = $1 and role_lowered_at is not null",
+            )
+            .bind(t.tenant.id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(dated >= 40_000, "{dated}");
+        }
     }
 
     /// A new member of the tenant, with the content role `manage`.

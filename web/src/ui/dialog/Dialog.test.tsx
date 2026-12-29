@@ -44,3 +44,19 @@ it('cancelling a ConfirmButton inside a Dialog closes only the confirmation dial
   fireEvent(outer, new Event('cancel', { cancelable: true }))
   expect(outerClose).toHaveBeenCalledTimes(1)
 })
+
+it('keeps the Escape key from a panel around the dialog', async () => {
+  const onKeyDown = vi.fn()
+  render(
+    <div onKeyDown={onKeyDown}>
+      <Dialog title="Share" open onClose={vi.fn()}>
+        <button type="button">Copy</button>
+      </Dialog>
+    </div>,
+  )
+  const copy = screen.getByRole('button', { name: 'Copy' })
+  fireEvent.keyDown(copy, { key: 'Escape' })
+  expect(onKeyDown).not.toHaveBeenCalled()
+  fireEvent.keyDown(copy, { key: 'a' })
+  expect(onKeyDown).toHaveBeenCalledTimes(1)
+})

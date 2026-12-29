@@ -70,10 +70,15 @@ export function Dialog(props: {
       aria-labelledby={titleId}
       aria-describedby={props.describedBy}
       onCancel={(e) => {
+        // Only its own: React passes the event of a dialog inside this one up the component tree, and
+        // a file input sends a `cancel` that bubbles.
         if (e.target !== e.currentTarget) return
         e.preventDefault()
-        e.stopPropagation()
         props.onClose()
+      }}
+      onKeyDown={(e) => {
+        // Only the dialog closes, not a panel around it (the details of a file listen for the key).
+        if (e.key === 'Escape') e.stopPropagation()
       }}
     >
       <header className="ui-dialog-head">

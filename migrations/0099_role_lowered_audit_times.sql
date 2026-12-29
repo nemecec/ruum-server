@@ -1,24 +1,28 @@
--- Role changes from before `role_lowered_at` was recorded at write time (backlog T-619).
+-- Role changes that a server without `role_lowered_at` wrote (card SMALL-50, backlog T-619).
 --
 -- `acceptInvitation` compares the time of an invitation with `memberships.role_lowered_at`
--- (migration 0095). For role changes written before that column existed, the audit log carries the
--- database time of both the change and each invitation.
+-- (migration 0095). For the changes of such a server the audit has the time of the change and of each
+-- invitation, by the clock of the database, as in migration 0096.
 --
--- An audit entry carries the time when its transaction began, and an invitation and a role change
--- written before the limit lock did not wait for each other. So an invitation counts as new only
--- when its audit entry is more than a day later than the role change; one within that day, one with
--- an earlier date than an older one, and one without an audit entry do not raise the member's role:
--- an admin sends it again. Other people can still accept them.
+-- An entry has the time when its transaction began, and the two did not wait for each other. So the
+-- audit cannot order an invitation and a change that are close to each other. A change is always a
+-- request, and it is rolled back when the request ends (RUUM_REQUEST_TIMEOUT_SECONDS, two minutes
+-- unless an installation sets it). So an invitation counts as new only when its entry is more than a
+-- day later than the change. One of that day, one with an earlier date than an older one, and one
+-- without an entry do not raise the member's role: an admin sends it again. Other people can still
+-- accept them. Nobody's role changes here.
 --
--- Role changes written after `role_lowered_at` was added record `waiting_invitations_ended` in
--- their audit entry and set `role_lowered_at` under the limit lock, so this migration skips them.
+-- A server that writes `role_lowered_at` holds the limit lock for a change and for an invitation, so
+-- its times are exact. Its entries have `waiting_invitations_ended`, always, and this skips them. A
+-- server of the release before does not write that field, also not during a rolling update.
 --
 -- Only an invitation that still works matters, and only the changes since the first of them. So a
 -- tenant without one reads no audit, and the others read their own, by the indexes on actor and time
 -- and on tenant and time.
 --
 -- It locks only the rows that it changes; `lock_timeout` ends it instead of a long wait, and the
--- next run tries again. It can run again at any time: a time only moves on.
+-- next run tries again. It can run again at any time: a time only moves on. Expand only (design 12.7,
+-- decision 42): no table changes, and the release before works on.
 set local lock_timeout = '10s';
 
 -- The tables force row-level security; the migration works on all tenants.
@@ -43,14 +47,13 @@ with works as materialized (
     group by e.tenant_id, e.invitation
     having max(e.created_at) is not null
 ), changes as materialized (
-    -- Materialized: the casts below see only entries of this action, and only those from before
-    -- role changes recorded `role_lowered_at` and `waiting_invitations_ended`.
+    -- Materialized: the casts below see only entries of this action.
     select a.tenant_id, a.target_id, a.at, a.data
     from (select tenant_id, min(made) as made from open group by tenant_id) t
     join audit a on a.tenant_id = t.tenant_id
     where a.at >= t.made - interval '1 day'
       and a.action = 'member.role_changed'
-      and a.data->'waiting_invitations_ended' is null
+      and not a.data ? 'waiting_invitations_ended'
 ), last_change as (
     -- The last one of each member covers all that an earlier one covers.
     select c.tenant_id, c.target_id::uuid as user_id, max(c.at) as at

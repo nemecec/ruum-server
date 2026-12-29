@@ -14,12 +14,17 @@
 import ctypes
 import fcntl
 import glob
+import http.client
+import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from collections import deque
 
 PR_SET_CHILD_SUBREAPER = 36
@@ -30,6 +35,7 @@ APART_SECONDS = 5  # runs that waited for memory start at least this far apart
 START_SECONDS = 60  # a command needs about this long before its memory shows in MemAvailable
 WINDOW_SECONDS = 60  # "grows now" means: in this time
 GROWS_BYTES = 100 * MIB  # less than this in the window is not the run that fills the disk
+DOCKER_SECONDS = 600  # a busy server needs minutes to read its volumes
 ANSWER_SECONDS = 30  # under the floor, so long at most for every other run to say what it wrote
 
 
@@ -246,98 +252,86 @@ def disk_bytes(paths):
     return total
 
 
-def parse_docker_size(text):
-    """Parses a human size from `docker system df -v` (e.g. '0B', '62.4MB', '1.5GiB')."""
-    text = text.strip()
-    units = (
-        ("TiB", 1024**4),
-        ("GiB", 1024**3),
-        ("MiB", 1024**2),
-        ("KiB", 1024),
-        ("TB", 1000**4),
-        ("GB", 1000**3),
-        ("MB", 1000**2),
-        ("kB", 1000),
-        ("KB", 1000),
-        ("B", 1),
-    )
-    for suffix, mult in units:
-        if text.endswith(suffix):
-            try:
-                return int(float(text[: -len(suffix)]) * mult)
-            except ValueError:
-                return 0
-    return 0
+class DockerSocket(http.client.HTTPConnection):
+    """The API of Docker. No docker command: the leader reaps every child process itself."""
+
+    def __init__(self):
+        super().__init__("docker", timeout=DOCKER_SECONDS)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(os.environ.get("BUILDBOX_DOCKER_SOCK") or "/var/run/docker.sock")
 
 
-def docker_volume_bytes(name, run):
-    """Bytes in the Docker volumes of this key's containers and this run, or None on error."""
-    def run_docker(*args):
-        try:
-            r = subprocess.run(
-                ["docker", *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=10,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return r.stdout if r.returncode == 0 else None
+def docker_get(path, **query):
+    api = DockerSocket()
+    try:
+        api.request("GET", f"{path}?{urllib.parse.urlencode(query)}")
+        answer = api.getresponse()
+        if answer.status != 200:
+            raise ValueError(f"Docker answers {answer.status}")
+        return json.load(answer)
+    finally:
+        api.close()
 
-    containers, vols = set(), set()
-    for flt in (
-        f"label=ruum.buildbox.name={name}" if name else None,
-        f"label=ruum.buildbox.run={run}" if run else None,
-    ):
-        if not flt:
-            continue
-        out = run_docker("ps", "-aq", "--filter", flt)
-        if out is None:
-            return None
-        containers.update(out.split())
-    if run:
-        out = run_docker("volume", "ls", "-q", "--filter", f"label=ruum.buildbox.run={run}")
-        if out is None:
-            return None
-        vols.update(out.split())
-    if containers:
-        out = run_docker(
-            "inspect",
-            "--format",
-            '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}\n{{end}}{{end}}',
-            *sorted(containers),
-        )
-        if out is None:
-            return None
-        vols.update(out.split())
-    if not vols:
-        return 0
-    df = run_docker("system", "df", "-v")
-    if df is None:
-        return None
+
+def volume_bytes(name, run):
+    """Bytes in the Docker volumes that are this run's own: those with the label of the run, and the
+    unnamed ones of the containers with the label of the run or of its name (its databases). A
+    volume with a name and without that label can be anybody's, so it never counts."""
+    label = f"ruum.buildbox.run={run}"
+    mounted = set()
+    for owner in (label, *([f"ruum.buildbox.name={name}"] if name else [])):
+        for container in docker_get("/containers/json", all=1, filters=json.dumps({"label": [owner]})):
+            mounted.update(m.get("Name") for m in container.get("Mounts") or [] if m.get("Type") == "volume")
     total = 0
-    in_volumes = False
-    for line in df.splitlines():
-        if line.startswith("VOLUME NAME"):
-            in_volumes = True
-            continue
-        if in_volumes:
-            if not line.strip():
-                break
-            parts = line.split()
-            if len(parts) >= 3 and parts[0] in vols:
-                total += parse_docker_size(parts[-1])
+    for volume in docker_get("/system/df", type="volume").get("Volumes") or []:
+        labels = volume.get("Labels") or {}
+        unnamed = "com.docker.volume.anonymous" in labels
+        if labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in mounted):
+            size = (volume.get("UsageData") or {}).get("Size", -1)
+            if size < 0:  # counted as 0 it would look like growth when it is known again
+                raise ValueError(f"Docker does not know the size of {volume['Name']}")
+            total += size
     return total
+
+
+class Volumes:
+    """How much the volumes of this run grew. Docker needs seconds to measure (it reads every volume
+    of the server), so a thread asks it and the other guards never wait for that."""
+
+    def __init__(self, name, run, poll):
+        self.name, self.run, self.poll = name, run, poll
+        self.grown = 0
+        self.total = 0
+        self.looked = 0  # when the last look began that has an answer
+        self.now = threading.Event()  # set: look again at once
+        self.said = False
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        first = None
+        while True:
+            looked, began = time.time(), time.monotonic()
+            try:
+                total = volume_bytes(self.name, self.run)
+                first = total if first is None else first
+                self.grown, self.total, self.looked = max(total - first, 0), total, looked
+            except Exception as e:  # the guard fails, not the run
+                if not self.said:
+                    say(f"the volumes of this run are not measured: {e}")
+                    self.said = True
+            # At most a quarter of the time goes into these looks.
+            self.now.wait(max(self.poll, 3 * (time.monotonic() - began)))
+            self.now.clear()
 
 
 class Guard:
     """Finds the reason to stop the run, if there is one."""
 
-    def __init__(self, shared, run=""):
+    def __init__(self, shared):
         self.shared = shared
-        self.name = os.environ.get("BUILDBOX_NAME", "")
-        self.run = run
         self.worktree = os.environ["BUILDBOX_WORKTREE"]
         self.target = os.environ["CARGO_TARGET_DIR"]
         self.tmp = os.environ["TMPDIR"]
@@ -349,24 +343,16 @@ class Guard:
         self.poll = setting("BUILDBOX_DISK_POLL", 10)
         self.said_older = False
         self.asked = None  # under the floor: since when this run waits for new notes of the others
-        self.first_volumes = None
-        self.last_volumes = 0
+        self.volumes = None
         self.first = self.measure()
-        self.volume_growth()
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
 
-    def volume_growth(self):
-        if not (self.max_volume or self.min_free):
-            return 0
-        measured = docker_volume_bytes(self.name, self.run)
-        if measured is not None:
-            if self.first_volumes is None:
-                self.first_volumes = measured
-            self.last_volumes = measured
-        if self.first_volumes is None:
-            return 0
-        return max(self.last_volumes - self.first_volumes, 0)
+    def watch_volumes(self, run):
+        """Called when the command has started: a thread before that could disturb the fork. What the
+        command writes there before the first look (some seconds) does not count."""
+        if self.max_volume or self.min_free:
+            self.volumes = Volumes(os.environ.get("BUILDBOX_NAME", ""), run, self.poll)
 
     def measure(self):
         """Bytes of the cargo targets of this name, and of the rest of what is its own."""
@@ -395,21 +381,27 @@ class Guard:
             return None
         looked = time.time()
         target, rest = (now - first for now, first in zip(self.measure(), self.first))
-        volumes = self.volume_growth()
+        in_volumes = 0
+        if self.volumes:
+            in_volumes = self.volumes.grown
+            # The note to the others is as old as its oldest part. A Docker that does not answer must
+            # not make it older and older: the others would no longer count this run.
+            if looked - self.volumes.looked < ANSWER_SECONDS:
+                looked = min(looked, self.volumes.looked)
         now = time.monotonic()
         self.next = now + self.poll
         if self.max_target and target > self.max_target:
             return f"its cargo target grew by {target // MIB} MiB (BUILDBOX_MAX_TARGET_MB={self.max_target // MIB:.0f})"
         if self.max_disk and rest > self.max_disk:
             return f"its worktree and TMPDIR grew by {rest // MIB} MiB (BUILDBOX_MAX_DISK_MB={self.max_disk // MIB:.0f})"
-        if self.max_volume and volumes > self.max_volume:
+        if self.max_volume and in_volumes > self.max_volume:
             return (
-                f"its Docker volumes grew by {volumes // MIB} MiB"
-                f" (total {self.last_volumes // MIB} MiB, BUILDBOX_MAX_VOLUME_MB={self.max_volume // MIB:.0f})"
+                f"its Docker volumes grew by {in_volumes // MIB} MiB to {self.volumes.total // MIB} MiB"
+                f" (BUILDBOX_MAX_VOLUME_MB={self.max_volume // MIB:.0f}); --reset-db empties its databases"
             )
-        return self.fills_the_disk(now, looked, target + rest + volumes + output, volumes) if self.min_free else None
+        return self.fills_the_disk(now, looked, target + rest + in_volumes + output) if self.min_free else None
 
-    def fills_the_disk(self, now, looked, total, volumes=0):
+    def fills_the_disk(self, now, looked, total):
         """Under the floor only the run that grows most now is stopped, one per window."""
         self.seen.append((now, total))
         while len(self.seen) > 2 and self.seen[1][0] <= now - WINDOW_SECONDS:
@@ -417,6 +409,8 @@ class Guard:
         grown = total - self.seen[0][1]
         self.shared.tell_growth(grown, looked)
         free = self.free()
+        if free < self.min_free and self.volumes:
+            self.volumes.now.set()
         if free >= self.min_free or grown < GROWS_BYTES:
             self.asked = None
             return None
@@ -439,14 +433,10 @@ class Guard:
                 self.said_older = True
                 return None
             os.utime(self.shared.stopped)  # when this fails, this run is not stopped
-        vol_note = (
-            f" (Docker volumes grew by {volumes // MIB} MiB, total {self.last_volumes // MIB} MiB)"
-            if volumes >= MIB
-            else ""
-        )
+        volumes = f"; its Docker volumes hold {self.volumes.total // MIB} MiB" if self.volumes and self.volumes.grown else ""
         return (
             f"only {free // MIB} MiB of disk are free (BUILDBOX_MIN_FREE_DISK_MB={self.min_free // MIB:.0f}),"
-            f" and this run grows most: {grown // MIB} MiB in the last minute{vol_note}"
+            f" and this run grows most: {grown // MIB} MiB in the last minute{volumes}"
         )
 
 
@@ -527,7 +517,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         os.unlink(pidfile)
         shared.forget()
 
-    guard = Guard(shared, run)  # before the wait: it reads the whole target, and the start must follow the wait
+    guard = Guard(shared)  # before the wait: it reads the whole target, and the start must follow the wait
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
     if guard.min_free and guard.free() < guard.min_free:
@@ -550,6 +540,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, signals),
     )
     signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+    guard.watch_volumes(run)
     code = None
     if stopped:  # it came while the command started, which may not have got it
         stop_all(setting("BUILDBOX_LIMIT_KILL_GRACE", 5))

@@ -14,6 +14,9 @@ TMP="$(mktemp -d)"
 unset BUILDBOX_RUN BUILDBOX_NAME
 # The memory and the disk of the machine that runs these tests decide nothing here.
 export BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0
+# Nor do its Docker volumes, and the caller's number of compilers is not the default.
+export BUILDBOX_DOCKER_SOCK="$TMP/docker.sock"
+unset CARGO_BUILD_JOBS
 KEYS="t$$" # the keys of this test; TMPDIR of a run is /tmp/ruum-bb-<key>
 finish() {
   local f
@@ -43,9 +46,9 @@ echo "docker $*" >>"$FAKE/calls"
 objects() { local f; for f in "$FAKE/$1".*; do [[ -e "$f" ]] && echo "${f##*/"$1".}"; done; }
 case "$1 ${2:-}" in
   "run "*)
-    run="" name="" key="" ; for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; ruum.buildbox.name=*) key="${a#*=}" ;; esac; done
+    run="" name="" ; for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
     while [[ $# -gt 0 ]]; do [[ "$1" != --name ]] || name="$2"; shift; done
-    [[ -z "$name" ]] || printf 'run=%s\nname=%s\nkey=%s\nimage=plain\n' "$run" "$name" "$key" >"$FAKE/container.$name"
+    [[ -z "$name" ]] || printf 'run=%s\nname=%s\nimage=plain\n' "$run" "$name" >"$FAKE/container.$name"
     echo "$name" ;;
   "network create") for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
     printf 'run=%s\n' "${run:-}" >"$FAKE/network.${!#}" ;;
@@ -53,12 +56,6 @@ case "$1 ${2:-}" in
     printf 'run=%s\n' "${run:-}" >"$FAKE/volume.${!#}" ;;
   "ps "*)
     case "$*" in
-      *label=ruum.buildbox.name=*)
-        want="${*##*label=ruum.buildbox.name=}"; want="${want%% *}"
-        for c in $(objects container); do [[ "$(get "container.$c" key)" != "$want" ]] || echo "$c"; done ;;
-      *label=ruum.buildbox.run=*)
-        want="${*##*label=ruum.buildbox.run=}"; want="${want%% *}"
-        for c in $(objects container); do [[ "$(get "container.$c" run)" != "$want" ]] || echo "$c"; done ;;
       *label=ruum.buildbox.run*) for c in $(objects container); do [[ -z "$(get "container.$c" run)" ]] || echo "$c"; done ;;
       *label=ruum.test*) for c in $(objects container); do [[ -z "$(get "container.$c" test)" ]] || echo "$c $(get "container.$c" run)"; done ;;
       *name=^/*) n="${!#}"; n="${n#name=^/}"; for c in $(objects container); do [[ "$c$" != "$n" ]] || echo "$c"; done; exit 0 ;;
@@ -68,9 +65,6 @@ case "$1 ${2:-}" in
   "volume ls")
     case "$*" in
       *dangling*) for v in $(objects anon); do echo "$v"; done ;;
-      *label=ruum.buildbox.run=*)
-        want="${*##*label=ruum.buildbox.run=}"; want="${want%% *}"
-        for v in $(objects volume); do [[ "$(get "volume.$v" run)" != "$want" ]] || echo "$v"; done ;;
       *) for v in $(objects volume); do [[ -z "$(get "volume.$v" run)" ]] || echo "$v $(get "volume.$v" run)"; done ;;
     esac ;;
   "volume inspect") echo "$(get "anon.${!#}" made) $(get "anon.${!#}" run)" ;;
@@ -85,23 +79,9 @@ case "$1 ${2:-}" in
     [[ ! -e "$FAKE/sticky" ]] || exit 1
     for c in "$@"; do rm -f "$FAKE/container.$c"; done ;;
   "builder prune") echo "Total: 0B" ;;
-  "system df")
-    printf 'Local Volumes space usage:\n\nVOLUME NAME   LINKS   SIZE\n'
-    for f in "$FAKE"/volsize.*; do
-      [[ -e "$f" ]] || continue
-      printf '%s   1   %s\n' "${f##*/volsize.}" "$(cat "$f")"
-    done ;;
   "inspect "*)
     c="${!#}"
     case "$*" in
-      *Mounts*)
-        shift
-        while [[ $# -gt 0 ]]; do
-          if [[ "$1" == --format ]]; then shift 2; continue; fi
-          v="$(get "container.$1" vol)"
-          [[ -z "$v" ]] || echo "$v"
-          shift
-        done ;;
       *HostPort*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" port) " ;;
       *ruum.buildbox.run*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" run) $(get "container.$c" image) /$c agent=$(get "container.$c" agent) managed=$(get "container.$c" managed)" ;;
       *) echo "true x" ;; # the agent's containers run already
@@ -830,28 +810,101 @@ kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
-echo "== run.sh: CARGO_BUILD_JOBS default and override (backlog O-106)"
-is "$(env -u CARGO_BUILD_JOBS PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0 bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 6 "CARGO_BUILD_JOBS defaults to 6"
+echo "== run.sh: the number of compilers (backlog O-106)"
+compilers() { box "$K" "$TMP/tree" -- "$@" bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null; }
+is "$(compilers env)" 6 "cargo starts 6 compilers at most"
 BOXENV=(CARGO_BUILD_JOBS=3)
-is "$(box "$K" "$TMP/tree" -- bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 3 "caller can override CARGO_BUILD_JOBS before run.sh"
+is "$(compilers env)" 3 "... or what the caller sets for run.sh"
+BOXENV=(CARGO_BUILD_JOBS='3; echo no')
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 2 "... which must be a number"
 BOXENV=()
-is "$(box "$K" "$TMP/tree" -- env CARGO_BUILD_JOBS=2 bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 2 "caller can override CARGO_BUILD_JOBS with env"
+is "$(compilers env CARGO_BUILD_JOBS=2)" 2 "... or what the command sets"
 
-echo "== run.sh: Docker volume guard (backlog O-105)"
-printf 'name=pg-%sv1\nkey=%sv1\nvol=vol-%sv1\n' "$K" "$K" "$K" >"$FAKE/container.pg-${K}v1"
-printf 'name=pg-%sv2\nkey=%sv2\nvol=vol-%sv2\n' "$K" "$K" "$K" >"$FAKE/container.pg-${K}v2"
-echo 5MiB >"$FAKE/volsize.vol-${K}v1"
-echo 5MiB >"$FAKE/volsize.vol-${K}v2"
+echo "== run.sh: the Docker volumes (backlog O-105)"
+# The two answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
+# its size, the label of its container, and its own label.
+mkdir -p "$FAKE/volumes"
+cat >"$TMP/dockerd.py" <<'PY'
+import http.server, json, os, socketserver, sys, urllib.parse
+folder = os.environ["FAKE"] + "/volumes"
+
+class Docker(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        volumes = {n: open(f"{folder}/{n}").read().split() for n in os.listdir(folder) if not n.endswith(".new")}
+        if url.path == "/containers/json":
+            want = json.loads(query["filters"])["label"][0]
+            answer = [{"Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n}]} for n, v in volumes.items() if v[1] == want]
+        elif url.path == "/system/df" and query == {"type": "volume"}:
+            answer = {"Volumes": [
+                {"Name": n, "Labels": {v[2].partition("=")[0]: v[2].partition("=")[2]} if v[2] != "-" else None,
+                 "UsageData": {"Size": int(v[0]), "RefCount": 1}} for n, v in volumes.items()]}
+            open(folder + "/../looks", "a").write("look\n")
+        else:
+            return self.send_error(404)
+        body = json.dumps(answer).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def address_string(self):
+        return "unix"
+
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+Server(sys.argv[1], Docker).serve_forever()
+PY
+python3 "$TMP/dockerd.py" "$BUILDBOX_DOCKER_SOCK" & dockerd=$!
+until_file "$BUILDBOX_DOCKER_SOCK" || bad "control: the fake Docker does not listen"
+volume() { echo "$2 $3 $4" >"$FAKE/volumes/$1.new" && mv "$FAKE/volumes/$1.new" "$FAKE/volumes/$1"; }
+looks() { # <n>: until Docker was asked n more times
+  local want; want=$(($(wc -l <"$FAKE/looks") + $1))
+  for _ in $(seq 1 300); do (($(wc -l <"$FAKE/looks") >= want)) && return 0; sleep 0.1; done; return 1
+}
+anon=com.docker.volume.anonymous=
+: >"$FAKE/looks"
+volume first $((5 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+volume second $((5 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+volume shared $((5 * mb)) "ruum.buildbox.name=${K}v1" - # a volume with a name, which others use too
+volume nobody $((5 * mb)) - "$anon"                     # of no known key
+BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
+for n in 1 2; do
+  (rc=0; box "${K}v$n" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/vol.err$n" || rc=$?; echo "$rc" >"$TMP/vol.rc$n") &
+  volruns[n]=$!
+done
+for n in 1 2; do until_file "$BOXHOME/w/${K}v$n/started" || bad "control: run $n does not start"; done
+looks 6 || bad "control: the leaders do not ask Docker"
+volume shared $((50 * mb)) "ruum.buildbox.name=${K}v1" -
+volume nobody $((50 * mb)) - "$anon"
+volume second $((6 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+looks 8; sleep 1
+[[ ! -e "$TMP/vol.rc1" && ! -e "$TMP/vol.rc2" ]] && ok "volumes of others, and growth under the limit, stop nobody" || bad "a run was stopped for a volume that is not its own"
+volume second $((9 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+until_file "$TMP/vol.rc2"
+is "$(cat "$TMP/vol.rc2")" 125 "a run whose own volumes grow over the limit is stopped"
+has "$(cat "$TMP/vol.err2")" "its Docker volumes grew by 4 MiB to 9 MiB (BUILDBOX_MAX_VOLUME_MB=2)" "... and run.sh says why"
+# A volume that the run made itself, whatever its name.
+volume made $((9 * mb)) - "ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+until_file "$TMP/vol.rc1"
+is "$(cat "$TMP/vol.rc1")" 125 "... also for a volume that the run made"
+touch "$BOXHOME/volumes-end"; wait "${volruns[@]}"
+# Without an answer of Docker the run goes on, and the other guards work.
+kill "$dockerd"; rm -f "$BUILDBOX_DOCKER_SOCK"
 BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2)
-(rc=0; box "${K}v1" "$TMP/tree" -- bash -c 'touch "$HOME/v1-started"; sleep 3' >/dev/null 2>"$TMP/vol.err1" || rc=$?; echo "$rc" >"$TMP/vrc1") &
-(rc=0; box "${K}v2" "$TMP/tree" -- bash -c 'touch "$HOME/v2-started"; sleep 20' >/dev/null 2>"$TMP/vol.err2" || rc=$?; echo "$rc" >"$TMP/vrc2") &
-until_file "$BOXHOME/v1-started" && until_file "$BOXHOME/v2-started" || bad "control: volume test runs did not start"
-# Only v2's volume grows past the 2 MiB growth limit (from 5 MiB to 9 MiB).
-echo 9MiB >"$FAKE/volsize.vol-${K}v2"
-wait
-is "$(cat "$TMP/vrc1" "$TMP/vrc2" | tr '\n' ' ')" "0 125 " "only the run whose own Docker volume grew over the limit is stopped"
-has "$(cat "$TMP/vol.err2")" "Docker volumes grew by 4 MiB (total 9 MiB, BUILDBOX_MAX_VOLUME_MB=2)" "... and run.sh prints its volume size and limit"
-rm -f "$FAKE/container.pg-${K}v1" "$FAKE/container.pg-${K}v2" "$FAKE/volsize.vol-${K}v1" "$FAKE/volsize.vol-${K}v2" "$BOXHOME/v1-started" "$BOXHOME/v2-started"
+rc=0; box "${K}v1" "$TMP/tree" -- sleep 1 >/dev/null 2>"$TMP/e" || rc=$?
+is "$rc" 0 "without an answer of Docker the run goes on"
+has "$(cat "$TMP/e")" "the volumes of this run are not measured" "... and run.sh says so"
+BOXENV+=(BUILDBOX_MAX_DISK_MB=1)
+rc=0; box "${K}v1" "$TMP/tree" -- bash -c "$put" put $((3 * mb)) grown 20 >/dev/null 2>&1 || rc=$?
+is "$rc" 125 "... and its files still count"
+rm -rf "$FAKE/volumes" "$BOXHOME/volumes-end"
 for n in 1 2; do box "${K}v$n" --stop >/dev/null 2>&1; done
 BOXENV=()
 

@@ -22,7 +22,7 @@ export function useOpenInvitations(tenantId: string | null) {
       do {
         const page: Schemas['InvitationPage'] = await unwrap(
           client.GET('/v1/tenants/{tenant_id}/invitations', {
-            params: { path: { tenant_id: id }, query: cursor ? { cursor, limit: 1000 } : { limit: 1000 } },
+            params: { path: { tenant_id: id }, query: { limit: 1000, ...(cursor ? { cursor } : {}) } },
             signal: controller.signal,
           }),
         )

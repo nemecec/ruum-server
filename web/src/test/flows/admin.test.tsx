@@ -245,6 +245,21 @@ describe('tenant admin', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('does not read the open invitations again after a dialog that did not read them', async () => {
+    db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!.role = 'guest'
+    const seen = recordRequests()
+    const { user } = renderApp(`${team}/admin/members`)
+    await screen.findByRole('rowheader', { name: /^Grace Hopper/ })
+    const invGets = () => seen.filter((r) => r.method === 'GET' && r.path.startsWith(`/v1/tenants/${ids.team}/invitations`))
+    await waitFor(() => expect(invGets()).toHaveLength(1))
+    await choose(user, /Role of Grace Hopper/, /^Member/)
+    const d = await dialog('Make Grace Hopper a member?')
+    await user.click(within(d).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(invGets()).toHaveLength(1)
+  })
+
   it('drops an invitation and refreshes when cancelling it returns 404', async () => {
     const graceInv = { ...db.invitations[0], id: crypto.randomUUID(), email: 'grace@example.com', role: 'admin' as const, content_role: null }
     db.invitations.push(graceInv)
