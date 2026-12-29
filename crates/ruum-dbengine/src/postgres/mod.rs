@@ -323,6 +323,9 @@ pub struct PostgresEngine {
     /// Tests only: the next making of a second app role stops before its grants.
     #[cfg(test)]
     pub(crate) fail_second_grant: AtomicBool,
+    /// Tests only: the end of the sessions of an app role fails.
+    #[cfg(test)]
+    pub(crate) fail_end: AtomicBool,
     /// Tests only: the read of a database's app roles fails (`app_roles::names`).
     #[cfg(test)]
     pub(crate) fail_app_names: AtomicBool,
@@ -399,6 +402,8 @@ impl PostgresEngine {
             before_role_drop: Default::default(),
             #[cfg(test)]
             fail_second_grant: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_end: AtomicBool::new(false),
             #[cfg(test)]
             fail_app_names: AtomicBool::new(false),
             #[cfg(test)]

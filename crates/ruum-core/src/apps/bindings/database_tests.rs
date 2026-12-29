@@ -2046,3 +2046,47 @@ async fn the_dev_share_fits_a_publish_and_two_draft_previews() {
         assert_eq!(w.active_of(third).await.len(), 1);
     }
 }
+
+/// Card DB-GATE: a target whose repair fails each time does not keep the repair from the targets
+/// after it: neither those of the same page nor those of the next one.
+#[tokio::test]
+async fn a_target_that_fails_does_not_stop_the_repair_of_the_others() {
+    let w = world().await;
+    for name in ["Shop", "Wiki", "Mail"] {
+        let live = w.database(w.data, name, "postgres").await;
+        let app = w.app(&w.a(), w.data, &format!("{name} app")).await;
+        let one = w.ready(&w.a(), app, &bound("db", live, "edit"), None).await;
+        w.publish(&w.a(), app, one).await;
+    }
+    let tenant = w.team.id;
+    let store = &w.s.apps.deps().store;
+    let targets = store.binding_targets(tenant, None, 10).await.unwrap();
+    assert!(targets.len() >= 3, "{targets:?}");
+    let counts = async || {
+        let mut n = Vec::new();
+        for target in &targets {
+            n.push(w.engine_roles(*target).await.len());
+        }
+        n
+    };
+    let mut want = counts().await;
+    // Each database has a role without a binding.
+    for target in &targets {
+        w.db()
+            .roles
+            .ensure_binding_role(tenant, *target, Uuid::now_v7(), RoleKind::AppRead)
+            .await
+            .unwrap();
+    }
+    *w.db().fail_target.lock().unwrap() = Some(targets[0]);
+    let page = w.s.apps.repair_page(tenant, None, 2).await.unwrap();
+    assert!(page.failed.is_some());
+    assert_eq!(page.next, Some(targets[1]), "the next page starts after it");
+    assert!(w.s.apps.repair_bindings(tenant, None, 2).await.is_err());
+    w.s.apps
+        .repair_bindings(tenant, page.next, 10)
+        .await
+        .unwrap();
+    want[0] += 1;
+    assert_eq!(counts().await, want);
+}

@@ -610,15 +610,15 @@ async fn nameless_lock_holders(engine: &PostgresEngine, database: &DatabaseRef) 
     .unwrap()
 }
 
-/// Card T-508: a login whose password check runs while the role loses its login is refused at its
-/// end, and it does not hold the end of the role up. The proxy holds the client's last answer back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_login_that_waits_in_its_password_check_is_refused() {
+/// A login whose last answer to the password check waits for the returned `Notify`, once it is there.
+async fn waiting_login(
+    engine: &PostgresEngine,
+    c: &AppCredentials,
+) -> (
+    tokio::task::JoinHandle<Result<PgConnection, sqlx::Error>>,
+    Arc<tokio::sync::Notify>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Some(engine) = engine().await else { return };
-    let f = seeded(&engine).await;
-    let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
-    let c = creds(&engine, &role, Duration::from_secs(300)).await;
     let target = engine.config.connect_options();
     let upstream = format!("{}:{}", target.get_host(), target.get_port());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -626,7 +626,7 @@ async fn a_login_that_waits_in_its_password_check_is_refused() {
     let reached = Arc::new(tokio::sync::Notify::new());
     let go = Arc::new(tokio::sync::Notify::new());
     let (at, open) = (reached.clone(), go.clone());
-    let proxy = tokio::spawn(async move {
+    tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
         let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
         let (mut from_client, mut to_client) = client.into_split();
@@ -659,6 +659,18 @@ async fn a_login_that_waits_in_its_password_check_is_refused() {
     tokio::time::timeout(Duration::from_secs(60), reached.notified())
         .await
         .expect("the login reached its last answer");
+    (late, go)
+}
+
+/// Card T-508: a login whose password check runs while the role loses its login is refused at its
+/// end, and it does not hold the end of the role up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_that_waits_in_its_password_check_is_refused() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppWrite, Uuid::now_v7()).await;
+    let c = creds(&engine, &role, Duration::from_secs(300)).await;
+    let (late, go) = waiting_login(&engine, &c).await;
     engine
         .suspend_app_role(&role.role_ref().unwrap())
         .await
@@ -672,7 +684,153 @@ async fn a_login_that_waits_in_its_password_check_is_refused() {
         Ok(_) => panic!("a login that waited in its password check came in"),
         Err(e) => assert_eq!(code(&e), "28000", "{e}"),
     }
-    proxy.abort();
+}
+
+/// The repair of the role of a binding.
+async fn repair(f: &Fixture<'_>, role: &AppRole) -> Result<AppRole, EngineError> {
+    f.engine
+        .create_app_role(f.db(), role.kind, role.binding)
+        .await
+}
+
+/// Backlog T508-1: a role goes to the next version while a login of the version before it is in
+/// progress. The start does not wait for it, and Postgres refuses the login at its end. So for both
+/// roles of the binding, which stay one role for the platform, with the rights that they had. The
+/// roles are the same ones, also after a restore in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_from_before_a_hand_over_is_refused() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let life = Duration::from_secs(300);
+    let roles = async || {
+        let mut conn = dbhost(&engine, f.db()).await;
+        let oids = psql(
+            &mut conn,
+            "SELECT string_agg(second || ' ' || role_name::regrole::oid, ',' ORDER BY second) \
+               FROM ruum_meta.roles WHERE binding IS NOT NULL",
+        )
+        .await
+        .unwrap();
+        close(conn).await;
+        oids
+    };
+    let mut before = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let mut last = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let made = roles().await;
+    let point = engine.create_restore_point(f.db()).await.unwrap();
+    for _ in 0..2 {
+        let (late, go) = waiting_login(&engine, &before).await;
+        let next = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+        assert!(!late.is_finished(), "the start did not wait for the login");
+        assert_ne!(next.role_name, before.role_name);
+        go.notify_one();
+        match late.await.unwrap() {
+            Ok(_) => panic!("a login of the version before came in after the hand-over"),
+            Err(e) => assert_eq!(code(&e), "28000", "{e}"),
+        }
+        assert_eq!(live_sessions_of(&engine, &next.role_name).await, "0");
+        assert!(logs_in(&engine, &last).await, "the other version goes on");
+        let mut s = login(&engine, &next, None).await.unwrap();
+        assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
+        assert_eq!(ok(&mut s, "SHOW search_path").await, "public, extensions");
+        close(s).await;
+        (before, last) = (last, next);
+    }
+    assert_eq!(roles().await, made);
+    repair(&f, &role).await.unwrap();
+    assert_eq!(engine.app_roles(f.db()).await.unwrap().len(), 1);
+    engine
+        .restore_in_place(f.db(), &point, &f.key)
+        .await
+        .unwrap();
+    assert_eq!(roles().await, made);
+    for c in [&before, &last] {
+        let mut s = login(&engine, c, None).await.unwrap();
+        assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
+        close(s).await;
+    }
+    let all = [before.role_name.clone(), last.role_name.clone()];
+    engine
+        .drop_app_role(&role.role_ref().unwrap())
+        .await
+        .unwrap();
+    for name in &all {
+        assert_eq!(role_count(&engine, name).await, "0");
+    }
+}
+
+/// Backlog T508-1: a login that ends after the repair looked at its ended password ends with the
+/// next repair. Nothing waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_on_an_ended_password_ends_with_the_next_repair() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let v2 = Uuid::now_v7();
+    let life = Duration::from_secs(300);
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let two = creds_for(&engine, &role, v2, life).await;
+    let mut new = login(&engine, &two, None).await.unwrap();
+    let (late, go) = waiting_login(&engine, &one).await;
+    let short = Duration::from_secs(1);
+    engine
+        .end_older_app_credentials(&role.role_ref().unwrap(), v2, short)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(300)).await;
+    repair(&f, &role).await.expect("no login blocks a repair");
+    assert!(!late.is_finished(), "nothing waited for the login");
+    assert!(!logs_in(&engine, &one).await);
+    go.notify_one();
+    // Control: Postgres lets it in.
+    let mut old = late.await.unwrap().expect("the login ends well");
+    ok(&mut old, "SELECT 1").await;
+    repair(&f, &role).await.unwrap();
+    assert!(psql(&mut old, "SELECT 1").await.is_err());
+    assert_eq!(ok(&mut new, "SELECT count(*) FROM notes").await, "2");
+    close(new).await;
+}
+
+/// Backlog T508-1: sessions on an ended password that do not end are an error of the repair. It does
+/// the rest of its work before it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_that_do_not_end_fail_the_repair() {
+    let Some(engine) = engine().await else { return };
+    let life = Duration::from_secs(300);
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    let v2 = Uuid::now_v7();
+    let two = creds_for(&engine, &role, v2, life).await;
+    let mut old = login(&engine, &one, None).await.unwrap();
+    let short = Duration::from_secs(1);
+    engine
+        .end_older_app_credentials(&role.role_ref().unwrap(), v2, short)
+        .await
+        .unwrap();
+    tokio::time::sleep(short + Duration::from_millis(300)).await;
+    let mut owner = session(&engine, f.db(), RoleKind::Owner).await;
+    let take = format!(
+        "REVOKE SELECT ON notes FROM {}, {}",
+        lens::ident(&one.role_name),
+        lens::ident(&two.role_name)
+    );
+    ok(&mut owner, &take).await;
+    close(owner).await;
+    engine.fail_end.store(true, SeqCst);
+    let answer = repair(&f, &role).await;
+    engine.fail_end.store(false, SeqCst);
+    assert!(
+        matches!(answer, Err(EngineError::Internal(_))),
+        "the repair hides sessions that did not end: {answer:?}"
+    );
+    ok(&mut old, "SELECT 1").await;
+    let mut s = login(&engine, &two, None).await.unwrap();
+    assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
+    close(s).await;
+    repair(&f, &role).await.expect("the next repair");
+    assert!(psql(&mut old, "SELECT 1").await.is_err());
 }
 
 /// Tables of a later schema change reach the app role through the default privileges (an
@@ -1980,10 +2138,11 @@ async fn two_versions_of_an_app_keep_a_password_each() {
     }
     assert!(logs_in(&engine, &one).await && logs_in(&engine, &last).await);
     assert_eq!(ok(&mut held, "SELECT 1").await, "1");
-    // The third version: the second one keeps its password.
+    // The third version: the second one keeps its password. The role of the first one goes to it
+    // under a new name.
     let three = creds_for(&engine, &role, v3, life).await;
-    assert_eq!(three.role_name, one.role_name);
-    assert!(!logs_in(&engine, &one).await);
+    assert_eq!(role_count(&engine, &one.role_name).await, "0");
+    assert!(login(&engine, &one, None).await.is_err());
     assert!(logs_in(&engine, &last).await && logs_in(&engine, &three).await);
     assert!(
         ended_within(&mut held, Duration::from_secs(1)).await,
@@ -2005,14 +2164,19 @@ async fn two_versions_of_an_app_keep_a_password_each() {
     engine.resume_app_access(f.db()).await.unwrap();
     let mut a = login(&engine, &last, None).await.unwrap();
     let mut b = login(&engine, &three, None).await.unwrap();
-    assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+    let both = [&last.role_name, &three.role_name];
+    for name in both {
+        assert_eq!(role_count(&engine, name).await, "1");
+    }
     engine
         .drop_app_role(&role.role_ref().unwrap())
         .await
         .unwrap();
     assert!(ended_within(&mut a, Duration::from_secs(1)).await);
     assert!(ended_within(&mut b, Duration::from_secs(1)).await);
-    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+    for name in both {
+        assert_eq!(role_count(&engine, name).await, "0");
+    }
     let mut conn = dbhost(&engine, f.db()).await;
     assert_eq!(
         psql(
@@ -2274,13 +2438,15 @@ async fn a_role_changes_hands_without_the_old_holder() {
             .expect("the role is emptied");
         let own = "a-password-of-the-old-version";
         if let Some(held) = &mut held {
-            let name = lens::ident(&one.role_name);
-            ok(held, &format!("ALTER ROLE {name} PASSWORD '{own}'")).await;
+            ok(held, &format!("ALTER ROLE CURRENT_USER PASSWORD '{own}'")).await;
         }
-        for password in [one.expose_password(), own] {
-            match login_as(&engine, &one.role_name, password, &one.database).await {
-                Ok(_) => panic!("the old version logged in to a role that changes hands"),
-                Err(e) => assert!(["28000", "28P01"].contains(&code(&e).as_str()), "{e}"),
+        let now = first_name(&engine, f.db()).await;
+        for name in [&one.role_name, &now] {
+            for password in [one.expose_password(), own] {
+                match login_as(&engine, name, password, &one.database).await {
+                    Ok(_) => panic!("the old version logged in to a role that changes hands"),
+                    Err(e) => assert!(["28000", "28P01"].contains(&code(&e).as_str()), "{e}"),
+                }
             }
         }
         if crash {
@@ -2290,16 +2456,29 @@ async fn a_role_changes_hands_without_the_old_holder() {
         }
         go.notify_one();
         let three = start.await.unwrap();
-        assert_eq!(three.role_name, one.role_name);
+        assert_eq!(three.role_name, now);
         assert!(logs_in(&engine, &three).await && logs_in(&engine, &two).await);
-        for password in [one.expose_password(), own] {
-            match login_as(&engine, &one.role_name, password, &one.database).await {
-                Ok(_) => panic!("the old version came back"),
-                Err(e) => assert_eq!(code(&e), "28P01", "{e}"),
+        for name in [&one.role_name, &three.role_name] {
+            for password in [one.expose_password(), own] {
+                match login_as(&engine, name, password, &one.database).await {
+                    Ok(_) => panic!("the old version came back"),
+                    Err(e) => assert_eq!(code(&e), "28P01", "{e}"),
+                }
             }
         }
-        assert_eq!(live_sessions_of(&engine, &one.role_name).await, "0");
+        assert_eq!(live_sessions_of(&engine, &three.role_name).await, "0");
     }
+}
+
+/// The name that the first app role of a database has now.
+async fn first_name(engine: &PostgresEngine, db: &DatabaseRef) -> String {
+    let mut conn = dbhost(engine, db).await;
+    let rows = crate::postgres::app_roles::read_rows(&mut conn)
+        .await
+        .unwrap();
+    close(conn).await;
+    let first = rows.into_iter().find(|r| !r.second);
+    first.expect("a first role").role_name
 }
 
 /// The open sessions of a role.
@@ -2407,7 +2586,8 @@ async fn a_clock_that_goes_back_does_not_change_the_order_of_versions() {
     drop(admin);
     let v3 = Uuid::now_v7();
     let three = creds_for(&engine, &role, v3, life).await;
-    assert_eq!(three.role_name, one.role_name);
+    assert!(logs_in(&engine, &two).await, "version 2 was cut off");
+    assert!(login(&engine, &one, None).await.is_err());
     // The live version 3 ends the older password, whatever the clock said.
     engine
         .end_older_app_credentials(&role.role_ref().unwrap(), v3, Duration::from_secs(60))
@@ -2417,8 +2597,8 @@ async fn a_clock_that_goes_back_does_not_change_the_order_of_versions() {
     let short = "SELECT rolvaliduntil < now() + interval '2 minutes' FROM pg_roles WHERE rolname = current_user";
     assert_eq!(ok(&mut s, short).await, "t");
     close(s).await;
-    let four = creds_for(&engine, &role, Uuid::now_v7(), life).await;
-    assert_eq!(four.role_name, two.role_name);
+    creds_for(&engine, &role, Uuid::now_v7(), life).await;
+    assert!(login(&engine, &two, None).await.is_err());
     assert!(logs_in(&engine, &three).await, "version 3 was cut off");
 }
 
@@ -2428,7 +2608,7 @@ async fn a_clock_that_goes_back_does_not_change_the_order_of_versions() {
 /// soon. The mark still finds both roles once the database is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_drop_keeps_who_holds_the_passwords() {
-    use crate::postgres::app_roles::{drop_marked, mark_for_drop, second_name};
+    use crate::postgres::app_roles::{drop_marked, mark_for_drop};
     let Some(engine) = engine().await else { return };
     let f = seeded(&engine).await;
     let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
@@ -2437,13 +2617,9 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
     // The newer password is on the first role, the older one on the second.
     let three = creds_for(&engine, &role, Uuid::now_v7(), life).await;
-    let second = second_name(&role.role_name);
-    assert_eq!(
-        (&three.role_name, &two.role_name),
-        (&role.role_name, &second)
-    );
+    assert_eq!(first_name(&engine, f.db()).await, three.role_name);
     let name = f.db().engine_name.clone();
-    let both = [role.role_name.clone(), second.clone()];
+    let both = [three.role_name.clone(), two.role_name.clone()];
     // Twice: a retry that fails too.
     for _ in 0..2 {
         mark_for_drop(&engine, &name, f.db().tenant_id, &both, &[])
@@ -2455,7 +2631,7 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     let mut held = login(&engine, &three, None).await.unwrap();
     let v4 = Uuid::now_v7();
     let four = creds_for(&engine, &role, v4, life).await;
-    assert_eq!(four.role_name, two.role_name);
+    assert_eq!(role_count(&engine, &two.role_name).await, "0");
     assert!(
         logs_in(&engine, &three).await,
         "the version before was cut off"
@@ -2471,16 +2647,20 @@ async fn a_failed_drop_keeps_who_holds_the_passwords() {
     // The marks are still there, and do nothing while the database lives.
     let mut admin = engine.admin().await.unwrap();
     let marks = format!(
-        "SELECT count(*) FROM pg_roles WHERE rolname IN ('{}', '{second}')
+        "SELECT count(*) FROM pg_roles WHERE rolname IN ('{}', '{}')
             AND shobj_description(oid, 'pg_authid') LIKE 'ruum: app of % for %, dropped with {name}'",
-        role.role_name
+        three.role_name, four.role_name
     );
     assert_eq!(psql(&mut admin, &marks).await.unwrap(), "2");
     drop(admin);
     drop_marked(&engine, &name).await.expect("the sweep");
-    assert_eq!(cluster_roles(&engine, &role.role_name).await, "2");
+    for name in [&three.role_name, &four.role_name] {
+        assert_eq!(role_count(&engine, name).await, "1");
+    }
     engine.drop_database(f.db()).await.expect("the next try");
-    assert_eq!(cluster_roles(&engine, &role.role_name).await, "0");
+    for name in [&three.role_name, &four.role_name] {
+        assert_eq!(role_count(&engine, name).await, "0");
+    }
 }
 
 /// Backlog D2-7: the end of a migration takes the rights of `PUBLIC` on the relations of the

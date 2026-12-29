@@ -806,7 +806,8 @@ impl AppRoles {
 
     /// Makes the engine's app roles of a database and the rows agree: a row whose role the
     /// engine lost gets a role again (its row takes the new name); an engine role without a row
-    /// is dropped.
+    /// is dropped. A role whose repair fails (also: sessions that did not end) does not stop the
+    /// others; the first error is the answer.
     pub async fn repair_node(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let _held = self.lock.lock().await;
         let (db, engine) = self.database(tenant, node).await?;
@@ -815,20 +816,29 @@ impl AppRoles {
         let rows = self.store.of_node(tenant, node).await?;
         #[cfg(test)]
         crate::apps::bindings::database::Pause::hold(&self.pause_after_rows).await;
+        let mut failed = None;
         for role in &in_engine {
             if !rows
                 .iter()
                 .any(|r| r.kind == role.kind && r.binding_id == role.binding)
             {
                 let r = role.role_ref().map_err(engine_problem)?;
-                engine.drop_app_role(&r).await.map_err(engine_problem)?;
+                if let Err(e) = engine.drop_app_role(&r).await {
+                    failed.get_or_insert(engine_problem(e));
+                }
             }
         }
         for row in rows {
-            let made = engine
+            let made = match engine
                 .create_app_role(&dbref, row.kind, row.binding_id)
                 .await
-                .map_err(engine_problem)?;
+            {
+                Ok(made) => made,
+                Err(e) => {
+                    failed.get_or_insert(engine_problem(e));
+                    continue;
+                }
+            };
             if made.role_name != row.role_name {
                 self.store
                     .put(&AppRoleRow {
@@ -838,7 +848,7 @@ impl AppRoles {
                     .await?;
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 
@@ -1085,6 +1095,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fixed.role_name, now[0].role_name);
+    }
+
+    /// Card DB-GATE: a role whose repair fails is the answer of the repair and does not stop the
+    /// repair of the others: neither one that goes nor one that stays.
+    #[tokio::test]
+    async fn a_role_that_fails_does_not_stop_the_repair_of_the_others() {
+        let mut w = world().await;
+        let engine = Arc::new(ruum_dbengine::memory::MemoryEngine::new());
+        let d = w.s.databases.deps().clone();
+        let parts = super::super::DatabaseParts {
+            engines: Engines {
+                postgres: Some(engine.clone()),
+                sqlite: None,
+            },
+            keys: w.s.tenant_keys.clone(),
+            store: w.handles.databases.clone(),
+            typed: w.handles.typed.clone(),
+            columns: d.columns.clone(),
+            masking: d.masking.clone(),
+            grants: d.grants.clone(),
+            queries: Arc::new(crate::databases::query::MemoryQueryLog::new()),
+        };
+        super::super::install(&mut w.s, parts).unwrap();
+        let node = database(&w, "postgres", "Repair").await;
+        let store: Arc<dyn AppRoleStore> = Arc::new(MemoryAppRoleStore::new());
+        let roles = service(&w, store.clone());
+        let t = w.team.id;
+        let db = w.handles.databases.get(t, node).await.unwrap().unwrap();
+        for _ in 0..2 {
+            engine
+                .create_app_role(&db.database_ref(), RoleKind::AppRead, Uuid::now_v7())
+                .await
+                .unwrap();
+            store
+                .put(&AppRoleRow {
+                    tenant_id: t,
+                    node_id: node,
+                    kind: RoleKind::AppWrite,
+                    binding_id: Uuid::now_v7(),
+                    role_name: "r_0000000000000000".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let count = async |kind: RoleKind| {
+            let now = engine_roles(&w, node).await;
+            now.iter().filter(|r| r.kind == kind).count()
+        };
+        engine.fail_next_app_role_drop(1);
+        engine.fail_next_app_role(1);
+        assert!(roles.repair_node(t, node).await.is_err());
+        assert_eq!(count(RoleKind::AppRead).await, 1);
+        assert_eq!(count(RoleKind::AppWrite).await, 1);
+        roles.repair_node(t, node).await.unwrap();
+        assert_eq!(count(RoleKind::AppRead).await, 0);
+        assert_eq!(count(RoleKind::AppWrite).await, 2);
     }
 
     // ------------------------------------------------------------ the Postgres store
