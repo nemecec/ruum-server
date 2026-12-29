@@ -30,6 +30,7 @@ struct World {
     /// A guest with `view` on `folder`.
     viewer: UserId,
     folder: NodeId,
+    mem_nodes: Arc<crate::nodes::memory::MemoryNodeStore>,
 }
 
 fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -61,7 +62,7 @@ fn gallery() -> Arc<TemplateService> {
 }
 
 async fn world() -> World {
-    let mut s = Services::in_memory();
+    let (mut s, handles) = Services::in_memory_with_handles();
     s.templates = gallery();
     let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
     let member = s
@@ -131,6 +132,7 @@ async fn world() -> World {
         commenter: commenter.id,
         viewer: viewer.id,
         folder,
+        mem_nodes: handles.nodes,
     }
 }
 
@@ -3142,6 +3144,7 @@ mod monitoring {
                     true,
                     &mut Default::default(),
                     None,
+                    &mut false,
                 )
                 .await
                 .unwrap();
@@ -3556,6 +3559,124 @@ mod monitoring {
             .await
             .unwrap();
         assert!(usage.total(id.tenant, id.app, Charged::App, Meter::TelemetryBytes) > 0);
+    }
+
+    /// Backlog T-589: when the routing of a batch fails after it wrote an issue, the batch is stored
+    /// and charged once and its errors that were not routed yet have no issue, so nobody sends it again.
+    /// A batch whose routing fails before any write is refused and not charged (T-202).
+    async fn a_failed_routing_after_a_write_keeps_the_batch(
+        usage_store: Arc<dyn crate::usage::store::UsageStore>,
+    ) {
+        use crate::usage::Meter;
+        use crate::usage::buffer::BufferedSink;
+
+        let mut w = world().await;
+        let sink = Arc::new(BufferedSink::new(usage_store.clone()));
+        let keys = (*w.s.tenant_keys).clone();
+        w.s.telemetry = Arc::new(t::query::TelemetryService::memory(keys, sink.clone(), None));
+        let id = source(&w).await;
+        let charged = || async {
+            sink.flush().await;
+            let now = crate::now();
+            let hours = time::Duration::hours(2);
+            let totals = usage_store.totals(id.tenant, now - hours, now + hours);
+            totals.await.unwrap().get(Meter::TelemetryBytes)
+        };
+        let stored = || async {
+            let filter = t::TelemetryFilter::app(id.app);
+            let all =
+                w.s.telemetry
+                    .store()
+                    .read(id.tenant, &filter)
+                    .await
+                    .unwrap();
+            let unmapped = all.logs.iter().filter(|l| {
+                let mut a = l.attributes.iter();
+                a.any(|a| a.key == "ruum.issue.unmapped" && a.value.as_text() == Some("true"))
+            });
+            (all.logs.len(), unmapped.count())
+        };
+        // Sends one batch with an error of each kind; the search for a group fails after `reads`.
+        let send = |kinds: &'static [&'static str], reads: Option<usize>| {
+            let w = &w;
+            async move {
+                let logs = kinds.iter().map(|kind| {
+                    let mut r = exception("o-1");
+                    r.attributes[0] = Attribute::new("exception.type", *kind);
+                    r
+                });
+                let batch = Batch {
+                    logs: logs.collect(),
+                    ..Default::default()
+                };
+                let store = w.s.issues.store();
+                store.set_test_fail_error_groups_after(reads);
+                let sent = w.s.telemetry.ingest(&w.s, &id, batch).await;
+                store.set_test_fail_error_groups_after(None);
+                sent.map(|r| r.bytes as i64)
+            }
+        };
+
+        // The first error makes its issue (read before and under the lock); the search for the
+        // second one fails, and the third is not looked for.
+        let first = send(&["FirstError", "SecondError", "ThirdError"], Some(2)).await;
+        let mut total = first.expect("a batch that made an issue is not refused");
+        assert!(total > 0);
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (3, 2));
+        let filed = groups(&w, id.app).await;
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].counts.as_ref().unwrap().occurrences, 1);
+
+        // A group that is only read is no write: the batch is refused, stores nothing and costs
+        // nothing.
+        let refused = send(&["FirstError", "SecondError"], Some(1)).await;
+        assert!(refused.is_err());
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (3, 2));
+        // The sender sends it again: it is charged once, and the second error gets its issue.
+        total += send(&["FirstError", "SecondError"], None).await.unwrap();
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (5, 2));
+        assert_eq!(groups(&w, id.app).await.len(), 2);
+
+        // A closed issue that the batch opens again is a write too.
+        let closed = w
+            .update(&w.m(), filed[0].node.id, json!({ "status": "closed" }))
+            .await
+            .unwrap();
+        assert_eq!(closed.content.status, IssueStatus::Closed);
+        total += send(&["FirstError", "FourthError"], Some(1)).await.unwrap();
+        assert_eq!(charged().await, total);
+        assert_eq!(stored().await, (7, 3));
+        let now = groups(&w, id.app).await;
+        let again = now.iter().find(|i| i.node.id == filed[0].node.id);
+        assert_eq!(again.unwrap().content.status, IssueStatus::Regressed);
+
+        // A node that is stored although its creation answers with an error is a write too, for the
+        // first batch and for the next one, which finds the node there.
+        w.mem_nodes.fail_next_create_after_commit();
+        for n in 1..=2 {
+            total += send(&["FifthError"], None).await.unwrap();
+            assert_eq!(charged().await, total);
+            assert_eq!(stored().await, (7 + n, 3 + n));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_routing_after_a_write_keeps_the_batch_in_memory() {
+        a_failed_routing_after_a_write_keeps_the_batch(Arc::new(
+            crate::usage::memory::MemoryUsageStore::new(),
+        ))
+        .await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_failed_routing_after_a_write_keeps_the_batch_in_postgres(pool: sqlx::PgPool) {
+        a_failed_routing_after_a_write_keeps_the_batch(Arc::new(
+            crate::usage::postgres::PgUsageStore::new(pool),
+        ))
+        .await;
     }
 }
 

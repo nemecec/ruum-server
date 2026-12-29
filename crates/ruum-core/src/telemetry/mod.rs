@@ -1249,7 +1249,10 @@ impl PipelineIngest {
     /// Routes the errors of `out` to their issues, charges the batch and stores it.
     ///
     /// - **Routing before charging** (backlog T-202): a batch that is refused because its errors
-    ///   cannot be routed is not charged.
+    ///   cannot be routed is not charged. It is refused only before the first write of the
+    ///   routing: after that a failure leaves the errors that were not routed yet, also those of a
+    ///   known issue, without an issue and not counted, and the batch is stored and charged once
+    ///   (backlog T-589, [`errors::Monitor::prepare`]).
     /// - **Room for the charge before routing**: a full meter refuses the batch before any issue is
     ///   made, reopened or moved, because the routing cannot be undone.
     /// - **A cancelled batch is charged** (the sender's timeout) once its routing has begun: it may

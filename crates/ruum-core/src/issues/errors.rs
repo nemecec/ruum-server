@@ -154,6 +154,7 @@ impl IssueService {
         group: &Group<'_>,
         deployment: Option<Uuid>,
         parent: Option<NodeId>,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         let folder = self
             .store()
@@ -168,6 +169,7 @@ impl IssueService {
         if let Some(location) = &group.location {
             fields.insert("where".into(), Value::from(location.clone()));
         }
+        *wrote = true;
         let issue = self
             .file_platform_issue(
                 s,
@@ -200,6 +202,7 @@ impl IssueService {
         fp: &str,
         title: &str,
         deployment: Option<Uuid>,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         if let Some(row) = self.store().error_group(id.tenant, id.app, fp).await? {
             return Ok(row);
@@ -217,6 +220,7 @@ impl IssueService {
             },
             deployment,
             None,
+            wrote,
         )
         .await
     }
@@ -228,11 +232,12 @@ impl IssueService {
         parents: &mut Parents,
         fp: &str,
         title: &str,
+        wrote: &mut bool,
     ) -> Result<IssueRow> {
         if let Some(row) = parents.get(fp) {
             return Ok(row.clone());
         }
-        let row = self.parent(s, id, fp, title, None).await?;
+        let row = self.parent(s, id, fp, title, None, wrote).await?;
         parents.insert(fp.to_owned(), row.clone());
         Ok(row)
     }
@@ -245,13 +250,21 @@ impl IssueService {
         id: &SourceIdentity,
         received: OffsetDateTime,
         parents: &mut Parents,
+        wrote: &mut bool,
     ) -> Result<Target> {
         let row = self
-            .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
+            .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE, wrote)
             .await?;
         if row.status == IssueStatus::Closed {
-            self.edit_group(s, &app_context(id), row.node_id, None, Some(received))
-                .await?;
+            self.edit_group(
+                s,
+                &app_context(id),
+                row.node_id,
+                None,
+                Some(received),
+                wrote,
+            )
+            .await?;
         }
         Ok(Target {
             node: row.node_id,
@@ -266,6 +279,9 @@ impl IssueService {
     /// (a regression re-reads the head and retries in [`Self::edit_group`]). The hour and
     /// publish window use receipt time, so an untrusted browser clock cannot spend another
     /// hour's budget.
+    ///
+    /// `wrote` becomes true before the first write that this tries, not after it: a write can be
+    /// stored although its answer is an error (a read after the commit, a lost connection).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn route_error(
         &self,
@@ -277,6 +293,7 @@ impl IssueService {
         allow_new: bool,
         parents: &mut Parents,
         known: Option<IssueRow>,
+        wrote: &mut bool,
     ) -> Result<Target> {
         let st = self.store();
         let ctx = app_context(id);
@@ -290,15 +307,28 @@ impl IssueService {
             Some(row) => Some(row),
             None => st.error_group(id.tenant, id.app, g.fp).await?,
         };
+        let in_budget = if g.browser && allow_new && known.is_none() {
+            *wrote = true;
+            st.browser_slot(id.tenant, id.app, hour, g.fp).await?
+        } else {
+            true
+        };
         let row = if let Some(row) = known {
             row
         } else if !allow_new {
-            self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
+            self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE, wrote)
                 .await?
-        } else if g.browser && !st.browser_slot(id.tenant, id.app, hour, g.fp).await? {
+        } else if !in_budget {
             let fp = parent_fp('f', &hour.to_string());
-            self.cached_parent(s, id, parents, &fp, "Additional browser errors this hour")
-                .await?
+            self.cached_parent(
+                s,
+                id,
+                parents,
+                &fp,
+                "Additional browser errors this hour",
+                wrote,
+            )
+            .await?
         } else {
             let parent = if window {
                 let children = st
@@ -314,6 +344,7 @@ impl IssueService {
                             &deployment_fp,
                             "New errors after publish",
                             Some(id.deployment),
+                            wrote,
                         )
                         .await?,
                     ),
@@ -321,7 +352,7 @@ impl IssueService {
                 };
                 if let Some(p) = &parent {
                     for child in children {
-                        self.edit_group(s, &ctx, child.node_id, Some(p.node_id), None)
+                        self.edit_group(s, &ctx, child.node_id, Some(p.node_id), None, wrote)
                             .await?;
                     }
                 }
@@ -330,11 +361,11 @@ impl IssueService {
                 None
             };
             created = true;
-            self.file_group(s, id, g, window.then_some(id.deployment), parent)
+            self.file_group(s, id, g, window.then_some(id.deployment), parent, wrote)
                 .await?
         };
         if row.status == IssueStatus::Closed {
-            self.edit_group(s, &ctx, row.node_id, None, Some(received))
+            self.edit_group(s, &ctx, row.node_id, None, Some(received), wrote)
                 .await?;
         }
         if row.deployment_id == Some(id.deployment) {
@@ -357,6 +388,7 @@ impl IssueService {
         node: NodeId,
         parent: Option<NodeId>,
         received: Option<OffsetDateTime>,
+        wrote: &mut bool,
     ) -> Result<()> {
         for _ in 0..3 {
             if !self.store().is_live(ctx.tenant, node).await? {
@@ -411,6 +443,7 @@ impl IssueService {
                 status_change: change,
                 report_hold,
             };
+            *wrote = true;
             match self.store().write_version(ctx, w).await {
                 Err(e) if is_changed(&e) => continue,
                 Ok(written) => {

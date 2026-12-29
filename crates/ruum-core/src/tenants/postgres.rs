@@ -641,6 +641,24 @@ async fn left_at(
     .await?)
 }
 
+/// Until when an invitation does not let `user` in again: the time of [`left_at`], or the later one
+/// that migration 0100 found in the audit for a removal of an older release. Only invitations
+/// follow the later one: a grant that waits for an address was dated by the database.
+async fn invitations_until(
+    conn: &mut PgConnection,
+    t: TenantId,
+    user: UserId,
+) -> Result<Option<OffsetDateTime>> {
+    Ok(sqlx::query_scalar(
+        "select greatest(updated_at, invitations_until) from principal_names \
+         where tenant_id = $1 and principal_id = $2",
+    )
+    .bind(t)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// The address that `user` holds now ([`holds_address`]), if any. `conn` is a transaction in a
 /// tenant, which does not see the identities of its people: it is a system transaction for this
 /// one query.
@@ -1272,7 +1290,7 @@ impl PgTenantStore {
         // An invitation of before the person left or was removed does not let them in again. The
         // removal ends those to their address; the token works for whoever has it, so this covers
         // one to another address (card PEOPLE).
-        if left_at(&mut tx, t, user)
+        if invitations_until(&mut tx, t, user)
             .await?
             .is_some_and(|left| inv.created_at <= left)
         {
@@ -1817,16 +1835,21 @@ impl TenantStore for PgTenantStore {
         // mail (callers inside the server, such as the seed and the tests, use it). The mail
         // worker mints its own token when it sends (decision 0003-3). The database dates it, at the
         // insert, as it dates a removal: an accept compares the two (`left_at`). It is always later
-        // than each role change that is already stored: such a time can be ahead of the clock,
-        // because it covers the invitations of before the change (card INV-ROLE). The end does not
-        // follow that time: an invitation works for `INVITATION_DAYS` from now.
+        // than each role change and each removal that is already stored: such a time can be ahead
+        // of the clock, because it covers the invitations of before the change or removal (card
+        // INV-ROLE, backlog T-594). The end does not follow that time: an invitation works for
+        // `INVITATION_DAYS` from now.
         let r = sqlx::query(crate::sql!(
             "insert into invitations (id, tenant_id, email, role, message, created_at, \
              created_kind, created_by, created_obo, expires_at, content_role) \
              select $1, $2, $3, $4, $5, c.at, $6, $7, $8, n.at + make_interval(days => $9), $10 \
              from (select clock_timestamp() as at) n cross join lateral \
-             (select greatest(n.at, (select max(m.role_lowered_at) + interval '1 microsecond' \
-              from memberships m where m.tenant_id = $2)) as at) c returning {INVITATION_COLS}"
+             (select greatest(n.at, \
+              (select max(m.role_lowered_at) + interval '1 microsecond' \
+               from memberships m where m.tenant_id = $2), \
+              (select max(greatest(p.updated_at, p.invitations_until)) + interval '1 microsecond' \
+               from principal_names p where p.tenant_id = $2 and p.principal_kind = 'user')) \
+              as at) c returning {INVITATION_COLS}"
         ))
         .bind(InvitationId::new())
         .bind(ctx.tenant)
