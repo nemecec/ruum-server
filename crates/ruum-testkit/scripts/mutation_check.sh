@@ -232,7 +232,7 @@ pattern_verdict() {
 
 # Messages from cargo, rustc, the linker or LLVM when the compiler/linker was killed by the OS
 # (typically OOM / signal 9) rather than rejecting mutated code (backlog B-78).
-COMPILER_KILLED_RE='process didn'\''t exit successfully:.*signal: 9([^0-9]|$)|^error: linking with .*signal: 9([^0-9]|$)|collect2: fatal error: ld terminated with signal 9([^0-9]|$)|^([A-Za-z0-9_./-]+: )?error: unable to execute command: Killed|^LLVM ERROR: out of memory|^memory allocation of [0-9]+ bytes failed|fatal error: Cannot allocate memory|fatal error: Killed signal terminated program|failed to spawn.*Cannot allocate memory'
+COMPILER_KILLED_RE='process didn'\''t exit successfully:.*signal: 9([^0-9]|$)|^error: linking with .*signal: 9([^0-9]|$)|collect2: fatal error: ld terminated with signal 9([^0-9]|$)|^([A-Za-z0-9_./-]+: )?error: unable to execute command: Killed|^LLVM ERROR: out of memory|^memory allocation of [0-9]+ bytes failed|^[[:space:]]*(cargo:warning=)?[A-Za-z0-9_./+-]*(cc|clang|[gc]\+\+|cc1|cc1plus|as|ld): fatal error: (Cannot allocate memory|Killed signal terminated program)|failed to spawn.*Cannot allocate memory'
 
 compiler_killed() {
   # $1: exit status of cargo, $2: log file.
@@ -266,12 +266,14 @@ build_tests() {
 run_tests() {
   # $1: cargo test arguments, $2: extra environment (NAME=value ...). Output goes to $work/log.
   # Returns 1 when a test fails. When cargo says that a process of its own (a test, rustdoc) got
-  # signal 9, it runs again, and returns 3 when that does not end.
-  local attempt=0
+  # signal 9, or cargo itself got it, it runs again, and returns 3 when that does not end. The other
+  # signs of compiler_killed do not count here: a test may print them.
+  local attempt=0 rc
   while :; do
     # shellcheck disable=SC2086
     (cd "$copy" && env $2 cargo test $1 >"$work/log" 2>&1) && return 0
-    grep -Eq "^ *process didn't exit successfully:.*\(signal: 9[,)]" "$work/log" || return 1
+    rc=$?
+    [ "$rc" -eq 137 ] || grep -Eq "^ *process didn't exit successfully:.*\(signal: 9[,)]" "$work/log" || return 1
     attempt=$((attempt + 1))
     [ "$attempt" -le "$build_retries" ] || return 3
     echo "a test process was killed (retry $attempt of $build_retries in ${build_retry_wait}s)" >&2

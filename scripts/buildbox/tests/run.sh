@@ -623,7 +623,6 @@ has "$(cat "$TMP/mem.err")" "The command did not start; try again" "... with a c
 sed -i 's/^START_SECONDS = 60 /START_SECONDS = 4 /' "$TMP/box/supervise.py"
 grep -q '^START_SECONDS = 4 ' "$TMP/box/supervise.py" || bad "control: START_SECONDS is not shorter"
 BOXENV=(BUILDBOX_MIN_FREE_MB=1024 BUILDBOX_MEM_POLL=0.1 BUILDBOX_MEMINFO="$TMP/meminfo")
-rm -f "$BOXHOME/w/.buildbox/starts"
 for n in 1 2; do
   box "${K}m$n" "$TMP/tree" -- bash -c 'date +%s%N >"$HOME/at.$BUILDBOX_NAME"; sleep 6' >/dev/null 2>"$TMP/mem.err$n" &
 done
@@ -682,7 +681,7 @@ sleep 1.5; echo $((10 * mb)) >"$BOXHOME/free"
 wait
 is "$(cat "$TMP/rc0" "$TMP/rc3" "$TMP/rc9" | tr '\n' ' ')" "0 0 125 " "when the disk gets full, only the run that grows most is stopped"
 has "$(cat "$TMP/lim.err9")" "this run grows most" "... and run.sh says why"
-is "$(find "$BOXHOME/w/.buildbox" -name "growth.*")" "" "... and the runs leave no notes behind"
+is "$(find "$BOXHOME/w/.buildbox" -name "*.[0-9]*")" "" "... and the runs leave no notes behind"
 for n in 0 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
@@ -751,6 +750,7 @@ if [[ "$*" == *"--no-run"* ]]; then
       always_137)
         exit 137 ;;
       compile_error_with_literal)
+        echo "error: fatal error: Cannot allocate memory" >&2 # compile_error!("fatal error: ...")
         echo "error[E0425]: cannot find value \`missing\` in this scope" >&2
         echo "  --> src/lib.rs:1:1" >&2
         echo "   |" >&2
@@ -764,6 +764,7 @@ fi
 # Running tests: clean baseline passes, mutated code fails (KILLED).
 if grep -q 'false' src/lib.rs; then
   [[ "$mode" != test_killed ]] || echo "  process didn't exit successfully: \`/t/sample-1\` (signal: 9, SIGKILL: kill)"
+  [[ "$mode" != cargo_killed ]] || exit 137
   exit 101
 fi
 exit 0
@@ -788,6 +789,8 @@ is "$rc:$(cat "$MS/mut_builds")" 0:2 "mutation_check.sh retries when a C compile
 rc=0; out="$(run_mut test_killed)" || rc=$?
 is "$rc" 1 "a test process that the system killed proves nothing"
 has "$out" "BUILD_ERR" "... and is no KILLED"
+rc=0; out="$(run_mut cargo_killed)" || rc=$?
+has "$rc $out" "BUILD_ERR" "... nor when cargo itself was killed"
 rc=0; out="$(run_mut always_137)" || rc=$?
 is "$rc" 1 "mutation_check.sh fails when compiler is killed past all retries"
 has "$out" "BUILD_ERR" "... with BUILD_ERR instead of BROKEN"

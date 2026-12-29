@@ -38,14 +38,6 @@ def write(path, text):
     os.rename(path + ".new", path)
 
 
-def try_write(path, text):
-    """For what only helps other runs: a full disk must not end the leader."""
-    try:
-        write(path, text)
-    except OSError:
-        pass
-
-
 def say(text):
     print("buildbox: " + text, file=sys.stderr, flush=True)
 
@@ -70,6 +62,9 @@ class Shared:
         if not os.path.exists(self.stopped):
             write(self.stopped, "")
             os.utime(self.stopped, (0, 0))
+        self.start = f"{self.dir}/start.{os.getpid()}"  # its time: when the command started
+        write(self.start, "")
+        os.utime(self.start, (0, 0))
         write(self.growth, f"{0:020d}")
         self.growth_fd = os.open(self.growth, os.O_WRONLY)
 
@@ -77,10 +72,11 @@ class Shared:
         os.pwrite(self.growth_fd, f"{max(grown, 0):020d}".encode(), 0)
 
     def forget(self):
-        try:
-            os.unlink(self.growth)
-        except OSError:
-            pass
+        for path in (self.growth, self.start):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def lock(self):
         """Held until the file that it returns is closed."""
@@ -88,19 +84,21 @@ class Shared:
         fcntl.flock(f, fcntl.LOCK_EX)
         return f
 
-    def starts(self):
-        """The live runs of the last START_SECONDS: lines of "<pid> <time>"."""
-        try:
-            with open(f"{self.dir}/starts") as f:
-                rows = [line.split() for line in f]
-        except OSError:
-            return []
-        now = time.time()
-        return [r for r in rows if len(r) == 2 and alive(r[0]) and 0 <= now - float(r[1]) < START_SECONDS]
-
-    def add_start(self, starts):
-        rows = starts + [[str(os.getpid()), str(time.time())]]
-        try_write(f"{self.dir}/starts", "\n".join(" ".join(r) for r in rows))
+    def other_starts(self):
+        """How many other live runs started their command in the last START_SECONDS."""
+        count = 0
+        for path in glob.glob(f"{self.dir}/start.*"):
+            pid = path.rsplit(".", 1)[1]
+            if path == self.start or not pid.isdigit():
+                continue
+            try:
+                if not alive(pid):
+                    os.unlink(path)
+                elif time.time() - os.stat(path).st_mtime < START_SECONDS:
+                    count += 1
+            except OSError:
+                pass
+        return count
 
     def others_growth(self):
         most = 0
@@ -154,16 +152,16 @@ def wait_for_memory(shared, stopped):
     said = None
     while not stopped:
         with shared.lock():
-            starts = shared.starts()
-            need = least * (1 + len(starts))
+            starts = shared.other_starts()
+            need = least * (1 + starts)
             free = mem_available_mb()
             if least == 0 or free >= need:
-                shared.add_start(starts)
+                os.utime(shared.start)
                 if said is not None:
                     say(f"{free} MiB of memory are free now; the command starts")
                 return True
         now = time.monotonic()
-        state = f"{free} MiB are free, {need} MiB needed ({len(starts)} other runs have just started)"
+        state = f"{free} MiB are free, {need} MiB needed ({starts} other runs have just started)"
         if now - began >= longest:
             say(
                 f"no free memory for {longest:.0f} s: {state}. The command did not start; try again"
