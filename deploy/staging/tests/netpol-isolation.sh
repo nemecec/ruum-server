@@ -353,6 +353,9 @@ has "FAIL sandbox@n1 -> 10.244.1.9:8080: got 'open' (try 1), want closed" "a san
 has "fail=1 unrun=1 infra=0" "and fails the probe"
 section peer_ends_nobuilder FAKE_BUILDER= FAKE_PEER_ENDS=sandbox-probe-iso-n2
 has "fail=0 unrun=1 infra=0" "the other sandbox is checked at the end also without a builder"
+# The listener is the container's only process: a shell that starts it again could hide a gap.
+jq -e '.spec.restartPolicy == "Never" and .spec.containers[0].command == ["sh", "-c", "exec nc -lk -p 8080 -e true"]' "$TMP/peer_lives/pod-sandbox-peer" >/dev/null &&
+  ok "netpol-isolation: the pod of the other sandbox ends when its listener ends" || bad "netpol-isolation: the other sandbox can live without its listener"
 section deadline NETPOL_PROBE_ROOM_WAIT=1020
 [[ "$(jq -r .spec.activeDeadlineSeconds "$S/pod-sandbox-peer")" == 2820 ]] && ok "netpol-isolation: the other sandbox lives as long as the probes can wait for room" || bad "netpol-isolation: the other sandbox can end before the probes that find it closed"
 

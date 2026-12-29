@@ -19,7 +19,7 @@ bad() { printf 'FAIL %s\n' "$*"; failed=1; }
 
 mkdir -p "$TMP/bin"
 # The clock moves only when somebody sleeps: the waiting for room ends by the clock.
-printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n' >"$TMP/bin/sleep"
+printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n# FAKE_RUN_LATE: its pod appears in the pause of 7 s between two tries.\nif [[ $1 == 7 && -e "$FAKE_STATE/late" ]]; then mv "$FAKE_STATE/late" "$FAKE_STATE/made-$(cat "$FAKE_STATE/late")"; fi\n' >"$TMP/bin/sleep"
 printf '#!/usr/bin/env bash\necho $((1000 + $(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0)))\n' >"$TMP/bin/date"
 cat >"$TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
@@ -93,22 +93,23 @@ case "$1 $2" in
     fi
     echo -n Completed ;;
   run\ *)
+    if [[ -e "$S/made-$2" ]]; then echo "Error from server (AlreadyExists): pods \"$2\" already exists" >&2; exit 1; fi
     overrides="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     runs=$(($(cat "$S/runs-$2" 2>/dev/null || echo 0) + 1))
     echo "$runs" >"$S/runs-$2"
     # FAKE_RUN_REFUSED: the first creation makes no pod. FAKE_RUN_LOST: it makes the pod, which
     # answers with FAKE_LOST_OPEN also open, but the client gets an error.
     if [[ "$2" == "${FAKE_RUN_REFUSED:-}" && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
-    touch "$S/made-$2"
+    [[ "$2" == "${FAKE_RUN_LATE:-}" && $runs == 1 ]] && echo "$2" >"$S/late" || touch "$S/made-$2"
     jq -r '.spec.containers[0].command[2]' <<<"$overrides" >"$S/pod-cmd-$2"
-    if [[ "$2" == "${FAKE_RUN_LOST:-}" && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi ;;
+    if [[ ("$2" == "${FAKE_RUN_LOST:-}" || "$2" == "${FAKE_RUN_LATE:-}") && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi ;;
   debug\ *)
     pod="$2" name=""
     while [[ $# -gt 0 && "$1" != -- ]]; do [[ "$1" == -c ]] && name="$2"; shift; done
     printf '%s\n' "$4" >"$S/cmd-$name"
     echo "${pod%-0}" >"$S/who-$name" ;;
   logs\ *)
-    if [[ "$2" == "${FAKE_RUN_LOST:-}" && "$(cat "$S/runs-$2")" == 1 ]]; then
+    if [[ ("$2" == "${FAKE_RUN_LOST:-}" || "$2" == "${FAKE_RUN_LATE:-}") && "$(cat "$S/runs-$2")" == 1 ]]; then
       [[ -e "$S/made-$2" ]] || { echo "Error from server (NotFound): pods \"$2\" not found" >&2; exit 1; }
       { cat "$S/open"; echo "${FAKE_LOST_OPEN:-}"; } >"$S/open-lost"
       WHO=unknown OPEN="$S/open-lost" bash -c 'nc() { grep -qxF "$WHO $4:$5" "$OPEN"; }; '"$(cat "$S/pod-cmd-$2")"
@@ -255,6 +256,9 @@ has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1),
 probe runlost FAKE_RUN_LOST=probe FAKE_LOST_OPEN='unknown mailpit.ops.svc.cluster.local:8025'
 code 1 "a pod that was made although its creation gave an error still counts"
 has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1), want closed" "its wrong answer is a FAIL line"
+probe runlate FAKE_RUN_LATE=probe NETPOL_PROBE_PAUSE=7 FAKE_LOST_OPEN='unknown mailpit.ops.svc.cluster.local:8025'
+code 1 "a pod that appears only after the read that did not find it still counts"
+has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 2), want closed" "its wrong answer is a FAIL line of the next try"
 probe runrefused FAKE_RUN_REFUSED=probe
 code 0 "a pod that was really not made is made again"
 has "RETRY pod_probe probe -: 9 of 9 paths without an answer (try 1 of 3): the probe pod netpol-probe/probe was not made: Unable to connect to the server: EOF" "and the retry names the error"

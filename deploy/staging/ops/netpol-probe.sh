@@ -54,6 +54,7 @@ ROOM_WAIT=$((10#$ROOM_WAIT)) ROOM_PAUSE=$((10#$ROOM_PAUSE)) # 0900 is 900, not a
 # Files, not variables: the probes run in $(...).
 ROOM_END="$KREAD_ERR.room-end" # when the waiting for room ends (epoch seconds), once it began
 PODS="$KREAD_ERR.pods"         # "<namespace> <name>" of each probe pod not yet read as gone
+UNSURE="$KREAD_ERR.unsure"     # "<namespace> <name>" of each creation that failed and showed no pod yet
 trap probe_exit EXIT
 # Live WAIT lines and cleanup warnings go to fd 4 so $(probe ...) and $(iso_peer ...) never swallow them.
 exec 4>&2
@@ -137,16 +138,12 @@ make_pod() {
   kubectl -n "$ns" run "$name" --restart=Never "$@" >/dev/null 2>"$KREAD_ERR" </dev/null
 }
 
-# not_made <namespace> <name>: after a make_pod that failed: yes only when two reads, KUBE_POLL
-# seconds apart, say that the pod is not there. A pod that is there, or may be there (the reads
-# fail), can already have answered: its log counts.
+# not_made <namespace> <name>: after a make_pod that failed: yes only when a read says that the pod is
+# not there. A pod that is there, or may be there (the read fails), can already have answered: its
+# log counts.
 not_made() {
-  local left i
-  for i in 1 2; do
-    left="$(kread kubectl -n "$1" get pod "$2" --ignore-not-found -o name)" || return 1
-    [[ -z "${left//[[:space:]]/}" ]] || return 1
-    [[ $i == 2 ]] || sleep "$KUBE_POLL"
-  done
+  local left
+  left="$(kread kubectl -n "$1" get pod "$2" --ignore-not-found -o name)" && [[ -z "${left//[[:space:]]/}" ]]
 }
 
 # drop_pod <namespace> <name>: deletes a probe pod and reads that it is gone, or warns on fd 4.
@@ -171,7 +168,7 @@ probe_exit() {
     [[ "$ns" == netpol-probe ]] || pod_gone "$ns" "$name" ||
       echo "WARNING the probe pod $ns/$name is still there: $(kread_err). Remove it: kubectl -n $ns delete pod $name" >&2
   done 5< <(sort -u "$PODS" 2>/dev/null)
-  rm -f "$ROOM_END" "$PODS"
+  rm -f "$ROOM_END" "$PODS" "$UNSURE"
   kread_cleanup
 }
 
@@ -179,13 +176,15 @@ probe_exit() {
 # that ends by itself, prints its container's log and removes it. A pod without room is made again
 # (room_again); without room to the end it prints NO_ROOM_MARK and "not checked: no room on <node>
 # (<reason>)". Not `kubectl run --rm -i`: that loses the reason why a pod did not start. The log is
-# read on every way out: what a broken try answered counts.
+# read on every way out: what a broken try answered counts. So does a pod that the API server makes
+# late, after the error of its creation and the read that did not find it: the next try deletes
+# nothing first, its creation then fails because the pod is there, and that pod's log is read.
 run_probe_pod() {
   local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc err
   shift 4
   [[ "$where" != - ]] || where="any node"
   while :; do
-    if ! pod_gone "$ns" "$name"; then
+    if ! grep -qxF "$ns $name" "$UNSURE" 2>/dev/null && ! pod_gone "$ns" "$name"; then
       echo "could not remove a leftover probe pod $ns/$name: $(kread_err)"
       return 1
     fi
@@ -193,7 +192,7 @@ run_probe_pod() {
       err="$(kread_err)"
       if not_made "$ns" "$name"; then
         echo "the probe pod $ns/$name was not made: $err"
-        drop_pod "$ns" "$name"
+        echo "$ns $name" >>"$UNSURE" # not drop_pod: that could delete a late pod with its answers
         return 1
       fi
     fi

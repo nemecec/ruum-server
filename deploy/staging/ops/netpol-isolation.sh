@@ -100,10 +100,11 @@ iso_build() {
 # iso_peer <node>: a sandbox on that node that listens on 8080, and prints "<its address> <its uid>".
 # Exit 3 when the node had no room to the end, 1 on another error; the reason is in $KREAD_ERR. Its
 # deadline leaves time for the probes that find it closed, also when they hang or wait for room. The
-# deadline is no proof that it lived: iso_peer_lives is.
+# deadline is no proof that it lived: iso_peer_lives is. The one listener is the container's main
+# process and never stops listening between connections: when it ends, the pod ends.
 iso_peer() {
   local node="$1" spec json why err state i
-  spec="$(sandbox_spec 'while :; do nc -l -p 8080 </dev/null >/dev/null 2>&1; done' |
+  spec="$(sandbox_spec 'exec nc -lk -p 8080 -e true' |
     jq -c --arg n "$node" --argjson d "$((1800 + ROOM_WAIT))" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = $d | .spec.terminationGracePeriodSeconds = 0')"
   while :; do
     pod_gone ruum-apps sandbox-peer || return 1
@@ -135,8 +136,8 @@ iso_peer() {
 
 # iso_peer_lives <ip:port> <uid>: whether the other sandbox listened during all the probes since
 # iso_peer: the gateway still reaches it, and after that the pod of that address is still the same one
-# and ready. Its container never restarts (restartPolicy Never), so one that ended in between, for
-# any reason, stays ended. A dead one looks closed. The reason of a no is in $KREAD_ERR.
+# and ready. The listener is its main process and its container never restarts (restartPolicy Never),
+# so a listener that ended in between, for any reason, stays ended. A dead one looks closed. The reason of a no is in $KREAD_ERR.
 iso_peer_lives() {
   local out got json state
   out="$(probe inside ruum app=ruum-gateway -- "$1")"
