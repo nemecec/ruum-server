@@ -2,7 +2,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { db, ids } from '../../mocks/db'
-import { failNextTemplateSetup } from '../../mocks/templates'
+import { failNextTemplateSetup, templateState } from '../../mocks/templates'
 import { renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -72,6 +72,25 @@ describe('new project from template (L-2, card U-4c)', () => {
         ],
       },
     })
+  })
+
+  it("shows only the end of the long version of a space's own template, and sends all of it", async () => {
+    const version = '01979d3c-5a10-7c3e-9f42-0a1b2c3d4e5f.Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyeHl'
+    expect(version).toHaveLength(80)
+    templateState().templates.find((tpl) => tpl.name === 'Client project kit')!.version = version
+    const seen = recordRequests()
+    const { user } = renderApp(`${team}/templates`)
+
+    const card = await screen.findByRole('region', { name: 'Client project kit' })
+    expect(within(card).getByText(`…${version.slice(-8)}`)).toBeInTheDocument()
+    expect(within(await screen.findByRole('region', { name: 'Internal tool' })).getByText('1.2.0')).toBeInTheDocument()
+    await user.click(within(card).getByRole('button', { name: 'Choose' }))
+    await user.type(await screen.findByLabelText('Project name'), 'Kit')
+    await user.click(screen.getByRole('button', { name: 'Create project' }))
+
+    expect(await screen.findByText(`From template Client project kit …${version.slice(-8)}`)).toBeInTheDocument()
+    expect(document.body).not.toHaveTextContent(version)
+    expect(seen.find((r) => r.method === 'POST' && r.path.includes('/instantiate'))?.body).toMatchObject({ version })
   })
 
   it('shows the failure state and failed step message when a setup step fails', async () => {

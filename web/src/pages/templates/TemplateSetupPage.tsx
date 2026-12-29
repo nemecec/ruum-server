@@ -30,7 +30,7 @@ import {
   Toolbar,
   type BadgeTone,
 } from '../../ui'
-import { getTemplateSetup, templatesPath, type TemplateSetup, type TemplateSetupStep } from './api'
+import { getTemplateSetup, shownTemplateVersion, templatesPath, type TemplateSetup, type TemplateSetupStep } from './api'
 
 export type TemplateSetupPageState = {
   setup?: TemplateSetup
@@ -142,7 +142,7 @@ export function TemplateSetupPage() {
         </Toolbar>
 
         <Text tone="muted" size="sm">
-          {t('templates.setup.subtitle', { template: templateLabel, version: setup.template_version })}
+          {t('templates.setup.subtitle', { template: templateLabel, version: shownTemplateVersion(setup.template_version) })}
         </Text>
 
         <ErrorNote error={live.pollError} />

@@ -20,6 +20,15 @@ export function templateSetupPath(tenantId: string, setupId: string): string {
   return tenantPath(tenantId, 'templates', 'setups', setupId)
 }
 
+/**
+ * The version as people see it. A gallery template has a short release (`1.2.0`). The version of a
+ * space's own template is an ID with a content hash, up to 80 characters: its end tells two apart.
+ * Send the whole version back to the server, never this one.
+ */
+export function shownTemplateVersion(version: string): string {
+  return version.length > 20 ? `…${version.slice(-8)}` : version
+}
+
 /** Lists project templates (gallery and tenant templates). */
 export function listProjectTemplates(opts: { source?: 'gallery' | 'tenant'; cursor?: string; limit?: number } = {}) {
   return unwrap(

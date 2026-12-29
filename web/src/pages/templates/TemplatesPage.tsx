@@ -32,7 +32,7 @@ import {
 } from '../../ui'
 import { loadFolder, type Node } from '../files/api'
 import { FolderPicker } from '../files/dialogs'
-import { getTemplate, instantiateTemplate, listProjectTemplates, templateSetupPath, type Template } from './api'
+import { getTemplate, instantiateTemplate, listProjectTemplates, shownTemplateVersion, templateSetupPath, type Template } from './api'
 import type { TemplateSetupPageState } from './TemplateSetupPage'
 
 type PlaceholderSpec = { name: string; description?: string }
@@ -229,7 +229,7 @@ function TemplateGroup({
                 <Stack gap={3}>
                   <Row justify="between">
                     <h3>{tpl.name}</h3>
-                    <Badge>{tpl.version}</Badge>
+                    <Badge>{shownTemplateVersion(tpl.version)}</Badge>
                   </Row>
                   <Text tone="muted" size="sm">
                     {tpl.description}
