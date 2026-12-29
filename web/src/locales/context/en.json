@@ -3629,6 +3629,11 @@
       "tone": "neutral",
       "maxLength": 144
     },
+    "database.column.classNow": {
+      "description": "Privacy review of a column that a migration renames or changes: the class that applies to the column now, before the change. Under the choice of the class.",
+      "tone": "neutral",
+      "maxLength": 103
+    },
     "database.column.noSuggestion": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a planned column that has no suggested class.",
       "tone": "neutral",

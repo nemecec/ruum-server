@@ -49,19 +49,22 @@ use super::grants::{GrantKind, NewGrant, not_committed};
 use crate::actor::{Actor, Context};
 use crate::agents::AgentStore;
 use crate::authz::{self, Authz, Role};
-use crate::databases::classes::ConfirmItem;
+use crate::databases::classes::{self, ConfirmItem};
 use crate::databases::query::rules::{self, UNPARSED};
-use crate::databases::query::{QueryLogEntry, class_key, own_schema};
+use crate::databases::query::{QueryLogEntry, class_key, manifest_classes, own_schema};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{AgentId, NodeId, TenantId, UserId};
 use crate::journal::Written;
 use crate::paging::{Cursor, Page, PageRequest};
 use async_trait::async_trait;
-use ruum_dbengine::{DataClass, EngineKind};
+use ruum_dbengine::{ColumnRef, DataClass, EngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ObjectName, Statement};
-use std::collections::{HashMap, HashSet};
+use sqlparser::ast::{
+    AlterColumnOperation, AlterTableOperation, ObjectName, ObjectType, RenameTableNameKind,
+    Statement,
+};
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -212,6 +215,10 @@ pub struct PlannedColumn {
     #[serde(rename = "type")]
     pub data_type: Option<String>,
     pub suggested_class: Option<DataClass>,
+    /// The class that applies now to the column that this one was before `up`, or that the name had
+    /// ([`LiveColumns`]); `None` for a column that is only new (T-595).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_class: Option<DataClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_class: Option<DataClass>,
 }
@@ -230,6 +237,7 @@ impl PlannedColumn {
             "change": self.change,
             "type": self.data_type,
             "suggested_class": self.suggested_class,
+            "current_class": self.current_class,
         })
     }
 }
@@ -461,31 +469,148 @@ pub fn planned_columns(
     up: &str,
     classes: &HashMap<String, DataClass>,
 ) -> Result<Vec<PlannedColumn>> {
-    planned_columns_on(engine, up, classes, &HashSet::new())
+    planned_columns_on(engine, up, classes, &mut LiveColumns::new(engine, []))
 }
 
-/// [`planned_columns`] against the live columns of the database (`existing`: the
-/// [`class_key`] of each). `CREATE TABLE IF NOT EXISTS` and `ADD COLUMN IF NOT EXISTS` do
-/// nothing to a column that is there, so such a column is not planned: a person is never asked
-/// for the class of an old column under the word "added" (DATABASES-3). A column that the same
-/// `up` drops first is left out too; it stays unconfirmed (`personal`) after the run.
+/// The live columns of a database with the class that applies to each, followed through the
+/// renames and drops of the migrations that are planned (T-595). SQLite compares names without the
+/// case of ASCII letters.
+#[derive(Clone, Debug)]
+pub struct LiveColumns {
+    fold: bool,
+    /// Before the first migration.
+    before: HashMap<(String, String, String), DataClass>,
+    /// After the statements read so far. A column that they made is not in it.
+    now: HashMap<(String, String, String), DataClass>,
+    /// The columns that the statements made in the place of an old one, with its class.
+    made: HashMap<(String, String, String), DataClass>,
+}
+
+impl LiveColumns {
+    pub fn new(
+        engine: EngineKind,
+        columns: impl IntoIterator<Item = (ColumnRef, DataClass)>,
+    ) -> Self {
+        let mut l = Self {
+            fold: engine == EngineKind::Sqlite,
+            before: HashMap::new(),
+            now: HashMap::new(),
+            made: HashMap::new(),
+        };
+        for (c, class) in columns {
+            l.before
+                .insert(l.key(&c.schema, &c.table, &c.column), class);
+        }
+        l.now = l.before.clone();
+        l
+    }
+
+    fn key(&self, schema: &str, table: &str, column: &str) -> (String, String, String) {
+        let name = |n: &str| {
+            if self.fold {
+                n.to_ascii_lowercase()
+            } else {
+                n.to_string()
+            }
+        };
+        (name(schema), name(table), name(column))
+    }
+
+    /// Whether the column is there at this place of the migration.
+    fn there(&self, schema: &str, table: &str, column: &str) -> bool {
+        self.now.contains_key(&self.key(schema, table, column))
+    }
+
+    /// The class of the column with this name; when the migration made that column, the class of
+    /// the column that had the name before, also after a rename of the new one. So a copy of a
+    /// `secret` column that takes its name still shows as `secret`.
+    fn class(&self, schema: &str, table: &str, column: &str) -> Option<DataClass> {
+        let key = self.key(schema, table, column);
+        if let Some(class) = self.now.get(&key) {
+            return Some(*class);
+        }
+        // Of two old columns whose place it takes, the stricter class.
+        let old = [self.made.get(&key), self.before.get(&key)];
+        old.into_iter()
+            .flatten()
+            .copied()
+            .reduce(DataClass::stricter)
+    }
+
+    /// The statements made this column.
+    fn add_column(&mut self, schema: &str, table: &str, column: &str) {
+        if let Some(class) = self.class(schema, table, column) {
+            self.made.insert(self.key(schema, table, column), class);
+        }
+    }
+
+    fn rename_column(&mut self, schema: &str, table: &str, from: &str, to: &str) {
+        let (from, to) = (self.key(schema, table, from), self.key(schema, table, to));
+        for columns in [&mut self.now, &mut self.made] {
+            if let Some(class) = columns.remove(&from) {
+                columns.insert(to.clone(), class);
+            }
+        }
+    }
+
+    fn drop_column(&mut self, schema: &str, table: &str, column: &str) {
+        let key = self.key(schema, table, column);
+        self.now.remove(&key);
+        self.made.remove(&key);
+    }
+
+    fn drop_table(&mut self, schema: &str, table: &str) {
+        let (s, t, _) = self.key(schema, table, "");
+        for columns in [&mut self.now, &mut self.made] {
+            columns.retain(|k, _| (&k.0, &k.1) != (&s, &t));
+        }
+    }
+
+    fn rename_table(&mut self, schema: &str, from: &str, to: &str) {
+        let (s, from, to) = self.key(schema, from, to);
+        for columns in [&mut self.now, &mut self.made] {
+            *columns = std::mem::take(columns)
+                .into_iter()
+                .map(|((ks, kt, c), class)| {
+                    let kt = if ks == s && kt == from {
+                        to.clone()
+                    } else {
+                        kt
+                    };
+                    ((ks, kt, c), class)
+                })
+                .collect();
+        }
+    }
+}
+
+/// [`planned_columns`] against the live columns of the database. `CREATE TABLE IF NOT EXISTS` and
+/// `ADD COLUMN IF NOT EXISTS` do nothing to a column that is there, so such a column is not planned:
+/// a person is never asked for the class of an old column under the word "added" (DATABASES-3).
+/// `live` follows the changes of `up`, for the next migration of the same publish. A column of a
+/// table that the same `up` makes and then renames is planned under the last name of the table:
+/// that is the column that gets the decided class.
 pub fn planned_columns_on(
     engine: EngineKind,
     up: &str,
     classes: &HashMap<String, DataClass>,
-    existing: &HashSet<String>,
+    live: &mut LiveColumns,
 ) -> Result<Vec<PlannedColumn>> {
     let up = up.to_string();
     let classes = classes.clone();
-    let existing = existing.clone();
-    let run = move || parse_planned(engine, &up, &classes, &existing);
+    let mut after = live.clone();
+    let run = move || parse_planned(engine, &up, &classes, &mut after).map(|p| (p, after));
     match std::thread::Builder::new()
         .name("ruum-sql-plan".into())
         .stack_size(PARSE_STACK_BYTES)
         .spawn(run)
         .map(|h| h.join())
     {
-        Ok(Ok(r)) => r,
+        Ok(Ok(r)) => {
+            let (planned, after) = r?;
+            *live = after;
+            Ok(planned)
+        }
         _ => Err(unparsed_migration()),
     }
 }
@@ -523,89 +648,112 @@ fn parse_planned(
     engine: EngineKind,
     up: &str,
     classes: &HashMap<String, DataClass>,
-    existing: &HashSet<String>,
+    live: &mut LiveColumns,
 ) -> Result<Vec<PlannedColumn>> {
     let statements = rules::parse_sql(engine, up).map_err(|_| unparsed_migration())?;
-    let mut out = Vec::new();
-    let mut push = |schema: &str,
-                    table: &str,
-                    column: String,
-                    change: ColumnChange,
-                    data_type: Option<String>| {
-        let suggested_class = classes.get(&class_key(schema, table, &column)).copied();
-        out.push(PlannedColumn {
-            schema: schema.to_string(),
-            table: table.to_string(),
-            column,
-            change,
-            data_type,
-            suggested_class,
-            decided_class: None,
-        });
-    };
-    // An `IF NOT EXISTS` on a column that is there changes nothing.
-    let there = |schema: &str, table: &str, column: &str| {
-        existing.contains(&class_key(schema, table, column))
+    let mut out: Vec<PlannedColumn> = Vec::new();
+    let planned = |live: &LiveColumns,
+                   schema: &str,
+                   table: &str,
+                   column: String,
+                   change: ColumnChange,
+                   data_type: Option<String>| PlannedColumn {
+        suggested_class: classes.get(&class_key(schema, table, &column)).copied(),
+        current_class: live.class(schema, table, &column),
+        schema: schema.to_string(),
+        table: table.to_string(),
+        column,
+        change,
+        data_type,
+        decided_class: None,
     };
     for s in &statements {
         match s {
             Statement::CreateTable(c) => {
                 let (schema, table) = schema_and_table(engine, &c.name);
                 for col in &c.columns {
-                    if c.if_not_exists
-                        && there(&schema, &table, &rules::ident_text(engine, &col.name))
-                    {
+                    let name = rules::ident_text(engine, &col.name);
+                    if c.if_not_exists && live.there(&schema, &table, &name) {
                         continue;
                     }
-                    push(
-                        &schema,
-                        &table,
-                        rules::ident_text(engine, &col.name),
-                        ColumnChange::Added,
-                        Some(col.data_type.to_string()),
-                    );
+                    live.add_column(&schema, &table, &name);
+                    let data_type = Some(col.data_type.to_string());
+                    let change = ColumnChange::Added;
+                    out.push(planned(live, &schema, &table, name, change, data_type));
+                }
+            }
+            Statement::Drop {
+                object_type: ObjectType::Table | ObjectType::View | ObjectType::MaterializedView,
+                names,
+                ..
+            } => {
+                for name in names {
+                    let (schema, table) = schema_and_table(engine, name);
+                    live.drop_table(&schema, &table);
                 }
             }
             Statement::AlterTable(a) => {
-                let (schema, table) = schema_and_table(engine, &a.name);
+                let (schema, mut table) = schema_and_table(engine, &a.name);
                 for op in &a.operations {
                     match op {
                         AlterTableOperation::AddColumn {
-                            if_not_exists: true,
+                            if_not_exists,
                             column_def,
                             ..
-                        } if there(
-                            &schema,
-                            &table,
-                            &rules::ident_text(engine, &column_def.name),
-                        ) => {}
-                        AlterTableOperation::AddColumn { column_def, .. } => push(
-                            &schema,
-                            &table,
-                            rules::ident_text(engine, &column_def.name),
-                            ColumnChange::Added,
-                            Some(column_def.data_type.to_string()),
-                        ),
+                        } => {
+                            let name = rules::ident_text(engine, &column_def.name);
+                            if *if_not_exists && live.there(&schema, &table, &name) {
+                                continue;
+                            }
+                            live.add_column(&schema, &table, &name);
+                            let data_type = Some(column_def.data_type.to_string());
+                            let change = ColumnChange::Added;
+                            out.push(planned(live, &schema, &table, name, change, data_type));
+                        }
                         AlterTableOperation::RenameColumn {
-                            new_column_name, ..
-                        } => push(
-                            &schema,
-                            &table,
-                            rules::ident_text(engine, new_column_name),
-                            ColumnChange::Renamed,
-                            None,
-                        ),
+                            old_column_name,
+                            new_column_name,
+                        } => {
+                            let from = rules::ident_text(engine, old_column_name);
+                            let to = rules::ident_text(engine, new_column_name);
+                            live.rename_column(&schema, &table, &from, &to);
+                            let change = ColumnChange::Renamed;
+                            out.push(planned(live, &schema, &table, to, change, None));
+                        }
                         AlterTableOperation::AlterColumn {
                             column_name,
                             op: AlterColumnOperation::SetDataType { data_type, .. },
                             ..
-                        } => push(
-                            &schema,
-                            &table,
-                            rules::ident_text(engine, column_name),
-                            ColumnChange::Retyped,
-                            Some(data_type.to_string()),
-                        ),
+                        } => {
+                            let name = rules::ident_text(engine, column_name);
+                            let data_type = Some(data_type.to_string());
+                            let change = ColumnChange::Retyped;
+                            out.push(planned(live, &schema, &table, name, change, data_type));
+                        }
+                        AlterTableOperation::DropColumn { column_names, .. } => {
+                            for c in column_names {
+                                live.drop_column(&schema, &table, &rules::ident_text(engine, c));
+                            }
+                        }
+                        AlterTableOperation::RenameTable {
+                            table_name:
+                                RenameTableNameKind::As(name) | RenameTableNameKind::To(name),
+                        } => {
+                            let (_, to) = schema_and_table(engine, name);
+                            live.rename_table(&schema, &table, &to);
+                            for c in out
+                                .iter_mut()
+                                .filter(|c| c.schema == schema && c.table == table)
+                            {
+                                c.table = to.clone();
+                                let author = classes.get(&c.key()).copied();
+                                c.suggested_class = author.or(c.suggested_class);
+                                c.current_class = c
+                                    .current_class
+                                    .or_else(|| live.class(&schema, &to, &c.column));
+                            }
+                            table = to;
+                        }
                         _ => {}
                     }
                 }
@@ -1469,6 +1617,7 @@ impl DatabaseService {
             .await?
             .filter(|a| agent_of(ctx).is_none_or(|g| a.agent() == Some(g)))
             .ok_or_else(approval_not_found)?;
+        self.refresh_current_classes(&mut a).await;
         self.fill_approval_names(ctx.tenant, std::slice::from_mut(&mut a))
             .await;
         self.show_statements(ctx, node, std::slice::from_mut(&mut a))
@@ -1593,21 +1742,51 @@ impl DatabaseService {
         taken
     }
 
-    /// The [`class_key`] of every live column of a database, for [`planned_columns_on`].
-    pub(crate) async fn live_column_keys(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-    ) -> Result<HashSet<String>> {
-        Ok(self
-            .deps()
-            .columns
-            .list(tenant, node)
+    /// The live columns of a database with their classes, for [`planned_columns_on`].
+    pub(crate) async fn live_columns(&self, db: &DatabaseRow) -> Result<LiveColumns> {
+        let d = self.deps();
+        let typed = self.typed_row(db.tenant_id, db.node_id).await?;
+        let manifest = d
+            .store
+            .manifest(db.tenant_id, typed.desired_version)
             .await?
-            .into_iter()
-            .filter(|r| r.is_live())
-            .map(|r| class_key(&r.column.schema, &r.column.table, &r.column.column))
-            .collect())
+            .ok_or_else(|| Error::Internal(format!("database {} has no manifest", db.node_id)))?;
+        let rows = d.columns.list(db.tenant_id, db.node_id).await?;
+        let classes = classes::resolved_classes(&rows, Some(&manifest_classes(&manifest)));
+        Ok(LiveColumns::new(db.engine, classes))
+    }
+
+    /// Reads the classes of the columns of a pending migration request again: a person can have made
+    /// a column `secret` after the request (T-595). What cannot be read stays as stored.
+    async fn refresh_current_classes(&self, a: &mut DatabaseApproval) {
+        if a.subject != ApprovalSubject::Migration
+            || a.status_at(crate::now()) != ApprovalStatus::Pending
+        {
+            return;
+        }
+        let read = async {
+            let row = self.ready_row(a.tenant_id, a.node_id).await?;
+            let mut live = self.live_columns(&row).await?;
+            let up = a.statement.as_deref().unwrap_or_default();
+            let now = planned_columns_on(row.engine, up, &HashMap::new(), &mut live)?;
+            Ok::<_, Error>((now, live))
+        };
+        match read.await {
+            Ok((now, live)) => {
+                let now: HashMap<String, DataClass> = now
+                    .into_iter()
+                    .filter_map(|c| c.current_class.map(|k| (c.key(), k)))
+                    .collect();
+                for c in &mut a.planned_columns {
+                    // Not planned any more: somebody made the column that `IF NOT EXISTS` names.
+                    let live = || live.class(&c.schema, &c.table, &c.column);
+                    c.current_class = now.get(&c.key()).copied().or_else(live).or(c.current_class);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(tenant = %a.tenant_id, node = %a.node_id, error = %e, "approvals: the classes of now were not read");
+            }
+        }
     }
 
     /// For D-2: a pending approval of the agent's migration `name` with `up` on real data.
@@ -1633,8 +1812,8 @@ impl DatabaseService {
                 "/name",
             ));
         }
-        let existing = self.live_column_keys(ctx.tenant, db.node_id).await?;
-        let planned = planned_columns_on(db.engine, up, classes, &existing)?;
+        let mut live = self.live_columns(db).await?;
+        let planned = planned_columns_on(db.engine, up, classes, &mut live)?;
         let key = self.deps().queries.keys.tenant_key(ctx.tenant).await?;
         let new = NewApproval {
             node: db.node_id,

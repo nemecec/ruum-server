@@ -730,6 +730,7 @@
     "database.branches.none": "No branches yet.",
     "database.class": "{cls, select, normal {Normal} personal {Personal} other {Secret}}",
     "database.column.change": "{change, select, added {New column} renamed {Renamed} other {New type}}",
+    "database.column.classNow": "Class now: {cls, select, normal {Normal} personal {Personal} other {Secret}}.",
     "database.column.noSuggestion": "No suggestion. Personal until you choose.",
     "database.column.suggested": "Suggested class: {cls, select, normal {Normal} personal {Personal} other {Secret}}.",
     "database.column.warnNormal": "Agents will see the real values of {column}.",

@@ -477,6 +477,29 @@ describe('who may decide, and which agents can get access (review U-2a)', () => 
     })
   })
 
+  it('starts with the class that a column has now, and warns before a lower one (T-595)', async () => {
+    const seen = recordRequests()
+    const m = databaseState().approvals[1]
+    m.planned_columns = [
+      { schema: 'public', table: 'people', column: 'label', change: 'renamed', type: null, suggested_class: null, current_class: 'secret' },
+      { schema: 'public', table: 'people', column: 'age', change: 'retyped', type: 'int8', suggested_class: 'secret', current_class: 'normal' },
+    ]
+    const { user } = renderApp(`${access}?request=${dbIds.migration}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    const label = within(d).getByRole('group', { name: 'people.label' })
+    expect(within(label).getByText('Class now: Secret.')).toBeInTheDocument()
+    expect(within(label).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(label).getByRole('radio', { name: 'Personal' }))
+    expect(within(label).getByText('Agents will see stand-ins for label instead of hiding it.')).toBeInTheDocument()
+    await user.click(within(label).getByRole('radio', { name: 'Secret' }))
+    // The author asks for a stricter class: that one is the start.
+    const age = within(d).getByRole('group', { name: 'people.age' })
+    expect(within(age).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(d).getByRole('button', { name: 'Approve and confirm 2 columns' }))
+    await within(d).findByText(/approved this at/)
+    expect(decisions(seen)[0].body).toMatchObject({ classes: [{ column: 'label', class: 'secret' }, { column: 'age', class: 'secret' }] })
+  })
+
   it('offers no agent whose access ended, and shows a paused agent\'s grant request read-only', async () => {
     db.agents[0].scope = { ...db.agents[0].scope, expires_at: '2020-01-01T00:00:00Z' }
     const { user } = renderApp(`${access}?request=${dbIds.grantRequest}`)

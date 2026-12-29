@@ -2349,10 +2349,33 @@ async fn a_persons_publish_confirms_only_the_classes_they_choose(
         // A column of an earlier publish is not touched.
         assert!(w.column(live, "plants", "name").await.confirmed.is_none());
     }
-    vec![
+    let mut branches = vec![
         w.branch_of(d1.id, "db").await,
         w.branch_of(d2.id, "db").await,
-    ]
+    ];
+    if columns {
+        // A rename of the secret column: the answer says the class that it has now (T-595).
+        let files = [
+            ("0001_plants.sql", PLANTS),
+            ("0002_notes.sql", notes),
+            (
+                "0003_label.sql",
+                "alter table notes rename column body to label",
+            ),
+        ];
+        let d3 = w.run(&w.a(), app, &y, &files, None).await;
+        assert_eq!(d3.state, DeploymentState::Ready, "{:?}", d3.stages);
+        let e = publish(d3.id, Some(json!([]))).await.unwrap_err();
+        let (_, _, hint, details) = refusal(&e);
+        assert_eq!(hint.as_deref(), Some("classes_needed"));
+        let listed = &details["planned_columns"][0];
+        assert_eq!(
+            (&listed["column"], &listed["current_class"]),
+            (&json!("label"), &json!("secret"))
+        );
+        branches.push(w.branch_of(d3.id, "db").await);
+    }
+    branches
 }
 
 /// Rolling back to an earlier live deployment across a release that ran migrations requires
