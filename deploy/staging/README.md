@@ -784,6 +784,9 @@ second volume and more memory than the nodes have: while stg-3 is down, the data
 
 ### Turning it on (the orchestrator, after the owner's yes to the volume)
 
+The whole order, with what must be true before, what is checked after each step and the way back, is in
+`docs/STEP3.md`, "Switching the data cluster on". These are its commands:
+
 1. The live release and the one before it contain this code, with `DATA_CLUSTER=off`. The platform step checks it by
    a label of the images: a rollback then always goes to a server that knows the pooler. While it is on, do
    not go back further (`--rollback-older`): an older server starts no app that has a database. `images.yml` published `ghcr.io/nemecec/ruum-postgres-data`; the
