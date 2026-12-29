@@ -66,7 +66,8 @@ no_room_json() {
   fi
 }
 case "$1 $2" in
-  "create namespace" | "label namespace" | "delete namespace" | "delete pod") exit 0 ;;
+  "create namespace" | "label namespace" | "delete namespace") exit 0 ;;
+  "delete pod") rm -f "$S/made-$3"; exit 0 ;;
   "get pods")
     case "$*" in
       *app=ruum-server*) echo -n ruum-server-0 ;;
@@ -79,7 +80,8 @@ case "$1 $2" in
     # pod_gone's read-back of a fixed-name probe pod (card OPS-8): FAKE_LEFTOVER stays.
     if [[ "$*" == *"--ignore-not-found -o name"* ]]; then
       # FAKE_STAYS cannot be removed once it was made.
-      [[ "$3" == "${FAKE_LEFTOVER:-}" || ("$3" == "${FAKE_STAYS:-}" && -e "$S/pod-cmd-$3") ]] && echo "pod/$3"
+      # A pod whose creation was lost is there until its delete.
+      [[ -e "$S/made-$3" || "$3" == "${FAKE_LEFTOVER:-}" || ("$3" == "${FAKE_STAYS:-}" && -e "$S/pod-cmd-$3") ]] && echo "pod/$3"
       exit 0
     fi
     if [[ "$*" == *"-o json"* && "$*" != *"-o jsonpath"* ]]; then
@@ -94,14 +96,23 @@ case "$1 $2" in
     overrides="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     runs=$(($(cat "$S/runs-$2" 2>/dev/null || echo 0) + 1))
     echo "$runs" >"$S/runs-$2"
-    jq -r '.spec.containers[0].command[2]' <<<"$overrides" >"$S/pod-cmd-$2" ;;
+    # FAKE_RUN_REFUSED: the first creation makes no pod. FAKE_RUN_LOST: it makes the pod, which
+    # answers with FAKE_LOST_OPEN also open, but the client gets an error.
+    if [[ "$2" == "${FAKE_RUN_REFUSED:-}" && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
+    touch "$S/made-$2"
+    jq -r '.spec.containers[0].command[2]' <<<"$overrides" >"$S/pod-cmd-$2"
+    if [[ "$2" == "${FAKE_RUN_LOST:-}" && $runs == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi ;;
   debug\ *)
     pod="$2" name=""
     while [[ $# -gt 0 && "$1" != -- ]]; do [[ "$1" == -c ]] && name="$2"; shift; done
     printf '%s\n' "$4" >"$S/cmd-$name"
     echo "${pod%-0}" >"$S/who-$name" ;;
   logs\ *)
-    if [[ -e "$S/pod-cmd-$2" ]]; then
+    if [[ "$2" == "${FAKE_RUN_LOST:-}" && "$(cat "$S/runs-$2")" == 1 ]]; then
+      [[ -e "$S/made-$2" ]] || { echo "Error from server (NotFound): pods \"$2\" not found" >&2; exit 1; }
+      { cat "$S/open"; echo "${FAKE_LOST_OPEN:-}"; } >"$S/open-lost"
+      WHO=unknown OPEN="$S/open-lost" bash -c 'nc() { grep -qxF "$WHO $4:$5" "$OPEN"; }; '"$(cat "$S/pod-cmd-$2")"
+    elif [[ -e "$S/pod-cmd-$2" ]]; then
       answer unknown "$(cat "$S/pod-cmd-$2")"
     else
       name="$4"
@@ -241,6 +252,12 @@ echo "== netpol-probe.sh: probe pods that do not end well (card OPS-13)"
 probe running FAKE_RUNNING=probe -- 'unknown mailpit.ops.svc.cluster.local:8025'
 code 1 "what a pod answered before it hung still counts"
 has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1), want closed" "its wrong answer is a FAIL line"
+probe runlost FAKE_RUN_LOST=probe FAKE_LOST_OPEN='unknown mailpit.ops.svc.cluster.local:8025'
+code 1 "a pod that was made although its creation gave an error still counts"
+has "FAIL unknown-pod -> mailpit.ops.svc.cluster.local:8025: got 'open' (try 1), want closed" "its wrong answer is a FAIL line"
+probe runrefused FAKE_RUN_REFUSED=probe
+code 0 "a pod that was really not made is made again"
+has "RETRY pod_probe probe -: 9 of 9 paths without an answer (try 1 of 3): the probe pod netpol-probe/probe was not made: Unable to connect to the server: EOF" "and the retry names the error"
 probe evicted FAKE_EVICTED=probe FAKE_SILENT_WHO=unknown
 code 2 "a pod that the node ended without an answer is an infrastructure error"
 has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 3 tries (not a policy result): the probe pod netpol-probe/probe did not run to its end (phase Failed, Evicted: low on memory)" "and the line names the reason"
@@ -250,6 +267,10 @@ has "WARNING the probe pod netpol-probe/probe could not be removed: the pod netp
 [[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: every path passes" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
 
 echo "== netpol-probe.sh: settings"
+probe octal FAKE_NO_ROOM_POD=probe NETPOL_PROBE_ROOM_WAIT=0090 NETPOL_PROBE_ROOM_PAUSE=0080
+code 3 "a setting with leading zeros is a decimal number"
+has "trying again in 80s (at most 90s more in this run)" "the first pause is the full one"
+has "trying again in 10s (at most 10s more in this run)" "the last pause ends with the waiting"
 probe badtries NETPOL_PROBE_TRIES=0
 code 64 "NETPOL_PROBE_TRIES=0 is refused (a usage error, exit 64)"
 [[ ! -s "$S/calls" ]] && ok "netpol-probe: nothing runs with a bad setting" || bad "netpol-probe: kubectl ran with a bad setting"

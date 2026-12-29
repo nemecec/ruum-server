@@ -10,8 +10,9 @@
 # - from a build pod (ruum-builds has its own policies): the same, and the platform's Services.
 # The probes run from a sandbox on two nodes and from a build pod. Positive controls, so that a
 # "closed" is the policy's: an unknown pod, whose egress no policy bounds, finds every node port
-# open that is open to pods at all; the gateway reaches the other sandbox; the sandboxes and the
-# build pod reach the egress proxy, and the build pod the build channel.
+# open that is open to pods at all; the gateway reaches the other sandbox before the probes that
+# find it closed, and still after the last of them (iso_peer_lives); the sandboxes and the build pod
+# reach the egress proxy, and the build pod the build channel.
 # And the policy agent itself (finding S-4): it must run with --fail-open=false, or a sandbox that
 # floods the agent's queue gets past every policy.
 # And the wait of the sandboxes themselves (card SBX-3): the supervisor of a sandbox asks for the
@@ -19,7 +20,7 @@
 # log with the time that it took (crates/ruum-runtime/supervisor/src/policies.rs). Tested with a pod
 # that is only the live release's supervisor: an app could print the line itself.
 # Uses probe, check, pod_probe, inside, sandbox_spec, run_probe_pod, make_pod, drop_pod, pod_no_room,
-# room_again, IMG, fail, unrun, ROOM_WAIT and NODE22_BASE of netpol-probe.sh.
+# room_again, answers, last_error, IMG, fail, unrun, ROOM_WAIT and NODE22_BASE of netpol-probe.sh.
 # Makes short pods: sandbox-peer (ends itself when its delete is lost),
 # sandbox-probe-iso-<node> and sandbox-wait-<node> (2 minutes) in ruum-apps and build-probe in ruum-builds.
 
@@ -96,13 +97,14 @@ iso_build() {
   run_probe_pod ruum-builds "$name" build-probe - --image="$NODE22_BASE" --overrides="$(iso_build_spec "$@")"
 }
 
-# iso_peer <node>: a sandbox on that node that listens on 8080, and prints its address. Exit 3 when
-# the node had no room to the end, 1 on another error; the reason is in $KREAD_ERR. It outlives the
-# probes that find it closed, also when they wait for room: a dead peer would look closed.
+# iso_peer <node>: a sandbox on that node that listens on 8080, and prints "<its address> <its uid>".
+# Exit 3 when the node had no room to the end, 1 on another error; the reason is in $KREAD_ERR. Its
+# deadline leaves time for the probes that find it closed, also when they hang or wait for room. The
+# deadline is no proof that it lived: iso_peer_lives is.
 iso_peer() {
   local node="$1" spec json why err state i
   spec="$(sandbox_spec 'while :; do nc -l -p 8080 </dev/null >/dev/null 2>&1; done' |
-    jq -c --arg n "$node" --argjson d "$((900 + ROOM_WAIT))" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = $d | .spec.terminationGracePeriodSeconds = 0')"
+    jq -c --arg n "$node" --argjson d "$((1800 + ROOM_WAIT))" '.spec.nodeName = $n | .spec.activeDeadlineSeconds = $d | .spec.terminationGracePeriodSeconds = 0')"
   while :; do
     pod_gone ruum-apps sandbox-peer || return 1
     make_pod ruum-apps sandbox-peer --image="$IMG" --overrides="$spec" || { drop_pod ruum-apps sandbox-peer; return 1; }
@@ -114,7 +116,8 @@ iso_peer() {
         state="$(jq -r '"\(.status.phase // "") \([.status.conditions[]? | select(.type == "Ready") | .status] | first // "")"' <<<"$json" 2>/dev/null)"
         err="the pod is not ready (phase ${state%% *})"
         case "$state" in
-          *" True") kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o jsonpath='{.status.podIP}'; return ;;
+          *" True") jq -er 'select(.status.podIP and .metadata.uid) | "\(.status.podIP) \(.metadata.uid)"' <<<"$json" 2>/dev/null && return
+            err="the pod is ready but has no address or uid" ;;
           Succeeded* | Failed*) break ;;
         esac
       else
@@ -128,6 +131,28 @@ iso_peer() {
     printf '%s\n' "$why" >"$KREAD_ERR"
     return 3
   done
+}
+
+# iso_peer_lives <ip:port> <uid>: whether the other sandbox listened during all the probes since
+# iso_peer: the gateway still reaches it, and after that the pod of that address is still the same one
+# and ready. Its container never restarts (restartPolicy Never), so one that ended in between, for
+# any reason, stays ended. A dead one looks closed. The reason of a no is in $KREAD_ERR.
+iso_peer_lives() {
+  local out got json state
+  out="$(probe inside ruum app=ruum-gateway -- "$1")"
+  got="$(answers "$out" "$1" | awk '{ print $2 }' | sort -u)"
+  if [[ -z "$got" ]]; then
+    echo "the gateway's probe gave no answer: $(last_error "$out")" >"$KREAD_ERR"
+    return 1
+  fi
+  json="$(kread --nonempty kubectl -n ruum-apps get pod sandbox-peer -o json)" || return 1
+  state="$(jq -r --arg u "$2" 'if .metadata.uid != $u then "it is another pod now"
+    elif .status.phase == "Running" and any(.status.conditions[]?; .type == "Ready" and .status == "True") then "ready"
+    else "phase \(.status.phase // "unknown")\(if .status.reason then ", \(.status.reason)" else "" end)" end' <<<"$json" 2>/dev/null)"
+  [[ "$state" != ready || "$got" != open ]] || return 0
+  if [[ "$state" == ready ]]; then state="the gateway does not reach it any more"; fi
+  echo "${state:-its state is not readable}" >"$KREAD_ERR"
+  return 1
 }
 
 # iso_ip <namespace> <service>: the Service's address, or a failure line and nothing.
@@ -206,7 +231,7 @@ iso_waits() {
 }
 
 isolation() {
-  local snap out t n nodes=() ips=() node_t=() closed=() ctl builder dep peer="" api eg srv v rc
+  local snap out t n nodes=() ips=() node_t=() closed=() ctl builder dep peer="" peer_uid="" peer_outs=() api eg srv v rc
   if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
     echo "SKIP the isolation of sandboxes and builds: no ruum-gateway pod (a release without the app runtime)"
     return
@@ -264,30 +289,30 @@ isolation() {
   for t in "${node_t[@]}" "$api"; do check "unknown-pod (control)" "$out" "$t" open; done
 
   rc=0
-  peer="$(iso_peer "${nodes[0]}")" || rc=$?
+  v="$(iso_peer "${nodes[0]}")" || rc=$?
   if [[ $rc == 3 ]]; then
     echo "FAIL the isolation of sandboxes: not checked: no room on ${nodes[0]} ($(kread_err))"; unrun=1
-    peer=""
   elif [[ $rc != 0 ]]; then
     echo "FAIL the isolation of sandboxes: the other sandbox (ruum-apps/sandbox-peer) did not start: $(kread_err)"; unrun=1
-    peer=""
   else
+    read -r peer peer_uid <<<"$v"
     peer="$peer:8080"
     out="$(probe inside ruum app=ruum-gateway -- "$peer")"
     check "gateway (control)" "$out" "$peer" open
   fi
+  # The answers about the other sandbox are judged at the end, once it is known to have lived.
   closed=("${node_t[@]}" "$api" "$srv:8092")
-  [[ -z "$peer" ]] || closed+=("$peer")
   # A sandbox on the other sandbox's node and one on another node.
   for n in "${nodes[0]}" "${nodes[1]}"; do
-    out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}")"
+    out="$(probe iso_sandbox "sandbox-probe-iso-$n" "$n" -- "$eg" "${closed[@]}" ${peer:+"$peer"})"
+    peer_outs+=("sandbox@$n" "$out")
     check "sandbox@$n" "$out" "$eg" open
     for t in "${closed[@]}"; do check "sandbox@$n" "$out" "$t" closed; done
     # This pod has no wait: it tries from its container's start (after the init container), where a
     # sandbox runs its supervisor, which starts the app only once the policies hold. So a path that
     # is open only then shows the known window that the wait covers, and is a WARNING, as for the
     # build pod below. The proof is iso_wait, which stays strict (decision of run 46, P-266).
-    v="$(iso_start "$out" "${closed[@]}" | tr '\n' ' ')"
+    v="$(iso_start "$out" "${closed[@]}" ${peer:+"$peer"} | tr '\n' ' ')"
     if [[ -n "$v" ]]; then
       echo "WARNING sandbox@$n: refused paths were open in the container's first moment, before the policy agent knew the pod: $v(known; a sandbox starts no app until they are closed, see \"the wait of a sandbox\"; not in this probe's result)"
     fi
@@ -303,8 +328,8 @@ isolation() {
   else
     closed=("${node_t[@]}" "$api" "${a[gw]}" "${a[srv]}" "${a[int]}" "${a[rt]}" "${a[pg]}" "${a[spice]}" "${a[dns]}" "${a[reg]}"
       "$srv:8091" "$srv:8493" 169.254.169.254:80 1.1.1.1:443)
-    [[ -z "$peer" ]] || closed+=("$peer")
-    out="$(probe iso_build build-probe -- "$eg" "$srv:8092" "${closed[@]}")"
+    out="$(probe iso_build build-probe -- "$eg" "$srv:8092" "${closed[@]}" ${peer:+"$peer"})"
+    peer_outs+=(build-pod "$out")
     check build-pod "$out" "$eg" open
     check build-pod "$out" "$srv:8092" open
     for t in "${closed[@]}"; do check build-pod "$out" "$t" closed; done
@@ -313,8 +338,26 @@ isolation() {
     # real build program does: it fetches and runs nothing until the Kubernetes API and its node are
     # silent while the build channel answers, three times in a row (BUILD_SCRIPT, crates/ruum-runtime/src/builder/kube.rs), and fails
     # the build when that takes over 30 s. So this does not fail the release.
-    n="$(iso_start "$out" "${closed[@]}" | grep -c .)"
+    n="$(iso_start "$out" "${closed[@]}" ${peer:+"$peer"} | grep -c .)"
     [[ "$n" == 0 ]] || echo "WARNING build-pod: $n refused paths were open in the pod's first moment, before the policy agent knew the pod (known, card SBX-2 N-1; a build runs no code until they are closed; not in this probe's result)"
+  fi
+
+  # The paths to the other sandbox. When it did not live to the end, "closed" proves nothing: such a
+  # path was not checked. An "open" is a wrong answer all the same, and no answer stays what it is.
+  if [[ -n "$peer" ]]; then
+    v=""
+    if iso_peer_lives "$peer" "$peer_uid"; then echo "PASS gateway (control, after the probes) -> $peer open"
+    else
+      v="$(kread_err)"
+      echo "FAIL the other sandbox (ruum-apps/sandbox-peer) is not proven to have lived until the end of the probes: $v"; unrun=1
+    fi
+    for ((t = 0; t < ${#peer_outs[@]}; t += 2)); do
+      if [[ -n "$v" && "$(answers "${peer_outs[t + 1]}" "$peer" | awk '{ print $2 }' | sort -u)" == closed ]]; then
+        echo "FAIL ${peer_outs[t]} -> $peer: not checked: closed, but the other sandbox may have been dead ($v)"; unrun=1
+      else
+        check "${peer_outs[t]}" "${peer_outs[t + 1]}" "$peer" closed
+      fi
+    done
   fi
 
   # No earlier probe pod may hold the room that sandbox-wait-* asks for (card OPS-13).

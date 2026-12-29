@@ -48,6 +48,7 @@ ROOM_PAUSE="${NETPOL_PROBE_ROOM_PAUSE:-20}"
 [[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 64; }
 [[ "$ROOM_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "netpol probe: NETPOL_PROBE_ROOM_WAIT must be 0-9999"; exit 64; }
 [[ "$ROOM_PAUSE" =~ ^[0-9]{1,4}$ ]] || { echo "netpol probe: NETPOL_PROBE_ROOM_PAUSE must be 0-9999"; exit 64; }
+ROOM_WAIT=$((10#$ROOM_WAIT)) ROOM_PAUSE=$((10#$ROOM_PAUSE)) # 0900 is 900, not an octal number
 # shellcheck source=kube-read.sh
 . "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
 # Files, not variables: the probes run in $(...).
@@ -113,15 +114,17 @@ no_room_reason() {
 }
 
 # room_again <namespace/name> <where> <reason>: a pod found no room. Says so on fd 4, waits
-# ROOM_PAUSE seconds and answers yes, or answers no when the waiting of this run is over (ROOM_WAIT
-# seconds after its first pod without room).
+# ROOM_PAUSE seconds (never past the end of the waiting) and answers yes, or answers no when the
+# waiting of this run is over (ROOM_WAIT seconds after its first pod without room).
 room_again() {
-  local now
+  local now left pause="$ROOM_PAUSE"
   now="$(date +%s)"
   [[ -s "$ROOM_END" ]] || echo "$((now + ROOM_WAIT))" >"$ROOM_END"
-  ((now < $(<"$ROOM_END"))) || return 1
-  echo "WAIT $1: waiting for room on $2 ($3); trying again in ${ROOM_PAUSE}s (at most $(($(<"$ROOM_END") - now))s more in this run)" >&4
-  sleep "$ROOM_PAUSE"
+  left=$(($(<"$ROOM_END") - now))
+  ((left > 0)) || return 1
+  ((pause <= left)) || pause="$left"
+  echo "WAIT $1: waiting for room on $2 ($3); trying again in ${pause}s (at most ${left}s more in this run)" >&4
+  sleep "$pause"
 }
 
 # make_pod <namespace> <name> <kubectl run arguments...>: makes a probe pod and notes it for
@@ -132,6 +135,18 @@ make_pod() {
   shift 2
   echo "$ns $name" >>"$PODS"
   kubectl -n "$ns" run "$name" --restart=Never "$@" >/dev/null 2>"$KREAD_ERR" </dev/null
+}
+
+# not_made <namespace> <name>: after a make_pod that failed: yes only when two reads, KUBE_POLL
+# seconds apart, say that the pod is not there. A pod that is there, or may be there (the reads
+# fail), can already have answered: its log counts.
+not_made() {
+  local left i
+  for i in 1 2; do
+    left="$(kread kubectl -n "$1" get pod "$2" --ignore-not-found -o name)" || return 1
+    [[ -z "${left//[[:space:]]/}" ]] || return 1
+    [[ $i == 2 ]] || sleep "$KUBE_POLL"
+  done
 }
 
 # drop_pod <namespace> <name>: deletes a probe pod and reads that it is gone, or warns on fd 4.
@@ -166,7 +181,7 @@ probe_exit() {
 # (<reason>)". Not `kubectl run --rm -i`: that loses the reason why a pod did not start. The log is
 # read on every way out: what a broken try answered counts.
 run_probe_pod() {
-  local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc
+  local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc err
   shift 4
   [[ "$where" != - ]] || where="any node"
   while :; do
@@ -175,9 +190,12 @@ run_probe_pod() {
       return 1
     fi
     if ! make_pod "$ns" "$name" "$@"; then
-      echo "the probe pod $ns/$name was not made: $(kread_err)"
-      drop_pod "$ns" "$name"
-      return 1
+      err="$(kread_err)"
+      if not_made "$ns" "$name"; then
+        echo "the probe pod $ns/$name was not made: $err"
+        drop_pod "$ns" "$name"
+        return 1
+      fi
     fi
     why="" phase="" unread=0
     for ((i = 1; i <= 90; i++)); do

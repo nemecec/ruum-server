@@ -30,6 +30,8 @@ S="$FAKE_STATE" ns=""
 printf 'kubectl %s\n' "$*" >>"$S/calls"
 if [[ "$1" == -n ]]; then ns="$2"; shift 2; fi
 all="$*"
+# The other sandbox ends (its deadline, an eviction) when the pod FAKE_PEER_ENDS is made.
+peer_ended() { [[ -n "${FAKE_PEER_ENDS:-}" && -e "$S/pod-$FAKE_PEER_ENDS" ]]; }
 answer() { WHO="$1" OPEN="$S/open" bash -c "$2"; }
 is_no_room() {
   local pod="$1" runs
@@ -73,14 +75,17 @@ case "$1 $2" in
   "get pod") case "$all" in
       # pod_gone: gone, but FAKE_STAYS once it was made.
       *"--ignore-not-found -o name"*) [[ "$3" != "${FAKE_STAYS:-}" || ! -e "$S/pod-$3" ]] || echo "pod/$3" ;;
-      *podIP*) echo -n 10.244.1.9 ;;
       *"-o json")
         if is_no_room "$3"; then
           no_room_json
         elif [[ "$3" == sandbox-peer && -n "${FAKE_PEER_PENDING:-}" ]]; then
           echo '{"status":{"phase":"Pending"}}'
+        elif [[ "$3" == sandbox-peer ]] && peer_ended; then
+          echo '{"metadata":{"uid":"u1"},"status":{"phase":"Failed","reason":"DeadlineExceeded","podIP":"10.244.1.9","conditions":[{"type":"Ready","status":"False"}]}}'
         elif [[ "$3" == sandbox-peer ]]; then
-          echo '{"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}'
+          uid=u1
+          [[ -z "${FAKE_PEER_REPLACED:-}" || ! -e "$S/pod-build-probe" ]] || uid=u2
+          echo '{"metadata":{"uid":"'"$uid"'"},"status":{"phase":"Running","podIP":"10.244.1.9","conditions":[{"type":"Ready","status":"True"}]}}'
         else
           echo '{"status":{"phase":"Succeeded"}}'
         fi ;;
@@ -121,7 +126,12 @@ case "$1 $2" in
     answer "sandbox@$(jq -r .spec.nodeName "$S/pod-$2")" "$(jq -r '.spec.containers[0].command[2]' "$S/pod-$2")" ;;
   logs\ probe-iso*)
     answer unknown "$(jq -r '.spec.containers[0].command[2]' "$S/pod-$2")" ;;
-  logs\ *) answer gateway "$(cat "$S/cmd-$4")" ;;
+  logs\ *)
+    if [[ -n "${FAKE_GATEWAY_LOST:-}" && -e "$S/pod-build-probe" ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
+    if peer_ended || [[ -n "${FAKE_PEER_DEAF:-}" && -e "$S/pod-build-probe" ]]; then
+      sed -i.bak '/^gateway 10\.244\.1\.9:8080$/d' "$S/open"
+    fi
+    answer gateway "$(cat "$S/cmd-$4")" ;;
   *) echo "fake kubectl: unexpected $all" >&2; exit 9 ;;
 esac
 EOF2
@@ -316,8 +326,35 @@ section noroom_all "FAKE_NO_ROOM_POD=*"
 has "fail=0 unrun=1 infra=0" "and the section is unrun=1"
 
 # The peer outlives the waiting: a dead one would look closed.
+section peer_lives
+has "PASS gateway (control, after the probes) -> 10.244.1.9:8080 open" "the other sandbox is reached again after the last probe that finds it closed"
+[[ "$(grep -n ' debug ruum-gateway-0 ' "$S/calls" | tail -n 1 | cut -d: -f1)" -gt "$(grep -n 'run build-probe ' "$S/calls" | tail -n 1 | cut -d: -f1)" ]] &&
+  ok "netpol-isolation: that control runs after the build probe" || bad "netpol-isolation: the last control of the other sandbox runs before the build probe"
+# dead NAME REASON [VAR=VALUE...]: the peer listened at the first control and is not proven at the end.
+dead() {
+  local name="$1" reason="$2" who
+  shift 2
+  section "$name" "$@"
+  has "PASS gateway (control) -> 10.244.1.9:8080 open" "$name: the first control passes"
+  has "FAIL the other sandbox (ruum-apps/sandbox-peer) is not proven to have lived until the end of the probes: $reason" "$name: says why"
+  for who in sandbox@n1 sandbox@n2 build-pod; do
+    has "FAIL $who -> 10.244.1.9:8080: not checked: closed, but the other sandbox may have been dead ($reason)" "$name: the closed path of $who is not checked"
+  done
+  hasnt "-> 10.244.1.9:8080 closed" "$name: no closed path to it passes"
+  has "fail=0 unrun=1 infra=0" "$name: is unrun=1"
+}
+dead peer_ends_first "phase Failed, DeadlineExceeded" FAKE_PEER_ENDS=sandbox-probe-iso-n1
+dead peer_ends_last "phase Failed, DeadlineExceeded" FAKE_PEER_ENDS=build-probe
+dead peer_replaced "it is another pod now" FAKE_PEER_REPLACED=1
+dead peer_deaf "the gateway does not reach it any more" FAKE_PEER_DEAF=1
+dead peer_unproven "the gateway's probe gave no answer: Unable to connect to the server: EOF" FAKE_GATEWAY_LOST=1
+section peer_ends_open FAKE_PEER_ENDS=build-probe -- "+sandbox@n1 10.244.1.9:8080"
+has "FAIL sandbox@n1 -> 10.244.1.9:8080: got 'open' (try 1), want closed" "a sandbox that reached the other one before its end is a wrong answer"
+has "fail=1 unrun=1 infra=0" "and fails the probe"
+section peer_ends_nobuilder FAKE_BUILDER= FAKE_PEER_ENDS=sandbox-probe-iso-n2
+has "fail=0 unrun=1 infra=0" "the other sandbox is checked at the end also without a builder"
 section deadline NETPOL_PROBE_ROOM_WAIT=1020
-[[ "$(jq -r .spec.activeDeadlineSeconds "$S/pod-sandbox-peer")" == 1920 ]] && ok "netpol-isolation: the other sandbox lives as long as the probes can wait for room" || bad "netpol-isolation: the other sandbox can end before the probes that find it closed"
+[[ "$(jq -r .spec.activeDeadlineSeconds "$S/pod-sandbox-peer")" == 2820 ]] && ok "netpol-isolation: the other sandbox lives as long as the probes can wait for room" || bad "netpol-isolation: the other sandbox can end before the probes that find it closed"
 
 section stays FAKE_STAYS=sandbox-probe-iso-n1 KUBE_READ_TRIES=2
 has "WARNING the probe pod ruum-apps/sandbox-probe-iso-n1 could not be removed: " "a finished pod that stays is a warning"
