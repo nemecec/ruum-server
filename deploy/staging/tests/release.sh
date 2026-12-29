@@ -1315,6 +1315,7 @@ not_called "push" "nothing is pushed with a bad setting"
 # Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after Push in images.yml.
 setup manifestunknown
 view completed failure >"$S/view-301"
+view completed success >"$S/view-301-rerun"
 printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
 printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z FATAL GET https://ghcr.io/v2/nemecec/ruum-server/manifests/sha256:0000: MANIFEST_UNKNOWN: manifest unknown\n' >"$S/log-301"
 release ops/x
@@ -1325,6 +1326,7 @@ order "gh run rerun 301" "secrets-push.sh platform" "the platform step waits for
 
 setup digestnevercame
 view completed failure >"$S/view-301"
+view completed success >"$S/view-301-rerun"
 printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
 printf 'publish ruum-server\tWait for the pushed digest on ghcr.io\t2026-12-25T10:00:00Z ##[error]ghcr.io/nemecec/ruum-server@sha256:0000 did not become readable on ghcr.io after 6 tries\n' >"$S/log-301"
 release ops/x
