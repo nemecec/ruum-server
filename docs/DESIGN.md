@@ -83,7 +83,7 @@ Every change to a node writes one row to the journal in the same database transa
 `journal(tenant_id, seq, node_id, op, actor, on_behalf_of, at)`. `seq` grows per tenant. The journal feeds:
 
 - the delta API for sync clients ("give me all changes after cursor 18233"),
-- the event bus (thumbnails, search index, provider webhooks),
+- the outbox (thumbnails, search index, provider webhooks) and Ruum's own events for apps (9.10),
 - the audit log.
 
 Entries are kept for 90 days (decision 0011-1). A cursor older than the oldest kept entry gets
@@ -1344,10 +1344,35 @@ bindings:
   across the apps (9.6).
 - **Asynchronous**: events, kept and delivered from Ruum's own Postgres (decision 0011-4; no message
   bus). There are limits per space. The store is a module behind a trait, so a bus can come later if
-  measured load asks for it. Not built yet (card R-6). An app declares the topics it
-  publishes; another app subscribes through a binding with a grant. Delivery is at least once, with
+  measured load asks for it. Not built yet (card R-6; the contract is there and everything is off).
+  An app declares the topics it publishes, each with one scope; another app subscribes through a
+  binding with a grant on that scope. Delivery is at least once and in no promised order, with
   retries, a dead-letter queue and replay; events carry actor and on_behalf_of. Apps can also
   subscribe to Ruum's own events for nodes in their scope ("a file was added to Invoices/").
+  An event is information, not a call: its signed token has `actor: event`, no scopes and no roles.
+  Events never leave the tenant. Each try is in the logs of the receiving app. An event that an app
+  publishes for a person writes one entry in the audit log (the app, the person, the topic, never the
+  content); an event without a person, and a delivery, write none (provisional).
+
+```yaml
+# the app that publishes: app.yaml
+apis:
+  orders:
+    visibility: internal
+    protocol: events
+    spec: ./api/orders.asyncapi.yaml
+    scopes: [orders.read]
+    topics: { orders.created: { scope: orders.read } }
+
+# the app that receives: app.yaml
+bindings:
+  shop: { node: ../shop-app, api: orders, scopes: [orders.read] }
+  invoices: { node: /Invoices, role: view }
+events:
+  subscribes:
+    - { binding: shop, topic: orders.created, path: /hooks/order }
+    - { binding: invoices, topic: node.created, path: /hooks/invoice }
+```
 
 **Contracts between apps:** each API is described in OpenAPI (synchronous) or AsyncAPI
 (asynchronous) in the app's repo. Ruum generates a typed client for each bound app, and the app's

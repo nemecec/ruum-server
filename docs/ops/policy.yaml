@@ -372,7 +372,6 @@ path_classes:
         - "**/backups/**/retention*"
         - "**/cnpg/**/backup*"     # CloudNativePG backup and retention settings
         - "**/loki/**/retention*"
-        - "**/jetstream/**"        # stream max_age, max_msgs, max_bytes; goes with NATS (card O-NATS)
         - "**/object-store/**/lifecycle*"
     data:                          # amber on purpose: placement and sizing of stored data
       paths:
@@ -904,7 +903,7 @@ actions:
     runbook: runbooks/node.replace.md
 
   disk.expand:
-    summary: Grow a persistent volume (CloudNativePG data, WAL, NATS, Loki).
+    summary: Grow a persistent volume (CloudNativePG data, WAL, Loki).
     class: green
     params:
       volume: {type: volume_ref, required: true}
