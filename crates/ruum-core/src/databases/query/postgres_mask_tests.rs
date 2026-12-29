@@ -3155,6 +3155,7 @@ async fn agent_statement_approvals_end_to_end_on_postgres() {
                     decision: DecisionKind::Approve,
                     comment: Some("approved in A-2W test".into()),
                     classes: None,
+                    review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
                 },
             )
             .await
@@ -3291,6 +3292,7 @@ async fn an_agents_truncate_and_the_tables_of_an_approval_on_postgres() {
                 decision: DecisionKind::Approve,
                 comment: None,
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             };
             s.decide_approval(&a, &*agents, db, id, req).await.unwrap();
         }
@@ -3443,6 +3445,7 @@ async fn approve(pg: &Pg, id: Uuid) {
         decision: DecisionKind::Approve,
         comment: None,
         classes: None,
+        review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
     };
     let s = &pg.w.s.databases;
     s.decide_approval(&pg.alice(), &*pg.w.s.agents, pg.db, id, req)

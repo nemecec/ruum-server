@@ -4,6 +4,7 @@
 // requests. The state follows `db`: `resetDb()` makes a new `db`, and the next call seeds anew.
 
 import type { Schemas } from '../api/client'
+import { REVIEW_RULES } from '../pages/databases/helpers'
 import { db, ids, type MockDb } from './db'
 import { Fail, page, route } from './handlers'
 
@@ -499,6 +500,8 @@ export function databaseHandlers() {
       }
       if (body.classes && (a.subject !== 'migration' || !d.my_permissions?.change_schema))
         throw new Fail(403, 'permission_denied', 'Confirming classes needs manage on a migration request.')
+      if (body.decision === 'approve' && a.subject !== 'grant' && body.review_rules !== REVIEW_RULES)
+        throw new Fail(409, 'conflict', 'This page does not show all that the request names.', 'approval_stale', { reason: 'review_rules' })
       const now = Date.now()
       a.status = body.decision === 'approve' ? 'approved' : 'denied'
       a.decided_by = ids.ada

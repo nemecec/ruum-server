@@ -7007,6 +7007,15 @@ export interface components {
             classes?: (components["schemas"]["ColumnRef"] & {
                 class: components["schemas"]["DataClass"];
             })[];
+            /**
+             * @description The version of the review rules that the client was written for: what it shows of an
+             *     agent's statement or migration. The approval of such a request needs the version of the
+             *     server; without it, or with another one, the answer is `409 conflict` (hint
+             *     `approval_stale`, `details.reason` `review_rules`), nothing is written and the request
+             *     stays pending: the person did not see all that the request names and reloads the page.
+             *     A deny, and the decision about a grant request, do not need it.
+             */
+            review_rules?: number;
         };
         RequestDatabaseAccessGrantRequest: {
             kind: components["schemas"]["DatabaseAccessGrantKind"];

@@ -1953,6 +1953,136 @@ async fn a_release_leaves_the_old_version_its_password_for_a_short_time() {
     }
 }
 
+/// T-544: on a real data cluster, a class of the live database that becomes stricter ends the roles
+/// on the masked branch of a preview: the open session of the app runs nothing more and its password
+/// no longer works. For each change that can make a class stricter: a confirmation, a migration, a
+/// sync of the catalog and a restore in place. No repair runs here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outdated_branch_ends_its_sessions_on_the_data_cluster() {
+    use crate::databases::backups::{CreatePoint, RestoreRequest, Target};
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest};
+    use crate::databases::migrations::ApplyMigration;
+    use ruum_dbengine::DataClass;
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = pg_world(engine).await;
+    let db = &w.s.databases;
+    let live = w.database(w.data, "Shop", "postgres").await;
+    let migrate = async |name: &str, up: &str| {
+        let req: ApplyMigration =
+            serde_json::from_value(json!({ "name": name, "up": up })).unwrap();
+        db.apply_migration(&w.a(), live, req, "").await.unwrap();
+    };
+    let confirm = async |column: &str, class: DataClass| {
+        let columns = vec![ConfirmItem {
+            schema: "public".into(),
+            table: "people".into(),
+            column: column.into(),
+            class,
+        }];
+        db.confirm_columns(&w.a(), "https://x", live, ConfirmRequest { columns }, None)
+            .await
+            .unwrap();
+    };
+    migrate(
+        "0001_people",
+        "create table people (id integer primary key, a text, b text, c text, d text);\n\
+         insert into people values (1, 'a1', 'b1', 'c1', 'd1')",
+    )
+    .await;
+    for column in ["id", "a", "b", "c"] {
+        confirm(column, DataClass::Normal).await;
+    }
+    confirm("d", DataClass::Secret).await;
+    let point = db
+        .create_restore_point(
+            &w.a(),
+            live,
+            CreatePoint {
+                label: "Before".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    confirm("d", DataClass::Normal).await;
+
+    let app = w.app(&w.a(), w.data, "Shop app").await;
+    for change in ["nothing", "confirmation", "migration", "sync", "restore"] {
+        let dep = w
+            .ready(&w.a(), app, &bound("shop", live, "edit"), Some(change))
+            .await;
+        let branch = w.active_of(dep).await[0].target_node_id;
+        let env =
+            w.s.apps
+                .binding_env_for_start(w.team.id, app, dep)
+                .await
+                .unwrap();
+        let url = secret_of(&env, &format!("RUUM_{}_SHOP", "BINDING"));
+        let mut session = connect(&url).await.expect("the preview logs in");
+        let read = "select count(*) from people";
+        sqlx::query(read).execute(&mut session).await.unwrap();
+        match change {
+            // The control: a change that makes no class of the branch stricter.
+            "nothing" => migrate("0002_more", "create table more (id integer)").await,
+            "confirmation" => confirm("a", DataClass::Personal).await,
+            // A new column in the place of the old one has no confirmed class.
+            "migration" => {
+                migrate(
+                    "0003_b",
+                    "alter table people drop column b;\nalter table people add column b text",
+                )
+                .await
+            }
+            "sync" => {
+                let sql = [
+                    "alter table people drop column c cascade",
+                    "alter table people add column c text",
+                ];
+                run_sql(&w.s, w.team.id, live, &sql).await;
+                assert_eq!(w.engine_roles(branch).await.len(), 1, "before the sync");
+                db.sync_columns(w.team.id, live).await.unwrap();
+            }
+            _ => {
+                let request = RestoreRequest {
+                    at: None,
+                    restore_point_id: Some(point),
+                    target: Target::InPlace,
+                    name: None,
+                };
+                db.restore_database(&w.a(), live, request, "")
+                    .await
+                    .unwrap();
+                let restored = async || {
+                    let db = db.get(&w.a(), live).await.unwrap();
+                    db.status.state == ProviderState::Ready
+                };
+                for _ in 0..600 {
+                    if restored().await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(restored().await, "the restore");
+            }
+        }
+        if change == "nothing" {
+            sqlx::query(read).execute(&mut session).await.unwrap();
+            assert_eq!(w.engine_roles(branch).await.len(), 1);
+            continue;
+        }
+        assert_eq!(w.engine_roles(branch).await.len(), 0, "{change}: the role");
+        assert!(
+            sqlx::query(read).execute(&mut session).await.is_err(),
+            "{change}: the session of the app goes on"
+        );
+        let e = connect(&url).await.expect_err("the password is ended");
+        assert_eq!(state_of(&e), "28P01", "{change}: {e}");
+    }
+}
+
 /// Card DB-RENEW (Kimi review, finding 1): the start of a version that was replaced after its
 /// first check gets no password and takes none, so the next release still leaves the version
 /// before it its own.

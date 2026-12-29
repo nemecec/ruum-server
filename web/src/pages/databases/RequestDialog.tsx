@@ -21,7 +21,7 @@ import {
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, hasHidden, REASON_MAX, shownName, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentName, canDecide, durationText, hasHidden, REASON_MAX, REVIEW_RULES, shownName, timeLeft, useNow, type AgentContext } from './helpers'
 import { ColumnChoice } from './ClassChoice'
 import { columnKey, startClass } from './classes'
 import { RequestAgent, RequestSentence } from './RequestCard'
@@ -142,6 +142,7 @@ function RequestBody(props: {
       const text = comment.trim()
       const res = await decideApproval(props.tenantId, db.node.id, a.id, {
         decision,
+        ...(decision === 'approve' && a.subject !== 'grant' ? { review_rules: REVIEW_RULES } : {}),
         ...(text ? { comment: text } : {}),
         // U2A-D2: every planned column, also the unchanged ones, so what the person saw is stored.
         ...(decision === 'approve' && columns.length
@@ -244,7 +245,15 @@ function RequestBody(props: {
       <ErrorNote
         error={error}
         // Another 409 (the limit of restore points, a database that is not ready) leaves the request pending.
-        text={!pending && error instanceof RuumApiError && error.status === 409 ? t('database.review.conflict') : undefined}
+        text={
+          !(error instanceof RuumApiError) || error.status !== 409
+            ? undefined
+            : error.details?.reason === 'review_rules'
+              ? t('apps.error.reviewRules')
+              : !pending
+                ? t('database.review.conflict')
+                : undefined
+        }
       />
 
       {pending && decide.ok ? (

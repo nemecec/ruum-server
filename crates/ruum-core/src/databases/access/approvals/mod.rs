@@ -1073,6 +1073,30 @@ pub struct DecideRequest {
     pub comment: Option<String>,
     #[serde(default)]
     pub classes: Option<Vec<ConfirmItem>>,
+    /// The review rules that the page knows ([`REVIEW_RULES`]); the approval of a statement or a
+    /// migration needs them.
+    #[serde(default)]
+    pub review_rules: Option<u32>,
+}
+
+/// The version of what a page must show of an agent's statement or migration before a person approves
+/// it (T-576, as `REVIEW_RULES` of a publish): the reasons, the tables, the number of rows and the
+/// class that a planned column has now. The page names the version that its code was written for, so the
+/// server refuses an approval from a page that stayed open while Ruum was updated. Give it a new
+/// number with a new [`ApprovalReason`] or a new part that a person must see; the web page has it in
+/// `web/src/pages/databases/helpers.ts`, and a test compares the two.
+pub const REVIEW_RULES: u32 = 1;
+
+fn old_review_page() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this page does not show all that the request names, because Ruum was updated; reload \
+             the page and review the request again",
+        )
+        .with_hint("approval_stale")
+        .with_details(json!({ "reason": "review_rules" })),
+    )
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -1372,6 +1396,11 @@ impl DatabaseService {
         let now = crate::now();
         if a.status_at(now) != ApprovalStatus::Pending {
             return Err(not_pending());
+        }
+        // A grant request says all in fixed fields; every page shows them.
+        if approve && a.subject != ApprovalSubject::Grant && req.review_rules != Some(REVIEW_RULES)
+        {
+            return Err(old_review_page());
         }
         // An approved grant request: the rules of createDatabaseAccessGrant again, now.
         let mut orphan_restore: Option<(DatabaseRow, ruum_dbengine::RestorePointMark)> = None;

@@ -1337,6 +1337,7 @@ fn decide_req(decision: DecisionKind, classes: Option<Vec<ConfirmItem>>) -> Deci
         decision,
         comment: Some("fine".into()),
         classes,
+        review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
     }
 }
 
@@ -1489,6 +1490,66 @@ async fn a_grant_request_is_decided_by_the_agents_user_only() {
     assert!(entries.iter().any(
         |e| e.event == EventType::DatabaseGrantCreated && e.data["grant_id"] == json!(grant.id)
     ));
+}
+
+/// T-576: a page from before an update does not show all that a request of an agent names, so its
+/// approval is refused and the request waits on; it can always deny. A grant request needs no number.
+#[tokio::test]
+async fn an_approval_names_the_rules_that_the_page_knows() {
+    let w = world().await;
+    let node = database(&w, "old page").await;
+    let s = &w.s;
+    let db = &s.databases;
+    let alice = ctx(w.team.id, w.alice);
+    let agent = agent_of(&w, w.alice, Role::Edit, None).await;
+    let ac = agent_ctx(&agent);
+    let row = db.deps().store.get(w.team.id, node).await.unwrap().unwrap();
+    let ask = async |sql: &str| {
+        let reasons = [ApprovalReason::UpdateWithoutWhere];
+        db.request_statement(&ac, &row, sql, &[], &FORM, &reasons, Some(3))
+            .await
+            .unwrap()
+            .0
+            .id
+    };
+    let decide = async |id, decision, review_rules| {
+        let req = DecideRequest {
+            review_rules,
+            ..decide_req(decision, None)
+        };
+        db.decide_approval(&alice, &*s.agents, node, id, req).await
+    };
+    let id = ask("update plants set notes = 'a'").await;
+    let get = async || db.deps().approvals.get(w.team.id, node, id).await.unwrap();
+    let asked = get().await.unwrap();
+    for rules in [None, Some(REVIEW_RULES - 1), Some(REVIEW_RULES + 1)] {
+        let e = decide(id, DecisionKind::Approve, rules)
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(e.code, ErrorCode::Conflict, "{rules:?}");
+        assert_eq!(e.hint.as_deref(), Some("approval_stale"), "{rules:?}");
+        assert_eq!(e.details.unwrap()["reason"], "review_rules");
+        let now = get().await.unwrap();
+        assert_eq!(now.status, asked.status, "{rules:?}");
+        assert!(now.decided_by.is_none(), "{rules:?}");
+    }
+    decide(id, DecisionKind::Approve, Some(REVIEW_RULES))
+        .await
+        .unwrap();
+    let second = ask("update plants set notes = 'b'").await;
+    decide(second, DecisionKind::Deny, None).await.unwrap();
+}
+
+/// The number that an approval names and the number in the web page are one.
+#[test]
+fn the_page_and_the_server_have_the_same_review_rules() {
+    let page = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/src/pages/databases/helpers.ts"
+    );
+    let page = std::fs::read_to_string(page).unwrap();
+    assert!(page.contains(&format!("export const REVIEW_RULES = {REVIEW_RULES}\n")));
 }
 
 /// Statements and migrations on the in-memory services: who decides, hidden parameters, one
@@ -2491,6 +2552,7 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
                 decision: DecisionKind::Approve,
                 comment: Some("ok\0nul".into()),
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
@@ -2518,6 +2580,7 @@ async fn nul_text_returns_422_grant_records_approval_id_and_statement_names_tabl
                 decision: DecisionKind::Approve,
                 comment: Some("fine".into()),
                 classes: None,
+                review_rules: Some(crate::databases::access::approvals::REVIEW_RULES),
             },
         )
         .await
