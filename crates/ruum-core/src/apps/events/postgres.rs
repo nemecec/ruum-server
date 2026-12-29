@@ -794,16 +794,12 @@ impl EventStore for PgEventStore {
                 .await?,
             };
         let mut fresh = true;
+        let mut old_key = None;
         if let Some(row) = same {
             let id: Uuid = row.try_get("id")?;
             if row.try_get("old")? {
-                sqlx::query(
-                    "update app_events set key_hash = null where tenant_id = $1 and id = $2",
-                )
-                .bind(e.tenant)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+                // Its row is locked only after the subscriptions.
+                old_key = Some(id);
             } else if row.try_get("same")? {
                 answer = Published::Accepted {
                     event: id,
@@ -863,6 +859,15 @@ impl EventStore for PgEventStore {
                     (!erased).then_some(person)
                 }
             };
+            if let Some(id) = old_key {
+                sqlx::query(
+                    "update app_events set key_hash = null where tenant_id = $1 and id = $2",
+                )
+                .bind(e.tenant)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "insert into app_events (tenant_id, id, source_app_id, topic, scope, on_behalf_of, \
                         trace, content, bytes, key_hash, content_hash, subscribers, open, \
@@ -1118,11 +1123,12 @@ impl EventStore for PgEventStore {
 
         // 3. Settled events that are old enough: their deliveries, then those without any.
         let old: Vec<Uuid> = sqlx::query_scalar(
-            "(select id from app_events where tenant_id = $1 and open = 0 \
+            "select id from ((select id from app_events where tenant_id = $1 and open = 0 \
                 and content is not null and published_at <= $2 order by published_at, id limit $4) \
              union all \
              (select id from app_events where tenant_id = $1 and open = 0 \
-                and content is null and published_at <= $3 order by published_at limit $4)",
+                and content is null and published_at <= $3 order by published_at limit $4)) x \
+             limit $4",
         )
         .bind(tenant)
         .bind(now - EVENT_KEPT)
@@ -1145,12 +1151,14 @@ impl EventStore for PgEventStore {
             left -= n;
             freed += ROW_BYTES * n;
             let events: Vec<i32> = sqlx::query_scalar(
-                "delete from app_events e where e.tenant_id = $1 and e.id = any($2) and e.open = 0 \
-                   and not exists (select 1 from app_event_deliveries d \
-                        where d.tenant_id = $1 and d.event_id = e.id) returning e.bytes",
+                "delete from app_events e where e.tenant_id = $1 and e.open = 0 and e.id in ( \
+                     select x.id from unnest($2::uuid[]) as x (id) \
+                     where not exists (select 1 from app_event_deliveries d \
+                        where d.tenant_id = $1 and d.event_id = x.id) limit $3) returning e.bytes",
             )
             .bind(tenant)
             .bind(&old)
+            .bind(left)
             .fetch_all(&mut *tx)
             .await?;
             left -= events.len() as i64;
