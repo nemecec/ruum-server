@@ -24,6 +24,7 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use url::Url;
 
 /// `export`: a plain `pg_dump` of the database, streamed.
 pub(crate) async fn export(
@@ -41,7 +42,11 @@ pub(crate) async fn export(
     let pool = engine.pool(&state, RoleKind::Owner);
     let password = pool.password(engine, false).await?;
     let options = engine.config.connect_options();
-    let mut child = tokio::process::Command::new(&engine.config.pg_dump)
+    let mut command = tokio::process::Command::new(&engine.config.pg_dump);
+    for (name, value) in tls_env(&engine.config.dbhost_url) {
+        command.env(name, value);
+    }
+    let mut child = command
         .arg("--format=plain")
         .arg("--no-owner")
         .arg("--no-privileges")
@@ -122,6 +127,26 @@ pub(crate) async fn export(
         content_type: "application/sql",
         body: Box::pin(body),
     })
+}
+
+/// The TLS settings of the platform's connection for libpq: `pg_dump` gets no URL (the arguments of
+/// a process are not secret), and without them it would take any certificate (card DS-4).
+/// The names of the parameters are those that sqlx reads.
+fn tls_env(dbhost_url: &str) -> Vec<(&'static str, String)> {
+    let Ok(url) = Url::parse(dbhost_url) else {
+        return Vec::new(); // The engine did not start with such a URL.
+    };
+    let name = |key: &str| match key {
+        "sslmode" | "ssl-mode" => Some("PGSSLMODE"),
+        "sslrootcert" | "ssl-root-cert" | "ssl-ca" => Some("PGSSLROOTCERT"),
+        "sslcert" | "ssl-cert" => Some("PGSSLCERT"),
+        "sslkey" | "ssl-key" => Some("PGSSLKEY"),
+        _ => None,
+    };
+    let pairs = url.query_pairs();
+    pairs
+        .filter_map(|(k, v)| name(&k).map(|n| (n, v.into_owned())))
+        .collect()
 }
 
 /// A statement of a dump that the import skips.
@@ -279,5 +304,29 @@ impl PostgresEngine {
         let _lens = state.lens.write().await;
         setup::sync_and_rebuild(self, &state, sync, false).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_dump_checks_the_certificate_as_the_platform_does() {
+        assert_eq!(
+            tls_env(
+                "postgres://ruum_dbhost:pw@data-rw.ruum-data.svc.cluster.local:5432/postgres\
+                 ?sslmode=verify-full&sslrootcert=/data-ca/ca.crt"
+            ),
+            [
+                ("PGSSLMODE", "verify-full".to_string()),
+                ("PGSSLROOTCERT", "/data-ca/ca.crt".to_string()),
+            ]
+        );
+        assert_eq!(
+            tls_env("postgres://a:b@localhost/postgres?sslmode=disable"),
+            [("PGSSLMODE", "disable".to_string())]
+        );
+        assert!(tls_env("postgres://a:b@localhost/postgres?host=x").is_empty());
     }
 }

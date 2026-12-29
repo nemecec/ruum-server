@@ -133,6 +133,12 @@ jobs:
           push: false
           load: true
           tags: local/${{ matrix.image }}:check
+      # Card DS-4: the pg_dump of the image exports a database (Postgres 17 in a container).
+      - name: Export a database with the image's pg_dump
+        if: matrix.image == 'ruum-server'
+        run: |
+          deploy/images/ruum-server-pg-dump-test.sh local/ruum-server:check
+          docker image inspect -f 'size: {{.Size}} bytes' local/ruum-server:check
       - name: Scan the image (vulnerabilities and secrets in the layers)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
