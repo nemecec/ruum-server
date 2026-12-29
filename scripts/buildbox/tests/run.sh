@@ -703,6 +703,20 @@ for n in 0 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
+# A run that polls first sees old numbers of the others: it waits for new ones before it decides.
+sed -i 's#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#; s#^        return st.f_bavail \* st.f_frsize$#        return int(open(os.path.expanduser("~/free")).read())#' "$TMP/box/supervise.py"
+echo $((100 * mb)) >"$BOXHOME/free"; rm -f "$BOXHOME/w/.buildbox/stopped"
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=2)
+(rc=0; box "${K}g3" "$TMP/tree" -- bash -c "$put" put $((3 * mb)) grown 9 >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/rc3") &
+until_file "$BOXHOME/w/${K}g3/grown" || bad "control: the first run does not write"
+sleep 1
+(rc=0; box "${K}g9" "$TMP/tree" -- bash -c "sleep 0.5; $put" put $((9 * mb)) grown 9 >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/rc9") &
+until_file "$BOXHOME/w/${K}g9/grown" || bad "control: the second run does not write"
+echo $((10 * mb)) >"$BOXHOME/free"
+wait
+is "$(cat "$TMP/rc3" "$TMP/rc9" | tr '\n' ' ')" "0 125 " "the run that began to write last and writes most is the one that is stopped"
+for n in 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 # The disk is full to the last byte when the command ends: the status still comes.
 cat >"$TMP/nospace" <<'PY'
 def full(path, mode="r"):

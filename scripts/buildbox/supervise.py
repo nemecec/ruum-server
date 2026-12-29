@@ -216,6 +216,7 @@ class Guard:
         self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
         self.poll = setting("BUILDBOX_DISK_POLL", 10)
         self.said_older = False
+        self.low = False  # whether the last look found less free disk than the floor
         self.first = self.measure()
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
@@ -262,7 +263,9 @@ class Guard:
         grown = total - self.seen[0][1]
         self.shared.tell_growth(grown)
         free = self.free()
-        if free >= self.min_free or grown < GROWS_BYTES:
+        low, self.low = self.low, free < self.min_free
+        # Not at the first look: at the second one every other run has told what it wrote since.
+        if not (low and self.low) or grown < GROWS_BYTES:
             return None
         with self.shared.lock():
             if self.shared.stopped_lately() or self.shared.others_growth() > grown:
