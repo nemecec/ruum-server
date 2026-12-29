@@ -428,7 +428,7 @@ impl MemSlot {
 pub struct MemoryAppStore {
     raw_retention: Mutex<Option<RawRetentionHook>>,
     journal: Option<Arc<MemoryJournal>>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     /// What one deployment row costs a read of the static sites' rows (tests: a store with a
     /// long history; zero by default).
     row_read_delay: Mutex<std::time::Duration>,
@@ -459,9 +459,17 @@ impl MemoryAppStore {
     }
 
     pub fn new(journal: Option<Arc<MemoryJournal>>) -> Self {
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        if let Some(feed) = journal.as_ref().and_then(|j| j.invalidations()) {
+            let inner = inner.clone();
+            feed.set_slugs(Box::new(move |tenant| {
+                let st = inner.lock().expect("app store lock");
+                st.tenants.get(&tenant).map(|t| t.slug.clone())
+            }));
+        }
         Self {
             journal,
-            inner: Mutex::new(Inner::default()),
+            inner,
             raw_retention: Mutex::new(None),
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),

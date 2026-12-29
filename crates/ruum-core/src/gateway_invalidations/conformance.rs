@@ -377,22 +377,65 @@ async fn waiting_readers_hear_of_a_commit_and_share_one_look(w: impl World) {
 /// release start again once; a broken one is refused.
 async fn a_cursor_that_is_not_ours_does_no_harm(w: impl World) {
     let feed = w.feed();
-    let future = Snapshot::new((1 << 40) + 9, vec![]).cursor();
-    for mut cursor in [future, "gw7.something".to_owned()] {
+    let here = feed.latest().await.unwrap().cursor;
+    let Cursor::After(here) = Cursor::read(&here) else {
+        panic!("{here}");
+    };
+    let future = Place {
+        seen: Snapshot::new((1 << 40) + 9, vec![]),
+        ..here.clone()
+    };
+    // From before a restore, when the restored database has gone past the number since: a row
+    // that this reader never got has a smaller number.
+    let restored = Place {
+        origin: "another".into(),
+        ..here
+    };
+    for mut cursor in [
+        future.cursor(),
+        restored.cursor(),
+        "gw7.something".to_owned(),
+    ] {
         assert!(read(&feed, &mut cursor).await.resync, "{cursor}");
         assert!(!read(&feed, &mut cursor).await.resync);
     }
     for bad in [
         "",
-        "gw1.",
-        "gw1.9:1:",
-        "gw1.0:9:",
-        "gw1.4294967296:4294967296:",
+        "gw2.",
+        "gw2.1:9:",
+        "gw2.a.9:1:",
+        "gw2.a.0:9:",
+        "gw2.a.4294967296:4294967296:",
         "%",
     ] {
         let e = feed.wait_after(bad, Duration::ZERO).await.unwrap_err();
         assert!(matches!(e, Error::Api(e) if e.code == ErrorCode::BadRequest));
     }
+}
+
+/// The database is restored while a gateway waits and other gateways already read the new one: the
+/// look for all of them does not tell it that all is well.
+#[tokio::test]
+async fn a_look_for_all_says_nothing_to_a_reader_of_another_origin() {
+    let w = memory();
+    let feed = Arc::new(w.feed());
+    let cursor = feed.latest().await.unwrap().cursor;
+    let other = {
+        let (feed, cursor) = (feed.clone(), cursor.clone());
+        tokio::spawn(async move { feed.wait_after(&cursor, Duration::from_secs(30)).await })
+    };
+    tokio::time::sleep(LOOK_EVERY * 3).await;
+    let Cursor::After(here) = Cursor::read(&cursor) else {
+        panic!("{cursor}");
+    };
+    let restored = Place {
+        origin: "another".into(),
+        ..here
+    };
+    let restored = restored.cursor();
+    let page = feed.wait_after(&restored, Duration::from_secs(5)).await;
+    assert!(page.unwrap().resync);
+    other.abort();
 }
 
 /// The waiting request that looks for all goes away: another one takes over.

@@ -65,6 +65,12 @@ impl MemoryJournal {
         let _ = self.invalidations.set(store);
     }
 
+    pub(crate) fn invalidations(
+        &self,
+    ) -> Option<&Arc<crate::gateway_invalidations::memory::MemoryGatewayInvalidations>> {
+        self.invalidations.get()
+    }
+
     /// Records a gateway invalidation if an invalidation store is attached.
     pub(crate) fn record_invalidation(&self, inv: crate::gateway_invalidations::NewInvalidation) {
         if let Some(store) = self.invalidations.get() {
@@ -128,6 +134,11 @@ impl MemoryJournal {
             &written.data,
         ) {
             self.record_invalidation(inv);
+        }
+        if written.event == EventType::NodeRestored
+            && let Some(store) = self.invalidations.get()
+        {
+            store.record_domains(written.tenant_id);
         }
         self.appended.notify_waiters();
         written

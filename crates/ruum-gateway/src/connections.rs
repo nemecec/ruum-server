@@ -19,18 +19,20 @@
 //! - **Visitors that do not read.** A connection whose peer takes no byte for
 //!   [`ConnectionConfig::stall`] while the gateway has bytes for it ends, and its open slot is
 //!   free. The time starts again with each byte, so a slow reader and a streaming app are fine.
+//!   When the visitor lost its access, such a connection ends at once ([`Cut`], card LR-3).
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
+use futures::task::AtomicWaker;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{self, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -370,17 +372,29 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
         };
         let app = app.clone();
         tokio::spawn(async move {
+            let current = Current::default();
             let io = Stalling {
                 stream,
                 limit: config.stall,
                 waiting: None,
+                current: current.clone(),
                 // With the stream, not with this task: an upgraded connection outlives the task.
                 _place: place,
             };
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(ConnectInfo::<SocketAddr>(peer));
-                    app.clone().oneshot(req.map(Body::new))
+                    let cut = Arc::new(Cut::default());
+                    req.extensions_mut().insert(cut.clone());
+                    let (answer, current) =
+                        (app.clone().oneshot(req.map(Body::new)), current.clone());
+                    async move {
+                        let answer = answer.await;
+                        // Only now: hyper can take a request while it still writes the answer before,
+                        // and takes no answer before that one's body is gone.
+                        *current.lock().unwrap_or_else(|e| e.into_inner()) = cut;
+                        answer
+                    }
                 },
             );
             let _ = hyper::server::conn::http1::Builder::new()
@@ -394,12 +408,39 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
     }
 }
 
-/// A visitor's connection with its place under the cap: a write that waits longer than `limit`
-/// fails.
+/// Ends the connection of one request when its visitor does not read (an extension of the request).
+/// hyper asks the body of an answer for nothing while it waits for such a visitor, so the body
+/// cannot say that the access ended.
+#[derive(Debug, Default)]
+pub(crate) struct Cut {
+    cut: AtomicBool,
+    writer: AtomicWaker,
+}
+
+impl Cut {
+    /// From now on no write of this exchange waits for the visitor.
+    pub(crate) fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        self.writer.wake();
+    }
+
+    fn is_cut(&self, cx: &Context<'_>) -> bool {
+        self.writer.register(cx.waker());
+        self.cut.load(Ordering::SeqCst)
+    }
+}
+
+/// The [`Cut`] of the answer that a connection writes now. Each has its own, so one that comes late
+/// does not reach the next answer, which can be another visitor's (the edge shares connections).
+type Current = Arc<Mutex<Arc<Cut>>>;
+
+/// A visitor's connection with its place under the cap: a write that waits longer than `limit`,
+/// or waits when the access ended, fails.
 struct Stalling {
     stream: TcpStream,
     limit: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
+    current: Current,
     _place: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -410,6 +451,11 @@ impl Stalling {
             self.waiting = None;
             return r;
         }
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.is_cut(cx) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        drop(current);
         let limit = self.limit;
         let sleep = self
             .waiting

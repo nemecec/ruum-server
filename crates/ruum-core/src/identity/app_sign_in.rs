@@ -698,8 +698,10 @@ pub mod wire {
         pub app_id: NodeId,
         /// The raw `Authorization: Bearer` JWT (`typ: app_binding`). Never logged.
         pub token: String,
-        /// A recheck of an open WebSocket: the core neither counts it against the caller's
-        /// rate nor writes a telemetry row (review of B-3b, required change 2).
+        /// A recheck of an open WebSocket or long answer: the core neither counts it against the
+        /// caller's rate nor writes a telemetry row (review of B-3b, required change 2). The token
+        /// may have ended, and the calling app may have a new release, since the call began; the
+        /// right itself is checked as at the start (card LR-3).
         #[serde(default)]
         pub recheck: bool,
     }

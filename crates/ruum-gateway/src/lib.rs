@@ -52,6 +52,7 @@ pub mod pages;
 pub mod partner;
 pub mod paths;
 pub mod proxy;
+mod recheck;
 pub mod reports;
 pub mod sandbox;
 pub mod session;
@@ -845,6 +846,7 @@ async fn handle_request(gw: Arc<Gateway>, req: Request) -> Response {
     let from = proxy::Sender {
         visitor: &visitor,
         strip_authorization,
+        allowed_at: arrived,
         key: proxy::visitor_key(
             &site,
             &visitor,
@@ -1108,25 +1110,62 @@ pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool 
     }
 }
 
-/// Whether an open WebSocket of `site` may stay open: the host still resolves to the same
-/// deployment, which serves, and the request's credentials still pass the check as the same
-/// `visitor` as at the handshake ([`same_visitor`]; the answers come through the caches of at
-/// most 3 s). Any error closes it (fail closed).
+/// What a recheck of an open WebSocket or long answer found (card LR-3; [`recheck`] says what
+/// follows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// The same deployment serves the host, and the visitor passes as before.
+    Allowed,
+    /// Another deployment of the same app serves the host (a publish or rollback), and the visitor
+    /// passes there as before.
+    Replaced,
+    /// The right or a role is gone, the app does not serve, or the host is another app's.
+    Denied,
+    /// Nobody could say: the core or the database did not answer.
+    Unavailable,
+}
+
+/// Whether an open WebSocket or long answer of `site` may go on: the host still belongs to the same
+/// app and environment, which serve, and the request's credentials still pass the check as the same
+/// `visitor` as at the start ([`same_visitor`]; the answers come through the caches of at most 3 s).
 pub(crate) async fn still_allowed(
     gw: &Gateway,
     site: &Site,
     headers: &HeaderMap,
     visitor: &check::Visitor,
-) -> bool {
-    let Ok(now) = site_of(gw, &site.name, &Method::GET).await else {
-        return false;
+) -> Access {
+    let now = match site_of(gw, &site.name, &Method::GET).await {
+        Ok(now) => now,
+        // `429`: a limit of the lookups says nothing about the right.
+        Err(page)
+            if matches!(
+                page.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+            ) =>
+        {
+            return Access::Unavailable;
+        }
+        Err(_) => return Access::Denied,
     };
-    if now.resolved != site.resolved {
-        return false;
+    if now.resolved.tenant_id != site.resolved.tenant_id
+        || now.resolved.app_id != site.resolved.app_id
+        || now.info.environment != site.info.environment
+    {
+        return Access::Denied;
     }
     match check::recheck(gw, &now, headers).await {
-        check::Outcome::Pass { visitor: again, .. } => same_visitor(visitor, &again),
-        _ => false,
+        check::Outcome::Pass { visitor: again, .. } => {
+            if !same_visitor(visitor, &again) {
+                return Access::Denied;
+            }
+            if now.resolved.deployment_id == site.resolved.deployment_id {
+                Access::Allowed
+            } else {
+                Access::Replaced
+            }
+        }
+        check::Outcome::Unavailable | check::Outcome::TooManyUnknown { .. } => Access::Unavailable,
+        _ => Access::Denied,
     }
 }
 
