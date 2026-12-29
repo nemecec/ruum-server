@@ -1697,7 +1697,7 @@
     "apps.publish.doneClosed": {
       "description": "Toast after a publish whose migrations closed tables or routines that every user of the database could use before. The button beside it (apps.publish.showVersion) opens the version, which names them. {app} is the app, {n} the version.",
       "tone": "calm",
-      "maxLength": 140
+      "maxLength": 90
     },
     "apps.publish.showVersion": {
       "description": "Button in the toast apps.publish.doneClosed: opens the page of the new version.",

@@ -343,7 +343,7 @@
     "apps.publish.agentPreviewMark": "This preview was made by an agent. Ruum didn't check its code or app.yaml.",
     "apps.publish.columnsHelp": "This version adds or changes these columns. Choose who can see each of them, then publish.",
     "apps.publish.done": "{app} is live! Version {n}.",
-    "apps.publish.doneClosed": "{app} is live! Version {n}. Parts of its database are now open only to connected apps and people with access.",
+    "apps.publish.doneClosed": "{app} is live! Version {n}. Its database is less open now.",
     "apps.publish.showVersion": "Show details",
     "apps.publish.first": "It becomes version {n}, the first live version of {app}. People you share the app with can use it at its address.",
     "apps.publish.firstOpen": "It becomes version {n}, the first live version of {app}. {app} is open to everyone, so anyone with the address can use it without signing in.",
