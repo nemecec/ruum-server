@@ -140,6 +140,12 @@ export function MembersPage() {
   // Read in the background, only to know whether a lower role ends an invitation.
   const invitations = useOpenInvitations(isAdmin ? tenant.id : null)
 
+  /** A dialog cancelled an invitation: it no longer counts here, also while the list is read again. */
+  function invitationCancelled(id: string) {
+    invitations.drop(id)
+    invitations.reload()
+  }
+
   /**
    * One click stays one click: a lower role asks first only when open invitations to the person
    * end with it. While the invitations load, or when they cannot be read, the change goes through
@@ -203,6 +209,7 @@ export function MembersPage() {
           }
           confirmLabel={t('members.toGuest.confirm')}
           onConfirm={() => changeRole(toGuest, 'guest')}
+          onInvitationCancelled={invitationCancelled}
           onClose={() => setToGuest(null)}
         />
       )}
@@ -210,6 +217,7 @@ export function MembersPage() {
         <MakeMemberDialog
           member={toMember}
           space={tenant.name}
+          onInvitationCancelled={invitationCancelled}
           onClose={() => setToMember(null)}
           onConfirm={(content_role) =>
             update(toMember, { role: 'member', content_role }, t('members.changed', { name: toMember.display_name, role: memberRoleInline.member }))
@@ -229,10 +237,8 @@ export function MembersPage() {
           onConfirm={() => lowering.target.content_role
             ? changeContent(lowering.member, lowering.target.content_role)
             : changeRole(lowering.member, lowering.target.role)}
-          onClose={() => {
-            setLowering(null)
-            invitations.reload()
-          }}
+          onInvitationCancelled={invitationCancelled}
+          onClose={() => setLowering(null)}
         />
       )}
       {removing && (
@@ -243,6 +249,7 @@ export function MembersPage() {
           message={<p>{t('members.remove.message')}</p>}
           confirmLabel={t('members.remove.label', { name: removing.display_name })}
           danger
+          onInvitationCancelled={invitationCancelled}
           onClose={() => setRemoving(null)}
           onConfirm={async () => {
             await unwrap(
@@ -252,6 +259,7 @@ export function MembersPage() {
             )
             toast(t('members.removed', { name: removing.display_name, space: tenant.name }))
             members.reload()
+            invitations.reload()
           }}
         />
       )}
@@ -419,9 +427,10 @@ function InvitationRow({ invitation: i, action }: { invitation: Invitation; acti
   )
 }
 
-function MemberConfirmDialog({ member, target, ...props }: ComponentProps<typeof ConfirmDialog> & {
+function MemberConfirmDialog({ member, target, onInvitationCancelled, ...props }: ComponentProps<typeof ConfirmDialog> & {
   member: Schemas['Member']
   target: MemberAccess | null
+  onInvitationCancelled: (id: string) => void
 }) {
   const { items, drop } = useOpenInvitations(grantsMore(member, target) ? member.tenant_id : null)
   const [cancelling, setCancelling] = useState<Invitation | null>(null)
@@ -443,6 +452,7 @@ function MemberConfirmDialog({ member, target, ...props }: ComponentProps<typeof
           onConfirm={async () => {
             await cancelInvitation(member.tenant_id, cancelling)
             drop(cancelling.id)
+            onInvitationCancelled(cancelling.id)
           }}
           onClose={() => setCancelling(null)}
         />
@@ -470,15 +480,17 @@ function InvitationImpact({ id, member, target, items, onCancel }: {
 }) {
   const [visible, setVisible] = useState(FIRST_INVITATIONS)
   const endsSent = endsSentInvitations(member, target)
-  if (!items) return <Text role="status">{t('members.invitations.counting')}</Text>
-  if (items === 'unknown') return <Text role="status">{t('members.invitations.unknown', { sent: endsSent ? 'yes' : 'no' })}</Text>
-  const others = items.filter((i) => grantsMore(i, target) && !(endsSent && sentBy(i, member)))
-  const waiting = waitingInvitations(items, member, target).length
+  const known = Array.isArray(items) ? items : []
+  const others = known.filter((i) => grantsMore(i, target) && !(endsSent && sentBy(i, member)))
+  const waiting = waitingInvitations(known, member, target).length
   const heading = t(target ? 'members.invitations.higher' : 'members.invitations.others')
   return (
     <Stack id={id} tabIndex={-1} gap={2}>
+      {/* One element from the start: a screen reader reads only a change of a live region that it knows. */}
       <Stack gap={1} role="status">
-        {endsSent && <Text>{t('members.invitations.cancel', { n: items.filter((i) => sentBy(i, member)).length })}</Text>}
+        {!items && <Text>{t('members.invitations.counting')}</Text>}
+        {items === 'unknown' && <Text>{t('members.invitations.unknown', { sent: endsSent ? 'yes' : 'no' })}</Text>}
+        {Array.isArray(items) && endsSent && <Text>{t('members.invitations.cancel', { n: known.filter((i) => sentBy(i, member)).length })}</Text>}
         {waiting > 0 && <Text>{t('members.invitations.waiting', { n: waiting, email: member.email })}</Text>}
       </Stack>
       {others.length > 0 && (
@@ -514,6 +526,7 @@ function InvitationImpact({ id, member, target, items, onCancel }: {
 function MakeMemberDialog(props: {
   member: Schemas['Member']
   space: string
+  onInvitationCancelled: (id: string) => void
   onClose: () => void
   onConfirm: (content: Schemas['ContentRole']) => Promise<void>
 }) {
@@ -541,6 +554,7 @@ function MakeMemberDialog(props: {
         </Stack>
       }
       confirmLabel={t('members.toMember.confirm')}
+      onInvitationCancelled={props.onInvitationCancelled}
       onConfirm={() => props.onConfirm(content)}
       onClose={props.onClose}
     />

@@ -161,6 +161,51 @@ describe('tenant admin', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['the count', () => HttpResponse.json({ items: [], next_cursor: null }), 'No open invitations from this person will be cancelled.'],
+    ['a failure', () => HttpResponse.json({ error: { code: 'unavailable', message: 'x' } }, { status: 503 }), "We couldn't load the open invitations. Those they sent will still be cancelled."],
+  ])('tells %s in the status element that said the list loads', async (_what, answer, text) => {
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    server.use(http.get('*/v1/tenants/:id/invitations', async () => {
+      await waiting
+      return answer()
+    }))
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, 'More actions for Grace Hopper', 'Remove from Analytical Engines')
+    const d = await dialog('Remove Grace Hopper from Analytical Engines?')
+    const status = within(d).getByRole('status')
+    expect(status).toHaveTextContent('Loading open invitations...')
+    release()
+    await waitFor(() => expect(status).toHaveTextContent(text))
+    expect(status).toBeInTheDocument()
+    expect(within(d).getAllByRole('status')).toEqual([status])
+  })
+
+  it.each([
+    ['remove', 'member', 'More actions for Grace Hopper', 'Remove from Analytical Engines', 'Remove Grace Hopper from Analytical Engines?'],
+    ['make guest', 'member', /Role of Grace Hopper/, /^Guest/, 'Make Grace Hopper a guest?'],
+    ['make member', 'admin', /Role of Grace Hopper/, /^Member/, 'Make Grace Hopper a member?'],
+  ] as const)('forgets an invitation that was cancelled in the dialog: %s', async (_what, role, menu, item, title) => {
+    db.members.find((m) => m.tenant_id === ids.team && m.user_id === ids.grace)!.role = role
+    db.invitations.push({ ...db.invitations[0], id: crypto.randomUUID(), email: 'grace@example.com', role: 'admin', content_role: null })
+    const { user } = renderApp(`${team}/admin/members`)
+    await choose(user, menu, item)
+    const d = await dialog(title)
+    await within(d).findByRole('button', { name: 'Cancel invitation: grace@example.com' })
+    // From here on the list cannot be read again: the page has to forget the invitation at once.
+    server.use(http.get('*/v1/tenants/:id/invitations', () => new Promise<never>(() => {})))
+    await user.click(within(d).getByRole('button', { name: 'Cancel invitation: grace@example.com' }))
+    await user.click(within(await dialog('Cancel this invitation?')).getByRole('button', { name: 'Cancel invitation' }))
+    await waitFor(() => expect(within(d).queryByRole('button', { name: 'Cancel invitation: grace@example.com' })).not.toBeInTheDocument())
+    // Only a member has a content role to lower: an admin becomes one first.
+    await user.click(within(d).getByRole('button', { name: role === 'admin' ? 'Make member' : 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    await choose(user, /what Grace Hopper can do/, /^Can view/)
+    await screen.findByText('Grace Hopper: can view in Analytical Engines now.')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
   it('counts 200 invitations over all pages and shows three at first, so the button stays in view', async () => {
     const base = db.invitations[0]
     db.invitations = Array.from({ length: 200 }, (_, n) => ({ ...base, id: crypto.randomUUID(), email: `guest${n}@example.com`, invited_by: { actor: userRef(n % 2 ? ids.grace : ids.ada), on_behalf_of: null } }))
