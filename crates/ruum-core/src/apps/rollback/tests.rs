@@ -2837,3 +2837,72 @@ async fn a_release_cut_off_during_the_static_start_still_stops_its_instance() {
         "the started live instance was left running"
     );
 }
+
+/// Backlog T-551 (card PUBLISH-2): a trash of the app after `decide` read `seen` ends the
+/// automatic rollback release, both when the app stays in the trash and when it is restored
+/// before the release runs.
+#[tokio::test]
+async fn a_trash_between_decision_and_release_ends_an_automatic_rollback() {
+    let w = world().await;
+    let store = w.s.apps.store();
+    let cfg = AutoRollbackConfig::default();
+
+    for (name, restore) in [("trash-then-restore", true), ("trash-stays-trashed", false)] {
+        let app = w.app(name).await;
+        let v1 = w
+            .publish_static(app, &format!("{name}-1"), "<h1>v1</h1>")
+            .await;
+        let now = crate::now();
+        w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+            .await;
+        let v2 = w
+            .publish_static(app, &format!("{name}-2"), "<h1>v2</h1>")
+            .await;
+        w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+
+        let now = crate::now();
+        let watch = store
+            .claim_rollback_watches(
+                now,
+                now + WATCH_LEASE,
+                MAX_WATCHES_PER_TENANT_PER_TICK,
+                MAX_WATCHES_PER_TICK,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.deployment_id == v2.id)
+            .expect("due");
+        let Decision::Release(release) = decide(&w.s, &watch, &cfg, now).await.unwrap() else {
+            panic!("{name}: expected automatic rollback release decision");
+        };
+        assert_eq!(release.seen, 0, "{name}: no trash before decide");
+
+        w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+        if restore {
+            w.s.nodes
+                .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+                .await
+                .unwrap();
+        }
+        assert!(
+            w.s.typed_nodes.last_trash(w.team.id, app).await.unwrap() > release.seen,
+            "{name}: trash must advance last_trash past decide's seen"
+        );
+
+        let outcome = release.run(&w.s, &watch, now).await.unwrap();
+        assert!(
+            matches!(outcome, WatchOutcome::RollbackBlocked { .. }),
+            "{name}: expected RollbackBlocked after trash, got {outcome:?}"
+        );
+        assert_eq!(
+            w.live_id(app).await,
+            Some(v2.id),
+            "{name}: live deployment must not roll back after trash"
+        );
+        assert!(
+            w.rolled_back_entries(app).await.is_empty(),
+            "{name}: no AppRolledBack entry may be written"
+        );
+    }
+}

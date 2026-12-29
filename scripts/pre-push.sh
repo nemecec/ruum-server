@@ -17,6 +17,8 @@
 # CHECKED and does not stop the push; CI still runs it. When a check itself is wrong, push with
 # `git push --no-verify` and say so in your report.
 # A commit that is on the remote already is not checked again. Needs no Rust build.
+# Also warns (without stopping the push) when a pushed commit does not contain origin/main
+# (backlog M-277).
 # Not here: deploy/staging/tests/run.sh takes over 13 minutes on the Mac. CI runs it; the check
 # "settings" is the part of it that found most mistakes.
 set -euo pipefail
@@ -120,7 +122,20 @@ check_shell() {
 }
 
 bad=0
+# Backlog M-277: main as it is on the remote now; without an answer, as it was at the last fetch. A
+# commit that is not here at all is not in the branch either.
+main_now=""
+if [[ -z "$base_arg" ]]; then
+  main_now="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5}" \
+    git -C "$top" -c http.lowSpeedLimit=1 -c http.lowSpeedTime=5 ls-remote origin refs/heads/main 2>/dev/null </dev/null | cut -f1)" || true
+  [[ -n "$main_now" ]] || main_now="$(git -C "$top" rev-parse --verify -q origin/main 2>/dev/null)" || true
+fi
 for sha in "${commits[@]}"; do
+  if [[ -n "$main_now" ]]; then
+    if ! git -C "$top" merge-base --is-ancestor "$main_now" "$sha" 2>/dev/null; then
+      say "WARNING: ${sha:0:8} does not contain origin/main (fetch and rebase on origin/main before pushing a new branch; backlog M-277)"
+    fi
+  fi
   base="$base_arg"
   [[ -n "$base" ]] || base="$(git -C "$top" merge-base origin/main "$sha" 2>/dev/null)" ||
     base="$(git -C "$top" hash-object -t tree /dev/null)"

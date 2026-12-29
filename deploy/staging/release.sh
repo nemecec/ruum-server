@@ -97,7 +97,9 @@ SIGSTORE_WAIT="${RUUM_RELEASE_SIGSTORE_WAIT:-300}"
 GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
-INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
+# Card INFRA-48: MANIFEST_UNKNOWN (ghcr.io answered it to a scan seconds after a push on 2026-12-25), and
+# the end of the wait for a pushed digest in images.yml.
+INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests|MANIFEST_UNKNOWN|did not become readable on ghcr\.io'
 # Known flaky checks. A job counts as flaky only when they are its only failures: at least one
 # failed test (cargo: "test NAME ... FAILED"), every failed test one of the families below, and
 # every failed row of a report ("FAIL  NAME ...") a row of the family of a failed test, which
@@ -401,6 +403,9 @@ rerunnable() {
     elif [[ -z "$tests" && -z "$rows" ]] && sigstore_only "$lines"; then
       say "failed job \"$job\": the Sigstore transparency log answered 500 to the provenance attestation, an outside outage (rerun allowed)"
       sigstore=$((sigstore + 1))
+    elif grep -Eq 'Total: [1-9][0-9]* \((UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL): ' <<<"$lines"; then
+      say "failed job \"$job\": the scan of the image found something"
+      reason=1
     elif [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
       say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
     elif flaky="$(only_flaky "$tests" "$rows" "$lines")"; then

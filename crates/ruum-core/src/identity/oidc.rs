@@ -489,11 +489,41 @@ mod login_url_tests {
             let url = format!("http://{}/token", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (mut s, _) = listener.accept().await.unwrap();
-                let mut request = vec![0u8; 16 * 1024];
-                let _ = s.read(&mut request).await.unwrap();
+                // Read the whole HTTP/1.1 request (headers and Content-Length body) before
+                // answering so closing the socket never sends a TCP RST on unread body bytes
+                // (backlog T-572).
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut need = None;
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if need.is_none()
+                        && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = std::str::from_utf8(&buf[..end]).unwrap();
+                        let len = headers
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        need = Some(end + 4 + len);
+                    }
+                    if need.is_some_and(|want| buf.len() >= want) {
+                        break;
+                    }
+                }
                 let answer =
                     format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                 s.write_all(answer.as_bytes()).await.unwrap();
+                let _ = s.shutdown().await;
             });
             let client = stub_client_at(settings(&[]), &url);
             let start = client.start_login(None, None, None).await.unwrap();

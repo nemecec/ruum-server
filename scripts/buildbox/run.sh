@@ -48,9 +48,22 @@
 # writes to log files on the server. When SSH drops, run.sh connects again and goes on where the
 # output stopped, for up to BUILDBOX_RECONNECT_SECONDS (default 1800); after that it exits 255 and
 # the command goes on. --attach shows the whole output of the last run of <name> and exits with its
-# status, while it runs or after; --status says in one line how it stands. --detach starts the
+# status, while it runs or after; interrupting --attach (Ctrl-C or SIGTERM) only detaches and leaves
+# the command running (backlog B-78). --status says in one line how it stands. --detach starts the
 # command and returns. Standard output and standard error stay apart, so their lines can change
 # places when both go to one file.
+#
+# Guards on the server (backlog B-78, O-100). A run that a guard does not start, or stops, exits 125
+# and says why; the setting 0 turns a guard off:
+#   - The command starts when BUILDBOX_MIN_FREE_MB (10240) of memory are free: one rustc of
+#     ruum_core takes up to 8 GB. Each other start of the last minute needs the same again, because
+#     its memory does not show yet. The wait ends after BUILDBOX_MEM_WAIT_SECONDS (3600).
+#   - The command is stopped when it writes more than BUILDBOX_MAX_OUTPUT_MB (256) of output, when
+#     its cargo targets grow by more than BUILDBOX_MAX_TARGET_MB (102400; targets of 33 to 56
+#     GB were measured), or when the rest of its worktree and TMPDIR grow by more than BUILDBOX_MAX_DISK_MB (20480).
+#   - With less than BUILDBOX_MIN_FREE_DISK_MB (10240) of free disk nothing starts, and of the runs
+#     that go on only the one that grows most in that minute is stopped. What a run writes in a
+#     Docker volume (its databases) is not measured.
 #
 # One run at a time per name: a call for a name whose command still runs, or that another call
 # prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work. A
@@ -65,7 +78,8 @@
 # ~/targets/<name>-mut* of mutation checks), ~/w/<name>, its dev root ~/w/.<name>.dev, its logs and TMPDIR.
 #
 # Settings: BUILDBOX_HOST (default 2.31.194.2), BUILDBOX_USER (ruum),
-# BUILDBOX_KEY (~/.config/ruum/buildbox_ed25519).
+# BUILDBOX_KEY (~/.config/ruum/buildbox_ed25519), and those of the guards above, with
+# BUILDBOX_MEM_POLL (10) and BUILDBOX_DISK_POLL (10): the seconds between two looks.
 set -euo pipefail
 
 HOST="${BUILDBOX_HOST:-2.31.194.2}"
@@ -75,6 +89,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 RECONNECT="${BUILDBOX_RECONNECT_SECONDS:-1800}"
 PAUSE="${BUILDBOX_RECONNECT_PAUSE:-10}"
+# Passed to the server when they are set; supervise.py has the defaults.
+GUARDS=(BUILDBOX_MIN_FREE_MB BUILDBOX_MEM_WAIT_SECONDS BUILDBOX_MEM_POLL BUILDBOX_MAX_OUTPUT_MB
+  BUILDBOX_MAX_TARGET_MB BUILDBOX_MAX_DISK_MB BUILDBOX_MIN_FREE_DISK_MB BUILDBOX_DISK_POLL)
 
 say() { printf '\033[1;34mbuildbox:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31mbuildbox error:\033[0m %s\n' "$*" >&2; exit 2; }
@@ -402,12 +419,13 @@ WRAPPER
     # Also tightened when an older run.sh made it.
     mkdir -p "$RUNS"
     chmod 700 "$RUNS"
-    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status,left}; done || true
+    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status,status.new,left}; done || true
     # A session of its own that no connection holds: a signal reaches the whole process group, and
     # a dropped connection reaches nothing. The leader (supervise.py) is the parent of the command.
     printf '%s\n' "$SUPERVISE_PY" >"$SUPERVISE.new" && mv "$SUPERVISE.new" "$SUPERVISE"
     rm -f "$D/start.log"
     export BUILDBOX_RUNID_LIB=$RUNID_LIB
+    export BUILDBOX_WORKTREE=$W
     setsid bash -c '
       eval "$BUILDBOX_RUNID_LIB"
       unset BUILDBOX_RUNID_LIB
@@ -504,7 +522,6 @@ esac
 EOF
 
 RUNID_LIB="$(cat "$HERE/runid.sh")"
-REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"$REMOTE"
 
 # remote <action> <name> [args...]: run the server part over ssh; extra ssh options come first in SSH_EXTRA.
 remote() {
@@ -519,22 +536,40 @@ NAME="$1"
 shift
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || die "the name must match [a-z0-9][a-z0-9_-]* (it names a container and folders)"
 [[ "$RECONNECT" =~ ^[0-9]+$ && "$PAUSE" =~ ^[0-9]+$ ]] || die "BUILDBOX_RECONNECT_SECONDS and BUILDBOX_RECONNECT_PAUSE must be numbers"
+guards=""
+for g in "${GUARDS[@]}"; do
+  [[ -n "${!g:-}" ]] || continue
+  [[ "${!g}" =~ ^[0-9]{1,9}(\.[0-9]+)?$ ]] || die "$g must be a number"
+  guards+="export $g=${!g}"$'\n'
+done
+REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"$guards$REMOTE"
 LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/buildbox.XXXXXX")"
-TOKEN="" RUN="" FOLLOW=""
+TOKEN="" RUN="" FOLLOW="" ATTACH=""
 cleanup() {
   [[ -z "$TOKEN" ]] || { SSH_EXTRA=(-n); remote release "$NAME" "$TOKEN" >/dev/null 2>&1 || true; }
   rm -rf "$LOCAL"
 }
 trap cleanup EXIT
 start=$SECONDS
+# end_tree PID: ends a process and all below it: an ssh that stays would hold the caller's output open.
+end_tree() {
+  local p
+  for p in $(pgrep -P "$1" || true); do end_tree "$p"; done
+  kill "$1" 2>/dev/null || true
+}
 # A signal stops the command, also when it comes while the server still prepares: without its claim
-# (cleanup) the server starts nothing any more.
+# (cleanup) the server starts nothing any more. Under --attach it only detaches (backlog B-78).
 on_signal() {
+  if [[ -n "$ATTACH" ]]; then
+    say "$NAME: detached; the command goes on (--attach, --status, --kill)"
+    [[ -z "$FOLLOW" ]] || end_tree "$FOLLOW"
+    exit 130
+  fi
   say "$NAME: interrupted; stopping the command on the server"
   SSH_EXTRA=(-n)
   [[ -z "$TOKEN" ]] || remote release "$NAME" "$TOKEN" || true
   [[ -z "$RUN$TOKEN" ]] || remote kill "$NAME" "${RUN:-$TOKEN}" || true
-  [[ -z "$FOLLOW" ]] || kill "$FOLLOW" 2>/dev/null || true
+  [[ -z "$FOLLOW" ]] || end_tree "$FOLLOW"
   exit 130
 }
 
@@ -605,7 +640,7 @@ SSH_EXTRA=(-n)
 case "$1" in
   --stop) remote stop "$NAME"; exit 0 ;;
   --kill) remote end "$NAME"; exit 0 ;;
-  --attach) last_run; follow ;;
+  --attach) ATTACH=1; last_run; follow ;;
   --status) last_run; echo "$NAME: $(remote result "$NAME" "$RUN") ($RUN)"; exit 0 ;;
   --fetch) [[ $# == 2 ]] || usage; remote fetch "$NAME" "$2"; exit 0 ;;
 esac

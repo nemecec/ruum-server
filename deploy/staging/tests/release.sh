@@ -1312,5 +1312,42 @@ RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RU
 code 1 "refuses a Sigstore rerun count that is no number"
 not_called "push" "nothing is pushed with a bad setting"
 
+# Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after Push in images.yml.
+setup manifestunknown
+view completed failure >"$S/view-301"
+view completed success >"$S/view-301-rerun"
+printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z FATAL GET https://ghcr.io/v2/nemecec/ruum-server/manifests/sha256:0000: MANIFEST_UNKNOWN: manifest unknown\n' >"$S/log-301"
+release ops/x
+code 0 "MANIFEST_UNKNOWN in an image publish job is treated as an infrastructure error and rerun once"
+called "gh run rerun 301 --repo nemecec/ruum-server --failed" "reruns the failed image job on MANIFEST_UNKNOWN"
+has 'failed job "publish ruum-server": an infrastructure error and no failed test (rerun allowed)' "classifies MANIFEST_UNKNOWN as an infrastructure error"
+order "gh run rerun 301" "secrets-push.sh platform" "the platform step waits for the rerun image job"
+
+setup digestnevercame
+view completed failure >"$S/view-301"
+view completed success >"$S/view-301-rerun"
+printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-server\tWait for the pushed digest on ghcr.io\t2026-12-25T10:00:00Z ##[error]ghcr.io/nemecec/ruum-server@sha256:0000 did not become readable on ghcr.io after 6 tries\n' >"$S/log-301"
+release ops/x
+code 0 "a pushed digest that did not come is an infrastructure error, too"
+called "gh run rerun 301 --repo nemecec/ruum-server --failed" "... and the failed image job runs again once"
+
+setup scanfinding
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z Total: 1 (CRITICAL: 1)\npublish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z MANIFEST_UNKNOWN: did not become readable on ghcr.io\n' >"$S/log-301"
+release ops/x
+code 1 "a finding of the image scan stops the release, also next to an infrastructure error"
+not_called "gh run rerun" "... and is never run again"
+
+setup manifestunknowntest
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tUnit tests\t2026-12-25T10:00:00Z test sample::fails ... FAILED\nunit tests and migrations\tUnit tests\t2026-12-25T10:00:00Z MANIFEST_UNKNOWN: manifest unknown\n' >"$S/log-101"
+release ops/x
+code 1 "MANIFEST_UNKNOWN next to a failed test is not rerun"
+not_called "gh run rerun" "no rerun when a test failed alongside MANIFEST_UNKNOWN"
+
 [[ $failed == 0 ]] && echo "release: all passed"
 exit "$failed"
