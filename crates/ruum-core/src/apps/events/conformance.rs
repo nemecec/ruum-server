@@ -666,13 +666,20 @@ async fn leases(h: &Pair) {
         h.a.start(&c.lease, LONG).await.unwrap().is_none(),
         "once for each claim"
     );
+    let (one, other) = (claimed[1].lease, claimed[2].lease);
     let stale = Lease {
         claim: Uuid::now_v7(),
-        ..c.lease
+        ..one
     };
-    assert!(h.a.start(&stale, LONG).await.unwrap().is_none());
-    let done = h.a.done(&stale, Outcome::Delivered).await.unwrap();
-    assert!(done.is_none());
+    let mixed = Lease {
+        subscription: other.subscription,
+        ..one
+    };
+    for wrong in [stale, mixed] {
+        assert!(h.a.start(&wrong, LONG).await.unwrap().is_none());
+        let done = h.a.done(&wrong, Outcome::Delivered).await.unwrap();
+        assert!(done.is_none());
+    }
     let done = h.a.done(&c.lease, Outcome::Delivered).await.unwrap();
     let want = Done {
         state: DeliveryState::Delivered,
@@ -1266,6 +1273,31 @@ async fn postgres_an_old_key_locks_its_event_last(pool: sqlx::PgPool) {
     done.commit().await.unwrap();
     assert_eq!(subscribers(publish.await.unwrap().unwrap()), 1);
     assert_eq!(h.seen(t).await.events, 2);
+}
+
+/// Two apps that listen to each other sync at the same time: each holds its own row `for no key update`
+/// and takes `for key share` on the other one, which do not block each other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_syncs_of_two_apps_do_not_wait_for_each_other(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [one, two] = h.apps(t, u).await;
+    let mut sync = system(&pool).await;
+    sqlx::query("select 1 from apps where tenant_id = $1 and node_id = $2 for no key update")
+        .bind(t)
+        .bind(two)
+        .execute(&mut *sync)
+        .await
+        .unwrap();
+    // The sync of `two` is open. A wait would end with an error after 900 ms.
+    h.subscribe(t, two, &[one], TOPIC).await;
+    sqlx::query("select 1 from apps where tenant_id = $1 and node_id = $2 for key share")
+        .bind(t)
+        .bind(one)
+        .execute(&mut *sync)
+        .await
+        .unwrap();
+    sync.commit().await.unwrap();
 }
 
 /// The jobs of erasure are done in the order that they came: many new ones do not hold up a deleted

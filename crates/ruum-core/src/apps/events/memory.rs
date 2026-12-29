@@ -410,7 +410,7 @@ impl EventStore for MemoryEventStore {
         let current = d
             .claim
             .is_some_and(|(c, until)| c == lease.claim && until > now);
-        if !active || !current || d.started {
+        if !active || !current || d.started || d.sub != lease.subscription {
             return Ok(None);
         }
         d.started = true;
@@ -427,8 +427,10 @@ impl EventStore for MemoryEventStore {
         let Some(rows) = all.get_mut(&lease.tenant) else {
             return Ok(None);
         };
-        let claim = rows.deliveries.get(&lease.delivery).and_then(|d| d.claim);
-        if claim.is_none_or(|(c, _)| c != lease.claim) {
+        let current = rows.deliveries.get(&lease.delivery).is_some_and(|d| {
+            d.sub == lease.subscription && d.claim.is_some_and(|(c, _)| c == lease.claim)
+        });
+        if !current {
             return Ok(None);
         }
         let paused = rows.end(lease.delivery, outcome, now);

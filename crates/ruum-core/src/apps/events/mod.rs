@@ -14,7 +14,9 @@
 //! Every transaction takes its locks in this order and leaves out what it does not need:
 //!
 //! 1. the claim lock of the tenant (an advisory lock; only `claim`);
-//! 2. rows of `apps`: `for key share`, and `for no key update` only in `set_subscriptions`;
+//! 2. rows of `apps`: `for key share`, and `for no key update` only in `set_subscriptions`. Postgres
+//!    lets these two stand together (`for key share` waits only for `for update`), so two apps that
+//!    listen to each other never wait for each other;
 //! 3. the tenant's row of `app_event_usage` (`for update`), then the app's row of
 //!    `app_event_rates`;
 //! 4. subscriptions by ID, `for no key update`: the insert of a delivery takes `for key share` on
