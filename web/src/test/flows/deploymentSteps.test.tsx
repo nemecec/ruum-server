@@ -51,7 +51,7 @@ describe('deployment steps (card UX-4)', () => {
     state.perms.deploy = edit
     renderApp(`${app}/versions/${live.id}`)
     await screen.findByText('This version is live: people who use the app get it.')
-    const result = screen.queryByText('garden/add_beds removed PUBLIC access to table public.beds.')
+    const result = screen.queryByText('After migration garden/add_beds, only connected apps and people with access can use: table public.beds.')
     if (edit) expect(result).toBeInTheDocument()
     else expect(result).not.toBeInTheDocument()
   })

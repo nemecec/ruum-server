@@ -58,7 +58,6 @@ import { changeTexts, deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
-import { migrationResult } from '../databases/migrationResult'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
@@ -504,6 +503,7 @@ export function PublishDialog(props: {
 }) {
   const { d, app, numbers, back } = props
   const { toast } = useToast()
+  const navigate = useNavigate()
   const { tenant, isAdmin } = useTenant()
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -664,11 +664,19 @@ export function PublishDialog(props: {
     }
     props.onClose()
     props.onDone(res)
-    const result = back
-      ? t('apps.back.done', { name })
-      : [t('apps.publish.done', { app: appName, n: next }), ...(res?.migrations ?? []).map(migrationResult)].filter(Boolean).join(' ')
+    const published = res
+    if (!back && published?.migrations.some((m) => m.closed_to_public?.length)) {
+      // The version page names what each migration closed: too long for a toast.
+      toast(t('apps.publish.doneClosed', { app: appName, n: next }), {
+        action: {
+          label: t('apps.publish.showVersion'),
+          run: () => navigate(tenantPath(tenant.id, 'apps', app.node.id, 'versions', published.id)),
+        },
+      })
+      return
+    }
     toast(
-      result,
+      back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: appName, n: next }),
       back && live
         ? {
             undo: async () => {

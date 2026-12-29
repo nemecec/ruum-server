@@ -427,7 +427,12 @@ describe('apps (card UI-APPS)', () => {
     expect(within(changes).getAllByText('Added:').length).toBeGreaterThan(0)
     expect(within(d).getByText('Ruum opened 3 pages in a browser: no errors.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Publish' }))
-    expect(await screen.findByText('Garden planner is live! Version 3. garden/0001_favourites removed PUBLIC access to table public.favourites, routine public.count().')).toBeInTheDocument()
+    expect(await screen.findByText('Garden planner is live! Version 3. Parts of its database are now open only to connected apps and people with access.')).toBeInTheDocument()
+    // The version page names what the migration closed.
+    await user.click(screen.getByRole('button', { name: 'Show details' }))
+    expect(
+      await screen.findByText('After migration garden/0001_favourites, only connected apps and people with access can use: table public.favourites, routine public.count().'),
+    ).toBeInTheDocument()
   })
 
   it('names the internet addresses and the scheduled jobs at a first publish, never "Only the code is new" (card PUBLISH-2)', async () => {

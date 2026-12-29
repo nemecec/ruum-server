@@ -5,7 +5,7 @@ import { http, HttpResponse, type HttpHandler } from 'msw'
 import { blake3Hex } from '../upload/chunker'
 import type { paths, Schemas } from '../api/client'
 import { type CreateUploadRequest, type Upload } from '../api/uploads'
-import { grantsMore, invitationAddress, type MemberAccess } from '../pages/admin/memberAccess'
+import { endsSentInvitations, grantsMore, invitationAddress, sentBy, type MemberAccess } from '../pages/admin/memberAccess'
 import { databaseHandlers } from './databases'
 import { platformHandlers } from './platform'
 import { WEB_VERSION } from '../app/version'
@@ -16,11 +16,11 @@ function openInvitation(i: Schemas['Invitation']): boolean {
 }
 
 /** Members in the mock data have verified addresses. */
-function endMemberInvitations(member: Schemas['Member'], target: MemberAccess | null, endsSent: boolean) {
+function endMemberInvitations(member: Schemas['Member'], before: MemberAccess, target: MemberAccess | null) {
   const address = invitationAddress(member.email)
   db.invitations = db.invitations.filter((i) => {
     if (i.tenant_id !== member.tenant_id || !openInvitation(i)) return true
-    if (endsSent && (i.invited_by.on_behalf_of ?? i.invited_by.actor.id) === member.user_id) return false
+    if (endsSentInvitations(before, target) && sentBy(i, member)) return false
     return invitationAddress(i.email) !== address || !grantsMore(i, target)
   })
 }
@@ -541,10 +541,7 @@ export const handlers: HttpHandler[] = [
     const previous = { ...m }
     m.content_role = body.role === 'member' ? (body.content_role ?? (m.role === 'member' ? (m.content_role ?? 'manage') : 'manage')) : null
     m.role = body.role
-    if (grantsMore(previous, m)) {
-      const endsSent = (previous.role === 'admin' || previous.role === 'owner') && (m.role === 'member' || m.role === 'guest')
-      endMemberInvitations(m, m, endsSent)
-    }
+    if (grantsMore(previous, m)) endMemberInvitations(m, previous, m)
     return m
   }),
   route('delete', '/v1/tenants/{tenant_id}/members/{user_id}', ({ params }) => {
@@ -553,7 +550,7 @@ export const handlers: HttpHandler[] = [
     if (!m) throw notFound('Member')
     if (m.role === 'owner') throw new Fail(409, 'conflict', 'Make another member the owner first.')
     db.members = db.members.filter((x) => x !== m)
-    endMemberInvitations(m, null, true)
+    endMemberInvitations(m, m, null)
   }),
   route('get', '/v1/tenants/{tenant_id}/invitations', ({ params, query }) => {
     requireAdmin(params.tenant_id)
