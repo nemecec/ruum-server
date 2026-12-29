@@ -652,6 +652,17 @@ gaps="$(sort -n "$BOXHOME/at.${K}m1" "$BOXHOME/at.${K}m2" "$BOXHOME/at.${K}m3" |
 read -r gap1 gap2 <<<"$gaps"
 [[ ${gap1:-0} -ge 4000 && ${gap2:-0} -ge 4000 ]] && ok "runs that waited start apart also with much memory ($gaps ms)" || bad "runs that waited started $gaps ms apart"
 for n in 1 2 3; do box "${K}m$n" --stop >/dev/null 2>&1; done
+# The wait for memory ends while others start: with enough memory the run still waits for its turn.
+memory 512
+BOXENV+=(BUILDBOX_MEM_WAIT_SECONDS=5)
+(rc=0; box "$K" "$TMP/tree" -- bash -c 'date +%s%N >"$HOME/at.turn"' >/dev/null 2>"$TMP/mem.err" || rc=$?; echo "$rc" >"$TMP/rc.turn") &
+until_line "waiting for free memory" "$TMP/mem.err" || bad "control: the run does not wait"
+touch "$BOXHOME/w/.buildbox/started"
+memory 99999
+for _ in $(seq 1 16); do touch "$BOXHOME/w/.buildbox/started"; last="$(date +%s%N)"; sleep 0.5; done
+wait
+gap=$((($(cat "$BOXHOME/at.turn" 2>/dev/null || echo 0) - last) / 1000000))
+[[ "$(cat "$TMP/rc.turn")" == 0 && $gap -ge 4000 ]] && ok "... also when the wait for memory has ended ($gap ms)" || bad "at the end of the wait: status $(cat "$TMP/rc.turn"), $gap ms after the last start"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 
 echo "== run.sh: limits of the output and the disk (backlog O-100)"

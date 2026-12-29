@@ -173,7 +173,7 @@ class Shared:
 
     def started_lately(self):
         """Also true when that run has ended already."""
-        return time.time() - os.stat(self.started).st_mtime < APART_SECONDS
+        return 0 <= time.time() - os.stat(self.started).st_mtime < APART_SECONDS
 
     def stopped_lately(self):
         return time.time() - os.stat(self.stopped).st_mtime < WINDOW_SECONDS
@@ -203,8 +203,7 @@ def wait_for_memory(shared, stopped):
             starts = shared.other_starts()
             need = least * (1 + starts)
             free = mem_available_mb()
-            late = time.monotonic() - began >= longest
-            apart = said is None or late or not shared.started_lately()
+            apart = said is None or not shared.started_lately()
             if least == 0 or (free >= need and apart):
                 os.utime(shared.start)
                 if least:
@@ -214,7 +213,7 @@ def wait_for_memory(shared, stopped):
                 return True
         now = time.monotonic()
         state = f"{free} MiB are free, {need} MiB needed ({starts} other runs have just started)"
-        if now - began >= longest:
+        if now - began >= longest and free < need:  # with enough memory it only waits for its turn
             say(
                 f"no free memory for {longest:.0f} s: {state}. The command did not start; try again"
                 " later (BUILDBOX_MEM_WAIT_SECONDS, BUILDBOX_MIN_FREE_MB)"
