@@ -419,7 +419,7 @@ WRAPPER
     # Also tightened when an older run.sh made it.
     mkdir -p "$RUNS"
     chmod 700 "$RUNS"
-    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status,left}; done || true
+    ls -t "$RUNS" | grep '\.out$' | tail -n "+$KEEP_RUNS" | while read -r old; do rm -f "$RUNS/${old%.out}".{out,err,status,status.new,left}; done || true
     # A session of its own that no connection holds: a signal reaches the whole process group, and
     # a dropped connection reaches nothing. The leader (supervise.py) is the parent of the command.
     printf '%s\n' "$SUPERVISE_PY" >"$SUPERVISE.new" && mv "$SUPERVISE.new" "$SUPERVISE"

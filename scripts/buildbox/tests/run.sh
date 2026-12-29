@@ -619,6 +619,15 @@ box "$K" "$TMP/tree" -- touch "$BOXHOME/mem-ran" >/dev/null 2>"$TMP/mem.err" || 
 is "$rc" 125 "the wait for memory has an end"
 has "$(cat "$TMP/mem.err")" "The command did not start; try again" "... with a clear message"
 [[ ! -e "$BOXHOME/mem-ran" ]] && ok "... and neither command ran" || bad "a command ran without memory"
+# A run of an older run.sh that has just started counts, too.
+sleep 60 & older=$!
+echo "$older" >"$BOXHOME/w/.${K}old.pid"
+memory 1536
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>"$TMP/mem.err" || rc=$?
+is "$rc" 125 "a run waits for the memory of an older run.sh's run that has just started"
+has "$(cat "$TMP/mem.err")" "2048 MiB needed (1 other runs" "... and says so"
+kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
+memory 512
 # Two runs wait; there is memory for one and a half. The second waits until the first shows its use.
 sed -i 's/^START_SECONDS = 60 /START_SECONDS = 4 /' "$TMP/box/supervise.py"
 grep -q '^START_SECONDS = 4 ' "$TMP/box/supervise.py" || bad "control: START_SECONDS is not shorter"
@@ -672,6 +681,7 @@ has "$(cat "$TMP/lim.err")" "MiB of disk are free" "... and run.sh says why"
 sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return int(open(os.path.expanduser("~/free")).read())#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#' "$TMP/box/supervise.py"
 [[ "$(diff "$HERE/supervise.py" "$TMP/box/supervise.py" | grep -c '^>')" == 2 ]] || bad "control: the free disk is not faked"
 echo $((100 * mb)) >"$BOXHOME/free"
+touch -d @0 "$BOXHOME/w/.buildbox/stopped"
 BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
 for n in 0 3 9; do
   (rc=0; box "${K}g$n" "$TMP/tree" -- bash -c "$put" put $((n * mb)) grown 8 >/dev/null 2>"$TMP/lim.err$n" || rc=$?; echo "$rc" >"$TMP/rc$n") &
@@ -686,6 +696,14 @@ for n in 0 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
+# The disk is full to the last byte when the command ends: the status still comes.
+sed 's#^    child = subprocess.Popen($#    def write(*_): raise OSError(28, "No space left on device")\n&#' "$HERE/supervise.py" >"$TMP/box/supervise.py"
+sed -i 's#^def main(run,#def nospace(*_):\n    raise OSError(28, "No space left on device")\n\n\n&#; s#^    def write(\*_).*#    globals()["write"] = nospace#' "$TMP/box/supervise.py"
+grep -q 'globals()\["write"\] = nospace' "$TMP/box/supervise.py" || bad "control: writes do not fail"
+BOXENV=(BUILDBOX_MAX_OUTPUT_MB=1 BUILDBOX_LIMIT_KILL_GRACE=1)
+limited yes
+is "$rc" 125 "a run that filled the disk still gets its status"
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 # A run of an older run.sh writes, and nobody knows how much: then the floor stops nothing.
 sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return 1#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#; s#guard.free() < guard.min_free#False#' "$TMP/box/supervise.py"
 sleep 60 & older=$!

@@ -59,9 +59,7 @@ class Shared:
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.growth = f"{self.dir}/growth.{os.getpid()}"
         self.stopped = f"{self.dir}/stopped"  # its time: when a run was stopped last
-        if not os.path.exists(self.stopped):
-            write(self.stopped, "")
-            os.utime(self.stopped, (0, 0))
+        os.close(os.open(self.stopped, os.O_CREAT, 0o600))
         self.start = f"{self.dir}/start.{os.getpid()}"  # its time: when the command started
         write(self.start, "")
         os.utime(self.start, (0, 0))
@@ -84,9 +82,25 @@ class Shared:
         fcntl.flock(f, fcntl.LOCK_EX)
         return f
 
+    def older_runs(self):
+        """The PID files of live runs of a run.sh that writes nothing here."""
+        for path in glob.glob(os.path.expanduser("~/w/.*.pid")):
+            try:
+                with open(path) as f:
+                    pid = f.read().strip()
+            except OSError:
+                continue
+            if pid.isdigit() and alive(pid) and not os.path.exists(f"{self.dir}/growth.{pid}"):
+                yield path
+
     def other_starts(self):
         """How many other live runs started their command in the last START_SECONDS."""
         count = 0
+        for path in self.older_runs():
+            try:
+                count += time.time() - os.stat(path).st_mtime < START_SECONDS
+            except OSError:
+                pass
         for path in glob.glob(f"{self.dir}/start.*"):
             pid = path.rsplit(".", 1)[1]
             if path == self.start or not pid.isdigit():
@@ -115,18 +129,6 @@ class Shared:
             except (OSError, ValueError):
                 pass
         return most
-
-    def older_run(self):
-        """A live run of a run.sh that does not take part here: nobody knows how it grows."""
-        for path in glob.glob(os.path.expanduser("~/w/.*.pid")):
-            try:
-                with open(path) as f:
-                    pid = f.read().strip()
-            except OSError:
-                continue
-            if pid.isdigit() and alive(pid) and not os.path.exists(f"{self.dir}/growth.{pid}"):
-                return os.path.basename(path)[1:].removesuffix(".pid")
-        return None
 
     def stopped_lately(self):
         return time.time() - os.stat(self.stopped).st_mtime < WINDOW_SECONDS
@@ -260,10 +262,11 @@ class Guard:
         with self.shared.lock():
             if self.shared.stopped_lately() or self.shared.others_growth() > grown:
                 return None
-            older = self.shared.older_run()
+            older = next(self.shared.older_runs(), None)  # nobody knows how much it writes
             if older:
                 if not self.said_older:
-                    say(f"the disk is almost full; nothing is stopped, because {older} runs with an older run.sh")
+                    name = os.path.basename(older)[1:].removesuffix(".pid")
+                    say(f"the disk is almost full; nothing is stopped, because {name} runs with an older run.sh")
                 self.said_older = True
                 return None
             os.utime(self.shared.stopped)  # when this fails, this run is not stopped
@@ -332,15 +335,25 @@ def main(run, pidfile, runfile, runs, sweep, *command):
     write(runfile, run)
     out = os.path.join(runs, run)
 
+    # The place for the status is taken now: a run that fills the disk must still get its status.
+    with open(out + ".status.new", "w") as f:
+        f.write(" " * 8)
+
+    def write_status(code):
+        with open(out + ".status.new", "r+") as f:
+            f.write(f"{code}\n")
+            f.truncate()
+        os.rename(out + ".status.new", out + ".status")
+
     def end(code):
         subprocess.run(["bash", sweep, "--run", run])
-        write(out + ".status", str(code))
+        write_status(code)
         os.unlink(pidfile)
         shared.forget()
 
+    guard = Guard(shared)  # before the wait: it reads the whole target, and the start must follow the wait
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
-    guard = Guard(shared)
     if guard.min_free and guard.free() < guard.min_free:
         say(
             f"only {guard.free() // MIB} MiB of disk are free, {guard.min_free // MIB:.0f} MiB needed"
@@ -395,8 +408,8 @@ def main(run, pidfile, runfile, runs, sweep, *command):
             "the command left processes running; the name and its containers stay"
             " taken until they end (--kill)"
         )
-        write(out + ".status", str(code))
-        write(out + ".left", "")  # `follow` does not wait for them
+        write_status(code)
+        os.close(os.open(out + ".left", os.O_CREAT, 0o600))  # `follow` does not wait for them
         while children_left():
             stop_when_too_much()
             time.sleep(0.2)
