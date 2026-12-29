@@ -797,6 +797,14 @@ fn operation_rule(op: &str) -> Option<Rule> {
             node("Needs manage on the app", App, Role::Manage)
         }
         "createAppApiKey" => node("users only; Needs manage", App, Role::Manage),
+        "listAppEventSubscriptions" | "listAppEventDeliveries" => node(
+            "Needs edit on the app that receives the events (never their content)",
+            App,
+            Role::Edit,
+        ),
+        "redeliverAppEvents" | "replayAppEvents" | "discardAppEvents" => {
+            node("users only; Needs manage", App, Role::Manage)
+        }
         "listRetiredAppAddresses" => tenant_role(
             "users only; members and up (card ADDR-1: former app addresses are a person's \
              choice; the list names deleted apps)",

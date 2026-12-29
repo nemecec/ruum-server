@@ -14,6 +14,7 @@ sides of an app:
 | `user-token.schema.json` | The claims of the `Ruum-User` token that the gateway adds to every request (design 9.4: the design calls the header `Platform-User`). The same token format identifies calls from other apps and partners. |
 | `delegated-token.schema.json` | The claims of the token that `exchangeAppUserToken` returns: the app acts for the signed-in user at `ruum.internal` for 5 minutes (design 9.4). |
 | `binding-token.schema.json` | The claims of the token that `issueBindingToken` returns: the app calls an external API of another app of its tenant through the app gateway, for 60 seconds (design 9.10). |
+| `event.schema.json` | The body of the request that delivers an event to an app, and the fields of Ruum's own events (design 9.10; not built yet). |
 | `../manifests/app.schema.json` | `app.yaml`, the manifest in the deployment archive. |
 
 ## The three origins
@@ -88,6 +89,25 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   job and refuses all others: `isOwnJob(user)` of the Node SDK, or the same rule in another
   language. `actor: app` alone is not enough: a call from another app has it too, with that app's
   `sub`.
+- **The path of a subscription is an ordinary path too.** (Ruum delivers no events yet.) Ruum sends
+  `POST <path>` (`events.subscribes` in `app.yaml`) with the body of `event.schema.json` and a `Ruum-User`
+  whose `actor` is `event`. Everybody who may use the app can call the same path with their own token. So
+  the app first checks that `actor` is `event` and that `event.id` and `event.topic` in the token are those of
+  the body, and refuses all others. An SDK that does not know this `actor` refuses the token.
+- **An event is information, not a call of an API.** Its token has no `api`, no `scopes` and no role, and
+  `sub` is the app that published it (or `platform:ruum`). `on_behalf_of` says who caused the event; it
+  gives no right to act for that person, and `exchangeAppUserToken` refuses the token.
+- **An event can come more than once, and in another order.** Delivery is at least once. The `id` is the same in
+  each try and each replay: keep the IDs that you handled, in the same transaction as the work, and
+  answer a repeat with `2xx`. Compare `at`, or `revision` for changes of one file or folder, when the
+  order matters. Answer within 30 s with `2xx`; every other answer, also a redirect, is a failure. Ruum
+  tries again up to 10 times in about 23 hours, and then keeps the event as a dead letter for 14 days, where a person
+  can send it again. `Retry-After` on `429` and `503` is respected, up to 1 hour.
+- **"A file was added" is three topics**: `node.created` (a new file), `node.copied` and `node.moved`. A
+  change of a folder is one event for the folder, not one for each file in it.
+- **A publisher sends an `Idempotency-Key`.** After a `503`, or when no answer came, it is unknown whether Ruum
+  has the event: send it again with the same key. After a restore of Ruum's database from a backup, the
+  events that were accepted after the backup are lost.
 - **App tokens never work against the REST API** (another `aud` and `typ`), and API tokens never
   work against the runtime API.
 

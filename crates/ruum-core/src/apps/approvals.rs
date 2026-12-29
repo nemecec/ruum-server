@@ -14,6 +14,11 @@
 //! has at most [`MAX_PENDING_PER_APP`] pending requests; past that the publish is `409
 //! conflict` (provisional W3B-D4).
 //!
+//! A publish that adds or changes topics or event subscriptions is refused for an agent (`409
+//! conflict`, hint `events_need_a_person`, [`refuse_unshown_events`]), when it asks and when it uses an
+//! approval: `changes` does not name them yet, so the person would approve what the page does not
+//! show (card EVT-A).
+//!
 //! # Time (provisional W3B-D1)
 //!
 //! A pending request expires [`super::deployments::APPROVAL_HOURS`] after it was made. An
@@ -310,12 +315,12 @@ pub struct Requested {
 /// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
 /// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
 /// it by the old rules (Kimi r23). The agent asks again.
-const BOUND_VERSION: &[u8] = b"ruum approval 3\n";
+const BOUND_VERSION: &[u8] = b"ruum approval 4\n";
 
 /// The number of [`BOUND_VERSION`], as a page names it with an approval (`review_rules`): the version
 /// that its code was written for, never a number that it read from the server. The web page has it as
 /// `REVIEW_RULES` in `web/src/pages/apps/changes.ts`; a test compares the three.
-pub const REVIEW_RULES: u32 = 3;
+pub const REVIEW_RULES: u32 = 4;
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
@@ -496,6 +501,49 @@ fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
         .filter(|n| was.get(*n) != now.get(*n))
         .map(|n| json!({ "api": n, "from": was.get(n), "to": now.get(n) }))
         .collect()
+}
+
+/// Refuses the publish of an agent that changes something about events that the request does not
+/// show (module docs): the topics of an `events` API with their scopes, and any difference in
+/// `events.subscribes`. That an `events` API goes away, and its other terms, are in
+/// `apis_changed`. The card that shows topics and subscriptions in `changes` removes this, with new
+/// [`CHANGE_KEYS`] and a new [`BOUND_VERSION`].
+fn refuse_unshown_events(new: &Value, live: Option<&Value>) -> Result<()> {
+    // By API name; the topics are `None` in a version from before card EVT-A.
+    fn topics(m: &Value) -> BTreeMap<&str, Option<&Value>> {
+        m.get("apis")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, a)| a.get("protocol").and_then(Value::as_str) == Some("events"))
+            .map(|(name, a)| (name.as_str(), a.get("topics")))
+            .collect()
+    }
+    fn subscribes(m: &Value) -> &[Value] {
+        m.pointer("/events/subscribes")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    let was = live.map(topics).unwrap_or_default();
+    let pointer = match topics(new)
+        .iter()
+        .find(|(name, t)| was.get(*name) != Some(*t))
+    {
+        Some((name, _)) => format!("/apis/{name}"),
+        None if subscribes(new) != live.map(subscribes).unwrap_or_default() => {
+            "/events/subscribes".to_owned()
+        }
+        None => return Ok(()),
+    };
+    Err(Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "an agent cannot publish new or changed topics and event subscriptions yet, because the \
+             approval does not show them; ask a person to publish this version",
+        )
+        .with_hint("events_need_a_person")
+        .with_details(json!({ "pointer": pointer })),
+    ))
 }
 
 /// The secret names that a manifest declares (the list form and the object form), sorted.
@@ -992,6 +1040,7 @@ impl AppService {
         };
         let live_source = live.as_ref().and_then(folder);
         let live_manifest = live.and_then(|d| d.manifest);
+        refuse_unshown_events(&manifest, live_manifest.as_ref())?;
         let roles = |m: Option<&Value>| -> Vec<String> {
             m.and_then(|m| m.get("roles"))
                 .and_then(Value::as_object)

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ruum.space/contracts/events/app.events_discarded.schema.json",
+  "title": "app.events_discarded",
+  "description": "A person deleted dead letters of a subscription (`discardAppEvents`). `node_id` of the entry is the app node that receives the events. Counts and IDs only, never content. This schema is the `data` of a journal entry with `type` `app.events_discarded`. Step 3, planned (decision 0004-21, docs/STEP3.md; card R-6d1).",
+  "type": "object",
+  "required": [
+    "subscription_id",
+    "count"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "subscription_id": {
+      "$ref": "common.schema.json#/$defs/uuid",
+      "description": "The subscription (`AppEventSubscription.id`)."
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000,
+      "description": "How many dead letters were deleted."
+    }
+  }
+}

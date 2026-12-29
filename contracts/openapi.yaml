@@ -5374,7 +5374,9 @@ paths:
         An approval is used once, within 15 minutes, only by the agent that asked, for exactly
         this deployment: its archive hash, its parsed manifest and the binding targets resolved
         at preview time. A publish that resolves anything differently fails (`409 conflict`,
-        hint `approval_stale`) and asks again. An approved publish also covers the database
+        hint `approval_stale`) and asks again. The approval does not show topics and event
+        subscriptions yet, so an agent's publish that adds or changes them is `409 conflict`, hint
+        `events_need_a_person`: a person publishes such a version. An approved publish also covers the database
         migration approvals of its migrations (the D-2 rules, including `write_live` for an
         agent): the person decides once.
 
@@ -6043,6 +6045,210 @@ paths:
           $ref: '#/components/responses/PermissionDenied'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /v1/apps/{node_id}/event-subscriptions:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+    get:
+      tags: [apps]
+      operationId: listAppEventSubscriptions
+      x-ruum-area: events
+      x-ruum-status: planned
+      summary: List the event subscriptions of an app
+      description: |
+        What the app subscribes to (`events.subscribes` of the live app.yaml, design 9.10), with the
+        state and the counts of each subscription. Never the content of an event. Needs `edit` on
+        the app that receives the events.
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of subscriptions, active ones first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppEventSubscriptionPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/apps/{node_id}/event-subscriptions/{subscription_id}/deliveries:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+      - $ref: '#/components/parameters/EventSubscriptionId'
+    get:
+      tags: [apps]
+      operationId: listAppEventDeliveries
+      x-ruum-area: events
+      x-ruum-status: planned
+      summary: List the event deliveries of a subscription
+      description: |
+        The deliveries that wait, run, ended or failed for good (dead letters), with times, tries and
+        the reason. Never the content of an event. Needs `edit` on the app that receives the events.
+      parameters:
+        - name: state
+          in: query
+          schema:
+            $ref: '#/components/schemas/AppEventDeliveryState'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of deliveries, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppEventDeliveryPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/apps/{node_id}/event-subscriptions/{subscription_id}/redeliver:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+      - $ref: '#/components/parameters/EventSubscriptionId'
+    post:
+      tags: [apps]
+      operationId: redeliverAppEvents
+      x-ruum-area: events
+      x-ruum-status: planned
+      x-ruum-user-only: true
+      summary: Send dead letters again
+      description: |
+        Puts dead letters of the subscription back to waiting, with the same event ID and new tries:
+        the ones in `delivery_ids`, or with `all` up to 1,000 (`more` says that there are others).
+        The app can do a real action again, such as an e-mail or an order, so only a person with
+        `manage` on the app that receives the events may call it. The rights of the app are checked again
+        before each delivery. `409 conflict` when the subscription has ended. Writes
+        `app.events_redelivered`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppEventSelection'
+      responses:
+        '200':
+          description: The dead letters wait again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppEventActionResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/apps/{node_id}/event-subscriptions/{subscription_id}/replay:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+      - $ref: '#/components/parameters/EventSubscriptionId'
+    post:
+      tags: [apps]
+      operationId: replayAppEvents
+      x-ruum-area: events
+      x-ruum-status: planned
+      x-ruum-user-only: true
+      summary: Send the events of a time range again
+      description: |
+        Sends the events that the subscription got between `from` and `to` again, with the same event
+        ID and `replay: true`, after the events that wait: at most the last 7 days, 10,000 events, and
+        never an event from before `active_since`. With `dry_run` it only counts. More than 10,000
+        events are `422`: choose a shorter range. Users only; needs `manage` on the app that receives
+        the events. `409 conflict` when the subscription has ended. Writes `app.events_replayed`
+        (not for a dry run).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplayAppEventsRequest'
+      responses:
+        '200':
+          description: The events wait, or with `dry_run` their count.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppEventActionResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/apps/{node_id}/event-subscriptions/{subscription_id}/discard:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+      - $ref: '#/components/parameters/EventSubscriptionId'
+    post:
+      tags: [apps]
+      operationId: discardAppEvents
+      x-ruum-area: events
+      x-ruum-status: planned
+      x-ruum-user-only: true
+      summary: Delete dead letters
+      description: |
+        Deletes dead letters of the subscription: the ones in `delivery_ids`, or with `all` up to
+        1,000 (`more` says that there are others). There is no way back. Users only; needs `manage` on the app
+        that receives the events. Writes `app.events_discarded`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppEventSelection'
+      responses:
+        '200':
+          description: The dead letters are gone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppEventActionResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/apps/{node_id}/logs:
     parameters:
@@ -7061,6 +7267,12 @@ components:
         $ref: '#/components/schemas/Uuid'
     ApiKeyId:
       name: api_key_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    EventSubscriptionId:
+      name: subscription_id
       in: path
       required: true
       schema:
@@ -9430,6 +9642,9 @@ components:
         - app.api_key_created
         - app.api_key_revoked
         - app.approval_decided
+        - app.events_redelivered
+        - app.events_replayed
+        - app.events_discarded
         - app.telemetry_fields_confirmed
         - issue.created
         - issue.status_changed
@@ -10847,6 +11062,25 @@ components:
         telemetry_bytes:
           type: integer
           format: int64
+        events:
+          type: object
+          description: |
+            Events between apps (design 9.10). A server that delivers no events yet leaves it out. The
+            sandboxes that events wake are in `instance_seconds` of the app that receives them.
+          required: [accepted, deliveries, stored_bytes]
+          properties:
+            accepted:
+              type: integer
+              format: int64
+              description: Events that apps published and that had a subscriber.
+            deliveries:
+              type: integer
+              format: int64
+              description: Tries to deliver an event, also the failed ones.
+            stored_bytes:
+              type: integer
+              format: int64
+              description: Events that are kept now, with a fixed size for each row.
     AppEnvironment:
       type: string
       description: '`live`: the published deployment. `preview`: a deployment that only people with `edit` reach, on database branches (design 9.1, decision 30).'
@@ -12027,6 +12261,175 @@ components:
             $ref: '#/components/schemas/AppApiKey'
         next_cursor:
           $ref: '#/components/schemas/NextCursor'
+    AppEventSubscription:
+      type: object
+      description: One entry of `events.subscribes` of an app (design 9.10). Step 3, planned.
+      required: [id, binding, topic, source, target_node_id, api, state, active_since, paused_until, ended_at, waiting, dead, oldest_waiting_at, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        binding:
+          type: string
+        topic:
+          type: string
+          description: The topic, or a pattern that ends in `.*`.
+        source:
+          type: string
+          description: '`app`: the topics of a bound app. `node`: Ruum''s own events of a bound file or folder.'
+          enum: [app, node]
+        target_node_id:
+          $ref: '#/components/schemas/Uuid'
+          description: The bound app, file or folder.
+        api:
+          type: [string, 'null']
+          description: The API of the bound app; `null` for `node`.
+        state:
+          type: string
+          description: |
+            `active`. `paused`: the last 5 failures, with no success between, were of 5 different events;
+            Ruum tries one event at a time, at most an hour apart, until one succeeds. `ended`: the live
+            version has no such entry or the binding ended; no new events come.
+          enum: [active, paused, ended]
+        active_since:
+          $ref: '#/components/schemas/Timestamp'
+          description: The subscription gets no event from before this time, also not with a replay.
+        paused_until:
+          description: The time of the next try while `paused`.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        ended_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        waiting:
+          type: integer
+          minimum: 0
+          description: Deliveries that wait or run.
+        dead:
+          type: integer
+          minimum: 0
+          description: Dead letters.
+        oldest_waiting_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    AppEventSubscriptionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppEventSubscription'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    AppEventDeliveryState:
+      type: string
+      description: |
+        `waiting`: for its first or its next try. `delivering`: a try runs. `delivered`: the app
+        answered `2xx`. `dead`: a dead letter; it is not tried again until a person sends it again.
+      enum: [waiting, delivering, delivered, dead]
+    AppEventDelivery:
+      type: object
+      description: One event for one subscription, without its content. Step 3, planned.
+      required: [id, event_id, topic, state, reason, attempts, last_status, replay, event_at, last_try_at, next_try_at, finished_at, removed_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        event_id:
+          $ref: '#/components/schemas/Uuid'
+          description: The `id` that the app gets. The same in each try and each replay.
+        topic:
+          type: string
+        state:
+          $ref: '#/components/schemas/AppEventDeliveryState'
+        reason:
+          type: [string, 'null']
+          description: |
+            Why the last try failed or the delivery is a dead letter, for example `app_error` (a status
+            other than `2xx`), `no_answer`, `timeout`, `expired` (it waited 7 days), `backlog_full` or
+            `subscription_ended`. An open set.
+        attempts:
+          type: integer
+          minimum: 0
+          description: The tries that counted. A wait for an app that cannot start does not count.
+        last_status:
+          type: [integer, 'null']
+          description: The HTTP status of the app's last answer.
+        replay:
+          type: boolean
+        event_at:
+          $ref: '#/components/schemas/Timestamp'
+        last_try_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        next_try_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        finished_at:
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        removed_at:
+          description: When Ruum deletes the delivery, for one that is `delivered` or `dead`.
+          oneOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+    AppEventDeliveryPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppEventDelivery'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    AppEventSelection:
+      type: object
+      description: Dead letters of one subscription. Send exactly one of `delivery_ids` and `all`.
+      properties:
+        delivery_ids:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Uuid'
+        all:
+          type: boolean
+          enum: [true]
+      oneOf:
+        - required: [delivery_ids]
+        - required: [all]
+    ReplayAppEventsRequest:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          $ref: '#/components/schemas/Timestamp'
+        to:
+          $ref: '#/components/schemas/Timestamp'
+        dry_run:
+          type: boolean
+          default: false
+          description: Only count the events.
+    AppEventActionResult:
+      type: object
+      required: [count, more]
+      properties:
+        count:
+          type: integer
+          minimum: 0
+          description: The events that the call changed, or with `dry_run` would send again.
+        more:
+          type: boolean
+          description: Other dead letters are left (only with `all`).
     CreateAppApiKeyRequest:
       type: object
       required: [name, api, scopes]

@@ -1208,6 +1208,84 @@
       "if": {
         "properties": {
           "type": {
+            "const": "app.events_redelivered"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "app.events_redelivered.schema.json"
+              },
+              {
+                "$ref": "#/$defs/generic_data"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "app.events_replayed"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "app.events_replayed.schema.json"
+              },
+              {
+                "$ref": "#/$defs/generic_data"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "app.events_discarded"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "app.events_discarded.schema.json"
+              },
+              {
+                "$ref": "#/$defs/generic_data"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "app.telemetry_fields_confirmed"
           }
         },
@@ -1455,6 +1533,9 @@
         "app.api_key_created",
         "app.api_key_revoked",
         "app.approval_decided",
+        "app.events_redelivered",
+        "app.events_replayed",
+        "app.events_discarded",
         "app.telemetry_fields_confirmed",
         "issue.created",
         "issue.status_changed",
@@ -1478,7 +1559,10 @@
     "planned_types": {
       "description": "Event types that are specified but not known to the server yet (decision 0004-21). Not used for validation; the envelope test of ruum-core keeps `EventType` equal to `$defs/known_types` minus this list. A type leaves this list with its first reader rule or its first writer, whichever comes first (design 12.7).",
       "enum": [
-        "typed_node.status_changed"
+        "typed_node.status_changed",
+        "app.events_redelivered",
+        "app.events_replayed",
+        "app.events_discarded"
       ]
     }
   }
