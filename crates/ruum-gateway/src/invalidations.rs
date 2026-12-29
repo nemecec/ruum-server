@@ -135,6 +135,13 @@ impl Changes {
             }
     }
 
+    /// Anything about who may use which app of a tenant.
+    pub(crate) fn has_rights_in(&self, tenant: TenantId) -> bool {
+        self.tenants.contains(&tenant)
+            || self.access.contains(&tenant)
+            || self.apps.iter().chain(&self.roles).any(|a| a.0 == tenant)
+    }
+
     pub(crate) fn has_key(&self, tenant: TenantId, key: Uuid) -> bool {
         self.tenants.contains(&tenant) || self.keys.contains(&(tenant, key))
     }

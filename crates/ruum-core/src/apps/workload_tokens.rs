@@ -422,6 +422,19 @@ impl WorkloadTokenIssuer {
         crate::apps::runtime_tokens::verify_binding_token(token, &keys, &self.issuer)
     }
 
+    /// [`Self::verify_binding_token`] for a call that is still open: the token may have ended
+    /// since the call began (card LR-3).
+    pub fn verify_binding_token_of_open_call(
+        &self,
+        token: &str,
+    ) -> std::result::Result<
+        crate::apps::runtime_tokens::BindingToken,
+        crate::apps::runtime_tokens::TokenError,
+    > {
+        let keys = self.keys_for(token)?;
+        crate::apps::runtime_tokens::verify_binding_token_of_open_call(token, &keys, &self.issuer)
+    }
+
     /// Signs the ticket of one internal gateway call (`typ: app_call_ticket`, card G-3c).
     pub fn sign_call_ticket(
         &self,

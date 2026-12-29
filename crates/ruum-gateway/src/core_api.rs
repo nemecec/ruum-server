@@ -333,6 +333,8 @@ pub struct CoreCache {
     sessions: TtlMap<([u8; 32], AppBinding), Option<SessionInfo>>,
     agents: TtlMap<([u8; 32], AppBinding), AgentAnswer>,
     partner_keys: PartnerAnswers,
+    /// The rechecks of calls of apps that passed (card LR-3), by the token and the called app.
+    app_rechecks: TtlMap<([u8; 32], TenantId, NodeId), AppBindingAnswer>,
 }
 
 type PartnerKey = (TenantId, NodeId, uuid::Uuid);
@@ -357,6 +359,7 @@ impl CoreCache {
             sessions: TtlMap::new(max),
             agents: TtlMap::new(max),
             partner_keys: PartnerAnswers::new(max),
+            app_rechecks: TtlMap::new(max),
         }
     }
 
@@ -462,6 +465,10 @@ impl CoreCache {
         let c = changes.clone();
         self.partner_keys
             .drop_where(move |(t, a, key), _| c.has_app(*t, *a) || c.has_key(*t, *key));
+        // Two apps and perhaps a person: any of them can have changed.
+        let c = changes.clone();
+        self.app_rechecks
+            .drop_where(move |(_, t, _), _| c.has_rights_in(*t));
     }
 
     /// Forgets the answers about an app: its deployments, sessions and agents. They carry the
@@ -475,6 +482,8 @@ impl CoreCache {
             .drop_where(move |(_, b), _| (b.tenant_id, b.app_id) == (tenant, app));
         self.agents
             .drop_where(move |(_, b), _| (b.tenant_id, b.app_id) == (tenant, app));
+        self.app_rechecks
+            .drop_where(move |(_, t, _), _| *t == tenant);
     }
 
     /// Forgets every cached core answer (on feed resync).
@@ -485,6 +494,7 @@ impl CoreCache {
         self.sessions.inner.clear();
         self.agents.inner.clear();
         self.partner_keys.inner.clear();
+        self.app_rechecks.inner.clear();
     }
 
     pub fn invalidate_domain_miss(&self, host: &str) {
@@ -552,8 +562,26 @@ impl CoreCache {
 
     /// Verifies a short-lived `app_binding` token directly with the core (uncached so
     /// revocations take effect immediately and every call is logged in telemetry; card B-3b).
+    ///
+    /// Only a recheck of what is open keeps its "yes" for [`CHECK_TTL`], as the other kinds of
+    /// visitors do: each costs the core several reads. A new call never gets that answer: it also
+    /// passes a token that has ended (card LR-3).
     pub async fn app_binding(&self, q: &AppBindingQuery) -> CoreResult<AppBindingAnswer> {
-        self.inner.app_binding(q).await
+        if !q.recheck {
+            return self.inner.app_binding(q).await;
+        }
+        let k = (credential_key(&q.token), q.tenant_id, q.app_id);
+        if let Some(v) = self.app_rechecks.get(&k) {
+            return Ok(v);
+        }
+        let asked = Instant::now();
+        let epoch = self.app_rechecks.epoch();
+        let v = self.inner.app_binding(q).await?;
+        if matches!(v, AppBindingAnswer::Allowed(_)) {
+            self.app_rechecks
+                .put_checked(k, v.clone(), asked, epoch, CHECK_TTL);
+        }
+        Ok(v)
     }
 
     pub async fn redeem(&self, r: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
@@ -580,12 +608,14 @@ mod tests {
     use super::*;
     use ruum_core::NodeId;
     use ruum_core::identity::app_sign_in::AppEnv;
+    use ruum_core::identity::app_sign_in::wire::AppBindingInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Counting {
         sessions: AtomicUsize,
         allowed: std::sync::atomic::AtomicBool,
+        app_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -616,6 +646,21 @@ mod tests {
                 session_id: None,
             }))
         }
+        async fn app_binding(&self, _: &AppBindingQuery) -> CoreResult<AppBindingAnswer> {
+            self.app_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.allowed.load(Ordering::SeqCst) {
+                return Ok(AppBindingAnswer::Forbidden);
+            }
+            Ok(AppBindingAnswer::Allowed(AppBindingInfo {
+                caller_principal: uuid::Uuid::nil(),
+                caller_app_id: NodeId(uuid::Uuid::nil()),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                on_behalf_of: None,
+                chain: Vec::new(),
+                expires_at: 0,
+            }))
+        }
         async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
             Ok(())
         }
@@ -625,6 +670,70 @@ mod tests {
         async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
             Ok(None)
         }
+    }
+
+    /// Card LR-3: the rechecks of an open call of an app share an answer for a moment. A new call
+    /// always asks, and a change in the workspace empties it.
+    #[tokio::test]
+    async fn only_rechecks_of_app_calls_are_cached() {
+        use crate::invalidations::Changes;
+        use ruum_core::gateway_invalidations::NewInvalidation;
+        let core = std::sync::Arc::new(Counting::default());
+        core.allowed.store(true, Ordering::SeqCst);
+        let c = CoreCache::new(core.clone());
+        let q = |recheck| AppBindingQuery {
+            tenant_id: TenantId(uuid::Uuid::from_u128(1)),
+            app_id: NodeId(uuid::Uuid::from_u128(2)),
+            token: "t".into(),
+            recheck,
+        };
+        let asked = async |q: AppBindingQuery| {
+            let before = core.app_calls.load(Ordering::SeqCst);
+            c.app_binding(&q).await.unwrap();
+            core.app_calls.load(Ordering::SeqCst) - before
+        };
+        assert_eq!(asked(q(false)).await, 1);
+        assert_eq!(asked(q(true)).await, 1, "a new call fed the rechecks");
+        assert_eq!(asked(q(true)).await, 0);
+        assert_eq!(asked(q(false)).await, 1, "a new call got a recheck's yes");
+        for other in [
+            AppBindingQuery {
+                token: "u".into(),
+                ..q(true)
+            },
+            AppBindingQuery {
+                app_id: NodeId::new(),
+                ..q(true)
+            },
+            AppBindingQuery {
+                tenant_id: TenantId::new(),
+                ..q(true)
+            },
+        ] {
+            assert_eq!(asked(other).await, 1);
+        }
+        // The calling app or a person of the same workspace; another workspace changes nothing.
+        let change = |i: NewInvalidation| Arc::new(Changes::of(&[i.item(None)]));
+        let tenant = q(true).tenant_id;
+        c.drop_changed(&change(NewInvalidation::app_changed(
+            TenantId::new(),
+            NodeId::new(),
+        )));
+        assert_eq!(asked(q(true)).await, 0);
+        for i in [
+            NewInvalidation::app_changed(tenant, NodeId::new()),
+            NewInvalidation::app_roles_changed(tenant, NodeId::new()),
+        ] {
+            c.drop_changed(&change(i));
+            assert_eq!(asked(q(true)).await, 1);
+        }
+        c.invalidate_all();
+        assert_eq!(asked(q(true)).await, 1);
+        // A "no" is not kept.
+        core.allowed.store(false, Ordering::SeqCst);
+        c.invalidate_all();
+        assert_eq!(asked(q(true)).await, 1);
+        assert_eq!(asked(q(true)).await, 1);
     }
 
     #[tokio::test]

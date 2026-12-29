@@ -154,6 +154,10 @@ async fn streaming_app(label: &'static str) -> String {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Response::new(Body::from("late news"))
             }
+            "/later" => {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Response::new(Body::from("late news"))
+            }
             _ => Response::new(Body::from(label)),
         }
     });
@@ -517,6 +521,182 @@ async fn a_late_answer_is_checked_before_it_goes_out() {
     let (r, ()) = tokio::join!(get(), lose);
     assert_eq!(r.status, 403, "{}", r.text());
     assert!(!r.text().contains("late news"));
+}
+
+/// The time that the gateway itself holds a request counts too: the app sleeps, or runs and does not
+/// listen yet (then the request is sent twice). It answers at once when it is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_that_ends_while_the_app_wakes_gets_nothing_of_it() {
+    for listens_late in [false, true] {
+        let (w, a, user, host, cookie) = soon().await;
+        let url = streaming_app("live").await;
+        let d = w.seed_node_deployment(&a, Env::Live, &url).await.unwrap();
+        w.set_live(&a, &d).await.unwrap();
+        w.gw.drop_all();
+        let get = || send(&w, Req::get(&host, "/").header("Cookie", &cookie));
+        let sleep = async || {
+            assert_eq!(get().await.status, 200);
+            w.stop_instance(&d).await.unwrap();
+            let slow = Duration::from_secs(2);
+            if listens_late {
+                w.instances.set_listen_delay(slow);
+            } else {
+                w.driver.set_delay(slow);
+            }
+        };
+        sleep().await;
+        // With the right: the slow start is over, and the answer comes.
+        let from = Instant::now();
+        let r = get().await;
+        assert_eq!((r.status, r.text().as_str()), (200, "live"));
+        assert!(from.elapsed() >= Duration::from_secs(1), "no slow start");
+        sleep().await;
+        let lose = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            w.revoke(&user, &a, &Relation::Role("member".into()))
+                .await
+                .unwrap();
+            w.gw.drop_all();
+        };
+        let from = Instant::now();
+        let (r, ()) = tokio::join!(get(), lose);
+        assert!(from.elapsed() >= Duration::from_secs(1), "no slow start");
+        assert_eq!(r.status, 403, "listens late: {listens_late}: {}", r.text());
+    }
+}
+
+/// An app that takes long to accept a WebSocket: a right that is gone by then gets no `101` and no
+/// frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_websocket_is_checked_before_it_opens() {
+    let (w, a, user, host, cookie) = soon().await;
+    let url = raw_close_server(Arc::new(tokio::sync::Notify::new())).await;
+    let d = w.seed_node_deployment(&a, Env::Live, &url).await.unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    w.gw.drop_all();
+    let ask = || upgrade(&host, "/late-hello").header("Cookie", &cookie);
+    let mut c = open_ws(w.gateway, ask()).await;
+    let frame = c.recv(Duration::from_secs(2)).await.unwrap().unwrap();
+    assert_eq!(frame.text(), "hello");
+    // Read raw: the gateway keeps the connection of a refusal open.
+    let answer = async {
+        let mut s = TcpStream::connect(w.gateway).await.unwrap();
+        let mut head = format!("GET /late-hello HTTP/1.1\r\nHost: {host}\r\n");
+        for (name, value) in ask().headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        s.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(4), s.read_to_end(&mut got)).await;
+        String::from_utf8_lossy(&got).into_owned()
+    };
+    let lose = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.revoke(&user, &a, &Relation::Role("member".into()))
+            .await
+            .unwrap();
+        w.gw.drop_all();
+    };
+    let (answer, ()) = tokio::join!(answer, lose);
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    assert!(!answer.contains("hello"), "{answer}");
+}
+
+/// The `app_binding` token says who may begin a call. Its end, and a release of the calling app, end
+/// no call that is open; a binding that is revoked does. A new call needs a good token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_of_an_app_outlives_its_token_but_not_its_binding() {
+    use base64::Engine as _;
+    use ruum_core::apps::runtime_tokens::{BINDING_TOKEN_SECONDS, BindingTokenClaims, Workload};
+    use ruum_core::apps::store::RevokeReason;
+
+    let (w, shop, _, host, _) = soon().await;
+    let caller = w
+        .seed_app(&shop.tenant, "caller", Access::Platform)
+        .await
+        .unwrap();
+    let release = async || {
+        let url = streaming_app("caller").await;
+        let d = w
+            .seed_node_deployment(&caller, Env::Live, &url)
+            .await
+            .unwrap();
+        w.set_live(&caller, &d).await.unwrap();
+    };
+    release().await;
+    let whole = w
+        .app_binding_token(&caller, &shop, "orders", &["orders.read"])
+        .await
+        .unwrap();
+    let part = whole.0.split('.').nth(1).unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .unwrap(),
+    )
+    .unwrap();
+    let id = |k: &str| claims[k].as_str().unwrap().parse::<Uuid>().unwrap();
+    let tenant = TenantId(id("tid"));
+    // The same token with 2 s left.
+    let mut short = BindingTokenClaims::new(
+        ISSUER,
+        &Workload {
+            tenant,
+            app: NodeId(id("app")),
+            principal: id("sub"),
+            deployment: id("dep"),
+            environment: AppEnv::Live,
+        },
+        NodeId(shop.id.parse().unwrap()),
+        id("bid"),
+        "orders".into(),
+        vec!["orders.read".into()],
+        None,
+        None,
+        Vec::new(),
+    );
+    short.exp = ruum_core::now().unix_timestamp() + 2;
+    short.iat = short.exp - BINDING_TOKEN_SECONDS;
+    short.nbf = short.iat;
+    let token = w.workload_tokens.sign_binding_token(&short).unwrap();
+    let bearer = format!("Bearer {}", token.expose());
+    let call = |path: &str| Req::get(&host, path).header("Authorization", &bearer);
+
+    let mut stream = TcpStream::connect(w.gateway).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /stream HTTP/1.1\r\nHost: {host}\r\nAuthorization: {bearer}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // The app works for longer than the token lives.
+    let r = send(&w, call("/later")).await;
+    assert!(ruum_core::now().unix_timestamp() >= short.exp);
+    assert_eq!((r.status, r.text().as_str()), (200, "late news"));
+    assert_eq!(send(&w, call("/")).await.status, 401, "a new call");
+    // Over the 3 s that a recheck may be kept.
+    assert_stream_keeps_going(&mut stream, Duration::from_secs(4), "an ended token").await;
+    release().await;
+    assert_stream_keeps_going(&mut stream, Duration::from_secs(5), "a release").await;
+    assert_eq!(send(&w, call("/")).await.status, 401, "a new call");
+
+    w.state
+        .services
+        .apps
+        .store()
+        .revoke_bindings(
+            &w.owner_ctx(tenant).unwrap(),
+            &*w.state.services.authz,
+            &[id("bid")],
+            RevokeReason::Dropped,
+        )
+        .await
+        .unwrap();
+    let bound = Duration::from_secs(5) + gateway::POLL_ALLOWANCE;
+    let ended = stream_closed_within(&mut stream, Instant::now(), bound).await;
+    let (_, tail) = ended.expect("the stream outlived its binding");
+    assert!(!tail.ends_with(b"0\r\n\r\n"));
 }
 
 /// What the gateway meets on its way to the core.
@@ -956,6 +1136,7 @@ async fn a_download_goes_on_over_a_publish_until_the_old_instance_stops() {
 /// - `/close-4000-split`: sends close frame `4000` split across two writes and closes TCP.
 /// - `/close-empty`: sends an empty close frame (`0x88, 0x00`) and closes TCP.
 /// - `/close-linger`: sends close frame `1000` and keeps TCP open until `release` notifies.
+/// - `/late-hello`: answers `101` after 1 s, and a text frame `hello` right behind it.
 /// - `/partial-frame`: sends an incomplete text frame (`0x81, 0x0a, "ab"`) and closes TCP.
 async fn raw_close_server(release: Arc<tokio::sync::Notify>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -986,6 +1167,9 @@ async fn raw_close_server(release: Arc<tokio::sync::Notify>) -> String {
                     .map(|(_, v)| v.trim().to_string())
                     .unwrap_or_default();
                 let accept = websocket_accept(&key);
+                if path == "/late-hello" {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 let resp = format!(
                     "HTTP/1.1 101 Switching Protocols\r\n\
                      Upgrade: websocket\r\n\
@@ -1014,6 +1198,10 @@ async fn raw_close_server(release: Arc<tokio::sync::Notify>) -> String {
                     "/close-linger" => {
                         let _ = s.write_all(&[0x88, 0x02, 0x03, 0xE8]).await;
                         let _ = s.flush().await;
+                        release.notified().await;
+                    }
+                    "/late-hello" => {
+                        let _ = s.write_all(b"\x81\x05hello").await;
                         release.notified().await;
                     }
                     "/partial-frame" => {

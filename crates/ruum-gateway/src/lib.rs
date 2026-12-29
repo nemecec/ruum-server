@@ -846,6 +846,7 @@ async fn handle_request(gw: Arc<Gateway>, req: Request) -> Response {
     let from = proxy::Sender {
         visitor: &visitor,
         strip_authorization,
+        allowed_at: arrived,
         key: proxy::visitor_key(
             &site,
             &visitor,

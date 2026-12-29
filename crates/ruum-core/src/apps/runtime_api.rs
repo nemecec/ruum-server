@@ -877,6 +877,16 @@ impl RuntimeApiService {
 
     /// The app row and the deployment of a principal that still serves (see the module docs).
     pub async fn serving(&self, c: &Caller) -> Result<Option<(AppRow, DeploymentRow)>> {
+        self.serving_as(c, false).await
+    }
+
+    /// [`Self::serving`]; with `any_release` a live caller serves with its live deployment of now,
+    /// whichever one its token names.
+    async fn serving_as(
+        &self,
+        c: &Caller,
+        any_release: bool,
+    ) -> Result<Option<(AppRow, DeploymentRow)>> {
         let store = self.apps().store();
         let Some(app) = store.get_app(c.tenant_id, c.app_id).await? else {
             return Ok(None);
@@ -884,7 +894,7 @@ impl RuntimeApiService {
         let dep_id = match c.environment {
             // A live token serves only while its deployment is the live one.
             AppEnv::Live if c.principal == c.app_id.0 => match app.live_deployment_id {
-                Some(d) if d == c.deployment_id => d,
+                Some(d) if any_release || d == c.deployment_id => d,
                 _ => return Ok(None),
             },
             AppEnv::Live => return Ok(None),
@@ -2227,8 +2237,10 @@ impl RuntimeApiService {
     /// tenant, target app, caller serving state, live binding revocation, target live API and
     /// scopes (including SpiceDB `app_api_scope#call`), and delegation — and logs the call as the
     /// calling app in the called app's telemetry.
-    /// A `recheck` (an open WebSocket) neither counts against the caller's rate nor writes a
-    /// telemetry row.
+    /// A `recheck` (an open WebSocket or long answer) neither counts against the caller's rate nor
+    /// writes a telemetry row. It asks whether the right is still there, so a call that began in
+    /// time goes on when only its token ended (it cannot be renewed) or the calling app has a new
+    /// release that keeps the binding (card LR-3).
     pub async fn verify_gateway_binding_token(
         &self,
         tenant: TenantId,
@@ -2243,7 +2255,12 @@ impl RuntimeApiService {
         let Some(issuer) = &self.s.workload_tokens else {
             return Ok(AppBindingAnswer::Unauthorized);
         };
-        let Ok(bt) = issuer.verify_binding_token(token) else {
+        let verified = if recheck {
+            issuer.verify_binding_token_of_open_call(token)
+        } else {
+            issuer.verify_binding_token(token)
+        };
+        let Ok(bt) = verified else {
             return Ok(AppBindingAnswer::Unauthorized);
         };
         // Tenant and target app isolation: cross-tenant or wrong-app tokens are refused 401.
@@ -2257,7 +2274,12 @@ impl RuntimeApiService {
         }
         self.fresh(tenant).await?;
         let caller = caller_of(&bt.caller);
-        if self.serving(&caller).await?.is_none() {
+        let mut serving = self.serving_as(&caller, recheck).await?;
+        if recheck && serving.is_none() {
+            // The app and its deployment are two reads: a release between them is no end.
+            serving = self.serving_as(&caller, true).await?;
+        }
+        if serving.is_none() {
             return Ok(AppBindingAnswer::Unauthorized);
         }
         // Check that the binding row is still active (revocation check).

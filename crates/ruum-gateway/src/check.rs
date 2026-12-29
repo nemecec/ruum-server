@@ -214,9 +214,14 @@ pub async fn check(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
     check_inner(gw, site, headers, true).await
 }
 
-/// Rechecks credentials for an already-open WebSocket without counting against partner or app
-/// binding rate limits (an app binding recheck writes no telemetry row either). It runs in the task
-/// of the WebSocket, which has no source ([`crate::lookup_limits`]).
+/// Rechecks credentials for an already-open WebSocket or long answer without counting against
+/// partner or app binding rate limits (an app binding recheck writes no telemetry row either). It
+/// runs in a task of its own ([`crate::recheck`]), which has no source ([`crate::lookup_limits`]).
+///
+/// A call of another app goes on when only its token ended ([`check_app_binding`]). The other
+/// credentials end what is open when their time is over: a sign-in and a partner key were given for
+/// that long, and an agent's token (15 minutes, previews only) is what limits an agent whose
+/// sign-in or key was withdrawn, because the core does not ask for that at each check.
 pub(crate) async fn recheck(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
     check_inner(gw, site, headers, false).await
 }
@@ -330,8 +335,10 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
     }
 }
 
-/// `count_rate` is false for a WebSocket recheck: the core then neither counts the check against
-/// the caller's rate nor writes a telemetry row (review of B-3b, required change 2).
+/// `count_rate` is false for a recheck: the core then neither counts the check against the caller's
+/// rate nor writes a telemetry row (review of B-3b, required change 2). The token lives 60 s and
+/// cannot be renewed, so it says who may begin a call: a recheck passes when it has ended, as long
+/// as the binding and the rights are there (card LR-3).
 async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: bool) -> Outcome {
     // App binding tokens work on live apps-domain hosts only (never previews or custom domains),
     // and only when the called deployment runs code (sandbox or fixed test upstream).
@@ -365,7 +372,7 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
     lookup.answered(answer.as_ref().ok().map(valid));
     match answer {
         Ok(AppBindingAnswer::Allowed(info)) => {
-            if info.expires_at <= ruum_core::now().unix_timestamp() {
+            if count_rate && info.expires_at <= ruum_core::now().unix_timestamp() {
                 return Outcome::Unauthorized;
             }
             Outcome::Pass {
