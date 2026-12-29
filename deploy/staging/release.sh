@@ -403,6 +403,9 @@ rerunnable() {
     elif [[ -z "$tests" && -z "$rows" ]] && sigstore_only "$lines"; then
       say "failed job \"$job\": the Sigstore transparency log answered 500 to the provenance attestation, an outside outage (rerun allowed)"
       sigstore=$((sigstore + 1))
+    elif grep -Eq 'Total: [1-9][0-9]* \((UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL): ' <<<"$lines"; then
+      say "failed job \"$job\": the scan of the image found something"
+      reason=1
     elif [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
       say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
     elif flaky="$(only_flaky "$tests" "$rows" "$lines")"; then

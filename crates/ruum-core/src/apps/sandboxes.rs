@@ -4682,13 +4682,15 @@ mod tests {
         ));
 
         // Another replica replaced the instance that this one knows: the report goes to the new
-        // one, and the map follows the slot. Start `third` with no idle timeout so the slot-clear
-        // and superseded checks below never race an idle timer under load (backlog T-551).
+        // one, and the map follows the slot. The replica that replaces it knows the old instance, too;
+        // it has no idle timeout, so the checks below do not race a timer (backlog T-551).
         let second = d1.instance_of(&qo).unwrap();
+        let d1_stay = r.replica(0, None).with_limit(limit);
         assert!(d2.active(&qo).await.unwrap());
+        assert!(d1_stay.active(&qo).await.unwrap());
+        assert_eq!(d1_stay.instance_of(&qo), Some(second));
         r.driver.stop(r.tenant, second).await.unwrap();
         assert!(!d2.active(&qo).await.unwrap());
-        let d1_stay = r.replica(0, None).with_limit(limit);
         assert!(matches!(
             d1_stay.upstream(&qo).await.unwrap(),
             UpstreamAnswer::Ready { .. }

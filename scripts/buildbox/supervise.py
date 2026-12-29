@@ -59,13 +59,28 @@ def alive(pid):
 
 
 class Shared:
-    """What the runs of all names tell one another, in a folder of its own. An older run.sh does
-    not write here: its runs are not counted, and nothing here can stop them."""
+    """What the runs of all names tell one another, in a folder of its own. What a run needs to
+    write while the disk is full is there from the start: nothing then needs new space."""
 
     def __init__(self):
         self.dir = os.path.expanduser("~/w/.buildbox")
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.growth = f"{self.dir}/growth.{os.getpid()}"
+        self.stopped = f"{self.dir}/stopped"  # its time: when a run was stopped last
+        if not os.path.exists(self.stopped):
+            write(self.stopped, "")
+            os.utime(self.stopped, (0, 0))
+        write(self.growth, f"{0:020d}")
+        self.growth_fd = os.open(self.growth, os.O_WRONLY)
+
+    def tell_growth(self, grown):
+        os.pwrite(self.growth_fd, f"{max(grown, 0):020d}".encode(), 0)
+
+    def forget(self):
+        try:
+            os.unlink(self.growth)
+        except OSError:
+            pass
 
     def lock(self):
         """Held until the file that it returns is closed."""
@@ -103,11 +118,20 @@ class Shared:
                 pass
         return most
 
+    def older_run(self):
+        """A live run of a run.sh that does not take part here: nobody knows how it grows."""
+        for path in glob.glob(os.path.expanduser("~/w/.*.pid")):
+            try:
+                with open(path) as f:
+                    pid = f.read().strip()
+            except OSError:
+                continue
+            if pid.isdigit() and alive(pid) and not os.path.exists(f"{self.dir}/growth.{pid}"):
+                return os.path.basename(path)[1:].removesuffix(".pid")
+        return None
+
     def stopped_lately(self):
-        try:
-            return 0 <= time.time() - os.stat(f"{self.dir}/stopped").st_mtime < WINDOW_SECONDS
-        except OSError:
-            return False
+        return time.time() - os.stat(self.stopped).st_mtime < WINDOW_SECONDS
 
 
 def mem_available_mb():
@@ -186,6 +210,7 @@ class Guard:
         self.max_disk = setting("BUILDBOX_MAX_DISK_MB", 20480) * MIB
         self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
         self.poll = setting("BUILDBOX_DISK_POLL", 10)
+        self.said_older = False
         self.first = self.measure()
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
@@ -230,14 +255,20 @@ class Guard:
         while len(self.seen) > 2 and self.seen[1][0] <= now - WINDOW_SECONDS:
             self.seen.popleft()
         grown = total - self.seen[0][1]
-        try_write(self.shared.growth, str(grown))
+        self.shared.tell_growth(grown)
         free = self.free()
         if free >= self.min_free or grown < GROWS_BYTES:
             return None
         with self.shared.lock():
             if self.shared.stopped_lately() or self.shared.others_growth() > grown:
                 return None
-            try_write(f"{self.shared.dir}/stopped", str(os.getpid()))
+            older = self.shared.older_run()
+            if older:
+                if not self.said_older:
+                    say(f"the disk is almost full; nothing is stopped, because {older} runs with an older run.sh")
+                self.said_older = True
+                return None
+            os.utime(self.shared.stopped)  # when this fails, this run is not stopped
         return (
             f"only {free // MIB} MiB of disk are free (BUILDBOX_MIN_FREE_DISK_MB={self.min_free // MIB:.0f}),"
             f" and this run grows most: {grown // MIB} MiB in the last minute"
@@ -297,6 +328,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, lambda signum, _: stopped.append(signum))
 
+    shared = Shared()  # before the PID file: a run without a note here is one of an older run.sh
     # The run file last: run.sh takes it as "the command starts", and may send a signal then.
     write(pidfile, str(os.getpid()))
     write(runfile, run)
@@ -306,8 +338,8 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         subprocess.run(["bash", sweep, "--run", run])
         write(out + ".status", str(code))
         os.unlink(pidfile)
+        shared.forget()
 
-    shared = Shared()
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
     guard = Guard(shared)
@@ -318,12 +350,23 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         )
         return end(GUARD_STATUS)
 
+    # A signal comes either before this, and nothing starts, or when the command is there.
+    signals = {signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    if stopped or signal.sigpending() & signals:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+        return end(128 + stopped[0])
     # Through bash, so that a command that is not found gives 127 and its usual message.
     child = subprocess.Popen(
-        ["bash", "-c", '"$@"', "buildbox-run", *command], env={**os.environ, "BUILDBOX_RUN": run}
+        ["bash", "-c", '"$@"', "buildbox-run", *command],
+        env={**os.environ, "BUILDBOX_RUN": run},
+        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, signals),
     )
-    if stopped:  # the signal can have come before the child was there
-        child.terminate()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+    code = None
+    if stopped:  # it came while the command started, which may not have got it
+        stop_all(setting("BUILDBOX_LIMIT_KILL_GRACE", 5))
+        code = 128 + stopped[0]
 
     def stop_when_too_much():
         try:
@@ -336,7 +379,6 @@ def main(run, pidfile, runfile, runs, sweep, *command):
             stop_all(setting("BUILDBOX_LIMIT_KILL_GRACE", 5))
         return reason
 
-    code = None
     while code is None:
         pid, status = os.waitpid(-1, os.WNOHANG)
         if pid == child.pid:
@@ -360,13 +402,10 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         while children_left():
             stop_when_too_much()
             time.sleep(0.2)
-    try:
-        os.unlink(shared.growth)
-    except OSError:
-        pass
     if left:
         subprocess.run(["bash", sweep, "--run", run])
         os.unlink(pidfile)
+        shared.forget()
     else:
         end(code)
 

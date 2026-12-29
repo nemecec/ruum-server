@@ -687,6 +687,21 @@ for n in 0 3 9; do box "${K}g$n" --stop >/dev/null 2>&1; done
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
 BOXENV=()
 
+# A run of an older run.sh writes, and nobody knows how much: then the floor stops nothing.
+sed -i 's#^        return st.f_bavail \* st.f_frsize$#        return 1#; s#^GROWS_BYTES = 100 \* MIB#GROWS_BYTES = 1 * MIB#; s#guard.free() < guard.min_free#False#' "$TMP/box/supervise.py"
+sleep 60 & older=$!
+echo "$older" >"$BOXHOME/w/.${K}old.pid"
+touch -d @0 "$BOXHOME/w/.buildbox/stopped"
+BOXENV=(BUILDBOX_MIN_FREE_DISK_MB=50 BUILDBOX_DISK_POLL=0.3)
+limited bash -c "$put" put $((9 * mb)) grown 2
+is "$rc" 0 "the floor stops nothing while an older run.sh runs"
+has "$(cat "$TMP/lim.err")" "${K}old runs with an older run.sh" "... and run.sh says so"
+kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
+limited bash -c "$put" put $((9 * mb)) grown2 20
+is "$rc" 125 "control: without it the run is stopped"
+cp "$HERE/supervise.py" "$TMP/box/supervise.py"
+BOXENV=()
+
 echo "== mutation_check.sh: compiler killed vs compile error (backlog B-78)"
 MR="$TMP/mutrepo"
 MB="$TMP/mutbin"
@@ -727,6 +742,12 @@ if [[ "$*" == *"--no-run"* ]]; then
           exit 101
         fi
         exit 0 ;;
+      cc_kill_once)
+        if [[ $n -eq 1 ]]; then
+          echo "  aarch64-linux-gnu-gcc: fatal error: Killed signal terminated program cc1" >&2
+          exit 101
+        fi
+        exit 0 ;;
       always_137)
         exit 137 ;;
       compile_error_with_literal)
@@ -741,7 +762,10 @@ if [[ "$*" == *"--no-run"* ]]; then
   exit 0
 fi
 # Running tests: clean baseline passes, mutated code fails (KILLED).
-if grep -q 'false' src/lib.rs; then exit 101; fi
+if grep -q 'false' src/lib.rs; then
+  [[ "$mode" != test_killed ]] || echo "  process didn't exit successfully: \`/t/sample-1\` (signal: 9, SIGKILL: kill)"
+  exit 101
+fi
 exit 0
 FAKECARGO
 chmod +x "$MB/cargo"
@@ -759,6 +783,11 @@ is "$(cat "$MS/mut_builds")" 2 "... after building twice"
 rc=0; out="$(run_mut ld_kill_once)" || rc=$?
 is "$rc" 0 "mutation_check.sh retries when ld is terminated with signal 9"
 has "$out" "KILLED" "... and reports KILLED after linker OOM retry"
+rc=0; out="$(run_mut cc_kill_once)" || rc=$?
+is "$rc:$(cat "$MS/mut_builds")" 0:2 "mutation_check.sh retries when a C compiler is killed"
+rc=0; out="$(run_mut test_killed)" || rc=$?
+is "$rc" 1 "a test process that the system killed proves nothing"
+has "$out" "BUILD_ERR" "... and is no KILLED"
 rc=0; out="$(run_mut always_137)" || rc=$?
 is "$rc" 1 "mutation_check.sh fails when compiler is killed past all retries"
 has "$out" "BUILD_ERR" "... with BUILD_ERR instead of BROKEN"
@@ -835,6 +864,17 @@ is "$rc" 0 "pre-push.sh exits 0 on a branch containing origin/main"
 rc=0; out="$(cd "$PP" && printf 'refs/heads/ahead %s refs/heads/ahead %040d\n' "$ahead_sha" 0 | bash "$HERE/../pre-push.sh" --hook 2>&1)" || rc=$?
 is "$rc" 0 "pre-push.sh --hook exits 0 on a branch containing origin/main"
 [[ "$out" != *"does not contain origin/main"* ]] && ok "... with no origin/main warning in --hook mode" || bad "unexpected warning in --hook mode: $out"
+
+# main moved on the remote since the last fetch.
+git init -q --bare "$TMP/remote.git"
+git -C "$PP" remote add origin "$TMP/remote.git"
+git -C "$PP" push -q "$TMP/remote.git" main ahead
+git clone -q -b main "$TMP/remote.git" "$TMP/other"
+echo three >"$TMP/other/README.md"
+git -C "$TMP/other" -c user.name=Test -c user.email=test@example.com commit -qam m3 && git -C "$TMP/other" push -q origin main
+rc=0; out="$(cd "$PP" && bash "$HERE/../pre-push.sh" "$ahead_sha" 2>&1)" || rc=$?
+is "$rc" 0 "pre-push.sh does not block when main moved after the last fetch"
+has "$out" "does not contain origin/main" "... and warns"
 
 [[ $failed == 0 ]] && echo "buildbox: all passed"
 exit "$failed"

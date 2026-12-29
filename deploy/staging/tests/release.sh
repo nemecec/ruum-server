@@ -1334,9 +1334,9 @@ called "gh run rerun 301 --repo nemecec/ruum-server --failed" "... and the faile
 setup scanfinding
 view completed failure >"$S/view-301"
 printf '{"jobs":[{"name":"publish ruum-server","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"success"}]}\n' >"$S/jobs-301"
-printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z Total: 1 (CRITICAL: 1)\n' >"$S/log-301"
+printf 'publish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z Total: 1 (CRITICAL: 1)\npublish ruum-server\tScan the pushed digest\t2026-12-25T10:00:00Z MANIFEST_UNKNOWN: did not become readable on ghcr.io\n' >"$S/log-301"
 release ops/x
-code 1 "a finding of the image scan stops the release"
+code 1 "a finding of the image scan stops the release, also next to an infrastructure error"
 not_called "gh run rerun" "... and is never run again"
 
 setup manifestunknowntest

@@ -122,10 +122,17 @@ check_shell() {
 }
 
 bad=0
+# Backlog M-277: main as it is on the remote now; without an answer, as it was at the last fetch. A
+# commit that is not here at all is not in the branch either.
+main_now=""
+if [[ -z "$base_arg" ]]; then
+  main_now="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5}" \
+    git -C "$top" -c http.lowSpeedLimit=1 -c http.lowSpeedTime=5 ls-remote origin refs/heads/main 2>/dev/null </dev/null | cut -f1)" || true
+  [[ -n "$main_now" ]] || main_now="$(git -C "$top" rev-parse --verify -q origin/main 2>/dev/null)" || true
+fi
 for sha in "${commits[@]}"; do
-  # Backlog M-277: warn when the branch does not contain origin/main (never blocks the push).
-  if [[ -z "$base_arg" ]] && git -C "$top" rev-parse --verify -q origin/main >/dev/null 2>&1; then
-    if ! git -C "$top" merge-base --is-ancestor origin/main "$sha" 2>/dev/null; then
+  if [[ -n "$main_now" ]]; then
+    if ! git -C "$top" merge-base --is-ancestor "$main_now" "$sha" 2>/dev/null; then
       say "WARNING: ${sha:0:8} does not contain origin/main (fetch and rebase on origin/main before pushing a new branch; backlog M-277)"
     fi
   fi
