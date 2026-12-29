@@ -2090,3 +2090,81 @@ async fn a_target_that_fails_does_not_stop_the_repair_of_the_others() {
     want[0] += 1;
     assert_eq!(counts().await, want);
 }
+
+/// Card DB-GATE: the same for the targets without an active binding, which have a pass of their own.
+#[tokio::test]
+async fn a_revoked_target_that_fails_does_not_stop_the_repair_of_the_others() {
+    use crate::apps::provider::LifecycleHook;
+    let w = world().await;
+    let tenant = w.team.id;
+    let mut targets = Vec::new();
+    for name in ["Shop", "Wiki", "Mail"] {
+        let live = w.database(w.data, name, "postgres").await;
+        let app = w.app(&w.a(), w.data, &format!("{name} app")).await;
+        let one = w.ready(&w.a(), app, &bound("db", live, "edit"), None).await;
+        w.publish(&w.a(), app, one).await;
+        let hooks = w.s.apps.binding_hooks();
+        hooks.app_trashed(tenant, app).await.unwrap();
+        targets.push(live);
+    }
+    let store = &w.s.apps.deps().store;
+    assert!(
+        store
+            .binding_targets(tenant, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Every target in the order in which the pass meets them, also the branches of the previews.
+    let mut met = Vec::new();
+    let all = BindingQuery {
+        limit: 100,
+        ..Default::default()
+    };
+    for b in store.list_bindings(tenant, &all).await.unwrap() {
+        if !met.contains(&b.target_node_id) {
+            met.push(b.target_node_id);
+        }
+    }
+    let place = |n: usize| met.iter().position(|t| *t == targets[n]).unwrap();
+    assert!(place(0) < place(1) && place(1) < place(2), "{met:?}");
+    // The first page ends after the second database.
+    let budget = place(1) as u32 + 1;
+    // Each database has a role without a binding.
+    for target in &targets {
+        assert_eq!(w.engine_roles(*target).await.len(), 0);
+        w.db()
+            .roles
+            .ensure_binding_role(tenant, *target, Uuid::now_v7(), RoleKind::AppRead)
+            .await
+            .unwrap();
+    }
+    let counts = async || {
+        let mut n = Vec::new();
+        for target in &targets {
+            n.push(w.engine_roles(*target).await.len());
+        }
+        n
+    };
+    *w.db().fail_target.lock().unwrap() = Some(targets[0]);
+    let page =
+        w.s.apps
+            .repair_revoked_page(tenant, None, budget)
+            .await
+            .unwrap();
+    assert!(page.failed.is_some());
+    assert_eq!(
+        counts().await,
+        [1, 0, 1],
+        "the target after it in the same page"
+    );
+    assert!(
+        page.next.is_some(),
+        "the next page starts after the failure"
+    );
+    let answer = w.s.apps.repair_revoked_targets(tenant, None, budget).await;
+    assert!(answer.is_err(), "the failure is the answer");
+    let next = w.s.apps.repair_revoked_targets(tenant, page.next, 10).await;
+    next.unwrap();
+    assert_eq!(counts().await, [1, 0, 0]);
+}

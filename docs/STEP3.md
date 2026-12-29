@@ -1031,6 +1031,10 @@ the middle leaves `ready` or `failed`, never `provisioning` for ever.
 - **The source.** A copy that was cut off can leave its source closed for connections. The next try opens it
   again, while it holds the source's migration lock and only when no restore of the source is open. The commit asks
   for that lock after it copied the list of applied migrations, so the list matches the schema of the copy.
+- **Defaults.** A masked copy and a copy of the schema only keep no default on a column of a view. A domain
+  that a `personal` or `secret` column uses loses its default too, also for the `normal` columns that use it,
+  and so does a domain that no table uses. Set them again in the copy where they are needed. A default on a
+  `normal` column of a table stays.
 - **The trash.** A database that goes to the trash while it is made ends `suspended`.
 - **The release before** makes databases without a job. This release waits for them: a copy or a branch
   without a job and without a database fails after 24 hours. When both make one, the row that is written first

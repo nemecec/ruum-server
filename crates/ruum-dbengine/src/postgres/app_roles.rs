@@ -1182,7 +1182,8 @@ async fn role_for(
             ));
         }
         if !owns(s) && !s.fresh {
-            let name = empty_role(engine, state, s).await?;
+            let second = row.as_ref().is_some_and(|r| r.second);
+            let name = empty_role(engine, state, s, second).await?;
             if let Some(row) = &mut row {
                 row.role_name = name;
             }
@@ -1254,16 +1255,21 @@ async fn role_for(
 /// end. So a login of the holder before that is still in progress would get in once the role has its
 /// login back. The new name keeps it out. The rights, the settings and the second role's place are
 /// the role's, not the name's. The name in the cluster and the row change in one transaction.
+///
+/// `second`: whether it is the second role of its binding. The row says so from now on, because the new
+/// name does not follow from the name of the first role.
 async fn empty_role(
     engine: &PostgresEngine,
     state: &DbState,
     role: &RoleState,
+    second: bool,
 ) -> Result<String, EngineError> {
     let (name, next) = (ident(&role.name), neutral_name("r_"));
     let (rest, mark) = mark_of(&role.comment);
     let base = rest.split(HOLDER).next().unwrap_or_default();
     let mut conn = engine.dbhost(&state.name).await?;
-    // The second role of an earlier release is known by the name of the first one only.
+    // The second role of an earlier release is known by the name of the first one only, so its place is
+    // written down before one of the two names goes.
     let taken = run(
         &mut conn,
         "take an app role from its holder",
@@ -1274,7 +1280,7 @@ async fn empty_role(
              alter role {name} nologin password null valid until '-infinity';\n\
              comment on role {name} is {comment};\n\
              alter role {name} rename to {new};\n\
-             update ruum_meta.roles set role_name = {new_text} where role_name = {old};\n\
+             update ruum_meta.roles set role_name = {new_text}, second = {second} where role_name = {old};\n\
              commit",
             derived = literal(&second_name(&role.name)),
             comment = literal(&marked(&format!("{base}{HOLDER}{NOBODY} 0"), mark)),

@@ -760,6 +760,74 @@ async fn a_login_from_before_a_hand_over_is_refused() {
     }
 }
 
+/// Card DB-GATE: a binding of an earlier release, whose rows do not say which role is the second one,
+/// stays one role for the platform after a hand-over, whichever of its two roles goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_role_of_an_earlier_release_keeps_its_place() {
+    let Some(engine) = engine().await else { return };
+    let life = Duration::from_secs(300);
+    for second_goes in [false, true] {
+        let f = seeded(&engine).await;
+        let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+        let one = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+        let two = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+        let second_name = crate::postgres::app_roles::second_name;
+        assert_eq!(two.role_name, second_name(&one.role_name));
+        if second_goes {
+            // The first role was given again under its own name, as that release did it.
+            let mut admin = engine.admin().await.unwrap();
+            let comment = psql(
+                &mut admin,
+                &format!(
+                    "SELECT shobj_description('{}'::regrole, 'pg_authid')",
+                    one.role_name
+                ),
+            )
+            .await
+            .unwrap();
+            let (base, _) = comment.rsplit_once(" for ").unwrap();
+            psql(
+                &mut admin,
+                &format!(
+                    "COMMENT ON ROLE {} IS '{base} for 0123456789abcdef 9999999999999999'",
+                    lens::ident(&one.role_name)
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let mut conn = dbhost(&engine, f.db()).await;
+        psql(&mut conn, "ALTER TABLE ruum_meta.roles DROP COLUMN second")
+            .await
+            .unwrap();
+        close(conn).await;
+        assert_eq!(engine.app_roles(f.db()).await.unwrap().len(), 1);
+        let next = creds_for(&engine, &role, Uuid::now_v7(), life).await;
+        assert!(![&one.role_name, &two.role_name].contains(&&next.role_name));
+        let (first, second) = if second_goes {
+            (&one.role_name, &next.role_name)
+        } else {
+            (&next.role_name, &two.role_name)
+        };
+        let mut conn = dbhost(&engine, f.db()).await;
+        assert_eq!(
+            psql(
+                &mut conn,
+                "SELECT string_agg(role_name || ' ' || second, ',' ORDER BY second) \
+                   FROM ruum_meta.roles WHERE binding IS NOT NULL",
+            )
+            .await
+            .unwrap(),
+            format!("{first} false,{second} true"),
+            "the second role goes: {second_goes}"
+        );
+        close(conn).await;
+        let listed = engine.app_roles(f.db()).await.unwrap();
+        assert_eq!(listed.len(), 1, "the second role goes: {second_goes}");
+        assert_eq!(&listed[0].role_name, first);
+    }
+}
+
 /// Backlog T508-1: a login that ends after the repair looked at its ended password ends with the
 /// next repair. Nothing waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

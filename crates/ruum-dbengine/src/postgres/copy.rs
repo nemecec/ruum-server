@@ -808,6 +808,7 @@ async fn change_data(
         };
         if !matches!(data, Data::Keep) {
             scrub_outside_the_tables(&mut conn).await?;
+            drop_view_defaults(&mut conn).await?;
         }
         for sql in parked {
             run(&mut conn, "put the tenant code back", sql).await?;
@@ -1021,6 +1022,30 @@ async fn drop_domain_defaults(conn: &mut PgConnection, plan: &MaskPlan) -> Resul
     leave_catalog_path(conn, &old).await
 }
 
+/// A column of a view can have a default of its own (`ALTER VIEW ... ALTER COLUMN ... SET DEFAULT`). The
+/// plan names the columns of tables only, and nothing checks that the views are still those of its
+/// catalog. So every such default goes, whatever its class. A view that the copy makes again loses them
+/// anyway ([`DependentView::make_again`]). Runs after that, for the views that stayed.
+async fn drop_view_defaults(conn: &mut PgConnection) -> Result<(), EngineError> {
+    let old = enter_catalog_path(conn).await?;
+    let rows = sqlx::query(
+        "select format('alter view %s alter column %I drop default', c.oid::regclass, a.attname)
+           from pg_attrdef d
+           join pg_class c on c.oid = d.adrelid and c.relkind = 'v'
+           join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum
+          where c.relowner = (select oid from pg_roles where rolname = current_user)
+          order by 1",
+    )
+    .persistent(false)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| internal("list the defaults of the views", e))?;
+    for row in rows {
+        run(conn, "drop the default of a view", row.get(0)).await?;
+    }
+    leave_catalog_path(conn, &old).await
+}
+
 /// The catalog keeps the default that a column had when it was added to a table with rows
 /// (`pg_attribute.attmissingval`), also after the default is gone and the table is empty (backlog
 /// T-585). It goes for every column of a table that Postgres writes anew. So each such table gets a
@@ -1029,22 +1054,30 @@ async fn drop_domain_defaults(conn: &mut PgConnection, plan: &MaskPlan) -> Resul
 /// from its topmost parent only. A table that cannot be written anew (another table has a column of
 /// its row type) refuses the copy, with its name.
 ///
-/// `only`: the columns that count (table and number), for a masked copy. Its tables have rows, so
-/// writing one runs its index expressions: [`refuse_code_in_the_masking`] has checked those of the
-/// tables of masked columns, and of no others.
+/// `only`: the columns that count (table and number), for a masked copy, each with the column of that
+/// name in every partition and every table that inherits: the plan can name the parent alone, and a
+/// partitioned table has no such value itself. The tables have rows, so writing one runs its index
+/// expressions: [`refuse_code_in_the_masking`] has checked those of the tables of masked columns and
+/// of the tables below them, and of no others.
 async fn clear_missing_values(
     conn: &mut PgConnection,
     only: Option<&[(i64, i16)]>,
 ) -> Result<(), EngineError> {
     const LEFT: &str = "
+        with recursive counted(rel, name) as (
+          select a.attrelid, a.attname
+            from rows from (unnest($1::int8[]), unnest($2::int2[])) as o(rel, num)
+            join pg_attribute a on a.attrelid::int8 = o.rel and a.attnum = o.num
+          union
+          select i.inhrelid, counted.name
+            from pg_inherits i join counted on counted.rel = i.inhparent)
         select distinct c.oid::regclass::text,
                (case when c.relispartition then pg_partition_root(c.oid) else c.oid end)::regclass::text
           from pg_attribute a join pg_class c on c.oid = a.attrelid
          where a.atthasmissing and c.relkind in ('r', 'p')
            and c.relowner = (select oid from pg_roles where rolname = current_user)
            and ($1::int8[] is null
-                or exists (select 1 from rows from (unnest($1::int8[]), unnest($2::int2[])) as o(rel, num)
-                            where o.rel = a.attrelid::int8 and o.num = a.attnum))
+                or exists (select 1 from counted where counted.rel = a.attrelid and counted.name = a.attname))
          order by 1";
     let (rels, nums): (Option<Vec<i64>>, Option<Vec<i16>>) = match only {
         Some(only) => {

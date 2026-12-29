@@ -590,6 +590,7 @@ pub enum CopyData {
     Full,
     /// The schema, no rows. The plan's `secret` columns ([`MaskAs::Null`]) lose their
     /// defaults (Kimi review of D-3b on `main`, finding 1): a secret default is a real value.
+    /// The columns of views lose theirs whatever their class, here and in `Masked`.
     /// Its `personal` columns are not used; `planned_from` is checked as for `Masked`.
     SchemaOnly(MaskPlan),
     /// `personal` columns as pseudonyms under the SOURCE key (retyped to `text`), `secret`

@@ -1898,6 +1898,140 @@ async fn a_masked_copy_keeps_no_old_default_of_a_secret_column() {
     close(owner).await;
 }
 
+/// Card DB-GATE: the same when the plan names the parent alone: the partitions and the tables that
+/// inherit lose the value too, and only that of the masked column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_masked_copy_keeps_no_old_default_below_a_secret_column() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE parted (id integer NOT NULL) PARTITION BY RANGE (id); \
+         CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id); \
+         CREATE TABLE parted_1_1 PARTITION OF parted_1 FOR VALUES FROM (0) TO (50); \
+         CREATE TABLE base (id integer); CREATE TABLE late (id integer); \
+         CREATE TABLE open (id integer); \
+         INSERT INTO parted VALUES (1); INSERT INTO late VALUES (1); INSERT INTO open VALUES (1)",
+    )
+    .await
+    .expect("migration");
+    // `late` gets its value before it inherits, so its parent has none.
+    f.migrate(
+        "ALTER TABLE parted ADD COLUMN token text DEFAULT 'tok_now'; \
+         ALTER TABLE base ADD COLUMN token text; \
+         ALTER TABLE late ADD COLUMN token text DEFAULT 'tok_late'; \
+         ALTER TABLE late INHERIT base; \
+         ALTER TABLE open ADD COLUMN token text DEFAULT 'open_value'",
+    )
+    .await
+    .expect("migration");
+    let plan = MaskPlan {
+        columns: ["parted", "base"]
+            .map(|table| {
+                let column = ColumnRef {
+                    schema: "public".into(),
+                    table: table.into(),
+                    column: "token".into(),
+                };
+                (column, MaskAs::Null)
+            })
+            .to_vec(),
+        planned_from: None,
+    };
+    const KEPT: &str = "select coalesce(string_agg(attrelid::regclass || '=' || attmissingval::text, \
+         ' ' order by attrelid::regclass::text), '') from pg_attribute where attmissingval is not null";
+    let mut source = session(&engine, f.db(), RoleKind::Owner).await;
+    assert_eq!(
+        psql(&mut source, KEPT).await.unwrap(),
+        "late={tok_late} open={open_value} parted_1_1={tok_now}"
+    );
+    close(source).await;
+    let (key, _) = conformance::test_key();
+    let copy = engine
+        .copy_database(
+            f.db(),
+            &f.key,
+            &conformance::new_database(f.db().tenant_id),
+            &CopyData::Masked(plan),
+            &key,
+        )
+        .await
+        .expect("the copy goes through");
+    let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+    assert_eq!(psql(&mut owner, KEPT).await.unwrap(), "open={open_value}");
+    assert_eq!(
+        psql(
+            &mut owner,
+            "select (select count(*) from parted where token is null) || '|' || \
+                    (select count(*) from base where token is null) || '|' || \
+                    (select token from open)",
+        )
+        .await
+        .unwrap(),
+        "1|1|open_value"
+    );
+    close(owner).await;
+}
+
+/// Card DB-GATE: neither kind of copy keeps a default on a column of a view, also not on a view that
+/// the copy does not make again. A full copy keeps it, and so does the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_keeps_no_default_of_a_view_column() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate(
+        "CREATE TABLE plain (id integer, note text, token text); \
+         CREATE VIEW alone AS SELECT 1 AS id, 'x'::text AS \"a Token\"; \
+         CREATE VIEW seen AS SELECT id, note FROM plain; \
+         CREATE VIEW masked AS SELECT id, token FROM plain; \
+         ALTER VIEW alone ALTER COLUMN \"a Token\" SET DEFAULT 'tok_alone'; \
+         ALTER VIEW seen ALTER COLUMN note SET DEFAULT 'tok_seen'; \
+         ALTER VIEW masked ALTER COLUMN token SET DEFAULT 'tok_masked'; \
+         ALTER TABLE plain ALTER COLUMN note SET DEFAULT 'normal'",
+    )
+    .await
+    .expect("migration");
+    let plan = MaskPlan {
+        columns: vec![(
+            ColumnRef {
+                schema: "public".into(),
+                table: "plain".into(),
+                column: "token".into(),
+            },
+            MaskAs::Null,
+        )],
+        planned_from: None,
+    };
+    const KEPT: &str = "select string_agg(c.relname || '=' || pg_get_expr(d.adbin, d.adrelid), ' ' \
+           order by c.relname) from pg_attrdef d join pg_class c on c.oid = d.adrelid \
+          where c.relnamespace = 'public'::regnamespace";
+    const ALL: &str = "alone='tok_alone'::text masked='tok_masked'::text plain='normal'::text \
+                       seen='tok_seen'::text";
+    const TABLES: &str = "plain='normal'::text";
+    let (key, _) = conformance::test_key();
+    for (data, want) in [
+        (CopyData::Full, ALL),
+        (CopyData::SchemaOnly(plan.clone()), TABLES),
+        (CopyData::Masked(plan), TABLES),
+    ] {
+        let copy = engine
+            .copy_database(
+                f.db(),
+                &f.key,
+                &conformance::new_database(f.db().tenant_id),
+                &data,
+                &key,
+            )
+            .await
+            .expect("the copy goes through");
+        let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
+        assert_eq!(psql(&mut owner, KEPT).await.unwrap(), want, "{data:?}");
+        close(owner).await;
+    }
+    let mut source = session(&engine, f.db(), RoleKind::Owner).await;
+    assert_eq!(psql(&mut source, KEPT).await.unwrap(), ALL);
+    close(source).await;
+}
+
 /// Backlog T-585: a table that cannot lose its old defaults refuses the copy, with its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_that_cannot_lose_an_old_default_is_refused() {
