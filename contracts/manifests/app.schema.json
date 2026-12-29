@@ -194,7 +194,7 @@
             "items": { "$ref": "#/$defs/scope" }
           },
           "topics": {
-            "description": "`events` only, and required there: the topics that this app publishes, each with the scope that a subscriber needs. A topic is the name of the API, or starts with it and a dot (`orders.created` of the API `orders`), so two APIs never share a topic. The deploy refuses a scope that is not in `scopes`. This list counts, not the AsyncAPI file.",
+            "description": "`events` only, and required there: the topics that this app publishes, each with the scope that a subscriber needs. A topic is the name of the API, or starts with it and a dot (`orders.created` of the API `orders`), so two APIs never share a topic. The deploy refuses a scope that is not in `scopes`. This list counts, not the AsyncAPI file. Not available yet: the deploy refuses a manifest with `topics`, and so each new `events` API.",
             "type": "object",
             "minProperties": 1,
             "maxProperties": 50,

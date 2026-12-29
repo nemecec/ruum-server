@@ -461,6 +461,7 @@ pub(crate) fn checked_manifest(
     node22_on: bool,
     secrets_on: bool,
     jobs_on: bool,
+    events_on: bool,
     narrows_egress: bool,
 ) -> Result<Value> {
     let Some(entry) = unpacked.get("app.yaml") else {
@@ -492,7 +493,14 @@ pub(crate) fn checked_manifest(
     if !result.valid {
         return Err(manifest_error(&result.problems));
     }
-    fail_closed(&manifest, node22_on, secrets_on, jobs_on, narrows_egress)?;
+    fail_closed(
+        &manifest,
+        node22_on,
+        secrets_on,
+        jobs_on,
+        events_on,
+        narrows_egress,
+    )?;
     Ok(manifest)
 }
 
@@ -500,6 +508,7 @@ pub(crate) fn checked_manifest(
 /// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]);
 /// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4);
 /// `jobs_on`: the server runs scheduled jobs ([`AppService::jobs_enabled`], card R-5).
+/// `events_on`: the server takes `events` APIs with topics ([`AppService::events_enabled`], card R-6).
 /// `narrows_egress`: the runtime driver keeps an app to its `egress.allow` list
 /// ([`crate::runtime::RuntimeDriver::narrows_egress`], card EGRESS-1).
 pub(crate) fn fail_closed(
@@ -507,6 +516,7 @@ pub(crate) fn fail_closed(
     node22_on: bool,
     secrets_on: bool,
     jobs_on: bool,
+    events_on: bool,
     narrows_egress: bool,
 ) -> Result<()> {
     let runtime = m.get("runtime").and_then(Value::as_str);
@@ -530,14 +540,26 @@ pub(crate) fn fail_closed(
     if non_empty("jobs") && !jobs_on {
         return Err(not_ready("scheduled jobs", "runtime_not_ready", "/jobs"));
     }
-    // Card EVT-A: the contract has `transports`, and card G-3f builds them. An app that asks for a
-    // stream must not go live with an API that answers whole.
+    // Card EVT-A: the contract has `topics` and `transports` before anything uses them.
+    // - `topics` wait for the switch. A server of the release before publishes a stored preview
+    //   without a look at its manifest, and its approval does not show topics: so this release makes
+    //   no preview that has them, and the switch comes a release later at the earliest. A version
+    //   from before has an `events` API without topics; it can still be released.
+    // - `transports`: card G-3f builds them. An app that asks for a stream must not go live with an
+    //   API that answers whole.
     for (name, api) in m
         .get("apis")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
     {
+        if api.get("topics").is_some() && !events_on {
+            return Err(not_ready(
+                "events between apps",
+                "runtime_not_ready",
+                &format!("/apis/{name}/topics"),
+            ));
+        }
         let more = api
             .get("transports")
             .and_then(Value::as_array)
@@ -834,6 +856,7 @@ impl AppService {
         let node22_on = self.node22().is_some();
         let secrets_on = self.secrets().is_some();
         let jobs_on = self.jobs_enabled();
+        let events_on = self.events_enabled();
         let narrows_egress = self.deps.runtime.narrows_egress();
         let ((packed, manifest, files, need, privacy, migrations), slot) =
             blocking_with_slot(slot, move || {
@@ -845,6 +868,7 @@ impl AppService {
                     node22_on,
                     secrets_on,
                     jobs_on,
+                    events_on,
                     narrows_egress,
                 )?;
                 // Card W-2d: the migrations of the archive (a direct `422` when one is bad).
@@ -1530,6 +1554,7 @@ impl AppService {
             self.node22().is_some(),
             self.secrets().is_some(),
             self.jobs_enabled(),
+            self.events_enabled(),
             self.deps.runtime.narrows_egress(),
         )?;
         if kind == ReleaseKind::Rollback && !force {
