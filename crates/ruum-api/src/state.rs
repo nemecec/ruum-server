@@ -48,6 +48,8 @@ pub struct AppState {
     pub(crate) sessions_seen: Arc<SessionsSeen>,
     /// Short bounded response cache for `queryPublicDatabase` (card V-1b).
     pub(crate) public_query_cache: Arc<PublicQueryCache>,
+    /// The slots of `GET /internal/gateway/v1/invalidations` (card GW-FEED).
+    pub(crate) gateway_invalidation_waiters: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -57,7 +59,16 @@ impl AppState {
             config,
             sessions_seen: Arc::default(),
             public_query_cache: Arc::new(PublicQueryCache::new()),
+            gateway_invalidation_waiters: Arc::new(tokio::sync::Semaphore::new(
+                crate::internal::gateway::MAX_INVALIDATION_WAITERS,
+            )),
         }
+    }
+
+    /// Tests: another number of slots of `GET /internal/gateway/v1/invalidations`.
+    pub fn with_invalidation_waiter_limit(mut self, max: usize) -> Self {
+        self.gateway_invalidation_waiters = Arc::new(tokio::sync::Semaphore::new(max));
+        self
     }
 
     /// All in-memory services and the default config, for tests.

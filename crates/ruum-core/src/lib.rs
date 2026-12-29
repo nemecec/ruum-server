@@ -22,6 +22,7 @@ pub mod audit;
 pub mod authz;
 pub mod blobs;
 pub mod databases;
+pub mod gateway_invalidations;
 pub mod identity;
 pub mod issues;
 pub mod journal;

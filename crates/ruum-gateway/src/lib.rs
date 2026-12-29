@@ -44,6 +44,7 @@ pub mod connections;
 pub mod core_api;
 pub mod domains;
 pub mod host;
+pub mod invalidations;
 pub mod lookup_limits;
 pub mod metrics;
 pub mod own_bodies;
@@ -162,6 +163,8 @@ pub struct Gateway {
     pub reports: reports::ReportState,
     /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
     pub metrics: metrics::DeploymentMetrics,
+    /// How the feed of changes does (card GW-FEED).
+    pub feed_metrics: invalidations::FeedMetrics,
     /// The deployments whose open connections move data (card LR-2).
     pub activity: Arc<activity::Activity>,
     upstream_http: connections::Client,
@@ -197,6 +200,7 @@ impl Gateway {
             telemetry: telemetry::TelemetryState::disabled(),
             reports: reports::ReportState::disabled(),
             metrics: metrics::DeploymentMetrics::new(),
+            feed_metrics: invalidations::FeedMetrics::default(),
             activity: Arc::default(),
             upstream_http: proxy::client(&proxy),
             upstream_http_fresh: proxy::fresh_client(&proxy),
@@ -213,15 +217,25 @@ impl Gateway {
         self
     }
 
-    /// Forgets cached partner key lookups and core answers for `(tenant, key_id)` when a journal
-    /// event (`app.api_key_revoked`) arrives.
-    pub fn invalidate_partner_key(&self, tenant: ruum_core::TenantId, key_id: uuid::Uuid) {
-        self.partner_keys.invalidate_key(tenant, key_id);
-        self.core.invalidate_partner_key(tenant, key_id);
+    /// Forgets the answers that `changes` make wrong, and no others (card GW-FEED).
+    pub fn drop_changed(&self, changes: invalidations::Changes) {
+        let changes = Arc::new(changes);
+        self.hosts.drop_changed(&changes);
+        self.domains.drop_changed(&changes);
+        self.partner_keys.drop_changed(&changes);
+        self.core.drop_changed(&changes);
     }
 
-    /// Handles a journal event for cache invalidation (host, deployments, partner API keys and
-    /// custom domains, card W-5).
+    /// Forgets every answer.
+    pub fn drop_all(&self) {
+        self.hosts.invalidate_all();
+        self.domains.invalidate_all();
+        self.partner_keys.invalidate_all();
+        self.core.invalidate_all();
+    }
+
+    /// Forgets what a journal event makes wrong. In production the core says it
+    /// ([`invalidations`]), by the same rules (backlog T-209).
     pub fn on_journal_event(
         &self,
         tenant: ruum_core::TenantId,
@@ -229,33 +243,9 @@ impl Gateway {
         event: ruum_core::journal::EventType,
         data: &serde_json::Value,
     ) {
-        use ruum_core::journal::EventType;
-        match event {
-            EventType::AppApiKeyRevoked => {
-                if let Some(id) = data
-                    .get("credential_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<uuid::Uuid>().ok())
-                {
-                    self.invalidate_partner_key(tenant, id);
-                }
-            }
-            EventType::AppDomainRemoved => {
-                if let Some(host) = data.get("host").and_then(|v| v.as_str()) {
-                    self.domains.invalidate_host(host);
-                }
-            }
-            EventType::AppDeployed
-            | EventType::AppRolledBack
-            | EventType::AppSettingsChanged
-            | EventType::NodeTrashed
-            | EventType::NodePurged => {
-                self.hosts.invalidate_app(tenant, app);
-                self.core.invalidate_live_app(tenant, app);
-                self.core.invalidate_app_partner_keys(tenant, app);
-                self.domains.invalidate_app(tenant, app);
-            }
-            _ => {}
+        use ruum_core::gateway_invalidations::from_journal_entry;
+        if let Some(change) = from_journal_entry(tenant, Some(app), event, data) {
+            self.drop_changed(invalidations::Changes::of(&[change.item(None)]));
         }
     }
 
@@ -1162,6 +1152,7 @@ mod tests {
                 allowed: true,
                 roles: roles.iter().map(|r| r.to_string()).collect(),
                 admitted: true,
+                session_id: None,
             },
             session: "s".into(),
         }

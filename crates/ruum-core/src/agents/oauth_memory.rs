@@ -419,6 +419,11 @@ impl OAuthServer for MemoryOAuthServer {
                                     ),
                                 )
                                 .await?;
+                            self.area.record_invalidation(
+                                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(
+                                    agent.tenant_id,
+                                ),
+                            );
                         }
                         return Err(OAuthError::invalid_grant("the refresh token is not valid"));
                     }
@@ -450,14 +455,22 @@ impl OAuthServer for MemoryOAuthServer {
     }
 
     async fn end_grants(&self, tenant: TenantId, agent: AgentId) -> Result<u32> {
-        let mut st = self.area.lock();
-        let now = crate::now();
-        let mut n = 0;
-        for g in st.oauth_grants.values_mut() {
-            if g.tenant_id == tenant && g.agent_id == agent && g.ended_at.is_none() {
-                g.end(now);
-                n += 1;
+        let n = {
+            let mut st = self.area.lock();
+            let now = crate::now();
+            let mut n = 0;
+            for g in st.oauth_grants.values_mut() {
+                if g.tenant_id == tenant && g.agent_id == agent && g.ended_at.is_none() {
+                    g.end(now);
+                    n += 1;
+                }
             }
+            n
+        };
+        if n > 0 {
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_access_changed(tenant),
+            );
         }
         Ok(n)
     }

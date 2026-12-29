@@ -6,15 +6,14 @@
 //!   through `ruum_partner_key_lookup` (migration 0034, `SECURITY DEFINER`, executable only by
 //!   `ruum_gateway`).
 //! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
-//!   1 s for misses). [`crate::Gateway::invalidate_partner_key`] drops an entry at once, but in
-//!   production nothing calls it yet: the gateway has no journal feed, so a revoked key stops
-//!   within `CHECK_TTL` plus one request (the immediate path is a test hook until a gateway
-//!   journal subscription is built).
+//!   1 s for misses). The revocation of a key drops its answer sooner
+//!   ([`PartnerKeyCache::drop_changed`], [`crate::invalidations`]).
 //! - [`PartnerRateLimiter`] enforces each key's `rate_limit_per_minute` (fixed 1-minute window
 //!   per key ID).
 
 use crate::cache::LruTtlMap;
 use crate::core_api::{CACHE_MAX, CHECK_TTL, REFUSAL_TTL};
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::TenantId;
 use std::collections::HashMap;
@@ -152,21 +151,36 @@ impl PartnerKeyCache {
         if let Some(value) = self.entries.get(&key_hash) {
             return Ok(value);
         }
+        let asked = Instant::now();
+        let epoch = self.entries.epoch();
         let value = self.inner.lookup(key_hash).await?;
         let ttl = if value.is_some() {
             CHECK_TTL
         } else {
             REFUSAL_TTL
         };
-        self.entries
-            .put(key_hash, value, ttl.min(Duration::from_secs(5)));
+        self.entries.put_checked(
+            key_hash,
+            value,
+            ttl.min(Duration::from_secs(5)),
+            asked,
+            epoch,
+        );
         Ok(value)
     }
 
     /// Forgets cached entries for `(tenant_id, key_id)` (on `app.api_key_revoked`).
     pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
+        self.entries.drop_where(move |_, v| {
+            v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
+        });
+    }
+
+    /// Forgets the answers that `changes` make wrong.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
         self.entries
-            .retain(|_, v| !v.is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id));
+            .drop_where(move |_, v| v.is_some_and(|v| c.has_key(v.tenant_id, v.key_id)));
     }
 
     pub fn invalidate_all(&self) {
@@ -316,5 +330,61 @@ mod tests {
         // 1 for hot + 20 for cold; hot was never dropped.
         assert_eq!(mem.lookups(), 21);
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late partner-key hash lookup from before invalidation must not repopulate cache.
+    #[tokio::test]
+    async fn late_partner_key_lookup_from_before_invalidation_is_not_stored() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedPartner {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<ResolvedPartnerKey>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl PartnerKeyLookup for GatedPartner {
+            async fn lookup(
+                &self,
+                _key_hash: [u8; 32],
+            ) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let resolved = ResolvedPartnerKey {
+            tenant_id: TenantId::new(),
+            key_id: Uuid::now_v7(),
+        };
+        let lookup = Arc::new(GatedPartner {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(resolved)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(PartnerKeyCache::new(lookup.clone()));
+        let hash = [7u8; 32];
+
+        let cache_bg = cache.clone();
+        let inflight = tokio::spawn(async move { cache_bg.lookup(hash).await.unwrap() });
+        lookup.entered.notified().await;
+
+        *lookup.value.lock().unwrap() = None;
+        cache.invalidate_key(resolved.tenant_id, resolved.key_id);
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(resolved));
+        assert_eq!(cache.get_cached(hash), None);
+        assert_eq!(cache.lookup(hash).await.unwrap(), None);
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

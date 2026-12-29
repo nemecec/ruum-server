@@ -5,17 +5,14 @@
 //! database role, returning only `(tenant_id, app_node_id)` for a host in state `active` whose
 //! app is not in the trash. Pending and failed rows are never returned.
 //!
-//! [`CustomDomainCache`] keeps answers for at most [`crate::host::HOST_TTL`] (<= 5 s). That TTL is
-//! the bound of a removal in production: the gateway has no journal consumer yet, so nothing calls
-//! [`CustomDomainCache::invalidate_event`] outside tests (review of W-5, change 2). The method maps
-//! journal events (`app.domain_removed`, `app.domain_added`, `node.trashed`, `node.purged`,
-//! `app.deployed`, `app.rolled_back`) to invalidations for a future journal feed.
+//! [`CustomDomainCache`] keeps answers for at most [`crate::host::HOST_TTL`] (<= 5 s). A change
+//! drops them sooner ([`CustomDomainCache::drop_changed`], [`crate::invalidations`]).
 
 use crate::cache::LruTtlMap;
 use crate::host::{HOST_CACHE_MAX, HOST_TTL};
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::apps::domains::DomainStore;
-use ruum_core::journal::EventType;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -136,8 +133,8 @@ impl CustomDomainLookup for MemoryCustomDomainLookup {
     }
 }
 
-/// Short-lived bounded LRU cache in front of [`CustomDomainLookup`] (TTL <= 5 s; no journal feed
-/// yet; backlog G1A-3: a full cache drops its oldest entries and is never emptied at once).
+/// Short-lived bounded LRU cache in front of [`CustomDomainLookup`] (TTL <= 5 s; backlog G1A-3:
+/// a full cache drops its oldest entries and is never emptied at once).
 pub struct CustomDomainCache {
     inner: Arc<dyn CustomDomainLookup>,
     ttl: Duration,
@@ -171,8 +168,10 @@ impl CustomDomainCache {
         if let Some(r) = self.entries.get(&key) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.entries.epoch();
         let r = self.inner.lookup(host).await?;
-        self.entries.put(key, r, self.ttl);
+        self.entries.put_checked(key, r, self.ttl, asked, epoch);
         Ok(r)
     }
 
@@ -182,44 +181,18 @@ impl CustomDomainCache {
         self.entries.remove(&key);
     }
 
-    /// Immediately forgets every cached custom domain pointing to `(tenant, app)`.
-    pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
-        self.entries
-            .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+    /// Forgets the answers that `changes` make wrong. "No such domain" names no tenant, so those
+    /// answers go only by the host name; after the restore of an app they end with their time.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
+        self.entries.drop_where(move |host, r| {
+            c.has_host(host) || r.is_some_and(|r| c.has_app(r.tenant_id, r.app_id))
+        });
     }
 
     /// Immediately forgets every cached custom domain.
     pub fn invalidate_all(&self) {
         self.entries.clear();
-    }
-
-    /// Invalidates cached custom-domain entries for a journal event. Not wired to a journal feed
-    /// yet (the gateway has none); in production the TTL bounds every change.
-    pub fn invalidate_event(
-        &self,
-        event: EventType,
-        tenant: TenantId,
-        node_id: Option<NodeId>,
-        data: &serde_json::Value,
-    ) {
-        match event {
-            EventType::AppDomainAdded | EventType::AppDomainRemoved => {
-                if let Some(host) = data.get("host").and_then(|v| v.as_str()) {
-                    self.invalidate_host(host);
-                } else if let Some(app) = node_id {
-                    self.invalidate_app(tenant, app);
-                }
-            }
-            EventType::AppDeployed
-            | EventType::AppRolledBack
-            | EventType::NodeTrashed
-            | EventType::NodePurged => {
-                if let Some(app) = node_id {
-                    self.invalidate_app(tenant, app);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -228,7 +201,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cache_keeps_answers_briefly_and_invalidates_on_domain_events() {
+    async fn cache_keeps_answers_briefly_and_forgets_a_host_at_once() {
         let mem = Arc::new(MemoryCustomDomainLookup::default());
         let cache = CustomDomainCache::with_ttl(mem.clone(), Duration::from_millis(200));
         let r = ResolvedDomain {
@@ -239,22 +212,12 @@ mod tests {
         mem.set("plants.example.ee", r);
         // Cached negative holds for TTL until invalidated.
         assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), None);
-        cache.invalidate_event(
-            EventType::AppDomainAdded,
-            r.tenant_id,
-            Some(r.app_id),
-            &serde_json::json!({ "domain_id": Uuid::now_v7(), "host": "plants.example.ee" }),
-        );
+        cache.invalidate_host("Plants.example.ee.");
         assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), Some(r));
         mem.remove("plants.example.ee");
-        // Cached positive holds until `app.domain_removed` arrives.
+        // Cached positive holds until the host is forgotten.
         assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), Some(r));
-        cache.invalidate_event(
-            EventType::AppDomainRemoved,
-            r.tenant_id,
-            Some(r.app_id),
-            &serde_json::json!({ "domain_id": Uuid::now_v7(), "host": "plants.example.ee" }),
-        );
+        cache.invalidate_host("Plants.example.ee.");
         assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), None);
         // TTL cap is never above 5 s.
         let long = CustomDomainCache::with_ttl(mem, Duration::from_secs(60));
@@ -281,5 +244,58 @@ mod tests {
             assert_eq!(cache.get_cached("hot.example.ee"), Some(Some(r)));
         }
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late custom-domain lookup started before invalidation must not repopulate cache.
+    #[tokio::test]
+    async fn late_domain_lookup_from_before_invalidation_is_not_stored() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedDomain {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<ResolvedDomain>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CustomDomainLookup for GatedDomain {
+            async fn lookup(&self, _host: &str) -> ruum_core::Result<Option<ResolvedDomain>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let r = ResolvedDomain {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+        };
+        let lookup = Arc::new(GatedDomain {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(r)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(CustomDomainCache::new(lookup.clone()));
+
+        let cache_bg = cache.clone();
+        let inflight =
+            tokio::spawn(async move { cache_bg.lookup("plants.example.ee").await.unwrap() });
+        lookup.entered.notified().await;
+
+        *lookup.value.lock().unwrap() = None;
+        cache.invalidate_host("plants.example.ee");
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(r));
+        assert_eq!(cache.get_cached("plants.example.ee"), None);
+        assert_eq!(cache.lookup("plants.example.ee").await.unwrap(), None);
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

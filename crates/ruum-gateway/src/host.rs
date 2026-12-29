@@ -11,8 +11,8 @@
 //! [`HostLookup`] is the narrow system lookup: the SQL function `ruum_app_host_lookup` (migration
 //! 0013, the gateway's database role may execute it and nothing else) returns only `(tenant_id,
 //! app_id, deployment_id)`. [`HostCache`] keeps answers for at most [`HOST_TTL`]; a change of
-//! the live deployment, of the settings or the trash invalidates it at once
-//! ([`HostCache::invalidate_app`], fed by the journal events of W-1 and W-2s).
+//! the live deployment, of the settings or the trash drops them sooner
+//! ([`HostCache::drop_changed`], [`crate::invalidations`]).
 //!
 //! [`HostLookup::moved`] is the second narrow lookup (card ADDR-1, migration 0029:
 //! `ruum_app_moved_lookup`): for a live host that serves no app, the app slug of the "moved"
@@ -21,12 +21,13 @@
 //! answers are cached for [`HOST_TTL`] too.
 
 use crate::cache::LruTtlMap;
+use crate::invalidations::Changes;
 use async_trait::async_trait;
 use ruum_core::apps::slugs::{self, SlugKind};
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -293,8 +294,11 @@ impl HostCache {
         if let Some(r) = self.moved.get(host) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.moved.epoch();
         let r = self.inner.moved(host).await?;
-        self.moved.put(host.clone(), r.clone(), self.ttl);
+        self.moved
+            .put_checked(host.clone(), r.clone(), self.ttl, asked, epoch);
         Ok(r)
     }
 
@@ -302,22 +306,39 @@ impl HostCache {
         if let Some(r) = self.entries.get(host) {
             return Ok(r);
         }
+        let asked = std::time::Instant::now();
+        let epoch = self.entries.epoch();
         let r = self.inner.lookup(host).await?;
-        self.entries.put(host.clone(), r, self.ttl);
+        self.entries
+            .put_checked(host.clone(), r, self.ttl, asked, epoch);
         Ok(r)
     }
 
-    /// Forgets every answer that names `app` (a publish, a rollback, a settings change, the
-    /// trash: the journal events of the app).
+    /// Forgets the answers that `changes` make wrong. "No such app" names no tenant, so those
+    /// answers go by the tenant's part of the host name.
+    pub(crate) fn drop_changed(&self, changes: &Arc<Changes>) {
+        let c = changes.clone();
+        self.entries.drop_where(move |h, r| match r {
+            Some(r) => c.has_app(r.tenant_id, r.app_id),
+            None => c.has_slug(&h.tenant_slug),
+        });
+        let c = changes.clone();
+        self.moved
+            .drop_where(move |h, _| c.has_slug(&h.tenant_slug));
+    }
+
+    /// Forgets every answer that names `app`.
     pub fn invalidate_app(&self, tenant: TenantId, app: NodeId) {
         self.entries
-            .retain(|_, r| !r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
+            .drop_where(move |_, r| r.is_some_and(|r| r.tenant_id == tenant && r.app_id == app));
     }
 
     /// Forgets every answer of `tenant_slug` (also "no such app" answers).
     pub fn invalidate_tenant_slug(&self, tenant_slug: &str) {
-        self.entries.retain(|h, _| h.tenant_slug != tenant_slug);
-        self.moved.retain(|h, _| h.tenant_slug != tenant_slug);
+        let slug = tenant_slug.to_owned();
+        self.entries.drop_where(move |h, _| h.tenant_slug == slug);
+        let slug = tenant_slug.to_owned();
+        self.moved.drop_where(move |h, _| h.tenant_slug == slug);
     }
 
     /// Forgets every answer.
@@ -521,5 +542,66 @@ mod tests {
         // 1 for hot + 20 for cold = 21; hot was never evicted by a clear-all.
         assert_eq!(mem.lookups(), 21);
         assert_eq!(cache.entries.len(), 4);
+    }
+
+    /// Rule 4: a late host lookup started before an invalidation must not repopulate the cache.
+    #[tokio::test]
+    async fn late_host_lookup_from_before_invalidation_is_not_stored() {
+        use tokio::sync::Notify;
+
+        struct GatedLookup {
+            entered: Notify,
+            release: Notify,
+            value: Mutex<Option<Resolved>>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl HostLookup for GatedLookup {
+            async fn lookup(&self, _host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let v = *self.value.lock().unwrap();
+                if n == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let r1 = Resolved {
+            tenant_id: TenantId::new(),
+            app_id: NodeId::new(),
+            deployment_id: Uuid::now_v7(),
+        };
+        let r2 = Resolved {
+            deployment_id: Uuid::now_v7(),
+            ..r1
+        };
+        let lookup = Arc::new(GatedLookup {
+            entered: Notify::new(),
+            release: Notify::new(),
+            value: Mutex::new(Some(r1)),
+            calls: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(HostCache::new(lookup.clone()));
+        let host = parse("garden.acme.ruumapps.localhost", D).unwrap();
+
+        let cache_bg = cache.clone();
+        let host_bg = host.clone();
+        let inflight = tokio::spawn(async move { cache_bg.lookup(&host_bg).await.unwrap() });
+        lookup.entered.notified().await;
+
+        // A deployment switches live to r2 and invalidation arrives before inflight finishes.
+        *lookup.value.lock().unwrap() = Some(r2);
+        cache.invalidate_app(r1.tenant_id, r1.app_id);
+
+        lookup.release.notify_one();
+        assert_eq!(inflight.await.unwrap(), Some(r1));
+
+        // Cache was NOT poisoned with r1; next lookup fetches r2.
+        assert_eq!(cache.get_cached(&host), None);
+        assert_eq!(cache.lookup(&host).await.unwrap(), Some(r2));
+        assert_eq!(lookup.calls.load(Ordering::SeqCst), 2);
     }
 }

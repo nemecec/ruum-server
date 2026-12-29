@@ -74,6 +74,13 @@ pub async fn services_with(
         let authz: Arc<dyn Authz> = services.authz.clone();
         tokio::spawn(outbox::run_worker(pool.clone(), authz, OUTBOX_EVERY));
         services.journal = Arc::new(PgJournal::new(pool.clone()));
+        services.gateway_feed = Arc::new(ruum_core::gateway_invalidations::GatewayFeed::new(
+            Arc::new(
+                ruum_core::gateway_invalidations::postgres::PgGatewayInvalidations::new(
+                    pool.clone(),
+                ),
+            ),
+        ));
         // The node store first: sharing, tags and search read nodes through it.
         let nodes: Arc<dyn NodeStore> =
             Arc::new(PgNodeStore::new(pool.clone(), services.authz.clone()));

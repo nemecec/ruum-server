@@ -769,6 +769,13 @@ impl AppStore for MemoryAppStore {
             hook.on_public_apps_revoked(&crate::publication::platform_ctx(tenant))
                 .await?;
         }
+        if change.public_apps.is_some()
+            && let Some(j) = &self.journal
+        {
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::tenant_apps_changed(tenant),
+            );
+        }
         Ok(after)
     }
 
@@ -923,6 +930,11 @@ impl AppStore for MemoryAppStore {
         });
         audit.record(ctx, entry).await?;
         undo.disarm();
+        if let Some(j) = &self.journal {
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
+            );
+        }
         Ok(Some(row))
     }
 
@@ -1059,6 +1071,11 @@ impl AppStore for MemoryAppStore {
         });
         audit.record(ctx, entry).await?;
         undo.disarm();
+        if let Some(j) = &self.journal {
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
+            );
+        }
         Ok(list)
     }
 
@@ -1228,6 +1245,15 @@ impl AppStore for MemoryAppStore {
                 m.moved_to = None;
             }
         }
+        drop(st);
+        if let Some(j) = &self.journal {
+            j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                tenant, node,
+            ));
+            j.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
+            );
+        }
         Ok(())
     }
 
@@ -1245,6 +1271,15 @@ impl AppStore for MemoryAppStore {
                 .push((v, row.id));
         }
         st.deployments.insert((tenant, row.id), row.clone());
+        drop(st);
+        if (d.is_release() || row.state == DeploymentState::Ready)
+            && let Some(j) = &self.journal
+        {
+            j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                tenant,
+                d.app_node_id,
+            ));
+        }
         Ok(row)
     }
 
@@ -1353,13 +1388,21 @@ impl AppStore for MemoryAppStore {
         id: Uuid,
         state: DeploymentState,
     ) -> Result<bool> {
-        Ok(match self.st().deployments.get_mut(&(tenant, id)) {
+        let app = match self.st().deployments.get_mut(&(tenant, id)) {
             Some(d) => {
                 d.state = state;
-                true
+                Some(d.app_node_id)
             }
-            None => false,
-        })
+            None => None,
+        };
+        if let Some(app) = app
+            && let Some(j) = &self.journal
+        {
+            j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                tenant, app,
+            ));
+        }
+        Ok(app.is_some())
     }
 
     async fn update_stages(&self, tenant: TenantId, id: Uuid, stages: &Value) -> Result<bool> {
@@ -2225,6 +2268,18 @@ impl AppStore for MemoryAppStore {
                     app_node_id: d.app_node_id,
                     id: d.id,
                 });
+            }
+        }
+        drop(st);
+        if let Some(j) = &self.journal {
+            let mut apps = std::collections::BTreeSet::new();
+            for e in &out {
+                apps.insert((e.tenant_id, e.app_node_id));
+            }
+            for (tenant, app) in apps {
+                j.record_invalidation(crate::gateway_invalidations::NewInvalidation::app_changed(
+                    tenant, app,
+                ));
             }
         }
         Ok(out)

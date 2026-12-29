@@ -1037,6 +1037,11 @@ async fn approval_in(
             .bind(&change.by)
             .execute(&mut *tx)
             .await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut *tx,
+            &crate::gateway_invalidations::NewInvalidation::tenant_apps_changed(tenant),
+        )
+        .await?;
     }
     if let Some(d) = change.custom_domains {
         sqlx::query(
@@ -1133,6 +1138,13 @@ impl PgAppStore {
                 previous,
                 DeploymentState::Superseded,
                 now,
+            )
+            .await?;
+        }
+        if release.is_some() || row.state == DeploymentState::Ready {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::app_changed(tenant, d.app_node_id),
             )
             .await?;
         }
@@ -1433,6 +1445,11 @@ impl AppStore for PgAppStore {
         .await?;
         // The audit entry of the reuse commits with it, or nothing does.
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(ctx.tenant),
+        )
+        .await?;
         tx.commit().await?;
         Ok(Some(row))
     }
@@ -1603,6 +1620,11 @@ impl AppStore for PgAppStore {
         .fetch_all(&mut *tx)
         .await?;
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
+        )
+        .await?;
         tx.commit().await?;
         Ok(list)
     }
@@ -1776,6 +1798,16 @@ impl AppStore for PgAppStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::app_changed(tenant, node),
+        )
+        .await?;
+        crate::gateway_invalidations::postgres::record_in(
+            &mut tx,
+            &crate::gateway_invalidations::NewInvalidation::moved_changed(tenant),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1950,17 +1982,24 @@ impl AppStore for PgAppStore {
         state: DeploymentState,
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let done = sqlx::query(
+        let app: Option<NodeId> = sqlx::query_scalar(
             "update app_deployments set state = $3::text::app_deployment_state \
-             where tenant_id = $1 and id = $2",
+             where tenant_id = $1 and id = $2 returning app_node_id",
         )
         .bind(tenant)
         .bind(id)
         .bind(state.as_str())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some(app) = app {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::app_changed(tenant, app),
+            )
+            .await?;
+        }
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        Ok(app.is_some())
     }
 
     async fn update_stages(&self, tenant: TenantId, id: Uuid, stages: &Value) -> Result<bool> {
@@ -3240,8 +3279,8 @@ impl AppStore for PgAppStore {
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
-        tx.commit().await?;
-        rows.iter()
+        let expired: Vec<ExpiredPreview> = rows
+            .iter()
             .map(|r| {
                 Ok(ExpiredPreview {
                     tenant_id: r.try_get("tenant_id")?,
@@ -3249,7 +3288,20 @@ impl AppStore for PgAppStore {
                     id: r.try_get("id")?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let mut apps = std::collections::BTreeSet::new();
+        for e in &expired {
+            apps.insert((e.tenant_id, e.app_node_id));
+        }
+        for (tenant, app) in apps {
+            crate::gateway_invalidations::postgres::record_in(
+                &mut tx,
+                &crate::gateway_invalidations::NewInvalidation::app_changed(tenant, app),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(expired)
     }
 
     async fn renew_preview_run(

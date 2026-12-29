@@ -336,6 +336,13 @@ async fn main() -> anyhow::Result<()> {
         services.clone(),
         ruum_core::apps::rollback::WATCH_EVERY,
     ));
+    // The changes that every gateway has heard of (card GW-FEED).
+    tokio::spawn(
+        services
+            .gateway_feed
+            .clone()
+            .run_sweeper(ruum_core::gateway_invalidations::SWEEP_EVERY),
+    );
     let state = AppState::new(
         services.clone(),
         ApiConfig {

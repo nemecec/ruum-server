@@ -241,10 +241,10 @@ pub mod gateway {
     use crate::state::AppState;
     use axum::Router;
     use axum::body::Body;
-    use axum::extract::{Json, State};
+    use axum::extract::{Json, Query, State};
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{IntoResponse, Response};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use ruum_core::apps::settings::{Access, WidgetPosition};
     use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
@@ -296,6 +296,15 @@ pub mod gateway {
         std::time::Duration::from_secs(ACTIVITY_TIMEOUT_SECS - 10);
     /// How far a slot start may lie in the future of the core's clock (clock skew).
     const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
+    /// How many requests for changes ([`invalidations`]) one server process answers at a time. A
+    /// gateway sends one, so this is far more than there are gateways.
+    pub const MAX_INVALIDATION_WAITERS: usize = 32;
+
+    #[derive(serde::Deserialize)]
+    struct InvalidationsQuery {
+        after: Option<String>,
+        wait: Option<u64>,
+    }
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
@@ -317,6 +326,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/reports/file"), post(reports_file))
             .route(&format!("{PREFIX}/metrics"), post(metrics))
             .route(&format!("{PREFIX}/activity"), post(activity))
+            .route(&format!("{PREFIX}/invalidations"), get(invalidations))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -774,6 +784,7 @@ pub mod gateway {
             allowed,
             roles,
             admitted,
+            session_id: Some(session.id),
         }))
     }
 
@@ -1477,6 +1488,44 @@ pub mod gateway {
             Ok(Some(info)) => Json(info).into_response(),
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => failed("partner key", e),
+        }
+    }
+
+    /// `GET /internal/gateway/v1/invalidations?after=<cursor>&wait=<seconds>` (card GW-FEED,
+    /// backlog T-190): what the gateway must drop from its caches, only IDs, kinds and host names
+    /// ([`ruum_core::gateway_invalidations`]). `after=latest` gives a cursor that begins now.
+    /// Waits up to `wait` seconds for a change, without a database connection of its own.
+    async fn invalidations(
+        State(s): State<AppState>,
+        headers: HeaderMap,
+        Query(q): Query<InvalidationsQuery>,
+    ) -> Response {
+        use ruum_core::gateway_invalidations::MAX_WAIT_SECS;
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let Ok(_slot) = s.gateway_invalidation_waiters.try_acquire() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+            )
+                .into_response();
+        };
+        let feed = &s.services.gateway_feed;
+        let page = match q.after.as_deref() {
+            None | Some("latest") => feed.latest().await,
+            Some(cursor) => {
+                let wait = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
+                feed.wait_after(cursor, std::time::Duration::from_secs(wait))
+                    .await
+            }
+        };
+        match page {
+            Ok(page) => Json(page).into_response(),
+            Err(ruum_core::Error::Api(e)) if e.code == ruum_core::ErrorCode::BadRequest => {
+                StatusCode::BAD_REQUEST.into_response()
+            }
+            Err(e) => failed("invalidations", e),
         }
     }
 
@@ -3188,5 +3237,169 @@ mod tests {
         assert_eq!(ask(&on, "unknown.example.ee").await, StatusCode::NOT_FOUND);
         assert_eq!(ask(&on, "evil.ruum.space").await, StatusCode::NOT_FOUND);
         assert_eq!(ask(&on, "evil.ruumapps.net").await, StatusCode::NOT_FOUND);
+    }
+
+    /// Rule 6: `GET /internal/gateway/v1/invalidations` requires the gateway's bearer token,
+    /// is served only on the internal listener (not on the public router), bounds concurrent
+    /// waiters, returns only IDs/kinds/hosts, and wakes immediately on commit.
+    #[tokio::test]
+    async fn invalidations_endpoint_auth_bounds_and_long_poll() {
+        use ruum_core::gateway_invalidations::{FeedPage, NewInvalidation};
+        use ruum_core::identity::app_sign_in::wire::PREFIX;
+
+        const TOKEN: &str = "gw-feed-test-token-0123456789abcdef";
+        let (services, handles) = ruum_core::Services::in_memory_with_handles();
+        let state =
+            AppState::new(services, crate::ApiConfig::default()).with_invalidation_waiter_limit(1);
+
+        async fn get_inv(app: Router, uri: String, auth: Option<&str>) -> axum::response::Response {
+            let mut b = Request::builder().method("GET").uri(uri);
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap()
+        }
+
+        let internal = gateway::router(state.clone());
+        let good = format!("Bearer {TOKEN}");
+
+        // Without configured credential -> 401.
+        assert_eq!(
+            get_inv(
+                internal.clone(),
+                format!("{PREFIX}/invalidations?after=latest"),
+                Some(&good)
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Configure gateway credential.
+        let auth = ruum_core::telemetry::source::BrowserSourceAuthenticator::with_token(
+            ruum_core::runtime::SecretValue::new(TOKEN),
+        );
+        state
+            .services
+            .telemetry
+            .set_browser_auth(std::sync::Arc::new(auth));
+
+        // Missing or wrong credential -> 401.
+        assert_eq!(
+            get_inv(
+                internal.clone(),
+                format!("{PREFIX}/invalidations?after=latest"),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get_inv(
+                internal.clone(),
+                format!("{PREFIX}/invalidations?after=latest"),
+                Some("Bearer wrong-token")
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Public platform router MUST NOT expose the internal invalidations path (404).
+        let public = crate::router(state.clone());
+        assert_eq!(
+            get_inv(
+                public,
+                format!("{PREFIX}/invalidations?after=latest"),
+                Some(&good)
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Valid latest cursor returns empty items.
+        let resp = get_inv(
+            internal.clone(),
+            format!("{PREFIX}/invalidations?after=latest"),
+            Some(&good),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let head: FeedPage = serde_json::from_slice(&bytes).unwrap();
+        assert!(!head.resync);
+        assert!(head.items.is_empty());
+
+        // Malformed cursor -> 400.
+        assert_eq!(
+            get_inv(
+                internal.clone(),
+                format!("{PREFIX}/invalidations?after=not-a-cursor"),
+                Some(&good)
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Long-poll waiter bound (limit = 1): first waiter blocks, second gets 503 with Retry-After,
+        // and committing an invalidation wakes the first waiter immediately with minimal fields.
+        let uri = format!("{PREFIX}/invalidations?after={}&wait=10", head.cursor);
+        let first_app = internal.clone();
+        let first_uri = uri.clone();
+        let first_auth = good.clone();
+        let first =
+            tokio::spawn(async move { get_inv(first_app, first_uri, Some(&first_auth)).await });
+        while state.gateway_invalidation_waiters.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = get_inv(internal.clone(), uri, Some(&good)).await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            second
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
+            "1"
+        );
+
+        let tid = TenantId::new();
+        let app_id = ruum_core::NodeId::new();
+        handles
+            .gateway_invalidations
+            .record(NewInvalidation::domain_changed(
+                tid,
+                Some(app_id),
+                Some("shop.example.ee"),
+            ));
+
+        let woke = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("long poll must wake quickly")
+            .unwrap();
+        assert_eq!(woke.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(woke.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let raw_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let item_obj = raw_json["items"][0].as_object().unwrap();
+        // Rule 6: only IDs, kind and host names — never emails, secrets or payloads.
+        for key in item_obj.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "kind" | "tenant_id" | "app_id" | "target_id" | "host"
+                ),
+                "unexpected field in invalidation wire item: {key}"
+            );
+        }
+        let page: FeedPage = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].kind, "domain_changed");
+        assert_eq!(page.items[0].host.as_deref(), Some("shop.example.ee"));
     }
 }
