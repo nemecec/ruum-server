@@ -210,7 +210,10 @@ export function MembersPage() {
           confirmLabel={t('members.toGuest.confirm')}
           onConfirm={() => changeRole(toGuest, 'guest')}
           onInvitationCancelled={invitationCancelled}
-          onClose={() => setToGuest(null)}
+          onClose={() => {
+            setToGuest(null)
+            invitations.reload()
+          }}
         />
       )}
       {toMember && (
@@ -218,7 +221,10 @@ export function MembersPage() {
           member={toMember}
           space={tenant.name}
           onInvitationCancelled={invitationCancelled}
-          onClose={() => setToMember(null)}
+          onClose={() => {
+            setToMember(null)
+            invitations.reload()
+          }}
           onConfirm={(content_role) =>
             update(toMember, { role: 'member', content_role }, t('members.changed', { name: toMember.display_name, role: memberRoleInline.member }))
           }
@@ -238,7 +244,10 @@ export function MembersPage() {
             ? changeContent(lowering.member, lowering.target.content_role)
             : changeRole(lowering.member, lowering.target.role)}
           onInvitationCancelled={invitationCancelled}
-          onClose={() => setLowering(null)}
+          onClose={() => {
+            setLowering(null)
+            invitations.reload()
+          }}
         />
       )}
       {removing && (
@@ -250,7 +259,10 @@ export function MembersPage() {
           confirmLabel={t('members.remove.label', { name: removing.display_name })}
           danger
           onInvitationCancelled={invitationCancelled}
-          onClose={() => setRemoving(null)}
+          onClose={() => {
+            setRemoving(null)
+            invitations.reload()
+          }}
           onConfirm={async () => {
             await unwrap(
               client.DELETE('/v1/tenants/{tenant_id}/members/{user_id}', {
@@ -450,7 +462,11 @@ function MemberConfirmDialog({ member, target, onInvitationCancelled, ...props }
           {...cancelInvitationTexts(cancelling)}
           danger
           onConfirm={async () => {
-            await cancelInvitation(member.tenant_id, cancelling)
+            try {
+              await cancelInvitation(member.tenant_id, cancelling)
+            } catch (e) {
+              if (!(e instanceof RuumApiError && e.status === 404)) throw e
+            }
             drop(cancelling.id)
             onInvitationCancelled(cancelling.id)
           }}

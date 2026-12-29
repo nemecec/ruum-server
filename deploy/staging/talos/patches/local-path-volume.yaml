@@ -1,4 +1,4 @@
-# Storage for local-path-provisioner (CNPG data, NATS file store; plan 3.5).
+# Storage for local-path-provisioner (CNPG data; plan 3.5).
 #
 # Talos v1.14 has no kubelet extraMounts, and the kubelet sees /var/mnt read-only. Only a user
 # volume makes a writable host path: Talos mounts it at /var/mnt/<name> and propagates that mount

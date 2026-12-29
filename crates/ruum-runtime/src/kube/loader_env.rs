@@ -6,7 +6,7 @@
 //! before read a moved record as one whose values are secret, so a rolling update and a rollback
 //! work. The same holds for the address of the Kubernetes API in a manifest's `env` (card SBX-3).
 
-use super::{Inner, KubeDriver, check_record_size, object_name, pod, seal};
+use super::{Inner, KubeDriver, SEAL_TRIES, check_record_size, object_name, pod, seal};
 use pod::Record;
 use ruum_core::runtime::{InstanceId, RuntimeError};
 
@@ -64,27 +64,33 @@ impl KubeDriver {
         let internal = |reason: &str| RuntimeError::Internal {
             reason: reason.to_owned(),
         };
-        let (mut rec, rv, uid) = inner.record_with_uid(id).await?;
-        let mut s = inner
-            .unsealed(&rec, &uid)
-            .ok_or_else(|| internal("the seal does not open"))?;
-        for e in &mut rec.env {
-            if pod::steers_programs(&e.name)
-                && let Some(i) = s.env.iter().position(|(n, _)| *n == e.name)
-            {
-                e.value = Some(s.env.remove(i).1);
+        for _ in 0..SEAL_TRIES {
+            let (mut rec, rv, uid) = inner.record_with_uid(id).await?;
+            let mut s = inner
+                .unsealed(&rec, &uid)
+                .ok_or_else(|| internal("the seal does not open"))?;
+            if !inner.fresh_gen(&rec, &uid, s.generation).await? {
+                continue;
             }
+            for e in &mut rec.env {
+                if pod::steers_programs(&e.name)
+                    && let Some(i) = s.env.iter().position(|(n, _)| *n == e.name)
+                {
+                    e.value = Some(s.env.remove(i).1);
+                }
+            }
+            s.generation += 1;
+            s.digest = pod::fixed_digest(&rec);
+            rec.sealed = Some(
+                seal::seal(inner.key(), &object_name(id), &uid, &s)
+                    .map_err(|reason| internal(&reason))?,
+            );
+            if !inner.put(&rec, &rv).await? {
+                continue;
+            }
+            inner.fresh_gen(&rec, &uid, s.generation).await?;
+            return Ok(());
         }
-        s.generation += 1;
-        s.digest = pod::fixed_digest(&rec);
-        rec.sealed = Some(
-            seal::seal(inner.key(), &object_name(id), &uid, &s)
-                .map_err(|reason| internal(&reason))?,
-        );
-        if !inner.put(&rec, &rv).await? {
-            return Err(internal("the record changed"));
-        }
-        inner.fresh_gen(&rec, &uid, s.generation).await?;
-        Ok(())
+        Err(internal("the record changed"))
     }
 }

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
-import { ConfirmDialog } from './Dialog'
+import { ConfirmButton, ConfirmDialog, Dialog } from './Dialog'
 
 it('waits for the action before closing and keeps the dialog usable after a refusal', async () => {
   const user = userEvent.setup()
@@ -18,4 +18,29 @@ it('waits for the action before closing and keeps the dialog usable after a refu
   await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled())
   await user.click(screen.getByRole('button', { name: 'Cancel' }))
   expect(close).toHaveBeenCalledTimes(1)
+})
+
+it('cancelling a ConfirmButton inside a Dialog closes only the confirmation dialog', async () => {
+  const user = userEvent.setup()
+  const outerClose = vi.fn()
+  render(
+    <Dialog title="Share" open onClose={outerClose}>
+      <ConfirmButton
+        label="Revoke"
+        title="Revoke link"
+        message="Stop this link from working?"
+        confirmLabel="Revoke link"
+        onConfirm={vi.fn()}
+      />
+    </Dialog>,
+  )
+  await user.click(screen.getByRole('button', { name: 'Revoke' }))
+  const outer = screen.getByRole('dialog', { name: 'Share' })
+  const inner = screen.getByRole('dialog', { name: 'Revoke link' })
+  fireEvent(inner, new Event('cancel', { cancelable: true }))
+  expect(screen.queryByRole('dialog', { name: 'Revoke link' })).not.toBeInTheDocument()
+  expect(outerClose).not.toHaveBeenCalled()
+  expect(outer).toBeInTheDocument()
+  fireEvent(outer, new Event('cancel', { cancelable: true }))
+  expect(outerClose).toHaveBeenCalledTimes(1)
 })

@@ -16,8 +16,9 @@
 # another worktree gave the file an older time (backlog B-41, B-62). Unchanged files keep their
 # time on the server. The command gets:
 #   - the settings of the dev stack (`scripts/dev.sh env` of the base copy ~/ruum-server);
-#   - CARGO_TARGET_DIR=~/targets/<name> and CARGO_INCREMENTAL=0, so agents never wait for one
-#     another's cargo lock;
+#   - CARGO_TARGET_DIR=~/targets/<name>, CARGO_INCREMENTAL=0, and CARGO_BUILD_JOBS=6 (the caller
+#     can override CARGO_BUILD_JOBS), so agents never wait for one another's cargo lock or exhaust
+#     memory with too many parallel compilers;
 #   - its own Postgres: the container pg-<name> (the stack's image, its own port), started or
 #     reused, in DATABASE_URL and TEST_DATABASE_URL;
 #   - its own SpiceDB: the container spicedb-<name> (memory datastore, its own ports), started or
@@ -60,10 +61,12 @@
 #     its memory does not show yet. The wait ends after BUILDBOX_MEM_WAIT_SECONDS (3600).
 #   - The command is stopped when it writes more than BUILDBOX_MAX_OUTPUT_MB (256) of output, when
 #     its cargo targets grow by more than BUILDBOX_MAX_TARGET_MB (102400; targets of 33 to 56
-#     GB were measured), or when the rest of its worktree and TMPDIR grow by more than BUILDBOX_MAX_DISK_MB (20480).
+#     GB were measured), when the rest of its worktree and TMPDIR grow by more than
+#     BUILDBOX_MAX_DISK_MB (20480), or when its Docker volumes (its databases and any volumes the
+#     run creates) grow by more than BUILDBOX_MAX_VOLUME_MB (20480).
 #   - With less than BUILDBOX_MIN_FREE_DISK_MB (10240) of free disk nothing starts, and of the runs
-#     that go on only the one that grows most in that minute is stopped. What a run writes in a
-#     Docker volume (its databases) is not measured.
+#     that go on only the one that grows most in that minute (including its Docker volumes) is
+#     stopped.
 #
 # One run at a time per name: a call for a name whose command still runs, or that another call
 # prepares, changes nothing and exits 75 (backlog B-64). Use a second name for side work. A
@@ -91,7 +94,8 @@ RECONNECT="${BUILDBOX_RECONNECT_SECONDS:-1800}"
 PAUSE="${BUILDBOX_RECONNECT_PAUSE:-10}"
 # Passed to the server when they are set; supervise.py has the defaults.
 GUARDS=(BUILDBOX_MIN_FREE_MB BUILDBOX_MEM_WAIT_SECONDS BUILDBOX_MEM_POLL BUILDBOX_MAX_OUTPUT_MB
-  BUILDBOX_MAX_TARGET_MB BUILDBOX_MAX_DISK_MB BUILDBOX_MIN_FREE_DISK_MB BUILDBOX_DISK_POLL)
+  BUILDBOX_MAX_TARGET_MB BUILDBOX_MAX_DISK_MB BUILDBOX_MAX_VOLUME_MB BUILDBOX_MIN_FREE_DISK_MB
+  BUILDBOX_DISK_POLL)
 
 say() { printf '\033[1;34mbuildbox:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31mbuildbox error:\033[0m %s\n' "$*" >&2; exit 2; }
@@ -353,7 +357,7 @@ SQL
     fi
     export DATABASE_URL=postgres://ruum:$ruum_pw@127.0.0.1:$pg/ruum
     export TEST_DATABASE_URL=postgres://ruum:$ruum_pw@127.0.0.1:$pg/ruum_test
-    export CARGO_TARGET_DIR=$T CARGO_INCREMENTAL=0 BUILDBOX_NAME=$name
+    export CARGO_TARGET_DIR=$T CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-6} BUILDBOX_NAME=$name
     # The agent's dev root: the e2e scripts read `dev.sh env` from it, so they get the agent's
     # Postgres and SpiceDB (the BUILDBOX_* settings), and the rest of the shared stack.
     export BUILDBOX_DATABASE_URL=$DATABASE_URL BUILDBOX_TEST_DATABASE_URL=$TEST_DATABASE_URL
@@ -542,6 +546,10 @@ for g in "${GUARDS[@]}"; do
   [[ "${!g}" =~ ^[0-9]{1,9}(\.[0-9]+)?$ ]] || die "$g must be a number"
   guards+="export $g=${!g}"$'\n'
 done
+if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+  [[ "$CARGO_BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || die "CARGO_BUILD_JOBS must be a positive integer"
+  guards+="export CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"$'\n'
+fi
 REMOTE="$RUNID_LIB"$'\n'"RUNID_LIB=$(printf %q "$RUNID_LIB")"$'\n'"SUPERVISE_PY=$(printf %q "$(cat "$HERE/supervise.py")")"$'\n'"$guards$REMOTE"
 LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/buildbox.XXXXXX")"
 TOKEN="" RUN="" FOLLOW="" ATTACH=""

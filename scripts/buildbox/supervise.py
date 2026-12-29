@@ -246,24 +246,127 @@ def disk_bytes(paths):
     return total
 
 
+def parse_docker_size(text):
+    """Parses a human size from `docker system df -v` (e.g. '0B', '62.4MB', '1.5GiB')."""
+    text = text.strip()
+    units = (
+        ("TiB", 1024**4),
+        ("GiB", 1024**3),
+        ("MiB", 1024**2),
+        ("KiB", 1024),
+        ("TB", 1000**4),
+        ("GB", 1000**3),
+        ("MB", 1000**2),
+        ("kB", 1000),
+        ("KB", 1000),
+        ("B", 1),
+    )
+    for suffix, mult in units:
+        if text.endswith(suffix):
+            try:
+                return int(float(text[: -len(suffix)]) * mult)
+            except ValueError:
+                return 0
+    return 0
+
+
+def docker_volume_bytes(name, run):
+    """Bytes in the Docker volumes of this key's containers and this run, or None on error."""
+    def run_docker(*args):
+        try:
+            r = subprocess.run(
+                ["docker", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    containers, vols = set(), set()
+    for flt in (
+        f"label=ruum.buildbox.name={name}" if name else None,
+        f"label=ruum.buildbox.run={run}" if run else None,
+    ):
+        if not flt:
+            continue
+        out = run_docker("ps", "-aq", "--filter", flt)
+        if out is None:
+            return None
+        containers.update(out.split())
+    if run:
+        out = run_docker("volume", "ls", "-q", "--filter", f"label=ruum.buildbox.run={run}")
+        if out is None:
+            return None
+        vols.update(out.split())
+    if containers:
+        out = run_docker(
+            "inspect",
+            "--format",
+            '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}\n{{end}}{{end}}',
+            *sorted(containers),
+        )
+        if out is None:
+            return None
+        vols.update(out.split())
+    if not vols:
+        return 0
+    df = run_docker("system", "df", "-v")
+    if df is None:
+        return None
+    total = 0
+    in_volumes = False
+    for line in df.splitlines():
+        if line.startswith("VOLUME NAME"):
+            in_volumes = True
+            continue
+        if in_volumes:
+            if not line.strip():
+                break
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] in vols:
+                total += parse_docker_size(parts[-1])
+    return total
+
+
 class Guard:
     """Finds the reason to stop the run, if there is one."""
 
-    def __init__(self, shared):
+    def __init__(self, shared, run=""):
         self.shared = shared
+        self.name = os.environ.get("BUILDBOX_NAME", "")
+        self.run = run
         self.worktree = os.environ["BUILDBOX_WORKTREE"]
         self.target = os.environ["CARGO_TARGET_DIR"]
         self.tmp = os.environ["TMPDIR"]
         self.max_output = setting("BUILDBOX_MAX_OUTPUT_MB", 256) * MIB
         self.max_target = setting("BUILDBOX_MAX_TARGET_MB", 102400) * MIB
         self.max_disk = setting("BUILDBOX_MAX_DISK_MB", 20480) * MIB
+        self.max_volume = setting("BUILDBOX_MAX_VOLUME_MB", 20480) * MIB
         self.min_free = setting("BUILDBOX_MIN_FREE_DISK_MB", 10240) * MIB
         self.poll = setting("BUILDBOX_DISK_POLL", 10)
         self.said_older = False
         self.asked = None  # under the floor: since when this run waits for new notes of the others
+        self.first_volumes = None
+        self.last_volumes = 0
         self.first = self.measure()
+        self.volume_growth()
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
+
+    def volume_growth(self):
+        if not (self.max_volume or self.min_free):
+            return 0
+        measured = docker_volume_bytes(self.name, self.run)
+        if measured is not None:
+            if self.first_volumes is None:
+                self.first_volumes = measured
+            self.last_volumes = measured
+        if self.first_volumes is None:
+            return 0
+        return max(self.last_volumes - self.first_volumes, 0)
 
     def measure(self):
         """Bytes of the cargo targets of this name, and of the rest of what is its own."""
@@ -292,15 +395,21 @@ class Guard:
             return None
         looked = time.time()
         target, rest = (now - first for now, first in zip(self.measure(), self.first))
+        volumes = self.volume_growth()
         now = time.monotonic()
         self.next = now + self.poll
         if self.max_target and target > self.max_target:
             return f"its cargo target grew by {target // MIB} MiB (BUILDBOX_MAX_TARGET_MB={self.max_target // MIB:.0f})"
         if self.max_disk and rest > self.max_disk:
             return f"its worktree and TMPDIR grew by {rest // MIB} MiB (BUILDBOX_MAX_DISK_MB={self.max_disk // MIB:.0f})"
-        return self.fills_the_disk(now, looked, target + rest + output) if self.min_free else None
+        if self.max_volume and volumes > self.max_volume:
+            return (
+                f"its Docker volumes grew by {volumes // MIB} MiB"
+                f" (total {self.last_volumes // MIB} MiB, BUILDBOX_MAX_VOLUME_MB={self.max_volume // MIB:.0f})"
+            )
+        return self.fills_the_disk(now, looked, target + rest + volumes + output, volumes) if self.min_free else None
 
-    def fills_the_disk(self, now, looked, total):
+    def fills_the_disk(self, now, looked, total, volumes=0):
         """Under the floor only the run that grows most now is stopped, one per window."""
         self.seen.append((now, total))
         while len(self.seen) > 2 and self.seen[1][0] <= now - WINDOW_SECONDS:
@@ -330,9 +439,14 @@ class Guard:
                 self.said_older = True
                 return None
             os.utime(self.shared.stopped)  # when this fails, this run is not stopped
+        vol_note = (
+            f" (Docker volumes grew by {volumes // MIB} MiB, total {self.last_volumes // MIB} MiB)"
+            if volumes >= MIB
+            else ""
+        )
         return (
             f"only {free // MIB} MiB of disk are free (BUILDBOX_MIN_FREE_DISK_MB={self.min_free // MIB:.0f}),"
-            f" and this run grows most: {grown // MIB} MiB in the last minute"
+            f" and this run grows most: {grown // MIB} MiB in the last minute{vol_note}"
         )
 
 
@@ -413,7 +527,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         os.unlink(pidfile)
         shared.forget()
 
-    guard = Guard(shared)  # before the wait: it reads the whole target, and the start must follow the wait
+    guard = Guard(shared, run)  # before the wait: it reads the whole target, and the start must follow the wait
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
     if guard.min_free and guard.free() < guard.min_free:

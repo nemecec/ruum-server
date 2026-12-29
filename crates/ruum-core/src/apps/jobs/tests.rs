@@ -60,12 +60,17 @@ fn a_manifest_has_at_most_ten_jobs() {
 
 #[test]
 fn jobs_need_a_scheduler() {
-    use crate::apps::deployments::fail_closed;
+    use crate::apps::deployments::{DeployFeatures, fail_closed};
     let m = manifest(json!({ "a": { "schedule": "0 3 * * *", "path": "/a" } }));
-    assert!(fail_closed(&m, true, true, false, false, false).is_err());
-    assert!(fail_closed(&m, true, true, true, false, false).is_ok());
+    let base = DeployFeatures {
+        node22: true,
+        secrets: true,
+        ..DeployFeatures::default()
+    };
+    assert!(fail_closed(&m, base).is_err());
+    assert!(fail_closed(&m, DeployFeatures { jobs: true, ..base }).is_ok());
     // An app without jobs needs none.
-    assert!(fail_closed(&manifest(json!({})), true, true, false, false, false).is_ok());
+    assert!(fail_closed(&manifest(json!({})), base).is_ok());
 }
 
 #[test]

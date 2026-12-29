@@ -43,9 +43,9 @@ echo "docker $*" >>"$FAKE/calls"
 objects() { local f; for f in "$FAKE/$1".*; do [[ -e "$f" ]] && echo "${f##*/"$1".}"; done; }
 case "$1 ${2:-}" in
   "run "*)
-    run="" name="" ; for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
+    run="" name="" key="" ; for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; ruum.buildbox.name=*) key="${a#*=}" ;; esac; done
     while [[ $# -gt 0 ]]; do [[ "$1" != --name ]] || name="$2"; shift; done
-    [[ -z "$name" ]] || printf 'run=%s\nname=%s\nimage=plain\n' "$run" "$name" >"$FAKE/container.$name"
+    [[ -z "$name" ]] || printf 'run=%s\nname=%s\nkey=%s\nimage=plain\n' "$run" "$name" "$key" >"$FAKE/container.$name"
     echo "$name" ;;
   "network create") for a in "$@"; do case "$a" in ruum.buildbox.run=*) run="${a#*=}" ;; esac; done
     printf 'run=%s\n' "${run:-}" >"$FAKE/network.${!#}" ;;
@@ -53,6 +53,12 @@ case "$1 ${2:-}" in
     printf 'run=%s\n' "${run:-}" >"$FAKE/volume.${!#}" ;;
   "ps "*)
     case "$*" in
+      *label=ruum.buildbox.name=*)
+        want="${*##*label=ruum.buildbox.name=}"; want="${want%% *}"
+        for c in $(objects container); do [[ "$(get "container.$c" key)" != "$want" ]] || echo "$c"; done ;;
+      *label=ruum.buildbox.run=*)
+        want="${*##*label=ruum.buildbox.run=}"; want="${want%% *}"
+        for c in $(objects container); do [[ "$(get "container.$c" run)" != "$want" ]] || echo "$c"; done ;;
       *label=ruum.buildbox.run*) for c in $(objects container); do [[ -z "$(get "container.$c" run)" ]] || echo "$c"; done ;;
       *label=ruum.test*) for c in $(objects container); do [[ -z "$(get "container.$c" test)" ]] || echo "$c $(get "container.$c" run)"; done ;;
       *name=^/*) n="${!#}"; n="${n#name=^/}"; for c in $(objects container); do [[ "$c$" != "$n" ]] || echo "$c"; done; exit 0 ;;
@@ -62,6 +68,9 @@ case "$1 ${2:-}" in
   "volume ls")
     case "$*" in
       *dangling*) for v in $(objects anon); do echo "$v"; done ;;
+      *label=ruum.buildbox.run=*)
+        want="${*##*label=ruum.buildbox.run=}"; want="${want%% *}"
+        for v in $(objects volume); do [[ "$(get "volume.$v" run)" != "$want" ]] || echo "$v"; done ;;
       *) for v in $(objects volume); do [[ -z "$(get "volume.$v" run)" ]] || echo "$v $(get "volume.$v" run)"; done ;;
     esac ;;
   "volume inspect") echo "$(get "anon.${!#}" made) $(get "anon.${!#}" run)" ;;
@@ -76,9 +85,23 @@ case "$1 ${2:-}" in
     [[ ! -e "$FAKE/sticky" ]] || exit 1
     for c in "$@"; do rm -f "$FAKE/container.$c"; done ;;
   "builder prune") echo "Total: 0B" ;;
+  "system df")
+    printf 'Local Volumes space usage:\n\nVOLUME NAME   LINKS   SIZE\n'
+    for f in "$FAKE"/volsize.*; do
+      [[ -e "$f" ]] || continue
+      printf '%s   1   %s\n' "${f##*/volsize.}" "$(cat "$f")"
+    done ;;
   "inspect "*)
     c="${!#}"
     case "$*" in
+      *Mounts*)
+        shift
+        while [[ $# -gt 0 ]]; do
+          if [[ "$1" == --format ]]; then shift 2; continue; fi
+          v="$(get "container.$1" vol)"
+          [[ -z "$v" ]] || echo "$v"
+          shift
+        done ;;
       *HostPort*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" port) " ;;
       *ruum.buildbox.run*) [[ -e "$FAKE/container.$c" ]] || exit 1; echo "$(get "container.$c" run) $(get "container.$c" image) /$c agent=$(get "container.$c" agent) managed=$(get "container.$c" managed)" ;;
       *) echo "true x" ;; # the agent's containers run already
@@ -805,6 +828,31 @@ limited bash -c "$put" put $((9 * mb)) grown2 20
 is "$rc" 125 "a process that only got the PID of an older run does not turn the floor off"
 kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
+BOXENV=()
+
+echo "== run.sh: CARGO_BUILD_JOBS default and override (backlog O-106)"
+is "$(env -u CARGO_BUILD_JOBS PATH="$TMP/bin:$PATH" BUILDBOX_HOST=box BUILDBOX_KEY=/dev/null BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0 bash "$TMP/box/run.sh" "$K" "$TMP/tree" -- bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 6 "CARGO_BUILD_JOBS defaults to 6"
+BOXENV=(CARGO_BUILD_JOBS=3)
+is "$(box "$K" "$TMP/tree" -- bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 3 "caller can override CARGO_BUILD_JOBS before run.sh"
+BOXENV=()
+is "$(box "$K" "$TMP/tree" -- env CARGO_BUILD_JOBS=2 bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null)" 2 "caller can override CARGO_BUILD_JOBS with env"
+
+echo "== run.sh: Docker volume guard (backlog O-105)"
+printf 'name=pg-%sv1\nkey=%sv1\nvol=vol-%sv1\n' "$K" "$K" "$K" >"$FAKE/container.pg-${K}v1"
+printf 'name=pg-%sv2\nkey=%sv2\nvol=vol-%sv2\n' "$K" "$K" "$K" >"$FAKE/container.pg-${K}v2"
+echo 5MiB >"$FAKE/volsize.vol-${K}v1"
+echo 5MiB >"$FAKE/volsize.vol-${K}v2"
+BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2)
+(rc=0; box "${K}v1" "$TMP/tree" -- bash -c 'touch "$HOME/v1-started"; sleep 3' >/dev/null 2>"$TMP/vol.err1" || rc=$?; echo "$rc" >"$TMP/vrc1") &
+(rc=0; box "${K}v2" "$TMP/tree" -- bash -c 'touch "$HOME/v2-started"; sleep 20' >/dev/null 2>"$TMP/vol.err2" || rc=$?; echo "$rc" >"$TMP/vrc2") &
+until_file "$BOXHOME/v1-started" && until_file "$BOXHOME/v2-started" || bad "control: volume test runs did not start"
+# Only v2's volume grows past the 2 MiB growth limit (from 5 MiB to 9 MiB).
+echo 9MiB >"$FAKE/volsize.vol-${K}v2"
+wait
+is "$(cat "$TMP/vrc1" "$TMP/vrc2" | tr '\n' ' ')" "0 125 " "only the run whose own Docker volume grew over the limit is stopped"
+has "$(cat "$TMP/vol.err2")" "Docker volumes grew by 4 MiB (total 9 MiB, BUILDBOX_MAX_VOLUME_MB=2)" "... and run.sh prints its volume size and limit"
+rm -f "$FAKE/container.pg-${K}v1" "$FAKE/container.pg-${K}v2" "$FAKE/volsize.vol-${K}v1" "$FAKE/volsize.vol-${K}v2" "$BOXHOME/v1-started" "$BOXHOME/v2-started"
+for n in 1 2; do box "${K}v$n" --stop >/dev/null 2>&1; done
 BOXENV=()
 
 echo "== mutation_check.sh: compiler killed vs compile error (backlog B-78)"

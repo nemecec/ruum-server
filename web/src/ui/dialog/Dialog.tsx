@@ -70,7 +70,9 @@ export function Dialog(props: {
       aria-labelledby={titleId}
       aria-describedby={props.describedBy}
       onCancel={(e) => {
+        if (e.target !== e.currentTarget) return
         e.preventDefault()
+        e.stopPropagation()
         props.onClose()
       }}
     >

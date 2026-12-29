@@ -4,8 +4,11 @@
 #
 #   scripts/gen-all.sh            write the files
 #   scripts/gen-all.sh --check    write them, and exit 1 when one of them was out of date
-#   scripts/gen-all.sh --rust     also the two files that Rust tests write (needs cargo: run it on
-#                                 the build server and get them back with run.sh <key> --fetch)
+#   scripts/gen-all.sh --rust     also the two files that Rust tests write (needs cargo and
+#                                 web/node_modules; on the build server, where web/node_modules is
+#                                 not synced, run the tests directly with
+#                                 RUUM_WRITE_GALLERY_REFERENCE=1 or RUUM_UPDATE_MATRIX=1 and get
+#                                 the files back with run.sh <key> --fetch)
 #   scripts/gen-all.sh --list     print the files
 #
 # Needs node and the web dependencies (web/node_modules: `npm ci` in web/, or a link to another
