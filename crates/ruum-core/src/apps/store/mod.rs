@@ -291,6 +291,8 @@ pub struct RetiredSandboxSlot {
     pub deployment_id: Uuid,
     pub environment: Environment,
     pub instance_id: Uuid,
+    /// It is the instance of a start whose lease ran out, not one that ran.
+    pub pending: bool,
     pub secrets_rev: Option<i64>,
 }
 

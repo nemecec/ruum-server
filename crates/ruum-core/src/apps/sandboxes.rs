@@ -538,6 +538,8 @@ struct Slot {
     /// When the sweep last tried to replace the instance before its password ends (card
     /// DB-RENEW): the ones it tried longest ago come first.
     renew_tried: Option<(InstanceId, tokio::time::Instant)>,
+    /// When the sweep first saw that a release replaced the deployment (card LR-4).
+    drains_since: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1362,7 +1364,8 @@ impl Inner {
     /// Takes the next [`RETIRED_PAGE`] slots of retired deployments from the store into the map,
     /// where the sweep finds them (card LR-4, backlog I613-12): the process that started their
     /// instances may be gone. It goes on after the last slot it read, so slots whose stop always
-    /// fails never hide the next ones. A store error adds nothing.
+    /// fails never hide the next ones. A store error adds nothing. What a start left whose process
+    /// is gone stops here ([`Self::end_abandoned`]).
     async fn adopt_retired(&self) {
         let after = *self.retired_after.lock().expect("retired slots lock");
         let page = match self
@@ -1384,12 +1387,18 @@ impl Inner {
             let key = (s.tenant_id, s.deployment_id, runtime_env_of(s.environment));
             let epoch = self.current(&key).1;
             let id = InstanceId(s.instance_id);
-            self.adopt(&key, epoch, id, s.secrets_rev, s.app_node_id);
+            if s.pending {
+                self.end_abandoned(&key, id, s.app_node_id).await;
+            } else {
+                self.adopt(&key, epoch, id, s.secrets_rev, s.app_node_id);
+            }
         }
     }
 
     /// [`Self::draining`] for a deployment of `app`: only one that a publish or a person's
     /// rollback replaced. The one that an automatic rollback replaced is broken (`rolled_back`).
+    /// At most [`RELEASE_DRAIN`] from the first time that this process asked: each further release
+    /// has a later time.
     async fn draining_for(
         &self,
         app: &AppRow,
@@ -1407,7 +1416,17 @@ impl Inner {
             .get_deployment(app.tenant_id, app.node_id, live)
             .await
         {
-            Ok(Some(live)) => self.draining(&live, now).await,
+            Ok(Some(live)) => {
+                let key = (dep.tenant_id, dep.id, Environment::Live);
+                let since = {
+                    let mut slots = self.slots.lock().expect("sandbox slots lock");
+                    let slot = slots.entry(key).or_default();
+                    *slot
+                        .drains_since
+                        .get_or_insert_with(tokio::time::Instant::now)
+                };
+                since.elapsed() < self.drain.0 && self.draining(&live, now).await
+            }
             Ok(None) => false,
             // A store error stops nothing.
             Err(_) => true,
@@ -1459,11 +1478,18 @@ impl Inner {
     async fn hand_over(self: Arc<Self>, old: Uuid, live: DeploymentRow) {
         let (tenant, app) = (live.tenant_id, live.app_node_id);
         let key: Key = (tenant, old, Environment::Live);
-        let Ok(Some(slot)) = self.store.sandbox_slot(tenant, old, RecordEnv::Live).await else {
-            return;
-        };
-        let Some(id) = slot.instance.map(InstanceId) else {
-            return;
+        let id = loop {
+            let Ok(Some(slot)) = self.store.sandbox_slot(tenant, old, RecordEnv::Live).await else {
+                return;
+            };
+            match slot.instance {
+                Some(id) => break InstanceId(id),
+                // It still starts: the lease bounds that.
+                None if slot.pending.is_some() && slot.lease_live => {
+                    tokio::time::sleep(SLOT_POLL).await;
+                }
+                None => return,
+            }
         };
         match self.driver.status(tenant, id).await {
             Ok(st)
@@ -2038,31 +2064,97 @@ impl Inner {
             // only when its start has ended). Its instance, made or half made, is never
             // adopted: a Kubernetes run can read `running` before its seal is written, and an
             // unsealed run is killed later. It is stopped, and the slot is taken over.
-            match self.driver.status(tenant, pending).await {
-                Ok(st) if names_key(&st, &key, row.app_node_id) => {
-                    if !matches!(st.state, InstanceState::Stopped | InstanceState::Exited(_))
-                        && let Err(e) = self.driver.stop(tenant, pending).await
-                    {
-                        tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of an abandoned sandbox start");
-                        return (Flight::NotRunning, None);
-                    }
-                    abandoned = Some(pending);
+            if !self.stop_abandoned(&key, pending, row.app_node_id).await {
+                return (Flight::NotRunning, None);
+            }
+            abandoned = Some(pending);
+        }
+    }
+
+    /// Stops the instance `pending` of a start of `key` whose lease ran out, when there is one of
+    /// that deployment. False when that is not sure.
+    async fn stop_abandoned(
+        &self,
+        key: &Key,
+        pending: InstanceId,
+        app: crate::ids::NodeId,
+    ) -> bool {
+        match self.driver.status(key.0, pending).await {
+            Ok(st) if names_key(&st, key, app) => {
+                if !matches!(st.state, InstanceState::Stopped | InstanceState::Exited(_))
+                    && let Err(e) = self.driver.stop(key.0, pending).await
+                {
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of an abandoned sandbox start");
+                    return false;
                 }
-                Ok(_) => {
-                    tracing::warn!(
-                        target: "ruum::security",
-                        event = "sandbox.identity_mismatch",
-                        "the pending instance of a sandbox slot does not belong to its deployment"
-                    );
-                    abandoned = Some(pending);
-                }
-                Err(RuntimeError::NotFound { .. }) => abandoned = Some(pending),
-                Err(e) => {
-                    tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox status failed");
-                    return (Flight::NotRunning, None);
-                }
+                true
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    target: "ruum::security",
+                    event = "sandbox.identity_mismatch",
+                    "the pending instance of a sandbox slot does not belong to its deployment"
+                );
+                true
+            }
+            Err(RuntimeError::NotFound { .. }) => true,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox status failed");
+                false
             }
         }
+    }
+
+    /// Stops what an abandoned start of the retired deployment of `key` left, and frees its slot
+    /// (card LR-4): no request comes that would take the slot over ([`Self::acquire`]).
+    async fn end_abandoned(&self, key: &Key, pending: InstanceId, app: crate::ids::NodeId) {
+        let (tenant, deployment, env) = *key;
+        let identity = crate::runtime::WorkloadIdentity {
+            tenant,
+            app,
+            deployment,
+            environment: env,
+        };
+        if !self.stop_abandoned(key, pending, app).await
+            || !self.reconcile(key, &identity, true).await.1
+        {
+            return;
+        }
+        // The claim of a start that ends at once: it takes the slot only from this start.
+        let claim = SlotClaim {
+            pending: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+            lease: self.lease,
+            replaces: None,
+            abandoned: Some(pending.0),
+        };
+        let env = record_env_of(env);
+        let store = &self.store;
+        let freed = match store
+            .claim_sandbox_slot(tenant, deployment, env, claim)
+            .await
+        {
+            Ok(None) => store
+                .end_sandbox_start(tenant, deployment, env, claim.token, None, None)
+                .await
+                .map(drop),
+            other => other.map(drop),
+        };
+        if let Err(e) = freed {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not free a sandbox slot; the next sweep tries again");
+        }
+    }
+
+    /// Whether the deployment of `row` still serves; not when the store does not answer.
+    async fn still_serves(&self, row: &DeploymentRow) -> bool {
+        let (tenant, app) = (row.tenant_id, row.app_node_id);
+        matches!(
+            (
+                self.store.get_app(tenant, app).await,
+                self.store.get_deployment(tenant, app, row.id).await,
+            ),
+            (Ok(Some(a)), Ok(Some(d))) if serving(&a, &d, crate::now())
+        )
     }
 
     /// Stops an instance that scaled to zero and whose image the registry lost (card APP-HEAL):
@@ -2215,6 +2307,11 @@ impl Inner {
                 event = "sandbox.spec_mismatch",
                 "a sandbox spec does not belong to its deployment"
             );
+            return give_up(&mut guard).await;
+        }
+        // The spec can take a while: a release meanwhile retired this version (card LR-4). One
+        // that comes later still is the sweep's.
+        if !self.still_serves(row).await {
             return give_up(&mut guard).await;
         }
         let st = match self.driver.start_as(spec, InstanceId(claim.pending)).await {
@@ -5897,6 +5994,8 @@ mod tests {
         a_release_hands_over_to_the_new_instance,
         an_old_instance_makes_room_for_the_new_one,
         another_replica_stops_the_instance_of_a_process_that_is_gone,
+        a_crashed_start_of_a_retired_version_ends,
+        a_version_that_a_release_retired_does_not_start,
         failing_stops_do_not_hide_the_next_retired_slot,
         the_sweep_leaves_every_other_instance_alone,
         a_rollback_during_a_sweep_keeps_its_instance,
@@ -6107,20 +6206,76 @@ mod tests {
     }
 
     /// The process that started the instance is gone: another one stops it after the drain and
-    /// clears the slot.
+    /// clears the slot. A further release does not make the drain longer.
     async fn another_replica_stops_the_instance_of_a_process_that_is_gone(r: Replicas) {
         let v1 = r.release(None, ReleaseKind::Publish, None).await;
         let old = r.serve(&r.replica(0, None), &v1).await;
-        r.publish(&v1).await;
+        let v2 = r.publish(&v1).await;
         let drain = Duration::from_millis(1500);
         let other = r.replica(1, None).with_release_drain(drain, drain);
         assert_eq!(other.sweep().await, 0);
         assert_eq!(r.state(old).await, InstanceState::Running);
         tokio::time::sleep(drain).await;
+        r.publish(&v2).await;
         assert_eq!(other.sweep().await, 1);
         assert_eq!(r.state(old).await, InstanceState::Stopped);
         assert_eq!(r.slot_instance(&v1).await, None);
         assert_eq!(other.sweep().await, 0);
+    }
+
+    /// A process ended while it started an instance, and a release retired the version: once the
+    /// lease ran out, another process stops the instance and frees the slot.
+    async fn a_crashed_start_of_a_retired_version_ends(r: Replicas) {
+        let v1 = r.release(None, ReleaseKind::Publish, None).await;
+        let claim = SlotClaim {
+            pending: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+            lease: Duration::from_secs(2),
+            replaces: None,
+            abandoned: None,
+        };
+        let claimed = r.stores[0]
+            .claim_sandbox_slot(r.tenant, v1.id, RecordEnv::Live, claim)
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+        let id = InstanceId(claim.pending);
+        let spec = spec_for(identity_of(&v1), Vec::new());
+        r.driver.start_as(spec, id).await.unwrap();
+        r.publish(&v1).await;
+        let other = r.replica(1, None);
+        other.sweep().await;
+        assert_eq!(r.state(id).await, InstanceState::Running, "its lease lives");
+        tokio::time::sleep(claim.lease).await;
+        other.sweep().await;
+        assert_eq!(r.state(id).await, InstanceState::Stopped);
+        let slot = r.stores[0]
+            .sandbox_slot(r.tenant, v1.id, RecordEnv::Live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((slot.instance, slot.pending), (None, None));
+    }
+
+    /// A release while the spec of the old version is made: that version starts no more.
+    async fn a_version_that_a_release_retired_does_not_start(r: Replicas) {
+        let r = Arc::new(r);
+        let spec: SpecMaker = {
+            let r = r.clone();
+            Arc::new(move |row: DeploymentRow| {
+                let r = r.clone();
+                Box::pin(async move {
+                    r.publish(&row).await;
+                    Some(spec_for(identity_of(&row), Vec::new()))
+                })
+            })
+        };
+        let d = r.replica_of(0, spec);
+        let v1 = r.release(None, ReleaseKind::Publish, None).await;
+        let answer = d.upstream(&query(&v1, AppEnv::Live)).await.unwrap();
+        assert!(matches!(answer, UpstreamAnswer::NotRunning), "{answer:?}");
+        assert_eq!(r.starts(), 0);
+        assert_eq!(r.slot_instance(&v1).await, None);
     }
 
     /// A full page of slots whose stop fails: the next sweep reads the ones after them.

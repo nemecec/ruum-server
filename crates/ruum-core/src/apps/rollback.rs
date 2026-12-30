@@ -1362,6 +1362,10 @@ async fn resolve(
 
 async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
     if let Ok(Some(id)) = live_instance(services, watch).await {
+        // Never an instance of another deployment (card LR-4).
+        if let Ok(None) = watched_status(services, watch, id).await {
+            return;
+        }
         if let Err(e) = services.apps.deps().runtime.stop(watch.tenant_id, id).await {
             tracing::warn!(
                 target: "ruum::apps",
