@@ -1279,7 +1279,7 @@ impl AppService {
         let d = self.deps();
         let subject = SubjectRef::user(user);
         let objects: Vec<ObjectRef> = live.iter().map(|r| role_object(app, &r.name)).collect();
-        let held = d.authz.check_bulk(&subject, "has", &objects).await?;
+        let held = authz::check_each(&*d.authz, &subject, "has", &objects).await?;
         let mut roles: Vec<String> = live
             .iter()
             .zip(held)
@@ -1412,8 +1412,7 @@ impl AppService {
         let mut items = Vec::new();
         for m in &members.items {
             let subject = SubjectRef::user(m.user_id);
-            if d.authz
-                .check_bulk(&subject, "has", &explicit)
+            if authz::check_each(&*d.authz, &subject, "has", &explicit)
                 .await?
                 .into_iter()
                 .any(|h| h)

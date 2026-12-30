@@ -337,8 +337,10 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
 }
 
 /// The move of a flat folder with as many member links as one move carries
-/// (`rules::MAX_MOVE_MEMBER_LINKS`), by a person and by an agent with a scope, on SpiceDB (or, when
-/// it is not configured, on the engine in memory). Run it as the module docs say, with this name.
+/// (`rules::MAX_MOVE_MEMBER_LINKS`; `RUUM_MEASURE_LINKS` sets another number), and its copy, by a
+/// person and by an agent with a scope, on SpiceDB (or, when it is not configured, on the engine in
+/// memory). Run it as the module docs say, with this name. `RUUM_MEASURE_COPIES` says whose copies
+/// are measured: `person`, `agent` or `0` for none; without it, both.
 #[sqlx::test(migrations = "../../migrations")]
 #[ignore = "a measurement; see the module docs"]
 async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
@@ -398,7 +400,10 @@ async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
         folders.push(store.create(&c, new).await.unwrap().value.id);
     }
     let (targets, links, from, to) = (folders[0], folders[1], folders[2], folders[3]);
-    let max = rules::MAX_MOVE_MEMBER_LINKS;
+    let max = std::env::var("RUUM_MEASURE_LINKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(rules::MAX_MOVE_MEMBER_LINKS);
 
     // The rows by SQL, and their relationships.
     let mut tx = system(&pool).await;
@@ -428,6 +433,7 @@ async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    let one = NodeId(made[0].0);
     let mut updates = Vec::new();
     for (link, target) in made {
         let (link, target) = (NodeId(link), NodeId(target));
@@ -465,6 +471,9 @@ async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
         on_conflict: OnConflict::Fail,
         if_revision: None,
     };
+    // A copy makes the folder too, so it takes one link less than the bound; a move counts a link in
+    // the trash, a copy does not.
+    store.trash(&c, one, None).await.unwrap();
     println!("MEASURE {max} member links");
     for round in 1..=3 {
         println!("MEASURE round {round}");
@@ -493,6 +502,19 @@ async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
             timed(
                 &format!("the whole move, {who}"),
                 store.move_node(ctx, links, mv(parent)),
+            )
+            .await;
+            if std::env::var("RUUM_MEASURE_COPIES").is_ok_and(|v| !who.contains(&v)) {
+                continue;
+            }
+            let copy = CopyRequest {
+                parent_id: parent,
+                name: None,
+                on_conflict: OnConflict::Rename,
+            };
+            timed(
+                &format!("the whole copy, {who}"),
+                store.copy(ctx, links, copy),
             )
             .await;
         }

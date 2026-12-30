@@ -2309,6 +2309,25 @@ async fn postgres_scoped_agent_works_on_one_connection_pool(pool: PgPool) {
     one.close().await;
 }
 
+/// Returns when a session of the test's database waits for a lock. A fixed sleep is no proof of the
+/// order: on a busy server the task may not have reached its first lock yet.
+async fn waits_for_a_lock(pool: &PgPool) {
+    for _ in 0..600 {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity \
+             where datname = current_database() and wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session waits for a lock");
+}
+
 /// `revoke_share_link` follows the lock order in `tenants::hold`: it locks `nodes` (rank 4)
 /// before `share_links` (rank 7), so a transaction that holds the node row never collides with a
 /// link lock held ahead of it.
@@ -2372,7 +2391,7 @@ async fn postgres_revoke_share_link_locks_node_before_link(pool: PgPool) {
     // After releasing the check, `revoke_share_link` waits on `nodes` (rank 4) before taking
     // `share_links` (rank 7).
     gate.release.notify_one();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    waits_for_a_lock(&pool).await;
     let mut probe = postgres::begin(&pool, &o).await.unwrap();
     sqlx::query("select id from share_links where tenant_id = $1 and id = $2 for update nowait")
         .bind(w.a.0)

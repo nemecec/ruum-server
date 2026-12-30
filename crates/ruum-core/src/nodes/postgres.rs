@@ -37,6 +37,7 @@
 //! (`lower(name)`); a race on a name ends in `name_taken`. The trigger
 //! `nodes_link_target_check` refuses a link target of another tenant.
 
+use super::large::LargeTurns;
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::actor::{Actor, PrincipalKind, PrincipalRef};
@@ -343,14 +344,67 @@ async fn has_member_link(
     .await?)
 }
 
-async fn exists(conn: &mut PgConnection, tenant: TenantId, id: NodeId) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("select exists (select 1 from nodes where tenant_id = $1 and id = $2)")
+/// Which of `ids` exist in the tenant.
+async fn existing(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> Result<HashSet<NodeId>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<Uuid> =
+        sqlx::query_scalar("select id from nodes where tenant_id = $1 and id = any($2)")
             .bind(tenant.0)
-            .bind(id.0)
-            .fetch_one(conn)
-            .await?,
+            .bind(ids.iter().map(|n| n.0).collect::<Vec<_>>())
+            .fetch_all(conn)
+            .await?;
+    Ok(rows.into_iter().map(NodeId).collect())
+}
+
+/// Which of `ids` are `root` or below it. It reads each folder above them once, however many of the
+/// nodes are in it, and nothing above `root`.
+async fn inside(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    root: NodeId,
+    ids: &[NodeId],
+) -> Result<HashSet<NodeId>> {
+    // `union` drops the rows that are there already, so each node is followed once.
+    let parents: HashMap<Uuid, Option<Uuid>> = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+        "with recursive up(id, parent_id) as ( \
+             select id, parent_id from nodes where tenant_id = $1 and id = any($2) \
+             union \
+             select n.id, n.parent_id from nodes n join up on n.id = up.parent_id \
+             where n.tenant_id = $1 and up.id <> $3) \
+         select id, parent_id from up",
     )
+    .bind(tenant.0)
+    .bind(ids.iter().map(|n| n.0).collect::<Vec<_>>())
+    .bind(root.0)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut below: HashMap<Uuid, bool> = HashMap::from([(root.0, parents.contains_key(&root.0))]);
+    let mut path = Vec::new();
+    for id in ids {
+        let mut at = Some(id.0);
+        let found = loop {
+            let Some(node) = at else { break false };
+            if let Some(known) = below.get(&node) {
+                break *known;
+            }
+            // Until the walk ends; a loop in the tree is outside.
+            below.insert(node, false);
+            path.push(node);
+            at = parents.get(&node).copied().flatten();
+        };
+        for node in path.drain(..) {
+            below.insert(node, found);
+        }
+    }
+    Ok(ids.iter().filter(|n| below[&n.0]).copied().collect())
 }
 
 /// The ancestors of a node with their names, root first, without the node.
@@ -489,6 +543,8 @@ pub struct PgNodeStore {
     /// The most member links checked when moving or restoring a subtree into another folder
     /// (`rules::MAX_MOVE_MEMBER_LINKS`).
     max_move_member_links: std::sync::atomic::AtomicUsize,
+    /// The limit of large moves, restores and copies.
+    large: LargeTurns,
     /// The key that seals paging cursors.
     cursor_key: std::sync::RwLock<[u8; 32]>,
 }
@@ -518,6 +574,7 @@ impl PgNodeStore {
             max_move_member_links: std::sync::atomic::AtomicUsize::new(
                 rules::MAX_MOVE_MEMBER_LINKS,
             ),
+            large: LargeTurns::default(),
             cursor_key: std::sync::RwLock::new(rand::random()),
         }
     }
@@ -538,6 +595,11 @@ impl PgNodeStore {
     pub fn set_max_move_member_links(&self, n: usize) {
         self.max_move_member_links
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The limit of large moves, restores and copies ([`super::large`]).
+    pub fn large_turns(&self) -> &LargeTurns {
+        &self.large
     }
 
     fn max_move_links(&self) -> usize {
@@ -1603,16 +1665,19 @@ impl NodeStore for PgNodeStore {
                 "a folder cannot move into itself or its own subtree",
             ));
         }
-        let checked_targets = if old_parent != req.parent_id {
+        // Once before the work below, and again under the lock.
+        rules::check_revision(&row.node, req.if_revision)?;
+        let (checked_targets, _large) = if old_parent != req.parent_id {
             let mut c = self.conn(ctx).await?;
             let targets =
                 subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
             c.commit().await?;
+            let turn = self.large.take(ctx, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
-            targets
+            (targets, turn)
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let mut t = self.begin_tree(ctx).await?;
         // The shared publication lock before any node lock (`crate::publication::postgres::
@@ -1755,15 +1820,14 @@ impl NodeStore for PgNodeStore {
         {
             let mut tx = self.conn(ctx).await?;
             let all = subtree(&mut tx, ctx.tenant, id, true).await?;
-            for r in all {
-                // Broken links (the target was purged) are not copied.
-                if let Some(t) = r.node.link_target
-                    && !exists(&mut tx, ctx.tenant, t).await?
-                {
-                    continue;
-                }
-                sources.push(r.node);
-            }
+            let links: Vec<NodeId> = all.iter().filter_map(|r| r.node.link_target).collect();
+            let there = existing(&mut tx, ctx.tenant, &links).await?;
+            // Broken links (the target was purged) are not copied.
+            sources.extend(
+                all.into_iter()
+                    .map(|r| r.node)
+                    .filter(|n| n.link_target.is_none_or(|t| there.contains(&t))),
+            );
             tx.commit().await?;
         }
         // A copy does not descend into a typed node (its branches stay, decision 0004-18).
@@ -1779,6 +1843,7 @@ impl NodeStore for PgNodeStore {
                 rules::MAX_COPY_NODES
             )));
         }
+        let _large = self.large.take(ctx, sources.len())?;
         // Typed nodes (card P-3): each copy is a new typed node of the same provider, with the
         // data that the caller may have (decision 0004-7), after the rules for a new typed node.
         let mut copies: HashMap<NodeId, (String, DataCopy)> = HashMap::new();
@@ -2140,16 +2205,17 @@ impl NodeStore for PgNodeStore {
                 old_parent
             }
         };
-        let checked_targets = if dest != old_parent {
+        let (checked_targets, _large) = if dest != old_parent {
             let mut c = self.conn(ctx).await?;
             let targets =
                 subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
             c.commit().await?;
+            let turn = self.large.take(ctx, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
-            targets
+            (targets, turn)
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let mut t = self.begin_tree(ctx).await?;
         lock_tree(&mut t.tx, ctx.tenant).await?;
@@ -2607,6 +2673,13 @@ impl NodeStore for PgNodeStore {
         let up = ancestors_with_names(&mut c, ctx.tenant, id).await?;
         c.commit().await?;
         Ok(up.into_iter().map(|(n, _)| n).collect())
+    }
+
+    async fn inside(&self, ctx: &Context, root: NodeId, ids: &[NodeId]) -> Result<HashSet<NodeId>> {
+        let mut c = self.conn(ctx).await?;
+        let inside = inside(&mut c, ctx.tenant, root, ids).await?;
+        c.commit().await?;
+        Ok(inside)
     }
 
     async fn is_trashed(&self, ctx: &Context, id: NodeId) -> Result<bool> {

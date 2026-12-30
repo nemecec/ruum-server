@@ -256,19 +256,14 @@ pub async fn caller_view(
     {
         return Ok(vec![CallerView::default(); ids.len()]);
     }
-    let mut inside = Vec::with_capacity(ids.len());
-    for id in ids {
-        inside.push(authz::in_scope_subtree(nodes, ctx, *id).await?);
-    }
+    let inside = authz::in_scope_subtree_bulk(nodes, ctx, ids).await?;
     let subject = authz::subject_of(ctx);
     let objects: Vec<ObjectRef> = ids.iter().map(|n| ObjectRef::node(*n)).collect();
     let mut by_role = Vec::new();
     for role in [Role::Manage, Role::Edit, Role::Comment] {
         by_role.push((
             role,
-            authz
-                .check_bulk(&subject, role.permission(), &objects)
-                .await?,
+            authz::check_each(authz, &subject, role.permission(), &objects).await?,
         ));
     }
     // `view` of the caller's own, never the `user:*` of a publication (card PRIV-1).
@@ -276,11 +271,9 @@ pub async fn caller_view(
         Role::View,
         authz::own_view_bulk(authz, &subject, &objects).await?,
     ));
-    let share = authz.check_bulk(&subject, "share", &objects).await?;
+    let share = authz::check_each(authz, &subject, "share", &objects).await?;
     let anyone = SubjectRef::user(UserId(Uuid::nil()));
-    let cannot = authz
-        .check_bulk(&anyone, "editors_cannot_share", &objects)
-        .await?;
+    let cannot = authz::check_each(authz, &anyone, "editors_cannot_share", &objects).await?;
     let cap = authz::effective_role(Some(Role::Manage), ctx.scope.as_ref(), true, now);
     let link = ctx.actor.actor.kind == PrincipalKind::ShareLink;
     Ok((0..ids.len())
@@ -396,14 +389,16 @@ pub async fn require_share_targets(
     let subject = authz::subject_of(ctx);
     // The highest role that the scope leaves (`Manage` without a scope).
     let cap = authz::effective_role(Some(Role::Manage), ctx.scope.as_ref(), true, crate::now());
+    let inside = authz::in_scope_subtree_bulk(nodes, ctx, targets).await?;
+    let targets: Vec<(NodeId, bool)> = targets.iter().copied().zip(inside).collect();
     for batch in targets.chunks(SHARE_CHECK_BATCH) {
-        let objects: Vec<ObjectRef> = batch.iter().map(|n| ObjectRef::node(*n)).collect();
-        let share = authz.check_bulk(&subject, "share", &objects).await?;
-        for (&target, share) in batch.iter().zip(share) {
+        let objects: Vec<ObjectRef> = batch.iter().map(|(n, _)| ObjectRef::node(*n)).collect();
+        let share = authz::check_each(authz, &subject, "share", &objects).await?;
+        for (&(target, inside), share) in batch.iter().zip(share) {
             if share
                 && cap == Some(Role::Manage)
                 && ctx.actor.actor.kind != PrincipalKind::ShareLink
-                && authz::in_scope_subtree(nodes, ctx, target).await?
+                && inside
             {
                 continue;
             }

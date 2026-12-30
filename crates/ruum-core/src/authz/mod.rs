@@ -372,6 +372,44 @@ pub async fn in_scope_subtree(nodes: &dyn NodeStore, ctx: &Context, node: NodeId
     Ok(nodes.ancestors(ctx, node).await?.contains(&root))
 }
 
+/// [`in_scope_subtree`] of many nodes, in order, with one read of the tree for all of them. A node
+/// that does not exist in the tenant is outside a scope with a subtree.
+pub async fn in_scope_subtree_bulk(
+    nodes: &dyn NodeStore,
+    ctx: &Context,
+    ids: &[NodeId],
+) -> Result<Vec<bool>> {
+    let root = ctx.scope.as_ref().and_then(|s| s.subtree);
+    let Some(root) = root.filter(|_| checks_subtree(ctx) && !ids.is_empty()) else {
+        return Ok(vec![true; ids.len()]);
+    };
+    let inside = nodes.inside(ctx, root, ids).await?;
+    Ok(ids
+        .iter()
+        .map(|id| *id == root || inside.contains(id))
+        .collect())
+}
+
+/// [`Authz::check_bulk`] with exactly one answer for each question. Another number of answers is
+/// an error: which answer belongs to which object is then not known, and a check that was left out
+/// must never pass for one that was made. Code that decides rights asks through this function.
+pub async fn check_each(
+    authz: &dyn Authz,
+    subject: &SubjectRef,
+    permission: &str,
+    objects: &[ObjectRef],
+) -> Result<Vec<bool>> {
+    let answers = authz.check_bulk(subject, permission, objects).await?;
+    if answers.len() != objects.len() {
+        return Err(Error::Internal(format!(
+            "authz: {} answers for {} checks",
+            answers.len(),
+            objects.len()
+        )));
+    }
+    Ok(answers)
+}
+
 /// A user who is never a real person: only a wildcard (`user:*`) gives this user a permission.
 /// User IDs are UUIDv7, never nil.
 pub fn nobody() -> SubjectRef {
@@ -413,7 +451,7 @@ pub async fn own_view_bulk(
     subject: &SubjectRef,
     nodes: &[ObjectRef],
 ) -> Result<Vec<bool>> {
-    let mut sees = authz.check_bulk(subject, "view", nodes).await?;
+    let mut sees = check_each(authz, subject, "view", nodes).await?;
     if subject.object.object_type != "user" {
         return Ok(sees);
     }
@@ -448,7 +486,7 @@ async fn having(
         return Ok(Vec::new());
     }
     let objects: Vec<ObjectRef> = at.iter().map(|i| nodes[*i].clone()).collect();
-    let has = authz.check_bulk(subject, permission, &objects).await?;
+    let has = check_each(authz, subject, permission, &objects).await?;
     let has = at.iter().zip(has).filter(|(_, has)| *has);
     Ok(has.map(|(i, _)| *i).collect())
 }

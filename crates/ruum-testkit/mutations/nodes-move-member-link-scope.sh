@@ -3,6 +3,6 @@
 # moved or restored subtree (nodes/rules.rs).
 DESCRIPTION="require_share_targets does not ask whether a target is inside the scope"
 FILE="crates/ruum-core/src/nodes/rules.rs"
-PERL='s/\s*&& authz::in_scope_subtree\(nodes, ctx, target\)\.await\?(\s*\{\s*continue;)/$1/'
+PERL='s/\s*&& inside(\s*\{\s*continue;)/ \&\& (inside || true)$1/'
 TESTS="-p ruum-core --lib nodes::conformance::memory_stores_conform"
 PLACEHOLDER=0

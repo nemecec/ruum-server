@@ -149,6 +149,8 @@ trait Backend: Send + Sync {
     fn set_search_scan_page(&self, n: usize);
     /// Sets the store's bound on member links checked by move and restore.
     fn set_max_move_member_links(&self, n: usize);
+    /// The store's limit of large moves, restores and copies.
+    fn large_turns(&self) -> &large::LargeTurns;
     /// Sets the times of a root of the trash of tenant A, and of what went with it.
     async fn set_trash_times(
         &self,
@@ -173,6 +175,7 @@ fn code<T: std::fmt::Debug>(r: Result<T>) -> &'static str {
             ErrorCode::PreconditionFailed => "412",
             ErrorCode::ValidationFailed => "422",
             ErrorCode::BadRequest => "400",
+            ErrorCode::RateLimited => "429",
             other => panic!("unexpected code {other:?}"),
         },
         Err(e) => panic!("unexpected error {e:?}"),
@@ -237,6 +240,8 @@ async fn run(w: &World, b: &dyn Backend) {
     typed_nodes(w, b).await;
     typed_rules(w, b).await;
     member_link_share_on_move_and_restore(w, b).await;
+    large_operations_have_a_limit(w, b).await;
+    inside_answers_for_many_nodes(w, b).await;
     long_writes_and_twin_links(w, b).await;
     let events = b.events(w).await;
     for e in [
@@ -1687,9 +1692,18 @@ async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
             .unwrap()
             .contains(&tuples::member_link(t1.id, shared.id))
     );
-    s.restore(&m, l1.id, RestoreRequest::default())
-        .await
-        .unwrap();
+    // The same caller restores it once the right is there.
+    w.grant(t1.id, Role::Manage, w.guest).await;
+    s.restore(&g, l1.id, rs(shared.id)).await.unwrap();
+    assert!(
+        w.authz
+            .read(&ObjectRef::node(t1.id))
+            .await
+            .unwrap()
+            .contains(&tuples::member_link(t1.id, shared.id))
+    );
+    s.move_node(&m, l1.id, mv(box_f.id)).await.unwrap();
+    w.revoke(t1.id, Role::Manage, w.guest).await;
     assert_eq!(code(s.move_node(&g, l1.id, mv(shared.id)).await), "403");
     assert!(
         !w.authz
@@ -1717,7 +1731,8 @@ async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
     s.trash(&g, sub.id, None).await.unwrap();
     assert_eq!(code(s.restore(&g, sub.id, rs(shared.id)).await), "403");
     assert!(!w.sees(w.viewer, t2.id).await);
-    s.restore(&m, sub.id, rs(shared.id)).await.unwrap();
+    w.grant(t2.id, Role::Manage, w.guest).await;
+    s.restore(&g, sub.id, rs(shared.id)).await.unwrap();
     assert!(w.sees(w.viewer, t2.id).await);
 
     // Purged typed-node target: restoring a member link to a purged typed node writes no
@@ -1805,8 +1820,156 @@ async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
     );
     s.trash(&m, bounded.id, None).await.unwrap();
     assert_eq!(code(s.restore(&m, bounded.id, rs(shared.id)).await), "422");
-    b.set_max_move_member_links(rules::MAX_MOVE_MEMBER_LINKS);
+    // Exactly as many links as the bound are carried.
+    b.set_max_move_member_links(3);
     s.restore(&m, bounded.id, rs(shared.id)).await.unwrap();
+    s.move_node(&m, bounded.id, mv(box_f.id)).await.unwrap();
+    b.set_max_move_member_links(rules::MAX_MOVE_MEMBER_LINKS);
+}
+
+/// Large moves, restores and copies have a limit per person and per space (`large`); small ones and
+/// a restore to the old place do not.
+async fn large_operations_have_a_limit(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let o = w.user(w.owner);
+    let g = w.user(w.guest);
+    let s = b.nodes();
+    let mv = |parent: NodeId, if_revision| MoveRequest {
+        parent_id: parent,
+        name: None,
+        on_conflict: OnConflict::Fail,
+        if_revision,
+    };
+    let cp = |parent: NodeId| CopyRequest {
+        parent_id: parent,
+        name: None,
+        on_conflict: OnConflict::Rename,
+    };
+    let rs = |parent_id| RestoreRequest {
+        parent_id,
+        ..RestoreRequest::default()
+    };
+    let from = mk(b, &m, folder(w.root, "LargeFrom")).await;
+    let to = mk(b, &m, folder(w.root, "LargeTo")).await;
+    let many = mk(b, &m, folder(from.id, "Many")).await;
+    let few = mk(b, &m, folder(from.id, "Few")).await;
+    let mut targets = Vec::new();
+    for i in 0..3 {
+        let t = mk(b, &m, file(from.id, &format!("lt{i}"))).await;
+        let name = format!("ll{i}");
+        mk(b, &m, link(many.id, &name, LinkKind::Member, t.id)).await;
+        if i < 2 {
+            mk(b, &m, link(few.id, &name, LinkKind::Member, t.id)).await;
+        }
+        targets.push(t.id);
+    }
+    let turns = b.large_turns();
+    turns.set_from(2);
+    let agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            on_behalf_of: Some(w.member),
+        },
+        scope: Some(crate::authz::Scope {
+            subtree: Some(w.root),
+            max_role: Role::Manage,
+            expires_at: None,
+        }),
+        ..m.clone()
+    };
+
+    // While a large operation of the person runs, another one is refused and changes nothing.
+    let running = turns.take(&m, 3).unwrap();
+    assert!(running.is_some());
+    let events = b.events(w).await.len();
+    for ctx in [&m, &agent] {
+        let Err(Error::Api(e)) = s.move_node(ctx, many.id, mv(to.id, None)).await else {
+            panic!("the move is not refused");
+        };
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert!(e.retry_after.is_some_and(|secs| secs > 0));
+        assert_eq!(code(s.copy(ctx, many.id, cp(to.id)).await), "429");
+    }
+    assert_eq!(b.events(w).await.len(), events);
+    assert_eq!(s.get(&m, many.id).await.unwrap().parent_id, Some(from.id));
+    // An old revision is refused before any of that work.
+    let old = s.get(&m, many.id).await.unwrap().revision - 1;
+    assert_eq!(
+        code(s.move_node(&m, many.id, mv(to.id, Some(old))).await),
+        "412"
+    );
+    // Small operations go on.
+    s.move_node(&m, few.id, mv(to.id, None)).await.unwrap();
+    s.copy(&m, targets[0], cp(to.id)).await.unwrap();
+    // A restore into another folder is refused; one to the old place is not.
+    s.trash(&m, many.id, None).await.unwrap();
+    assert_eq!(code(s.restore(&m, many.id, rs(Some(to.id))).await), "429");
+    s.restore(&m, many.id, rs(None)).await.unwrap();
+
+    // Another person has a place of their own, and gives it back at the end.
+    s.move_node(&o, many.id, mv(to.id, None)).await.unwrap();
+    let second = turns.take(&o, 3).unwrap();
+    assert!(second.is_some());
+    // Now the space is full, for a third person too.
+    w.grant(from.id, Role::Manage, w.guest).await;
+    w.grant(to.id, Role::Manage, w.guest).await;
+    assert_eq!(code(s.copy(&g, many.id, cp(to.id)).await), "429");
+    drop((running, second));
+    s.copy(&g, many.id, cp(to.id)).await.unwrap();
+    s.move_node(&m, many.id, mv(from.id, None)).await.unwrap();
+    s.trash(&m, many.id, None).await.unwrap();
+    s.restore(&m, many.id, rs(Some(to.id))).await.unwrap();
+    // An operation that is refused for its targets gives its place back too.
+    let third = mk(b, &m, folder(w.root, "LargeThird")).await;
+    w.grant(third.id, Role::Edit, w.guest).await;
+    w.revoke(from.id, Role::Manage, w.guest).await;
+    for _ in 0..2 {
+        assert_eq!(
+            code(s.move_node(&g, many.id, mv(third.id, None)).await),
+            "403"
+        );
+    }
+    let last = turns.take(&g, 3).unwrap();
+    assert!(last.is_some());
+    turns.set_from(large::LARGE_FROM);
+}
+
+/// `inside` answers for many nodes what `ancestors` answers for each: the root, what is below it,
+/// live or in the trash, and nothing of another tenant.
+async fn inside_answers_for_many_nodes(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let ob = w.user(w.owner_b);
+    let s = b.nodes();
+    let top = mk(b, &m, folder(w.root, "InsideTop")).await;
+    let mid = mk(b, &m, folder(top.id, "Mid")).await;
+    let deep = mk(b, &m, folder(mid.id, "Deep")).await;
+    let leaf = mk(b, &m, file(deep.id, "leaf")).await;
+    let twin = mk(b, &m, file(deep.id, "twin")).await;
+    let gone = mk(b, &m, file(mid.id, "gone")).await;
+    s.trash(&m, gone.id, None).await.unwrap();
+    let beside = mk(b, &m, folder(w.root, "InsideBeside")).await;
+    let other = mk(b, &m, file(beside.id, "other")).await;
+    // A link below the folder does not bring its target into it.
+    mk(b, &m, link(deep.id, "to other", LinkKind::Member, other.id)).await;
+    let missing = NodeId::new();
+    let all = [
+        leaf.id, other.id, top.id, gone.id, missing, twin.id, w.root, mid.id, leaf.id, beside.id,
+        w.root_b,
+    ];
+    let set = |ids: &[NodeId]| ids.iter().copied().collect::<HashSet<NodeId>>();
+    let below = set(&[leaf.id, top.id, gone.id, twin.id, mid.id]);
+    assert_eq!(s.inside(&m, top.id, &all).await.unwrap(), below);
+    let below = set(&[leaf.id, twin.id]);
+    assert_eq!(s.inside(&m, deep.id, &all).await.unwrap(), below);
+    let mut every = set(&all);
+    every.remove(&missing);
+    every.remove(&w.root_b);
+    assert_eq!(s.inside(&m, w.root, &all).await.unwrap(), every);
+    assert!(s.inside(&m, top.id, &[]).await.unwrap().is_empty());
+    assert!(s.inside(&ob, top.id, &all).await.unwrap().is_empty());
 }
 
 /// Card TREE-1, AUTHZ-1: a folder with two member links to one target, and more nodes than one
@@ -2142,6 +2305,43 @@ async fn tags(w: &World, b: &dyn Backend) {
     };
     assert_eq!(code(t.attach(&other_agent, doc.id, own.id).await), "404");
     assert_eq!(code(t.detach(&other_agent, doc.id, own.id).await), "404");
+    // A tag of its own person that is on no node is hidden from the agent as well.
+    let persons = t.create(&m, "PersonMade".into(), None).await.unwrap().value;
+    let text = |r: Result<Written<()>>| match r {
+        Err(Error::Api(e)) => (e.code, e.message, e.hint),
+        other => panic!("not refused: {other:?}"),
+    };
+    let no_tag = text(t.attach(&scoped, doc.id, TagId::new()).await);
+    assert_eq!(no_tag.0, ErrorCode::NotFound);
+    assert_eq!(text(t.attach(&scoped, doc.id, persons.id).await), no_tag);
+    assert_eq!(text(t.detach(&scoped, doc.id, persons.id).await), no_tag);
+    // Somebody uses the agent's tag on an item that the agent does not see, live or in the trash:
+    // the tag is hidden from the agent like any other. Without that use it is there again.
+    t.attach(&m, hidden.id, own.id).await.unwrap();
+    assert_eq!(text(t.attach(&scoped, doc.id, own.id).await), no_tag);
+    assert_eq!(text(t.detach(&scoped, doc.id, own.id).await), no_tag);
+    b.nodes().trash(&m, hidden.id, None).await.unwrap();
+    assert_eq!(text(t.attach(&scoped, doc.id, own.id).await), no_tag);
+    b.nodes()
+        .restore(&m, hidden.id, RestoreRequest::default())
+        .await
+        .unwrap();
+    t.detach(&m, hidden.id, own.id).await.unwrap();
+    // On an item that the agent sees too, it is a tag in the agent's own list: the rule for every
+    // visible tag holds, whoever made it.
+    assert!(wrote(t.attach(&scoped, doc.id, own.id).await));
+    t.attach(&m, hidden.id, own.id).await.unwrap();
+    assert_eq!(t.get(&scoped, own.id).await.unwrap().id, own.id);
+    // The last item in the agent's sight goes: hidden again.
+    assert!(wrote(t.detach(&scoped, doc.id, own.id).await));
+    assert_eq!(text(t.attach(&scoped, doc.id, own.id).await), no_tag);
+    t.detach(&m, hidden.id, own.id).await.unwrap();
+    // An item that the agent sees does not hide it, also in the trash.
+    let old = mk(b, &m, file(guest_box.id, "old.txt")).await;
+    assert!(wrote(t.attach(&scoped, old.id, own.id).await));
+    b.nodes().trash(&m, old.id, None).await.unwrap();
+    assert!(wrote(t.attach(&scoped, doc.id, own.id).await));
+    assert!(wrote(t.detach(&scoped, doc.id, own.id).await));
     // Tenant B never sees A's tags.
     let ob = w.user(w.owner_b);
     assert_eq!(code(t.get(&ob, garden.id).await), "404");
@@ -2157,6 +2357,7 @@ async fn tags(w: &World, b: &dyn Backend) {
     assert_eq!(code(t.delete(&w.user(w.guest), garden.id).await), "403");
     t.delete(&o, secret.id).await.unwrap();
     t.delete(&o, own.id).await.unwrap();
+    t.delete(&o, persons.id).await.unwrap();
     assert_eq!(code(t.get(&m, secret.id).await), "404");
     t.delete(&m, garden.id).await.unwrap();
     assert!(t.tags_of(&m, book.id).await.unwrap().is_empty());
@@ -2748,6 +2949,9 @@ impl Backend for Mem {
     fn set_max_move_member_links(&self, n: usize) {
         self.nodes.set_max_move_member_links(n);
     }
+    fn large_turns(&self) -> &large::LargeTurns {
+        self.nodes.large_turns()
+    }
     async fn set_trash_times(
         &self,
         _: &World,
@@ -2864,6 +3068,9 @@ impl Backend for Pg {
     }
     fn set_max_move_member_links(&self, n: usize) {
         self.nodes.set_max_move_member_links(n);
+    }
+    fn large_turns(&self) -> &large::LargeTurns {
+        self.nodes.large_turns()
     }
     async fn set_trash_times(
         &self,
@@ -2982,6 +3189,24 @@ async fn postgres_stores_conform_on_one_connection(pool: PgPool) {
         .unwrap();
     postgres_conforms(one.clone()).await;
     one.close().await;
+}
+
+/// `inside` filters by tenant itself, also when row-level security does not hold the query.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_inside_filters_by_tenant_without_rls(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    sqlx::query("alter table nodes no force row level security")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let nodes = postgres::PgNodeStore::new(pool.clone(), w.authz.clone());
+    let ids = [w.root, w.root_b];
+    let own = nodes.inside(&w.user(w.owner), w.root, &ids).await.unwrap();
+    assert_eq!(own, HashSet::from([w.root]));
+    let other = nodes.inside(&w.user(w.owner_b), w.root, &ids).await;
+    assert!(other.unwrap().is_empty());
 }
 
 async fn postgres_conforms(pool: PgPool) {

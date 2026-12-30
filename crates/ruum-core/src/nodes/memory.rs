@@ -16,6 +16,7 @@
 //! deliveries into the [`MemoryTypedNodeStore`] set with [`MemoryNodeStore::set_typed`], under
 //! the write lock of the change, so a delivery exists exactly when its journal entry does.
 
+use super::large::LargeTurns;
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::authz::{self, Authz, ObjectRef, Permission, RelationshipUpdate, tuples};
@@ -256,6 +257,8 @@ pub struct MemoryNodeStore {
     /// The most member links checked when moving or restoring a subtree into another folder
     /// (`rules::MAX_MOVE_MEMBER_LINKS`).
     max_move_member_links: std::sync::atomic::AtomicUsize,
+    /// The limit of large moves, restores and copies.
+    large: LargeTurns,
     /// The key that seals paging cursors.
     cursor_key: std::sync::RwLock<[u8; 32]>,
     /// Tests only: the next typed node creation fails after the node is made (the step that
@@ -288,6 +291,7 @@ impl MemoryNodeStore {
             max_move_member_links: std::sync::atomic::AtomicUsize::new(
                 rules::MAX_MOVE_MEMBER_LINKS,
             ),
+            large: LargeTurns::default(),
             cursor_key: std::sync::RwLock::new(rand::random()),
             #[cfg(test)]
             fail_after_create: std::sync::atomic::AtomicBool::new(false),
@@ -306,6 +310,11 @@ impl MemoryNodeStore {
     pub fn set_max_move_member_links(&self, n: usize) {
         self.max_move_member_links
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The limit of large moves, restores and copies ([`super::large`]).
+    pub fn large_turns(&self) -> &LargeTurns {
+        &self.large
     }
 
     fn max_move_links(&self) -> usize {
@@ -425,6 +434,11 @@ impl MemoryNodeStore {
     /// The live node, without the caller fields and without a permission check.
     pub(crate) fn live_node(&self, tenant: TenantId, id: NodeId) -> Option<Node> {
         self.st().live(tenant, id).ok().map(|r| r.node.clone())
+    }
+
+    /// Whether the node exists, live or in the trash, without a permission check (for tags).
+    pub(crate) fn has_node(&self, tenant: TenantId, id: NodeId) -> bool {
+        self.st().row(tenant, id).is_ok()
     }
 
     fn st(&self) -> MutexGuard<'_, State> {
@@ -1288,15 +1302,18 @@ impl NodeStore for MemoryNodeStore {
                 "a folder cannot move into itself or its own subtree",
             ));
         }
-        let checked_targets = if old_parent != req.parent_id {
+        // Once before the work below, and again under the lock.
+        rules::check_revision(&row.node, req.if_revision)?;
+        let (checked_targets, _large) = if old_parent != req.parent_id {
             let targets =
                 self.st()
                     .subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+            let turn = self.large.take(ctx, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
-            targets
+            (targets, turn)
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let _w = self.writes.lock().await;
         let mut updates = Vec::new();
@@ -1436,6 +1453,7 @@ impl NodeStore for MemoryNodeStore {
                 rules::MAX_COPY_NODES
             )));
         }
+        let _large = self.large.take(ctx, sources.len())?;
         let content = self.content.get().cloned();
         if content.is_none()
             && sources
@@ -1761,15 +1779,16 @@ impl NodeStore for MemoryNodeStore {
                 old_parent
             }
         };
-        let checked_targets = if dest != old_parent {
+        let (checked_targets, _large) = if dest != old_parent {
             let targets =
                 self.st()
                     .subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+            let turn = self.large.take(ctx, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
-            targets
+            (targets, turn)
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let _w = self.writes.lock().await;
         let mut updates = Vec::new();
