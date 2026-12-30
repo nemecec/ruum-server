@@ -939,6 +939,66 @@
       "tone": "calm",
       "maxLength": 60
     },
+    "apps.changes.ask.app_manager": {
+      "description": "App publish and approval dialogs: tells a person with fewer rights whom to ask when a change in the summary is hidden because they cannot view an app or folder.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.ask.database_manager": {
+      "description": "App publish and approval dialogs: tells a person with fewer rights whom to ask when table changes are hidden because they cannot view the database.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.ask.target_owner": {
+      "description": "App publish and approval dialogs: tells a person with fewer rights whom to ask when a binding target is hidden because they cannot view that file, folder or database.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.changes.hidden.api_binding": {
+      "description": "App publish and approval dialogs: warning note when the publish changes an API binding to an app the caller cannot view. Never names the hidden app.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.changes.hidden.binding": {
+      "description": "App publish and approval dialogs: warning note when the publish adds or changes a binding to a file, folder or database the caller cannot view. Never names the target.",
+      "tone": "calm",
+      "maxLength": 150
+    },
+    "apps.changes.hidden.binding_removed": {
+      "description": "App publish and approval dialogs: warning note when the publish removes a binding to an item the caller cannot view. Never names the hidden target.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.changes.hidden.migrations": {
+      "description": "App publish and approval dialogs: warning note when the publish runs database migrations on a database the caller cannot view. Never names the database or tables.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.changes.hidden.rollback_migrations": {
+      "description": "App rollback and approval dialogs: warning note when going back crosses database migrations on a database the caller cannot view.",
+      "tone": "calm",
+      "maxLength": 150
+    },
+    "apps.changes.hidden.source": {
+      "description": "App publish and approval dialogs: warning note when the version comes from a different folder than the live version and the caller cannot view one of the folders.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.changes.loadFailed": {
+      "description": "App publish dialog: error message shown with a Try again button when the server could not compute what publishing this version changes. Publish stays disabled.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.publicNoManage": {
+      "description": "App first publish dialog: reason why app.yaml asking for public access does not open the app when the publisher does not have manage rights on the app.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.changes.telemetryFields": {
+      "description": "App publish dialog: quiet note telling how many telemetry log fields are still waiting to be confirmed in Settings.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "apps.changes.role.defaultOff": {
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml stops making {role} the default role.",
       "tone": "calm",
@@ -1153,6 +1213,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the approval is stale.",
       "tone": "calm",
       "maxLength": 100
+    },
+    "apps.error.summaryStale": {
+      "description": "App publish dialog: error shown when the server refuses a publish (409 summary_stale) because what publishing changes no longer matches the summary the person reviewed.",
+      "tone": "calm",
+      "maxLength": 180
     },
     "apps.error.tooLarge": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the archive is too large.",

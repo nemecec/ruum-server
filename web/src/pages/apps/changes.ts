@@ -1,13 +1,10 @@
-// What changes when a deployment goes live (card UI-APPS; docs/ux/apps/components.md 4.31, the
-// change summary of the publish dialog). The page compares the app.yaml of the deployment that goes
-// live with the one of the live version: access (bindings), app roles and their powers
-// (`default`, `grants_roles`), table changes (migrations), the APIs that it offers, secrets, the
-// internet addresses that the app's server may reach (`egress.allow`) and its scheduled jobs. An app's app.yaml is
-// untrusted: a preview can quietly give a harmless-looking role the power to give every app role,
-// so the person who publishes sees each such change in words before the button works.
+// Maps the server-computed publish change summary (`AppPublishChanges`, returned by both
+// `getAppDeploymentChanges` and `AppApproval.changes`; backlog S-107) into plain display lines.
+// The browser never compares app versions itself: the server works out every change once for both
+// a person's own publish and an approval of an agent's publish.
 
 import type { Schemas } from '../../api/client'
-import type { AppApiTerms, AppApproval, Deployment } from './api'
+import type { AppApiTerms, AppPublishChanges } from './api'
 
 /**
  * The version of the review rules that this code shows: every part of `changes` that an approval is
@@ -16,12 +13,6 @@ import type { AppApiTerms, AppApproval, Deployment } from './api'
  * with the lines that show the new parts, and never read it from an answer.
  */
 export const REVIEW_RULES = 5
-
-/**
- * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
- * bindings name; `null` when that could not be read. The live version binds the database itself.
- */
-export type BranchParents = ReadonlyMap<string, string | null>
 
 export type ChangeSign = 'added' | 'removed' | 'changed'
 
@@ -48,272 +39,193 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'job.new' | 'job.changed'; job: string; schedule: string; path: string; seconds: number }
   | { sign: ChangeSign; warn?: boolean; kind: 'job.removed'; job: string }
 
-type Obj = Record<string, unknown>
-
-function isObj(v: unknown): v is Obj {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
-}
-
-function entries(v: unknown): [string, Obj][] {
-  return isObj(v) ? Object.entries(v).filter((e): e is [string, Obj] => isObj(e[1])) : []
-}
-
-/** Every text of the lines, for {@link hasHidden}: names come from app.yaml and from nodes. */
-export function changeTexts(changes: Change[]): string[] {
-  const texts = (v: unknown): string[] => (typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(texts) : isObj(v) ? Object.values(v).flatMap(texts) : [])
-  return changes.flatMap(texts)
-}
-
-/** The secret names of app.yaml: a list of names, or an object with one entry per name. */
-function secretNames(v: unknown): string[] {
-  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string')
-  return isObj(v) ? Object.keys(v) : []
-}
-
-/** The same value, key order aside (bindings and roles from two parses of app.yaml). */
-function same(a: unknown, b: unknown): boolean {
-  const norm = (v: unknown): unknown =>
-    Array.isArray(v) ? v.map(norm) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm(v[k])])) : v
-  return JSON.stringify(norm(a)) === JSON.stringify(norm(b))
-}
-
-/** The name of a binding's target: the resolved node's name when the caller sees it, else the path in app.yaml. */
-function targetName(d: Deployment | null, name: string, spec: Obj): string {
-  const resolved = d?.bindings.find((b) => b.name === name)?.target_name
-  if (resolved) return resolved
-  return typeof spec.node === 'string' ? spec.node : name
-}
-
-/**
- * What a binding resolved to, as one comparable value: the kind (a preview's masked branch counts as
- * its database), the target node, the role, the API and the scopes. `undefined` without a resolved
- * binding of that name, `null` when a branch's database is not known.
- */
-function resolved(d: Deployment | null, name: string, parents: BranchParents): string | null | undefined {
-  const b: Schemas['AppBinding'] | undefined = d?.bindings.find((x) => x.name === name)
-  if (!b) return undefined
-  let target: string | null = b.target_node_id
-  if (b.kind === 'database_branch') target = parents.get(b.target_node_id) ?? null
-  if (target === null) return null
-  const kind = b.kind === 'database_branch' ? 'node' : b.kind
-  return JSON.stringify([kind, target, b.role, b.api, [...b.scopes].sort()])
-}
-
-/** Both deployments resolved the binding `name` to the same target, role and scopes (or neither resolved it). */
-function sameTarget(next: Deployment, live: Deployment | null, name: string, parents: BranchParents): boolean {
-  const a = resolved(next, name, parents)
-  const b = resolved(live, name, parents)
-  if (a === undefined && b === undefined) return true
-  return a !== null && b !== null && a === b
-}
-
-function scopesOf(spec: Obj): string[] {
-  return Array.isArray(spec.scopes) ? spec.scopes.filter((x): x is string => typeof x === 'string') : []
-}
-
-/** Canonical terms of an offered API (`apis.<name>` of app.yaml), matching core `apis_changed`. */
-function apiTerms(spec: Obj): AppApiTerms {
-  const visibility: 'internal' | 'external' = spec.visibility === 'external' ? 'external' : 'internal'
-  const audience =
-    visibility === 'external'
-      ? Array.isArray(spec.audience)
-        ? [...new Set(spec.audience.filter((x): x is AppApiTerms['audience'][number] => typeof x === 'string'))].sort()
-        : ['users' as const]
-      : []
-  const preview = Array.isArray(spec.preview_scopes) ? spec.preview_scopes.filter((x): x is string => typeof x === 'string') : []
-  return {
-    visibility,
-    protocol: spec.protocol === 'events' ? 'events' : 'http',
-    audience,
-    scopes: [...new Set(scopesOf(spec))].sort(),
-    preview_scopes: [...new Set(preview)].sort(),
-    granted_by: typeof spec.granted_by === 'string' ? spec.granted_by : null,
-  }
-}
-
-/** The line for an API that the version offers with the terms `to`, and the live version with `from` (`null`: not there). */
-function offeredApiChange(api: string, from: AppApiTerms | null, to: AppApiTerms | null): Change {
-  if (!to) return { sign: 'removed', warn: true, kind: 'offeredApi.removed', api }
-  return { sign: from ? 'changed' : 'added', warn: true, kind: from ? 'offeredApi.changed' : 'offeredApi.new', api, terms: to }
-}
-
-/**
- * The new powers of roles, the other runtime, the internet addresses, the scheduled jobs, the
- * offered APIs and the secrets that an agent's publish request names, as the lines that a person's
- * own publish shows for them ({@link deploymentChanges}): the dialog for the less trusted publisher
- * never says less (WEB-1, APPROVER). They come from the request, because the approval is bound to
- * what it names. `null` when the request does not say (a server from before these fields): then
- * the dialog must not claim that nothing changes.
- */
-export function approvalPowerChanges(c: AppApproval['changes']): Change[] | null {
-  if (
-    !c.roles_changed ||
-    c.runtime === undefined ||
-    c.source === undefined ||
-    c.egress === undefined ||
-    !c.jobs_changed ||
-    !c.apis_changed ||
-    !c.secrets_added ||
-    !c.secrets_removed
-  )
-    return null
-  const out: Change[] = []
-  if (c.runtime) out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
-  for (const r of c.roles_changed) {
-    if (r.grants_roles.to && !r.grants_roles.from) out.push({ sign: 'changed', warn: true, kind: 'role.grantsOn', role: r.role })
-    if (!r.grants_roles.to && r.grants_roles.from) out.push({ sign: 'changed', kind: 'role.grantsOff', role: r.role })
-    if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
-    if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
-  }
-  for (const { api, from, to } of c.apis_changed) out.push(offeredApiChange(api, from, to))
-  for (const name of c.secrets_added) out.push({ sign: 'added', kind: 'secret.new', name })
-  for (const name of c.secrets_removed) out.push({ sign: 'removed', kind: 'secret.removed', name })
-  // The request has no word for a first publish; the sign is not shown.
-  if (c.egress) out.push(egressChange(reachOf(c.egress.to), c.egress.from ? reachOf(c.egress.from) : null, 'changed'))
-  for (const { job, from, to } of c.jobs_changed) {
-    if (to) out.push({ sign: from ? 'changed' : 'added', kind: from ? 'job.changed' : 'job.new', job, schedule: to.schedule, path: to.path, seconds: to.timeout_seconds })
-    else out.push({ sign: 'removed', kind: 'job.removed', job })
-  }
-  return out
-}
-
 type Reach = string[] | 'any'
 
 function reachOf(r: Schemas['AppEgressReach']): Reach {
   return r.any ? 'any' : r.hosts
 }
 
-/** The line for a server that may connect to `now`, and before to `was` (`null`: no server). */
 function egressChange(now: Reach, was: Reach | null, sign: ChangeSign): Change {
   if (now === 'any') return { sign, warn: true, kind: 'egress.any' }
   if (now.length) return { sign, warn: Array.isArray(was), kind: 'egress.only', hosts: now }
   return { sign, kind: 'egress.none' }
 }
 
-/**
- * Where the server of `m` may connect: the hosts of `egress.allow` (sorted), or `'any'` without that
- * list. `null` for a site without a server, or without a version.
- */
-function serverReach(m: Obj | null): Reach | null {
-  if (!m || m.runtime === 'static') return null
-  const allow = isObj(m.egress) ? m.egress.allow : undefined
-  return Array.isArray(allow) ? [...new Set(allow.map(String))].sort() : 'any'
-}
-
-/** The time limit of one run of a job, in seconds (`DEFAULT_TIMEOUT` of the core's jobs when app.yaml has none). */
-function jobSeconds(spec: Obj): number {
-  return typeof spec.timeout_seconds === 'number' ? spec.timeout_seconds : 60
+function offeredApiChange(api: string, from: AppApiTerms | null, to: AppApiTerms | null): Change {
+  if (!to) return { sign: 'removed', warn: true, kind: 'offeredApi.removed', api }
+  return { sign: from ? 'changed' : 'added', warn: true, kind: from ? 'offeredApi.changed' : 'offeredApi.new', api, terms: to }
 }
 
 /**
- * The internet addresses that the app's server may reach and its scheduled jobs, compared with the
- * live version, for a person's own publish. An agent's request names them itself
- * ({@link approvalPowerChanges}). `null` without a parsed app.yaml.
+ * Maps the server's `AppPublishChanges` object (from `getAppDeploymentChanges` or `AppApproval.changes`)
+ * into display lines. `complete` is `false` when an older approval answer omits any bound change key so
+ * the UI warns instead of falsely claiming that nothing changes, while still showing every change key
+ * that is present.
  */
-export function egressAndJobChanges(next: Deployment, live: Deployment | null): Change[] | null {
-  if (!next.manifest) return null
-  const now = next.manifest as Obj
-  const before = (live?.manifest ?? {}) as Obj
+export function changesFromServer(c: AppPublishChanges): { lines: Change[]; complete: boolean } {
+  const complete = Boolean(
+    c.roles_changed &&
+      c.runtime !== undefined &&
+      c.source !== undefined &&
+      c.egress !== undefined &&
+      c.jobs_changed &&
+      c.apis_changed &&
+      c.secrets_added &&
+      c.secrets_removed,
+  )
   const out: Change[] = []
 
-  const reach = serverReach(now)
-  const oldReach = serverReach(live ? before : null)
-  if (reach && !same(reach, oldReach)) out.push(egressChange(reach, oldReach, live ? 'changed' : 'added'))
-
-  const oldJobs = new Map(entries(before.jobs))
-  const newJobs = new Map(entries(now.jobs))
-  for (const [job, spec] of newJobs) {
-    const old = oldJobs.get(job)
-    if (old && old.schedule === spec.schedule && old.path === spec.path && jobSeconds(old) === jobSeconds(spec)) continue
-    out.push({ sign: old ? 'changed' : 'added', kind: old ? 'job.changed' : 'job.new', job, schedule: String(spec.schedule), path: String(spec.path), seconds: jobSeconds(spec) })
-  }
-  for (const job of oldJobs.keys()) if (!newJobs.has(job)) out.push({ sign: 'removed', kind: 'job.removed', job })
-  return out
-}
-
-/**
- * The changes from `live` (the live version, or `null` before the first publish) to `next`. `null`
- * when `next` has no parsed app.yaml yet: then nothing can be said, and nothing may be published.
- */
-export function deploymentChanges(next: Deployment, live: Deployment | null, parents: BranchParents = new Map()): Change[] | null {
-  if (!next.manifest) return null
-  const now = next.manifest as Obj
-  const before = (live?.manifest ?? {}) as Obj
-  const out: Change[] = []
-
-  // The runtime (card APP-2): a version from another folder can be another kind of app (`static`
-  // to `node22`). Said first, in warning style; nothing before the first publish.
-  if (live && typeof now.runtime === 'string' && typeof before.runtime === 'string' && now.runtime !== before.runtime) {
-    out.push({ sign: 'changed', warn: true, kind: 'runtime', from: before.runtime, to: now.runtime })
+  if (c.runtime) {
+    out.push({ sign: 'changed', warn: true, kind: 'runtime', from: c.runtime.from, to: c.runtime.to })
   }
 
-  // Access: the bindings of app.yaml, by name. The same spec can still reach another node (the path
-  // names a new node now, or the app moved): the resolved targets are compared too (Kimi re-check).
-  const oldBindings = new Map(entries(before.bindings))
-  const newBindings = new Map(entries(now.bindings))
-  for (const [name, spec] of newBindings) {
-    const old = oldBindings.get(name)
-    if (old && same(old, spec) && sameTarget(next, live, name, parents)) continue
-    const target = targetName(next, name, spec)
-    if (typeof spec.api === 'string') {
-      out.push({ sign: old ? 'changed' : 'added', warn: true, kind: old ? 'api.changed' : 'api.new', target, api: spec.api, scopes: scopesOf(spec) })
+  const removedSet = new Set(c.bindings_removed)
+  const addedNames = new Set(c.bindings_added.map((b) => b.name))
+  for (const b of c.bindings_added) {
+    const changed = removedSet.has(b.name)
+    const target = b.target_name ?? b.name
+    if (b.kind === 'api') {
+      out.push({
+        sign: changed ? 'changed' : 'added',
+        warn: true,
+        kind: changed ? 'api.changed' : 'api.new',
+        target,
+        api: b.api ?? '',
+        scopes: b.scopes,
+      })
     } else {
-      out.push({ sign: old ? 'changed' : 'added', warn: true, kind: old ? 'access.changed' : 'access.new', target, edit: spec.role === 'edit' })
+      out.push({
+        sign: changed ? 'changed' : 'added',
+        warn: true,
+        kind: changed ? 'access.changed' : 'access.new',
+        target,
+        edit: b.role === 'edit',
+      })
     }
   }
-  for (const [name, spec] of oldBindings) {
-    if (newBindings.has(name)) continue
-    const target = targetName(live, name, spec)
-    if (typeof spec.api === 'string') out.push({ sign: 'removed', warn: true, kind: 'api.removed', target, api: spec.api })
-    else out.push({ sign: 'removed', warn: true, kind: 'access.removed', target })
+  const removedDetails = new Map((c.bindings_removed_details ?? []).map((d) => [d.name, d]))
+  for (const name of c.bindings_removed) {
+    if (addedNames.has(name)) continue
+    const detail = removedDetails.get(name)
+    if (detail?.kind === 'api') {
+      out.push({ sign: 'removed', warn: true, kind: 'api.removed', target: detail.target_name, api: detail.api ?? '' })
+    } else {
+      out.push({ sign: 'removed', warn: true, kind: 'access.removed', target: detail?.target_name ?? name })
+    }
   }
 
-  // App roles and their powers.
-  const oldRoles = new Map(entries(before.roles))
-  const newRoles = new Map(entries(now.roles))
-  for (const [role, spec] of newRoles) {
-    const old = oldRoles.get(role)
-    if (!old) out.push({ sign: 'added', kind: 'role.new', role })
-    const grants = spec.grants_roles === true
-    const wasGrants = old?.grants_roles === true
-    if (grants && !wasGrants) out.push({ sign: 'changed', warn: true, kind: 'role.grantsOn', role })
-    if (!grants && wasGrants) out.push({ sign: 'changed', kind: 'role.grantsOff', role })
-    const dflt = spec.default === true
-    const wasDefault = old?.default === true
-    if (dflt && !wasDefault) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role })
-    if (!dflt && wasDefault) out.push({ sign: 'changed', kind: 'role.defaultOff', role })
+  for (const role of c.roles_added) {
+    out.push({ sign: 'added', kind: 'role.new', role })
   }
-  for (const role of oldRoles.keys()) {
-    if (!newRoles.has(role)) out.push({ sign: 'removed', warn: true, kind: 'role.removed', role })
+  for (const r of c.roles_changed ?? []) {
+    if (r.grants_roles.to && !r.grants_roles.from) out.push({ sign: 'changed', warn: true, kind: 'role.grantsOn', role: r.role })
+    if (!r.grants_roles.to && r.grants_roles.from) out.push({ sign: 'changed', kind: 'role.grantsOff', role: r.role })
+    if (r.default.to && !r.default.from) out.push({ sign: 'changed', warn: true, kind: 'role.defaultOn', role: r.role })
+    if (!r.default.to && r.default.from) out.push({ sign: 'changed', kind: 'role.defaultOff', role: r.role })
+  }
+  for (const role of c.roles_removed) {
+    out.push({ sign: 'removed', warn: true, kind: 'role.removed', role })
   }
 
-  // Tables: the migrations that the live version has not run on the same database, per database
-  // binding (a preview's branch counts as its database; an unknown one as not run).
-  const dbOf = (id: string): string | null => (parents.has(id) ? (parents.get(id) ?? null) : id)
-  const ran = new Set((live?.migrations ?? []).map((m) => `${m.binding}/${dbOf(m.database_id)}/${m.name}`))
-  const byBinding = new Map<string, string[]>()
-  for (const m of next.migrations) {
-    const db = dbOf(m.database_id)
-    if (db !== null && ran.has(`${m.binding}/${db}/${m.name}`)) continue
-    byBinding.set(m.binding, [...(byBinding.get(m.binding) ?? []), m.name])
+  const migsByBinding = new Map<string, string[]>()
+  for (const m of c.migrations) {
+    migsByBinding.set(m.binding, [...(migsByBinding.get(m.binding) ?? []), m.name])
   }
-  for (const [binding, names] of byBinding) out.push({ sign: 'changed', warn: true, kind: 'tables', binding, names })
-
-  // The APIs that the app offers (`apis` of app.yaml), with every term that the platform enforces.
-  const oldApis = new Map(entries(before.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
-  const newApis = new Map(entries(now.apis).map(([api, spec]) => [api, apiTerms(spec)] as const))
-  for (const api of [...new Set([...oldApis.keys(), ...newApis.keys()])].sort()) {
-    const from = oldApis.get(api) ?? null
-    const to = newApis.get(api) ?? null
-    if (!same(from, to)) out.push(offeredApiChange(api, from, to))
+  for (const [binding, names] of migsByBinding) {
+    out.push({ sign: 'changed', warn: true, kind: 'tables', binding, names })
   }
 
-  // Secrets, by name (values are never read).
-  const oldSecrets = new Set(secretNames(before.secrets))
-  const newSecrets = new Set(secretNames(now.secrets))
-  for (const name of [...newSecrets].sort()) if (!oldSecrets.has(name)) out.push({ sign: 'added', kind: 'secret.new', name })
-  for (const name of [...oldSecrets].sort()) if (!newSecrets.has(name)) out.push({ sign: 'removed', kind: 'secret.removed', name })
+  for (const { api, from, to } of c.apis_changed ?? []) {
+    out.push(offeredApiChange(api, from, to))
+  }
+  for (const name of c.secrets_added ?? []) {
+    out.push({ sign: 'added', kind: 'secret.new', name })
+  }
+  for (const name of c.secrets_removed ?? []) {
+    out.push({ sign: 'removed', kind: 'secret.removed', name })
+  }
+  if (c.egress) {
+    out.push(egressChange(reachOf(c.egress.to), c.egress.from ? reachOf(c.egress.from) : null, c.egress.from ? 'changed' : 'added'))
+  }
+  for (const { job, from, to } of c.jobs_changed ?? []) {
+    if (to) {
+      out.push({
+        sign: from ? 'changed' : 'added',
+        kind: from ? 'job.changed' : 'job.new',
+        job,
+        schedule: to.schedule,
+        path: to.path,
+        seconds: to.timeout_seconds,
+      })
+    } else {
+      out.push({ sign: 'removed', kind: 'job.removed', job })
+    }
+  }
+  return { lines: out, complete }
+}
 
-  out.push(...(egressAndJobChanges(next, live) ?? []))
+/** Collects every untrusted text in `changes` for {@link hasHidden}. */
+export function serverChangeTexts(c: AppPublishChanges | null): string[] {
+  if (!c) return []
+  const out: string[] = []
+  const push = (v: string | null | undefined) => {
+    if (typeof v === 'string') out.push(v)
+  }
+  for (const b of c.bindings_added) {
+    push(b.name)
+    push(b.target_name)
+    push(b.api)
+    for (const s of b.scopes) push(s)
+  }
+  for (const n of c.bindings_removed) push(n)
+  for (const d of c.bindings_removed_details ?? []) {
+    push(d.name)
+    push(d.target_name)
+    push(d.api)
+    for (const s of d.scopes) push(s)
+  }
+  for (const r of c.roles_added) push(r)
+  for (const r of c.roles_removed) push(r)
+  for (const r of c.roles_changed ?? []) push(r.role)
+  if (c.runtime) {
+    push(c.runtime.from)
+    push(c.runtime.to)
+  }
+  if (c.source_names) {
+    push(c.source_names.from)
+    push(c.source_names.to)
+  }
+  if (c.egress) {
+    for (const h of c.egress.to.hosts) push(h)
+  }
+  for (const j of c.jobs_changed ?? []) {
+    push(j.job)
+    push(j.to?.path)
+    push(j.to?.schedule)
+  }
+  for (const a of c.apis_changed ?? []) {
+    push(a.api)
+    if (a.to) {
+      push(a.to.granted_by)
+      for (const s of a.to.scopes) push(s)
+      for (const s of a.to.preview_scopes) push(s)
+    }
+  }
+  for (const s of c.secrets_added ?? []) push(s)
+  for (const s of c.secrets_removed ?? []) push(s)
+  for (const s of c.secrets_missing) push(s)
+  for (const m of c.migrations) {
+    push(m.binding)
+    push(m.name)
+  }
+  for (const m of c.force_across ?? []) push(m.name)
+  for (const col of c.planned_columns) {
+    push(col.schema)
+    push(col.table)
+    push(col.column)
+    push(col.type)
+  }
+  push(c.public_access?.public_role)
+  push(c.public_access?.public_role_added)
   return out
 }

@@ -86,7 +86,12 @@
 #[cfg(test)]
 mod tests;
 
-use super::deployments::preview_migrations::has_migrations;
+use super::changes::{ChangesMode, binding_sides, bound_of};
+#[cfg(test)]
+use super::changes::{
+    apis_changed, changed_pair, egress_changed, egress_of, jobs_changed, roles_changed,
+    secret_names,
+};
 use super::store::{
     ApprovalDecision, ApprovalQuery, ApprovalRow, DeploymentRow, DeploymentState, Environment,
     ReleaseKind,
@@ -324,7 +329,7 @@ pub const REVIEW_RULES: u32 = 5;
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
-fn manifest_hash(manifest: &Value) -> [u8; 32] {
+pub(super) fn manifest_hash(manifest: &Value) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(BOUND_VERSION);
     h.update(&super::deployments::canonical(manifest));
@@ -380,135 +385,12 @@ pub(crate) fn same_changes(a: &Value, b: &Value) -> bool {
     CHANGE_KEYS.iter().all(|k| a.get(k) == b.get(k))
 }
 
-/// The roles whose powers the publish changes, by name: `default` (everybody with `view` and no
-/// other role gets it) and `grants_roles` (its holders give and take away app roles), before and
-/// after. A new role is here when it comes with a power; a removed one is in `roles_removed`.
-fn roles_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
-    let powers = |m: Option<&Value>, role: &str| {
-        let spec = m.and_then(|m| m.get("roles")).and_then(|r| r.get(role));
-        let on = |k: &str| spec.and_then(|s| s.get(k)).and_then(Value::as_bool) == Some(true);
-        (on("default"), on("grants_roles"))
-    };
-    new.get("roles")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|roles| roles.keys())
-        .filter_map(|role| {
-            let (was, now) = (powers(live, role), powers(Some(new), role));
-            (was != now).then(|| {
-                json!({
-                    "role": role,
-                    "default": { "from": was.0, "to": now.0 },
-                    "grants_roles": { "from": was.1, "to": now.1 },
-                })
-            })
-        })
-        .collect()
-}
-
-/// Where the server of a manifest may connect: `{any: true, hosts: []}` without `egress.allow`, else
-/// `any: false` and the hosts, sorted. `null` for a site without a server, or without a version.
-fn egress_of(manifest: Option<&Value>) -> Value {
-    let Some(m) = manifest.filter(|m| super::deployments::node22::is_server(m)) else {
-        return Value::Null;
-    };
-    let allow = m
-        .get("egress")
-        .and_then(|e| e.get("allow"))
-        .and_then(Value::as_array);
-    let hosts: std::collections::BTreeSet<&str> = allow
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    json!({ "any": allow.is_none(), "hosts": hosts })
-}
-
-/// `{from, to}` ([`egress_of`]; `from` is `null` at a first publish and after a site without a
-/// server) when the publish changes where the app's server may connect, else `null`; also for a
-/// version without a server.
-fn egress_changed(new: &Value, live: Option<&Value>) -> Value {
-    let (from, to) = (egress_of(live), egress_of(Some(new)));
-    if to.is_null() || from == to {
-        return Value::Null;
-    }
-    json!({ "from": from, "to": to })
-}
-
-/// The scheduled jobs that the publish adds, changes or ends, by name, before and after (`null`:
-/// not there), with the time limit that a run gets.
-fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
-    let jobs = |m: Option<&Value>| -> BTreeMap<String, Value> {
-        m.and_then(|m| m.get("jobs"))
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(name, j)| {
-                let limit = j
-                    .get("timeout_seconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(super::jobs::DEFAULT_TIMEOUT.as_secs());
-                let job = json!({
-                    "schedule": j.get("schedule"),
-                    "path": j.get("path"),
-                    "timeout_seconds": limit,
-                });
-                (name.clone(), job)
-            })
-            .collect()
-    };
-    let (was, now) = (jobs(live), jobs(Some(new)));
-    let names: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
-    names
-        .into_iter()
-        .filter(|n| was.get(*n) != now.get(*n))
-        .map(|n| json!({ "job": n, "from": was.get(n), "to": now.get(n) }))
-        .collect()
-}
-
-/// The offered APIs of `app.yaml` that the publish adds, changes or removes, by name, before and
-/// after (`null`: not there), with every term that the platform enforces (card APPROVER), read by
-/// the parser that the gateways use ([`super::apis::manifest_apis`]). The audience counts only for
-/// an `external` API.
-fn apis_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
-    use std::collections::BTreeSet;
-    let apis = |m: Option<&Value>| -> BTreeMap<String, Value> {
-        m.map(super::apis::manifest_apis)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| {
-                let audience: BTreeSet<&String> = a
-                    .audience
-                    .iter()
-                    .filter(|_| a.visibility == "external")
-                    .collect();
-                let terms = json!({
-                    "visibility": a.visibility,
-                    "protocol": a.protocol,
-                    "audience": audience,
-                    "scopes": a.scopes.iter().collect::<BTreeSet<_>>(),
-                    "preview_scopes": a.preview_scopes.iter().collect::<BTreeSet<_>>(),
-                    "granted_by": a.granted_by,
-                });
-                (a.name, terms)
-            })
-            .collect()
-    };
-    let (was, now) = (apis(live), apis(Some(new)));
-    let names: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
-    names
-        .into_iter()
-        .filter(|n| was.get(*n) != now.get(*n))
-        .map(|n| json!({ "api": n, "from": was.get(n), "to": now.get(n) }))
-        .collect()
-}
-
 /// Refuses the publish of an agent that changes something about events that the request does not
 /// show (module docs): the topics of an `events` API with their scopes, and any difference in
 /// `events.subscribes`. That an `events` API goes away, and its other terms, are in
 /// `apis_changed`. The card that shows topics and subscriptions in `changes` removes this, with new
 /// [`CHANGE_KEYS`] and a new [`BOUND_VERSION`].
-fn refuse_unshown_events(new: &Value, live: Option<&Value>) -> Result<()> {
+pub(super) fn refuse_unshown_events(new: &Value, live: Option<&Value>) -> Result<()> {
     // By API name; the topics are `None` in a version from before card EVT-A.
     fn topics(m: &Value) -> BTreeMap<&str, Option<&Value>> {
         m.get("apis")
@@ -544,23 +426,6 @@ fn refuse_unshown_events(new: &Value, live: Option<&Value>) -> Result<()> {
         .with_hint("events_need_a_person")
         .with_details(json!({ "pointer": pointer })),
     ))
-}
-
-/// The secret names that a manifest declares (the list form and the object form), sorted.
-fn secret_names(m: Option<&Value>) -> std::collections::BTreeSet<String> {
-    m.map(super::secrets::declared)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| d.name)
-        .collect()
-}
-
-/// `{from, to}` when both sides are known and differ, else `null` (also at a first publish).
-fn changed_pair(from: Option<&Value>, to: Option<&Value>) -> Value {
-    match (from, to) {
-        (Some(a), Some(b)) if a != b => json!({ "from": a, "to": b }),
-        _ => Value::Null,
-    }
 }
 
 /// Step 2 of the use (module docs): the approval of `actor`'s publish of `deployment` at `at`.
@@ -864,61 +729,6 @@ fn telemetry_pointer(e: Error) -> Error {
     }
 }
 
-/// The grant of a binding as the approval compares it.
-fn grant_json(
-    target: NodeId,
-    role: Option<Role>,
-    api: &Option<String>,
-    scopes: &[String],
-    obo: bool,
-) -> Value {
-    json!({
-        "target_node_id": target,
-        "role": role,
-        "api": api,
-        "scopes": scopes,
-        "on_behalf_of_user": obo,
-    })
-}
-
-/// The two sides of the binding comparison by name: the plan a release grants and the live
-/// principal's active rows.
-fn binding_sides(
-    planned: &[super::bindings::Resolved],
-    live_rows: &[super::store::BindingRow],
-) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
-    let new_side = planned
-        .iter()
-        .map(|r| {
-            (
-                r.name.clone(),
-                grant_json(r.target, r.role, &r.api, &r.scopes, r.on_behalf_of_user),
-            )
-        })
-        .collect();
-    let old_side = live_rows
-        .iter()
-        .map(|b| {
-            (
-                b.name.clone(),
-                grant_json(
-                    b.target_node_id,
-                    b.role,
-                    &b.api,
-                    &b.scopes,
-                    b.on_behalf_of_user,
-                ),
-            )
-        })
-        .collect();
-    (new_side, old_side)
-}
-
-/// What an approval binds about bindings (`app_approvals.bound_bindings`).
-fn bound_of(new_side: &BTreeMap<String, Value>, old_side: &BTreeMap<String, Value>) -> Value {
-    json!({ "plan": new_side, "live_rows": old_side })
-}
-
 /// A test seam: a publish with the approval of `.0` stops after the take, before the release,
 /// signals `.1` and waits for `.2`.
 #[cfg(test)]
@@ -1008,11 +818,9 @@ impl AppService {
     /// the live deployment of `app`, the preview's binding targets and the manifest hash. The
     /// request stores it; the use compares it again ([`check_bound`]).
     ///
-    /// `force`: the publish's `force` (a rollback across a release that ran migrations). When
-    /// the rollback crosses such a release, `changes.force` is `true` and `changes.force_across`
-    /// lists the crossed runs (the decider sees which newer schema the databases keep);
-    /// otherwise both keys are left out, so a request and its use
-    /// must agree on it ([`check_bound`], review W-3a-m 1, Kimi 7).
+    /// Computed by the shared [`AppService::compute_publish_changes`] function in
+    /// [`ChangesMode::Approval`], keeping [`BOUND_VERSION`], [`REVIEW_RULES`], and [`CHANGE_KEYS`]
+    /// unchanged.
     pub(crate) async fn requested(
         &self,
         ctx: &Context,
@@ -1020,141 +828,13 @@ impl AppService {
         dep: &DeploymentRow,
         force: bool,
     ) -> Result<Requested> {
-        let tenant = ctx.tenant;
-        let manifest = dep.manifest.clone().unwrap_or(Value::Null);
-        let live = match app.live_deployment_id {
-            Some(live) => {
-                self.deps
-                    .store
-                    .get_deployment(tenant, app.node_id, live)
-                    .await?
-            }
-            None => None,
-        };
-        // The folder the code comes from (a file upload is a new node each time and says nothing).
-        let folder = |d: &DeploymentRow| {
-            d.source
-                .node_id
-                .filter(|_| d.source.kind == "folder")
-                .map(|n| json!(n))
-        };
-        let live_source = live.as_ref().and_then(folder);
-        let live_manifest = live.and_then(|d| d.manifest);
-        refuse_unshown_events(&manifest, live_manifest.as_ref())?;
-        let roles = |m: Option<&Value>| -> Vec<String> {
-            m.and_then(|m| m.get("roles"))
-                .and_then(Value::as_object)
-                .map(|o| o.keys().cloned().collect())
-                .unwrap_or_default()
-        };
-        let (new_roles, old_roles) = (roles(Some(&manifest)), roles(live_manifest.as_ref()));
-        // The bindings (Kimi W-3b, 1 and its re-checks): the new side is the plan the release
-        // will grant (`check_publish_bindings` with the publisher, on the targets the deployment
-        // recorded: a preview's rows, or an older release's rows for a rollback; a database
-        // branch as its source); the old side is what the live principal holds now (its active
-        // rows). A binding is removed and added again when its manifest spec or its resolved
-        // grant differs, also when one side has no grant (a restored app has no live rows).
-        let planned = self
-            .check_publish_bindings(ctx, app.node_id, dep.id, &manifest)
+        let computed = self
+            .compute_publish_changes(ctx, app, dep, force, 0, ChangesMode::Approval)
             .await?;
-        let live_rows = self.live_binding_rows(tenant, app).await?;
-        let (new_side, old_side) = binding_sides(&planned, &live_rows);
-        let spec = |m: Option<&Value>, name: &str| {
-            m.and_then(|m| m.get("bindings"))
-                .and_then(|b| b.get(name))
-                .cloned()
-        };
-        let names = |m: Option<&Value>| -> Vec<String> {
-            m.and_then(|m| m.get("bindings"))
-                .and_then(Value::as_object)
-                .map(|o| o.keys().cloned().collect())
-                .unwrap_or_default()
-        };
-        let (new_names, old_names) = (names(Some(&manifest)), names(live_manifest.as_ref()));
-        let differs = |name: &str| {
-            spec(live_manifest.as_ref(), name) != spec(Some(&manifest), name)
-                || old_side.get(name) != new_side.get(name)
-        };
-        let mut bindings_removed: Vec<String> = old_names
-            .iter()
-            .chain(old_side.keys())
-            .filter(|n| differs(n))
-            .cloned()
-            .collect();
-        bindings_removed.sort();
-        bindings_removed.dedup();
-        let bindings_added: Vec<Value> = planned
-            .iter()
-            .filter(|r| new_names.contains(&r.name) && differs(&r.name))
-            .map(|r| {
-                json!({
-                    "name": r.name,
-                    "kind": match r.kind {
-                        super::bindings::ResolvedKind::Api => "api",
-                        _ => "node",
-                    },
-                    "target_node_id": r.target,
-                    "role": r.role,
-                    "api": r.api,
-                    "scopes": r.scopes,
-                    "granted_by": ctx.actor,
-                })
-            })
-            .collect();
-        let bound_bindings = bound_of(&new_side, &old_side);
-        let (migrations_json, planned_columns_json, unconfirmed_columns) =
-            if release_kind(dep)? == ReleaseKind::Publish && has_migrations(&manifest) {
-                self.plan_approval_migrations(ctx, dep, &manifest, &planned)
-                    .await?
-            } else {
-                (Vec::new(), Vec::new(), 0)
-            };
-        // `secrets_missing` stays empty: the publish checks the live secrets before it asks.
-        let unconfirmed_telemetry_fields = match self.privacy_suggestions() {
-            Some(p) => p.count_unconfirmed(tenant, app.node_id).await?,
-            None => 0,
-        };
-        let (new_secrets, old_secrets) = (
-            secret_names(Some(&manifest)),
-            secret_names(live_manifest.as_ref()),
-        );
-        let secrets_added: Vec<&String> = new_secrets.difference(&old_secrets).collect();
-        let secrets_removed: Vec<&String> = old_secrets.difference(&new_secrets).collect();
-        let crossed = if release_kind(dep)? == ReleaseKind::Rollback && force {
-            self.rollback_crossed_runs(tenant, app.node_id, dep).await?
-        } else {
-            Vec::new()
-        };
-        let mut changes = json!({
-            "bindings_added": bindings_added,
-            "bindings_removed": bindings_removed,
-            "roles_added": new_roles.iter().filter(|r| !old_roles.contains(r)).collect::<Vec<_>>(),
-            "roles_removed": old_roles.iter().filter(|r| !new_roles.contains(r)).collect::<Vec<_>>(),
-            "roles_changed": roles_changed(&manifest, live_manifest.as_ref()),
-            "runtime": changed_pair(
-                live_manifest.as_ref().and_then(|m| m.get("runtime")),
-                manifest.get("runtime"),
-            ),
-            "source": changed_pair(live_source.as_ref(), folder(dep).as_ref()),
-            "egress": egress_changed(&manifest, live_manifest.as_ref()),
-            "jobs_changed": jobs_changed(&manifest, live_manifest.as_ref()),
-            "apis_changed": apis_changed(&manifest, live_manifest.as_ref()),
-            "secrets_added": secrets_added,
-            "secrets_removed": secrets_removed,
-            "secrets_missing": [],
-            "migrations": migrations_json,
-            "planned_columns": planned_columns_json,
-            "unconfirmed_telemetry_fields": unconfirmed_telemetry_fields,
-            "unconfirmed_columns": unconfirmed_columns,
-        });
-        if !crossed.is_empty() {
-            changes["force"] = json!(true);
-            changes["force_across"] = Value::Array(crossed);
-        }
         Ok(Requested {
-            changes,
-            bound_bindings,
-            manifest_hash: manifest_hash(&manifest),
+            changes: computed.changes,
+            bound_bindings: computed.bound_bindings,
+            manifest_hash: computed.manifest_hash,
         })
     }
 
@@ -1224,6 +904,7 @@ impl AppService {
             }),
             force,
             None,
+            None,
             seen,
         )
         .await
@@ -1264,13 +945,12 @@ impl AppService {
             .store
             .list_approvals(ctx.tenant, app, q, page, now)
             .await?;
+        let mut items = Vec::with_capacity(p.items.len());
+        for a in p.items.iter().filter(|a| Self::reads(ctx, a)) {
+            items.push(self.view_approval_for_caller(ctx, a, public_url, now).await?);
+        }
         Ok(Page {
-            items: p
-                .items
-                .iter()
-                .filter(|a| Self::reads(ctx, a))
-                .map(|a| view(a, public_url, now))
-                .collect(),
+            items,
             next_cursor: p.next_cursor,
         })
     }
@@ -1303,7 +983,9 @@ impl AppService {
         let wait = wait.min(self.deps.config.max_wait).min(super::MAX_WAIT);
         let status = status_at(&first, start);
         if wait.is_zero() || !matches!(status, "pending" | "approved") {
-            return Ok(view(&first, public_url, start));
+            return self
+                .view_approval_for_caller(ctx, &first, public_url, start)
+                .await;
         }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -1314,7 +996,7 @@ impl AppService {
             let at = crate::now();
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if status_at(&a, at) != status || left.is_zero() {
-                return Ok(view(&a, public_url, at));
+                return self.view_approval_for_caller(ctx, &a, public_url, at).await;
             }
             // A pending or approved request also changes when it expires. Here the status is
             // still the first one (pending or approved), so `expires_at` is ahead: past it, the
@@ -1490,8 +1172,11 @@ impl AppService {
             .decide_approval(ctx, app, id, decision, crate::now())
             .await?;
         self.notify_changed();
+        let rendered = self
+            .view_approval_for_caller(ctx, &w.value, public_url, crate::now())
+            .await?;
         Ok(Written {
-            value: view(&w.value, public_url, crate::now()),
+            value: rendered,
             change: w.change,
         })
     }

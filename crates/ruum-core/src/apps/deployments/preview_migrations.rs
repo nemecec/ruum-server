@@ -188,6 +188,18 @@ pub struct PlannedMigration {
     pub classes: Arc<HashMap<String, DataClass>>,
 }
 
+/// The migrations and planned columns of a publish summary ([`AppService::plan_review_migrations`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ReviewMigrationsPlan {
+    pub migrations: Vec<Value>,
+    pub planned_columns: Vec<Value>,
+    pub unconfirmed_columns: usize,
+    pub hidden_databases: usize,
+    /// Internal fingerprint of all pending migrations (including databases the caller cannot
+    /// view), used only for `summary_hash` and never returned to the caller.
+    pub fingerprint: Vec<Value>,
+}
+
 /// The columns that the migrations of a publish add, rename or retype, each once (the last
 /// migration that touches it says how), as `AppApproval.changes.planned_columns` lists them.
 #[derive(Default)]
@@ -998,6 +1010,142 @@ impl AppService {
         }
         let unconfirmed = columns.items.len();
         Ok((migrations_json, columns.items, unconfirmed))
+    }
+
+    /// Plans migrations and planned columns for a caller's publish change summary
+    /// (`getAppDeploymentChanges`), respecting the caller's read rights on each target database.
+    ///
+    /// Databases the caller can `view` contribute their pending migrations and planned columns
+    /// (checksum conflicts still return `409 migration_changed`). Databases the caller cannot
+    /// `view` are never named or listed: if any migration for such a database is pending (or its
+    /// target cannot be verified as already applied), `hidden_databases` is incremented and only
+    /// `fingerprint` records the internal pending state for `summary_hash`.
+    pub(crate) async fn plan_review_migrations(
+        &self,
+        ctx: &Context,
+        dep: &DeploymentRow,
+        manifest: &Value,
+        recorded_targets: &BTreeMap<String, NodeId>,
+        readable_targets: &BTreeMap<String, NodeId>,
+    ) -> Result<ReviewMigrationsPlan> {
+        let planned_migs = self
+            .deployment_migrations(ctx.tenant, dep, manifest)
+            .await?;
+        if planned_migs.is_empty() {
+            return Ok(ReviewMigrationsPlan::default());
+        }
+        let Some(db_bindings) = self.db() else {
+            return Err(stage_to_api(target_failed(&planned_migs[0].binding), None));
+        };
+        let store = db_bindings.databases.deps().store.clone();
+        let mut by_binding: BTreeMap<&str, Vec<&PlannedMigration>> = BTreeMap::new();
+        for m in &planned_migs {
+            by_binding.entry(m.binding.as_str()).or_default().push(m);
+        }
+        let mut out = ReviewMigrationsPlan::default();
+        let mut columns = ColumnPlan::default();
+        let mut new_runs = 0usize;
+
+        for (binding, list) in by_binding {
+            let readable_id = readable_targets.get(binding).copied();
+            let target_id = readable_id.or_else(|| recorded_targets.get(binding).copied());
+            let can_view_db = match target_id {
+                Some(id) if readable_id.is_some() => true,
+                Some(id) => match self.deps.nodes.get(ctx, id).await {
+                    Ok(n) if n.trashed_at.is_none() => true,
+                    Ok(_) => false,
+                    Err(Error::Api(e))
+                        if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+                    {
+                        false
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => false,
+            };
+            let live_db = match target_id {
+                Some(id) => match db_bindings.row(ctx.tenant, id).await? {
+                    Some(b) if b.branch_of.is_none() => Some(b),
+                    _ => None,
+                },
+                None => None,
+            };
+
+            if can_view_db && let Some(live_db) = live_db {
+                let existing = db_bindings
+                    .databases
+                    .live_column_keys(ctx.tenant, live_db.node_id)
+                    .await?;
+                for m in list {
+                    let applied = store
+                        .applied_migration(ctx.tenant, live_db.node_id, &m.name)
+                        .await?;
+                    if let Some(done) = applied {
+                        if done.checksum != checksum(&m.up) {
+                            return Err(stage_to_api(changed(m), None));
+                        }
+                        continue;
+                    }
+                    new_runs += 1;
+                    if new_runs > MAX_NEW_RUNS {
+                        return Err(stage_to_api(too_many(m), None));
+                    }
+                    out.migrations.push(json!({
+                        "binding": m.binding,
+                        "database_id": live_db.node_id,
+                        "name": m.name,
+                        "status": "pending",
+                    }));
+                    out.fingerprint.push(json!({
+                        "binding": m.binding,
+                        "database_id": live_db.node_id,
+                        "name": m.name,
+                        "checksum": checksum(&m.up),
+                    }));
+                    columns.add(&live_db, m, &existing)?;
+                }
+            } else {
+                // Caller cannot view this database (or target is unresolved). Never leak database
+                // ID, migration names, or column names; record only whether any migration is
+                // pending so unchanged already-applied databases do not produce false hidden notes.
+                let mut any_pending = false;
+                if let Some(live_db) = live_db {
+                    for m in list {
+                        let applied = store
+                            .applied_migration(ctx.tenant, live_db.node_id, &m.name)
+                            .await?;
+                        if let Some(done) = applied
+                            && done.checksum == checksum(&m.up)
+                        {
+                            continue;
+                        }
+                        any_pending = true;
+                        out.fingerprint.push(json!({
+                            "binding": m.binding,
+                            "database_id": live_db.node_id,
+                            "name": m.name,
+                            "checksum": checksum(&m.up),
+                        }));
+                    }
+                } else {
+                    any_pending = true;
+                    for m in list {
+                        out.fingerprint.push(json!({
+                            "binding": m.binding,
+                            "database_id": Value::Null,
+                            "name": m.name,
+                            "checksum": checksum(&m.up),
+                        }));
+                    }
+                }
+                if any_pending {
+                    out.hidden_databases += 1;
+                }
+            }
+        }
+        out.unconfirmed_columns = columns.items.len();
+        out.planned_columns = columns.items;
+        Ok(out)
     }
 
     /// The classes that the person of `ctx` confirms with their own publish (card PUBLISH-2,

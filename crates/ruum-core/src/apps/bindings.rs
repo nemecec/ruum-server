@@ -769,7 +769,7 @@ impl AppService {
 
     /// The node a reference names, as the deployer's user sees it; `None` for every reference
     /// that does not resolve (see the module docs).
-    async fn resolve_target(
+    pub(crate) async fn resolve_target(
         &self,
         user_ctx: &Context,
         app: NodeId,
@@ -2271,7 +2271,7 @@ fn revoked_cursors() -> std::sync::MutexGuard<'static, std::collections::HashMap
 }
 
 /// The node type of a typed node.
-fn typed_type(n: &Node) -> Option<String> {
+pub(crate) fn typed_type(n: &Node) -> Option<String> {
     (n.kind == NodeKind::Typed)
         .then(|| n.node_type.clone())
         .flatten()

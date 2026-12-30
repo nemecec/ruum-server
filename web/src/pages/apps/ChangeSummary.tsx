@@ -1,12 +1,16 @@
-// The change summary of the publish and Go back dialogs (card UI-APPS; docs/ux/apps/components.md
-// 4.31): each change as a line with its sign in words, never a colour alone. Names come from the
-// app's app.yaml (untrusted): plain text only.
+// Unified change summary for both a person's publish / Go back dialog and an approval of an
+// agent's publish (backlog S-107; docs/ux/apps/components.md 4.31). Renders the server's
+// `AppPublishChanges` answer: each change line with its sign in words (never colour alone),
+// missing secrets, source folder change, rollback across migrations, hidden changes (with whom
+// to ask), optional telemetry count, and an error with "Try again" whenever the summary could
+// not be worked out (never an empty list).
 
 import { useId } from 'react'
-import { currentIntl, t, type MessageKey } from '../../i18n'
-import { List, ListRow, Note, shownName, Stack, Text, VisuallyHidden } from '../../ui'
-import type { Deployment } from './api'
-import type { Change, ChangeSign } from './changes'
+import { currentIntl, t, tr, type MessageKey } from '../../i18n'
+import { Code, ErrorNote, List, ListRow, Note, shownName, Skeleton, Stack, Text, UntrustedNote, VisuallyHidden } from '../../ui'
+import type { AppHiddenChange, AppPublishChanges, Deployment } from './api'
+import { changesFromServer, type Change, type ChangeSign } from './changes'
+import { SourceFolder } from './DeploymentPage'
 
 const signKeys: Record<ChangeSign, MessageKey> = {
   added: 'apps.changes.sign.added',
@@ -15,6 +19,21 @@ const signKeys: Record<ChangeSign, MessageKey> = {
 }
 
 const signMarks: Record<ChangeSign, string> = { added: '+', removed: '−', changed: '~' }
+
+const hiddenKeys: Record<AppHiddenChange['kind'], MessageKey> = {
+  binding: 'apps.changes.hidden.binding',
+  api_binding: 'apps.changes.hidden.api_binding',
+  binding_removed: 'apps.changes.hidden.binding_removed',
+  migrations: 'apps.changes.hidden.migrations',
+  rollback_migrations: 'apps.changes.hidden.rollback_migrations',
+  source: 'apps.changes.hidden.source',
+}
+
+const askKeys: Record<AppHiddenChange['ask'], MessageKey> = {
+  target_owner: 'apps.changes.ask.target_owner',
+  database_manager: 'apps.changes.ask.database_manager',
+  app_manager: 'apps.changes.ask.app_manager',
+}
 
 function list(items: string[]): string {
   return currentIntl().formatList(items, { type: 'unit' })
@@ -106,31 +125,118 @@ function CheckLine({ d }: { d: Deployment }) {
 }
 
 /**
- * What changes when `d` goes live. `changes` is `null` while the app.yaml of `d` is not read: the
- * dialog then says so and keeps its button off.
+ * Renders the server's `AppPublishChanges` answer for both `PublishDialog` and `AppApprovalDialog`.
+ * Never shows an empty list or "Nothing changes" while loading or after an error: a failure shows
+ * an error with "Try again".
  */
-export function ChangeSummary({ d, changes }: { d: Deployment; changes: Change[] | null }) {
+export function ChangeSummary({
+  d,
+  changes,
+  loading,
+  error,
+  onRetry,
+  tenantId,
+  unknownNote,
+  showTelemetryCount = false,
+}: {
+  d?: Deployment
+  changes: AppPublishChanges | null
+  loading?: boolean
+  error?: unknown
+  onRetry?: () => void
+  tenantId: string
+  unknownNote?: string
+  showTelemetryCount?: boolean
+}) {
   const titleId = useId()
+  const mapped = changes ? changesFromServer(changes) : null
+  const lines = mapped?.lines ?? []
+  const complete = mapped?.complete ?? false
+  const hidden = changes?.hidden ?? []
+  const forceAcross = changes?.force_across ?? []
+  const showForceNote = Boolean(changes && (changes.force || (changes.force_required && forceAcross.length > 0)))
+  const hasAnything = Boolean(
+    changes &&
+      (lines.length > 0 ||
+        hidden.length > 0 ||
+        changes.source ||
+        changes.secrets_missing.length > 0 ||
+        showForceNote ||
+        changes.public_access?.opens_public ||
+        changes.public_access?.public_role_added),
+  )
+
   return (
     <Stack gap={2}>
-      <CheckLine d={d} />
+      {d && <CheckLine d={d} />}
       <h3 id={titleId}>{t('apps.changes.title')}</h3>
-      {changes === null ? (
-        <Text tone="muted">{t('apps.changes.unknown')}</Text>
-      ) : changes.length === 0 ? (
-        <Text>{t('apps.changes.nothing')}</Text>
+      {error ? (
+        <ErrorNote error={error} text={t('apps.changes.loadFailed')} onRetry={onRetry} />
+      ) : loading ? (
+        <Skeleton lines={3} />
+      ) : !changes ? (
+        <Note tone="warning">{unknownNote ?? t('apps.changes.unknown')}</Note>
       ) : (
-        <List aria-labelledby={titleId}>
-          {changes.map((c, i) => (
-            <ListRow key={i}>
-              <Text as="span" tone={c.warn ? 'warning' : 'default'}>
-                <VisuallyHidden>{t(signKeys[c.sign])} </VisuallyHidden>
-                <span aria-hidden="true">{signMarks[c.sign]} </span>
-                {changeText(c)}
-              </Text>
-            </ListRow>
+        <Stack gap={2}>
+          <UntrustedNote>{t('apps.changes.untrustedMark')}</UntrustedNote>
+          {!complete && <Note tone="warning">{unknownNote ?? t('apps.changes.unknown')}</Note>}
+          {showForceNote && (
+            <Note tone="warning">
+              <Stack gap={2}>
+                <Text weight="strong">{t('apps.approvals.forceTitle')}</Text>
+                <Text size="sm">{t('apps.approvals.forceBody')}</Text>
+                {forceAcross.length > 0 && (
+                  <List aria-label={t('apps.approvals.forceList')}>
+                    {forceAcross.map((m, idx) => (
+                      <ListRow key={`${m.deployment_id}-${m.database_id}-${m.name}-${idx}`}>
+                        <Code>{shownName(m.name)}</Code>
+                      </ListRow>
+                    ))}
+                  </List>
+                )}
+              </Stack>
+            </Note>
+          )}
+          {changes.secrets_missing.length > 0 && (
+            <Note tone="danger">
+              {t('apps.approvals.secretsMissing', { names: changes.secrets_missing.map(shownName).join(', ') })}
+            </Note>
+          )}
+          {changes.source && (
+            <Note tone="warning">
+              {tr('apps.publish.otherFolder', {
+                folder: <SourceFolder tenantId={tenantId} folderId={changes.source.to} explainHidden />,
+                live: <SourceFolder tenantId={tenantId} folderId={changes.source.from} explainHidden />,
+              })}
+            </Note>
+          )}
+          {hidden.map((h) => (
+            <Note key={`${h.kind}-${h.ask}`} tone="warning">
+              <Stack gap={1}>
+                <Text>{t(hiddenKeys[h.kind], { n: h.count })}</Text>
+                <Text size="sm">{t(askKeys[h.ask])}</Text>
+              </Stack>
+            </Note>
           ))}
-        </List>
+          {showTelemetryCount && changes.unconfirmed_telemetry_fields > 0 && (
+            <Note>{t('apps.changes.telemetryFields', { n: changes.unconfirmed_telemetry_fields })}</Note>
+          )}
+          {complete && !hasAnything ? (
+            <Text>{t('apps.changes.nothing')}</Text>
+          ) : lines.length > 0 ? (
+            <List aria-labelledby={titleId}>
+              {lines.map((c, i) => (
+                <ListRow key={i}>
+                  <Text as="span" tone={c.warn ? 'warning' : 'default'}>
+                    <VisuallyHidden>{t(signKeys[c.sign])} </VisuallyHidden>
+                    <span aria-hidden="true">{signMarks[c.sign]} </span>
+                    <span>{changeText(c)}</span>
+                  </Text>
+                </ListRow>
+              ))}
+            </List>
+          ) : null}
+        </Stack>
       )}
     </Stack>
   )

@@ -1178,6 +1178,20 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
             );
             plain("app or source file in tenant A", p)
         }
+        "getAppDeploymentChanges" => {
+            let mut p = addressed(op, w, NotFound, None);
+            p.push(Probe::new(
+                "B's owner, A's deployment under B's app",
+                o,
+                RequestSpec::get(format!(
+                    "/v1/apps/{}/deployments/{}/changes",
+                    b.app, a.app_deployment
+                ))
+                .tenant(b.id),
+                NotFound,
+            ));
+            plain("app or deployment of tenant A", p)
+        }
         "publishAppDeployment" => {
             let mut p = addressed(op, w, NotFound, Some(("getApp", o)));
             p.push(

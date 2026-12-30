@@ -1657,6 +1657,36 @@ impl AppService {
         Ok(())
     }
 
+    /// Names of entered secrets declared by `manifest` that do not currently have a live value,
+    /// sorted. Never reads or returns secret values.
+    pub(crate) async fn missing_live_secrets(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        manifest: &Value,
+    ) -> Result<Vec<String>> {
+        let entered: Vec<String> = declared(manifest)
+            .into_iter()
+            .filter(|d| d.kind == SecretKind::Entered)
+            .map(|d| d.name)
+            .collect();
+        if entered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(secrets) = self.secrets() else {
+            return Ok(entered);
+        };
+        let rows = secrets.store.rows(tenant, app).await?;
+        Ok(entered
+            .into_iter()
+            .filter(|name| {
+                !rows.iter().any(|r| {
+                    r.name == *name && r.kind == SecretKind::Entered && r.version.is_some()
+                })
+            })
+            .collect())
+    }
+
     /// Every entered secret of the manifest has a live value (`409 conflict`, hint
     /// `secret_missing`, the first missing name in `error.details.secret`).
     pub(crate) async fn check_live_secrets(

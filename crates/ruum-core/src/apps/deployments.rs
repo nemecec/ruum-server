@@ -393,6 +393,11 @@ pub struct PublishDeployment {
     /// missing, nothing is confirmed.
     #[serde(default)]
     pub classes: Option<Vec<super::approvals::ClassItem>>,
+    /// The `summary_hash` from `getAppDeploymentChanges` (backlog S-107). When given by a person,
+    /// the server checks again before switching live that what the publish changes still matches
+    /// that hash, else `409 conflict` (hint `summary_stale`) and nothing goes live.
+    #[serde(default)]
+    pub summary_hash: Option<String>,
 }
 
 /// The answer of `publishAppDeployment`.
@@ -1110,6 +1115,12 @@ impl AppService {
         }
         let urls = self.urls(ctx.tenant, &node).await?;
         if row.live_deployment_id == Some(dep.id) {
+            if ctx.actor.is_user()
+                && let Some(expected) = req.summary_hash.as_deref()
+            {
+                self.verify_publish_summary_hash(ctx, &row, &dep, req.force, seen, expected)
+                    .await?;
+            }
             // After a restore of the app its live bindings stay revoked until a person
             // publishes again: the check runs with this publisher, and the node bindings that
             // pass get their rows again (card B-1; database and API bindings get none, and the
@@ -1132,6 +1143,18 @@ impl AppService {
                     return Err(store::live_changed());
                 }
                 self.refuse_trashed(ctx.tenant, app, seen).await?;
+                if let Some(expected) = req.summary_hash.as_deref() {
+                    let fresh_trash = self.deps.typed.last_trash(ctx.tenant, app).await?;
+                    self.verify_publish_summary_hash(
+                        ctx,
+                        &current,
+                        &dep,
+                        req.force,
+                        fresh_trash,
+                        expected,
+                    )
+                    .await?;
+                }
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned, None)
@@ -1181,6 +1204,13 @@ impl AppService {
         if !ctx.actor.is_user() {
             return Err(Error::user_required());
         }
+        // Fast fail when the caller reviewed an older publish summary (backlog S-107); checked
+        // again under the live switch lock in `release_as` so nothing races between here and
+        // the switch.
+        if let Some(expected) = req.summary_hash.as_deref() {
+            self.verify_publish_summary_hash(ctx, &row, &dep, req.force, seen, expected)
+                .await?;
+        }
         // A rollback is the same as `restoreVersion` of the old deployment's version: the new
         // version records where it came from, and the journal has `version.restored` (review
         // W-2s, 5).
@@ -1198,6 +1228,7 @@ impl AppService {
                 None,
                 req.force,
                 req.classes.as_deref(),
+                req.summary_hash.as_deref(),
                 seen,
             )
             .await?;
@@ -1279,6 +1310,7 @@ impl AppService {
                 Some(version),
                 None,
                 false,
+                None,
                 None,
                 seen,
             )
@@ -1446,6 +1478,7 @@ impl AppService {
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
         classes: Option<&[super::approvals::ClassItem]>,
+        summary_hash: Option<&str>,
         seen: i64,
     ) -> Result<store::Released> {
         self.release_as(
@@ -1458,6 +1491,7 @@ impl AppService {
             force,
             None,
             classes,
+            summary_hash,
             seen,
         )
         .await
@@ -1491,6 +1525,7 @@ impl AppService {
             force,
             auto,
             None,
+            None,
             seen,
         )
         .await
@@ -1522,6 +1557,7 @@ impl AppService {
         force: bool,
         auto: Option<store::RollbackDetails>,
         classes: Option<&[super::approvals::ClassItem]>,
+        summary_hash: Option<&str>,
         seen: i64,
     ) -> Result<store::Released> {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
@@ -1642,6 +1678,13 @@ impl AppService {
         // An approved agent publish grants exactly the plan the person approved (card W-3b).
         if let Some(a) = approval {
             self.check_release_plan(ctx.tenant, app, &planned, a)
+                .await?;
+        }
+        // A person's publish that sent `summary_hash` re-verifies under the live switch that
+        // nothing changed since the summary was computed (backlog S-107).
+        if let Some(expected) = summary_hash {
+            let fresh_trash = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
+            self.verify_publish_summary_hash(ctx, &current, dep, force, fresh_trash, expected)
                 .await?;
         }
         let before = match app.live_deployment_id {
@@ -2188,7 +2231,8 @@ impl AppService {
                 now,
             )
             .await?;
-        Ok(approval_json(&row, public_url))
+        self.view_approval_for_caller(ctx, &row, public_url, crate::now())
+            .await
     }
 
     /// What ends with previews that expired or were interrupted: their site indexes, their

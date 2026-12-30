@@ -197,6 +197,31 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 
+  it('shows hidden-item notices with whom to ask and agent public-access block in AppApprovalDialog (backlog S-107)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.hidden = [
+      { kind: 'binding', count: 2, ask: 'target_owner' },
+      { kind: 'migrations', count: 1, ask: 'database_manager' },
+    ]
+    approval.changes.public_access = {
+      first_publish: true,
+      app_is_public: false,
+      manifest_asks_public: true,
+      opens_public: false,
+      blocked_reason: 'by_agent',
+      public_role: null,
+      public_role_added: null,
+    }
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('Access to 2 files, folders or databases you cannot view changes.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask the owner of that item, or someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).getByText('Tables change in a database you cannot view.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask someone who manages that database.')).toBeInTheDocument()
+    expect(within(d).getByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
   it('marks hidden characters in agent, person and binding names and shows the note (WEB-7, S-106)', async () => {
     const approval = addMockAppApproval(appIds.app, {
       requested_by: {

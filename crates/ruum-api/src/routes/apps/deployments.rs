@@ -1,7 +1,8 @@
-//! Card W-2s (W-2 static and the static part of W-3a): `createAppDeployment` (previews) and
-//! `publishAppDeployment` (publish and rollback). The rules are in `ruum_core::apps::deployments`.
+//! Card W-2s (W-2 static and the static part of W-3a): `createAppDeployment` (previews),
+//! `getAppDeploymentChanges` (publish change summary, backlog S-107), and `publishAppDeployment`
+//! (publish and rollback). The rules are in `ruum_core::apps::{deployments, changes}`.
 
-use crate::auth::{JsonBody, RequestContext};
+use crate::auth::{JsonBody, QueryParams, RequestContext};
 use crate::error::ApiResult;
 use crate::routes::nodes::{path_id, to_json};
 use crate::state::AppState;
@@ -10,10 +11,11 @@ use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use ruum_core::apps::deployments::{CreateDeployment, PublishDeployment, Published};
 use ruum_core::apps::store::Environment;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId};
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -24,9 +26,43 @@ pub fn router() -> Router<AppState> {
             post(create_app_deployment),
         )
         .route(
+            "/v1/apps/{node_id}/deployments/{deployment_id}/changes",
+            get(get_app_deployment_changes),
+        )
+        .route(
             "/v1/apps/{node_id}/deployments/{deployment_id}/publish",
             post(publish_app_deployment),
         )
+}
+
+/// Query parameters for `getAppDeploymentChanges`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DeploymentChangesQuery {
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+/// What publishing this deployment would change against the live deployment.
+/// `GET /v1/apps/{node_id}/deployments/{deployment_id}/changes`
+/// (operationId `getAppDeploymentChanges`).
+pub async fn get_app_deployment_changes(
+    State(state): State<AppState>,
+    RequestContext(ctx): RequestContext,
+    ids: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    QueryParams(q): QueryParams<DeploymentChangesQuery>,
+) -> ApiResult<Json<Value>> {
+    let (node, deployment) = ids.map(|Path(v)| v).map_err(|e| {
+        Error::Api(
+            ApiError::new(ErrorCode::BadRequest, format!("bad path: {e}"))
+                .with_hint("IDs are UUIDs"),
+        )
+    })?;
+    let summary = state
+        .services
+        .apps
+        .publish_changes(&ctx, NodeId(node), deployment, q.force.unwrap_or(false))
+        .await?;
+    Ok(Json(to_json(&summary)?))
 }
 
 /// Deploy an archive as a preview. `POST /v1/apps/{node_id}/deployments` (operationId

@@ -11,14 +11,13 @@ import { Actor } from '../../app/names'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
 import { formatDate, formatTime, formatWhen } from '../../components/format'
-import { t, tr } from '../../i18n'
+import { t } from '../../i18n'
 import {
   Actions,
   Badge,
   Button,
   ButtonAnchor,
   Card,
-  Code,
   Dialog,
   ErrorNote,
   Field,
@@ -51,9 +50,8 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
-import { approvalPowerChanges, changeTexts, REVIEW_RULES } from './changes'
-import { changeText } from './ChangeSummary'
-import { SourceFolder } from './DeploymentPage'
+import { REVIEW_RULES, serverChangeTexts } from './changes'
+import { ChangeSummary } from './ChangeSummary'
 import { firstChoice, TelemetryFieldChoice, type FieldChoice } from './TelemetryFieldChoice'
 
 const statusTone: Record<AppApproval['status'], BadgeTone> = {
@@ -227,35 +225,18 @@ function ApprovalBody({
     return chosen === undefined ? firstChoice(f) : chosen
   }
 
-  // `null`: the request does not say, so the dialog says that instead of "nothing changes".
-  const powers = approvalPowerChanges(a.changes)
   // Hidden characters in any untrusted name shown in this dialog (WEB-7, S-106).
   const hidden = [
     rawAgentName,
     rawOwnerName,
     app.node.name,
-    ...a.changes.bindings_added.flatMap((b) => [b.name, b.target_name, b.api, ...b.scopes]),
-    ...a.changes.bindings_removed,
-    ...a.changes.roles_added,
-    ...a.changes.roles_removed,
-    ...changeTexts(powers ?? []),
-    ...a.changes.secrets_missing,
-    ...a.changes.migrations.flatMap((m) => [m.binding, m.name]),
-    ...(a.changes.force_across ?? []).map((m) => m.name),
-    ...a.changes.planned_columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
+    ...serverChangeTexts(a.changes),
     ...tfItems.flatMap((f) => [f.field, f.suggestion_reason]),
   ].some((x) => hasHidden(x, true))
 
   const previewUrl = app.previews.find((p) => p.id === a.deployment_id)?.url
-  const hasChanges =
-    powers === null ||
-    powers.length > 0 ||
-    Boolean(a.changes.source) ||
-    a.changes.bindings_added.length > 0 ||
-    a.changes.bindings_removed.length > 0 ||
-    a.changes.roles_added.length > 0 ||
-    a.changes.roles_removed.length > 0 ||
-    a.changes.migrations.length > 0
+  const pa = a.changes.public_access
+  const agentAskedPublic = Boolean(pa?.first_publish && !pa?.app_is_public && pa?.manifest_asks_public && pa?.blocked_reason === 'by_agent')
 
   async function decide(decision: 'approve' | 'deny') {
     if (sending.current) return
@@ -326,98 +307,20 @@ function ApprovalBody({
         </Note>
       )}
 
-      {a.changes.force && (
+      <ChangeSummary
+        changes={a.changes}
+        tenantId={tenant.id}
+        unknownNote={t('apps.approvals.changesUnknown', { agent: agentName, pending: pending ? 'yes' : 'no' })}
+      />
+
+      {agentAskedPublic && (
         <Note tone="warning">
           <Stack gap={2}>
-            <Text weight="strong">{t('apps.approvals.forceTitle')}</Text>
-            <Text size="sm">{t('apps.approvals.forceBody')}</Text>
-            {a.changes.force_across && a.changes.force_across.length > 0 && (
-              <List aria-label={t('apps.approvals.forceList')}>
-                {a.changes.force_across.map((m, idx) => (
-                  <ListRow key={`${m.deployment_id}-${m.database_id}-${m.name}-${idx}`}>
-                    <Code>{shownName(m.name)}</Code>
-                  </ListRow>
-                ))}
-              </List>
-            )}
+            <Text>{t('apps.publish.publicNotYet', { app: appName })}</Text>
+            <Text>{t('apps.publish.publicAgentPreview')}</Text>
           </Stack>
         </Note>
       )}
-
-      {a.changes.secrets_missing.length > 0 && (
-        <Note tone="danger">
-          {t('apps.approvals.secretsMissing', { names: a.changes.secrets_missing.map(shownName).join(', ') })}
-        </Note>
-      )}
-
-      <Stack gap={2}>
-        <h3>{t('apps.changes.title')}</h3>
-        <UntrustedNote>{t('apps.changes.untrustedMark')}</UntrustedNote>
-        {powers === null && <Note tone="warning">{t('apps.approvals.changesUnknown', { agent: agentName, pending: pending ? 'yes' : 'no' })}</Note>}
-        {a.changes.source && (
-          <Note tone="warning">
-            {tr('apps.publish.otherFolder', {
-              folder: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.to} explainHidden />,
-              live: <SourceFolder tenantId={tenant.id} folderId={a.changes.source.from} explainHidden />,
-            })}
-          </Note>
-        )}
-        {!hasChanges ? (
-          <Text>{t('apps.changes.nothing')}</Text>
-        ) : (
-          <List aria-label={t('apps.changes.title')}>
-            {a.changes.bindings_added.map((b) => (
-              <ListRow key={`add-${b.name}`}>
-                <Text as="span">
-                  {b.kind === 'api'
-                    ? t('apps.changes.api.new', {
-                        api: shownName(b.api ?? ''),
-                        target: shownName(b.target_name ?? b.name),
-                        scopes: b.scopes.map(shownName).join(', '),
-                      })
-                    : t('apps.changes.access.new', {
-                        target: shownName(b.target_name ?? b.name),
-                        access: t(b.role === 'edit' ? 'apps.changes.access.edit' : 'apps.changes.access.read'),
-                      })}
-                </Text>
-              </ListRow>
-            ))}
-            {a.changes.bindings_removed.map((name) => (
-              <ListRow key={`rem-${name}`}>
-                <Text as="span" tone="warning">
-                  {t('apps.changes.access.removed', { target: shownName(name) })}
-                </Text>
-              </ListRow>
-            ))}
-            {a.changes.roles_added.map((role) => (
-              <ListRow key={`radd-${role}`}>
-                <Text as="span">{t('apps.changes.role.new', { role: shownName(role) })}</Text>
-              </ListRow>
-            ))}
-            {(powers ?? []).map((c, i) => (
-              <ListRow key={`power-${i}`}>
-                <Text as="span" tone={c.warn ? 'warning' : 'default'}>
-                  {changeText(c)}
-                </Text>
-              </ListRow>
-            ))}
-            {a.changes.roles_removed.map((role) => (
-              <ListRow key={`rrem-${role}`}>
-                <Text as="span" tone="warning">
-                  {t('apps.changes.role.removed', { role: shownName(role) })}
-                </Text>
-              </ListRow>
-            ))}
-            {a.changes.migrations.map((m, idx) => (
-              <ListRow key={`mig-${m.binding}-${m.name}-${idx}`}>
-                <Text as="span" tone="warning">
-                  {t('apps.changes.tables', { binding: shownName(m.binding), names: shownName(m.name) })}
-                </Text>
-              </ListRow>
-            ))}
-          </List>
-        )}
-      </Stack>
 
       {pending && canDecide && a.changes.planned_columns.length > 0 && (
         <Stack gap={2}>

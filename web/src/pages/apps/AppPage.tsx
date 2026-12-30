@@ -42,7 +42,7 @@ import {
 } from '../../ui'
 import { t, tr } from '../../i18n'
 import { useApi } from '../../api/useApi'
-import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, listAppApprovals, listSecrets, manifestByPerson, publish, type App, type AppApproval, type Deployment, type PublishClass } from './api'
+import { canDeployAgain, deployAgain, deployFolder, getDeploymentChanges, listAppApprovals, publish, type App, type AppApproval, type Deployment, type PublishClass } from './api'
 import { AppAccessTab } from './AppAccessTab'
 import { AppApiKeysTab } from './AppApiKeysTab'
 import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
@@ -52,10 +52,10 @@ import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
 import { startClass } from '../databases/classes'
 import { AppLogsTab } from './AppLogsTab'
-import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
+import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
-import { changeTexts, deploymentChanges } from './changes'
+import { serverChangeTexts } from './changes'
 import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
@@ -505,16 +505,13 @@ export function PublishDialog(props: {
   const { d, app, numbers, back } = props
   const { toast } = useToast()
   const navigate = useNavigate()
-  const { tenant, isAdmin } = useTenant()
+  const { tenant } = useTenant()
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  // Who can see the new columns (journeys.md, DATABASES-1): the server names them when the publish
-  // does not say, and nothing goes live before the person chose. The classes in the migrations are
-  // only suggestions, whoever wrote them.
-  const [columns, setColumns] = useState<NewColumn[]>([])
+  // Extra planned columns returned by `409 classes_needed` when the server didn't list them before.
+  const [extraColumns, setExtraColumns] = useState<NewColumn[]>([])
   const [colClasses, setColClasses] = useState<Record<string, DataClass>>({})
-  const changesTables = !back && Object.keys((d.manifest as { migrations?: object } | null)?.migrations ?? {}).length > 0
   const messageId = useId()
   const live = app.live_deployment
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
@@ -522,107 +519,49 @@ export function PublishDialog(props: {
   const next = Math.max(0, ...numbers.values()) + 1
   const name = shownName(deploymentTitle(d, numbers))
   const appName = shownName(app.node.name)
-  // A preview binds masked branches: the summary compares them by their database (read first; the
-  // button stays off until then).
-  const branchIds = [...new Set(d.bindings.filter((b) => b.kind === 'database_branch').map((b) => b.target_node_id))]
-  const branchKey = branchIds.join(',')
-  const parents = useApi(
-    async () => new Map(await Promise.all(branchIds.map(async (id) => [id, await databaseOfBranch(tenant.id, id)] as const))),
-    [tenant.id, branchKey],
+  const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
+
+  // Single server-computed summary (backlog S-107): bindings, roles, APIs, public access,
+  // migrations & planned columns, log fields, missing secrets, runtime, source folder, egress,
+  // scheduled jobs, hidden items, and `summary_hash` to verify on publish.
+  const hasManifest = Boolean(d.manifest)
+  const summary = useApi(
+    () => (hasManifest ? getDeploymentChanges(app.node.id, d.id, force) : Promise.resolve(null)),
+    [app.node.id, d.id, force, hasManifest],
   )
-  const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
+  const serverChanges = summary.data?.changes ?? null
+  const summaryHash = summary.data?.summary_hash
+  const summaryReady = hasManifest && !summary.loading && !summary.error && Boolean(summary.data)
+
+  const columns: NewColumn[] = extraColumns.length > 0 ? extraColumns : (serverChanges?.planned_columns ?? [])
+  const hasMigrations =
+    !back &&
+    ((serverChanges?.migrations.length ?? 0) > 0 ||
+      columns.length > 0 ||
+      Object.keys((d.manifest as { migrations?: object } | null)?.migrations ?? {}).length > 0)
   const hidden = [
     app.node.name,
     d.label,
     d.created_by.actor.display_name,
-    ...changeTexts(changes ?? []),
+    ...serverChangeTexts(serverChanges),
     ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type]),
   ].some((x) => hasHidden(x, true))
-  // Check whether any entered secrets declared by this deployment still have no value (P-132).
-  const declaredSecretNames = (() => {
-    const raw = (d.manifest as { secrets?: unknown } | null)?.secrets
-    if (Array.isArray(raw)) return raw.filter((x): x is string => typeof x === 'string')
-    if (raw && typeof raw === 'object') {
-      return Object.entries(raw as Record<string, unknown>)
-        .filter(([, v]) => !(v && typeof v === 'object' && 'generate' in (v as object)))
-        .map(([k]) => k)
-    }
-    return [] as string[]
-  })()
-  const needsSecretCheck = Boolean(app.my_permissions?.deploy) && declaredSecretNames.length > 0
-  const secretsState = useApi(
-    () => (needsSecretCheck ? listSecrets(app.node.id).catch(() => null) : Promise.resolve(null)),
-    [app.node.id, needsSecretCheck],
-  )
-  const missingSecrets = secretsState.data
-    ? declaredSecretNames.filter((n) => {
-        const s = secretsState.data!.items.find((x) => x.name === n)
-        return !s || (s.kind === 'entered' && !s.set)
-      })
-    : []
+
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
-  // Card APP-2: a version from another folder than the live one says so, with both folders.
-  const newFolder = d.source.kind === 'folder' ? d.source.node_id : null
-  const liveFolder = live?.source.kind === 'folder' ? live.source.node_id : null
-  const folderChanged = Boolean(newFolder && liveFolder && newFolder !== liveFolder && live?.id !== d.id)
-  // Card APP-1: the first publish takes `access: public` of app.yaml when this person may make the
-  // app public (the space's approval, an owner or admin, `manage`); the server decides the same.
-  const asksPublic =
-    !back && !live && (d.manifest as { access?: unknown } | null)?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
-  // Card PUBROLE-1 (Kimi's re-review, finding 4): an app that is already open to everyone before
-  // its first live version is public as soon as it is published, so the dialog says so and names
-  // the role that visitors without an account get.
-  const alreadyPublic = !back && !live && app.settings.access === 'public'
-  const pubRole = manifestPublicRole(d.manifest as Record<string, unknown> | null | undefined)
-  const storedRole = app.settings.public_role ?? null
-  // The server takes app.yaml's `public_role` at the first publish only when no role is stored.
-  const roleFromYaml = alreadyPublic && !storedRole && pubRole !== null
-  const space = useApi(
-    () => (asksPublic || alreadyPublic ? getTenant(tenant.id) : Promise.resolve(null)),
-    [tenant.id, asksPublic, alreadyPublic],
+  const pa = serverChanges?.public_access
+  const opensPublic = Boolean(summaryReady && !back && pa?.opens_public)
+  const isPublicAfter = Boolean(summaryReady && !back && pa?.first_publish && pa?.app_is_public)
+  const staysShared = Boolean(
+    summaryReady && !back && pa?.first_publish && !pa?.app_is_public && pa?.manifest_asks_public && !pa?.opens_public,
   )
-  // An agent's preview never decides `access`, also when a person publishes it (review of APP-1,
-  // item 1), and neither does an app.yaml an agent wrote, also when a person deployed it (Kimi
-  // re-check of the fix): the server reads who wrote the source version, and so does the dialog.
-  const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
-  const needsWriter = (asksPublic || roleFromYaml) && !byAgent
-  const written = useApi(() => (needsWriter ? manifestByPerson(d) : Promise.resolve(null)), [d.id, needsWriter])
-  const agentPart = byAgent || written.data === false
-  // The outcome is known only once the space's approval and the writer of app.yaml are read: until
-  // then (or when a read failed) neither outcome is promised and Publish waits (Kimi review of
-  // APP-1, finding 1).
-  const approval = space.data?.app_approval?.public_apps
-  const writerKnown = !needsWriter || (!written.loading && !written.error && typeof written.data === 'boolean')
-  const accessKnown =
-    !(asksPublic || alreadyPublic) || (!space.loading && !space.error && typeof approval === 'boolean' && writerKnown)
-  const notApproved = approval === false
-  // The server checks the person's tenant role in every space kind (a guest of a personal space
-  // with `manage` is not an owner; Kimi review of APP-1, finding 2).
-  const notAdmin = !isAdmin
-  const opensPublic =
-    asksPublic && accessKnown && approval === true && !notAdmin && !agentPart && Boolean(app.my_permissions?.configure)
-  const staysShared = asksPublic && accessKnown && !opensPublic
-  // Visitors without an account get the stored role when the new version declares it, else
-  // app.yaml's role when a person wrote it and may configure the app: the server decides the same
-  // (it never replaces a stored role at a publish).
-  const isPublicAfter = alreadyPublic && accessKnown && approval === true
+  const blockedReason = pa?.blocked_reason ?? null
+  const roleAfter = opensPublic || isPublicAfter ? (pa?.public_role ?? null) : null
   const log = useLogDays(tenant.id, opensPublic || isPublicAfter)
   const noticeShown = !(opensPublic || isPublicAfter) || log.days !== undefined
-  const newRoles = (d.manifest as { roles?: unknown } | null)?.roles
-  const declared = (role: string) =>
-    Boolean(newRoles && typeof newRoles === 'object' && !Array.isArray(newRoles) && Object.hasOwn(newRoles, role))
-  const yamlRoleApplies = opensPublic || (roleFromYaml && !agentPart && Boolean(app.my_permissions?.configure))
-  const roleAfter = !(opensPublic || isPublicAfter)
-    ? null
-    : storedRole
-      ? declared(storedRole)
-        ? storedRole
-        : null
-      : yamlRoleApplies
-        ? pubRole
-        : null
+  const forceNeeded = Boolean(back && (force || serverChanges?.force_required))
+
   const message = back
-    ? force
+    ? forceNeeded
       ? t('apps.back.migration')
       : t('apps.back.text', { name, live: liveNumber ?? 0 })
     : liveNumber
@@ -638,7 +577,7 @@ export function PublishDialog(props: {
     setError(undefined)
     let res: Deployment | null = null
     try {
-      const classes: PublishClass[] | undefined = changesTables
+      const classes: PublishClass[] | undefined = hasMigrations
         ? columns.map((c) => ({
             database_id: c.database_id,
             schema: c.schema,
@@ -647,12 +586,17 @@ export function PublishDialog(props: {
             class: colClasses[newColumnKey(c)] ?? startClass(c),
           }))
         : undefined
-      const answer = await publish(app.node.id, d.id, force, classes)
+      const answer = await publish(app.node.id, d.id, forceNeeded, classes, summaryHash)
       res = 'id' in answer ? answer : null
     } catch (e) {
       setBusy(false)
       if (e instanceof RuumApiError && e.hint === 'classes_needed' && Array.isArray(e.details?.planned_columns)) {
-        setColumns(e.details.planned_columns as NewColumn[])
+        setExtraColumns(e.details.planned_columns as NewColumn[])
+        return
+      }
+      if (e instanceof RuumApiError && e.status === 409 && e.hint === 'summary_stale') {
+        setError(e)
+        summary.reload()
         return
       }
       // A rollback across a table change needs `force` (publishAppDeployment).
@@ -696,18 +640,15 @@ export function PublishDialog(props: {
       <Stack gap={4}>
         {hidden && <Note tone="warning">{t('apps.changes.hiddenChars')}</Note>}
         {byAgent && <UntrustedNote>{t('apps.publish.agentPreviewMark')}</UntrustedNote>}
-        <ChangeSummary d={d} changes={changes} />
-        {missingSecrets.length > 0 && (
-          <Note tone="warning">{t('apps.approvals.secretsMissing', { names: missingSecrets.map(shownName).join(', ') })}</Note>
-        )}
-        {folderChanged && (
-          <Note tone="warning">
-            {tr('apps.publish.otherFolder', {
-              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} explainHidden />,
-              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} explainHidden />,
-            })}
-          </Note>
-        )}
+        <ChangeSummary
+          d={d}
+          changes={serverChanges}
+          loading={summary.loading}
+          error={summary.error}
+          onRetry={summary.reload}
+          tenantId={tenant.id}
+          showTelemetryCount
+        />
         {columns.length > 0 && (
           <Stack gap={2}>
             <h3>{t('apps.approvals.columnsTitle')}</h3>
@@ -731,9 +672,11 @@ export function PublishDialog(props: {
           </Stack>
         )}
         {/* A status: the question changes in place when going back needs a second yes. */}
-        <Text id={messageId} role={back ? 'status' : undefined}>
-          {message}
-        </Text>
+        {summaryReady && (
+          <Text id={messageId} role={back ? 'status' : undefined}>
+            {message}
+          </Text>
+        )}
         {(opensPublic || isPublicAfter) && (
           <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
@@ -742,25 +685,25 @@ export function PublishDialog(props: {
           <Note tone="warning">
             <Stack gap={2}>
               <Text>{t('apps.publish.publicNotYet', { app: appName })}</Text>
-              {notApproved ? (
+              {blockedReason === 'not_approved' ? (
                 <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
-              ) : notAdmin ? (
+              ) : blockedReason === 'not_admin' ? (
                 <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
-              ) : agentPart ? (
+              ) : blockedReason === 'no_manage' ? (
+                <Text>{t('apps.changes.publicNoManage')}</Text>
+              ) : blockedReason === 'by_agent' ? (
                 <Text>{t('apps.publish.publicAgentPreview')}</Text>
               ) : null}
             </Stack>
           </Note>
         )}
-        {(asksPublic || alreadyPublic) && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
-        {needsWriter && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
         <AppErrorNote error={error} space={tenant.name} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" disabled={busy || changes === null || !accessKnown || !noticeShown} busy={busy} onClick={() => void confirm()}>
-            {back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
+          <Button variant="primary" disabled={busy || !summaryReady || !noticeShown} busy={busy} onClick={() => void confirm()}>
+            {back ? (forceNeeded ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
           </Button>
         </Actions>
       </Stack>
