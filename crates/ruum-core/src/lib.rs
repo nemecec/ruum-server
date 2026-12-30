@@ -8,6 +8,7 @@
 //! The common types (IDs, actors, errors, paging) live at the top level of this crate.
 
 pub mod actor;
+pub mod address;
 pub mod admin;
 pub mod db_pool;
 pub mod error;

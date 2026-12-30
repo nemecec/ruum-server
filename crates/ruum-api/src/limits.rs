@@ -17,6 +17,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use ruum_core::address::{AddressBucket, Prefix, bucket, is_proxy};
 use ruum_core::{ApiError, ErrorCode};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -26,18 +27,27 @@ use std::time::{Duration, Instant};
 /// The length of a window.
 pub const WINDOW: Duration = Duration::from_secs(60);
 
-/// The limited operations and their requests per client IP and window.
+/// The allowance of an IPv6 `/48` network bucket as a multiple of the `/64` host limit.
+pub const NETWORK_FACTOR: u32 = 8;
+
+/// The limited operations and their requests per client IPv4 (`/32`) or IPv6 (`/64`) and window.
+/// IPv6 traffic is also counted against its `/48` bucket at `limit * NETWORK_FACTOR`.
 pub const LIMITS: &[(&str, u32)] = &[
-    ("/v1/oauth/register", 10),
-    ("/v1/oauth/token", 60),
-    ("/v1/share-links/resolve", 30),
+    ("/v1/oauth/register", 20),
+    ("/v1/oauth/token", 300),
+    ("/v1/share-links/resolve", 120),
     ("/v1/invitations/preview", 30),
     ("/v1/issue-receipts/resolve", 30),
     ("/v1/issue-receipts/decision", 30),
 ];
 
-/// When the table holds this many windows, the ended ones are dropped.
+/// When the table holds at least this many windows, expired ones are pruned at most once per
+/// [`PRUNE_EVERY`].
 const PRUNE_AT: usize = 10_000;
+/// Maximum live windows kept in the in-memory table; new buckets fail closed once full.
+pub const MAX_WINDOWS: usize = 50_000;
+/// Minimum interval between full table prunes.
+const PRUNE_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -45,24 +55,50 @@ struct Window {
     count: u32,
 }
 
-/// The counters of the limited operations.
-#[derive(Default)]
-pub struct RateLimiter {
-    windows: Mutex<HashMap<(&'static str, IpAddr), Window>>,
+struct LimiterState {
+    windows: HashMap<(&'static str, AddressBucket), Window>,
+    last_prune: Option<Instant>,
+    prune_at: usize,
+    max_windows: usize,
 }
 
-impl RateLimiter {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+impl Default for LimiterState {
+    fn default() -> Self {
+        Self {
+            windows: HashMap::new(),
+            last_prune: None,
+            prune_at: PRUNE_AT,
+            max_windows: MAX_WINDOWS,
+        }
+    }
+}
+
+impl LimiterState {
+    fn prune_if_due(&mut self, now: Instant) {
+        if self
+            .last_prune
+            .is_none_or(|t| now.duration_since(t) >= PRUNE_EVERY)
+        {
+            self.windows
+                .retain(|_, x| now.duration_since(x.start) < WINDOW);
+            self.last_prune = Some(now);
+        }
     }
 
-    /// Counts a request; returns the seconds to wait when the limit is reached.
-    fn hit(&self, path: &'static str, limit: u32, ip: IpAddr, now: Instant) -> Option<u64> {
-        let mut w = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        if w.len() >= PRUNE_AT {
-            w.retain(|_, x| now.duration_since(x.start) < WINDOW);
+    fn active_wait(&self, key: &(&'static str, AddressBucket), limit: u32, now: Instant) -> Option<u64> {
+        let x = self.windows.get(key)?;
+        if now.duration_since(x.start) >= WINDOW {
+            return None;
         }
-        let x = w.entry((path, ip)).or_insert(Window {
+        if x.count >= limit {
+            let left = WINDOW.saturating_sub(now.duration_since(x.start));
+            return Some(left.as_secs().max(1));
+        }
+        None
+    }
+
+    fn increment(&mut self, key: (&'static str, AddressBucket), now: Instant) {
+        let x = self.windows.entry(key).or_insert(Window {
             start: now,
             count: 0,
         });
@@ -72,26 +108,76 @@ impl RateLimiter {
                 count: 0,
             };
         }
-        if x.count >= limit {
-            let left = WINDOW.saturating_sub(now.duration_since(x.start));
-            return Some(left.as_secs().max(1));
-        }
         x.count += 1;
+    }
+}
+
+/// The counters of the limited operations.
+#[derive(Default)]
+pub struct RateLimiter {
+    state: Mutex<LimiterState>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[cfg(test)]
+    fn with_capacity(max_windows: usize) -> Self {
+        Self {
+            state: Mutex::new(LimiterState {
+                windows: HashMap::new(),
+                last_prune: None,
+                prune_at: max_windows,
+                max_windows,
+            }),
+        }
+    }
+
+    /// Counts a request; returns the seconds to wait when the limit is reached.
+    fn hit(&self, path: &'static str, limit: u32, ip: IpAddr, now: Instant) -> Option<u64> {
+        let host_bucket = bucket(ip, Prefix::Host).expect("host bucket");
+        let net_bucket = bucket(ip, Prefix::Network);
+        let host_key = (path, host_bucket);
+        let net_key = net_bucket.map(|b| (path, b));
+        let net_limit = limit.saturating_mul(NETWORK_FACTOR);
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.windows.len() >= st.prune_at {
+            st.prune_if_due(now);
+        }
+
+        if let Some(wait) = st.active_wait(&host_key, limit, now) {
+            return Some(wait);
+        }
+        if let Some(nk) = net_key
+            && let Some(wait) = st.active_wait(&nk, net_limit, now)
+        {
+            return Some(wait);
+        }
+
+        let needed = usize::from(!st.windows.contains_key(&host_key))
+            + usize::from(net_key.is_some_and(|nk| !st.windows.contains_key(&nk)));
+        if st.windows.len() + needed > st.max_windows {
+            st.prune_if_due(now);
+            if st.windows.len() + needed > st.max_windows {
+                return Some(PRUNE_EVERY.as_secs().max(1));
+            }
+        }
+
+        st.increment(host_key, now);
+        if let Some(nk) = net_key {
+            st.increment(nk, now);
+        }
         None
     }
 }
 
-fn is_proxy(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
-
-/// The client IP of a request whose peer is `peer`.
+/// The client IP of a request whose peer is `peer`, normalized with [`IpAddr::to_canonical`].
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
     if !is_proxy(peer) {
-        return peer;
+        return peer.to_canonical();
     }
     headers
         .get_all("x-forwarded-for")
@@ -101,6 +187,7 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
         .next_back()
         .unwrap_or(peer)
+        .to_canonical()
 }
 
 /// The middleware. Add it with `axum::middleware::from_fn_with_state(limiter, rate_limit)`.
@@ -322,5 +409,77 @@ mod tests {
         h.insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
         let peer: IpAddr = "203.0.113.5".parse().unwrap();
         assert_eq!(client_ip(peer, &h), peer);
+    }
+
+    #[test]
+    fn ipv6_slash64_and_slash48_buckets_are_enforced() {
+        let l = RateLimiter::default();
+        let t0 = Instant::now();
+        let limit = 2u32;
+
+        // Distinct /128 addresses within one /64 share a single host bucket.
+        for host in 1..=limit {
+            let ip: IpAddr = format!("2001:db8:1:2::{host}").parse().unwrap();
+            assert!(l.hit("/v1/oauth/register", limit, ip, t0).is_none());
+        }
+        let extra: IpAddr = format!("2001:db8:1:2::{}", limit + 1).parse().unwrap();
+        assert!(l.hit("/v1/oauth/register", limit, extra, t0).is_some());
+
+        // Distinct /64 subnets within one /48 share the /48 network bucket (NETWORK_FACTOR * limit).
+        let remaining_in_48 = limit * NETWORK_FACTOR - limit;
+        for subnet in 0..remaining_in_48 {
+            let ip: IpAddr = format!("2001:db8:1:{:x}::1", 0x10 + subnet).parse().unwrap();
+            assert!(
+                l.hit("/v1/oauth/register", limit, ip, t0).is_none(),
+                "subnet {subnet}"
+            );
+        }
+        let over_48: IpAddr = "2001:db8:1:ff::1".parse().unwrap();
+        assert!(l.hit("/v1/oauth/register", limit, over_48, t0).is_some());
+
+        // Another /48 still has its own allowance.
+        let other_48: IpAddr = "2001:db8:2:1::1".parse().unwrap();
+        assert!(l.hit("/v1/oauth/register", limit, other_48, t0).is_none());
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_shares_ipv4_bucket_and_proxy_rule() {
+        let l = RateLimiter::default();
+        let t0 = Instant::now();
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        assert!(l.hit("/x", 1, v4, t0).is_none());
+        assert!(l.hit("/x", 1, mapped, t0).is_some());
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().unwrap());
+        let proxy: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(client_ip(proxy, &h), "203.0.113.9".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn rate_limiter_table_stays_bounded_at_capacity() {
+        let l = RateLimiter::with_capacity(4);
+        let t0 = Instant::now();
+        let first: IpAddr = "203.0.113.1".parse().unwrap();
+        assert!(l.hit("/x", 1, first, t0).is_none());
+        assert!(l.hit("/x", 1, first, t0).is_some());
+
+        for octet in 2..=4 {
+            let ip: IpAddr = format!("203.0.113.{octet}").parse().unwrap();
+            assert!(l.hit("/x", 10, ip, t0).is_none());
+        }
+        assert_eq!(l.state.lock().unwrap().windows.len(), 4);
+
+        // At capacity, a new address is refused and the table size stays bounded, while
+        // existing live counters keep enforcing their limit.
+        let fifth: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(l.hit("/x", 10, fifth, t0).is_some());
+        assert!(l.hit("/x", 1, first, t0).is_some());
+        assert_eq!(l.state.lock().unwrap().windows.len(), 4);
+
+        // Once the window expires, expired entries prune and new addresses are accepted.
+        assert!(l.hit("/x", 10, fifth, t0 + WINDOW).is_none());
+        assert!(l.state.lock().unwrap().windows.len() <= 4);
     }
 }

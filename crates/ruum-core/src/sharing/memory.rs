@@ -61,6 +61,7 @@ pub struct MemorySharingStore {
     nodes: Arc<dyn NodeStore>,
     tenants: Arc<dyn TenantStore>,
     journal: Arc<MemoryJournal>,
+    freshness: Arc<dyn authz::Freshness>,
     state: Mutex<State>,
     /// Held across a whole grant change (a new grant, `update_grant`, `remove_grant`, a bind, a
     /// removal of a person), so two concurrent changes of one grant never both act on the same
@@ -96,12 +97,19 @@ impl MemorySharingStore {
             nodes,
             tenants,
             journal,
+            freshness: Arc::new(authz::NoFreshness),
             state: Mutex::new(State::default()),
             grant_writes: tokio::sync::Mutex::new(()),
             mail: std::sync::OnceLock::new(),
             counters: MemoryCounters::default(),
             recent_mails: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Replaces the freshness source used to load per-tenant consistency floors.
+    pub fn with_freshness(mut self, freshness: Arc<dyn authz::Freshness>) -> Self {
+        self.freshness = freshness;
+        self
     }
 
     /// Sends share emails with `mailer`, with links to `public_url`. The in-memory store sends
@@ -725,8 +733,9 @@ impl SharingStore for MemorySharingStore {
             return Err(Error::not_found("share link"));
         }
         if let Some(phc) = &row.password_hash {
-            rules::check_link_password(&hash, phc, password)?;
+            rules::check_link_password(&hash, phc, password).await?;
         }
+        authz::load_request_floor(&*self.freshness, row.tenant).await?;
         let node = self.nodes.get(&ctx, row.link.node_id).await?;
         Ok((row.tenant, node, row.link))
     }
@@ -781,12 +790,26 @@ impl SharingStore for MemorySharingStore {
         let mut items = Vec::new();
         let mut last = None;
         let mut more = false;
+        let mut loaded_floors: HashMap<TenantId, Option<authz::ConsistencyToken>> = HashMap::new();
         for r in rows {
             if items.len() == limit {
                 more = true;
                 break;
             }
             last = Some((r.shared_at, r.node));
+            if authz::in_request() {
+                let tok = match loaded_floors.get(&r.tenant) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let fetched = self.freshness.tenant_token(r.tenant).await?;
+                        loaded_floors.insert(r.tenant, fetched.clone());
+                        fetched
+                    }
+                };
+                if let Some(tok) = tok {
+                    authz::raise_request_floor(&tok);
+                }
+            }
             let tctx = Context {
                 tenant: r.tenant,
                 ..ctx.clone()

@@ -3,7 +3,7 @@
 //! (`dav-server` would walk the tree and change each node on its own.)
 
 use crate::error::{response, status};
-use crate::file::{WriteOpts, copy_content, upload_limits};
+use crate::file::{SpoolBudget, WriteOpts, copy_content, upload_limits};
 use crate::fs::{resolve, resolve_parent};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
@@ -17,12 +17,14 @@ use ruum_core::nodes::{
     CopyRequest, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Handles DELETE, MOVE or COPY on `uri`.
 pub(crate) async fn handle(
     s: &Services,
     ctx: &Context,
     spool_dir: Option<PathBuf>,
+    spool: Arc<SpoolBudget>,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
@@ -32,8 +34,8 @@ pub(crate) async fn handle(
     };
     let result = match method.as_str() {
         "DELETE" => delete(s, ctx, &path, headers).await,
-        "MOVE" => copy_or_move(s, ctx, spool_dir, &path, headers, true).await,
-        _ => copy_or_move(s, ctx, spool_dir, &path, headers, false).await,
+        "MOVE" => copy_or_move(s, ctx, spool_dir, spool, &path, headers, true).await,
+        _ => copy_or_move(s, ctx, spool_dir, spool, &path, headers, false).await,
     };
     result.unwrap_or_else(|e| response(&e))
 }
@@ -102,6 +104,7 @@ async fn copy_or_move(
     s: &Services,
     ctx: &Context,
     spool_dir: Option<PathBuf>,
+    spool: Arc<SpoolBudget>,
     path: &str,
     headers: &HeaderMap,
     is_move: bool,
@@ -154,7 +157,7 @@ async fn copy_or_move(
         .as_ref()
         .filter(|o| o.kind == NodeKind::File && node.kind == NodeKind::File)
     {
-        return file_over_file(s, ctx, spool_dir, &node, old.clone(), is_move).await;
+        return file_over_file(s, ctx, spool_dir, spool, &node, old.clone(), is_move).await;
     }
 
     // Check every right and every precondition before the trash, so a refused request changes
@@ -266,6 +269,7 @@ async fn file_over_file(
     s: &Services,
     ctx: &Context,
     spool_dir: Option<PathBuf>,
+    spool: Arc<SpoolBudget>,
     node: &Node,
     old: Node,
     is_move: bool,
@@ -277,13 +281,21 @@ async fn file_over_file(
     }
     let limits = upload_limits(s, ctx).await;
     let size = node.size_bytes.max(0) as u64;
-    let opts = WriteOpts {
-        expected: Some(size),
-        max: limits.max_file,
-        spool_dir,
-    };
-    let checked = match limits.check(size, old.size_bytes.max(0) as u64) {
-        Ok(()) => copy_content(s, ctx, node, old, opts).await,
+    let old_size = old.size_bytes.max(0) as u64;
+    let checked = match limits
+        .check(size, old_size)
+        .and_then(|()| spool.acquire(ctx.tenant, Some(size)))
+    {
+        Ok(guard) => {
+            let opts = WriteOpts {
+                expected: Some(size),
+                max_file: limits.max_file,
+                max_quota: limits.quota_cap(old_size),
+                spool_dir,
+                spool_guard: Some(guard),
+            };
+            copy_content(s, ctx, node, old, opts).await
+        }
         Err(e) => Err(e),
     };
     if let Err(e) = checked {

@@ -135,14 +135,14 @@ fn api_token(state: &AppState, token: &str) -> Result<String, Error> {
     let tokens = &state.services.tokens;
     let origin = tokens.audience().trim_end_matches('/');
     let mut claims = tokens.verify(token)?;
-    if claims.aud == origin {
-        return Ok(token.to_string());
-    }
     if !matches!(claims.typ, TokenType::Agent | TokenType::User) {
         return Err(unauthenticated(
             "this token does not work for the MCP endpoint",
             "use an agent access token",
         ));
+    }
+    if claims.aud == origin {
+        return Ok(token.to_string());
     }
     claims.aud = origin.to_string();
     tokens.issue(&claims)

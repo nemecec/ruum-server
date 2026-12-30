@@ -1799,10 +1799,42 @@ async fn a_scope_root_must_be_a_node_of_the_tenant(a: Area) {
     assert_eq!(answers.len(), 1, "{answers:?}");
 }
 
+/// OAuth consent verifies tenant membership before checking any scope subtree, so a caller
+/// outside the tenant gets the same `tenant not found` answer for existing and unknown node IDs.
+async fn oauth_consent_checks_tenant_membership_before_scope_root(a: Area) {
+    let t = team(&a).await;
+    let outsider = user(&a, "outsider").await;
+    let client = register_client(&a).await;
+    let sealed = a
+        .oauth
+        .start_authorization(request(&client, &a))
+        .await
+        .unwrap();
+    let expected = Error::not_found("tenant").to_api().message;
+    for node in [t.tenant.root_node_id, NodeId::new()] {
+        let consent = Consent {
+            request: sealed.clone(),
+            approve: true,
+            tenant_id: Some(t.tenant.id),
+            agent_id: None,
+            new_agent: Some(new_agent("bot", Some(node))),
+        };
+        let err = a
+            .oauth
+            .consent(&Actor::user(outsider.id), consent)
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(err.message, expected);
+    }
+}
+
 crate::conformance!(
     agent_names_are_unique_per_owner,
     agents_belong_to_their_owner,
     a_scope_root_must_be_a_node_of_the_tenant,
+    oauth_consent_checks_tenant_membership_before_scope_root,
     a_scope_subtree_stays_in_the_tenant,
     the_agent_limit_holds,
     reenabling_counts_against_the_agent_limit,

@@ -24,16 +24,10 @@
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use ruum_core::TenantId;
-use std::net::{IpAddr, Ipv6Addr};
+pub use ruum_core::address::Prefix;
+use ruum_core::address::{is_proxy, mask_v6 as masked};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Whether `ip` is a local proxy in front of the gateway (loopback or private).
-fn is_proxy(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
 
 /// Where the client address of a request came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,24 +123,6 @@ pub fn client_or_warn(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAd
         }
     }
     Some((addr, source))
-}
-
-/// A prefix of an address that a bucket counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prefix {
-    /// An IPv4 address or an IPv6 `/64`.
-    Host,
-    /// An IPv6 `/48` (none for IPv4).
-    Network,
-}
-
-fn masked(v6: Ipv6Addr, bits: u32) -> [u8; 16] {
-    let mask = if bits == 0 {
-        0
-    } else {
-        u128::MAX << (128 - bits)
-    };
-    (u128::from(v6) & mask).to_be_bytes()
 }
 
 /// A keyed hash of the whole address for `tenant`, in a domain of its own: what an anonymous

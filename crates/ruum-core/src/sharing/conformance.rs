@@ -1811,3 +1811,112 @@ fn email_grants_carry_may_add_guest() {
     let d = rules::grant_added_data(GrantId::new(), &user_grantee(UserId::new()), Role::View);
     assert!(d.get("may_add_guest").is_none());
 }
+
+struct StubFreshness {
+    tokens: std::collections::HashMap<TenantId, authz::ConsistencyToken>,
+}
+
+#[async_trait]
+impl authz::Freshness for StubFreshness {
+    async fn tenant_token(&self, tenant: TenantId) -> Result<Option<authz::ConsistencyToken>> {
+        Ok(self.tokens.get(&tenant).cloned())
+    }
+}
+
+/// Both `resolve_share_link` and `shared_with_me` load each tenant's freshness floor inside a
+/// request before reading nodes so cross-replica permission checks see the tenant's newest writes.
+async fn freshness_is_loaded_for_share_link_and_shared_with_me(
+    w: &World,
+    store: &dyn SharingStore,
+    expected: &authz::ConsistencyToken,
+) {
+    let owner = w.user(w.owner);
+    let created = store
+        .create_share_link(
+            &owner,
+            w.plan,
+            NewShareLink {
+                role: ShareLinkRole::View,
+                expires_at: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    let token = created.value.token.clone().unwrap();
+
+    store
+        .add_grant(&owner, w.plan, user_grantee(w.guest_view), Role::View)
+        .await
+        .unwrap();
+
+    // `resolve_share_link` loads the link tenant's freshness floor before reading the node.
+    w.nodes.seen_floors.lock().unwrap().clear();
+    authz::with_request_freshness(async {
+        let (tid, node, _) = store.resolve_share_link(&token, None).await.unwrap();
+        assert_eq!(tid, w.a);
+        assert_eq!(node.id, w.plan);
+    })
+    .await;
+    let seen = w.nodes.seen_floors.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(t, n, floor)| *t == w.a && *n == w.plan && floor.as_ref() == Some(expected)),
+        "resolve_share_link must load tenant freshness floor before nodes.get: {seen:?}"
+    );
+
+    // `shared_with_me` loads each item tenant's freshness floor before reading its node.
+    w.nodes.seen_floors.lock().unwrap().clear();
+    let guest = Context {
+        tenant: TenantId(uuid::Uuid::nil()),
+        actor: Actor::user(w.guest_view),
+        scope: None,
+        idempotency_key: None,
+    };
+    authz::with_request_freshness(async {
+        let page = store
+            .shared_with_me(&guest, PageRequest::default())
+            .await
+            .unwrap();
+        assert!(page.items.iter().any(|i| i.node.id == w.plan));
+    })
+    .await;
+    let seen = w.nodes.seen_floors.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(t, n, floor)| *t == w.a && *n == w.plan && floor.as_ref() == Some(expected)),
+        "shared_with_me must load tenant freshness floor before nodes.get: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_freshness_conforms() {
+    let w = World::new();
+    w.seed().await;
+    let tok = authz::ConsistencyToken("tok-tenant-a".into());
+    let freshness = Arc::new(StubFreshness {
+        tokens: [(w.a, tok.clone())].into_iter().collect(),
+    });
+    let store = memory::MemorySharingStore::new(
+        w.authz.clone(),
+        w.nodes.clone(),
+        w.tenants.clone(),
+        Arc::new(MemoryJournal::default()),
+    )
+    .with_freshness(freshness);
+    freshness_is_loaded_for_share_link_and_shared_with_me(&w, &store, &tok).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_freshness_conforms(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let tok = authz::ConsistencyToken("tok-tenant-a".into());
+    let freshness = Arc::new(StubFreshness {
+        tokens: [(w.a, tok.clone())].into_iter().collect(),
+    });
+    let store = postgres::PgSharingStore::new(pool, w.authz.clone(), w.nodes.clone())
+        .with_freshness(freshness);
+    freshness_is_loaded_for_share_link_and_shared_with_me(&w, &store, &tok).await;
+}

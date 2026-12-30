@@ -987,6 +987,113 @@ async fn bodies_over_the_plan_limit_are_refused() {
     assert!(t.h.tree.child(t.w.a.projects, "huge.bin").is_none());
 }
 
+#[tokio::test]
+async fn chunked_put_works_and_obeys_spool_limits() {
+    use futures::SinkExt as _;
+
+    let t = setup().await;
+    let app = ruum_webdav::router_with(
+        t.h.services.clone(),
+        ruum_webdav::Options {
+            spool_dir: None,
+            spool_limits: ruum_webdav::SpoolLimits {
+                max_global_bytes: 120,
+                max_tenant_bytes: 64,
+                max_tenant_concurrent: 1,
+            },
+        },
+    );
+    let auth_a = member_basic(&t.w.a);
+    let auth_b = member_basic(&t.w.b);
+
+    // An unsized (chunked) PUT within the spool budget succeeds.
+    let body = Body::from_stream(futures::stream::iter([
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"hello ")),
+        Ok(bytes::Bytes::from_static(b"webdav")),
+    ]));
+    let r = send(&app, "PUT", "/Projects/chunked.txt", &auth_a, &[], body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(get(&app, "/Projects/chunked.txt", &auth_a).await.body, b"hello webdav");
+
+    // An unsized PUT that exceeds the per-tenant spool byte limit fails with 507.
+    let over = Body::from_stream(futures::stream::iter([
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 40])),
+        Ok(bytes::Bytes::from(vec![b'y'; 40])),
+    ]));
+    let r = send(&app, "PUT", "/Projects/over-spool.bin", &auth_a, &[], over).await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert!(t.h.tree.child(t.w.a.projects, "over-spool.bin").is_none());
+
+    // While one unsized PUT for tenant A is in flight, a second concurrent PUT for tenant A
+    // is refused by the per-tenant concurrency limit, while tenant B still succeeds.
+    let (mut tx, rx) = futures::channel::mpsc::channel::<std::io::Result<bytes::Bytes>>(0);
+    let app_first = app.clone();
+    let auth_first = auth_a.clone();
+    let first = tokio::spawn(async move {
+        send(
+            &app_first,
+            "PUT",
+            "/Projects/inflight.txt",
+            &auth_first,
+            &[],
+            Body::from_stream(rx),
+        )
+        .await
+    });
+    tx.send(Ok(bytes::Bytes::from_static(b"part1-")))
+        .await
+        .unwrap();
+    // Sending the second chunk returns once the PUT handler has consumed the first chunk and
+    // therefore holds its spool slot.
+    tx.send(Ok(bytes::Bytes::from_static(b"part2")))
+        .await
+        .unwrap();
+
+    let second = send(
+        &app,
+        "PUT",
+        "/Projects/second.txt",
+        &auth_a,
+        &[],
+        Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"blocked"),
+        )])),
+    )
+    .await;
+    assert_eq!(
+        second.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        second.text()
+    );
+
+    let other_tenant = send(
+        &app,
+        "PUT",
+        "/Projects/other.txt",
+        &auth_b,
+        &[],
+        Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"ok"),
+        )])),
+    )
+    .await;
+    assert_eq!(
+        other_tenant.status,
+        StatusCode::CREATED,
+        "{}",
+        other_tenant.text()
+    );
+
+    drop(tx);
+    let first_res = first.await.unwrap();
+    assert_eq!(first_res.status, StatusCode::CREATED, "{}", first_res.text());
+    assert_eq!(
+        get(&app, "/Projects/inflight.txt", &auth_a).await.body,
+        b"part1-part2"
+    );
+}
+
 // ------------------------------------------------------------------------------- permissions
 
 #[tokio::test]

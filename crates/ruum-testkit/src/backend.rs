@@ -476,11 +476,10 @@ impl Pg {
         ));
         s.search = Arc::new(PgSearch::new(pool.clone(), s.authz.clone(), nodes.clone()));
         s.audit = Arc::new(PgAuditLog::new(pool.clone()));
-        s.sharing = Arc::new(PgSharingStore::new(
-            pool.clone(),
-            s.authz.clone(),
-            nodes.clone(),
-        ));
+        s.sharing = Arc::new(
+            PgSharingStore::new(pool.clone(), s.authz.clone(), nodes.clone())
+                .with_freshness(s.freshness.clone()),
+        );
         let content = Arc::new(PgContentStore::new(
             pool.clone(),
             s.authz.clone(),
