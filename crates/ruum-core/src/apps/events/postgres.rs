@@ -31,6 +31,8 @@ pub struct PgEventStore {
     /// What all tenants store, and when it was read.
     total: Mutex<Option<(Instant, i64)>>,
     total_kept: Duration,
+    statement_timeout: Duration,
+    lock_timeout: Duration,
 }
 
 /// The settled events that a publish removes for room.
@@ -287,6 +289,8 @@ impl PgEventStore {
             pool,
             total: Mutex::default(),
             total_kept: TOTAL_KEPT,
+            statement_timeout: STATEMENT_TIMEOUT,
+            lock_timeout: LOCK_TIMEOUT,
         }
     }
 
@@ -297,9 +301,23 @@ impl PgEventStore {
         self
     }
 
+    /// The same store with other bounds, for a test that holds a lock.
+    #[cfg(test)]
+    pub(super) fn with_timeouts(mut self, timeout: Duration) -> Self {
+        self.statement_timeout = timeout;
+        self.lock_timeout = timeout;
+        self
+    }
+
     /// A transaction of one tenant, with a bound on each statement and lock.
     async fn tenant(&self, tenant: TenantId) -> Result<Tx> {
-        begin_tenant_with_timeout(&self.pool, tenant, STATEMENT_TIMEOUT, LOCK_TIMEOUT).await
+        begin_tenant_with_timeout(
+            &self.pool,
+            tenant,
+            self.statement_timeout,
+            self.lock_timeout,
+        )
+        .await
     }
 
     /// A transaction over all tenants, with the same bounds.
@@ -310,8 +328,8 @@ impl PgEventStore {
                     set_config('statement_timeout', $1, true), \
                     set_config('lock_timeout', $2, true)",
         )
-        .bind(millis(STATEMENT_TIMEOUT))
-        .bind(millis(LOCK_TIMEOUT))
+        .bind(millis(self.statement_timeout))
+        .bind(millis(self.lock_timeout))
         .execute(&mut *tx)
         .await?;
         Ok(tx)
@@ -585,7 +603,7 @@ impl PgEventStore {
     }
 
     /// Goes on with one job. Whether it is finished.
-    async fn erase_job(&self, job: &ErasureJob, budget: &mut u32) -> Result<bool> {
+    pub(super) async fn erase_job(&self, job: &ErasureJob, budget: &mut u32) -> Result<bool> {
         let &(home, user, all, after, generation) = job;
         let mut after = after;
         loop {
@@ -643,7 +661,7 @@ impl PgEventStore {
     }
 }
 
-type ErasureJob = (TenantId, UserId, bool, Option<TenantId>, i64);
+pub(super) type ErasureJob = (TenantId, UserId, bool, Option<TenantId>, i64);
 
 #[async_trait]
 impl EventStore for PgEventStore {

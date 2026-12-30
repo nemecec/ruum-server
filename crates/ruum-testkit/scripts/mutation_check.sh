@@ -102,7 +102,7 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # Run 46 adds 50 mutations to the prefixes of rest: "files" and "records" are new.
 # Times of run 51484972857 (run 46): core took 4 h 18 min with 86 mutations and apps 2 h 14 min with 42. Run 47
 # brings 38 more to apps and 32 to the gateway, so "apps-publish", "tree" and "gateway" are new.
-# Card R-6b1 brings 41 with the new prefix "apps-events".
+# Card R-6b1 brings 44 with the new prefix "apps-events".
 shards="
 databases=databases
 databases-query=databases-query public
@@ -369,10 +369,8 @@ echo "mutation check: ${#files[@]} mutations${shard:+ of shard $shard}, strict=$
 # A fresh copy: every file gets a new mtime, so no build of an earlier run is taken as fresh.
 rm -rf "$copy"
 sync_copy
-# The copy and the repository may share one target dir (MUTATION_TARGET_DIR=<repo>/target), and
-# their crates then share build units. At the end, put the clean files back into the copy: they
-# get a new mtime, so cargo rebuilds a unit that was built from a mutated file and no later
-# build in the repository reuses it.
+# Give this check a target dir of its own (the default is one). At the end, put the clean files back
+# into the copy, so that the next run does not begin with a unit built from a mutated file.
 trap 'sync_copy || true' EXIT
 
 # The suites must pass on the clean copy, or a failure proves nothing.

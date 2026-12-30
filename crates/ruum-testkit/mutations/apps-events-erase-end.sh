@@ -1,0 +1,6 @@
+# A slower server ends the erasure of an account (card R-6b1; the threat table of docs/design-proposals/2026-12-22-app-events.md).
+DESCRIPTION="a slower server ends the erasure of an account"
+FILE="crates/ruum-core/src/apps/events/postgres.rs"
+PERL='s/and after_tenant is not distinct from \$5 and/and (\$5::uuid is null or true) and/'
+TESTS="-p ruum-core --lib apps::events::conformance::postgres_a_slower_server_never_moves_an_erasure_back -- --exact"
+PLACEHOLDER=0

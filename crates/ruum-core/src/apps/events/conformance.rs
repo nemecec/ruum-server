@@ -1599,78 +1599,82 @@ async fn postgres_a_pass_tells_of_a_newer_erasure(pool: sqlx::PgPool) {
     assert!(!h.a.erase_pending(300).await.unwrap(), "nothing is left");
 }
 
-/// Another server moved the job of a deleted account on while this one erased: the job stays where the
-/// other one left it.
+/// Another server moved the job of a deleted account on since this one read it: neither a step nor the
+/// end of the slower one changes the job.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_a_slower_server_never_moves_an_erasure_back(pool: sqlx::PgPool) {
     let h = postgres(&pool);
+    let store = PgEventStore::new(pool.clone());
     let mut tenants = Vec::new();
     for _ in 0..3 {
         tenants.push(h.tenant().await.0);
     }
     tenants.sort();
-    let (home, last, person) = (tenants[0], tenants[2], UserId::new());
-    // The erasure in the first tenant stands for the other server, which is at the last tenant by then.
-    let sql = format!(
-        "create function other_server() returns trigger language plpgsql as $$ begin \
-             update app_event_erasure_jobs set after_tenant = '{last}' \
-                 where tenant_id = new.tenant_id; return null; end; $$; \
-         create trigger other_server after insert on app_event_erased_people for each row \
-             when (new.tenant_id = '{home}') execute function other_server();"
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-        .execute(&pool)
+    let (home, person) = (tenants[0], UserId::new());
+    // Where the job is, and where the slower server read it: before a step, and before the end.
+    for (now, read) in [(tenants[2], None), (tenants[1], Some(tenants[2]))] {
+        let mut tx = system(&pool).await;
+        let generation: i64 = sqlx::query_scalar(
+            "insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants, after_tenant) \
+             values ($1, $2, true, $3) returning generation",
+        )
+        .bind(home)
+        .bind(person)
+        .bind(now)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
-    let mut tx = system(&pool).await;
-    sqlx::query(
-        "insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants) values ($1, $2, true)",
-    )
-    .bind(home)
-    .bind(person)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    let jobs = async || {
+        tx.commit().await.unwrap();
+        let job = (home, person, true, read, generation);
+        assert!(!store.erase_job(&job, &mut 100).await.unwrap());
         let mut tx = system(&pool).await;
-        sqlx::query_scalar::<_, Option<TenantId>>("select after_tenant from app_event_erasure_jobs")
-            .fetch_all(&mut *tx)
-            .await
-            .unwrap()
-    };
-    assert!(h.a.erase_pending(300).await.unwrap(), "not finished");
-    assert_eq!(jobs().await, [Some(last)]);
-    assert!(!h.a.erase_pending(300).await.unwrap());
-    assert_eq!(jobs().await, []);
+        let jobs: Vec<Option<TenantId>> =
+            sqlx::query_scalar("select after_tenant from app_event_erasure_jobs")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(jobs, [Some(now)], "read at {read:?}");
+        drop(tx);
+        let job = (home, person, true, Some(now), generation);
+        assert!(store.erase_job(&job, &mut 100).await.unwrap(), "the end");
+    }
 }
 
 /// A note of an erased person that is renewed while the clean-up waits for it stays.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_a_renewed_erasure_is_kept(pool: sqlx::PgPool) {
-    let h = Arc::new(postgres(&pool));
+    let h = postgres(&pool);
     let (t, _) = h.tenant().await;
-    let person = UserId::new();
-    h.a.erase_person(t, person, 1).await.unwrap();
+    h.a.erase_person(t, UserId::new(), 1).await.unwrap();
     h.age(ERASED_KEPT + Duration::from_secs(1)).await;
+    let mut look = pool.acquire().await.unwrap();
     let mut renewed = system(&pool).await;
     sqlx::query("update app_event_erased_people set erased_at = clock_timestamp()")
         .execute(&mut *renewed)
         .await
         .unwrap();
-    let store = h.a.clone();
+    // Longer than the look below may take.
+    let store = PgEventStore::new(pool.clone()).with_timeouts(Duration::from_secs(120));
     let pass = tokio::spawn(async move { store.erase_pending(10).await });
-    let mut waits = false;
-    while !waits && !pass.is_finished() {
-        waits = sqlx::query_scalar(
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waits: bool = sqlx::query_scalar(
             "select exists (select 1 from pg_stat_activity where datname = current_database() \
                  and wait_event_type = 'Lock' and query like 'delete from app_event_erased_people%')",
         )
-        .fetch_one(&pool)
+        .fetch_one(&mut *look)
         .await
         .unwrap();
+        if waits {
+            break;
+        }
+        assert!(!pass.is_finished(), "the clean-up did not wait for the row");
+        assert!(
+            std::time::Instant::now() < end,
+            "the clean-up never came to the row"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(waits, "the clean-up waits for the row");
     renewed.commit().await.unwrap();
     pass.await.unwrap().unwrap();
     let mut tx = system(&pool).await;
@@ -1678,7 +1682,7 @@ async fn postgres_a_renewed_erasure_is_kept(pool: sqlx::PgPool) {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    assert_eq!(kept, 1);
+    assert_eq!(kept, 1, "the renewed note is gone");
 }
 
 /// A row that comes between the last step of the purge and the end of the app makes the end fail, so
