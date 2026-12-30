@@ -35,7 +35,9 @@
 //!     than the real number of visitors with an error of the app.
 //! - Sandbox crashes and failed health checks are read too, but they never release anything
 //!   (decision 0011-3): one visitor can cause them. A release that is down at the last reading
-//!   of its window stays live, and an issue says so.
+//!   of its window (its live instance crashed or is unhealthy, or nothing runs since a crash)
+//!   stays live, and an issue says so. A crash whose instance was replaced is only counted: the
+//!   release passes as [`PASSED_CLEAN`].
 //! - Sandbox crashes observed directly from [`crate::runtime::RuntimeDriver::status`]: only
 //!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
 //!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
@@ -584,9 +586,40 @@ async fn count_crash(
     Ok(crashes)
 }
 
+/// The signal of an app that is down since the last crash that `watch` counted; `None` when it
+/// counted none (or fewer than the threshold).
+async fn down_since_crash(
+    services: &Services,
+    watch: &RollbackWatch,
+    cfg: &AutoRollbackConfig,
+) -> Result<Option<RollbackTrigger>> {
+    let Some(last) = watch.last_crashed_instance else {
+        return Ok(None);
+    };
+    if watch.crash_count < cfg.crash_threshold.max(1) {
+        return Ok(None);
+    }
+    let exit = match watched_status(services, watch, InstanceId(last)).await? {
+        Some(InstanceStatus {
+            state: InstanceState::Exited(exit),
+            ..
+        }) if is_app_crash(exit) => exit,
+        // The driver forgot how it ended.
+        _ => ExitStatus::of(ExitReason::Completed),
+    };
+    Ok(Some(RollbackTrigger::CrashLoop {
+        exit,
+        crashes: watch.crash_count,
+    }))
+}
+
 /// Checks runtime crashes (exits the app caused, [`is_app_crash`]) and failed health checks
 /// (`Health::Unhealthy`) directly from the authoritative [`crate::runtime::RuntimeDriver`].
 /// A failed read is an error: the watch is tried again and never passes without a reading.
+///
+/// The answer is the state of the app **now**: its live instance ended by a crash or is
+/// unhealthy, or nothing runs and the last instance crashed. A crash whose instance was replaced
+/// is only counted: one visitor's request in the window is no problem at its end.
 async fn check_runtime_signals(
     services: &Services,
     watch: &RollbackWatch,
@@ -600,29 +633,30 @@ async fn check_runtime_signals(
     let live = live_instance(services, watch).await?;
     let mut watch = watch.clone();
     // A crashed instance is replaced at the next request (card SANDBOX-2), so the slot does not
-    // name it any more when the watcher looks: the slot keeps the last one, and the driver
-    // still knows how it ended. Only a crash since the publish counts. An instance of the slot
-    // that this watch counted already is newer than that one.
+    // name it any more when the watcher looks: the slot keeps the last one that ended by a crash
+    // of the app. Only a crash since the publish counts, and once. An instance of the slot that
+    // this watch counted already is newer than that one.
     if let Some((id, at)) = store
         .last_sandbox_crash(watch.tenant_id, watch.deployment_id, Environment::Live)
         .await?
         && at >= watch.published_at
         && live.map(|l| l.0) != Some(id)
+        && watch.last_crashed_instance != Some(id)
         && (watch.last_crashed_instance.is_none()
             || watch.last_crashed_instance != live.map(|l| l.0))
-        && let Some(st) = watched_status(services, &watch, InstanceId(id)).await?
-        && let InstanceState::Exited(exit) = st.state
-        && is_app_crash(exit)
     {
-        let crashes = count_crash(services, &mut watch, id).await?;
-        if crashes >= cfg.crash_threshold.max(1) {
-            return Ok(Some(RollbackTrigger::CrashLoop { exit, crashes }));
-        }
+        count_crash(services, &mut watch, id).await?;
     }
+    // Nothing runs: the last instance decides.
     let Some(id) = live else {
-        return Ok(None);
+        return down_since_crash(services, &watch, cfg).await;
     };
     let Some(st) = watched_status(services, &watch, id).await? else {
+        // The driver forgets an ended instance after a while, often before the window ends. The
+        // watch still knows that this one crashed, and nothing replaced it.
+        if watch.last_crashed_instance == Some(id.0) {
+            return down_since_crash(services, &watch, cfg).await;
+        }
         return Ok(None);
     };
     match st.state {

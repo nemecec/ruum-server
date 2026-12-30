@@ -1174,7 +1174,10 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   `504`), so each error of the gateway takes one visitor off the count. The count is a lower bound:
   many gateway errors next to errors of the app can keep a bad release live (card W-3e counts the two
   apart). A release that is down at the end of its window stays live as `rollback_blocked` with the
-  reason `failed_check`, and an issue says so. The start check that can prove "it does not start" is
+  reason `failed_check`, and an issue says so. Down means: at the last reading its live instance crashed
+  or is unhealthy, or nothing runs since a crash. A crash whose instance was replaced is only counted, and
+  the release passes as `clean`; otherwise one visitor could keep every release unproven. The cost: a
+  release that crashes now and then, but runs at the last reading, counts as proven. The start check that can prove "it does not start" is
   not built yet (cards W-3f1 and W-3f2, backlog T-457).
 - **The target is the newest proven release** before the live one that was live in the 24 hours before the
   publish, not simply the one before. A release is proven when its watch passed with the setting on
@@ -1197,7 +1200,7 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   Two bindings that swapped their databases block as well.
 - **A pod that Kubernetes removed is no crash (card W-3p)**: a delete, a drain, an eviction or a preemption
   reads as `Killed` with any exit code. Out of memory stays a crash of the app, and so does an end
-  before the delete.
+  before the delete, unless Kubernetes also marked the pod as disrupted (`DisruptionTarget`).
 
 **The actor of platform actions** (review R14): the automatic rollback, monitoring issues, preview
 expiry, scheduled rotation and the regression check have the app as actor (`{kind: app, id: <app
