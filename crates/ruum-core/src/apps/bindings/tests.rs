@@ -2418,7 +2418,7 @@ async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_li
                 None,
                 crate::apps::store::RollbackWatchState::Passed,
                 crate::now(),
-                None,
+                Some(crate::apps::rollback::PASSED_CLEAN),
                 None,
                 None
             )

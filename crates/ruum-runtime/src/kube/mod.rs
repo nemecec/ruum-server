@@ -2082,11 +2082,11 @@ impl Inner {
     /// `Killed` here for a launched pod, but its write then loses to the newer record, and the
     /// caller looks again.
     ///
-    /// A service whose pod is being deleted while its record says that it runs was ended by the
-    /// platform too (a node drain, a delete by hand): its app ends on the `SIGTERM` of the
-    /// delete with a code of its own (often 143), and the pod shows that code for a moment
-    /// before it goes. An app that ended before the delete keeps its exit
-    /// ([`ended_before_its_delete`]). The driver's own stops change the record first, and an app
+    /// A service whose pod Kubernetes removed while its record says that it runs was ended by the
+    /// platform too (a node drain, an eviction, a delete by hand): its app ends on the `SIGTERM`
+    /// with a code of its own (often 143), and the pod shows that code for a while.
+    /// [`pod::view_for_run`] gives `Killed` for it. An app that ended before the delete keeps its
+    /// exit ([`ended_before_its_delete`]). The driver's own stops change the record first, and an app
     /// cannot delete its pod. A job keeps its exit: its code is its result.
     fn exit_of_the_app(
         &self,

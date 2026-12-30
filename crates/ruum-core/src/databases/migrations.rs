@@ -288,6 +288,18 @@ pub struct MigrationRow {
     pub at: OffsetDateTime,
 }
 
+impl MigrationRow {
+    /// Whether the schema may have this migration: it is applied, or nobody knows the outcome.
+    pub(crate) fn may_have_run(&self) -> bool {
+        self.status == MigrationStatus::Applied
+            || (self.status == MigrationStatus::Failed
+                && self
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN)))
+    }
+}
+
 /// The checksum of `up`: BLAKE3 of its UTF-8 bytes (`DatabaseMigration.checksum`).
 pub fn checksum(up: &str) -> [u8; 32] {
     *blake3::hash(up.as_bytes()).as_bytes()
@@ -651,15 +663,19 @@ pub fn lock_busy() -> Error {
     )
 }
 
-/// Held from the history read through the live switch. Postgres commits the switch on
-/// the transaction that owns these locks, so a lost session cannot commit an unfenced release.
+/// The migration locks of an automatic rollback, held from the read of the history
+/// ([`guard_rollback`]) until the live switch is written. On Postgres the switch commits on the
+/// transaction that owns the locks, so a server that lost its locks cannot commit the switch.
 #[derive(Default)]
 pub struct RollbackLocks {
     pub(crate) guards: Vec<MigrationLock>,
     pub(crate) transaction: Option<sqlx::Transaction<'static, sqlx::Postgres>>,
 }
 
+/// The hint of a rollback that would cross a schema change.
 pub(crate) const ROLLBACK_SCHEMA_CHANGED: &str = "auto_rollback_migration";
+/// The hint of a rollback for which Ruum cannot prove that it crosses none.
+pub(crate) const ROLLBACK_HISTORY_UNPROVEN: &str = "auto_rollback_history_unproven";
 
 pub(crate) fn rollback_schema_changed() -> Error {
     Error::Api(
@@ -671,27 +687,115 @@ pub(crate) fn rollback_schema_changed() -> Error {
     )
 }
 
-/// Keep the same locks used by direct migrations until the app's release commits.
+/// A change of a database's schema: an applied migration, a run whose outcome nobody knows, or a
+/// finished in-place restore (but not the restore that undid a failed publish).
+#[derive(Clone, Debug)]
+pub struct SchemaChange {
+    /// The name of a migration.
+    pub name: Option<String>,
+    /// When a migration's run started, or a restore ended.
+    pub at: OffsetDateTime,
+    /// The journal entry of the outcome. `None`: the journal gave it up (it is kept for
+    /// [`crate::retention::JOURNAL_DAYS`]), the outcome was never written, or the row is a copy
+    /// that came with a copied database.
+    pub seq: Option<i64>,
+}
+
+/// What [`super::DatabaseStore::schema_history`] reads about one database.
+#[derive(Clone, Debug, Default)]
+pub struct SchemaHistory {
+    /// The journal entry of the target's release, while the journal has it.
+    pub release_seq: Option<i64>,
+    pub changes: Vec<SchemaChange>,
+}
+
+/// The release that an automatic rollback goes back to.
+#[derive(Clone, Copy)]
+pub(crate) struct RollbackPoint<'a> {
+    pub app: NodeId,
+    pub deployment: Uuid,
+    pub published_at: OffsetDateTime,
+    /// `app_deployments.migrations`: the runs of its own publish.
+    pub runs: &'a serde_json::Value,
+}
+
+/// Whether the schema of a database is the one that a release ran on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SchemaSince {
+    Unchanged,
+    /// The order of a change and the release cannot be told.
+    Unproven,
+    Changed,
+}
+
+/// How long before a release a change without a journal entry must have started to count as
+/// older than it: more than any run takes, and more than the clocks of two servers differ.
+const UNJOURNALED_MARGIN: time::Duration = time::Duration::days(1);
+
+/// Compares each change with the release. The journal's sequence decides while it has both
+/// entries. The journal gives up its oldest entries first, so a change that it still has is
+/// newer than a release that it gave up. Without the entry of the change its time decides, with
+/// a margin, and the runs of the release's own publish are older than the release.
+pub(crate) fn schema_since(
+    history: &SchemaHistory,
+    node: NodeId,
+    point: RollbackPoint<'_>,
+) -> SchemaSince {
+    let own = |name: &str| {
+        point.runs.as_array().is_some_and(|runs| {
+            runs.iter().any(|r| {
+                r["status"] == "applied"
+                    && r["database_id"] == serde_json::json!(node)
+                    && r["name"] == name
+            })
+        })
+    };
+    history
+        .changes
+        .iter()
+        .map(|c| match (c.seq, history.release_seq) {
+            (Some(change), Some(release)) if change < release => SchemaSince::Unchanged,
+            (Some(_), _) => SchemaSince::Changed,
+            (None, _) if c.at + UNJOURNALED_MARGIN < point.published_at => SchemaSince::Unchanged,
+            (None, _) if c.at > point.published_at => SchemaSince::Changed,
+            (None, _) if c.name.as_deref().is_some_and(own) => SchemaSince::Unchanged,
+            (None, _) => SchemaSince::Unproven,
+        })
+        .max()
+        .unwrap_or(SchemaSince::Unchanged)
+}
+
+/// Takes the migration locks of `nodes` (sorted, without doubles) for an automatic rollback and
+/// refuses it when the schema of one changed since `point`, or when nobody can tell. A lock that
+/// is busy for [`SWEEP_LOCK_WAIT`] and a running restore are [`lock_busy`]: a later try decides.
 pub(crate) async fn guard_rollback(
     store: &dyn super::DatabaseStore,
     tenant: TenantId,
     nodes: &[NodeId],
-    app: NodeId,
-    target: Uuid,
+    point: RollbackPoint<'_>,
 ) -> Result<RollbackLocks> {
-    let guards = store.lock_rollback_databases(tenant, nodes).await?;
+    let locks = store.lock_rollback_databases(tenant, nodes).await?;
+    let mut since = SchemaSince::Unchanged;
     for &node in nodes {
         if store.restoring(tenant, node).await? {
             return Err(lock_busy());
         }
-        if store
-            .rollback_schema_changed(tenant, node, app, target)
-            .await?
-        {
-            return Err(rollback_schema_changed());
-        }
+        let history = store
+            .schema_history(tenant, node, point.app, point.deployment)
+            .await?;
+        since = since.max(schema_since(&history, node, point));
     }
-    Ok(guards)
+    match since {
+        SchemaSince::Unchanged => Ok(locks),
+        SchemaSince::Changed => Err(rollback_schema_changed()),
+        SchemaSince::Unproven => Err(Error::Api(
+            ApiError::new(
+                ErrorCode::Conflict,
+                "Ruum cannot prove that no migration ran since the older release",
+            )
+            .with_hint(ROLLBACK_HISTORY_UNPROVEN),
+        )),
+    }
 }
 
 fn name_taken() -> Error {
