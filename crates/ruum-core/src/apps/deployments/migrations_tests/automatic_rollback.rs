@@ -259,10 +259,60 @@ async fn proof_and_baseline(w: &World) {
     let d = publish(w, app, PLAIN, &[]).await;
     errors(w, app, d, 5).await;
     tick(w).await;
-    assert_eq!(
-        deployment(live(w, app).await).await.published_from,
-        Some(restored)
-    );
+    assert_eq!(deployment(live(w, app).await).await.published_from, Some(a));
+}
+
+/// A person went back across a change of the schema. The copy never ran before on this schema and
+/// was live for a short time only, so the proof of its source does not count for it.
+async fn person_goes_back(w: &World) {
+    for (name, direct) in [("Back over direct", true), ("Back over publish", false)] {
+        let app = w.app(w.data, name).await;
+        let db = w.database(w.data, &format!("{name} data")).await;
+        publish(w, app, PLAIN, &[]).await;
+        let good = publish(w, app, &bound(db), &[]).await;
+        pass(w, good).await;
+        if direct {
+            publish(w, app, &bound(db), &[]).await;
+            w.s.databases
+                .apply_migration(
+                    &w.a(),
+                    db,
+                    ApplyMigration {
+                        name: "0001_plants".into(),
+                        up: PLANTS.into(),
+                        approval_id: None,
+                        data_classes: None,
+                        dry_run: None,
+                    },
+                    "https://ruum.test",
+                )
+                .await
+                .unwrap();
+        } else {
+            let files = [("0001_plants.sql", PLANTS)];
+            publish(w, app, &yaml("db", db, "edit"), &files).await;
+        }
+        let force = PublishDeployment {
+            force: !direct,
+            ..Default::default()
+        };
+        let owner = w.a();
+        let Published::Live(copy) =
+            w.s.apps
+                .publish_deployment(&owner, app, good, force, "https://ruum.test")
+                .await
+                .unwrap()
+        else {
+            panic!("expected a rollback");
+        };
+        let bad = publish(w, app, &bound(db), &[]).await;
+        errors(w, app, bad, 5).await;
+        tick(w).await;
+        let row = watch(w, bad).await;
+        assert_eq!(row.previous_deployment_id, copy.id);
+        assert_eq!(row.state, RollbackWatchState::MigrationBlocked, "{name}");
+        assert_eq!(live(w, app).await, bad);
+    }
 }
 
 /// A server of the release before writes no reason, also with the setting off. Such a pass
@@ -802,11 +852,16 @@ async fn age_limits(w: &World) {
             .map(|t| t.deployment.id)
     };
     let at = get(first).await.published_at.unwrap();
-    let day = time::Duration::days(1);
+    // The clocks of two servers may differ by 45 minutes.
+    let margin = time::Duration::minutes(45);
+    let (long, recent) = (
+        time::Duration::days(1) + margin,
+        time::Duration::days(1) - margin,
+    );
     let mut row = get(second).await;
-    row.published_at = Some(at + day - time::Duration::seconds(1));
+    row.published_at = Some(at + long - time::Duration::seconds(1));
     assert_eq!(target(&row).await, None);
-    row.published_at = Some(at + day);
+    row.published_at = Some(at + long);
     assert_eq!(target(&row).await, Some(first));
 
     pass(w, second).await;
@@ -814,9 +869,9 @@ async fn age_limits(w: &World) {
     let fourth = publish(w, app, PLAIN, &[]).await;
     let end = get(third).await.published_at.unwrap();
     let mut row = get(fourth).await;
-    row.published_at = Some(end + day);
+    row.published_at = Some(end + recent);
     assert_eq!(target(&row).await, Some(second));
-    row.published_at = Some(end + day + time::Duration::seconds(1));
+    row.published_at = Some(end + recent + time::Duration::seconds(1));
     assert_eq!(target(&row).await, None);
 }
 
@@ -963,6 +1018,11 @@ async fn database_of_older_release(w: &World, pool: Option<&sqlx::PgPool>) {
 }
 
 #[tokio::test]
+async fn person_goes_back_memory() {
+    person_goes_back(&world_on(memory(), true).await).await;
+}
+
+#[tokio::test]
 async fn new_database_memory() {
     new_database(&world_on(memory(), true).await).await;
     database_of_older_release(&world_on(memory(), true).await, None).await;
@@ -975,6 +1035,17 @@ async fn new_database_postgres(
 ) {
     crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
         new_database(&pg_world(pool).await).await;
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn person_goes_back_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        person_goes_back(&pg_world(pool).await).await;
     })
     .await;
 }

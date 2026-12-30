@@ -1178,8 +1178,10 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   not built yet (cards W-3f1 and W-3f2, backlog T-457).
 - **The target is the newest proven release** before the live one that was live in the 24 hours before the
   publish, not simply the one before. A release is proven when its watch passed with the setting on
-  (`reason` = `clean`), or when it has no watch (a first publish or a rollback) and was live for 24 hours
-  or copies a proven release. The issue names the releases that are skipped. Without a target the watch
+  (`reason` = `clean`), or when it has no watch (a first publish or a rollback) and was live for 24 hours.
+  Both limits leave 45 minutes for clocks that differ. A rollback does not take over the proof of the
+  release that it copies, because a person can go back across a migration: Ruum goes on to that release and
+  compares the schema since then. The issue names the releases that are skipped. Without a target the watch
   ends `rollback_blocked` (`no_proven_release`). A server of the release before writes no reason, so its
   passes prove nothing: after the update an app needs one more good publish.
 - **Every change of the schema counts**, also a migration that somebody ran directly, one with an unknown

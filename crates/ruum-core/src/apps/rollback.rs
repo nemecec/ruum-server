@@ -735,50 +735,31 @@ const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that 
 const LEFT_LIVE_TEXT: &str = "Ruum left it live: one visitor alone can make an app stop or \
      fail its health check, so that is no reason to take a version back.";
 
-/// Whether the live release `candidate`, which stopped being live at `ended`, is known to work:
-/// its watch passed as [`PASSED_CLEAN`]; or it has no watch (a first publish or a rollback) and
-/// was live for 24 hours, or copies an older live release that is proven. A watch always
-/// decides, however long the release was live after it.
+/// How far the clocks of two servers may differ: a release takes its time from the server that
+/// published it. Both rules of a day below leave this margin on the safe side.
+const CLOCK_MARGIN: std::time::Duration = super::renewal::MAX_CLOCK_LEAD;
+
+/// Whether the live release `row`, which stopped being live at `ended`, is known to work: its
+/// watch passed as [`PASSED_CLEAN`], or it has no watch (a first publish or a rollback) and was
+/// live for 24 hours. A watch always decides, however long the release was live after it.
+///
+/// A rollback does not take over the proof of the release that it copies: a person can go back
+/// across a change of the schema. The walk of [`proven_target`] goes on to that release instead,
+/// so the schema and the bindings are compared with the release that gave the proof (Kimi review
+/// of W-3d, round 5).
 async fn proven(
     store: &dyn store::AppStore,
-    candidate: &DeploymentRow,
+    row: &DeploymentRow,
     ended: OffsetDateTime,
 ) -> Result<bool> {
-    let mut row = candidate.clone();
-    let mut end = Some(ended);
-    loop {
-        if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
-            return Ok(
-                w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
-            );
-        }
-        let replaced_at = match end {
-            Some(at) => Some(at),
-            None => store.next_release_time(&row).await?,
-        };
-        if let (Some(start), Some(stop)) = (row.published_at, replaced_at)
-            && stop - start >= time::Duration::days(1)
-        {
-            return Ok(true);
-        }
-        let Some(id) = row.published_from else {
-            return Ok(false);
-        };
-        let Some(parent) = store
-            .get_deployment(row.tenant_id, row.app_node_id, id)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if parent.environment != Environment::Live
-            || parent.version_id.is_none()
-            || (parent.created_at, parent.id) >= (row.created_at, row.id)
-        {
-            return Ok(false);
-        }
-        end = None;
-        row = parent;
+    if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
+        return Ok(
+            w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
+        );
     }
+    Ok(row
+        .published_at
+        .is_some_and(|start| ended - start >= time::Duration::days(1) + CLOCK_MARGIN))
 }
 
 /// Where an automatic rollback goes back to.
@@ -801,7 +782,7 @@ impl RollbackTarget {
 }
 
 /// The newest proven release before `live` ([`proven`]); `None` when there is none that stopped
-/// being live at most 24 hours before `live` was published.
+/// being live at most 24 hours (less [`CLOCK_MARGIN`]) before `live` was published.
 pub(super) async fn proven_target(
     store: &dyn store::AppStore,
     live: &DeploymentRow,
@@ -819,7 +800,7 @@ pub(super) async fn proven_target(
         let Some(ended) = current.published_at else {
             return Ok(None);
         };
-        if published - ended > time::Duration::days(1) {
+        if published - ended > time::Duration::days(1) - CLOCK_MARGIN {
             return Ok(None);
         }
         crossed_migration |= current

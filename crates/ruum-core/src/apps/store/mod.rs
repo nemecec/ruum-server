@@ -1730,9 +1730,6 @@ pub trait AppStore: Send + Sync {
     /// The release replaced by a watchless release, from its app.deployed event.
     async fn previous_release(&self, dep: &DeploymentRow) -> Result<Option<Uuid>>;
 
-    /// When the next live release of this app replaced `dep`.
-    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>>;
-
     /// The deployments of an app, newest first.
     async fn list_deployments(
         &self,
