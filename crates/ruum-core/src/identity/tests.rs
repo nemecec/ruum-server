@@ -916,7 +916,9 @@ async fn a_linked_identity_is_audited_and_noticed(a: Area) {
     assert_eq!(ids.len(), 3);
     assert!(
         ids.iter()
-            .any(|i| entries[1].target_id == Some(i.id.to_string()) && i.subject == third.subject)
+            .any(|i| entries[1].target_id == Some(i.id.to_string())
+                && i.subject == third.subject
+                && i.email == third.email)
     );
     a.deliver().await;
     let sent = a.mailer.sent().into_iter().skip(2);
@@ -1055,19 +1057,22 @@ async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) 
 /// one account, the same new identity resolves to one account with one identity, and a concurrent
 /// address move and new sign-in resolve cleanly in one order or the other.
 async fn concurrent_sign_ins_stay_consistent(a: Area) {
-    // Two distinct new identities with the same verified email.
-    let shared = format!("both-{}@corp.test", Uuid::now_v7().simple());
-    let mut l1 = login(&shared);
-    l1.issuer = "https://idp-a.ruum.test".into();
-    let mut l2 = login(&shared);
-    l2.issuer = "https://idp-b.ruum.test".into();
-    let (r1, r2) = tokio::join!(
-        a.identity.upsert_from_login(&l1),
-        a.identity.upsert_from_login(&l2),
-    );
-    let (u1, u2) = (r1.unwrap(), r2.unwrap());
-    assert_eq!(u1.id, u2.id);
-    assert_eq!(a.identity.identities_of(u1.id).await.unwrap().len(), 2);
+    // Two distinct new identities with the same verified email. The pairs repeat, because their
+    // statements meet in a different order each time.
+    for _ in 0..10 {
+        let shared = format!("both-{}@corp.test", Uuid::now_v7().simple());
+        let mut l1 = login(&shared);
+        l1.issuer = "https://idp-a.ruum.test".into();
+        let mut l2 = login(&shared);
+        l2.issuer = "https://idp-b.ruum.test".into();
+        let (r1, r2) = tokio::join!(
+            a.identity.upsert_from_login(&l1),
+            a.identity.upsert_from_login(&l2),
+        );
+        let (u1, u2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(u1.id, u2.id);
+        assert_eq!(a.identity.identities_of(u1.id).await.unwrap().len(), 2);
+    }
 
     // The same new `(issuer, subject)` signing in twice at the same time.
     let dup = login(&format!("dup-{}@corp.test", Uuid::now_v7().simple()));
