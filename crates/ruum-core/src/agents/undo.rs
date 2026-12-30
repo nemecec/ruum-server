@@ -188,12 +188,9 @@ pub async fn undo(
             .copied()
             .map(crate::authz::ObjectRef::node)
             .collect();
-        let sees = crate::authz::own_view_bulk(
-            s.authz.as_ref(),
-            &crate::authz::subject_of(ctx),
-            &objects,
-        )
-        .await?;
+        let sees =
+            crate::authz::own_view_bulk(s.authz.as_ref(), &crate::authz::subject_of(ctx), &objects)
+                .await?;
         unique_nodes
             .into_iter()
             .zip(sees)

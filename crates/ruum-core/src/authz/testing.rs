@@ -16,7 +16,8 @@ use std::sync::RwLock;
 pub(crate) struct TreeNodes {
     pub parents: RwLock<HashMap<NodeId, NodeId>>,
     pub nodes: RwLock<HashMap<NodeId, Node>>,
-    pub seen_floors: std::sync::Mutex<Vec<(TenantId, NodeId, Option<crate::authz::ConsistencyToken>)>>,
+    pub seen_floors:
+        std::sync::Mutex<Vec<(TenantId, NodeId, Option<crate::authz::ConsistencyToken>)>>,
 }
 
 impl TreeNodes {

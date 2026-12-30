@@ -1013,7 +1013,10 @@ async fn chunked_put_works_and_obeys_spool_limits() {
     ]));
     let r = send(&app, "PUT", "/Projects/chunked.txt", &auth_a, &[], body).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(get(&app, "/Projects/chunked.txt", &auth_a).await.body, b"hello webdav");
+    assert_eq!(
+        get(&app, "/Projects/chunked.txt", &auth_a).await.body,
+        b"hello webdav"
+    );
 
     // An unsized PUT that exceeds the per-tenant spool byte limit fails with 507.
     let over = Body::from_stream(futures::stream::iter([
@@ -1087,11 +1090,99 @@ async fn chunked_put_works_and_obeys_spool_limits() {
 
     drop(tx);
     let first_res = first.await.unwrap();
-    assert_eq!(first_res.status, StatusCode::CREATED, "{}", first_res.text());
+    assert_eq!(
+        first_res.status,
+        StatusCode::CREATED,
+        "{}",
+        first_res.text()
+    );
     assert_eq!(
         get(&app, "/Projects/inflight.txt", &auth_a).await.body,
         b"part1-part2"
     );
+}
+
+/// In a tenant with little free storage, a member and a guest get `507` for a body that does not
+/// fit, with and without a declared length, and no file stays. A body that fits is stored.
+/// Needs DATABASE_URL: only the Postgres store counts the bytes of files.
+#[tokio::test]
+async fn a_nearly_full_tenant_refuses_what_does_not_fit() {
+    let backend = ruum_testkit::backend::Backend::postgres().await;
+    let (state, db) = backend.world().await;
+    let db = db.expect("the Postgres backend has a database");
+    let w = seed(&state).await;
+    assert!(w.seeded, "the fixture world must be seeded");
+    let (s, a) = (&state.services, &w.a);
+    let app = ruum_webdav::router(s.clone());
+    let owner = Context {
+        tenant: a.id,
+        actor: Actor::user(a.user_id(Who::Owner)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let auth = member_basic(a);
+    assert_eq!(
+        put(&app, "/Projects/full.bin", &auth, b"x").await.status,
+        StatusCode::CREATED
+    );
+    let plan = s.tenants.get(&owner).await.unwrap().plan;
+    let usage = s.tenants.usage(&owner).await.unwrap();
+    let limit = ruum_core::tenants::limits::tenant_limits(plan, usage.members).storage_bytes;
+    // 1000 bytes stay free.
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let done = sqlx::query(
+        "update nodes set size_bytes = size_bytes + $3 where tenant_id = $1 and parent_id = $2 \
+         and name = 'full.bin'",
+    )
+    .bind(a.id.0)
+    .bind(a.projects.0)
+    .bind(limit - usage.storage_bytes - 1000)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    tx.commit().await.unwrap();
+
+    let chunked = |n: usize| {
+        Body::from_stream(futures::stream::iter(
+            (0..n).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'z'; 300]))),
+        ))
+    };
+    let guest = Auth::Basic(
+        a.principal(Who::GuestEdit).email.clone().unwrap(),
+        s.identity
+            .create_app_password(
+                &Context {
+                    actor: Actor::user(a.user_id(Who::GuestEdit)),
+                    ..owner.clone()
+                },
+                "test".into(),
+                None,
+            )
+            .await
+            .unwrap()
+            .1,
+    );
+    for (who, auth) in [("member", &auth), ("guest", &guest)] {
+        let path = format!("/Projects/{who}.bin");
+        let r = send(&app, "PUT", &path, auth, &[], chunked(4)).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{who}");
+        let r = put(&app, &path, auth, &[b'z'; 1200]).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{who}");
+        assert_eq!(
+            get(&app, &path, auth).await.status,
+            StatusCode::NOT_FOUND,
+            "{who}"
+        );
+        let r = send(&app, "PUT", &path, auth, &[], chunked(1)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{who}");
+    }
+    db.finish().await;
+    backend.finish().await;
 }
 
 // ------------------------------------------------------------------------------- permissions

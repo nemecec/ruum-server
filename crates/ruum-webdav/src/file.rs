@@ -28,12 +28,18 @@ use tokio::io::AsyncWriteExt;
 
 // ------------------------------------------------------------------------------------- limits
 
-/// Default total bytes of in-flight WebDAV spool files across all tenants (4 GiB).
-pub const DEFAULT_MAX_GLOBAL_SPOOL_BYTES: u64 = 4 << 30;
-/// Default total bytes of in-flight WebDAV spool files for one tenant (512 MiB).
-pub const DEFAULT_MAX_TENANT_SPOOL_BYTES: u64 = 512 << 20;
-/// Default concurrent in-flight spooled WebDAV writes for one tenant.
-pub const DEFAULT_MAX_TENANT_CONCURRENT_PUTS: usize = 8;
+// The spool folder of a server on staging is a volume of 2 GiB (`spool` in
+// deploy/staging/charts/ruum/templates/server.yaml). All spool files together stay below it.
+
+/// Provisional: the bytes of all spool files of this process at once (1792 MiB).
+pub const DEFAULT_MAX_GLOBAL_SPOOL_BYTES: u64 = 1792 << 20;
+/// Provisional: the bytes of the spool files of one tenant at once (1536 MiB). So this is also the
+/// largest file of a WebDAV upload; the upload flow of REST and the CLI has no such limit. A
+/// part of the budget is always left for the other tenants.
+pub const DEFAULT_MAX_TENANT_SPOOL_BYTES: u64 = 1536 << 20;
+/// Provisional: the writes of one tenant at once. It bounds the open files; a team whose people
+/// save at the same time stays far below it.
+pub const DEFAULT_MAX_TENANT_CONCURRENT_PUTS: usize = 64;
 
 /// Limits on temporary files spooled by in-flight WebDAV writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +95,9 @@ impl SpoolBudget {
         tenant: TenantId,
         expected: Option<u64>,
     ) -> FsResult<SpoolGuard> {
-        if expected.is_some_and(|n| {
-            n > self.limits.max_tenant_bytes || n > self.limits.max_global_bytes
-        }) {
+        if expected
+            .is_some_and(|n| n > self.limits.max_tenant_bytes || n > self.limits.max_global_bytes)
+        {
             return Err(FsError::InsufficientStorage);
         }
         if self.limits.max_tenant_concurrent == 0 {

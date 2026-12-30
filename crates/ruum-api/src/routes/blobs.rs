@@ -489,75 +489,36 @@ pub async fn get_content_url(
     Ok(axum::Json(content_url_for(&state, &ctx, node, q).await?))
 }
 
-/// The host part of the configured content base URL (without scheme, path, or port), lowercased.
-fn content_base_host(content_url: &str) -> Option<String> {
-    let base = content_url.trim().trim_end_matches('/');
-    let rest = match base.split_once("://") {
-        Some((_, after)) => after,
-        None => base,
-    };
-    let host_port = rest.split('/').next()?;
-    let host = match host_port.rsplit_once(':') {
-        Some((h, port))
-            if !h.contains(':')
-                && !port.is_empty()
-                && port.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            h
-        }
-        Some(_) => return None,
+/// The host of `<host>` or `<host>:<port>` in lower case; `None` for anything else.
+fn host_name(host_port: &str) -> Option<String> {
+    let host = match host_port.split_once(':') {
         None => host_port,
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return None,
     };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
-    }
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
+    (!host.is_empty() && host.bytes().all(valid)).then(|| host.to_ascii_lowercase())
 }
 
-/// The request host from `Host` and/or HTTP/2 `:authority` (in `uri.authority()`), lowercased
-/// with an optional numeric port stripped. Returns `None` when absent, malformed, duplicated,
-/// or inconsistent between `Host` and `:authority`.
+/// The host of the content base URL (`RUUM_CONTENT_URL`), read as
+/// [`content_url`] reads it: the scheme may be absent.
+fn content_base_host(base: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    host_name(base.split_once("://").map_or(base, |(_, host)| host))
+}
+
+/// The host that a request asks for: `Host`, or the `:authority` of HTTP/2 (in the URI). `None`
+/// without one, and when there are several that differ or one that is not a host name.
 fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let from_header = match (hosts.next(), hosts.next()) {
-        (Some(_), Some(_)) => return None,
-        (Some(v), None) => Some(v.to_str().ok()?),
-        (None, None) => None,
-    };
-    let from_uri = uri.authority().map(|a| a.as_str());
-    let normalize = |raw: &str| -> Option<String> {
-        let raw = raw.trim();
-        if raw.is_empty() || raw.contains('/') || raw.contains('@') {
-            return None;
-        }
-        let host = match raw.rsplit_once(':') {
-            Some((h, port))
-                if !h.contains(':')
-                    && !port.is_empty()
-                    && port.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                h
-            }
-            Some(_) => return None,
-            None => raw,
-        };
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_ascii_lowercase())
-        }
-    };
-    match (from_header, from_uri) {
-        (Some(h), Some(u)) => {
-            let h = normalize(h)?;
-            let u = normalize(u)?;
-            (h == u).then_some(h)
-        }
-        (Some(h), None) => normalize(h),
-        (None, Some(u)) => normalize(u),
-        (None, None) => None,
-    }
+    let mut hosts = headers
+        .get_all(header::HOST)
+        .iter()
+        .map(|v| v.to_str().ok().and_then(host_name))
+        .chain(uri.authority().map(|a| host_name(a.as_str())));
+    let first = hosts.next()??;
+    hosts
+        .all(|h| h.as_deref() == Some(first.as_str()))
+        .then_some(first)
 }
 
 /// The content domain: `GET /c/{token}` on `<tenant>.content.ruumapps.net` (not in the API
@@ -571,17 +532,13 @@ pub async fn serve_content_domain(
     token: Result<Path<String>, PathRejection>,
 ) -> ApiResult<Response> {
     let token = path(token)?;
-    let Some(base_host) = content_base_host(&state.config.content_url) else {
+    // Another host is refused before the content is opened.
+    let base = content_base_host(&state.config.content_url);
+    let host = request_host(&headers, &uri);
+    let (Some(base), Some(host)) = (base, host) else {
         return Err(Error::not_found("content").into());
     };
-    let Some(host) = request_host(&headers, &uri) else {
-        return Err(Error::not_found("content").into());
-    };
-    let suffix = format!(".{base_host}");
-    let Some(prefix) = host.strip_suffix(&suffix) else {
-        return Err(Error::not_found("content").into());
-    };
-    if prefix.is_empty() || prefix.contains('.') {
+    if !host.ends_with(&format!(".{base}")) {
         return Err(Error::not_found("content").into());
     }
     let t = &state.services.transfers;
@@ -595,8 +552,7 @@ pub async fn serve_content_domain(
         }
         Some(spec) => t.open_granted(&token, Some(byte_range(spec, 0)?)).await?,
     };
-    let expected_host = format!("{}.{base_host}", claims.tenant);
-    if host != expected_host {
+    if host != format!("{}.{base}", claims.tenant) {
         return Err(Error::not_found("content").into());
     }
     let mut res = content_response(&method, &headers, content, claims.disposition);

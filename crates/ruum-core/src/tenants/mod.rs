@@ -570,7 +570,9 @@ pub trait TenantStore: Send + Sync {
     /// The current usage. Needs the tenant role `member`.
     async fn usage(&self, ctx: &Context) -> Result<Usage>;
     /// The current usage of `tenant` without an access check (`databases` stays `None`), for
-    /// the plan change of the platform admin console only (`crate::admin`, card PLAN-ADMIN).
+    /// the plan change of the platform admin console (`crate::admin`, card PLAN-ADMIN) and for
+    /// the free storage of a WebDAV upload, also a guest's (card APIFIX). Never show it to a
+    /// caller who may not read `usage`.
     /// `storage_bytes` is the bytes of files (the in-memory store, for unit tests, counts none,
     /// as its `usage` does); the caller adds the objects of static sites.
     /// The default refuses (`501`), so a store without it can never let a smaller plan pass

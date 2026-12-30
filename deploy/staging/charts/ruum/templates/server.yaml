@@ -373,6 +373,8 @@ spec:
         # The CA of the data cluster and its pooler (public; card DATA-STG).
         - name: data-ca
           secret: { secretName: data-ca, items: [{ key: ca.crt, path: ca.crt }], optional: true }
+        # Larger than the spool budget of WebDAV uploads (DEFAULT_MAX_GLOBAL_SPOOL_BYTES in
+        # crates/ruum-webdav/src/file.rs): keep it so.
         - name: spool
           emptyDir: { sizeLimit: 2Gi }
         - name: tmp

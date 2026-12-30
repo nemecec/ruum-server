@@ -1550,8 +1550,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_bytes(b"other=caf\xe9; ruum_session=abc123; ruum_csrf=tok9")
-                .unwrap(),
+            HeaderValue::from_bytes(b"other=caf\xe9; ruum_session=abc123; ruum_csrf=tok9").unwrap(),
         );
         assert_eq!(cookie(&h, "ruum_session"), Some("abc123".to_string()));
         assert_eq!(cookie(&h, "ruum_csrf"), Some("tok9".to_string()));

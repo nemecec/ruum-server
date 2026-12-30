@@ -257,130 +257,94 @@ pub fn link_context(tenant: crate::ids::TenantId, link: &ShareLink) -> Context {
 pub const LINK_PASSWORD_FAILURES: u32 = 10;
 /// The window of [`LINK_PASSWORD_FAILURES`].
 pub const LINK_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-/// Maximum concurrent Argon2id share-link password verifications per process.
-pub const MAX_CONCURRENT_ARGON2: usize = 8;
-/// Maximum wait for an Argon2id verification slot before answering `429 rate_limited`.
-pub const ARGON2_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// Maximum live per-link password-failure windows kept in memory.
-pub const MAX_LINK_FAILURE_ENTRIES: usize = 10_000;
-/// Minimum interval between full prunes of the link-failure table.
-const LINK_FAILURE_PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most password checks of links at once, in this process: each takes 19 MiB and one thread.
+pub const LINK_PASSWORD_CHECKS: usize = 8;
+/// How long a password check waits for its turn before the answer is `429 rate_limited`.
+pub const LINK_PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most links with a count of wrong passwords. A full table lets the oldest count go.
+pub const LINK_PASSWORD_LINKS: usize = 10_000;
 
-static ARGON2_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2));
+static LINK_PASSWORD_TURNS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(LINK_PASSWORD_CHECKS);
 
-fn link_password_rate_limited() -> Error {
-    Error::Api(
-        ApiError::new(
-            ErrorCode::RateLimited,
-            "too many wrong passwords for this share link",
-        )
-        .with_hint("wait a minute and try again"),
-    )
+/// Wrong password attempts per link token hash, in this process. A limit per client IP belongs to
+/// the API (the core does not see the IP).
+type FailuresByLink = crate::windows::WindowCounts<Vec<u8>>;
+static LINK_PASSWORD_FAILURES_BY_LINK: std::sync::LazyLock<std::sync::Mutex<FailuresByLink>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(FailuresByLink::new(
+            LINK_PASSWORD_WINDOW,
+            LINK_PASSWORD_LINKS,
+        ))
+    });
+
+fn link_password_failures() -> std::sync::MutexGuard<'static, FailuresByLink> {
+    LINK_PASSWORD_FAILURES_BY_LINK
+        .lock()
+        .expect("link password limiter")
 }
 
-struct FailureTable {
-    entries: std::collections::HashMap<Vec<u8>, (std::time::Instant, u32)>,
-    last_prune: Option<std::time::Instant>,
-    max_entries: usize,
-}
-
-impl FailureTable {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            last_prune: None,
-            max_entries,
-        }
-    }
-
-    fn prune_if_due(&mut self, now: std::time::Instant) {
-        if self
-            .last_prune
-            .is_none_or(|t| now.duration_since(t) >= LINK_FAILURE_PRUNE_EVERY)
-        {
-            self.entries
-                .retain(|_, (start, _)| now.duration_since(*start) < LINK_PASSWORD_WINDOW);
-            self.last_prune = Some(now);
-        }
-    }
-
-    fn check(&mut self, token_hash: &[u8], now: std::time::Instant, will_verify: bool) -> Result<()> {
-        if let Some((start, n)) = self.entries.get(token_hash)
-            && now.duration_since(*start) < LINK_PASSWORD_WINDOW
-            && *n >= LINK_PASSWORD_FAILURES
-        {
-            return Err(link_password_rate_limited());
-        }
-        if will_verify
-            && !self.entries.contains_key(token_hash)
-            && self.entries.len() >= self.max_entries
-        {
-            self.prune_if_due(now);
-            if self.entries.len() >= self.max_entries {
-                return Err(link_password_rate_limited());
-            }
-        }
-        Ok(())
-    }
-
-    fn record_failure(&mut self, token_hash: &[u8], now: std::time::Instant) {
-        if !self.entries.contains_key(token_hash) && self.entries.len() >= self.max_entries {
-            self.prune_if_due(now);
-            if self.entries.len() >= self.max_entries {
-                return;
-            }
-        }
-        let e = self.entries.entry(token_hash.to_vec()).or_insert((now, 0));
-        if now.duration_since(e.0) >= LINK_PASSWORD_WINDOW {
-            *e = (now, 0);
-        }
-        e.1 += 1;
+/// `rate_limited` when the link has [`LINK_PASSWORD_FAILURES`] in the current window.
+fn link_password_open(failures: &mut FailuresByLink, token_hash: &Vec<u8>) -> Result<()> {
+    match failures.get(token_hash, std::time::Instant::now()) {
+        Some((n, _)) if n >= LINK_PASSWORD_FAILURES => Err(Error::Api(
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many wrong passwords for this share link",
+            )
+            .with_hint("wait a minute and try again"),
+        )),
+        _ => Ok(()),
     }
 }
 
-/// Wrong password attempts per link token hash, in this process: `(window start, failures)`.
-/// A limit per client IP belongs to the API (the core does not see the IP).
-static LINK_PASSWORD_FAILURES_BY_LINK: std::sync::LazyLock<std::sync::Mutex<FailureTable>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(FailureTable::new(MAX_LINK_FAILURE_ENTRIES)));
-
-/// Checks the password of a password-protected link (`phc`). Runs Argon2id on the blocking pool
-/// bounded by [`MAX_CONCURRENT_ARGON2`] and enforces [`LINK_PASSWORD_FAILURES`] per link per
-/// [`LINK_PASSWORD_WINDOW`] in a bounded table. A missing password costs no Argon2 run and does
-/// not record a failure.
+/// Checks the password of a password-protected link (`phc`). A link that had
+/// [`LINK_PASSWORD_FAILURES`] wrong passwords in the current window gets `rate_limited` before
+/// the Argon2 verify, so nobody can brute-force the password or burn CPU with it. Only wrong
+/// passwords count; wrong attempts by others can block a link for at most one window at a time.
+/// The verify runs on the blocking pool, [`LINK_PASSWORD_CHECKS`] at once.
 pub async fn check_link_password(
     token_hash: &[u8],
     phc: &str,
     password: Option<&str>,
 ) -> Result<()> {
-    let now = std::time::Instant::now();
-    {
-        let mut table = LINK_PASSWORD_FAILURES_BY_LINK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        table.check(token_hash, now, password.is_some())?;
-    }
+    let link = token_hash.to_vec();
+    link_password_open(&mut link_password_failures(), &link)?;
+    // A missing password costs no Argon2 run and does not count.
     let Some(password) = password else {
         return Err(wrong_password());
     };
-    let permit = tokio::time::timeout(ARGON2_WAIT, ARGON2_SEMAPHORE.acquire())
-        .await
-        .map_err(|_| link_password_rate_limited())?
-        .map_err(|_| Error::Internal("argon2 semaphore closed".into()))?;
-    let phc_owned = phc.to_owned();
-    let pw_owned = password.to_owned();
-    let ok = tokio::task::spawn_blocking(move || verify_password(&phc_owned, &pw_owned))
-        .await
-        .map_err(|e| Error::Internal(format!("password verify join: {e}")))?;
-    drop(permit);
-    if ok {
-        return Ok(());
+    let Ok(Ok(turn)) =
+        tokio::time::timeout(LINK_PASSWORD_WAIT, LINK_PASSWORD_TURNS.acquire()).await
+    else {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many password checks of share links at the moment",
+            )
+            .with_hint("try again in a few seconds"),
+        ));
+    };
+    // The attempt counts before its verify, and a right password takes it back: attempts at the
+    // same time cannot pass the limit together.
+    {
+        let mut failures = link_password_failures();
+        link_password_open(&mut failures, &link)?;
+        failures.add(&link, std::time::Instant::now());
     }
-    let mut table = LINK_PASSWORD_FAILURES_BY_LINK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    table.record_failure(token_hash, std::time::Instant::now());
-    Err(wrong_password())
+    let (phc, password) = (phc.to_owned(), password.to_owned());
+    // The turn and the count belong to the verify: it goes on when the request ends early.
+    let right = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let right = verify_password(&phc, &password);
+        if right {
+            link_password_failures().take_back(&link);
+        }
+        right
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("link password check: {e}")))?;
+    if right { Ok(()) } else { Err(wrong_password()) }
 }
 
 /// The wrong-password answer of `resolveShareLink`.
@@ -631,22 +595,18 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RateLimited);
     }
 
-    #[test]
-    fn failure_table_stays_bounded_and_prunes_after_window() {
-        let mut table = FailureTable::new(4);
-        let t0 = std::time::Instant::now();
-        for i in 0u8..4 {
-            table.check(&[i], t0, true).unwrap();
-            table.record_failure(&[i], t0);
-        }
-        assert_eq!(table.entries.len(), 4);
-        // At capacity, a new link fails closed and the table does not grow.
-        let err = table.check(&[99], t0, true).unwrap_err().to_api();
-        assert_eq!(err.code, ErrorCode::RateLimited);
-        table.record_failure(&[99], t0);
-        assert_eq!(table.entries.len(), 4);
-        // After the window expires, expired entries prune and a new link is accepted.
-        table.check(&[99], t0 + LINK_PASSWORD_WINDOW, true).unwrap();
-        assert!(table.entries.is_empty());
+    /// Attempts at the same time do not pass the limit of a link together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_link_passwords_at_once_stay_within_the_limit() {
+        let phc = hash_password("correct horse").unwrap();
+        let token_hash = hash_token(&new_link_token());
+        let tries = (0..LINK_PASSWORD_FAILURES * 3)
+            .map(|_| check_link_password(&token_hash, &phc, Some("wrong horse")));
+        let verified = futures::future::join_all(tries)
+            .await
+            .into_iter()
+            .filter(|r| r.as_ref().unwrap_err().to_api().code == ErrorCode::Unauthenticated)
+            .count();
+        assert!(verified <= LINK_PASSWORD_FAILURES as usize, "{verified}");
     }
 }

@@ -1138,8 +1138,10 @@ impl SharingStore for PgSharingStore {
         let more = rows.len() > limit;
         let mut items = Vec::new();
         let mut last = None;
-        let mut loaded_floors: std::collections::HashMap<TenantId, Option<authz::ConsistencyToken>> =
-            std::collections::HashMap::new();
+        let mut loaded_floors: std::collections::HashMap<
+            TenantId,
+            Option<authz::ConsistencyToken>,
+        > = std::collections::HashMap::new();
         for r in rows.into_iter().take(limit) {
             let (tenant, node, role, at, kind, by, obo) = r;
             last = Some((at, NodeId(node)));
