@@ -4057,6 +4057,14 @@ Choices of run 51 (INFRA-48, WEB-49, EVT-A, DB-GATE; provisional, `docs/digests/
 
 Milestones after run 51: M1 and M2 are done. **M3**: the benchmark is open (M-2b, P-173). **M4**: reports 8 of 8 built, the widget off (P-204); of R-6 only the contract is built (R-6a1, R-6a2); R-4 is not built.
 
+Choices of run 52 (SMALL-49, OPS-13, LR-3; provisional, `docs/digests/2027-01-05-run52.md`):
+
+- **Migrations 0099 and 0100**: a time in `principal_names` until which an invitation no longer lets a removed person in, filled once from the audit. Within a day after a removal of before this release, a new invitation does not count as new for that person (P-296).
+- **OPS-13**: `release.sh` runs the network check before the checks that wake test apps. A check that could not run has its own exit code (3) and stops the release; it is never told as a wrong answer.
+- **LR-3**: "Open connections and a removed right" above has the limits. A call of an app for a person goes on after the person signs out (P-294); while the core is silent, open connections go on for 7 to 10 s (P-295).
+
+Milestones after run 52: unchanged from run 51.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
