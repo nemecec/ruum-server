@@ -3106,7 +3106,20 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
              create table beds (id integer primary key, box integer references boxes on delete set null, name text);\n\
              create trigger beds_copy before update on beds for each row execute function copy_key();\n\
              create table tags (id integer primary key, name text default leak());\n\
-             create table notes (id integer primary key, name text)",
+             create function seen(text) returns boolean language plpgsql immutable as \
+               $$ begin return leak() is not null; end $$;\n\
+             create table jars (id integer primary key, name text);\n\
+             insert into jars values (1, 'a');\n\
+             alter table jars add constraint jars_seen check (seen(name)) not valid;\n\
+             alter table jars add constraint jars_id check (id > 0) not valid;\n\
+             create domain small as integer check (value < 1000);\n\
+             create view last_key as select leak() as k;\n\
+             create table trays (id integer primary key);\n\
+             alter table trays enable row level security;\n\
+             alter table trays force row level security;\n\
+             create policy trays_p on trays with check ((select k from last_key) is null);\n\
+             create table notes (id integer primary key, name text);\n\
+             alter table notes add constraint notes_id check (id > 0) not valid",
         ),
         &[("public.keys.k", DataClass::Secret)],
     );
@@ -3126,6 +3139,13 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
         "insert into pots values (1, 'a')",
         "insert into tags (id) values (1)",
         "alter table pots rename column name to title",
+        // The table goes through its rows again: a check that nobody ran, and the indexes.
+        "alter table jars validate constraint jars_seen",
+        "alter table jars add column u uuid default gen_random_uuid()",
+        "alter table jars add column u serial",
+        "alter table jars add column u small",
+        // Through the view that a policy reads.
+        "insert into trays values (1)",
         // Through a foreign key: the delete updates `beds`.
         "delete from boxes where id = 1",
     ] {
@@ -3146,6 +3166,18 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
         ("0005_column", "alter table pots add column size integer"),
         ("0006_drop", "drop trigger pots_copy on pots"),
         ("0007_child", "insert into lids (id) values (1)"),
+        (
+            "0007_validate",
+            "alter table notes validate constraint notes_id",
+        ),
+        (
+            "0007_random",
+            "alter table notes add column u uuid default gen_random_uuid()",
+        ),
+        (
+            "0007_constant",
+            "alter table jars add column size integer not null default 1",
+        ),
     ] {
         approval(
             db.apply_migration(&ac, node, req(name, up), "")
@@ -3187,16 +3219,16 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
         timeout_ms: None,
         approval_id: None,
     };
-    let e = query(
-        db,
-        &ac,
-        node,
-        statement("alter table notes alter column name set default leak()"),
-    )
-    .await
-    .unwrap_err()
-    .to_api();
-    assert_eq!(e.code, ErrorCode::ClassReadRequired, "{e:?}");
+    for sql in [
+        "alter table notes alter column name set default leak()",
+        "alter table jars validate constraint jars_seen",
+    ] {
+        let e = query(db, &ac, node, statement(sql))
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(e.code, ErrorCode::ClassReadRequired, "{sql}: {e:?}");
+    }
     query(
         db,
         &ac,

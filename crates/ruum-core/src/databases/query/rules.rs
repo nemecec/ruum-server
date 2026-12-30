@@ -57,9 +57,9 @@
 use crate::error::ErrorCode;
 use ruum_dbengine::EngineKind;
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, ColumnOption, CommentObject, Expr, FromTable,
-    FunctionArguments, ObjectName, ObjectType, Query, SetExpr, Statement, TableFactor, TableObject,
-    TableWithJoins,
+    AlterColumnOperation, AlterTableOperation, ArrayElemTypeDef, ColumnOption, CommentObject,
+    DataType, Expr, FromTable, FunctionArguments, ObjectName, ObjectType, Query, SetExpr,
+    Statement, TableFactor, TableObject, TableWithJoins,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -602,22 +602,117 @@ fn alter_reach(op: &AlterTableOperation) -> SecretReach {
     }
 }
 
+/// Whether a schema change goes through the rows that a table has already with the expressions that
+/// the table has already: it checks a constraint, or it writes the table again and with it the
+/// indexes. Then code of the table runs, although the change moves no value ([`SecretReach::Nothing`]).
+/// A list of the forms that do not; every other form of `ALTER TABLE`, and a text that does not
+/// parse, does. The other statements of [`SecretReach::Nothing`] touch no row that was there with an
+/// expression that was there.
+pub fn runs_code_of_rows(engine: EngineKind, sql: &str) -> bool {
+    read_statements(engine, sql, |all| {
+        all.iter().any(|s| match s {
+            Statement::AlterTable(a) => a.operations.iter().any(alter_runs_code_of_rows),
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
+}
+
+fn alter_runs_code_of_rows(op: &AlterTableOperation) -> bool {
+    match op {
+        // Postgres writes the table again for a default that differs from row to row, and for a type
+        // with a check of its own (a domain) or a sequence (`serial`).
+        AlterTableOperation::AddColumn { column_def, .. } => {
+            !is_builtin_type(&column_def.data_type)
+                || column_def.options.iter().any(|o| match &o.option {
+                    ColumnOption::Default(e) => !is_default_of(e, STABLE_DEFAULTS),
+                    ColumnOption::Null
+                    | ColumnOption::NotNull
+                    | ColumnOption::PrimaryKey(_)
+                    | ColumnOption::Unique(_)
+                    | ColumnOption::ForeignKey(_)
+                    | ColumnOption::Check(_)
+                    | ColumnOption::Collation(_) => false,
+                    _ => true,
+                })
+        }
+        // A new constraint runs only its own expression, which the change shows.
+        AlterTableOperation::AddConstraint { .. }
+        | AlterTableOperation::DropConstraint { .. }
+        | AlterTableOperation::RenameConstraint { .. }
+        | AlterTableOperation::DropColumn { .. } => false,
+        AlterTableOperation::AlterColumn { op, .. } => !matches!(
+            op,
+            AlterColumnOperation::SetNotNull
+                | AlterColumnOperation::DropNotNull
+                | AlterColumnOperation::SetDefault { .. }
+                | AlterColumnOperation::DropDefault
+        ),
+        _ => true,
+    }
+}
+
+/// Whether a type is one of Postgres itself for sure. The parser also has names of other databases,
+/// and a tenant can give such a name to a domain.
+fn is_builtin_type(t: &DataType) -> bool {
+    match t {
+        DataType::Text
+        | DataType::Varchar(_)
+        | DataType::CharacterVarying(_)
+        | DataType::CharVarying(_)
+        | DataType::Char(_)
+        | DataType::Character(_)
+        | DataType::SmallInt(_)
+        | DataType::Int(_)
+        | DataType::Integer(_)
+        | DataType::BigInt(_)
+        | DataType::Int2(_)
+        | DataType::Int4(_)
+        | DataType::Int8(_)
+        | DataType::Numeric(_)
+        | DataType::Decimal(_)
+        | DataType::Float(_)
+        | DataType::Real
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::DoublePrecision
+        | DataType::Bool
+        | DataType::Boolean
+        | DataType::Date
+        | DataType::Time(..)
+        | DataType::Timestamp(..)
+        | DataType::Interval { .. }
+        | DataType::Uuid
+        | DataType::JSON
+        | DataType::JSONB
+        | DataType::Bytea => true,
+        DataType::Array(ArrayElemTypeDef::SquareBracket(t, _)) => is_builtin_type(t),
+        _ => false,
+    }
+}
+
+/// The functions of a default that give one value for the whole statement.
+const STABLE_DEFAULTS: &[&str] = &[
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "localtime",
+    "localtimestamp",
+    "now",
+];
+
 /// A default that reads no table: a value, or one of the functions that every table uses.
 /// Postgres fills the existing rows of a new column with it.
 fn is_plain_default(e: &Expr) -> bool {
-    const FUNCTIONS: &[&str] = &[
-        "current_date",
-        "current_time",
-        "current_timestamp",
-        "gen_random_uuid",
-        "localtime",
-        "localtimestamp",
-        "now",
-    ];
+    is_default_of(e, STABLE_DEFAULTS) || is_default_of(e, &["gen_random_uuid"])
+}
+
+/// Whether a default is a value or one of `functions` without an argument.
+fn is_default_of(e: &Expr, functions: &[&str]) -> bool {
     match e {
         Expr::Value(_) => true,
         Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::Nested(expr) => {
-            is_plain_default(expr)
+            is_default_of(expr, functions)
         }
         Expr::Function(f) => {
             let no_argument = match &f.args {
@@ -626,7 +721,7 @@ fn is_plain_default(e: &Expr) -> bool {
                 FunctionArguments::Subquery(_) => false,
             };
             let name = name_parts(&f.name);
-            no_argument && name.len() == 1 && FUNCTIONS.contains(&name[0].as_str())
+            no_argument && name.len() == 1 && functions.contains(&name[0].as_str())
         }
         _ => false,
     }
@@ -3618,6 +3713,69 @@ mod tests {
             r#"alter table a add constraint c check (u&"\0066"(b) > 0)"#,
         ] {
             assert_eq!(secret_reach(PG, sql), SecretReach::Everything, "{sql}");
+        }
+    }
+
+    /// T-573: the forms of a schema change that run code of the rows that are there. Measured on
+    /// Postgres 17 with an index and a check that call a function.
+    #[test]
+    fn the_forms_that_run_code_of_the_rows() {
+        for (sql, want) in [
+            ("alter table a validate constraint c", true),
+            (
+                "alter table a add column b integer, validate constraint c",
+                true,
+            ),
+            (
+                "create table b (id integer); alter table a validate constraint c",
+                true,
+            ),
+            (
+                "alter table a add column b uuid default gen_random_uuid()",
+                true,
+            ),
+            (
+                "alter table a add column b text default gen_random_uuid()::text",
+                true,
+            ),
+            // A cast to a domain in the default: Postgres 17 does not write the table again.
+            (
+                "alter table a add column b integer default (1::some_domain)::integer",
+                false,
+            ),
+            ("alter table a add column b serial", true),
+            ("alter table a add column b some_domain", true),
+            ("alter table a add column b string", true),
+            ("alter table a enable trigger t", true),
+            ("no statement", true),
+            ("alter table a add column b integer", false),
+            ("alter table a add column b float", false),
+            (
+                "alter table a add column b float(3) default -1::real",
+                false,
+            ),
+            (
+                "alter table a add column b jsonb default '{}'::jsonb",
+                false,
+            ),
+            ("alter table a add column b text[] default '{}'", false),
+            (
+                "alter table a add column b timestamptz not null default now()",
+                false,
+            ),
+            (
+                "alter table a add column b integer default 1 check (b > 0)",
+                false,
+            ),
+            ("alter table a add constraint c check (b > 0)", false),
+            ("alter table a add primary key (b)", false),
+            ("alter table a drop column b", false),
+            ("alter table a alter column b set not null", false),
+            ("alter table a alter column b set default 1", false),
+            ("create index i on a (b)", false),
+            ("create table b (id uuid default gen_random_uuid())", false),
+        ] {
+            assert_eq!(runs_code_of_rows(PG, sql), want, "{sql}");
         }
     }
 

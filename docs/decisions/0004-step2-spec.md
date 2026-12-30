@@ -1413,7 +1413,9 @@ default or a check of a table starts it.
 - (b) **Only while the database has a `secret` column.** Without one, nothing changes.
 - (c) **Two ways to start a function count.** The change names one where it can be a call, or it writes rows,
   renames or retypes in a table where a write starts one: a trigger, a rule, a default, a check, a generated
-  column, an index. Foreign keys and child tables count at every depth. When an operator, a cast or a type
+  column, an index, a policy (every policy: it can read a view or a table that calls one). A schema change that
+  goes through the rows of such a table counts too: `VALIDATE CONSTRAINT`, and a new column that makes Postgres
+  write the table again (a random default, `serial`, a type that is not built in). Foreign keys and child tables count at every depth. When an operator, a cast or a type
   calls a function, no name shows it, so then only a drop, a comment or a view waits for a person. An event
   trigger (only a superuser can make one) starts with every schema change, so with one nothing waits.
 - (d) **What a function reads is not judged.** Its body is text. One form is known to read nothing: a trigger
@@ -1425,5 +1427,5 @@ default or a check of a table starts it.
 `docs/backlog/2027-01-04-dbgate2.md` (DG2-1, DG2-2).
 
 **Tests.** `an_agents_change_never_starts_a_function_beside_a_secret_on_postgres` (core),
-`each_place_that_starts_a_function_is_found` and `only_a_body_that_reads_nothing_is_harmless` (engine), and five
+`each_place_that_starts_a_function_is_found` and `only_a_body_that_reads_nothing_is_harmless` (engine), and eight
 mutations (`databases-query-code-reach-*`, `dbengine-code-sites-*`).

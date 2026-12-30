@@ -771,7 +771,7 @@ async fn each_place_that_starts_a_function_is_found() {
         catalog.table("public", "t").unwrap().oid.unwrap()
     };
     // The table `t`, or (`None`) no table that can be named.
-    let cases: [(&str, &str, Option<u32>); 12] = [
+    let cases: [(&str, &str, Option<u32>); 17] = [
         (
             "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW WHEN (f(NEW.n) > 0) \
              EXECUTE FUNCTION stamp()",
@@ -809,11 +809,38 @@ async fn each_place_that_starts_a_function_is_found() {
             "ALTER TABLE t DROP CONSTRAINT x",
             Some(oid),
         ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT x CHECK (f(n) >= 0) NOT VALID",
+            "ALTER TABLE t DROP CONSTRAINT x",
+            Some(oid),
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT x CHECK \
+             (query_to_xml('select 1', true, true, '') IS NOT NULL)",
+            "ALTER TABLE t DROP CONSTRAINT x",
+            Some(oid),
+        ),
+        (
+            "CREATE TRIGGER x BEFORE INSERT ON t FOR EACH ROW \
+             WHEN (query_to_xml('select 1', true, true, '') IS NOT NULL) EXECUTE FUNCTION stamp()",
+            "DROP TRIGGER x ON t",
+            Some(oid),
+        ),
         ("CREATE INDEX x ON t (f(n))", "DROP INDEX x", Some(oid)),
         (
             "ALTER TABLE t ADD COLUMN g integer GENERATED ALWAYS AS (f(n)) STORED",
             "ALTER TABLE t DROP COLUMN g",
             Some(oid),
+        ),
+        (
+            "CREATE DOMAIN x AS integer CHECK (query_to_xml('select 1', true, true, '') IS NOT NULL)",
+            "DROP DOMAIN x",
+            None,
+        ),
+        (
+            "CREATE DOMAIN x AS text DEFAULT query_to_xml('select 1', true, true, '')::text",
+            "DROP DOMAIN x",
+            None,
         ),
         (
             "CREATE DOMAIN x AS integer CHECK (f(VALUE) > 0)",
@@ -844,4 +871,19 @@ async fn each_place_that_starts_a_function_is_found() {
             "{drop}: {sites:?}"
         );
     }
+    // A policy: the view that it reads has the call, and the table of the policy counts too.
+    as_owner(
+        &engine,
+        &f,
+        "CREATE VIEW calls AS SELECT f(1) AS x; \
+         CREATE POLICY x ON t WITH CHECK ((SELECT x FROM calls) = 1)",
+    )
+    .await;
+    let sites = engine.code_sites(f.db()).await.unwrap();
+    assert!(sites.relations.contains(&oid), "{sites:?}");
+    assert_eq!(
+        sites.relations.len(),
+        2,
+        "the view and the table: {sites:?}"
+    );
 }
