@@ -825,7 +825,8 @@ echo "== run.sh: the Docker volumes (backlog O-105)"
 # The answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
 # its size, the label of each container that uses it, and its own label. While $FAKE/hold is there,
 # Docker does not say the sizes; with $FAKE/huge its answer is too long; with $FAKE/noexec no
-# database measures its own volume.
+# database measures its own volume; with $FAKE/nosizes it refuses to say the sizes; while $FAKE/stuck
+# is there it does not answer what volumes there are.
 mkdir -p "$FAKE/volumes"
 cat >"$TMP/dockerd.py" <<'PY'
 import http.server, json, os, socketserver, sys, time, urllib.parse
@@ -850,9 +851,15 @@ class Docker(http.server.BaseHTTPRequestHandler):
         while url.path == "/system/df" and os.path.exists(folder + "/../hold"):
             open(folder + "/../held", "a").close()
             time.sleep(0.05)
+        while url.path == "/volumes" and os.path.exists(folder + "/../stuck"):
+            open(folder + "/../asked", "a").close()
+            time.sleep(0.05)
+        if url.path == "/system/df" and os.path.exists(folder + "/../nosizes"):
+            open(folder + "/../refused", "a").close()
+            return self.send_error(500)
         volumes = read_volumes()
         if url.path == "/containers/json":
-            answer = [{"Id": n, "Labels": dict([c.split("=")]) if c != "-" else None,
+            answer = [{"Id": n, "State": "running", "Labels": dict([c.split("=")]) if c != "-" else None,
                        "Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n, "Destination": "/data/" + n}]}
                       for n, v in volumes.items() for c in v[1].split(",")]
         elif url.path == "/volumes":
@@ -933,8 +940,8 @@ is "$(cat "$TMP/vol.rc1")" 125 "... also for a volume that the run made"
 touch "$BOXHOME/volumes-end"; wait "${volruns[@]}"
 # What the command writes before Docker's first answer. A large database from before does not count.
 rm -f "$FAKE/volumes"/* "$BOXHOME/volumes-end"
-early() { # <case> <volume that grows early>
-  volume first $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+early() { # <case> [another user of the database]
+  volume first $((50 * mb)) "ruum.buildbox.name=${K}v1${2:+,$2}" "$anon"
   rm -f "$FAKE/held" "$BOXHOME/w/${K}v1/started"; touch "$FAKE/hold"
   (rc=0; box "${K}v1" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/early.err" || rc=$?; echo "$rc" >"$TMP/early.new"; mv "$TMP/early.new" "$TMP/early.$1") &
   early=$!
@@ -957,6 +964,31 @@ early unknown
 rm "$FAKE/hold"; looks 4; sleep 1
 [[ ! -e "$TMP/early.unknown" ]] && ok "a database that could not be measured before the command has the size of the first look" || bad "a run was stopped for what was in its database before"
 touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end" "$FAKE/noexec"
+# Who else uses a volume is remembered from every answer: one before the command, and one of a look
+# that fails later.
+early lent "ruum.buildbox.name=${K}other"
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/hold"; looks 4; sleep 1
+[[ ! -e "$TMP/early.lent" ]] && ok "what another key wrote stops nobody, when it was seen before the command only" || bad "a run was stopped for what another key wrote before the first look"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+early failed
+rm "$FAKE/hold"; looks 4
+touch "$FAKE/nosizes"; volume first $((50 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
+until_file "$FAKE/refused" || bad "control: no look fails"
+rm "$FAKE/refused"; until_file "$FAKE/refused" # this look, or the one before, saw the other key
+rm "$FAKE/refused"; until_file "$FAKE/refused"
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/nosizes"; looks 4; sleep 1
+[[ ! -e "$TMP/early.failed" ]] && ok "... or in a look that failed" || bad "a run was stopped for what another key wrote during a look that failed"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+# A signal while Docker does not answer before the command.
+touch "$FAKE/stuck"; rm -f "$BOXHOME/w/${K}v1/started"
+(rc=0; box "${K}v1" "$TMP/tree" -- touch started >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/stuck.rc") & early=$!
+until_file "$FAKE/asked" || bad "control: Docker is not asked before the command"
+began=$SECONDS; box "${K}v1" --kill >/dev/null 2>&1; wait "$early"
+((SECONDS - began < 10)) && ok "--kill does not wait for a Docker that does not answer" || bad "--kill waited $((SECONDS - began)) s for Docker"
+[[ "$(cat "$TMP/stuck.rc")" == 143 && ! -e "$BOXHOME/w/${K}v1/started" ]] && ok "... and the command does not start" || bad "the command started, or its status is $(cat "$TMP/stuck.rc")"
+rm "$FAKE/stuck"
 touch "$FAKE/huge"
 rc=0; box "${K}v1" "$TMP/tree" -- sleep 1 >/dev/null 2>"$TMP/e" || rc=$?
 is "$rc" 0 "an answer of Docker that is too long does not stop the run"

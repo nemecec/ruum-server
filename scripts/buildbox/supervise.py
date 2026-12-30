@@ -77,6 +77,10 @@ def wrote(pid, path):
     return time.clock_gettime(time.CLOCK_BOOTTIME) - started > written - 60
 
 
+class Stopped(BaseException):
+    """A signal came while the leader waited for Docker before the start."""
+
+
 class Shared:
     """What the runs of all names tell one another, in a folder of its own. What a run needs to
     write while the disk is full is there from the start: nothing then needs new space."""
@@ -291,14 +295,27 @@ def volume_mounts(container):
     return [m for m in container.get("Mounts") or [] if m.get("Type") == "volume"]
 
 
-def volumes_before(name):
+def read_containers(name, run, own, shared, seconds=DOCKER_SECONDS):
+    """All containers. The volumes of this run's own ones, with its label or that of its name, go into
+    `own`, those of all others into `shared`: at once, so it stays known when a later question fails."""
+    containers = docker_get("/containers/json", seconds, all=1)
+    for container in containers:
+        labels = container.get("Labels") or {}
+        ours = labels.get("ruum.buildbox.run") == run or (name and labels.get("ruum.buildbox.name") == name)
+        (own if ours else shared).update(m.get("Name") for m in volume_mounts(container))
+    return containers
+
+
+def volumes_before(name, run, shared):
     """Before the command starts: the names of all volumes, and the bytes in those of the databases
     of this name. The databases measure their own (some 0.1 s), because Docker always reads every
     volume of the server."""
+    containers = read_containers(name, run, set(), shared, DOCKER_QUICK_SECONDS)
     names = {v["Name"] for v in docker_get("/volumes", DOCKER_QUICK_SECONDS).get("Volumes") or []}
     sizes = {}
-    for container in docker_get("/containers/json", DOCKER_QUICK_SECONDS):
-        if not name or (container.get("Labels") or {}).get("ruum.buildbox.name") != name:
+    for container in containers:
+        labels = container.get("Labels") or {}
+        if not name or labels.get("ruum.buildbox.name") != name or container.get("State") != "running":
             continue
         for mount in volume_mounts(container):
             du = ["sh", "-c", 'du -sb "$1" 2>/dev/null | cut -f1', "du", mount["Destination"]]
@@ -316,37 +333,30 @@ def volumes_before(name):
     return names, sizes
 
 
-def volume_sizes(name, run):
-    """Bytes of each Docker volume that is this run's own, and of each other one; which of them have
-    the label of the run; and which ones a container of somebody else uses. Its own are those
-    with the label of the run, and the unnamed ones of the containers with the label of the run or of
-    its name (its databases). A volume that another container uses too, or one with a name and
-    without that label, can grow by somebody else's work, so it is not its own."""
-    own, others = set(), set()
-
-    def read_containers():
-        for container in docker_get("/containers/json", all=1):
-            labels = container.get("Labels") or {}
-            ours = labels.get("ruum.buildbox.run") == run or (name and labels.get("ruum.buildbox.name") == name)
-            (own if ours else others).update(m.get("Name") for m in volume_mounts(container))
-
+def volume_sizes(name, run, shared):
+    """Bytes of each Docker volume that is this run's own, and of each other one; and which of them
+    have the label of the run. Its own are those with the label of the run, and the unnamed ones of
+    the containers with the label of the run or of its name (its databases). A volume in `shared`,
+    or one with a name and without that label, can grow by somebody else's work, so it is not its
+    own. What others use now is added to `shared`."""
+    own = set()
     # Before and after, because the measurement takes long and containers come and go meanwhile.
-    read_containers()
+    read_containers(name, run, own, shared)
     volumes = docker_get("/system/df", type="volume").get("Volumes") or []
-    read_containers()
+    read_containers(name, run, own, shared)
     mine, rest, made = {}, {}, set()
     for volume in volumes:
         labels = volume.get("Labels") or {}
         unnamed = "com.docker.volume.anonymous" in labels
         if labels.get("ruum.buildbox.run") == run:
             made.add(volume["Name"])
-        ours = volume["Name"] not in others and (volume["Name"] in made or (unnamed and volume["Name"] in own))
+        ours = volume["Name"] not in shared and (volume["Name"] in made or (unnamed and volume["Name"] in own))
         size = (volume.get("UsageData") or {}).get("Size", -1)
         if size >= 0:
             (mine if ours else rest)[volume["Name"]] = size
         elif ours:  # counted as 0 it would look like growth when it is known again
             raise ValueError(f"Docker does not know the size of {volume['Name']}")
-    return mine, rest, made, others
+    return mine, rest, made
 
 
 class Volumes:
@@ -366,8 +376,9 @@ class Volumes:
         self.said = False
         self.there = None  # the volumes from before the command, if Docker said them
         self.before = {}  # the size of each volume before this run wrote to it
+        self.shared = set()  # the volumes that somebody else was seen to use, ever
         try:
-            self.there, self.before = volumes_before(name)
+            self.there, self.before = volumes_before(name, run, self.shared)
         except Exception as e:  # the guard fails, not the run
             self.not_measured(e)
 
@@ -380,12 +391,11 @@ class Volumes:
             self.said = True
 
     def watch(self):
-        shared, first = set(), True
+        first = True
         while True:
             looked, began = time.time(), time.monotonic()
             try:
-                mine, rest, made, others = volume_sizes(self.name, self.run)
-                shared |= others
+                mine, rest, made = volume_sizes(self.name, self.run, self.shared)
                 self.before.update(rest)
                 for name, size in mine.items():
                     # One that the run made was empty. One from before that nobody could measure
@@ -393,7 +403,6 @@ class Volumes:
                     old = name not in made and (first if self.there is None else name in self.there)
                     self.before.setdefault(name, size if old else 0)
                 first = False
-                mine = {name: size for name, size in mine.items() if name not in shared}
                 self.grown = sum(max(size - self.before[name], 0) for name, size in mine.items())
                 self.total, self.looked = sum(mine.values()), looked
             except Exception as e:  # the guard fails, not the run
@@ -570,8 +579,16 @@ def main(run, pidfile, runfile, runs, sweep, *command):
     # A signal is for the command. It reaches the whole process group, this process too, which
     # stays to write the status.
     stopped = []
+    asking = []  # not empty: a signal also ends the questions to Docker, once
+
+    def on_signal(signum, _):
+        stopped.append(signum)
+        if asking:
+            asking.clear()
+            raise Stopped
+
     for s in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, lambda signum, _: stopped.append(signum))
+        signal.signal(s, on_signal)
 
     shared = Shared()  # before the PID file: a run without a note here is one of an older run.sh
     # The run file last: run.sh takes it as "the command starts", and may send a signal then.
@@ -598,7 +615,13 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         shared.forget()
 
     guard = Guard(shared)  # before the wait: it reads the whole target, and the start must follow the wait
-    guard.read_volumes(run)
+    try:
+        asking.append(True)
+        if not stopped:
+            guard.read_volumes(run)
+        asking.clear()
+    except Stopped:
+        pass  # wait_for_memory says so
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
     if guard.min_free and guard.free() < guard.min_free:
