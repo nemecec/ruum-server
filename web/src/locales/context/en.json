@@ -149,6 +149,11 @@
       "tone": "neutral",
       "maxLength": 80
     },
+    "account.identity.current": {
+      "description": "Account page. On a sign-in method row and in its remove dialog: the device that the person uses now signed in with this method.",
+      "tone": "calm",
+      "maxLength": 50
+    },
     "account.identity.email": {
       "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). Email of a linked sign-in method, after its provider name. Starts with \"·\".",
       "tone": "neutral",
@@ -159,10 +164,20 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "account.identity.nameLinked": {
+      "description": "Account page. Name of a sign-in method when another one has the same name {name}, usually an email address. {when} is the date and time of linking. Used inside other messages.",
+      "tone": "calm",
+      "maxLength": 90
+    },
     "account.identity.remove": {
       "description": "Account page. Button on a linked sign-in method row to remove it.",
       "tone": "calm",
       "maxLength": 20
+    },
+    "account.identity.remove.access": {
+      "description": "Account page, remove sign-in method dialog. App passwords and agents of the account are not ended by the removal; the person should check them after a theft.",
+      "tone": "calm",
+      "maxLength": 150
     },
     "account.identity.remove.address": {
       "description": "Account page, remove sign-in method dialog. Shown when the method is the only one that proves the account's own email address {email}.",
@@ -200,9 +215,9 @@
       "maxLength": 200
     },
     "account.identity.remove.sessions": {
-      "description": "Account page, remove sign-in method dialog. The other devices that signed in with this method are signed out at once.",
+      "description": "Account page, remove sign-in method dialog. The other devices that signed in with this method are signed out at once, and so are devices of which Ruum does not know the method.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 190
     },
     "account.identity.remove.title": {
       "description": "Account page. Title of the remove sign-in method dialog. A question.",

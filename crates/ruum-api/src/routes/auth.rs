@@ -42,6 +42,11 @@ const LOGIN_COOKIE_MAX: usize = 4000;
 /// nobody in after that; it only tells the page of the late callback where the person was going
 /// ([`read_login_flow`], backlog T-562). Provisional, not measured.
 const LOGIN_KEEP_SECONDS: i64 = 4 * 3600;
+/// How long the browser keeps a link flow cookie: a little longer than the flow, for the page of a late
+/// callback. The browser does not send these cookies to `startIdentityLink` (their path is
+/// [`LOGIN_COOKIE_PATH`]), so that route cannot clear old ones as the login route does. A short life and
+/// the limit of link starts per person keep them few.
+const LINK_KEEP_SECONDS: i64 = LINK_FLOW_SECONDS + 300;
 /// The path of the sign-in state cookies.
 const LOGIN_COOKIE_PATH: &str = "/v1/auth";
 
@@ -1244,8 +1249,33 @@ pub async fn list_my_identities(
     Principal(who): Principal,
 ) -> ApiResult<Json<Value>> {
     let user = require_user(&who)?;
-    let items = state.services.identity.identities_of(user).await?;
+    let identities = state.services.identity.identities_of(user).await?;
+    // Two identities can have the same address: this tells the person which one is in use here.
+    let current = match who.session_id {
+        Some(session) => {
+            let found = state.services.identity.session_identity(session).await?;
+            Some(found.map(|(identity, _)| identity.id))
+        }
+        None => None,
+    };
+    let items = identities
+        .into_iter()
+        .map(|identity| ListedIdentity {
+            current_session: current.map(|c| c == Some(identity.id)),
+            identity,
+        })
+        .collect::<Vec<_>>();
     Ok(Json(json!({ "items": items })))
+}
+
+/// An identity in the answer of `listMyIdentities`.
+#[derive(Serialize)]
+struct ListedIdentity {
+    #[serde(flatten)]
+    identity: ruum_core::identity::Identity,
+    /// Whether the web session that asks began with this identity. Absent without a web session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_session: Option<bool>,
 }
 
 /// Requires a person's interactive web session (not an agent, share link, bearer token, or app
@@ -1294,7 +1324,6 @@ pub struct StartIdentityLinkRequest {
 /// `{ "authorize_url": "..." }` with `Cache-Control: no-store`.
 pub async fn start_identity_link(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Principal(who): Principal,
     JsonBody(body): JsonBody<StartIdentityLinkRequest>,
 ) -> ApiResult<Response> {
@@ -1363,24 +1392,21 @@ pub async fn start_identity_link(
             ttl_seconds: LINK_FLOW_SECONDS,
         })
         .await?;
-    let mut cookies = login_cookies_to_clear(&state, &headers);
-    cookies.push(set_cookie(
+    let cookie = set_cookie(
         &state,
         &name,
         &sealed,
         LOGIN_COOKIE_PATH,
-        LOGIN_KEEP_SECONDS,
+        LINK_KEEP_SECONDS,
         true,
-    ));
+    );
     let mut res = Json(json!({ "authorize_url": authorize_url })).into_response();
     res.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
-    for c in &cookies {
-        if let Ok(v) = HeaderValue::from_str(c) {
-            res.headers_mut().append(SET_COOKIE, v);
-        }
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().append(SET_COOKIE, v);
     }
     Ok(res)
 }
@@ -1515,14 +1541,19 @@ pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt;
-    use ruum_core::Services;
     use ruum_core::agents::memory::MemoryAgentStore;
     use ruum_core::agents::oauth::MemoryOAuthServer;
-    use ruum_core::identity::VerifiedLogin;
+    use ruum_core::audit::events::ClientInfo;
+    use ruum_core::error::Result as CoreResult;
     use ruum_core::identity::memory::{
         MemoryArea, MemoryDeps, MemoryIdentityStore, MemoryOidcClient,
     };
+    use ruum_core::identity::{
+        AppPassword, Authenticated, Identity, IdentityStore, Session, User, UserPreferences,
+        VerifiedLogin,
+    };
     use ruum_core::tenants::memory::MemoryTenantStore;
+    use ruum_core::{Context, Services, UserId};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -3740,5 +3771,209 @@ pub(crate) mod tests {
                 .iter()
                 .any(|m| m.subject == "A way to sign in was removed from your Ruum account")
         );
+    }
+
+    /// Card A-34: two identities with one address are a normal state. The list says with which one
+    /// the asking session began, and says nothing about it to a caller without a web session.
+    #[tokio::test]
+    async fn the_list_names_the_identity_of_this_session() {
+        let (app, oidc, state) = app();
+        let email = "twins@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("twin", verified("sub-twin", email));
+        let linked = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=twin&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(linked.status, StatusCode::FOUND, "{:?}", linked.body);
+        let list = async |header: (&str, &str)| {
+            let res = call(&app, Method::GET, "/v1/me/identities", &[header], None).await;
+            assert_eq!(res.status, StatusCode::OK);
+            let items = res.body["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 2);
+            assert!(items.iter().all(|i| i["email"] == email));
+            items
+        };
+        for i in list(("cookie", &cookie)).await {
+            assert_eq!(i["current_session"], i["subject"] == email, "{i}");
+        }
+        let token =
+            ruum_core::identity::issue_user_token(state.services.tokens.as_ref(), user, 300)
+                .unwrap();
+        for i in list(("authorization", &format!("Bearer {token}"))).await {
+            assert!(i.get("current_session").is_none(), "{i}");
+        }
+    }
+
+    /// Card A-34: the browser does not send the flow cookies to the link route, so nothing there can
+    /// clear old ones. They end soon after the flow.
+    #[tokio::test]
+    async fn a_link_flow_cookie_ends_soon_after_the_flow() {
+        let (app, oidc, _) = app();
+        let (cookie, csrf, _, _) = signed_in(&app, &oidc, "short@example.test").await;
+        let (_, fc, res) = start_link(&app, &cookie, &csrf, json!({})).await;
+        let set = res
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|c| c.to_str().ok())
+            .find(|c| c.starts_with(&fc))
+            .unwrap();
+        assert!(set.contains("Max-Age=900"), "{set}");
+        assert!(set.contains("Path=/v1/auth"), "{set}");
+    }
+
+    /// An identity store in which the person removes `identity` with the session `by` after a sign-in
+    /// found the account and before the sign-in writes its session.
+    struct RemovesBeforeSession {
+        inner: Arc<dyn IdentityStore>,
+        by: uuid::Uuid,
+        identity: uuid::Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl IdentityStore for RemovesBeforeSession {
+        async fn upsert_from_login(&self, login: &VerifiedLogin) -> CoreResult<User> {
+            self.inner.upsert_from_login(login).await
+        }
+        async fn create_session_signed_in(
+            &self,
+            user: UserId,
+            user_agent: Option<String>,
+            issuer: &str,
+            subject: &str,
+        ) -> CoreResult<(Session, String)> {
+            self.inner
+                .remove_identity(user, self.by, self.identity, &ClientInfo::default())
+                .await?;
+            self.inner
+                .create_session_signed_in(user, user_agent, issuer, subject)
+                .await
+        }
+        async fn session_identity(
+            &self,
+            session: uuid::Uuid,
+        ) -> CoreResult<Option<(Identity, time::OffsetDateTime)>> {
+            self.inner.session_identity(session).await
+        }
+        async fn get_user(&self, id: UserId) -> CoreResult<User> {
+            self.inner.get_user(id).await
+        }
+        async fn find_verified_email(&self, email: &str) -> CoreResult<Option<User>> {
+            self.inner.find_verified_email(email).await
+        }
+        async fn identities_of(&self, user: UserId) -> CoreResult<Vec<Identity>> {
+            self.inner.identities_of(user).await
+        }
+        async fn preferences_of(&self, user: UserId) -> CoreResult<UserPreferences> {
+            self.inner.preferences_of(user).await
+        }
+        async fn set_locale(
+            &self,
+            user: UserId,
+            locale: Option<String>,
+        ) -> CoreResult<UserPreferences> {
+            self.inner.set_locale(user, locale).await
+        }
+        async fn create_session(
+            &self,
+            user: UserId,
+            user_agent: Option<String>,
+        ) -> CoreResult<(Session, String)> {
+            self.inner.create_session(user, user_agent).await
+        }
+        async fn session_by_secret(&self, secret: &str) -> CoreResult<Session> {
+            self.inner.session_by_secret(secret).await
+        }
+        async fn sessions_of(&self, user: UserId) -> CoreResult<Vec<Session>> {
+            self.inner.sessions_of(user).await
+        }
+        async fn end_session(&self, user: UserId, id: uuid::Uuid) -> CoreResult<()> {
+            self.inner.end_session(user, id).await
+        }
+        async fn list_app_passwords(&self, ctx: &Context) -> CoreResult<Vec<AppPassword>> {
+            self.inner.list_app_passwords(ctx).await
+        }
+        async fn create_app_password(
+            &self,
+            ctx: &Context,
+            name: String,
+            expires_at: Option<time::OffsetDateTime>,
+        ) -> CoreResult<(AppPassword, String)> {
+            self.inner.create_app_password(ctx, name, expires_at).await
+        }
+        async fn revoke_app_password(
+            &self,
+            ctx: &Context,
+            id: ruum_core::AppPasswordId,
+        ) -> CoreResult<()> {
+            self.inner.revoke_app_password(ctx, id).await
+        }
+        async fn authenticate_app_password_from(
+            &self,
+            email: &str,
+            secret: &str,
+            client: &ClientInfo,
+        ) -> CoreResult<Authenticated> {
+            self.inner
+                .authenticate_app_password_from(email, secret, client)
+                .await
+        }
+    }
+
+    /// Card A-34: a removal that ends between the account lookup of a sign-in and its session finds
+    /// no session to end. The sign-in ends its own one, and the browser gets no cookie.
+    #[tokio::test]
+    async fn a_sign_in_with_an_identity_removed_meanwhile_leaves_no_session() {
+        let (app, oidc, state) = app();
+        let email = "between@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("stays", verified("sub-stays", email));
+        let linked = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=stays&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(linked.status, StatusCode::FOUND, "{:?}", linked.body);
+        let store = state.services.identity.clone();
+        let ids = store.identities_of(user).await.unwrap();
+        let by = store.sessions_of(user).await.unwrap()[0].id;
+
+        let mut services = state.services.clone();
+        services.identity = Arc::new(RemovesBeforeSession {
+            inner: store.clone(),
+            by,
+            identity: ids.iter().find(|i| i.subject == email).unwrap().id,
+        });
+        let racing = router(AppState::new(services, crate::ApiConfig::default()));
+        let start = call(&racing, Method::GET, "/v1/auth/login", &[], None).await;
+        let location = url::Url::parse(start.headers["location"].to_str().unwrap()).unwrap();
+        let (_, st) = location.query_pairs().find(|(k, _)| k == "state").unwrap();
+        oidc.add_login("raced", verified(email, email));
+        let res = call(
+            &racing,
+            Method::GET,
+            &format!("/v1/auth/callback?code=raced&state={st}"),
+            &[("cookie", &login_cookie(&start))],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{:?}", res.body);
+        assert_eq!(cookie_value(&res, "ruum_session"), "");
+        // The removal did happen, and only the session that asked for it lives.
+        let left = store.identities_of(user).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].subject, "sub-stays");
+        let live: Vec<_> = store.sessions_of(user).await.unwrap();
+        assert_eq!(live.iter().map(|s| s.id).collect::<Vec<_>>(), [by]);
     }
 }

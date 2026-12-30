@@ -7,7 +7,7 @@ import { browser } from '../app/browser'
 import { useSession } from '../app/useSession'
 import { StartTeamDialog } from '../app/Shell'
 import { useTenant } from '../app/tenant'
-import { formatDate, formatDay } from '../components/format'
+import { formatDate, formatDay, formatExactDate } from '../components/format'
 import {
   Actions,
   Badge,
@@ -58,6 +58,12 @@ function identityLabel(i: Schemas['Identity']): string {
 function sameAddress(a: string, b: string): boolean {
   const lower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase()) // i18n-ignore
   return lower(a) === lower(b)
+}
+
+/** Whether another method in the list has the same label: two methods can have one address. */
+function sharesLabel(identity: Schemas['Identity'], items: Schemas['Identity'][]): boolean {
+  const label = identityLabel(identity)
+  return items.some((i) => i.id !== identity.id && sameAddress(identityLabel(i), label))
 }
 
 /** The account's address, when `identity` is the only way to sign in that still proves it. */
@@ -180,7 +186,7 @@ function IdentitiesCard({
   onRemoved: () => void
 }) {
   const [adding, setAdding] = useState(false)
-  const [removing, setRemoving] = useState<{ identity: Schemas['Identity']; lost: string | null } | null>(null)
+  const [removing, setRemoving] = useState<{ identity: Schemas['Identity']; name: string; lost: string | null } | null>(null)
 
   return (
     <Card aria-labelledby="identities-title">
@@ -194,6 +200,9 @@ function IdentitiesCard({
             <List>
               {items.map((i) => {
                 const label = identityLabel(i)
+                const shared = sharesLabel(i, items)
+                const when = shared ? formatExactDate(i.linked_at) : formatDay(i.linked_at)
+                const name = shared ? t('account.identity.nameLinked', { name: label, when }) : label
                 return (
                   <ListRow key={i.id}>
                     <ListRowMain>
@@ -210,16 +219,21 @@ function IdentitiesCard({
                           <Badge tone="warning">{t('account.notVerified')}</Badge>
                         </>
                       )}
+                      {i.current_session && (
+                        <Text tone="muted" size="sm">
+                          {t('account.identity.current')}
+                        </Text>
+                      )}
                     </ListRowMain>
                     <Row gap={3} align="center">
                       <Text as="span" tone="muted" size="sm">
-                        {t('account.identity.linked', { when: formatDay(i.linked_at) })}
+                        {t('account.identity.linked', { when })}
                       </Text>
                       {items.length > 1 && (
                         <Button
                           size="sm"
-                          aria-label={t('account.identity.remove.named', { name: label })}
-                          onClick={() => setRemoving({ identity: i, lost: addressLostWith(i, items, account) })}
+                          aria-label={t('account.identity.remove.named', { name })}
+                          onClick={() => setRemoving({ identity: i, name, lost: addressLostWith(i, items, account) })}
                         >
                           {t('account.identity.remove')}
                         </Button>
@@ -239,6 +253,7 @@ function IdentitiesCard({
       {removing && (
         <RemoveIdentityDialog
           identity={removing.identity}
+          name={removing.name}
           lost={removing.lost}
           onClose={() => setRemoving(null)}
           onRemoved={() => {
@@ -313,11 +328,14 @@ function AddIdentityDialog({ onClose }: { onClose: () => void }) {
 
 function RemoveIdentityDialog({
   identity,
+  name,
   lost,
   onClose,
   onRemoved,
 }: {
   identity: Schemas['Identity']
+  /** The name of the method, different from the name of every other one in the list. */
+  name: string
   /** The address that the account stops holding, if any. */
   lost: string | null
   onClose: () => void
@@ -325,7 +343,6 @@ function RemoveIdentityDialog({
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  const label = identityLabel(identity)
 
   async function remove() {
     setBusy(true)
@@ -342,8 +359,10 @@ function RemoveIdentityDialog({
   return (
     <Dialog title={t('account.identity.remove.title')} open onClose={() => !busy && onClose()} closeDisabled={busy}>
       <Stack gap={4}>
-        <Text>{t('account.identity.remove.message', { name: label })}</Text>
+        <Text>{t('account.identity.remove.message', { name })}</Text>
+        {identity.current_session && <Text>{t('account.identity.current')}</Text>}
         <Text>{t('account.identity.remove.sessions')}</Text>
+        <Text>{t('account.identity.remove.access')}</Text>
         <Text>{t('account.identity.remove.later')}</Text>
         {lost && <Text>{t('account.identity.remove.address', { email: lost })}</Text>}
         {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (

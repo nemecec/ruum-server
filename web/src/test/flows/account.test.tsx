@@ -71,8 +71,9 @@ describe('account page', () => {
     const address = 'This account stops holding the address ada@example.com. New shares and invitations to that address won\'t reach it.'
     await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
     let d = await dialog('Remove this sign-in method?')
-    expect(within(d).getByText('Devices that signed in with it are signed out. This device stays signed in.')).toBeInTheDocument()
+    expect(within(d).getByText(/^Other devices that signed in with it are signed out, and so are devices where Ruum doesn't know/)).toBeInTheDocument()
     expect(within(d).getByText('If anyone signs in with it later, they get a new, empty account.')).toBeInTheDocument()
+    expect(within(d).getByText(/^App passwords and agents keep their access/)).toBeInTheDocument()
     expect(within(d).queryByText(address)).not.toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Cancel' }))
     // The only method with the verified address of the account.
@@ -90,6 +91,36 @@ describe('account page', () => {
     await user.click(within(methods).getByRole('button', { name: 'Remove sign-in method Google' }))
     const d = await dialog('Remove this sign-in method?')
     expect(within(d).queryByText(/stops holding the address/)).not.toBeInTheDocument()
+  })
+
+  it('tells two methods with one address apart', async () => {
+    const twin = { ...db.identities[0], provider: undefined }
+    // The same minute: only the seconds differ.
+    db.identities = [
+      { ...twin, id: '0190a000-0000-7000-8000-000000000c04', linked_at: '2026-11-05T08:00:01Z', current_session: true },
+      { ...twin, id: '0190a000-0000-7000-8000-000000000c05', email: 'Ada@example.com', linked_at: '2026-11-05T08:00:09Z', current_session: false },
+    ]
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    const buttons = await within(methods).findAllByRole('button', { name: /^Remove sign-in method ada@example.com \(linked /i })
+    expect(buttons).toHaveLength(2)
+    const names = buttons.map((b) => b.getAttribute('aria-label') ?? '')
+    expect(names[0]).toContain(':01')
+    expect(names[1]).toContain(':09')
+    expect(within(methods).getAllByText('This device signed in with it.')).toHaveLength(1)
+
+    await user.click(buttons[0])
+    let d = await dialog('Remove this sign-in method?')
+    expect(within(d).getByText('This device signed in with it.')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Cancel' }))
+
+    await user.click(buttons[1])
+    d = await dialog('Remove this sign-in method?')
+    const name = names[1].replace('Remove sign-in method ', '')
+    expect(within(d).getByText(`You won't be able to sign in to this account with ${name} anymore.`)).toBeInTheDocument()
+    expect(within(d).queryByText('This device signed in with it.')).not.toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Remove sign-in method' }))
+    await waitFor(() => expect(db.identities.map((i) => i.id)).toEqual(['0190a000-0000-7000-8000-000000000c04']))
   })
 
   it('asks for a sign-in with another method when none is known to work', async () => {

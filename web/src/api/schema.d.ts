@@ -305,7 +305,8 @@ export interface paths {
          *     `other_sign_in_required`: sign in with the other identity first.
          *
          *     Every other session of the user that began with the removed identity ends, and so does a
-         *     session for which Ruum does not know the identity. The caller's session goes on. A later
+         *     session for which Ruum does not know the identity. The caller's session goes on. App passwords
+         *     and agents of the user, and their keys, keep their access. A later
          *     sign-in with the removed identity never joins this account by its verified email: it gets
          *     an account of its own. `startIdentityLink` can add it again until then.
          */
@@ -5318,6 +5319,12 @@ export interface components {
             email?: string | null;
             email_verified: boolean;
             linked_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Whether the web session that asks began with this identity. Two identities can have the
+             *     same `email`; this and `linked_at` tell them apart. Absent for a caller without a web
+             *     session. `false` for every identity when Ruum does not know how the session began.
+             */
+            current_session?: boolean;
         };
         StartIdentityLinkRequest: {
             /**

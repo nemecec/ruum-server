@@ -727,17 +727,21 @@ pub fn identity_removed_mail(to: &str, at: OffsetDateTime, account_url: &str) ->
     let day = date_words(at);
     let text = format!(
         "A way to sign in was removed from your Ruum account on {day}. The devices that signed in \
-         with it were signed out, except the one that removed it.\n\n\
+         with it, and devices where Ruum does not know the way to sign in, were signed out, except \
+         the one that removed it. App passwords and agents keep their access.\n\n\
          If this was you, you have nothing to do.\n\n\
-         If this was not you, open your account page, end the sessions you do not know, and tell \
-         the people who run this Ruum server:\n{account_url}\n"
+         If this was not you, or if somebody else used that way to sign in, open your account \
+         page, end the sessions you do not know, remove the app passwords and agents you do not \
+         know, and tell the people who run this Ruum server:\n{account_url}\n"
     );
     let html = format!(
         "<p>A way to sign in was removed from your Ruum account on {day}. The devices that signed in \
-         with it were signed out, except the one that removed it.</p>\n\
+         with it, and devices where Ruum does not know the way to sign in, were signed out, except \
+         the one that removed it. App passwords and agents keep their access.</p>\n\
          <p>If this was you, you have nothing to do.</p>\n\
-         <p>If this was not you, open your <a href=\"{url}\">account page</a>, end the sessions \
-         you do not know, and tell the people who run this Ruum server.</p>\n",
+         <p>If this was not you, or if somebody else used that way to sign in, open your \
+         <a href=\"{url}\">account page</a>, end the sessions you do not know, remove the app \
+         passwords and agents you do not know, and tell the people who run this Ruum server.</p>\n",
         url = html_escape(account_url),
     );
     Mail {
