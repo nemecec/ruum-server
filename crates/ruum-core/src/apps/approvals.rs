@@ -315,12 +315,12 @@ pub struct Requested {
 /// change of [`CHANGE_KEYS`] or of the checks of a use: a server of the release before does not know the
 /// new rule, so during a rollout it must refuse the approval (its own hash differs) and not take
 /// it by the old rules (Kimi r23). The agent asks again.
-const BOUND_VERSION: &[u8] = b"ruum approval 4\n";
+const BOUND_VERSION: &[u8] = b"ruum approval 5\n";
 
 /// The number of [`BOUND_VERSION`], as a page names it with an approval (`review_rules`): the version
 /// that its code was written for, never a number that it read from the server. The web page has it as
 /// `REVIEW_RULES` in `web/src/pages/apps/changes.ts`; a test compares the three.
-pub const REVIEW_RULES: u32 = 4;
+pub const REVIEW_RULES: u32 = 5;
 
 /// The hash of a parsed manifest that an approval is bound to: BLAKE3 of [`BOUND_VERSION`] and the
 /// canonical JSON.
