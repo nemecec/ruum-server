@@ -973,6 +973,8 @@ async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) 
             .unwrap()
             .is_none()
     );
+    a.deliver().await;
+    let told = a.mailer.sent().len();
     let newcomer = a
         .identity
         .upsert_from_login(&login(&carol_old.to_ascii_uppercase()))
@@ -985,6 +987,8 @@ async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) 
     assert_eq!(newcomer_ids.len(), 1);
     assert!(newcomer_ids[0].email_verified);
     assert!(home_audit(&a, &carol, IDENTITY_LINKED).await.is_empty());
+    a.deliver().await;
+    assert_eq!(a.mailer.sent().len(), told, "no link, so no notice");
 
     // 4. Address no longer verified at the provider: a new identity makes its own account.
     let dan_email = format!("dan-{}@corp.test", Uuid::now_v7().simple());
@@ -1007,6 +1011,8 @@ async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) 
             .unwrap()
             .is_none()
     );
+    a.deliver().await;
+    let told = a.mailer.sent().len();
     let separate = a
         .identity
         .upsert_from_login(&login(&dan_email))
@@ -1015,6 +1021,9 @@ async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) 
     assert_ne!(separate.id, dan.id);
     assert!(!separate.email_verified);
     assert_eq!(a.identity.identities_of(dan.id).await.unwrap().len(), 1);
+    assert!(home_audit(&a, &dan, IDENTITY_LINKED).await.is_empty());
+    a.deliver().await;
+    assert_eq!(a.mailer.sent().len(), told, "no link, so no notice");
 
     // Once Dan's identity is verified again, Dan holds the address and a second provider links.
     assert_eq!(
@@ -1415,6 +1424,55 @@ async fn postgres_link_waits_for_concurrent_email_move(pool: sqlx::PgPool) {
     assert!(!bob.email_verified);
     assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 1);
     assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+}
+
+/// An account that gets the address while a first sign-in with it runs is found: the insert of the
+/// new account meets the unique index, the sign-in starts again and links. The attempt that failed
+/// leaves nothing behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_first_sign_in_starts_again_and_finds_the_holder(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let before = format!("before-{}@corp.test", Uuid::now_v7().simple());
+    let shared = format!("shared-{}@corp.test", Uuid::now_v7().simple());
+    let alice = a.identity.upsert_from_login(&login(&before)).await.unwrap();
+
+    // Alice gets `shared` in a transaction that is still open: the sign-in does not see it.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for sql in [
+        "update users set email = $2 where id = $1",
+        "update identities set email = $2 where user_id = $1",
+    ] {
+        let done = sqlx::query(sql)
+            .bind(alice.id)
+            .bind(&shared)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    }
+    let id = a.identity.clone();
+    let second = login(&shared);
+    let task = tokio::spawn(async move { id.upsert_from_login(&second).await });
+    wait_for_a_lock_wait(&pool).await;
+    tx.commit().await.unwrap();
+
+    assert_eq!(task.await.unwrap().unwrap().id, alice.id);
+    assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 2);
+    assert_eq!(home_audit(&a, &alice, IDENTITY_LINKED).await.len(), 1);
+    a.deliver().await;
+    let to: Vec<String> = a.mailer.sent().into_iter().map(|m| m.to).collect();
+    assert_eq!(to, vec![shared], "one notice for one link");
+    let mut c = system(&pool).await;
+    let accounts: (i64, i64) =
+        sqlx::query_as("select (select count(*) from users), (select count(*) from tenants)")
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+    assert_eq!(accounts, (1, 1));
 }
 
 /// A sign-in that brings another address for a known identity waits for a transaction that holds
