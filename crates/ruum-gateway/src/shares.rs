@@ -2,8 +2,8 @@
 //!
 //! The rate limits of telemetry ([`crate::telemetry`]) and of partner keys ([`crate::partner`])
 //! count per key. An entry that still counts is never dropped, because that would start its count
-//! again, so a new key waits when no place is free. A tenant has at most its share of the places:
-//! the other tenants always find theirs.
+//! again, so a new key waits when no place is free. A tenant has at most its share of the places, so
+//! one tenant alone cannot fill them.
 
 use ruum_core::TenantId;
 use std::collections::HashMap;

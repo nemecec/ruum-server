@@ -151,7 +151,8 @@ one record write per active app and report. Measure with 256 active apps on the 
 
 An answer that is still open after 5 s gets the recheck of a WebSocket: every second, through the
 cache of at most 3 s, with the same visitor rule. When the right is gone, the gateway cuts the body.
-This applies to apps only, not to static files. It sits on the open request slot of card GW-2 (`s3/gw-2`), so it comes after that card.
+This applies to apps only, not to static files (changed on 2026-12-30, card HUNT-FIX: also to static files
+over 64 KiB, and to one that begins late; STEP3, "Open connections and a removed right"). It sits on the open request slot of card GW-2 (`s3/gw-2`), so it comes after that card.
 
 Two differences from a WebSocket:
 

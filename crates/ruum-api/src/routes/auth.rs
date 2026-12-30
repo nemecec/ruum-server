@@ -2748,4 +2748,33 @@ pub(crate) mod tests {
         assert_eq!(after.status, StatusCode::BAD_REQUEST);
         assert_eq!((after.status, after.body), (missing.status, missing.body));
     }
+
+    /// Only a clear "no session" begins a new sign-in. A session check that fails is an error.
+    #[tokio::test]
+    async fn app_login_tells_no_session_from_a_failed_check() {
+        use ruum_core::identity::postgres::{PgArea, PgIdentityStore};
+
+        let mut state = AppState::in_memory();
+        let id = uuid::Uuid::now_v7();
+        let uri = format!(
+            "/v1/auth/login?app_tenant={id}&app_id={id}&app_deployment={id}\
+             &app_state=validstatevalue12345"
+        );
+        let cookie = [("cookie", "ruum_session=unknown")];
+        let app = router(state.clone());
+        let unknown = call(&app, Method::GET, &uri, &cookie, None).await;
+        assert_eq!(unknown.status, StatusCode::FOUND, "{}", unknown.body);
+
+        // A store whose database does not answer.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/none")
+            .unwrap();
+        pool.close().await;
+        let area = PgArea::new(pool, state.services.tokens.clone());
+        state.services.identity = std::sync::Arc::new(PgIdentityStore::new(area));
+        let app = router(state);
+        let failed = call(&app, Method::GET, &uri, &cookie, None).await;
+        assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!failed.headers.contains_key("location"));
+    }
 }
