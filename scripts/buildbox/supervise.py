@@ -36,6 +36,8 @@ START_SECONDS = 60  # a command needs about this long before its memory shows in
 WINDOW_SECONDS = 60  # "grows now" means: in this time
 GROWS_BYTES = 100 * MIB  # less than this in the window is not the run that fills the disk
 DOCKER_SECONDS = 600  # a busy server needs minutes to read its volumes
+DOCKER_QUICK_SECONDS = 20  # for the short questions before the command, which waits for them
+DOCKER_BYTES = 4 * MIB  # of one answer; the largest was 0.1 MiB with 26 volumes
 ANSWER_SECONDS = 30  # under the floor, so long at most for every other run to say what it wrote
 
 
@@ -255,8 +257,8 @@ def disk_bytes(paths):
 class DockerSocket(http.client.HTTPConnection):
     """The API of Docker. No docker command: the leader reaps every child process itself."""
 
-    def __init__(self):
-        super().__init__("docker", timeout=DOCKER_SECONDS)
+    def __init__(self, seconds):
+        super().__init__("docker", timeout=seconds)
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -264,69 +266,138 @@ class DockerSocket(http.client.HTTPConnection):
         self.sock.connect(os.environ.get("BUILDBOX_DOCKER_SOCK") or "/var/run/docker.sock")
 
 
-def docker_get(path, **query):
-    api = DockerSocket()
+def docker(method, path, body=None, seconds=DOCKER_SECONDS):
+    """The answer of Docker, in bytes. The containers and volumes of every run are in it, so its size
+    has a limit: many leaders ask at the same time, and each must live."""
+    api = DockerSocket(seconds)
     try:
-        api.request("GET", f"{path}?{urllib.parse.urlencode(query)}")
+        api.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"} if body else {})
         answer = api.getresponse()
-        if answer.status != 200:
+        if answer.status not in (200, 201):
             raise ValueError(f"Docker answers {answer.status}")
-        return json.load(answer)
+        data = answer.read(DOCKER_BYTES + 1)
+        if len(data) > DOCKER_BYTES:
+            raise ValueError(f"Docker answers with more than {DOCKER_BYTES // MIB} MiB")
+        return data
     finally:
         api.close()
 
 
+def docker_get(path, seconds=DOCKER_SECONDS, **query):
+    return json.loads(docker("GET", f"{path}?{urllib.parse.urlencode(query)}", seconds=seconds))
+
+
+def volume_mounts(container):
+    return [m for m in container.get("Mounts") or [] if m.get("Type") == "volume"]
+
+
+def volumes_before(name):
+    """Before the command starts: the names of all volumes, and the bytes in those of the databases
+    of this name. The databases measure their own (some 0.1 s), because Docker always reads every
+    volume of the server."""
+    names = {v["Name"] for v in docker_get("/volumes", DOCKER_QUICK_SECONDS).get("Volumes") or []}
+    sizes = {}
+    for container in docker_get("/containers/json", DOCKER_QUICK_SECONDS):
+        if not name or (container.get("Labels") or {}).get("ruum.buildbox.name") != name:
+            continue
+        for mount in volume_mounts(container):
+            du = ["sh", "-c", 'du -sb "$1" 2>/dev/null | cut -f1', "du", mount["Destination"]]
+            try:
+                made = docker(
+                    "POST",
+                    f"/containers/{container['Id']}/exec",
+                    {"AttachStdout": True, "Tty": True, "User": "0", "Cmd": du},
+                    DOCKER_QUICK_SECONDS,
+                )
+                start = f"/exec/{json.loads(made)['Id']}/start"
+                sizes[mount["Name"]] = int(docker("POST", start, {"Tty": True}, DOCKER_QUICK_SECONDS))
+            except Exception as e:  # its first look counts instead
+                say(f"the volume of a database is not measured before the command: {e}")
+    return names, sizes
+
+
 def volume_sizes(name, run):
-    """Bytes of each Docker volume that is this run's own, and of each other one. Its own are those
+    """Bytes of each Docker volume that is this run's own, and of each other one; which of them have
+    the label of the run; and which ones a container of somebody else uses. Its own are those
     with the label of the run, and the unnamed ones of the containers with the label of the run or of
     its name (its databases). A volume that another container uses too, or one with a name and
-    without that label, can grow by somebody else's work, so it never counts."""
+    without that label, can grow by somebody else's work, so it is not its own."""
     own, others = set(), set()
-    for container in docker_get("/containers/json", all=1):
-        labels = container.get("Labels") or {}
-        ours = labels.get("ruum.buildbox.run") == run or (name and labels.get("ruum.buildbox.name") == name)
-        (own if ours else others).update(m.get("Name") for m in container.get("Mounts") or [] if m.get("Type") == "volume")
-    mine, rest = {}, {}
-    for volume in docker_get("/system/df", type="volume").get("Volumes") or []:
+
+    def read_containers():
+        for container in docker_get("/containers/json", all=1):
+            labels = container.get("Labels") or {}
+            ours = labels.get("ruum.buildbox.run") == run or (name and labels.get("ruum.buildbox.name") == name)
+            (own if ours else others).update(m.get("Name") for m in volume_mounts(container))
+
+    # Before and after, because the measurement takes long and containers come and go meanwhile.
+    read_containers()
+    volumes = docker_get("/system/df", type="volume").get("Volumes") or []
+    read_containers()
+    mine, rest, made = {}, {}, set()
+    for volume in volumes:
         labels = volume.get("Labels") or {}
         unnamed = "com.docker.volume.anonymous" in labels
-        ours = volume["Name"] not in others and (
-            labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in own)
-        )
+        if labels.get("ruum.buildbox.run") == run:
+            made.add(volume["Name"])
+        ours = volume["Name"] not in others and (volume["Name"] in made or (unnamed and volume["Name"] in own))
         size = (volume.get("UsageData") or {}).get("Size", -1)
         if size >= 0:
             (mine if ours else rest)[volume["Name"]] = size
         elif ours:  # counted as 0 it would look like growth when it is known again
             raise ValueError(f"Docker does not know the size of {volume['Name']}")
-    return mine, rest
+    return mine, rest, made, others
 
 
 class Volumes:
     """How much the volumes of this run grew. Docker needs seconds to measure (it reads every volume
-    of the server), so a thread asks it and the other guards never wait for that."""
+    of the server), so a thread asks it and the other guards never wait for that.
+
+    A volume that somebody else was seen to use never counts again: what they wrote after the last
+    look, before they left, cannot be told from what this run wrote."""
 
     def __init__(self, name, run, poll):
+        """Before the command starts."""
         self.name, self.run, self.poll = name, run, poll
         self.grown = 0
         self.total = 0
         self.looked = 0  # when the last look began that has an answer
         self.now = threading.Event()  # set: look again at once
         self.said = False
+        self.there = None  # the volumes from before the command, if Docker said them
+        self.before = {}  # the size of each volume before this run wrote to it
+        try:
+            self.there, self.before = volumes_before(name)
+        except Exception as e:  # the guard fails, not the run
+            self.not_measured(e)
+
+    def start(self):
         threading.Thread(target=self.watch, daemon=True).start()
 
+    def not_measured(self, e):
+        if not self.said:
+            say(f"the volumes of this run are not measured: {e}")
+            self.said = True
+
     def watch(self):
-        before = None  # the size of each volume before this run wrote to it; a new one is not there
+        shared, first = set(), True
         while True:
             looked, began = time.time(), time.monotonic()
             try:
-                mine, rest = volume_sizes(self.name, self.run)
-                before = {**(mine if before is None else before), **rest}
-                self.grown = sum(max(size - before.get(name, 0), 0) for name, size in mine.items())
+                mine, rest, made, others = volume_sizes(self.name, self.run)
+                shared |= others
+                self.before.update(rest)
+                for name, size in mine.items():
+                    # One that the run made was empty. One from before that nobody could measure
+                    # then has the size of the first look.
+                    old = name not in made and (first if self.there is None else name in self.there)
+                    self.before.setdefault(name, size if old else 0)
+                first = False
+                mine = {name: size for name, size in mine.items() if name not in shared}
+                self.grown = sum(max(size - self.before[name], 0) for name, size in mine.items())
                 self.total, self.looked = sum(mine.values()), looked
             except Exception as e:  # the guard fails, not the run
-                if not self.said:
-                    say(f"the volumes of this run are not measured: {e}")
-                    self.said = True
+                self.not_measured(e)
             # At most a quarter of the time goes into these looks.
             self.now.wait(max(self.poll, 3 * (time.monotonic() - began)))
             self.now.clear()
@@ -353,11 +424,15 @@ class Guard:
         self.seen = deque([(time.monotonic(), 0)])
         self.next = time.monotonic() + self.poll
 
-    def watch_volumes(self, run):
-        """Called when the command has started: a thread before that could disturb the fork. What the
-        command writes there before the first look (some seconds) does not count."""
+    def read_volumes(self, run):
+        """Called before the command starts, so that all that it writes counts."""
         if self.max_volume or self.min_free:
             self.volumes = Volumes(os.environ.get("BUILDBOX_NAME", ""), run, self.poll)
+
+    def watch_volumes(self):
+        """Called when the command has started: a thread before that could disturb the fork."""
+        if self.volumes:
+            self.volumes.start()
 
     def measure(self):
         """Bytes of the cargo targets of this name, and of the rest of what is its own."""
@@ -523,6 +598,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         shared.forget()
 
     guard = Guard(shared)  # before the wait: it reads the whole target, and the start must follow the wait
+    guard.read_volumes(run)
     if not wait_for_memory(shared, stopped):
         return end(128 + stopped[0] if stopped else GUARD_STATUS)
     if guard.min_free and guard.free() < guard.min_free:
@@ -545,7 +621,7 @@ def main(run, pidfile, runfile, runs, sweep, *command):
         preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, signals),
     )
     signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
-    guard.watch_volumes(run)
+    guard.watch_volumes()
     code = None
     if stopped:  # it came while the command started, which may not have got it
         stop_all(setting("BUILDBOX_LIMIT_KILL_GRACE", 5))

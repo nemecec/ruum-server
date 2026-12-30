@@ -822,21 +822,41 @@ BOXENV=()
 is "$(compilers env CARGO_BUILD_JOBS=2)" 2 "... or what the command sets"
 
 echo "== run.sh: the Docker volumes (backlog O-105)"
-# The two answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
-# its size, the label of each container that uses it, and its own label.
+# The answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
+# its size, the label of each container that uses it, and its own label. While $FAKE/hold is there,
+# Docker does not say the sizes; with $FAKE/huge its answer is too long; with $FAKE/noexec no
+# database measures its own volume.
 mkdir -p "$FAKE/volumes"
 cat >"$TMP/dockerd.py" <<'PY'
-import http.server, json, os, socketserver, sys, urllib.parse
+import http.server, json, os, socketserver, sys, time, urllib.parse
 folder = os.environ["FAKE"] + "/volumes"
 
+def read_volumes():
+    return {n: open(f"{folder}/{n}").read().split() for n in os.listdir(folder) if not n.endswith(".new")}
+
 class Docker(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _, kind, name, _ = self.path.split("/")
+        if os.path.exists(folder + "/../noexec"):
+            return self.send_error(500)
+        if kind == "containers":  # of volume <name>, which it has at /data/<name>
+            return self.answer(201, json.dumps({"Id": name}).encode() if asked["Cmd"][-1] == "/data/" + name else b"{}")
+        self.answer(200, read_volumes()[name][0].encode() + b"\r\n")
+
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
-        volumes = {n: open(f"{folder}/{n}").read().split() for n in os.listdir(folder) if not n.endswith(".new")}
+        while url.path == "/system/df" and os.path.exists(folder + "/../hold"):
+            open(folder + "/../held", "a").close()
+            time.sleep(0.05)
+        volumes = read_volumes()
         if url.path == "/containers/json":
-            answer = [{"Labels": dict([c.split("=")]) if c != "-" else None, "Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n}]}
+            answer = [{"Id": n, "Labels": dict([c.split("=")]) if c != "-" else None,
+                       "Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n, "Destination": "/data/" + n}]}
                       for n, v in volumes.items() for c in v[1].split(",")]
+        elif url.path == "/volumes":
+            answer = {"Volumes": [{"Name": n} for n in volumes]}
         elif url.path == "/system/df" and query == {"type": "volume"}:
             answer = {"Volumes": [
                 {"Name": n, "Labels": {v[2].partition("=")[0]: v[2].partition("=")[2]} if v[2] != "-" else None,
@@ -845,7 +865,10 @@ class Docker(http.server.BaseHTTPRequestHandler):
         else:
             return self.send_error(404)
         body = json.dumps(answer).encode()
-        self.send_response(200)
+        self.answer(200, body + b" " * (5 << 20 if os.path.exists(folder + "/../huge") else 0))
+
+    def answer(self, status, body):
+        self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -858,6 +881,9 @@ class Docker(http.server.BaseHTTPRequestHandler):
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+
+    def handle_error(self, *args):  # a leader that ends, or that does not read to the end
+        pass
 
 Server(sys.argv[1], Docker).serve_forever()
 PY
@@ -875,6 +901,7 @@ volume second $((5 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
 volume shared $((5 * mb)) "ruum.buildbox.name=${K}v1" - # a volume with a name, which others use too
 volume nobody $((5 * mb)) - "$anon"                     # of no known key
 volume borrowed $((5 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon" # of two keys
+volume lent $((5 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
 BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
 for n in 1 2; do
   (rc=0; box "${K}v$n" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/vol.err$n" || rc=$?; echo "$rc" >"$TMP/vol.rc$n") &
@@ -888,6 +915,7 @@ volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}o
 volume second $((6 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
 looks 8
 volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon" # the other key is gone: what it wrote does not count
+volume lent $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon" # ... also when it wrote and left between two looks
 looks 8; sleep 1
 [[ ! -e "$TMP/vol.rc1" && ! -e "$TMP/vol.rc2" ]] && ok "volumes of others, and growth under the limit, stop nobody" || bad "a run was stopped for a volume that is not its own"
 volume second $((9 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
@@ -903,6 +931,37 @@ volume alone $((9 * mb)) "$made" "$made"
 until_file "$TMP/vol.rc1"
 is "$(cat "$TMP/vol.rc1")" 125 "... also for a volume that the run made"
 touch "$BOXHOME/volumes-end"; wait "${volruns[@]}"
+# What the command writes before Docker's first answer. A large database from before does not count.
+rm -f "$FAKE/volumes"/* "$BOXHOME/volumes-end"
+early() { # <case> <volume that grows early>
+  volume first $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+  rm -f "$FAKE/held" "$BOXHOME/w/${K}v1/started"; touch "$FAKE/hold"
+  (rc=0; box "${K}v1" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/early.err" || rc=$?; echo "$rc" >"$TMP/early.new"; mv "$TMP/early.new" "$TMP/early.$1") &
+  early=$!
+  until_file "$BOXHOME/w/${K}v1/started" && until_file "$FAKE/held" || bad "control: Docker is not asked"
+  made="ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+}
+early database
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/hold"; until_file "$TMP/early.database"
+is "$(cat "$TMP/early.database" 2>/dev/null)" 125 "what a run writes into its database before Docker's first answer counts"
+has "$(cat "$TMP/early.err")" "grew by 9 MiB to 59 MiB" "... and what was there before does not"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+early made
+volume own $((9 * mb)) "$made" "$made"
+rm "$FAKE/hold"; until_file "$TMP/early.made"
+is "$(cat "$TMP/early.made" 2>/dev/null)" 125 "... also into a volume that it made"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm -f "$BOXHOME/volumes-end" "$FAKE/volumes/own"
+touch "$FAKE/noexec"
+early unknown
+rm "$FAKE/hold"; looks 4; sleep 1
+[[ ! -e "$TMP/early.unknown" ]] && ok "a database that could not be measured before the command has the size of the first look" || bad "a run was stopped for what was in its database before"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end" "$FAKE/noexec"
+touch "$FAKE/huge"
+rc=0; box "${K}v1" "$TMP/tree" -- sleep 1 >/dev/null 2>"$TMP/e" || rc=$?
+is "$rc" 0 "an answer of Docker that is too long does not stop the run"
+has "$(cat "$TMP/e")" "Docker answers with more than 4 MiB" "... and run.sh says so"
+rm "$FAKE/huge"
 # Without an answer of Docker the run goes on, and the other guards work.
 kill "$dockerd"; rm -f "$BUILDBOX_DOCKER_SOCK"
 BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2)

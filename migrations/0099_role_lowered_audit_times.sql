@@ -14,9 +14,9 @@
 --
 -- A server that writes `role_lowered_at` holds the limit lock for a change and for an invitation, so
 -- its times are exact. Its entries have `waiting_invitations_ended`, always, and this skips them. A
--- server of the release before does not write that field, also not during a rolling update. When a
--- member has a change of each in one day, nobody can tell which was last: a request that began first
--- can wait for the lock and end last. Then the day of the older server's change holds.
+-- server from before migration 0095 does not write that field, also not during a rolling update. When
+-- a member has a change of each in one day, nobody can tell which was last: a request that began
+-- first can wait for the lock and end last. Then the day of the older server's change holds.
 --
 -- Only an invitation that still works matters, and only the changes since the first of them. So a
 -- tenant without one reads no audit, and the others read their own, by the indexes on actor and time

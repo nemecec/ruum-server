@@ -118,7 +118,7 @@ scripts/buildbox/run.sh <name> --stop
   | `BUILDBOX_MAX_OUTPUT_MB` | 256 | The output of one run (a full check writes under 1 MB). |
   | `BUILDBOX_MAX_TARGET_MB` | 102400 | The growth of its cargo targets (targets of 33 to 56 GB were measured). |
   | `BUILDBOX_MAX_DISK_MB` | 20480 | The growth of the rest of its worktree and of its `TMPDIR` (up to 1.5 GB was measured). |
-  | `BUILDBOX_MAX_VOLUME_MB` | 20480 | The growth of its own Docker volumes: those of its databases, those that the run makes, and the unnamed ones that only its containers use. One that others use too never counts. Measured by Docker every half a minute or so. |
+  | `BUILDBOX_MAX_VOLUME_MB` | 20480 | The growth of its own Docker volumes: those of its databases, those that the run makes, and the unnamed ones that only its containers use. One that others were seen to use never counts. Measured before the command, and then by Docker every half a minute or so. |
   | `BUILDBOX_MIN_FREE_DISK_MB` | 10240 | With less free disk nothing starts, and only the run that grows most in that minute is stopped. |
 
   A light command (`df`, `cargo fmt`) need not wait for memory: `BUILDBOX_MIN_FREE_MB=0 run.sh ...`.
