@@ -609,13 +609,16 @@ impl PgEventStore {
             if let Some(target) = target {
                 self.erase_whole_person(target, user).await?;
             }
-            // A job that was written again meanwhile has another generation: it starts anew.
+            // A job that was written again meanwhile has another generation: it starts anew. One that
+            // another server moved on stays where that server left it.
             let sql = if all && target.is_some() {
-                "update app_event_erasure_jobs set after_tenant = $5 where tenant_id = $1 \
-                 and user_id = $2 and all_tenants = $3 and generation = $4"
+                "update app_event_erasure_jobs set after_tenant = $6 where tenant_id = $1 \
+                 and user_id = $2 and all_tenants = $3 and generation = $4 \
+                 and after_tenant is not distinct from $5"
             } else {
                 "delete from app_event_erasure_jobs where tenant_id = $1 and user_id = $2 \
-                 and all_tenants = $3 and generation = $4 and ($5::uuid is null or true)"
+                 and all_tenants = $3 and generation = $4 \
+                 and after_tenant is not distinct from $5 and ($6::uuid is null or true)"
             };
             let mut tx = self.tenant(home).await?;
             let moved = sqlx::query(sql)
@@ -623,6 +626,7 @@ impl PgEventStore {
                 .bind(user)
                 .bind(all)
                 .bind(generation)
+                .bind(after)
                 .bind(target)
                 .execute(&mut *tx)
                 .await?
@@ -1403,10 +1407,12 @@ impl EventStore for PgEventStore {
         }
         pending |= budget == 0;
         let mut tx = self.system().await?;
+        // The age counts for the row that goes too: an erasure may renew it while this waits for it.
         sqlx::query(
             "delete from app_event_erased_people where (tenant_id, user_id) in ( \
                  select tenant_id, user_id from app_event_erased_people \
-                 where erased_at <= clock_timestamp() - make_interval(secs => $1) limit $2)",
+                 where erased_at <= clock_timestamp() - make_interval(secs => $1) limit $2) \
+             and erased_at <= clock_timestamp() - make_interval(secs => $1)",
         )
         .bind(secs(ERASED_KEPT))
         .bind(i64::from(BATCH))

@@ -1231,6 +1231,14 @@ async fn postgres_all_at_once_never_deadlocks(pool: sqlx::PgPool) {
     for app in &apps {
         h.a.set_subscriptions(t, *app, &all).await.unwrap();
     }
+    // The usage row is there from the start, so `age` always waits for it first.
+    let mut tx = system(&pool).await;
+    sqlx::query("insert into app_event_usage (tenant_id) values ($1)")
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let l = EventLimits {
         tenant_bytes: 400_000,
         ..limits()
@@ -1589,6 +1597,88 @@ async fn postgres_a_pass_tells_of_a_newer_erasure(pool: sqlx::PgPool) {
     tx.commit().await.unwrap();
     assert!(h.a.erase_pending(300).await.unwrap(), "one is left");
     assert!(!h.a.erase_pending(300).await.unwrap(), "nothing is left");
+}
+
+/// Another server moved the job of a deleted account on while this one erased: the job stays where the
+/// other one left it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_slower_server_never_moves_an_erasure_back(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let mut tenants = Vec::new();
+    for _ in 0..3 {
+        tenants.push(h.tenant().await.0);
+    }
+    tenants.sort();
+    let (home, last, person) = (tenants[0], tenants[2], UserId::new());
+    // The erasure in the first tenant stands for the other server, which is at the last tenant by then.
+    let sql = format!(
+        "create function other_server() returns trigger language plpgsql as $$ begin \
+             update app_event_erasure_jobs set after_tenant = '{last}' \
+                 where tenant_id = new.tenant_id; return null; end; $$; \
+         create trigger other_server after insert on app_event_erased_people for each row \
+             when (new.tenant_id = '{home}') execute function other_server();"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = system(&pool).await;
+    sqlx::query(
+        "insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants) values ($1, $2, true)",
+    )
+    .bind(home)
+    .bind(person)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let jobs = async || {
+        let mut tx = system(&pool).await;
+        sqlx::query_scalar::<_, Option<TenantId>>("select after_tenant from app_event_erasure_jobs")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+    };
+    assert!(h.a.erase_pending(300).await.unwrap(), "not finished");
+    assert_eq!(jobs().await, [Some(last)]);
+    assert!(!h.a.erase_pending(300).await.unwrap());
+    assert_eq!(jobs().await, []);
+}
+
+/// A note of an erased person that is renewed while the clean-up waits for it stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_renewed_erasure_is_kept(pool: sqlx::PgPool) {
+    let h = Arc::new(postgres(&pool));
+    let (t, _) = h.tenant().await;
+    let person = UserId::new();
+    h.a.erase_person(t, person, 1).await.unwrap();
+    h.age(ERASED_KEPT + Duration::from_secs(1)).await;
+    let mut renewed = system(&pool).await;
+    sqlx::query("update app_event_erased_people set erased_at = clock_timestamp()")
+        .execute(&mut *renewed)
+        .await
+        .unwrap();
+    let store = h.a.clone();
+    let pass = tokio::spawn(async move { store.erase_pending(10).await });
+    let mut waits = false;
+    while !waits && !pass.is_finished() {
+        waits = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and query like 'delete from app_event_erased_people%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    }
+    assert!(waits, "the clean-up waits for the row");
+    renewed.commit().await.unwrap();
+    pass.await.unwrap().unwrap();
+    let mut tx = system(&pool).await;
+    let kept: i64 = sqlx::query_scalar("select count(*) from app_event_erased_people")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
 }
 
 /// A row that comes between the last step of the purge and the end of the app makes the end fail, so
