@@ -108,7 +108,9 @@ S1. **A share to a person of the space goes to their account.** The share dialog
    typed address goes as an address, and the server resolves it (decision 0003-2): the person of
    the space who holds it now gets the share, and otherwise it waits for that address. The dialog
    offers the people whose name has the typed text, and names the person after the share, from
-   the answer.
+   the answer. A person's name comes from the person, so the dialog marks a guest as "(guest)",
+   and does not offer a person whose name reads like another name in the space, has characters that
+   do not show, or is an address: for them the sharer types the address.
 
 S2. **The dialog shows access that comes from the space role, and says when a share can't limit
    it.** In a team space, owners, admins and members manage everything through the team root
