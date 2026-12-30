@@ -1417,9 +1417,14 @@ mod static_recheck_tests {
         }
     }
 
+    /// A small file whose object store takes long to begin.
+    const LATE: &str = "https://objects.test/late.txt";
+
     struct SlowStaticFiles {
         big_size: u64,
         small_size: u64,
+        /// The store was asked for [`LATE`].
+        late_open: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
@@ -1428,6 +1433,7 @@ mod static_recheck_tests {
             let (size, url) = match q.path.as_str() {
                 "big.bin" => (self.big_size, "https://objects.test/big.bin"),
                 "small.txt" => (self.small_size, "https://objects.test/small.txt"),
+                "late.txt" => (self.small_size, LATE),
                 _ => return Ok(LinkAnswer::NotFound),
             };
             Ok(LinkAnswer::File(StaticFileLink {
@@ -1439,6 +1445,11 @@ mod static_recheck_tests {
         }
 
         async fn open(&self, link: &StaticFileLink) -> CoreResult<FileStream> {
+            if link.url == LATE {
+                // Longer than the 30 ms after which the test of it wants a recheck.
+                self.late_open.notify_one();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
             if link.size == self.small_size {
                 let data = Bytes::from(vec![b'x'; self.small_size as usize]);
                 return Ok(
@@ -1464,7 +1475,9 @@ mod static_recheck_tests {
         }
     }
 
-    fn setup() -> (Arc<Gateway>, Arc<StaticCore>) {
+    /// `after`: when an open answer is checked again.
+    fn setup(after: Duration) -> (Arc<Gateway>, Arc<StaticCore>, Arc<tokio::sync::Notify>) {
+        let late_open = Arc::new(tokio::sync::Notify::new());
         let hosts = Arc::new(host::MemoryHostLookup::default());
         let h = host::parse(&format!("files.acme.{D}"), D).expect("host");
         hosts.set(
@@ -1482,6 +1495,7 @@ mod static_recheck_tests {
         let files = Arc::new(SlowStaticFiles {
             big_size: static_files::RECHECK_MIN_BYTES + 64 * 1024,
             small_size: 128,
+            late_open: late_open.clone(),
         });
         let mut gw = Gateway::new(
             Config {
@@ -1495,14 +1509,14 @@ mod static_recheck_tests {
             files,
         );
         gw.proxy.ws_recheck = Duration::from_millis(20);
-        gw.proxy.answer_recheck_after = Duration::from_millis(30);
+        gw.proxy.answer_recheck_after = after;
         gw.proxy.recheck_hold = Duration::from_millis(120);
-        (Arc::new(gw), core)
+        (Arc::new(gw), core, late_open)
     }
 
     #[tokio::test]
     async fn a_large_file_ends_with_the_right() {
-        let (gw, core) = setup();
+        let (gw, core, _) = setup(Duration::from_millis(30));
         let cut = Arc::new(connections::Cut::default());
         let mut req = Request::builder()
             .method(Method::GET)
@@ -1538,7 +1552,9 @@ mod static_recheck_tests {
     /// The body of `path` for a visitor who keeps the right, read after a pause in which a recheck
     /// would ask, and how often the core was asked for the session.
     async fn read(path: &str) -> (usize, usize) {
-        let (gw, core) = setup();
+        // Long enough that a busy machine does not make the small file late.
+        let after = Duration::from_millis(500);
+        let (gw, core, _) = setup(after);
         let req = Request::builder()
             .uri(path)
             .header(header::HOST, format!("files.acme.{D}"))
@@ -1548,7 +1564,7 @@ mod static_recheck_tests {
         let resp = handle(State(gw.clone()), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         gw.drop_all();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(after * 3 / 2).await;
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("the whole file");
@@ -1561,5 +1577,38 @@ mod static_recheck_tests {
         let (bytes, asked) = read("/big.bin").await;
         assert_eq!(bytes as u64, static_files::RECHECK_MIN_BYTES + 64 * 1024);
         assert!(asked > 1);
+    }
+
+    /// Nothing of a file goes out before the first recheck when the store was slow to begin, also
+    /// of a small one.
+    #[tokio::test]
+    async fn a_file_that_begins_late_waits_for_one_recheck() {
+        for keeps in [true, false] {
+            let (gw, core, late_open) = setup(Duration::from_millis(30));
+            let req = Request::builder()
+                .uri("/late.txt")
+                .header(header::HOST, format!("files.acme.{D}"))
+                .header(header::COOKIE, "__Host-ruum_app=s")
+                .body(Body::empty())
+                .expect("request");
+            let (resp, ()) = tokio::join!(handle(State(gw.clone()), req), async {
+                late_open.notified().await;
+                assert_eq!(core.session_checks.load(Ordering::SeqCst), 1);
+                core.allowed.store(keeps, Ordering::SeqCst);
+                gw.drop_all();
+            });
+            assert_eq!(core.session_checks.load(Ordering::SeqCst), 2);
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("a whole answer");
+            let file = [b'x'; 128];
+            if keeps {
+                assert_eq!((status, &body[..]), (StatusCode::OK, &file[..]));
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_ne!(&body[..], &file[..]);
+            }
+        }
     }
 }

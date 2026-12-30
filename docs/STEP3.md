@@ -1098,8 +1098,8 @@ Kubernetes come on top; they are not measured.
 **Open connections and a removed right (card LR-3; the numbers are provisional).** The gateway asks again
 about every second whether an open WebSocket, or an answer of an app's own code that is open for more than
 about 4 s, is still allowed (`crates/ruum-gateway/src/recheck.rs`). This holds for a
-file of a static app too, when it is larger than the send buffer of a connection (64 KiB); a smaller one is
-sent at once and asks nothing.
+file of a static app too, when it is larger than the send buffer of a connection (64 KiB), or when it begins
+more than 3 to 4 s after its check (then it waits for one question). Any other file is sent at once and asks nothing.
 
 - **A removed right ends such a connection within 5 s**: a role, a sign-in, a public approval, a partner key or a binding.
   An answer breaks off, so a download never looks complete (an HTTP/1.0 client cannot tell). A visitor
