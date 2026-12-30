@@ -437,6 +437,27 @@ export const handlers: HttpHandler[] = [
     return { ...db.preferences }
   }),
   route('get', '/v1/me/identities', () => ({ items: db.identities })),
+  route('post', '/v1/me/identities/link', ({ body }) => {
+    if (!db.freshSignIn) {
+      throw new Fail(403, 'permission_denied', 'Sign in again before changing your ways to sign in.', 'fresh_sign_in_required')
+    }
+    const q = new URLSearchParams()
+    if (body.idp) q.set('idp_hint', body.idp)
+    if (body.ui_locales) q.set('ui_locales', body.ui_locales)
+    q.set('return_to', body.return_to ?? '/account')
+    return { authorize_url: `https://auth.ruum.localhost/oauth/v2/authorize?${q}` }
+  }),
+  route('delete', '/v1/me/identities/{identity_id}', ({ params }) => {
+    if (!db.freshSignIn) {
+      throw new Fail(403, 'permission_denied', 'Sign in again before changing your ways to sign in.', 'fresh_sign_in_required')
+    }
+    const found = db.identities.find((i) => i.id === params.identity_id)
+    if (!found) throw notFound('Identity')
+    if (db.identities.length <= 1) {
+      throw new Fail(409, 'conflict', 'Cannot remove your last way to sign in.', 'last_identity')
+    }
+    db.identities = db.identities.filter((i) => i.id !== params.identity_id)
+  }),
   route('get', '/v1/me/sessions', () => ({ items: db.sessions })),
   route('delete', '/v1/me/sessions/{session_id}', ({ params }) => {
     const before = db.sessions.length

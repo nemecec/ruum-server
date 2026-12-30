@@ -28,6 +28,13 @@ pub mod actions {
     pub const AUTH_LOGIN_FAILED: &str = "auth.login_failed";
     /// A user signed out, or ended one of their sessions.
     pub const AUTH_LOGOUT: &str = "auth.logout";
+    /// Another sign-in identity was linked to a user's account (by verified email or by an
+    /// explicit link action from the signed-in user, card A-34).
+    pub const AUTH_IDENTITY_LINKED: &str = "auth.identity_linked";
+    /// A linked sign-in identity was removed from a user's account (card A-34).
+    pub const AUTH_IDENTITY_REMOVED: &str = "auth.identity_removed";
+    /// A known sign-in identity reported another email address at its provider.
+    pub const AUTH_IDENTITY_EMAIL_CHANGED: &str = "auth.identity_email_changed";
     /// A WebDAV app password signed in.
     pub const AUTH_APP_PASSWORD_USED: &str = "auth.app_password_used";
     /// An agent API key was exchanged for an access token.

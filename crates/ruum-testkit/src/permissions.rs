@@ -368,6 +368,31 @@ fn operation_rule(op: &str) -> Option<Rule> {
             "users only (agents and share links: 403 user_required)",
             Agents::Forbidden,
         ),
+        "startIdentityLink" => user_rule(
+            "users with a fresh web session only (member has the web session; bearer tokens get \
+             403 web_session_required; agents and share links get 403 user_required)",
+            Agents::Forbidden,
+            |who| {
+                if who == Who::Member {
+                    Access::Allow
+                } else {
+                    Access::Forbidden
+                }
+            },
+        ),
+        "removeMyIdentity" => user_rule(
+            "users with a fresh web session only, and only the owner of the identity (member has \
+             the web session and the identity; bearer tokens get 403 web_session_required; agents \
+             and share links get 403 user_required)",
+            Agents::Forbidden,
+            |who| {
+                if who == Who::Member {
+                    Access::Allow
+                } else {
+                    Access::Forbidden
+                }
+            },
+        ),
         "listAppPasswords" | "createAppPassword" => user_rule(
             "users only; the caller's own app passwords in the tenant (members and guests)",
             Agents::Forbidden,

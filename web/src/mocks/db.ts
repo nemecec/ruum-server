@@ -550,6 +550,8 @@ function seed() {
     audit,
     limits,
     identities,
+    /** Whether the mock web session is within the 10-minute fresh sign-in window (card A-34). */
+    freshSignIn: true,
     /** The signed-in user's preferences (`getMe`, `updateMyPreferences`). */
     preferences: { locale: null } as Schemas['UserPreferences'],
     sessions,

@@ -57,6 +57,11 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
         "logout" => RequestSpec::post("/v1/auth/logout"),
         "getMe" => RequestSpec::get("/v1/me"),
         "listMyIdentities" => RequestSpec::get("/v1/me/identities"),
+        "startIdentityLink" => RequestSpec::post("/v1/me/identities/link")
+            .json(json!({ "idp": "google", "return_to": "/account" })),
+        "removeMyIdentity" => {
+            RequestSpec::new(Method::DELETE, format!("/v1/me/identities/{}", t.identity))
+        }
         "listMySessions" => RequestSpec::get("/v1/me/sessions"),
         "updateMyPreferences" => RequestSpec::new(Method::PATCH, "/v1/me/preferences")
             .json(json!({ "locale": "et" })),

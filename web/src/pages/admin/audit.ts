@@ -11,6 +11,7 @@ const actions: Record<string, MessageKey> = {
   'auth.login_failed': 'audit.action.auth_login_failed',
   'auth.logout': 'audit.action.auth_logout',
   'auth.identity_linked': 'audit.action.auth_identity_linked',
+  'auth.identity_removed': 'audit.action.auth_identity_removed',
   'auth.identity_email_changed': 'audit.action.auth_identity_email_changed',
   'auth.app_password_created': 'audit.action.auth_app_password_created',
   'auth.app_password_revoked': 'audit.action.auth_app_password_revoked',

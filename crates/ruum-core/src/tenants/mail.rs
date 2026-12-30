@@ -648,46 +648,99 @@ pub fn reveal_request_mail(m: &RevealRequestMail<'_>) -> Mail {
     }
 }
 
-/// What the notice of a new sign-in identity says (card MAIL-1, AUTH-1).
+/// What the notice of a new sign-in identity says (card MAIL-1, AUTH-1, A-34).
 #[derive(Clone, Copy)]
 pub struct IdentityLinkedMail<'a> {
     pub to: &'a str,
-    /// The address that both the account and the new identity have.
+    /// The address that both the account and the new identity have (used when `explicit` is
+    /// false).
     pub account_email: &'a str,
     pub linked_at: OffsetDateTime,
     /// The account page of the web UI.
     pub account_url: &'a str,
+    /// True when the signed-in person added the identity from their account page (card A-34);
+    /// false when it was linked automatically by a matching verified email.
+    pub explicit: bool,
 }
 
-/// The notice to the owner of an account that another sign-in identity was linked to it by its
-/// verified address (design 4.2.1). It holds no token.
+/// The notice to the owner of an account that another sign-in identity was linked to it
+/// (design 4.2.1). It holds no token.
 pub fn identity_linked_mail(m: &IdentityLinkedMail<'_>) -> Mail {
     let email = header_text(m.account_email, 320);
     let day = date_words(m.linked_at);
-    let text = format!(
-        "A new way to sign in was added to your Ruum account on {day}. Someone signed in with the \
-         address {email}, and Ruum linked that sign-in to your account because the address is the \
-         same.\n\n\
-         If this was you, you have nothing to do.\n\n\
-         If this was not you, or if {email} now belongs to another person, open your account \
-         page, end the sessions you do not know, and tell the people who run this Ruum \
-         server:\n{}\n",
-        m.account_url
-    );
-    let html = format!(
-        "<p>A new way to sign in was added to your Ruum account on {day}. Someone signed in with \
-         the address {email}, and Ruum linked that sign-in to your account because the address is \
-         the same.</p>\n\
-         <p>If this was you, you have nothing to do.</p>\n\
-         <p>If this was not you, or if {email} now belongs to another person, open your <a \
-         href=\"{url}\">account page</a>, end the sessions you do not know, and tell the people who \
-         run this Ruum server.</p>\n",
-        email = html_escape(&email),
-        url = html_escape(m.account_url),
-    );
+    let (text, html) = if m.explicit {
+        let text = format!(
+            "A new way to sign in was added to your Ruum account on {day} from your account \
+             settings.\n\n\
+             If this was you, you have nothing to do.\n\n\
+             If this was not you, open your account page, remove the sign-in method you do not \
+             know, end any sessions you do not know, and tell the people who run this Ruum \
+             server:\n{}\n",
+            m.account_url
+        );
+        let html = format!(
+            "<p>A new way to sign in was added to your Ruum account on {day} from your account \
+             settings.</p>\n\
+             <p>If this was you, you have nothing to do.</p>\n\
+             <p>If this was not you, open your <a href=\"{url}\">account page</a>, remove the \
+             sign-in method you do not know, end any sessions you do not know, and tell the \
+             people who run this Ruum server.</p>\n",
+            url = html_escape(m.account_url),
+        );
+        (text, html)
+    } else {
+        let text = format!(
+            "A new way to sign in was added to your Ruum account on {day}. Someone signed in with \
+             the address {email}, and Ruum linked that sign-in to your account because the address \
+             is the same.\n\n\
+             If this was you, you have nothing to do.\n\n\
+             If this was not you, or if {email} now belongs to another person, open your account \
+             page, end the sessions you do not know, and tell the people who run this Ruum \
+             server:\n{}\n",
+            m.account_url
+        );
+        let html = format!(
+            "<p>A new way to sign in was added to your Ruum account on {day}. Someone signed in \
+             with the address {email}, and Ruum linked that sign-in to your account because the \
+             address is the same.</p>\n\
+             <p>If this was you, you have nothing to do.</p>\n\
+             <p>If this was not you, or if {email} now belongs to another person, open your <a \
+             href=\"{url}\">account page</a>, end the sessions you do not know, and tell the people \
+             who run this Ruum server.</p>\n",
+            email = html_escape(&email),
+            url = html_escape(m.account_url),
+        );
+        (text, html)
+    };
     Mail {
         to: m.to.to_string(),
         subject: "A new way to sign in was added to your Ruum account".into(),
+        body: text,
+        html: Some(html),
+        reply_to: None,
+    }
+}
+
+/// The notice to the owner of an account that a sign-in identity was removed from it (card A-34,
+/// design 4.2.1). It holds no token.
+pub fn identity_removed_mail(to: &str, at: OffsetDateTime, account_url: &str) -> Mail {
+    let day = date_words(at);
+    let text = format!(
+        "A way to sign in was removed from your Ruum account on {day}.\n\n\
+         If this was you, you have nothing to do.\n\n\
+         If this was not you, open your account page, end the sessions you do not know, and tell \
+         the people who run this Ruum server:\n{account_url}\n"
+    );
+    let html = format!(
+        "<p>A way to sign in was removed from your Ruum account on {day}.</p>\n\
+         <p>If this was you, you have nothing to do.</p>\n\
+         <p>If this was not you, open your <a href=\"{url}\">account page</a>, end the sessions \
+         you do not know, and tell the people who run this Ruum server.</p>\n",
+        url = html_escape(account_url),
+    );
+    Mail {
+        to: to.to_string(),
+        subject: "A way to sign in was removed from your Ruum account".into(),
         body: text,
         html: Some(html),
         reply_to: None,
@@ -904,12 +957,42 @@ mod tests {
             account_email: "a&b@b.test",
             linked_at: time::macros::datetime!(2026-12-22 10:00 UTC),
             account_url: "https://x/account",
+            explicit: false,
         });
         assert!(m.body.contains("22 December 2026"), "{}", m.body);
         assert!(m.body.contains("https://x/account"));
         let html = m.html.unwrap();
         assert!(html.contains("a&amp;b@b.test"), "{html}");
         assert!(html.contains("href=\"https://x/account\""));
+
+        let explicit = identity_linked_mail(&IdentityLinkedMail {
+            to: "a@b.test",
+            account_email: "a@b.test",
+            linked_at: time::macros::datetime!(2026-12-22 10:00 UTC),
+            account_url: "https://x/account",
+            explicit: true,
+        });
+        assert!(explicit.body.contains("account settings"), "{}", explicit.body);
+        assert!(explicit.body.contains("https://x/account"));
+
+        let removed = identity_removed_mail(
+            "a@b.test",
+            time::macros::datetime!(2026-12-22 10:00 UTC),
+            "https://x/account",
+        );
+        assert_eq!(
+            removed.subject,
+            "A way to sign in was removed from your Ruum account"
+        );
+        assert!(removed.body.contains("22 December 2026"), "{}", removed.body);
+        assert!(removed.body.contains("https://x/account"));
+        assert!(
+            removed
+                .html
+                .as_deref()
+                .unwrap()
+                .contains("href=\"https://x/account\"")
+        );
     }
 
     /// A relay on a free local port. `relay` gets each connection.
