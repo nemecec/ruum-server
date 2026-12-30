@@ -168,9 +168,11 @@ drop_pod() {
 
 # late_pods: after the last probe: a creation that failed and showed no pod can have made its pod
 # after a later try of the same name had answered and was removed. Nobody read the answers of such a
-# pod, so the run does not pass (unrun=1); probe_exit removes it.
+# pod, so the run does not pass (unrun=1); probe_exit removes it. The API server ends a request after
+# 60 s, so such a creation is looked for only after that time.
 late_pods() {
   local ns name
+  [[ ! -s "$UNSURE" ]] || sleep 60
   while read -r ns name <&5; do
     not_made "$ns" "$name" && continue
     echo "FAIL the probe pod $ns/$name: not checked: a creation that had failed made it after its probe (or it could not be read), and nobody read its answers"
@@ -199,7 +201,7 @@ probe_exit() {
 # nothing first, its creation then fails because the pod is there, and that pod's log is read. One
 # that comes even later is found by late_pods.
 run_probe_pod() {
-  local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc err
+  local ns="$1" name="$2" container="$3" where="$4" json why phase unread i rc err lost
   shift 4
   [[ "$where" != - ]] || where="any node"
   while :; do
@@ -207,7 +209,9 @@ run_probe_pod() {
       echo "could not remove a leftover probe pod $ns/$name: $(kread_err)"
       return 1
     fi
+    lost=0
     if ! make_pod "$ns" "$name" "$@"; then
+      lost=1
       err="$(kread_err)"
       if not_made "$ns" "$name"; then
         echo "the probe pod $ns/$name was not made: $err"
@@ -237,6 +241,12 @@ run_probe_pod() {
   rc=0
   [[ $unread == 0 ]] || { echo "could not read the probe pod $ns/$name: $(kread_err)"; rc=1; }
   kubectl -n "$ns" logs "$name" -c "$container" 2>&1 </dev/null || rc=1
+  if [[ $lost == 1 && ($unread != 0 || $rc != 0) ]]; then
+    # The creation failed, and nobody could read whether its pod is there or what it answered. As
+    # above: no drop_pod, the next try reads a pod that is there, and late_pods looks once more.
+    echo "$ns $name" >>"$UNSURE"
+    return 1
+  fi
   if [[ $unread == 0 && "$phase" != Succeeded ]]; then
     # Also the kubelet's other reasons (OutOfpods, Evicted, DeadlineExceeded).
     echo "the probe pod $ns/$name did not run to its end (phase ${phase:-unknown}$(jq -r '.status | select(.reason) | ", \(.reason): \(.message // "" | gsub("[\r\n\t]+"; " "))"' <<<"$json" 2>/dev/null))"
@@ -282,9 +292,15 @@ last_error() {
 
 # check <who> <output> <target> <want>: FAIL (fail=1) when any try answered other than <want> (a
 # wrong answer is never retried away); FAIL (unrun=1) when no try answered because the probe pod
-# had no room to the end; INFRA when no try answered for another reason; else PASS.
+# had no room to the end; INFRA when no try answered for another reason; else PASS. A target without
+# an address (its read failed, or a Service without one) is FAIL (unrun=1): nc fails on it, and that
+# looks closed.
 check() {
   local all wrong noroom
+  if [[ ! "$3" =~ ^[a-z0-9][a-z0-9.-]*:[0-9]+$ ]]; then
+    echo "FAIL $1 -> $3: not checked: its address could not be read"; unrun=1
+    return
+  fi
   all="$(answers "$2" "$3")"
   wrong="$(awk -v w="$4" '$2 != w { printf "%s\x27%s\x27 (try %s)", (n++ ? ", " : ""), $2, $1 }' <<<"$all")"
   if [[ -z "$all" ]]; then
@@ -416,7 +432,9 @@ check edge "$out" "$T_MAIL" closed
 check edge "$out" "$T_MAIL_UI" closed
 
 # 4. The app runtime (card I-6), when the release has it.
-if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
+if ! gw="$(kread kubectl -n ruum get pods -l app=ruum-gateway -o name)"; then
+  echo "FAIL the app runtime: not checked: cannot read the ruum-gateway pods: $(kread_err)"; unrun=1
+elif [[ -z "${gw//[[:space:]]/}" ]]; then
   echo "SKIP the app runtime: no ruum-gateway pod (a release without it)"
 else
   T_GW=ruum-gateway.ruum.svc.cluster.local:8494
@@ -470,7 +488,9 @@ else
   check gateway "$out" "$T_EG" closed
   # A sandbox: a pod of the runtime class gvisor in ruum-apps. It has no DNS, so the targets are
   # Service addresses. The egress proxy is the positive control: open there, closed elsewhere.
-  ip() { kubectl -n "$1" get service "$2" -o jsonpath='{.spec.clusterIP}'; }
+  # An address that cannot be read stays empty: `check` then says "not checked".
+  ip() { kread --nonempty kubectl -n "$1" get service "$2" -o jsonpath='{.spec.clusterIP}'; }
+  pod_ip() { kread --nonempty kubectl -n ruum get pods -l "app=$1" --field-selector=status.phase=Running -o jsonpath='{.items[0].status.podIP}'; }
   S_EG="$(ip ruum ruum-egress):3128" S_GW="$(ip ruum ruum-gateway):8494" S_SRV="$(ip ruum ruum-server):8491"
   S_INT="$(ip ruum ruum-server-internal):8493" S_PG="$(ip data pg-rw):5432" S_SPICE="$(ip authz spicedb):8443"
   S_DNS="$(ip kube-system kube-dns):53" S_META=169.254.169.254:80 S_NET=1.1.1.1:443
@@ -487,17 +507,21 @@ else
   elif [[ -z "$rsvc" ]]; then
     # The app runtime runs (this branch): its runtime API must too (Kimi review 1 of RT-DEPLOY).
     echo "FAIL the runtime API: no Service ruum/ruum-runtime-api while the app runtime runs (runtimeApi.enabled false or a broken deploy)"; fail=1
-  elif [[ -z "$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null)" ]]; then
+  elif ! rel="$(kread kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}')"; then
+    echo "FAIL the runtime API: not checked: cannot read the ConfigMap ruum/ruum-release: $(kread_err)"; unrun=1
+  elif [[ -z "${rel//[[:space:]]/}" ]]; then
     # Review of RT-DEPLOY, 1: a release whose ruum-gateway image holds no runtime API (from
     # before card RT-DEPLOY, after a rollback to it) runs only its Service.
     echo "FAIL the runtime API: the live release runs none (ruum-release records no runtime API image: a release from before card RT-DEPLOY, expected after a rollback to it, not a broken deploy)"; fail=1
-  elif [[ -z "$(kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name 2>/dev/null)" ]]; then
+  elif ! rt="$(kread kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name)"; then
+    echo "FAIL the runtime API: not checked: cannot read its pods: $(kread_err)"; unrun=1
+  elif [[ -z "${rt//[[:space:]]/}" ]]; then
     echo "FAIL the runtime API: its Service has no running pod"; fail=1
   else
     T_RT=ruum-runtime-api.ruum.svc.cluster.local:80
     S_RT="$(ip ruum ruum-runtime-api):80"
-    S_SRV_POD="$(kubectl -n ruum get pods -l app=ruum-server -o jsonpath='{.items[0].status.podIP}'):8493"
-    S_RT_POD="$(kubectl -n ruum get pods -l app=ruum-runtime-api -o jsonpath='{.items[0].status.podIP}'):8495"
+    S_SRV_POD="$(pod_ip ruum-server):8493"
+    S_RT_POD="$(pod_ip ruum-runtime-api):8495"
     out="$(probe sandbox_probe sandbox-probe-rt -- "$S_RT" "$S_RT_POD" "$S_INT" "$S_SRV_POD" "$S_GW")"
     check sandbox "$out" "$S_RT" open
     check sandbox "$out" "$S_RT_POD" open

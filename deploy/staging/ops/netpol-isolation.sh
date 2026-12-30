@@ -233,7 +233,10 @@ iso_waits() {
 
 isolation() {
   local snap out t n nodes=() ips=() node_t=() closed=() ctl builder dep peer="" peer_uid="" peer_outs=() api eg srv v rc
-  if [[ -z "$(kubectl -n ruum get pods -l app=ruum-gateway -o name 2>/dev/null)" ]]; then
+  if ! v="$(kread kubectl -n ruum get pods -l app=ruum-gateway -o name)"; then
+    echo "FAIL the isolation of sandboxes and builds: not checked: cannot read the ruum-gateway pods: $(kread_err)"; unrun=1
+    return
+  elif [[ -z "${v//[[:space:]]/}" ]]; then
     echo "SKIP the isolation of sandboxes and builds: no ruum-gateway pod (a release without the app runtime)"
     return
   fi

@@ -19,7 +19,7 @@ bad() { printf 'FAIL %s\n' "$*"; failed=1; }
 
 mkdir -p "$TMP/bin"
 # The clock moves only when somebody sleeps: the waiting for room ends by the clock.
-printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n# FAKE_RUN_LATE: its pod appears in the pause of 7 s between two tries.\nif [[ $1 == 7 && -e "$FAKE_STATE/late" ]]; then mv "$FAKE_STATE/late" "$FAKE_STATE/made-$(cat "$FAKE_STATE/late")"; fi\n' >"$TMP/bin/sleep"
+printf '#!/usr/bin/env bash\necho $(($(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0) + $1)) >"$FAKE_STATE/clock"\n# FAKE_RUN_LATE: its pod appears in the pause of 7 s between two tries, or in the 60 s before the last look.\nif [[ ($1 == 7 || $1 == 60) && -e "$FAKE_STATE/late" ]]; then mv "$FAKE_STATE/late" "$FAKE_STATE/made-$(cat "$FAKE_STATE/late")"; fi\n' >"$TMP/bin/sleep"
 printf '#!/usr/bin/env bash\necho $((1000 + $(cat "$FAKE_STATE/clock" 2>/dev/null || echo 0)))\n' >"$TMP/bin/date"
 cat >"$TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
@@ -78,11 +78,14 @@ case "$1 $2" in
         else echo '{"items":[{"metadata":{"name":"new-1"}}]}'; fi ;;
       *app=ruum-server*) echo -n ruum-server-0 ;;
       *app=ruum-edge*) echo -n ruum-edge-0 ;;
-      *app=ruum-gateway*) ;; # no app runtime in this release
+      *app=ruum-gateway*) # no app runtime in this release
+        if [[ -n "${FAKE_GATEWAY_UNREAD:-}" ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi ;;
       *) echo "fake kubectl: unexpected $*" >&2; exit 9 ;;
     esac ;;
   "get service") ;; # no registry Service (--ignore-not-found prints nothing)
   "get pod")
+    # FAKE_POD_UNREAD: no read of this pod works until its second creation.
+    if [[ "$3" == "${FAKE_POD_UNREAD:-}" && "$(cat "$S/runs-$3" 2>/dev/null)" == 1 ]]; then echo "Unable to connect to the server: EOF" >&2; exit 1; fi
     # pod_gone's read-back of a fixed-name probe pod (card OPS-8): FAKE_LEFTOVER stays.
     if [[ "$*" == *"--ignore-not-found -o name"* ]]; then
       # FAKE_STAYS cannot be removed once it was made.
@@ -274,6 +277,13 @@ probe runlater FAKE_RUN_LATER=probe
 code 3 "a pod that appears only after the next try has answered does not let the run pass"
 has "FAIL the probe pod netpol-probe/probe: not checked: a creation that had failed made it after its probe" "and is named"
 [[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: the paths themselves pass" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
+probe runlast FAKE_RUN_LATE=probe
+code 3 "a pod that appears only after the last probe does not let the run pass"
+has "FAIL the probe pod netpol-probe/probe: not checked: a creation that had failed made it after its probe" "and is named too"
+probe rununread FAKE_RUN_LATE=probe FAKE_POD_UNREAD=probe KUBE_READ_TRIES=2
+code 3 "nor does one whose creation and first reads both failed (Kimi, integration 52)"
+has "FAIL the probe pod netpol-probe/probe: not checked: a creation that had failed made it after its probe" "and it is named"
+[[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: the paths of its next try pass" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
 probe runrefused FAKE_RUN_REFUSED=probe
 code 0 "a pod that was really not made is made again"
 has "RETRY pod_probe probe -: 9 of 9 paths without an answer (try 1 of 3): the probe pod netpol-probe/probe was not made: Unable to connect to the server: EOF" "and the retry names the error"
@@ -299,6 +309,22 @@ has "FAIL the pods of the release before: not checked: still ending after 180 s:
 probe pods_unread FAKE_PODS_UNREAD=edge KUBE_READ_TRIES=2
 code 3 "pods that cannot be read: a check could not run, never a pass"
 has "not checked: cannot read the pods of edge: Unable to connect to the server: EOF" "and the line names the error"
+
+echo "== netpol-probe.sh: a read that fails is never a SKIP or a closed path (integration 52)"
+probe gateway_unread FAKE_GATEWAY_UNREAD=1 KUBE_READ_TRIES=2
+code 3 "the gateway pods cannot be read: a check could not run, never a pass"
+has "FAIL the app runtime: not checked: cannot read the ruum-gateway pods: Unable to connect to the server: EOF" "the app runtime is not skipped"
+has "FAIL the isolation of sandboxes and builds: not checked: cannot read the ruum-gateway pods: Unable to connect to the server: EOF" "nor is the isolation"
+hasnt "SKIP the app runtime" "and no SKIP line says that the release has none"
+# The function check alone: a target whose address is empty, or that is no address.
+OUT="$(awk '/^TRY_MARK=/,/^NO_ROOM_MARK=/; /^(answers|check|no_room_reason|last_error)\(\) \{/,/^\}/' "$PROBE" >"$TMP/check.sh"
+  bash -c '. "$1"; fail=0 unrun=0 infra=0
+    for t in :8493 None:8493; do check sandbox "$t closed" "$t" closed; done
+    check sandbox "10.0.0.7:8493 closed" 10.0.0.7:8493 closed; echo "fail=$fail unrun=$unrun"' _ "$TMP/check.sh" 2>&1)"
+has "FAIL sandbox -> :8493: not checked: its address could not be read" "a target without an address is not a closed path"
+has "FAIL sandbox -> None:8493: not checked: its address could not be read" "nor is a Service without an address"
+has "PASS sandbox -> 10.0.0.7:8493 closed" "an address that was read is checked"
+has "fail=0 unrun=1" "and the run says that a check could not run"
 
 echo "== netpol-probe.sh: settings"
 probe octal FAKE_NO_ROOM_POD=probe NETPOL_PROBE_ROOM_WAIT=0090 NETPOL_PROBE_ROOM_PAUSE=0080
