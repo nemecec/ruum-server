@@ -1352,6 +1352,24 @@ async fn postgres_deleted_user_does_not_link(pool: sqlx::PgPool) {
     assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
 }
 
+/// Waits until a statement of this test's database waits for a lock.
+async fn wait_for_a_lock_wait(pool: &sqlx::PgPool) {
+    for _ in 0..1000 {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nothing waits for the lock");
+}
+
 /// While a transaction holds the user row lock and moves the identity's address away, a
 /// concurrent sign-in with the old address waits for the lock and re-reads `holds_address!` on a
 /// fresh snapshot, so it creates its own account instead of linking.
@@ -1377,24 +1395,7 @@ async fn postgres_link_waits_for_concurrent_email_move(pool: sqlx::PgPool) {
     let newcomer = login(&old);
     let task = tokio::spawn(async move { id.upsert_from_login(&newcomer).await });
 
-    // Wait until the concurrent sign-in is blocked on the row lock (or finishes without locking).
-    for _ in 0..200 {
-        if task.is_finished() {
-            break;
-        }
-        let waiting: bool = sqlx::query_scalar(
-            "select exists (select 1 from pg_locks \
-             where database = (select oid from pg_database where datname = current_database()) \
-             and not granted)",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    wait_for_a_lock_wait(&pool).await;
 
     sqlx::query("update identities set email = $2 where user_id = $1")
         .bind(alice.id)
@@ -1409,6 +1410,37 @@ async fn postgres_link_waits_for_concurrent_email_move(pool: sqlx::PgPool) {
     assert!(!bob.email_verified);
     assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 1);
     assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+}
+
+/// A sign-in that brings another address for a known identity waits for a transaction that holds
+/// the user row, as a link does, and then writes the new address.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_address_change_waits_for_the_user_row(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let first = login(&format!("holder-{}@corp.test", Uuid::now_v7().simple()));
+    let alice = a.identity.upsert_from_login(&first).await.unwrap();
+    let mut moved = first.clone();
+    let new = format!("holder-moved-{}@other.test", Uuid::now_v7().simple());
+    moved.email = Some(new.clone());
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("select 1 from users where id = $1 for no key update")
+        .bind(alice.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let id = a.identity.clone();
+    let task = tokio::spawn(async move { id.upsert_from_login(&moved).await });
+    wait_for_a_lock_wait(&pool).await;
+    tx.commit().await.unwrap();
+
+    assert_eq!(task.await.unwrap().unwrap().id, alice.id);
+    let ids = a.identity.identities_of(alice.id).await.unwrap();
+    assert_eq!(ids[0].email, Some(new));
 }
 
 crate::conformance!(
