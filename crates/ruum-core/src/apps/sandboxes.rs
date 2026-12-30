@@ -243,6 +243,10 @@ pub type SpecMaker =
 pub type SecretChanges =
     Arc<dyn Fn(TenantId, crate::ids::NodeId) -> BoxFuture<'static, Option<i64>> + Send + Sync>;
 
+/// Whether a usage cap stops the deployments of an environment of a space now (card I-8,
+/// [`crate::usage::UsageService::stops`]).
+pub type CapCheck = Arc<dyn Fn(TenantId, RecordEnv) -> bool + Send + Sync>;
+
 /// Called when a start of a deployment failed with `image_not_found` (card APP-HEAL,
 /// [`crate::apps::AppService::image_lost_hook`]).
 pub type ImageLost =
@@ -564,6 +568,8 @@ struct Inner {
     lease: Duration,
     /// The workspace limit (card LIM-1); `None`: no limit (tests, a server without it).
     limit: Option<SandboxLimit>,
+    /// Asked before a start that no request made (card LR-4); `None`: no caps (tests).
+    cap: Option<CapCheck>,
     /// The rebuild of a lost image (card APP-HEAL); `None`: a lost image is `not_running`.
     image_lost: Option<ImageLost>,
     /// When an instance that ended by itself is replaced (card SANDBOX-2).
@@ -596,6 +602,7 @@ impl SandboxDirectory {
                 wait: WAKE_WAIT,
                 lease: SLOT_LEASE,
                 limit: None,
+                cap: None,
                 image_lost: None,
                 restarts: RestartPolicy::default(),
                 renewal: None,
@@ -640,6 +647,12 @@ impl SandboxDirectory {
     /// Applies the workspace limit on running sandboxes (card LIM-1; see the module docs).
     pub fn with_limit(self, limit: SandboxLimit) -> Self {
         self.rebuild(|i| i.limit = Some(limit))
+    }
+
+    /// Starts nothing after a release in a space that `cap` stops (card LR-4). Only for the starts
+    /// that the directory makes itself: who brings a request asks the cap before.
+    pub fn with_cap(self, cap: CapCheck) -> Self {
+        self.rebuild(|i| i.cap = Some(cap))
     }
 
     /// Asks `lost` to rebuild the image of a deployment whose start failed with
@@ -1519,7 +1532,7 @@ impl Inner {
     }
 
     /// Starts the instance of the new live deployment `row` in the background, as its first request
-    /// does. `None` when it is live no more, or nothing starts here.
+    /// does. `None` when it is live no more, a usage cap stops the space, or nothing starts here.
     async fn start_released(self: &Arc<Self>, row: &DeploymentRow) -> Option<SharedFlight> {
         if self.spec.is_none() || !is_sandbox(row.manifest.as_ref()) {
             return None;
@@ -1527,6 +1540,14 @@ impl Inner {
         match self.store.get_app(row.tenant_id, row.app_node_id).await {
             Ok(Some(a)) if a.live_deployment_id == Some(row.id) => {}
             _ => return None,
+        }
+        // The space can reach its cap after the check of the publish.
+        if self
+            .cap
+            .as_ref()
+            .is_some_and(|stops| stops(row.tenant_id, RecordEnv::Live))
+        {
+            return None;
         }
         let key: Key = (row.tenant_id, row.id, Environment::Live);
         let (held, epoch) = self.current(&key);
@@ -5944,6 +5965,7 @@ mod tests {
     on_both_stores!(
         a_release_hands_over_to_the_new_instance,
         an_old_instance_makes_room_for_the_new_one,
+        a_release_in_a_capped_space_starts_nothing,
         another_replica_stops_the_instance_of_a_process_that_is_gone,
         a_crashed_start_of_a_retired_version_ends,
         a_version_that_a_release_retired_does_not_start,
@@ -6154,6 +6176,44 @@ mod tests {
         let waiting = r.slot_instance(&v3).await.unwrap();
         *r.driver.no_room.lock().unwrap() = None;
         assert_eq!(r.serve(&d, &v3).await, waiting);
+    }
+
+    /// A space over its usage cap gets no new instance from a release, and the old one still ends:
+    /// when the cap was there at the release, and when it came while the old one made room.
+    async fn a_release_in_a_capped_space_starts_nothing(r: Replicas) {
+        for free in [0, 1] {
+            let live = r.stores[0]
+                .get_app(r.tenant, r.app)
+                .await
+                .unwrap()
+                .unwrap()
+                .live_deployment_id;
+            let v1 = r.release(live, ReleaseKind::Publish, None).await;
+            // The cap stops the space from the question number `free` on.
+            let asked = Arc::new(AtomicUsize::new(0));
+            let cap: CapCheck = {
+                let (asked, tenant) = (asked.clone(), r.tenant);
+                Arc::new(move |of, env| {
+                    assert_eq!((of, env), (tenant, RecordEnv::Live));
+                    asked.fetch_add(1, Ordering::SeqCst) >= free
+                })
+            };
+            let drain = Duration::from_secs(1);
+            let d = r
+                .replica(0, None)
+                .with_limit(SandboxLimit::new(1, Duration::from_secs(600)))
+                .with_release_drain(drain, drain)
+                .with_cap(cap);
+            let old = r.serve(&d, &v1).await;
+            let starts = r.starts();
+            let v2 = r.publish(&v1).await;
+            d.released(v1.id, v2.clone());
+            r.stopped_after(old).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(asked.load(Ordering::SeqCst), free + 1);
+            assert_eq!(r.starts(), starts, "free: {free}");
+            assert_eq!(r.slot_instance(&v2).await, None);
+        }
     }
 
     /// The process that started the instance is gone: another one stops it after the drain and

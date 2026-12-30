@@ -890,62 +890,95 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
 }
 
+/// Releases v1 and v2 of a new app and starts an instance that the slot of v2 names: one of v2
+/// (`own`) or one of v1.
+async fn slot_of_v2_names(w: &World, own: bool) -> (NodeId, DeploymentRow, InstanceId) {
+    let app = w.app("foreign-slot").await;
+    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v2 = w
+        .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+        .await;
+    let of = if own { &v2 } else { &v1 };
+    let digest = OciDigest::parse(of.image_digest.as_deref().unwrap()).unwrap();
+    let spec = WorkloadSpec {
+        identity: WorkloadIdentity {
+            tenant: w.team.id,
+            app,
+            deployment: of.id,
+            environment: RuntimeEnv::Live,
+        },
+        kind: WorkloadKind::Service(ServiceSpec {
+            port: 3000,
+            health: None,
+            idle_timeout: None,
+        }),
+        image: ImageRef::Oci(digest),
+        command: command(&[Step::Serve]),
+        env: Vec::new(),
+        previous_secrets: Vec::new(),
+        workload_token: SecretValue::new("tok"),
+        limits: Limits {
+            cpu_millis: 250,
+            memory_bytes: 128 * 1024 * 1024,
+            disk_bytes: 64 * 1024 * 1024,
+        },
+        routes: Vec::new(),
+        egress_allow: None,
+    };
+    let inst = w.driver.start(spec).await.unwrap().id;
+    w.s.apps
+        .store()
+        .put_sandbox_instance(w.team.id, v2.id, Environment::Live, inst.0, None)
+        .await
+        .unwrap();
+    (app, v2, inst)
+}
+
 /// Card LR-4: the rollback stops the broken instance, but never one of another deployment that the
 /// slot names.
 #[tokio::test]
 async fn a_rollback_stops_only_an_instance_of_its_deployment() {
     for own in [true, false] {
         let w = world().await;
-        let app = w.app("foreign-slot").await;
-        let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
-        let v2 = w
-            .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
-            .await;
-        let of = if own { &v2 } else { &v1 };
-        let digest = OciDigest::parse(of.image_digest.as_deref().unwrap()).unwrap();
-        let spec = WorkloadSpec {
-            identity: WorkloadIdentity {
-                tenant: w.team.id,
-                app,
-                deployment: of.id,
-                environment: RuntimeEnv::Live,
-            },
-            kind: WorkloadKind::Service(ServiceSpec {
-                port: 3000,
-                health: None,
-                idle_timeout: None,
-            }),
-            image: ImageRef::Oci(digest),
-            command: command(&[Step::Serve]),
-            env: Vec::new(),
-            previous_secrets: Vec::new(),
-            workload_token: SecretValue::new("tok"),
-            limits: Limits {
-                cpu_millis: 250,
-                memory_bytes: 128 * 1024 * 1024,
-                disk_bytes: 64 * 1024 * 1024,
-            },
-            routes: Vec::new(),
-            egress_allow: None,
-        };
-        let inst = w.driver.start(spec).await.unwrap();
-        w.s.apps
-            .store()
-            .put_sandbox_instance(w.team.id, v2.id, Environment::Live, inst.id.0, None)
-            .await
-            .unwrap();
+        let (app, v2, inst) = slot_of_v2_names(&w, own).await;
         w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
         let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
             .await
             .unwrap();
         assert_eq!(round.rolled_back, 1);
-        let st = w.driver.status(w.team.id, inst.id).await.unwrap();
+        let st = w.driver.status(w.team.id, inst).await.unwrap();
         let want = if own {
             InstanceState::Stopped
         } else {
             InstanceState::Running
         };
         assert_eq!(st.state, want);
+    }
+}
+
+/// Card LR-4: while the runtime does not say whose instance the slot names, the rollback stops
+/// nothing. The sweep does it later.
+#[tokio::test]
+async fn a_rollback_stops_no_instance_that_it_could_not_check() {
+    let w = world().await;
+    let (_, v2, inst) = slot_of_v2_names(&w, true).await;
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
+    for (fails, want) in [
+        (true, InstanceState::Running),
+        (false, InstanceState::Stopped),
+    ] {
+        w.flaky
+            .fail_status
+            .store(fails, std::sync::atomic::Ordering::SeqCst);
+        stop_broken_instance(&w.s, &watch).await;
+        let st = w.driver.status(w.team.id, inst).await.unwrap();
+        assert_eq!(st.state, want, "fails: {fails}");
     }
 }
 

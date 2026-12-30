@@ -1080,9 +1080,15 @@ async fn resolve(
 
 async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
     if let Ok(Some(id)) = live_instance(services, watch).await {
-        // Never an instance of another deployment (card LR-4).
-        if let Ok(None) = watched_status(services, watch, id).await {
-            return;
+        // Never an instance of another deployment, nor one that nobody could check (card LR-4):
+        // the sandbox sweeper checks and stops it when the runtime answers again.
+        match watched_status(services, watch, id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", tenant = %watch.tenant_id, app = %watch.app_node_id, error = %e, "could not check the instance of a rolled-back deployment; the sandbox sweeper will stop it");
+                return;
+            }
         }
         if let Err(e) = services.apps.deps().runtime.stop(watch.tenant_id, id).await {
             tracing::warn!(

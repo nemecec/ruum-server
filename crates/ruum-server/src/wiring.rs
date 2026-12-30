@@ -582,6 +582,11 @@ pub fn install_apps(
             )
             // A start that finds the image of a release gone rebuilds it (card APP-HEAL).
             .with_image_lost(services.apps.image_lost_hook())
+            // A release starts nothing in a space over its usage cap (card LR-4).
+            .with_cap({
+                let usage = services.usage.clone();
+                Arc::new(move |tenant, env| usage.stops(tenant, env))
+            })
             .with_limit(ruum_core::apps::sandboxes::SandboxLimit::new(
                 limits.sandboxes,
                 idle,
