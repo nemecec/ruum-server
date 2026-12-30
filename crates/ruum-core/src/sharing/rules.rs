@@ -257,8 +257,9 @@ pub fn link_context(tenant: crate::ids::TenantId, link: &ShareLink) -> Context {
 pub const LINK_PASSWORD_FAILURES: u32 = 10;
 /// The window of [`LINK_PASSWORD_FAILURES`].
 pub const LINK_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-/// The most password checks of links at once, in this process: each takes 19 MiB and one thread.
-pub const LINK_PASSWORD_CHECKS: usize = 8;
+/// The most password checks of links at once, in this process: each takes 19 MiB and one thread
+/// (a server pod on staging has 512 MiB).
+pub const LINK_PASSWORD_CHECKS: usize = 4;
 /// How long a password check waits for its turn before the answer is `429 rate_limited`.
 pub const LINK_PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most links with a count of wrong passwords. A full table lets the oldest count go.
