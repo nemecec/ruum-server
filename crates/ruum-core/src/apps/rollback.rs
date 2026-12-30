@@ -727,10 +727,11 @@ pub const PASSED_CLEAN: &str = "clean";
 const FAILED_CHECK: &str = "failed_check";
 const NO_PROVEN_RELEASE: &str = "no_proven_release";
 /// Why Ruum did not go back, for people.
-const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that no database \
-     migration ran since the older version went live. It keeps the exact order of changes for 90 \
-     days, the older version is older than that, and a migration ran within a day of its publish. \
-     So Ruum cannot tell which of the two came first.";
+const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that the older \
+     version ran on the database as it is now. Here it cannot, for one of two reasons. Either the \
+     database was made after the older version went live. Or the older version went live more \
+     than 90 days ago and a migration ran within a day of that: Ruum keeps the exact order of \
+     changes for 90 days, so it cannot tell which of the two came first.";
 const LEFT_LIVE_TEXT: &str = "Ruum left it live: one visitor alone can make an app stop or \
      fail its health check, so that is no reason to take a version back.";
 

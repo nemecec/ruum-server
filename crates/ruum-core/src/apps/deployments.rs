@@ -1962,6 +1962,11 @@ impl AppService {
                 let migration_locks = if rollback_databases.is_empty() {
                     Default::default()
                 } else {
+                    let uses: Vec<NodeId> = planned
+                        .iter()
+                        .filter(|b| b.kind == super::bindings::ResolvedKind::Database)
+                        .map(|b| b.target)
+                        .collect();
                     let db = self.db().ok_or_else(|| {
                         Error::api(ErrorCode::Unavailable, "database bindings unavailable")
                     })?;
@@ -1976,6 +1981,7 @@ impl AppService {
                                 Error::Internal(format!("release {} has no time", dep.id))
                             })?,
                             runs: &dep.migrations,
+                            uses: &uses,
                         },
                     )
                     .await?

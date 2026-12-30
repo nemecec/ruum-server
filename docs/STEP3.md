@@ -1190,7 +1190,8 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   migration that the journal gave up is older than a release that it still has. When it gave up the
   release too, the times decide: more than a day before the release is older. A migration within that day
   that is not one of the release's own blocks the rollback, and the issue says that Ruum cannot tell
-  which came first.
+  which came first. A database that was made after the release, and that the release would get now under the
+  name of its binding, blocks too: the release never ran on it.
 - **A pod that Kubernetes removed is no crash (card W-3p)**: a delete, a drain, an eviction or a preemption
   reads as `Killed` with any exit code. Out of memory stays a crash of the app, and so does an end
   before the delete.
