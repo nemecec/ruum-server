@@ -168,6 +168,14 @@ pub(crate) struct AppSessionRow {
     pub ended_at: Option<OffsetDateTime>,
 }
 
+/// An in-flight identity link flow (`identity_link_flows`, card A-34).
+pub(crate) struct IdentityLinkFlowRow {
+    pub user: UserId,
+    pub session: Uuid,
+    pub expires_at: OffsetDateTime,
+    pub used_at: Option<OffsetDateTime>,
+}
+
 /// All rows of the area.
 #[derive(Default)]
 pub(crate) struct State {
@@ -191,6 +199,8 @@ pub(crate) struct State {
     pub app_codes: HashMap<(TenantId, [u8; 32]), AppCodeRow>,
     /// Sessions of app origins, by tenant and SHA-256 of the secret.
     pub app_sessions: HashMap<(TenantId, [u8; 32]), AppSessionRow>,
+    /// In-flight identity link flows, by SHA-256 of the state (card A-34).
+    pub identity_link_flows: HashMap<[u8; 32], IdentityLinkFlowRow>,
     /// The grace periods of version history after a smaller plan (card PLAN-2, T-316).
     pub version_graces: HashMap<TenantId, crate::tenants::VersionGrace>,
     pub order: u64,
@@ -520,6 +530,8 @@ pub struct MemoryIdentityStore {
     area: Arc<MemoryArea>,
     /// The last bind check of each session ([`IdentityStore::bind_email_grants`]).
     bind_checked: Arc<Mutex<HashMap<Uuid, OffsetDateTime>>>,
+    /// Fixed-window rate counters (link start and identity removal, card A-34).
+    counters: Arc<crate::mailing::rate::MemoryCounters>,
 }
 
 impl MemoryIdentityStore {
@@ -527,7 +539,29 @@ impl MemoryIdentityStore {
         Self {
             area,
             bind_checked: Arc::new(Mutex::new(HashMap::new())),
+            counters: Arc::new(crate::mailing::rate::MemoryCounters::default()),
         }
+    }
+
+    fn count_identity_change(
+        &self,
+        user: UserId,
+        key: &str,
+        limit: i64,
+        window_seconds: i64,
+    ) -> Result<()> {
+        let home = self
+            .area
+            .lock()
+            .users
+            .get(&user)
+            .map(|r| r.user.home_tenant_id)
+            .ok_or_else(not_found_user)?;
+        let count = self.counters.hit(home, key, window_seconds);
+        if count > limit {
+            return Err(crate::mailing::identity_change_rate_limited());
+        }
+        Ok(())
     }
 }
 
@@ -752,6 +786,7 @@ impl IdentityStore for MemoryIdentityStore {
             let fields = crate::mailing::IdentityLinkedFields {
                 account_email: user.email.clone(),
                 linked_at: now,
+                explicit: false,
             };
             self.send_notices(notices, |to, url| fields.render(to, url))
                 .await;
@@ -867,6 +902,233 @@ impl IdentityStore for MemoryIdentityStore {
                 .find(|i| i.id == id && i.user_id == row.session.user_id)
                 .map(|i| (i.clone(), row.session.created_at))
         }))
+    }
+
+    async fn session_created_at(
+        &self,
+        user: UserId,
+        session: Uuid,
+    ) -> Result<Option<OffsetDateTime>> {
+        let now = crate::now();
+        let st = self.area.lock();
+        Ok(st
+            .sessions
+            .get(&session)
+            .filter(|r| r.session.user_id == user && r.lives(now))
+            .map(|r| r.session.created_at))
+    }
+
+    async fn create_identity_link_flow(&self, flow: NewIdentityLinkFlow) -> Result<()> {
+        self.count_identity_change(
+            flow.user,
+            &crate::mailing::identity_link_user_key(flow.user.0),
+            crate::mailing::IDENTITY_LINK_PER_USER,
+            crate::mailing::IDENTITY_CHANGE_WINDOW_SECONDS,
+        )?;
+        let now = crate::now();
+        let mut st = self.area.lock();
+        if !st.users.contains_key(&flow.user) {
+            return Err(not_found_user());
+        }
+        let created_at = st
+            .sessions
+            .get(&flow.session)
+            .filter(|r| r.session.user_id == flow.user && r.lives(now))
+            .map(|r| r.session.created_at)
+            .ok_or_else(|| unauthenticated("your session has ended", "sign in again"))?;
+        if !is_fresh_sign_in(created_at, now) {
+            return Err(fresh_sign_in_required());
+        }
+        st.identity_link_flows
+            .retain(|_, r| r.user != flow.user || r.expires_at > now);
+        st.identity_link_flows.insert(
+            secret::sha256(&flow.state),
+            IdentityLinkFlowRow {
+                user: flow.user,
+                session: flow.session,
+                expires_at: now + time::Duration::seconds(flow.ttl_seconds),
+                used_at: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn consume_identity_link_flow(
+        &self,
+        user: UserId,
+        session: Uuid,
+        state: &str,
+    ) -> Result<bool> {
+        let now = crate::now();
+        let mut st = self.area.lock();
+        let session_live = st
+            .sessions
+            .get(&session)
+            .is_some_and(|r| r.session.user_id == user && r.lives(now));
+        if !session_live {
+            return Ok(false);
+        }
+        let Some(row) = st.identity_link_flows.get_mut(&secret::sha256(state)) else {
+            return Ok(false);
+        };
+        if row.user != user || row.session != session || row.used_at.is_some() || row.expires_at <= now {
+            return Ok(false);
+        }
+        row.used_at = Some(now);
+        Ok(true)
+    }
+
+    async fn link_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        login: &VerifiedLogin,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<LinkIdentityOutcome> {
+        let login = &checked_login(login);
+        let now = crate::now();
+        let (user_row, new_identity, recipients) = {
+            let mut st = self.area.lock();
+            let live = st
+                .sessions
+                .get(&session)
+                .is_some_and(|r| r.session.user_id == user && r.lives(now));
+            if !live {
+                return Err(unauthenticated("your session has ended", "sign in again"));
+            }
+            let user_row = st.users.get(&user).ok_or_else(not_found_user)?.user.clone();
+            if let Some(existing) = st
+                .identities
+                .iter()
+                .find(|i| i.issuer == login.issuer && i.subject == login.subject)
+            {
+                if existing.user_id == user {
+                    return Ok(LinkIdentityOutcome::AlreadyMine(existing.clone()));
+                }
+                return Err(identity_belongs_to_another_account());
+            }
+            let before: Vec<Identity> = st
+                .identities
+                .iter()
+                .filter(|i| i.user_id == user)
+                .cloned()
+                .collect();
+            let mut recipients = notice_addresses(&user_row, &before);
+            if recipients.is_empty()
+                && login.email_verified
+                && let Some(e) = login.email.as_deref().filter(|e| !e.is_empty())
+            {
+                recipients.push(e.to_string());
+            }
+            let identity = Identity {
+                id: Uuid::now_v7(),
+                user_id: user,
+                issuer: login.issuer.clone(),
+                subject: login.subject.clone(),
+                email: login.email.clone(),
+                email_verified: login.email_verified,
+                linked_at: now,
+            };
+            st.identities.push(identity.clone());
+            (user_row, identity, recipients)
+        };
+        let entry = crate::audit::NewAuditEntry::new(IDENTITY_LINKED)
+            .target("identity", new_identity.id)
+            .client(client.ip.clone(), client.user_agent.clone())
+            .data(serde_json::json!({
+                "issuer": login.issuer,
+                "by": "explicit_link",
+                "email_verified": login.email_verified,
+            }));
+        if let Err(e) = self
+            .area
+            .record_audit(&ctx_of(user_row.home_tenant_id, user), entry)
+            .await
+        {
+            self.area.lock().identities.retain(|i| i.id != new_identity.id);
+            return Err(e);
+        }
+        let fields = crate::mailing::IdentityLinkedFields {
+            account_email: user_row.email.clone(),
+            linked_at: now,
+            explicit: true,
+        };
+        self.send_notices(recipients, |to, url| fields.render(to, url))
+            .await;
+        Ok(LinkIdentityOutcome::Linked(new_identity))
+    }
+
+    async fn remove_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        identity_id: Uuid,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<()> {
+        self.count_identity_change(
+            user,
+            &crate::mailing::identity_remove_user_key(user.0),
+            crate::mailing::IDENTITY_REMOVE_PER_USER,
+            crate::mailing::IDENTITY_CHANGE_WINDOW_SECONDS,
+        )?;
+        let now = crate::now();
+        let (user_row, removed, cleared_sessions, recipients) = {
+            let mut st = self.area.lock();
+            let created_at = st
+                .sessions
+                .get(&session)
+                .filter(|r| r.session.user_id == user && r.lives(now))
+                .map(|r| r.session.created_at)
+                .ok_or_else(|| unauthenticated("your session has ended", "sign in again"))?;
+            if !is_fresh_sign_in(created_at, now) {
+                return Err(fresh_sign_in_required());
+            }
+            let user_row = st.users.get(&user).ok_or_else(not_found_user)?.user.clone();
+            let before: Vec<Identity> = st
+                .identities
+                .iter()
+                .filter(|i| i.user_id == user)
+                .cloned()
+                .collect();
+            let Some(removed) = before.iter().find(|i| i.id == identity_id).cloned() else {
+                return Err(Error::not_found("identity"));
+            };
+            if before.len() <= 1 {
+                return Err(last_identity_error());
+            }
+            let mut cleared = Vec::new();
+            for (sid, srow) in st.sessions.iter_mut() {
+                if srow.identity_id == Some(identity_id) {
+                    srow.identity_id = None;
+                    cleared.push(*sid);
+                }
+            }
+            st.identities.retain(|i| i.id != identity_id);
+            let recipients = notice_addresses(&user_row, &before);
+            (user_row, removed, cleared, recipients)
+        };
+        let entry = crate::audit::NewAuditEntry::new(IDENTITY_REMOVED)
+            .target("identity", identity_id)
+            .client(client.ip.clone(), client.user_agent.clone())
+            .data(serde_json::json!({ "issuer": removed.issuer }));
+        if let Err(e) = self
+            .area
+            .record_audit(&ctx_of(user_row.home_tenant_id, user), entry)
+            .await
+        {
+            let mut st = self.area.lock();
+            st.identities.push(removed);
+            for sid in cleared_sessions {
+                if let Some(srow) = st.sessions.get_mut(&sid) {
+                    srow.identity_id = Some(identity_id);
+                }
+            }
+            return Err(e);
+        }
+        let fields = crate::mailing::IdentityRemovedFields { removed_at: now };
+        self.send_notices(recipients, |to, url| fields.render(to, url))
+            .await;
+        Ok(())
     }
 
     async fn session_by_secret(&self, secret_value: &str) -> Result<Session> {

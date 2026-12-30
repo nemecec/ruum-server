@@ -66,6 +66,17 @@ pub(super) enum Problem {
     NotInvited,
     /// `return_to` does not fit into the cookie of the sign-in.
     ReturnToTooLong,
+    /// Link mode (card A-34): the identity already belongs to another account.
+    LinkAlreadyTaken,
+    /// Link mode (card A-34): the session that started the link ended before the callback.
+    LinkSessionEnded,
+    /// Link mode (card A-34): the person cancelled at the identity provider.
+    LinkCancelled,
+    /// Link mode (card A-34): the link request expired, was already used, or belongs to another
+    /// session.
+    LinkExpired,
+    /// Link mode (card A-34): anything else that failed while linking.
+    LinkFailed,
 }
 
 struct Texts {
@@ -123,6 +134,46 @@ fn texts(problem: Problem, language: PageLanguage) -> Texts {
         (Problem::ReturnToTooLong, Et) => (
             "See link on liiga pikk",
             "Avatud link on liiga pikk, et seda sisselogimise ajal meeles pidada. Logi kõigepealt sisse ja ava siis link uuesti.",
+        ),
+        (Problem::LinkAlreadyTaken, En) => (
+            "Sign-in method already used",
+            "This sign-in method is already linked to another account. Pick a different sign-in method, or sign out and sign in with that one.",
+        ),
+        (Problem::LinkAlreadyTaken, Et) => (
+            "Sisselogimisviis on juba kasutusel",
+            "See sisselogimisviis on juba seotud teise kontoga. Vali mõni muu sisselogimisviis või logi välja ja logi sellega sisse.",
+        ),
+        (Problem::LinkSessionEnded, En) => (
+            "Session ended",
+            "Your session ended before this sign-in method could be added. Sign in again and try from your account page.",
+        ),
+        (Problem::LinkSessionEnded, Et) => (
+            "Seanss lõppes",
+            "Sinu seanss lõppes enne selle sisselogimisviisi lisamist. Logi uuesti sisse ja proovi konto lehelt uuesti.",
+        ),
+        (Problem::LinkCancelled, En) => (
+            "Adding sign-in method cancelled",
+            "Adding a sign-in method was cancelled. You can try again from your account page.",
+        ),
+        (Problem::LinkCancelled, Et) => (
+            "Sisselogimisviisi lisamine katkestati",
+            "Sisselogimisviisi lisamine katkestati. Võid konto lehelt uuesti proovida.",
+        ),
+        (Problem::LinkExpired, En) => (
+            "Link request expired",
+            "This request to add a sign-in method has expired or was already used. Start again from your account page.",
+        ),
+        (Problem::LinkExpired, Et) => (
+            "Lisamise päring aegus",
+            "See sisselogimisviisi lisamise päring on aegunud või juba kasutatud. Alusta konto lehelt uuesti.",
+        ),
+        (Problem::LinkFailed, En) => (
+            "Couldn't add sign-in method",
+            "Something went wrong while adding this sign-in method. Try again from your account page.",
+        ),
+        (Problem::LinkFailed, Et) => (
+            "Sisselogimisviisi lisamine ei õnnestunud",
+            "Sisselogimisviisi lisamisel läks midagi valesti. Proovi konto lehelt uuesti.",
         ),
     };
     Texts { title, body }
@@ -189,6 +240,11 @@ pub(super) fn page(
     } else {
         "Vali muu sisselogimisviis"
     };
+    let back_to_account = if en {
+        "Back to account"
+    } else {
+        "Tagasi kontole"
+    };
     let (first, second) = match problem {
         Problem::Expired | Problem::Cancelled | Problem::Failed => (
             (login_link(state, return_to, asked, language), again),
@@ -207,6 +263,20 @@ pub(super) fn page(
                 login_link(state, None, asked, language),
                 if en { "Sign in" } else { "Logi sisse" },
             ),
+            None,
+        ),
+        Problem::LinkAlreadyTaken
+        | Problem::LinkCancelled
+        | Problem::LinkExpired
+        | Problem::LinkFailed => (
+            (
+                return_to.unwrap_or("/account").to_string(),
+                back_to_account,
+            ),
+            None,
+        ),
+        Problem::LinkSessionEnded => (
+            (choose_link(Some(return_to.unwrap_or("/account"))), again),
             None,
         ),
     };
@@ -323,6 +393,7 @@ mod tests {
             },
             issued_ms: 0,
             language,
+            link: None,
         };
         let sealed = state
             .services

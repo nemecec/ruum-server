@@ -1506,6 +1506,515 @@ async fn postgres_an_address_change_waits_for_the_user_row(pool: sqlx::PgPool) {
     assert_eq!(ids[0].email, Some(new));
 }
 
+/// Card A-34: linking an extra identity requires a live session, spends the link flow once,
+/// records an audit entry with client info, and sends an email notice. Linking the same identity
+/// again is a no-op (`AlreadyMine`).
+async fn explicit_identity_link_adds_identity_audits_and_notices(a: Area) {
+    let first = login(&format!("link-{}@example.test", Uuid::now_v7().simple()));
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let (s, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &first.issuer, &first.subject)
+        .await
+        .unwrap();
+    let (other_session, _) = a.identity.create_session(u.id, None).await.unwrap();
+    assert!(a.identity.session_created_at(u.id, s.id).await.unwrap().is_some());
+
+    let state = secret::random_secret("");
+    a.identity
+        .create_identity_link_flow(NewIdentityLinkFlow {
+            user: u.id,
+            session: s.id,
+            state: state.clone(),
+            ttl_seconds: LINK_FLOW_SECONDS,
+        })
+        .await
+        .unwrap();
+    // Another session of the same user cannot spend this flow.
+    assert!(
+        !a.identity
+            .consume_identity_link_flow(u.id, other_session.id, &state)
+            .await
+            .unwrap()
+    );
+    // The originating session spends it once; any replay fails.
+    assert!(
+        a.identity
+            .consume_identity_link_flow(u.id, s.id, &state)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !a.identity
+            .consume_identity_link_flow(u.id, s.id, &state)
+            .await
+            .unwrap()
+    );
+
+    let extra = login(&format!("second-{}@example.test", Uuid::now_v7().simple()));
+    let client = crate::audit::events::ClientInfo {
+        ip: Some("198.51.100.7".into()),
+        user_agent: Some("RuumTest/1".into()),
+    };
+    let linked = a
+        .identity
+        .link_identity(u.id, s.id, &extra, &client)
+        .await
+        .unwrap();
+    let linked_id = match linked {
+        LinkIdentityOutcome::Linked(i) => i.id,
+        LinkIdentityOutcome::AlreadyMine(i) => panic!("expected Linked, got AlreadyMine({i:?})"),
+    };
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 2);
+
+    // Re-linking the same identity to the same user does not duplicate, audit, or mail again.
+    let again = a
+        .identity
+        .link_identity(u.id, s.id, &extra, &client)
+        .await
+        .unwrap();
+    assert!(matches!(again, LinkIdentityOutcome::AlreadyMine(i) if i.id == linked_id));
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 2);
+
+    let entries = home_audit(&a, &u, IDENTITY_LINKED).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].data["by"], "explicit_link");
+    assert_eq!(entries[0].ip.as_deref(), Some("198.51.100.7"));
+    assert_eq!(entries[0].user_agent.as_deref(), Some("RuumTest/1"));
+
+    a.deliver().await;
+    let sent = a.mailer.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, u.email);
+    assert!(sent[0].body.contains("account settings"), "{}", sent[0].body);
+    assert!(sent[0].body.contains("/account"), "{}", sent[0].body);
+}
+
+/// Card A-34: an identity belonging to another account is never moved and the error reveals
+/// nothing about whose account it is; an unverified email stays unverified and never alters the
+/// account's own email.
+async fn explicit_identity_link_never_moves_another_accounts_identity_and_keeps_unverified_email(
+    a: Area,
+) {
+    let alice_email = format!("alice-{}@example.test", Uuid::now_v7().simple());
+    let bob_email = format!("bob-{}@example.test", Uuid::now_v7().simple());
+    let alice = a.identity.upsert_from_login(&login(&alice_email)).await.unwrap();
+    let mut bob_login = login(&bob_email);
+    bob_login.name = Some("Bob Secretname".into());
+    let bob = a.identity.upsert_from_login(&bob_login).await.unwrap();
+    let (s, _) = a.identity.create_session(alice.id, None).await.unwrap();
+
+    // Trying to link Bob's identity fails with Conflict and reveals nothing about Bob.
+    let err = a
+        .identity
+        .link_identity(
+            alice.id,
+            s.id,
+            &bob_login,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.hint.as_deref(), Some(IDENTITY_TAKEN_HINT));
+    assert!(!err.message.contains(&bob_email), "{}", err.message);
+    assert!(!err.message.contains("Bob"), "{}", err.message);
+    assert!(!err.message.contains(&bob.id.to_string()), "{}", err.message);
+    assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 1);
+    assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+
+    // An unverified email (even matching Bob's verified email) stays `email_verified: false` on
+    // the new identity row and does not touch Alice's `users.email` or Bob's account.
+    let mut unverified = login(&bob_email);
+    unverified.email_verified = false;
+    let out = a
+        .identity
+        .link_identity(
+            alice.id,
+            s.id,
+            &unverified,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap();
+    let LinkIdentityOutcome::Linked(added) = out else {
+        panic!("expected Linked");
+    };
+    assert!(!added.email_verified);
+    assert_eq!(added.email.as_deref(), Some(bob_email.as_str()));
+    let refreshed_alice = a.identity.get_user(alice.id).await.unwrap();
+    assert_eq!(refreshed_alice.email, alice_email);
+    assert!(refreshed_alice.email_verified);
+    assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+}
+
+/// Card A-34: a session that ended meanwhile cannot spend a link flow, link an identity, or
+/// remove an identity.
+async fn explicit_identity_link_refuses_ended_session(a: Area) {
+    let u = user(&a, "ended-link").await;
+    let (s, _) = a.identity.create_session(u.id, None).await.unwrap();
+    let state = secret::random_secret("");
+    a.identity
+        .create_identity_link_flow(NewIdentityLinkFlow {
+            user: u.id,
+            session: s.id,
+            state: state.clone(),
+            ttl_seconds: LINK_FLOW_SECONDS,
+        })
+        .await
+        .unwrap();
+    let extra = login(&format!("extra-{}@example.test", Uuid::now_v7().simple()));
+    let added = match a
+        .identity
+        .link_identity(
+            u.id,
+            s.id,
+            &extra,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i,
+        _ => panic!("expected Linked"),
+    };
+    a.identity.end_session(u.id, s.id).await.unwrap();
+
+    assert!(
+        !a.identity
+            .consume_identity_link_flow(u.id, s.id, &state)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        code(
+            a.identity
+                .link_identity(
+                    u.id,
+                    s.id,
+                    &login(&format!("late-{}@example.test", Uuid::now_v7().simple())),
+                    &crate::audit::events::ClientInfo::default(),
+                )
+                .await
+        ),
+        ErrorCode::Unauthenticated
+    );
+    assert_eq!(
+        code(
+            a.identity
+                .remove_identity(
+                    u.id,
+                    s.id,
+                    added.id,
+                    &crate::audit::events::ClientInfo::default(),
+                )
+                .await
+        ),
+        ErrorCode::Unauthenticated
+    );
+}
+
+/// Card A-34: removing an identity works only while another remains (including under two
+/// concurrent removals), refuses another user's identity with NotFound, clears
+/// `sessions.identity_id`, writes `auth.identity_removed`, and sends an email notice.
+async fn remove_identity_requires_another_remaining_including_concurrent_requests(a: Area) {
+    let first = login(&format!("rem-{}@example.test", Uuid::now_v7().simple()));
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let other = user(&a, "other-rem").await;
+    let other_id = a.identity.identities_of(other.id).await.unwrap()[0].id;
+    let (s, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &first.issuer, &first.subject)
+        .await
+        .unwrap();
+    let first_id = a.identity.identities_of(u.id).await.unwrap()[0].id;
+
+    // Cannot remove the only identity.
+    let err = a
+        .identity
+        .remove_identity(
+            u.id,
+            s.id,
+            first_id,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.hint.as_deref(), Some(LAST_IDENTITY_HINT));
+
+    // Another user's identity is NotFound.
+    assert_eq!(
+        code(
+            a.identity
+                .remove_identity(
+                    u.id,
+                    s.id,
+                    other_id,
+                    &crate::audit::events::ClientInfo::default(),
+                )
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+
+    // Link a second identity, then remove the first (which this session signed in with).
+    let second = login(&format!("rem2-{}@example.test", Uuid::now_v7().simple()));
+    let second_id = match a
+        .identity
+        .link_identity(
+            u.id,
+            s.id,
+            &second,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i.id,
+        _ => panic!("expected Linked"),
+    };
+    let client = crate::audit::events::ClientInfo {
+        ip: Some("203.0.113.9".into()),
+        user_agent: Some("RuumTest/2".into()),
+    };
+    a.identity
+        .remove_identity(u.id, s.id, first_id, &client)
+        .await
+        .unwrap();
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 1);
+    assert!(a.identity.session_identity(s.id).await.unwrap().is_none());
+
+    let entries = home_audit(&a, &u, IDENTITY_REMOVED).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].ip.as_deref(), Some("203.0.113.9"));
+    assert_eq!(entries[0].user_agent.as_deref(), Some("RuumTest/2"));
+
+    a.deliver().await;
+    let removed_mails: Vec<_> = a
+        .mailer
+        .sent()
+        .into_iter()
+        .filter(|m| m.subject == "A way to sign in was removed from your Ruum account")
+        .collect();
+    assert!(!removed_mails.is_empty());
+
+    // Link a third identity so the user has two again, then race two removals concurrently:
+    // exactly one succeeds and one is refused with `last_identity`.
+    let third = login(&format!("rem3-{}@example.test", Uuid::now_v7().simple()));
+    let third_id = match a
+        .identity
+        .link_identity(
+            u.id,
+            s.id,
+            &third,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i.id,
+        _ => panic!("expected Linked"),
+    };
+    let (r1, r2) = tokio::join!(
+        a.identity.remove_identity(
+            u.id,
+            s.id,
+            second_id,
+            &crate::audit::events::ClientInfo::default()
+        ),
+        a.identity.remove_identity(
+            u.id,
+            s.id,
+            third_id,
+            &crate::audit::events::ClientInfo::default()
+        ),
+    );
+    let results = [r1, r2];
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let conflict_count = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(e) if e.to_api().code == ErrorCode::Conflict
+                    && e.to_api().hint.as_deref() == Some(LAST_IDENTITY_HINT)
+            )
+        })
+        .count();
+    assert_eq!((ok_count, conflict_count), (1, 1));
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 1);
+}
+
+/// Card A-34: per-user rate limits bound both link starts and identity removals (including
+/// probes with unknown IDs).
+async fn identity_change_rate_limits_apply_per_user(a: Area) {
+    let u = user(&a, "rate-id").await;
+    let (s, _) = a.identity.create_session(u.id, None).await.unwrap();
+    for _ in 0..crate::mailing::IDENTITY_LINK_PER_USER {
+        a.identity
+            .create_identity_link_flow(NewIdentityLinkFlow {
+                user: u.id,
+                session: s.id,
+                state: secret::random_secret(""),
+                ttl_seconds: LINK_FLOW_SECONDS,
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        code(
+            a.identity
+                .create_identity_link_flow(NewIdentityLinkFlow {
+                    user: u.id,
+                    session: s.id,
+                    state: secret::random_secret(""),
+                    ttl_seconds: LINK_FLOW_SECONDS,
+                })
+                .await
+        ),
+        ErrorCode::RateLimited
+    );
+
+    for _ in 0..crate::mailing::IDENTITY_REMOVE_PER_USER {
+        assert_eq!(
+            code(
+                a.identity
+                    .remove_identity(
+                        u.id,
+                        s.id,
+                        Uuid::now_v7(),
+                        &crate::audit::events::ClientInfo::default(),
+                    )
+                    .await
+            ),
+            ErrorCode::NotFound
+        );
+    }
+    assert_eq!(
+        code(
+            a.identity
+                .remove_identity(
+                    u.id,
+                    s.id,
+                    Uuid::now_v7(),
+                    &crate::audit::events::ClientInfo::default(),
+                )
+                .await
+        ),
+        ErrorCode::RateLimited
+    );
+}
+
+#[tokio::test]
+async fn memory_identity_changes_need_a_fresh_sign_in() {
+    let (a, area) = memory_with_area();
+    let u = user(&a, "fresh-mem").await;
+    let (s, _) = a.identity.create_session(u.id, None).await.unwrap();
+    let extra = match a
+        .identity
+        .link_identity(
+            u.id,
+            s.id,
+            &login("fresh-extra@example.test"),
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i,
+        _ => panic!("expected Linked"),
+    };
+    // Age the session past LINK_SIGN_IN_MINUTES (10 minutes).
+    area.lock().sessions.get_mut(&s.id).unwrap().session.created_at =
+        crate::now() - time::Duration::minutes(LINK_SIGN_IN_MINUTES + 1);
+    let link_err = a
+        .identity
+        .create_identity_link_flow(NewIdentityLinkFlow {
+            user: u.id,
+            session: s.id,
+            state: secret::random_secret(""),
+            ttl_seconds: LINK_FLOW_SECONDS,
+        })
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(link_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(link_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+
+    let rem_err = a
+        .identity
+        .remove_identity(
+            u.id,
+            s.id,
+            extra.id,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(rem_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(rem_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_identity_changes_need_a_fresh_sign_in(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let u = user(&a, "fresh-pg").await;
+    let (s, _) = a.identity.create_session(u.id, None).await.unwrap();
+    let extra = match a
+        .identity
+        .link_identity(
+            u.id,
+            s.id,
+            &login("fresh-pg-extra@example.test"),
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i,
+        _ => panic!("expected Linked"),
+    };
+    let mut c = system(&pool).await;
+    sqlx::query("update sessions set created_at = now() - interval '11 minutes' where id = $1")
+        .bind(s.id)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    drop(c);
+
+    let link_err = a
+        .identity
+        .create_identity_link_flow(NewIdentityLinkFlow {
+            user: u.id,
+            session: s.id,
+            state: secret::random_secret(""),
+            ttl_seconds: LINK_FLOW_SECONDS,
+        })
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(link_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(link_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+
+    let rem_err = a
+        .identity
+        .remove_identity(
+            u.id,
+            s.id,
+            extra.id,
+            &crate::audit::events::ClientInfo::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(rem_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(rem_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+}
+
 crate::conformance!(
     a_linked_identity_is_audited_and_noticed,
     a_new_identity_links_only_while_the_account_holds_the_address,
@@ -1518,6 +2027,11 @@ crate::conformance!(
     preferences_belong_to_one_user,
     sessions_keep_their_sign_in_identity,
     a_personal_space_is_named_with_the_plain_name,
+    explicit_identity_link_adds_identity_audits_and_notices,
+    explicit_identity_link_never_moves_another_accounts_identity_and_keeps_unverified_email,
+    explicit_identity_link_refuses_ended_session,
+    remove_identity_requires_another_remaining_including_concurrent_requests,
+    identity_change_rate_limits_apply_per_user,
 );
 
 mod idempotency_tests {

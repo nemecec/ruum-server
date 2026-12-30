@@ -34,6 +34,7 @@ pub const LIMITS: &[(&str, u32)] = &[
     ("/v1/invitations/preview", 30),
     ("/v1/issue-receipts/resolve", 30),
     ("/v1/issue-receipts/decision", 30),
+    ("/v1/me/identities/link", 10),
 ];
 
 /// When the table holds this many windows, the ended ones are dropped.
@@ -304,6 +305,38 @@ mod tests {
                 StatusCode::OK
             );
         }
+    }
+
+    /// Card A-34: `startIdentityLink` is limited per client IP, 10 per minute (in addition to its
+    /// shared per-user limit).
+    #[tokio::test]
+    async fn identity_link_is_limited_per_client_ip() {
+        let app = Router::new()
+            .route("/v1/me/identities/link", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                RateLimiter::new(),
+                rate_limit,
+            ));
+        let limit = LIMITS
+            .iter()
+            .find(|(p, _)| *p == "/v1/me/identities/link")
+            .unwrap()
+            .1;
+        assert_eq!(limit, 10);
+        for _ in 0..limit {
+            assert_eq!(
+                send(&app, "/v1/me/identities/link", "203.0.113.40:1", None).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            send(&app, "/v1/me/identities/link", "203.0.113.40:2", None).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            send(&app, "/v1/me/identities/link", "203.0.113.41:1", None).await,
+            StatusCode::OK
+        );
     }
 
     #[test]

@@ -370,11 +370,21 @@ paths:
         personal tenant) and starts a session. Identities are linked only by an explicit action or
         by a verified email from a trusted provider.
 
-        A sign-in has 20 minutes from `loginStart` to here. When it does not work, a browser that opens
-        this address as a page (`Sec-Fetch-Mode: navigate`, or `Accept: text/html`) gets an HTML page
-        with the same status, which says what happened and starts the sign-in again with one click.
-        `loginStart` does so too for a `return_to` that is too long, and when the identity provider
-        does not answer. Every other caller gets the error JSON.
+        **Link mode** (card A-34, design 4.2.1): when the flow was started by `startIdentityLink`,
+        the callback verifies that the browser's live `ruum_session` cookie belongs to the exact
+        user and session that started the link, spends the server-side link flow once, links the
+        verified identity to that user without replacing the session, writes `auth.identity_linked`,
+        queues an email notice, and redirects to `return_to` with `?linked=added` or
+        `?linked=already_linked`. An identity already belonging to another account is never moved
+        and fails with `409 conflict` (`identity_already_linked`) without disclosing whose account
+        it is.
+
+        A sign-in has 20 minutes from `loginStart` to here (10 minutes for link mode). When it does
+        not work, a browser that opens this address as a page (`Sec-Fetch-Mode: navigate`, or
+        `Accept: text/html`) gets an HTML page with the same status, which says what happened and
+        lets the person go on with one click. `loginStart` does so too for a `return_to` that is
+        too long, and when the identity provider does not answer. Every other caller gets the error
+        JSON.
       security: []
       parameters:
         - name: code
@@ -393,17 +403,17 @@ paths:
             type: string
       responses:
         '302':
-          description: Redirect to `return_to`, with the session cookie set.
+          description: Redirect to `return_to`, with the session cookie set (or kept in link mode).
           headers:
             Location:
               schema:
                 type: string
             Set-Cookie:
-              description: '`ruum_session` (HttpOnly, Secure, SameSite=Lax) and `ruum_csrf`.'
+              description: '`ruum_session` (HttpOnly, Secure, SameSite=Lax) and `ruum_csrf` on sign-in; clears the `ruum_login_<hash>` flow cookie.'
               schema:
                 type: string
         '400':
-          description: The request is malformed. A page for a browser (see `loginCallback`).
+          description: The request is malformed, or the flow expired or was already used. A page for a browser (see `loginCallback`).
           content:
             application/json:
               schema:
@@ -412,7 +422,25 @@ paths:
               schema:
                 type: string
         '401':
-          description: The sign-in was refused (`unauthenticated`). A page for a browser.
+          description: The sign-in was refused or the session ended before a link finished (`unauthenticated`). A page for a browser.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
+        '403':
+          description: The link flow belongs to another session (`permission_denied`). A page for a browser.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/html:
+              schema:
+                type: string
+        '409':
+          description: In link mode, the identity is already linked to another account (`conflict`, hint `identity_already_linked`). A page for a browser.
           content:
             application/json:
               schema:
@@ -535,6 +563,85 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/PermissionDenied'
+
+  /v1/me/identities/link:
+    post:
+      tags: [auth]
+      operationId: startIdentityLink
+      x-ruum-user-only: true
+      summary: Start linking an additional sign-in identity
+      description: |
+        Starts an OIDC authorization flow in link mode so a signed-in person can add another way to
+        sign in to their account (design 4.2.1, card A-34). Requires an interactive web session
+        (`ruum_session` + `Ruum-Csrf`) created within the last 10 minutes; older sessions get `403`
+        with hint `fresh_sign_in_required`, bearer tokens get `403` with hint
+        `web_session_required`, and agents or share links get `403 user_required`. Sets a flow
+        cookie (`ruum_login_<hash>`) bound to this user and session and returns `authorize_url`
+        with `Cache-Control: no-store`. Rate-limited per IP and per user.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartIdentityLinkRequest'
+      responses:
+        '200':
+          description: The authorization URL to navigate the browser to.
+          headers:
+            Set-Cookie:
+              description: The `ruum_login_<hash>` state cookie bound to this user and session.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StartIdentityLinkResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: The identity provider did not answer (`unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/me/identities/{identity_id}:
+    delete:
+      tags: [auth]
+      operationId: removeMyIdentity
+      x-ruum-user-only: true
+      summary: Remove a linked sign-in identity
+      description: |
+        Removes one linked sign-in identity from the caller's account (design 4.2.1, card A-34).
+        Requires an interactive web session created within the last 10 minutes (otherwise `403`
+        with hint `fresh_sign_in_required`) and at least one other identity remaining on the
+        account (otherwise `409 conflict` with hint `last_identity`, enforced under concurrency).
+        Another user's identity returns `404`. Writes `auth.identity_removed` and queues an email
+        notice. Rate-limited per user.
+      parameters:
+        - $ref: '#/components/parameters/IdentityId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: The identity was removed.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/me/sessions:
     get:
@@ -7165,6 +7272,12 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/Uuid'
+    IdentityId:
+      name: identity_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
     InvitationId:
       name: invitation_id
       in: path
@@ -7747,6 +7860,30 @@ components:
           type: boolean
         linked_at:
           $ref: '#/components/schemas/Timestamp'
+    StartIdentityLinkRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        idp:
+          description: Optional hint for the identity provider.
+          type: string
+          enum: [google, microsoft, passkey]
+        return_to:
+          description: Relative path in the web UI to return to after linking. Defaults to `/account`.
+          type: string
+          pattern: '^/[^/\\]'
+        ui_locales:
+          description: Language for the identity provider and any error page (`en` or `et`).
+          type: string
+          enum: [en, et]
+    StartIdentityLinkResponse:
+      type: object
+      required: [authorize_url]
+      properties:
+        authorize_url:
+          type: string
+          format: uri
+          description: The identity provider URL to navigate the browser to.
     Session:
       type: object
       required: [id, created_at, expires_at, last_seen_at, current]

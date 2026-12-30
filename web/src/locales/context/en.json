@@ -89,10 +89,65 @@
       "tone": "neutral",
       "maxLength": 30
     },
-    "account.identities.note": {
-      "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). Note under the sign-in methods: you change them at the sign-in provider.",
+    "account.identities.add": {
+      "description": "Account page. Button in the Sign-in methods toolbar to start linking another sign-in method.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "account.identities.add.google": {
+      "description": "Account page, Add a way to sign in dialog. Button to link a Google account. Google is a brand name.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "account.identities.add.intro": {
+      "description": "Account page, Add a way to sign in dialog. Explains that the person will visit the sign-in provider and return here.",
       "tone": "neutral",
       "maxLength": 140
+    },
+    "account.identities.add.microsoft": {
+      "description": "Account page, Add a way to sign in dialog. Button to link a Microsoft account. Microsoft is a brand name.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "account.identities.add.passkey": {
+      "description": "Account page, Add a way to sign in dialog. Button to add a passkey.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "account.identities.add.title": {
+      "description": "Account page. Title of the dialog for linking another sign-in method.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "account.identities.keepOne": {
+      "description": "Account page. Note shown under Sign-in methods when only one sign-in method is linked, explaining why it cannot be removed yet.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "account.identities.note": {
+      "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). Note under the sign-in methods encouraging a backup method.",
+      "tone": "neutral",
+      "maxLength": 140
+    },
+    "account.identities.signInAgain": {
+      "description": "Account page. Warning alert shown when adding or removing a sign-in method requires a fresh sign-in (within 10 minutes).",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "account.identities.signInAgain.button": {
+      "description": "Account page. Action button on the fresh sign-in warning alert.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "account.identity.added": {
+      "description": "Account page. Confirmation notice shown after returning from linking a new sign-in method.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "account.identity.alreadyLinked": {
+      "description": "Account page. Confirmation notice shown after linking a sign-in method that was already on the account.",
+      "tone": "neutral",
+      "maxLength": 80
     },
     "account.identity.email": {
       "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). Email of a linked sign-in method, after its provider name. Starts with \"·\".",
@@ -103,6 +158,41 @@
       "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). When a sign-in method was linked. {when} is a date.",
       "tone": "neutral",
       "maxLength": 40
+    },
+    "account.identity.remove": {
+      "description": "Account page. Button on a linked sign-in method row to remove it.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "account.identity.remove.confirm": {
+      "description": "Account page. Confirm button in the remove sign-in method dialog. Verb + object.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "account.identity.remove.last": {
+      "description": "Account page. Error message when the server refuses to remove the last remaining sign-in method.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "account.identity.remove.message": {
+      "description": "Account page. Body of the remove sign-in method dialog. {name} is the provider name such as Google or Passkey.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "account.identity.remove.named": {
+      "description": "Account page. Accessible name of the Remove button on a sign-in method row, with provider name {name}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "account.identity.remove.title": {
+      "description": "Account page. Title of the remove sign-in method dialog. A question.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "account.identity.removed": {
+      "description": "Account page. Confirmation notice shown after removing a linked sign-in method.",
+      "tone": "neutral",
+      "maxLength": 50
     },
     "account.language": {
       "description": "Account page (your profile, sign-in methods, devices, app passwords, language, team spaces). Section heading of the language picker.",
@@ -2766,6 +2856,11 @@
     },
     "audit.action.auth_identity_linked": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: added a new way to sign in to the account (an account at the sign-in provider).",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "audit.action.auth_identity_removed": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: removed a sign-in method from the account.",
       "tone": "calm",
       "maxLength": 80
     },

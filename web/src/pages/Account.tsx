@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { client, unwrap } from '../api/client'
-import { useApi } from '../api/useApi'
+import { useSearchParams } from 'react-router'
+import { client, RuumApiError, unwrap, type Schemas } from '../api/client'
+import { useApi, type ApiState } from '../api/useApi'
+import { loginLanguage, loginUrl, type Idp } from '../app/auth'
+import { browser } from '../app/browser'
 import { useSession } from '../app/useSession'
 import { StartTeamDialog } from '../app/Shell'
 import { useTenant } from '../app/tenant'
@@ -9,6 +12,7 @@ import {
   Actions,
   Badge,
   Button,
+  ButtonAnchor,
   Card,
   Code,
   ConfirmButton,
@@ -22,6 +26,7 @@ import {
   ListRow,
   ListRowMain,
   Loaded,
+  Note,
   Notice,
   PageBody,
   Row,
@@ -37,12 +42,32 @@ import { LANGUAGES, PSEUDO_LOCALE, t, useLocale, type MessageKey } from '../i18n
 
 const providerNames: Record<string, MessageKey> = { google: 'account.provider.google', microsoft: 'account.provider.microsoft', passkey: 'account.provider.passkey' }
 
+const addProviders: { idp: Idp; label: MessageKey }[] = [
+  { idp: 'passkey', label: 'account.identities.add.passkey' },
+  { idp: 'google', label: 'account.identities.add.google' },
+  { idp: 'microsoft', label: 'account.identities.add.microsoft' },
+]
+
+function identityLabel(i: Schemas['Identity']): string {
+  return providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : (i.provider ?? i.issuer)
+}
+
 /** The account page: profile, sign-in methods, sessions, app passwords and new team tenants. */
 export function AccountPage() {
   const { me } = useSession()
+  const [searchParams, setSearchParams] = useSearchParams()
   const identities = useApi(() => unwrap(client.GET('/v1/me/identities')), [])
   const sessions = useApi(() => unwrap(client.GET('/v1/me/sessions')), [])
   const [notice, setNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    const linked = searchParams.get('linked')
+    if (linked !== 'added' && linked !== 'already_linked') return
+    setNotice(t(linked === 'added' ? 'account.identity.added' : 'account.identity.alreadyLinked'))
+    const next = new URLSearchParams(searchParams)
+    next.delete('linked')
+    setSearchParams(next, { replace: true })
+  }, [searchParams, setSearchParams])
 
   return (
     <PageBody>
@@ -66,34 +91,7 @@ export function AccountPage() {
 
       <LanguageCard />
 
-      <Card aria-labelledby="identities-title">
-        <h2 id="identities-title">{t('account.identities')}</h2>
-        <Loaded state={identities}>
-          {({ items }) => (
-            <List>
-              {items.map((i) => (
-                <ListRow key={i.id}>
-                  <ListRowMain>
-                    {providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : (i.provider ?? i.issuer)}
-                    {i.email && (
-                      <Text as="span" tone="muted">
-                        {' '}
-                        {t('account.identity.email', { email: i.email })}
-                      </Text>
-                    )}
-                  </ListRowMain>
-                  <Text as="span" tone="muted" size="sm">
-                    {t('account.identity.linked', { when: formatDay(i.linked_at) })}
-                  </Text>
-                </ListRow>
-              ))}
-            </List>
-          )}
-        </Loaded>
-        <Text tone="muted" size="sm">
-          {t('account.identities.note')}
-        </Text>
-      </Card>
+      <IdentitiesCard identities={identities} onNotice={setNotice} />
 
       <Card aria-labelledby="sessions-title">
         <h2 id="sessions-title">{t('account.sessions')}</h2>
@@ -134,6 +132,207 @@ export function AccountPage() {
       <AppPasswords />
       <NewTeam />
     </PageBody>
+  )
+}
+
+function FreshSignInNote() {
+  const { language, preference } = useLocale()
+  const href = loginUrl('/account', undefined, loginLanguage(language, preference))
+  return (
+    <Note
+      role="alert"
+      tone="warning"
+      action={<ButtonAnchor href={href}>{t('account.identities.signInAgain.button')}</ButtonAnchor>}
+    >
+      {t('account.identities.signInAgain')}
+    </Note>
+  )
+}
+
+function IdentitiesCard({
+  identities,
+  onNotice,
+}: {
+  identities: ApiState<{ items: Schemas['Identity'][] }>
+  onNotice: (text: string) => void
+}) {
+  const [adding, setAdding] = useState(false)
+  const [removing, setRemoving] = useState<Schemas['Identity'] | null>(null)
+
+  return (
+    <Card aria-labelledby="identities-title">
+      <Toolbar>
+        <h2 id="identities-title">{t('account.identities')}</h2>
+        <Button onClick={() => setAdding(true)}>{t('account.identities.add')}</Button>
+      </Toolbar>
+      <Loaded state={identities}>
+        {({ items }) => (
+          <>
+            <List>
+              {items.map((i) => {
+                const label = identityLabel(i)
+                return (
+                  <ListRow key={i.id}>
+                    <ListRowMain>
+                      {label}
+                      {i.email && (
+                        <Text as="span" tone="muted">
+                          {' '}
+                          {t('account.identity.email', { email: i.email })}
+                        </Text>
+                      )}
+                      {i.email && !i.email_verified && (
+                        <>
+                          {' '}
+                          <Badge tone="warning">{t('account.notVerified')}</Badge>
+                        </>
+                      )}
+                    </ListRowMain>
+                    <Row gap={3} align="center">
+                      <Text as="span" tone="muted" size="sm">
+                        {t('account.identity.linked', { when: formatDay(i.linked_at) })}
+                      </Text>
+                      {items.length > 1 && (
+                        <Button
+                          size="sm"
+                          aria-label={t('account.identity.remove.named', { name: label })}
+                          onClick={() => setRemoving(i)}
+                        >
+                          {t('account.identity.remove')}
+                        </Button>
+                      )}
+                    </Row>
+                  </ListRow>
+                )
+              })}
+            </List>
+            <Text tone="muted" size="sm">
+              {items.length <= 1 ? t('account.identities.keepOne') : t('account.identities.note')}
+            </Text>
+          </>
+        )}
+      </Loaded>
+      {adding && <AddIdentityDialog onClose={() => setAdding(false)} />}
+      {removing && (
+        <RemoveIdentityDialog
+          identity={removing}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            setRemoving(null)
+            onNotice(t('account.identity.removed'))
+            identities.reload()
+          }}
+        />
+      )}
+    </Card>
+  )
+}
+
+function AddIdentityDialog({ onClose }: { onClose: () => void }) {
+  const { language, preference } = useLocale()
+  const [busy, setBusy] = useState<Idp | null>(null)
+  const [error, setError] = useState<unknown>()
+
+  async function start(idp: Idp) {
+    setBusy(idp)
+    setError(undefined)
+    try {
+      const lang = loginLanguage(language, preference)
+      const res = await unwrap(
+        client.POST('/v1/me/identities/link', {
+          body: {
+            idp,
+            return_to: '/account',
+            ...(lang ? { ui_locales: lang } : {}),
+          },
+        }),
+      )
+      browser.assign(res.authorize_url)
+    } catch (err) {
+      setError(err)
+      setBusy(null)
+    }
+  }
+
+  return (
+    <Dialog title={t('account.identities.add.title')} open onClose={() => !busy && onClose()} closeDisabled={busy !== null}>
+      <Stack gap={4}>
+        <Text tone="muted">{t('account.identities.add.intro')}</Text>
+        <Stack gap={2}>
+          {addProviders.map((p, i) => (
+            <Button
+              key={p.idp}
+              wide
+              variant={i === 0 ? 'primary' : 'secondary'}
+              busy={busy === p.idp}
+              disabled={busy !== null}
+              onClick={() => start(p.idp)}
+            >
+              {t(p.label)}
+            </Button>
+          ))}
+        </Stack>
+        {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (
+          <FreshSignInNote />
+        ) : (
+          <ErrorNote error={error} />
+        )}
+        <Actions>
+          <Button disabled={busy !== null} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
+  )
+}
+
+function RemoveIdentityDialog({
+  identity,
+  onClose,
+  onRemoved,
+}: {
+  identity: Schemas['Identity']
+  onClose: () => void
+  onRemoved: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const label = identityLabel(identity)
+
+  async function remove() {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await unwrap(client.DELETE('/v1/me/identities/{identity_id}', { params: { path: { identity_id: identity.id } } }))
+      onRemoved()
+    } catch (err) {
+      setError(err)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={t('account.identity.remove.title')} open onClose={() => !busy && onClose()} closeDisabled={busy}>
+      <Stack gap={4}>
+        <Text>{t('account.identity.remove.message', { name: label })}</Text>
+        {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (
+          <FreshSignInNote />
+        ) : error instanceof RuumApiError && error.hint === 'last_identity' ? (
+          <ErrorNote error={error} text={t('account.identity.remove.last')} />
+        ) : (
+          <ErrorNote error={error} />
+        )}
+        <Actions>
+          <Button disabled={busy} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant="danger" busy={busy} disabled={busy} onClick={remove}>
+            {t('account.identity.remove.confirm')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
   )
 }
 

@@ -404,6 +404,9 @@ pub struct TenantFixture {
     pub invitation_email: String,
     /// The web session of `member`.
     pub session: Uuid,
+    /// A second linked identity of `member`, removable without leaving the account with none
+    /// (card A-34).
+    pub identity: Uuid,
     /// The WebDAV app password of `member` in this tenant, and its secret.
     pub app_password: AppPasswordId,
     pub app_password_secret: String,
@@ -501,6 +504,7 @@ impl TenantFixture {
             invitation_token: format!("{prefix}-invitation-token-{}", Uuid::now_v7().simple()),
             invitation_email: format!("{prefix}-invitee-{world}@example.test"),
             session: Uuid::now_v7(),
+            identity: Uuid::now_v7(),
             app_password: AppPasswordId::new(),
             app_password_secret: format!("ruum_app_{prefix}{}", Uuid::now_v7().simple()),
             agent_key: AgentKeyId::new(),
@@ -599,6 +603,7 @@ impl TenantFixture {
             self.invitation_token.clone(),
             self.invitation_email.clone(),
             self.session.to_string(),
+            self.identity.to_string(),
             self.app_password.to_string(),
             self.app_password_secret.clone(),
             self.agent_key.to_string(),
@@ -963,6 +968,31 @@ mod seed {
                 csrf: ruum_core::identity::csrf_token(&secret),
                 session: secret,
             };
+        }
+        // A second linked identity of `member` (card A-34), so `removeMyIdentity` can delete it
+        // while keeping `member`'s first identity.
+        let (s2, sid, prefix) = (s.clone(), t.session, t.prefix);
+        if let Some(ruum_core::identity::LinkIdentityOutcome::Linked(extra)) =
+            step("member second identity", async move {
+                s2.identity
+                    .link_identity(
+                        member,
+                        sid,
+                        &VerifiedLogin {
+                            issuer: ISSUER.into(),
+                            subject: format!("{prefix}-member-extra-{}", uuid::Uuid::now_v7()),
+                            email: None,
+                            email_verified: false,
+                            name: None,
+                            id_token: None,
+                        },
+                        &ruum_core::audit::events::ClientInfo::default(),
+                    )
+                    .await
+            })
+            .await
+        {
+            t.identity = extra.id;
         }
         let member_ctx = ctx(tid, Actor::user(member));
 

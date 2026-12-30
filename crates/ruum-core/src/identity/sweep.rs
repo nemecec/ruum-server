@@ -9,6 +9,7 @@
 //! | `idempotency_keys` | expired keys |
 //! | `sessions` | sessions that ended or expired more than [`OLD_SESSION_DAYS`] days ago |
 //! | `session_tenants` | markers of sessions that ended or expired, or are gone (decision 0003-4) |
+//! | `identity_link_flows` | expired identity-link flows (card A-34) |
 //! | `public_query_limits` | expired 1-minute public query rate-limit windows older than 10 minutes (card PUBQ-2) |
 //!
 //! `ruum-server` runs [`run`] when it has a database.
@@ -31,6 +32,7 @@ pub struct Swept {
     pub idempotency_keys: u64,
     pub sessions: u64,
     pub session_tenants: u64,
+    pub identity_link_flows: u64,
     pub public_query_limits: u64,
 }
 
@@ -90,6 +92,11 @@ async fn sweep_here(pool: &PgPool) -> Result<Swept> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let identity_link_flows =
+        sqlx::query("delete from identity_link_flows where expires_at < now()")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
     // Expired 1-minute windows of shared public query limits (card PUBQ-2, migration 0041).
     let public_query_limits = sqlx::query(
         "delete from public_query_limits where window_start < now() - interval '10 minutes'",
@@ -105,6 +112,7 @@ async fn sweep_here(pool: &PgPool) -> Result<Swept> {
         idempotency_keys,
         sessions,
         session_tenants,
+        identity_link_flows,
         public_query_limits,
     })
 }
@@ -258,6 +266,29 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
+        // Identity link flows (card A-34): one expired, one still valid.
+        let live_session: Uuid = sqlx::query_scalar(
+            "select id from sessions where user_id = $1 and ended_at is null \
+             and expires_at > now() limit 1",
+        )
+        .bind(u)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        for (hash, offset) in [(21u8, "-5 minutes"), (22u8, "5 minutes")] {
+            sqlx::query(
+                "insert into identity_link_flows (state_hash, tenant_id, user_id, session_id, \
+                 expires_at) values ($1, $2, $3, $4, now() + $5::interval)",
+            )
+            .bind(vec![hash; 32])
+            .bind(t)
+            .bind(u)
+            .bind(live_session)
+            .bind(offset)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
         // Public query limit windows: one expired (>10 min old), one current.
         for (bucket, offset) in [("ip:old", "-15 minutes"), ("ip:new", "-1 minute")] {
             sqlx::query(
@@ -283,6 +314,7 @@ mod tests {
                 idempotency_keys: 1,
                 sessions: 2,
                 session_tenants: 4,
+                identity_link_flows: 1,
                 public_query_limits: 1,
             }
         );

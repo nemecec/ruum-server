@@ -1,5 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { browser } from '../../app/browser'
 import { db } from '../../mocks/db'
 import { dialog, personal, renderApp } from '../render'
 
@@ -13,6 +14,67 @@ describe('account page', () => {
     expect(within(methods).getByText('Passkey')).toBeInTheDocument()
     const sessions = screen.getByRole('region', { name: 'Signed-in devices' })
     expect(await within(sessions).findByText('This device')).toBeInTheDocument()
+  })
+
+  it('adds a way to sign in and navigates to the authorize URL', async () => {
+    const assign = vi.spyOn(browser, 'assign').mockImplementation(() => {})
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    await user.click(within(methods).getByRole('button', { name: 'Add a way to sign in' }))
+    const d = await dialog('Add a way to sign in')
+    await user.click(within(d).getByRole('button', { name: 'Add Microsoft' }))
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
+    expect(assign.mock.calls[0][0]).toContain('idp_hint=microsoft')
+    assign.mockRestore()
+  })
+
+  it('asks for a fresh sign-in when the session is older than 10 minutes', async () => {
+    db.freshSignIn = false
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    await user.click(within(methods).getByRole('button', { name: 'Add a way to sign in' }))
+    const d = await dialog('Add a way to sign in')
+    await user.click(within(d).getByRole('button', { name: 'Add Google' }))
+    const alert = await within(d).findByRole('alert')
+    expect(alert).toHaveTextContent('sign in again before changing your ways to sign in')
+    const link = within(alert).getByRole('link', { name: 'Sign in again' })
+    expect(link).toHaveAttribute('href', '/v1/auth/login?return_to=%2Faccount')
+  })
+
+  it('shows a confirmation banner when returning from linking', async () => {
+    const { router } = renderApp(`${personal}/account?linked=added`)
+    expect(await screen.findByText('Added the new way to sign in.')).toBeInTheDocument()
+    await waitFor(() => expect(router.state.location.search).toBe(''))
+  })
+
+  it('shows a notice when the linked method was already on the account', async () => {
+    const { router } = renderApp(`${personal}/account?linked=already_linked`)
+    expect(await screen.findByText('This way to sign in is already linked to your account.')).toBeInTheDocument()
+    await waitFor(() => expect(router.state.location.search).toBe(''))
+  })
+
+  it('removes a sign-in method while keeping the last one', async () => {
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
+    const d = await dialog('Remove this sign-in method?')
+    await user.click(within(d).getByRole('button', { name: 'Remove sign-in method' }))
+    expect(await screen.findByText('Removed the sign-in method.')).toBeInTheDocument()
+    expect(db.identities).toHaveLength(1)
+    expect(await within(methods).findByText('Keep at least one way to sign in. Add another one before removing this one.')).toBeInTheDocument()
+    expect(within(methods).queryByRole('button', { name: /Remove sign-in method/ })).not.toBeInTheDocument()
+  })
+
+  it('asks for a fresh sign-in when removing with an older session', async () => {
+    db.freshSignIn = false
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
+    const d = await dialog('Remove this sign-in method?')
+    await user.click(within(d).getByRole('button', { name: 'Remove sign-in method' }))
+    const alert = await within(d).findByRole('alert')
+    expect(alert).toHaveTextContent('sign in again before changing your ways to sign in')
+    expect(within(alert).getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', '/v1/auth/login?return_to=%2Faccount')
   })
 
   it('ends another session', async () => {

@@ -8,6 +8,8 @@
 /// share-link token, and expects `403 user_required` both times.
 pub const USER_ONLY_OPERATIONS: &[&str] = &[
     "listMyIdentities",
+    "startIdentityLink",
+    "removeMyIdentity",
     "listMySessions",
     "updateMyPreferences",
     "endSession",
