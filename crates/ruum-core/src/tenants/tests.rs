@@ -4408,8 +4408,9 @@ mod email_grants {
             }
             let (_, again) = invite(format!("again-{both}@example.test")).await;
             assert_eq!(exact[1].0, both);
-            let refused = a.tenants.accept_invitation(&Actor::user(both), &exact[1].1);
-            assert_eq!(code(refused.await), ErrorCode::NotFound);
+            let me = Actor::user(both);
+            let refused = a.tenants.accept_invitation(&me, &exact[1].1).await;
+            assert_eq!(code(refused), ErrorCode::NotFound);
             for (who, token) in [(current, &exact[0].1), (both, &again)] {
                 let accepted = a.tenants.accept_invitation(&Actor::user(who), token).await;
                 assert_eq!(accepted.unwrap().role, Admin);
