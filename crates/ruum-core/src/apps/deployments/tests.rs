@@ -4694,3 +4694,38 @@ async fn old_stuck_previews_end_only_when_the_operator_says_so() {
         assert_eq!((state, index.is_some()), (want, kept));
     }
 }
+
+/// Card LR-4: a publish and a rollback tell which deployment they replaced; the first publish
+/// replaces none.
+#[tokio::test]
+async fn a_release_tells_which_deployment_it_replaced() {
+    #[derive(Default)]
+    struct Told(Mutex<Vec<(Uuid, Uuid)>>);
+    impl SandboxReleaseNotice for Told {
+        fn released(&self, old: Uuid, live: DeploymentRow) {
+            self.0.lock().unwrap().push((old, live.id));
+        }
+    }
+    let w = world().await;
+    let told = Arc::new(Told::default());
+    w.s.apps.set_sandbox_release_notice(told.clone());
+    let app = w.app("Handoff").await;
+    let files: &[(&str, &[u8])] = &[("app.yaml", MANIFEST), ("index.html", INDEX)];
+    let mut live = Vec::new();
+    for name in ["one", "two"] {
+        let site = w.folder(name, files).await;
+        let preview = w.preview(app, site, None).await;
+        let Published::Live(l) = w.publish(&w.m(), app, preview.id).await.unwrap() else {
+            panic!("a person's publish is live");
+        };
+        live.push(l.id);
+    }
+    assert_eq!(*told.0.lock().unwrap(), [(live[0], live[1])]);
+    let Published::Live(back) = w.publish(&w.m(), app, live[0]).await.unwrap() else {
+        panic!("a person's rollback is live");
+    };
+    assert_eq!(
+        *told.0.lock().unwrap(),
+        [(live[0], live[1]), (live[1], back.id)]
+    );
+}

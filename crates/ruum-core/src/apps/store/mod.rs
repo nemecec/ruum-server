@@ -282,6 +282,25 @@ pub struct LiveJobs {
     pub deployment_id: Uuid,
 }
 
+/// A sandbox slot that names an instance of a deployment that no longer serves
+/// ([`AppStore::retired_sandbox_slots`], card LR-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetiredSandboxSlot {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub environment: Environment,
+    pub instance_id: Uuid,
+    pub secrets_rev: Option<i64>,
+}
+
+impl RetiredSandboxSlot {
+    /// Its place in the order of the pages.
+    pub fn key(&self) -> (TenantId, Uuid) {
+        (self.tenant_id, self.deployment_id)
+    }
+}
+
 /// A new deployment. A `live` one with state `live` is a release: the store writes a version of
 /// the app node (encoding `app_release_v1`), makes it the app's live deployment and fixes the
 /// slug, in one transaction.
@@ -1865,6 +1884,17 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         instance: Uuid,
     ) -> Result<bool>;
+
+    /// The next `limit` slots of all tenants, in the order of their keys after `after` (`None`:
+    /// from the first), that name an instance and whose deployment no longer serves: not the live
+    /// one of its app, and no preview that is ready or still runs its stages before its expiry
+    /// (card LR-4). For the sweep of the platform, not for a tenant's call.
+    async fn retired_sandbox_slots(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RetiredSandboxSlot>>;
 
     /// Whether the slot's instance `ended`, which ended by itself, may be replaced now (card
     /// SANDBOX-2, RUNTIME-2; `crash`: the app caused the end). True records the restart by

@@ -672,6 +672,8 @@ pub struct AppService {
     changed: tokio::sync::Notify,
     /// The hooks called when the live deployment changes (card B-2; empty by default).
     hooks: std::sync::RwLock<Vec<Arc<dyn deployments::LiveReleaseHook>>>,
+    /// Told after each release that replaced a live deployment (card LR-4; none by default).
+    sandbox_release: std::sync::RwLock<Option<Arc<dyn deployments::SandboxReleaseNotice>>>,
     /// Where a deployment writes the suggestions of its `telemetry-privacy.yaml` (card O-2;
     /// set by `telemetry::query::install`, none by default: the file is still checked).
     privacy: std::sync::RwLock<Option<Arc<dyn crate::telemetry::classes::PrivacySuggestions>>>,
@@ -834,6 +836,7 @@ impl AppService {
             deps,
             changed: tokio::sync::Notify::new(),
             hooks: std::sync::RwLock::new(Vec::new()),
+            sandbox_release: std::sync::RwLock::new(None),
             privacy: std::sync::RwLock::new(None),
             deploy_slots: deployments::DeploySlots::new(
                 deployments::TENANT_DEPLOYS,
@@ -1000,6 +1003,21 @@ impl AppService {
     /// [`deployments::LiveReleaseHook`]).
     pub fn add_live_hook(&self, hook: Arc<dyn deployments::LiveReleaseHook>) {
         self.hooks.write().expect("hook lock").push(hook);
+    }
+
+    /// Sets who is told after a release that replaced a live deployment (card LR-4).
+    pub fn set_sandbox_release_notice(&self, notice: Arc<dyn deployments::SandboxReleaseNotice>) {
+        *self
+            .sandbox_release
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    }
+
+    fn sandbox_release_notice(&self) -> Option<Arc<dyn deployments::SandboxReleaseNotice>> {
+        self.sandbox_release
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Turns on the database bindings (card B-1d; [`install_database_bindings`]).

@@ -5650,3 +5650,206 @@ async fn a_hanging_egress_listener_does_not_stop_the_sweep() {
         d.sweep().await;
     }
 }
+
+/// An app that is released again and again on a node with room for one of its pods (card LR-4):
+/// the app directory over this driver, asked by a visitor all the time.
+struct SmallNode {
+    w: World,
+    store: Arc<ruum_core::apps::store::memory::MemoryAppStore>,
+    ctx: ruum_core::Context,
+    app: NodeId,
+    live: Option<ruum_core::apps::store::DeploymentRow>,
+}
+
+impl SmallNode {
+    async fn new() -> Self {
+        use ruum_core::apps::{settings::AppSettings, store::AppStore, store::NewApp};
+        let w = world(false).await;
+        w.fake.room.store(1, Ordering::SeqCst);
+        let store = Arc::new(ruum_core::apps::store::memory::MemoryAppStore::new(None));
+        let ctx = ruum_core::Context {
+            tenant: TenantId::new(),
+            actor: ruum_core::Actor::user(ruum_core::ids::UserId::new()),
+            scope: None,
+            idempotency_key: None,
+        };
+        let app = NodeId::new();
+        let new = NewApp {
+            node_id: app,
+            slug: "small-node".into(),
+            settings: AppSettings::default(),
+        };
+        store.insert_app(&ctx, new).await.unwrap().unwrap();
+        Self {
+            w,
+            store,
+            ctx,
+            app,
+            live: None,
+        }
+    }
+
+    fn directory(&self) -> ruum_core::apps::sandboxes::SandboxDirectory {
+        use ruum_core::apps::sandboxes::{SandboxDirectory, SpecMaker, Upstream};
+        let specs = self.w.service(self.identity(uuid::Uuid::nil()), None);
+        let spec: SpecMaker = Arc::new(move |row| {
+            let mut spec = specs.clone();
+            spec.identity.deployment = row.id;
+            Box::pin(async move { Some(spec) })
+        });
+        SandboxDirectory::new(
+            self.store.clone(),
+            self.w.driver(Arc::new(MemoryUsage::new())),
+            Arc::new(|_| {
+                Some(Upstream {
+                    host: "sandbox.internal".into(),
+                    port: 8080,
+                })
+            }),
+        )
+        .with_spec_maker(spec)
+    }
+
+    fn identity(&self, deployment: uuid::Uuid) -> WorkloadIdentity {
+        WorkloadIdentity {
+            tenant: self.ctx.tenant,
+            app: self.app,
+            deployment,
+            environment: Environment::Live,
+        }
+    }
+
+    /// The next version goes live: the deployment that it replaced, and the new one.
+    async fn publish(&mut self) -> (Option<uuid::Uuid>, ruum_core::apps::store::DeploymentRow) {
+        use ruum_core::apps::store::{
+            AppStore, Archive, DeploymentSource, DeploymentState, Environment, NewDeployment,
+            Release, ReleaseKind,
+        };
+        let old = self.live.as_ref().map(|d| d.id);
+        let id = uuid::Uuid::now_v7();
+        let new = NewDeployment {
+            id,
+            app_node_id: self.app,
+            environment: Environment::Live,
+            state: DeploymentState::Live,
+            short_id: id.simple().to_string()[24..].to_owned(),
+            label: None,
+            draft: None,
+            source: DeploymentSource {
+                kind: "folder".into(),
+                node_id: None,
+                version_id: None,
+                files: None,
+            },
+            archive: Archive {
+                content_hash: [7; 32],
+                size: 1,
+                chunks: Vec::new(),
+            },
+            manifest: Some(serde_json::json!({ "runtime": "node22" })),
+            stages: serde_json::json!([]),
+            migrations: serde_json::json!([]),
+            published_from: None,
+            expires_at: None,
+            image_digest: None,
+            new_chunks: Vec::new(),
+        };
+        let release = Release {
+            kind: ReleaseKind::Publish,
+            expected_live: old,
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        let done = self.store.release(&self.ctx, new, release).await.unwrap();
+        self.live = Some(done.deployment.clone());
+        (old, done.deployment)
+    }
+
+    /// Asks for `row` until it answers.
+    async fn visit(
+        &self,
+        d: &ruum_core::apps::sandboxes::SandboxDirectory,
+        row: &ruum_core::apps::store::DeploymentRow,
+    ) {
+        use ruum_core::identity::app_sign_in::{AppEnv, wire::UpstreamAnswer, wire::UpstreamQuery};
+        let q = UpstreamQuery {
+            tenant_id: row.tenant_id,
+            app_id: row.app_node_id,
+            deployment_id: row.id,
+            environment: AppEnv::Live,
+        };
+        let begun = Instant::now();
+        while !matches!(d.upstream(&q).await.unwrap(), UpstreamAnswer::Ready { .. }) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(90),
+                "it never came up"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// How long the app is down after a publish. `sweep`: as before card LR-4, where only a sweep
+    /// stopped the old instance, that long after the publish (`d` then has no drain).
+    async fn down(
+        &mut self,
+        d: &ruum_core::apps::sandboxes::SandboxDirectory,
+        sweep: Option<Duration>,
+    ) -> Duration {
+        use ruum_core::apps::deployments::SandboxReleaseNotice;
+        let (old, live) = self.publish().await;
+        let begun = Instant::now();
+        if sweep.is_none()
+            && let Some(old) = old
+        {
+            d.released(old, live.clone());
+        }
+        tokio::join!(self.visit(d, &live), async {
+            if let Some(after) = sweep {
+                tokio::time::sleep(after).await;
+                d.sweep().await;
+            }
+        });
+        begun.elapsed()
+    }
+}
+
+/// Card LR-4: on a node without room for a second pod the old one makes room for the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_on_a_full_node_does_not_wait_for_the_drain() {
+    let mut n = SmallNode::new().await;
+    let d = n
+        .directory()
+        .with_release_drain(Duration::from_secs(60), Duration::from_secs(1));
+    n.down(&d, None).await;
+    let down = n.down(&d, None).await;
+    assert!(down >= Duration::from_millis(900), "{down:?}");
+    assert!(down < Duration::from_secs(20), "{down:?}");
+}
+
+/// The times of card LR-4, before and now:
+/// `cargo test -p ruum-runtime --test kube -- --ignored --nocapture down_time_on_a_full_node`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement of about two minutes"]
+async fn down_time_on_a_full_node() {
+    let mut n = SmallNode::new().await;
+    let d = n
+        .directory()
+        .with_release_drain(Duration::ZERO, Duration::ZERO);
+    n.down(&d, None).await;
+    for after in [0, 15, 30] {
+        let down = n.down(&d, Some(Duration::from_secs(after))).await;
+        println!("before, a sweep {after} s after the publish: down for {down:.1?}");
+    }
+    let d = n.directory();
+    for _ in 0..2 {
+        println!("now: down for {:.1?}", n.down(&d, None).await);
+    }
+    n.w.fake.room.store(0, Ordering::SeqCst);
+    println!(
+        "now, with room for two: down for {:.1?}",
+        n.down(&d, None).await
+    );
+}

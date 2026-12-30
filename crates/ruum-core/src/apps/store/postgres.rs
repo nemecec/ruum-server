@@ -1016,6 +1016,31 @@ pub(crate) fn open_previews_sql_of(columns: &str, after: bool) -> String {
     )
 }
 
+/// The statement of one page of [`AppStore::retired_sandbox_slots`] (card LR-4): `$1` now, `$2`
+/// limit and, `after`, the cursor `$3` (tenant) and `$4` (deployment). The predicate of
+/// `sandbox_slots_instance_idx` (migration 0101) is repeated word for word, and the cursor has its
+/// own statement, as in [`open_previews_sql`]. The environment is not in the cursor: a deployment
+/// has one, and under row security Postgres takes no comparison of an enum as an index bound.
+pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
+    let cursor = if after {
+        "and (s.tenant_id, s.deployment_id) > ($3, $4) "
+    } else {
+        ""
+    };
+    format!(
+        "select s.tenant_id, d.app_node_id, s.deployment_id, s.environment::text as environment, \
+         s.instance_id, s.secrets_rev from sandbox_slots s \
+         join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
+         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+         where s.instance_id is not null {cursor}\
+         and not (s.environment = d.environment and case d.environment \
+          when 'live' then d.state = 'live' and a.live_deployment_id is not distinct from d.id \
+          else d.state in ('pending', 'running', 'ready') \
+           and (d.expires_at is null or d.expires_at > $1) end) \
+         order by s.tenant_id, s.deployment_id limit $2"
+    )
+}
+
 /// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
 /// settings back ([`AppStore::set_approval`]).
 async fn approval_in(
@@ -2248,6 +2273,41 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn retired_sandbox_slots(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RetiredSandboxSlot>> {
+        let mut tx = begin_system(&self.pool).await?;
+        sqlx::query("set local statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
+        let sql = retired_sandbox_slots_sql(after.is_some());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(i64::from(limit));
+        if let Some((tenant, deployment)) = after {
+            q = q.bind(tenant).bind(deployment);
+        }
+        let rows = q.fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                let env: String = r.try_get("environment")?;
+                Ok(RetiredSandboxSlot {
+                    tenant_id: r.try_get("tenant_id")?,
+                    app_node_id: r.try_get("app_node_id")?,
+                    deployment_id: r.try_get("deployment_id")?,
+                    environment: Environment::parse(&env)
+                        .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
+                    instance_id: r.try_get("instance_id")?,
+                    secrets_rev: r.try_get("secrets_rev")?,
+                })
+            })
+            .collect()
     }
 
     async fn admit_sandbox_restart(

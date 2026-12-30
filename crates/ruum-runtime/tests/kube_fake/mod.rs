@@ -249,6 +249,9 @@ pub struct Fake {
     pub log_gone_answers: AtomicU32,
     /// Every log request answers "waiting to start" (a pod that waits long for its node).
     pub log_never_ready: AtomicBool,
+    /// How many pods run at once at most (0: no bound); the next ones stay `Pending`, as on a node
+    /// without room (card LR-4).
+    pub room: AtomicU32,
     /// Told when the held read has its answer (from before any later write).
     pub get_held: Notify,
     /// Lets the held read answer.
@@ -426,6 +429,7 @@ impl Fake {
             put_release: Notify::new(),
             log_gone: AtomicU32::new(0),
             log_gone_answers: AtomicU32::new(0),
+            room: AtomicU32::new(0),
             log_never_ready: AtomicBool::new(false),
             get_held: Notify::new(),
             get_release: Notify::new(),
@@ -617,6 +621,12 @@ impl Fake {
     /// Changes a stored pod's status as the kubelet would (a late or partial status write).
     pub fn edit_pod_status(&self, ns: &str, name: &str, f: impl FnOnce(&mut Value)) {
         self.set_pod(&(ns.to_owned(), name.to_owned()), |p| f(&mut p["status"]));
+    }
+
+    fn has_room(&self) -> bool {
+        let room = self.room.load(Ordering::SeqCst) as usize;
+        let runs = |p: &&Value| p.pointer("/status/phase") == Some(&json!("Running"));
+        room == 0 || self.pods().iter().filter(runs).count() < room
     }
 
     pub fn pods(&self) -> Vec<Value> {
@@ -1710,6 +1720,9 @@ async fn kubelet(f: Arc<Fake>, key: (String, String), log: Arc<LogBuf>) {
         "10.244.0.{}",
         f.next_ip.fetch_add(1, Ordering::SeqCst) % 250 + 2
     );
+    while !f.has_room() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let started_at = now_rfc3339();
     f.set_pod(&key, |p| {
         p["status"] = json!({
