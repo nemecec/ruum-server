@@ -729,7 +729,7 @@ const NO_PROVEN_RELEASE: &str = "no_proven_release";
 /// Why Ruum did not go back, for people.
 const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that the older \
      version ran on the database as it is now. Here it cannot, for one of two reasons. Either the \
-     database was made after the older version went live. Or the older version went live more \
+     app got another database after the older version was live. Or the older version went live more \
      than 90 days ago and a migration ran within a day of that: Ruum keeps the exact order of \
      changes for 90 days, so it cannot tell which of the two came first.";
 const LEFT_LIVE_TEXT: &str = "Ruum left it live: one visitor alone can make an app stop or \
@@ -784,6 +784,8 @@ async fn proven(
 /// Where an automatic rollback goes back to.
 pub(super) struct RollbackTarget {
     pub(super) deployment: DeploymentRow,
+    /// When it stopped being live.
+    pub(super) ended: OffsetDateTime,
     /// The releases between the live one and the target, newest first: none is proven.
     skipped: Vec<Uuid>,
     /// A release after the target changed the schema of a database.
@@ -844,6 +846,7 @@ pub(super) async fn proven_target(
         if row.artifacts_reclaimed_at.is_none() && proven(store, &row, ended).await? {
             return Ok(Some(RollbackTarget {
                 deployment: row,
+                ended,
                 skipped,
                 crossed_migration,
             }));
@@ -975,6 +978,7 @@ async fn decide(
         deployment: prev_dep,
         skipped,
         crossed_migration,
+        ..
     }) = proven_target(&**store, &live_dep).await?
     else {
         return blocked(
