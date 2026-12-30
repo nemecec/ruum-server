@@ -2150,10 +2150,11 @@ async fn a_server_of_the_release_before_refuses_a_new_approval() {
     };
     let e = check_bound(&a, &d.archive.content_hash, &before).unwrap_err();
     assert_eq!(hint(&e).as_deref(), Some("approval_stale"), "{e:?}");
-    // Also the servers of PUBLISH-2 (2) and APPROVER (3) compute a different hash. The second does
-    // not know that an agent cannot publish events that nobody saw (card EVT-A).
+    // Also the servers of PUBLISH-2 (2), APPROVER (3) and EVT-A (4) compute a different hash. The
+    // second does not know that an agent cannot publish events that nobody saw, and the page of the
+    // third does not show the class that a planned column has now (card DB-GATE-2).
     let mut e = e;
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(format!("ruum approval {version}\n").as_bytes());
         hasher.update(&canonical);

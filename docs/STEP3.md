@@ -1710,7 +1710,7 @@ published. The limit of one large cell and the classes of children and partition
   version from before, without topics, stays live, and its publish answers `501`); an
   agent's publish that adds or changes topics or subscriptions is `409 conflict`, hint
   `events_need_a_person`, because the approval does not show them; `transports` other than `http` is `409
-  runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4, so approvals from before are stale.
+  runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4 with that card (5 since DB-GATE-2), so approvals from before are stale.
   **The switch for topics (`AppService::set_events_enabled`, no server sets it) may go on only in a release after
   this one, when no server of the release before runs**: such a server publishes a stored preview without a
   look at its topics, and shows them to nobody. An event that an app publishes for a person writes one audit
