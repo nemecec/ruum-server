@@ -344,8 +344,20 @@ gets two separate accounts, and a share to the work address never reaches the Gm
   provider it is and nothing changes.
 - The provider's email, if verified by a trusted provider, is added as a verified address; an
   unverified provider email is added as `pending` (the person can verify it with a code).
-- Removing a sign-in method: allowed while at least one other remains. Adding and removing are
-  audit events, and Ruum emails the primary address.
+  Until an account can have several addresses, a link changes neither the account's address nor
+  its rights: what waits for the new address keeps waiting.
+- A closed server adds only a sign-in method that it would let in.
+- Removing a sign-in method: allowed while at least one other remains that works. Ruum cannot see
+  that a provider is switched off, so the other one counts only when a sign-in of the last 10
+  minutes proves it: the session that asks began with it, or it was added in that time.
+- Removing a sign-in method signs out every other device that signed in with it, and every device
+  for which Ruum does not know the method. The device that removes it stays signed in.
+- A removed sign-in method does not come back by itself: a later sign-in with it gets a new, empty
+  account, also when the address is the same. The person can add it again before that.
+- An account that removes the method with its address does not hold the address any more: shares
+  and invitations to the address do not reach it. The person is told all this before the removal.
+- Adding and removing are audit events, and Ruum emails the addresses that the account had before
+  the change.
 - This replaces Zitadel's "External User Not Found" page with Link and Register: a sign-in from an
   unknown identity creates the account automatically (Zitadel's auto-creation), and joining
   accounts happens only through this signed-in action. The rule above stays: never link by an

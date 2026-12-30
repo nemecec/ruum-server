@@ -123,7 +123,37 @@ fn valid_return_to(r: &str) -> bool {
 pub(super) struct LinkTarget {
     pub user_id: ruum_core::UserId,
     pub session_id: Uuid,
+    /// The provider that the person picked, for the page of a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idp: Option<Idp>,
 }
+
+/// The `idp` values of the contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Idp {
+    Google,
+    Microsoft,
+    Passkey,
+}
+
+impl Idp {
+    fn parse(idp: &str) -> Option<Idp> {
+        match idp {
+            "google" => Some(Idp::Google),
+            "microsoft" => Some(Idp::Microsoft),
+            "passkey" => Some(Idp::Passkey),
+            _ => None,
+        }
+    }
+}
+
+/// The purpose of the seal of a sign-in flow.
+const SIGN_IN_PURPOSE: &str = "login";
+/// The purpose of the seal of a link flow. The two flows share the callback and the form of the
+/// cookie name, but never the seal: a server of the previous release cannot open a link flow, so it
+/// refuses the callback and signs nobody in with the new identity.
+const LINK_PURPOSE: &str = "identity_link";
 
 /// The sealed content of a sign-in (or identity-link) flow cookie: the start of the login and
 /// when it began.
@@ -143,16 +173,15 @@ struct LoginFlow {
     link: Option<LinkTarget>,
 }
 
-/// Seals a sign-in or link flow for its cookie. `None` when the cookie would be longer than
+/// Seals a flow for its cookie, a link flow with a purpose of its own. `None` when the cookie would be longer than
 /// [`LOGIN_COOKIE_MAX`]: only a very long `return_to` makes it so.
-fn seal_login_flow(
-    state: &AppState,
-    name: &str,
-    flow: &LoginFlow,
-    seconds: i64,
-) -> ApiResult<Option<String>> {
+fn seal_login_flow(state: &AppState, name: &str, flow: &LoginFlow) -> ApiResult<Option<String>> {
+    let (purpose, seconds) = match flow.link {
+        Some(_) => (LINK_PURPOSE, LINK_FLOW_SECONDS),
+        None => (SIGN_IN_PURPOSE, LOGIN_SECONDS),
+    };
     let sealed = state.services.tokens.seal(
-        "login",
+        purpose,
         &serde_json::to_value(flow).map_err(|e| Error::Internal(e.to_string()))?,
         seconds,
     )?;
@@ -176,7 +205,7 @@ pub(crate) fn sign_in_can_return_to(state: &AppState, return_to: &str) -> ApiRes
         language: Some(PageLanguage::Et),
         link: None,
     };
-    Ok(seal_login_flow(state, &login_cookie_name(&random), &flow, LOGIN_SECONDS)?.is_some())
+    Ok(seal_login_flow(state, &login_cookie_name(&random), &flow)?.is_some())
 }
 
 /// The name of the cookie of the sign-in flow with this `state`: the prefix and 16 hex of SHA-256
@@ -210,22 +239,31 @@ fn request_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Opens a sealed sign-in flow. `None` when the seal is not valid or has expired.
+/// Opens a sealed flow. `None` when the seal is not valid or has expired.
 fn open_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
-    state
-        .services
-        .tokens
-        .open("login", sealed)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
+    unseal_flow(state, sealed, 0)
 }
 
 /// The same for a flow that may have ended: only for the way back and to count the cookies. Never sign
 /// somebody in with it.
 fn read_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
-    let late = LOGIN_KEEP_SECONDS - LOGIN_SECONDS;
-    let flow = state.services.tokens.open_late("login", sealed, late);
-    flow.ok().and_then(|v| serde_json::from_value(v).ok())
+    unseal_flow(state, sealed, LOGIN_KEEP_SECONDS - LOGIN_SECONDS)
+}
+
+/// The purpose of the seal says what a flow does: a sign-in flow never carries a link target, and a
+/// link flow always does.
+fn unseal_flow(state: &AppState, sealed: &str, late: i64) -> Option<LoginFlow> {
+    let open = |purpose: &str| -> Option<LoginFlow> {
+        let value = state
+            .services
+            .tokens
+            .open_late(purpose, sealed, late)
+            .ok()?;
+        serde_json::from_value(value).ok()
+    };
+    open(SIGN_IN_PURPOSE)
+        .filter(|flow| flow.link.is_none())
+        .or_else(|| open(LINK_PURPOSE).filter(|flow| flow.link.is_some()))
 }
 
 /// The `Set-Cookie` values that clear sign-in cookies before a new flow starts: the legacy
@@ -553,7 +591,7 @@ async fn start_platform_login(
         link: None,
     };
     let name = login_cookie_name(&flow.start.state);
-    let Some(sealed) = seal_login_flow(state, &name, &flow, LOGIN_SECONDS)? else {
+    let Some(sealed) = seal_login_flow(state, &name, &flow)? else {
         let error = bad_request(
             "the address to return to after the sign-in is too long",
             "sign in first at /v1/auth/login, then open the link again",
@@ -649,17 +687,22 @@ async fn callback_page(
         (Problem::Expired, true) => Problem::LinkExpired,
         (Problem::Cancelled, true) => Problem::LinkCancelled,
         (Problem::Failed, true) => Problem::LinkFailed,
-        (Problem::Expired, false) => match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty())
-        {
-            Some(secret)
-                if ruum_core::identity::auth::authenticate_session(&state.services, &secret)
+        (Problem::NotInvited, true) => Problem::LinkNotInvited,
+        (Problem::Expired, false) => {
+            match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
+                Some(secret)
+                    if ruum_core::identity::auth::authenticate_session(
+                        &state.services,
+                        &secret,
+                    )
                     .await
                     .is_ok() =>
-            {
-                Problem::SignedInAlready
+                {
+                    Problem::SignedInAlready
+                }
+                _ => Problem::Expired,
             }
-            _ => Problem::Expired,
-        },
+        }
         (other, _) => other,
     };
     let asked = flow.as_ref().and_then(|f| f.language);
@@ -720,6 +763,31 @@ pub async fn login_callback(
         }
     }
     res
+}
+
+/// The allow-list of a closed server (staging, review 1 B-5): an address that is not on it gets no
+/// user, no personal tenant and no session. An identity that could not sign in is not linked either
+/// (card A-34): the person could take it for a way in and remove the one that works.
+fn check_invited(
+    state: &AppState,
+    login: &ruum_core::identity::VerifiedLogin,
+) -> Result<(), CallbackError> {
+    match &state.config.signup {
+        Some(list) if !list.allows(login.email.as_deref(), login.email_verified) => {
+            Err(login_refused(
+                "email_not_allowed",
+                Problem::NotInvited,
+                HttpError(Error::Api(
+                    ApiError::new(
+                        ErrorCode::Unauthenticated,
+                        "this server is open only to invited addresses, and yours is not one of them",
+                    )
+                    .with_hint("ask the operator to add your address to the allow-list"),
+                )),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The callback without the clearing of the flow cookie. `flow_cookie` is the name of the state
@@ -785,11 +853,7 @@ async fn finish_callback(
     let code = q.code.filter(|c| !c.is_empty()).ok_or_else(|| {
         login_refused(
             "code_missing",
-            if flow.link.is_some() {
-                Problem::LinkFailed
-            } else {
-                Problem::Failed
-            },
+            Problem::Failed,
             bad_request("the code is missing", "start the sign-in again"),
         )
     })?;
@@ -805,24 +869,8 @@ async fn finish_callback(
             let (reason, problem) = code_failure(&e);
             login_refused(reason, problem, HttpError(e))
         })?;
-    // The allow-list of a closed server (staging, review 1 B-5): an address that is not on it
-    // gets no user, no personal tenant and no session. The check runs before the upsert, so
-    // nothing is written for a refused address.
-    if let Some(list) = &state.config.signup
-        && !list.allows(login.email.as_deref(), login.email_verified)
-    {
-        return Err(login_refused(
-            "email_not_allowed",
-            Problem::NotInvited,
-            HttpError(Error::Api(
-                ApiError::new(
-                    ErrorCode::Unauthenticated,
-                    "this server is open only to invited addresses, and yours is not one of them",
-                )
-                .with_hint("ask the operator to add your address to the allow-list"),
-            )),
-        ));
-    }
+    // The check runs before the upsert, so nothing is written for a refused address.
+    check_invited(state, &login)?;
     let user = state.services.identity.upsert_from_login(&login).await?;
     let user_agent = headers
         .get(USER_AGENT)
@@ -835,6 +883,25 @@ async fn finish_callback(
         .identity
         .create_session_signed_in(user.id, user_agent, &login.issuer, &login.subject)
         .await?;
+    // The person can remove this identity while the sign-in runs. The removal ends the sessions
+    // that it finds; one that started without the identity ends here (card A-34).
+    let identity = state.services.identity.session_identity(session.id).await?;
+    if identity.is_none() {
+        // Not found: the removal ended it.
+        let _ = state
+            .services
+            .identity
+            .end_session(user.id, session.id)
+            .await;
+        return Err(login_refused(
+            "identity_removed",
+            Problem::Expired,
+            HttpError(ruum_core::identity::unauthenticated(
+                "this way to sign in was removed",
+                "sign in again",
+            )),
+        ));
+    }
     if let Err(e) = events::sign_in(
         state.services.audit.as_ref(),
         user.home_tenant_id,
@@ -895,6 +962,7 @@ async fn finish_callback(
 ///    the flow row atomically before the OIDC code is exchanged.
 /// 4. Taking another account's identity or trusting an unverified email: enforced inside
 ///    `link_identity`.
+/// 5. An identity that this server would not let in: the allow-list, as for a sign-in.
 async fn finish_link_callback(
     state: &AppState,
     headers: &HeaderMap,
@@ -916,7 +984,13 @@ async fn finish_link_callback(
         })?;
     let who = ruum_core::identity::auth::authenticate_session(&state.services, &session_secret)
         .await
-        .map_err(|e| login_refused("link_session_ended", Problem::LinkSessionEnded, HttpError(e)))?;
+        .map_err(|e| {
+            login_refused(
+                "link_session_ended",
+                Problem::LinkSessionEnded,
+                HttpError(e),
+            )
+        })?;
     if who.user() != Some(target.user_id) || who.session_id != Some(target.session_id) {
         return Err(login_refused(
             "link_session_mismatch",
@@ -962,6 +1036,7 @@ async fn finish_link_callback(
             };
             login_refused(reason, problem, HttpError(e))
         })?;
+    check_invited(state, &login)?;
     let outcome = state
         .services
         .identity
@@ -970,12 +1045,16 @@ async fn finish_link_callback(
         .map_err(|e| {
             let api = e.to_api();
             match api.code {
-                ErrorCode::Conflict => {
-                    login_refused("link_already_taken", Problem::LinkAlreadyTaken, HttpError(e))
-                }
-                ErrorCode::Unauthenticated => {
-                    login_refused("link_session_ended", Problem::LinkSessionEnded, HttpError(e))
-                }
+                ErrorCode::Conflict => login_refused(
+                    "link_already_taken",
+                    Problem::LinkAlreadyTaken(target.idp),
+                    HttpError(e),
+                ),
+                ErrorCode::Unauthenticated => login_refused(
+                    "link_session_ended",
+                    Problem::LinkSessionEnded,
+                    HttpError(e),
+                ),
                 _ => CallbackError {
                     problem: Problem::LinkFailed,
                     error: HttpError(e),
@@ -1220,16 +1299,15 @@ pub async fn start_identity_link(
     JsonBody(body): JsonBody<StartIdentityLinkRequest>,
 ) -> ApiResult<Response> {
     let (user, session_id) = require_web_session_user(&who)?;
-    let return_to = body.return_to.unwrap_or_else(|| "/account".into());
-    if !valid_return_to(&return_to) {
+    let back_to = body.return_to.unwrap_or_else(|| "/account".into());
+    if !valid_return_to(&back_to) {
         return Err(bad_request(
             "return_to must be a relative path of the web UI",
             "use a path such as /account",
         ));
     }
-    if let Some(idp) = &body.idp
-        && !matches!(idp.as_str(), "google" | "microsoft" | "passkey")
-    {
+    let idp = body.idp.as_deref().map(Idp::parse);
+    if idp == Some(None) {
         return Err(bad_request(
             "idp must be google, microsoft or passkey",
             "leave idp out to choose at the identity provider",
@@ -1253,7 +1331,7 @@ pub async fn start_identity_link(
     let mut start = state
         .services
         .oidc
-        .start_login(Some(return_to), body.idp, language)
+        .start_link(Some(back_to), body.idp, language)
         .await?;
     let authorize_url = std::mem::take(&mut start.authorize_url);
     let state_value = start.state.clone();
@@ -1265,10 +1343,11 @@ pub async fn start_identity_link(
         link: Some(LinkTarget {
             user_id: user,
             session_id,
+            idp: idp.flatten(),
         }),
     };
     let name = login_cookie_name(&flow.start.state);
-    let Some(sealed) = seal_login_flow(&state, &name, &flow, LINK_FLOW_SECONDS)? else {
+    let Some(sealed) = seal_login_flow(&state, &name, &flow)? else {
         return Err(bad_request(
             "the address to return to after adding a sign-in method is too long",
             "use a shorter return_to such as /account",
@@ -3064,7 +3143,11 @@ pub(crate) mod tests {
         let sent = mailer.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].to, "alice-link@example.test");
-        assert!(sent[0].body.contains("account settings"), "{}", sent[0].body);
+        assert!(
+            sent[0].body.contains("account settings"),
+            "{}",
+            sent[0].body
+        );
 
         // Linking the same identity again is a no-op with `linked=already_linked`.
         let (st2, fc2, _) = start_link(&app, &cookie, &csrf, json!({})).await;
@@ -3110,8 +3193,9 @@ pub(crate) mod tests {
         assert_eq!(r.status, StatusCode::FORBIDDEN);
 
         // A user bearer token (not a web session) is refused.
-        let token = ruum_core::identity::issue_user_token(state.services.tokens.as_ref(), user, 300)
-            .unwrap();
+        let token =
+            ruum_core::identity::issue_user_token(state.services.tokens.as_ref(), user, 300)
+                .unwrap();
         let bearer = format!("Bearer {token}");
         let r = call(
             &app,
@@ -3176,8 +3260,26 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(other_sess_try.status, StatusCode::FORBIDDEN);
-        assert_eq!(state.services.identity.identities_of(alice).await.unwrap().len(), 1);
-        assert_eq!(state.services.identity.identities_of(bob).await.unwrap().len(), 1);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(bob)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 2. Alice finishes once, then replays the exact callback (even if OIDC accepts code again).
         let ok = call(
@@ -3209,7 +3311,16 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(replay.status, StatusCode::BAD_REQUEST);
-        assert_eq!(state.services.identity.identities_of(alice).await.unwrap().len(), 2);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         // 3. Session ended meanwhile: Alice starts a link, logs out, then callback arrives.
         let (st_end, fc_end, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
@@ -3242,7 +3353,16 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(after_logout.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(state.services.identity.identities_of(alice).await.unwrap().len(), 2);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// Card A-34: an identity of another account is never moved and never discloses whose it is;
@@ -3257,7 +3377,8 @@ pub(crate) mod tests {
         let bob_ident = state.services.identity.identities_of(bob).await.unwrap()[0].clone();
 
         // 1. Linking Bob's identity -> 409 without leaking Bob's info.
-        let (st, fc, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
+        let google = json!({ "idp": "google" });
+        let (st, fc, _) = start_link(&app, &alice_cookie, &alice_csrf, google).await;
         oidc.add_login(
             "bob-code",
             VerifiedLogin {
@@ -3282,8 +3403,26 @@ pub(crate) mod tests {
         let text = res.body.to_string();
         assert!(!text.contains("bob-secret@example.test"), "{text}");
         assert!(!text.contains(&bob.to_string()), "{text}");
-        assert_eq!(state.services.identity.identities_of(bob).await.unwrap().len(), 1);
-        assert_eq!(state.services.identity.identities_of(alice).await.unwrap().len(), 1);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(bob)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 2. Unverified email stays `email_verified: false` and never alters Alice's email.
         let (st2, fc2, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
@@ -3310,7 +3449,10 @@ pub(crate) mod tests {
         assert_eq!(res2.headers["location"], "/account?linked=added");
         let ids = state.services.identity.identities_of(alice).await.unwrap();
         assert_eq!(ids.len(), 2);
-        let added = ids.iter().find(|i| i.subject == "sub-ms-unverified").unwrap();
+        let added = ids
+            .iter()
+            .find(|i| i.subject == "sub-ms-unverified")
+            .unwrap();
         assert!(!added.email_verified);
         assert_eq!(
             state.services.identity.get_user(alice).await.unwrap().email,
@@ -3344,8 +3486,164 @@ pub(crate) mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(html.contains("Sisselogimisviisi lisamine katkestati"), "{html}");
+        assert!(
+            html.contains("Sisselogimisviisi lisamine katkestati"),
+            "{html}"
+        );
         assert!(html.contains("href=\"/account\">Tagasi kontole"), "{html}");
+    }
+
+    fn verified(subject: &str, email: &str) -> VerifiedLogin {
+        VerifiedLogin {
+            issuer: MemoryOidcClient::ISSUER.into(),
+            subject: subject.into(),
+            email: Some(email.into()),
+            email_verified: true,
+            name: None,
+            id_token: None,
+        }
+    }
+
+    /// Card A-34: a link flow and a sign-in flow share the callback and the form of the cookie, but
+    /// one never becomes the other. A server of the previous release opens only the purpose
+    /// `login`, so it cannot sign somebody in with a link flow.
+    #[tokio::test]
+    async fn a_link_flow_and_a_sign_in_flow_never_change_places() {
+        let (app, oidc, state) = app();
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, "places@example.test").await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        let (name, sealed) = fc.split_once('=').unwrap();
+        assert!(state.services.tokens.open("login", sealed).is_err());
+        let content = state
+            .services
+            .tokens
+            .open(super::LINK_PURPOSE, sealed)
+            .unwrap();
+        // The same content under the seal of a sign-in, and a sign-in under the seal of a link.
+        let mut without = content.clone();
+        without.as_object_mut().unwrap().remove("link").unwrap();
+        for (purpose, content) in [
+            (super::SIGN_IN_PURPOSE, &content),
+            (super::LINK_PURPOSE, &without),
+        ] {
+            oidc.add_login("swap", verified("sub-swap", "swap@example.test"));
+            let sealed = state.services.tokens.seal(purpose, content, 600).unwrap();
+            let res = call(
+                &app,
+                Method::GET,
+                &format!("/v1/auth/callback?code=swap&state={st}"),
+                &[("cookie", &format!("{cookie}; {name}={sealed}"))],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{purpose}");
+            assert_eq!(cookie_value(&res, "ruum_session"), "");
+        }
+        let identity = &state.services.identity;
+        assert_eq!(identity.identities_of(user).await.unwrap().len(), 1);
+        // The link itself still works: nobody spent it.
+        let res = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=swap&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(res.headers["location"], "/account?linked=added");
+        // An address outside Ruum is no way back.
+        for out in ["https://evil.test/", "//evil.test", "/\\evil.test"] {
+            let res = call(
+                &app,
+                Method::POST,
+                "/v1/me/identities/link",
+                &[("cookie", &cookie), ("ruum-csrf", &csrf)],
+                Some(json!({ "return_to": out })),
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{out}");
+        }
+    }
+
+    /// Card A-34: a closed server links no identity that it would not sign in. The person could
+    /// take it for a way in and remove the one that works.
+    #[tokio::test]
+    async fn a_closed_server_links_only_invited_addresses() {
+        let (_, oidc, open) = app();
+        let list =
+            crate::signup::EmailAllowList::from_settings(Some("in@example.test"), None).unwrap();
+        let state = AppState::new(
+            open.services.clone(),
+            crate::ApiConfig {
+                signup: Some(Arc::new(list)),
+                ..crate::ApiConfig::default()
+            },
+        );
+        let app = router(state.clone());
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, "in@example.test").await;
+        for (email, status, count) in [
+            ("out@example.test", StatusCode::UNAUTHORIZED, 1),
+            ("in@example.test", StatusCode::FOUND, 2),
+        ] {
+            let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+            oidc.add_login("closed", verified("sub-closed", email));
+            let res = call(
+                &app,
+                Method::GET,
+                &format!("/v1/auth/callback?code=closed&state={st}"),
+                &[("cookie", &format!("{cookie}; {fc}"))],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, status, "{email}");
+            let ids = state.services.identity.identities_of(user).await.unwrap();
+            assert_eq!(ids.len(), count, "{email}");
+        }
+    }
+
+    /// Card A-34: after a person removes a way to sign in, its other sessions are over, and a
+    /// sign-in with it opens a new, empty account.
+    #[tokio::test]
+    async fn a_removed_way_signs_in_to_a_new_account() {
+        let (app, oidc, state) = app();
+        let email = "stolen@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (stolen, _, same, _) = signed_in(&app, &oidc, email).await;
+        assert_eq!(same, user);
+        // The second way has the same verified address.
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("keep", verified("sub-keep", email));
+        call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=keep&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        let ids = state.services.identity.identities_of(user).await.unwrap();
+        let first = ids.iter().find(|i| i.subject == email).unwrap().id;
+        let del = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{first}"),
+            &[("cookie", &cookie), ("ruum-csrf", &csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(del.status, StatusCode::NO_CONTENT, "{:?}", del.body);
+        let me = async |cookie: &str| {
+            call(&app, Method::GET, "/v1/me", &[("cookie", cookie)], None)
+                .await
+                .status
+        };
+        assert_eq!(me(&cookie).await, StatusCode::OK);
+        assert_eq!(me(&stolen).await, StatusCode::UNAUTHORIZED);
+
+        let (_, _, other, _) = signed_in(&app, &oidc, email).await;
+        assert_ne!(other, user);
+        let ids = state.services.identity.identities_of(user).await.unwrap();
+        assert_eq!(ids.len(), 1);
     }
 
     /// Card A-34: DELETE /v1/me/identities/{identity_id} refuses removing the last identity,
@@ -3431,7 +3729,11 @@ pub(crate) mod tests {
         assert_eq!(last.body["error"]["hint"], "last_identity");
 
         let audit_rows = audit_of(&state, home).await;
-        assert!(audit_rows.iter().any(|e| e["action"] == "auth.identity_removed"));
+        assert!(
+            audit_rows
+                .iter()
+                .any(|e| e["action"] == "auth.identity_removed")
+        );
         assert!(
             mailer
                 .sent()

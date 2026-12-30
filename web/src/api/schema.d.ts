@@ -138,11 +138,22 @@ export interface paths {
          *     personal tenant) and starts a session. Identities are linked only by an explicit action or
          *     by a verified email from a trusted provider.
          *
-         *     A sign-in has 20 minutes from `loginStart` to here. When it does not work, a browser that opens
-         *     this address as a page (`Sec-Fetch-Mode: navigate`, or `Accept: text/html`) gets an HTML page
-         *     with the same status, which says what happened and starts the sign-in again with one click.
-         *     `loginStart` does so too for a `return_to` that is too long, and when the identity provider
-         *     does not answer. Every other caller gets the error JSON.
+         *     **Link mode** (card A-34, design 4.2.1): when the flow was started by `startIdentityLink`,
+         *     the callback verifies that the browser's live `ruum_session` cookie belongs to the exact
+         *     user and session that started the link, spends the server-side link flow once, links the
+         *     verified identity to that user without replacing the session, writes `auth.identity_linked`,
+         *     queues an email notice, and redirects to `return_to` with `?linked=added` or
+         *     `?linked=already_linked`. An identity already belonging to another account is never moved
+         *     and fails with `409 conflict` (`identity_already_linked`) without disclosing whose account
+         *     it is. A closed server links only an identity that it would sign in (else `401`). The link
+         *     changes neither the account's email nor the rights that wait for the new address.
+         *
+         *     A sign-in has 20 minutes from `loginStart` to here (10 minutes for link mode). When it does
+         *     not work, a browser that opens this address as a page (`Sec-Fetch-Mode: navigate`, or
+         *     `Accept: text/html`) gets an HTML page with the same status, which says what happened and
+         *     lets the person go on with one click. `loginStart` does so too for a `return_to` that is
+         *     too long, and when the identity provider does not answer. Every other caller gets the error
+         *     JSON.
          */
         get: operations["loginCallback"];
         put?: never;
@@ -238,6 +249,67 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/me/identities/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start linking an additional sign-in identity
+         * @description Starts an OIDC authorization flow in link mode so a signed-in person can add another way to
+         *     sign in to their account (design 4.2.1, card A-34). Requires an interactive web session
+         *     (`ruum_session` + `Ruum-Csrf`) created within the last 10 minutes; older sessions get `403`
+         *     with hint `fresh_sign_in_required`, bearer tokens get `403` with hint
+         *     `web_session_required`, and agents or share links get `403 user_required`. Sets a flow
+         *     cookie (`ruum_login_<hash>`) bound to this user and session, which can never finish a
+         *     sign-in, and returns `authorize_url`
+         *     with `Cache-Control: no-store`. Rate-limited per IP and per user.
+         */
+        post: operations["startIdentityLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/me/identities/{identity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a linked sign-in identity
+         * @description Removes one linked sign-in identity from the caller's account (design 4.2.1, card A-34).
+         *     Requires an interactive web session created within the last 10 minutes (otherwise `403`
+         *     with hint `fresh_sign_in_required`) and at least one other identity remaining on the
+         *     account (otherwise `409 conflict` with hint `last_identity`, enforced under concurrency).
+         *     Another user's identity returns `404`. Writes `auth.identity_removed` and queues an email
+         *     notice to the account's addresses from before the removal. Rate-limited per user.
+         *
+         *     Another identity counts only when a sign-in of the last 10 minutes shows that it works: the
+         *     caller's session began with it, or it was linked in that time. Otherwise `403` with hint
+         *     `other_sign_in_required`: sign in with the other identity first.
+         *
+         *     Every other session of the user that began with the removed identity ends, and so does a
+         *     session for which Ruum does not know the identity. The caller's session goes on. A later
+         *     sign-in with the removed identity never joins this account by its verified email: it gets
+         *     an account of its own. `startIdentityLink` can add it again until then.
+         */
+        delete: operations["removeMyIdentity"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5247,6 +5319,27 @@ export interface components {
             email_verified: boolean;
             linked_at: components["schemas"]["Timestamp"];
         };
+        StartIdentityLinkRequest: {
+            /**
+             * @description Optional hint for the identity provider.
+             * @enum {string}
+             */
+            idp?: "google" | "microsoft" | "passkey";
+            /** @description Relative path in the web UI to return to after linking. Defaults to `/account`. */
+            return_to?: string;
+            /**
+             * @description Language for the identity provider and any error page (`en` or `et`).
+             * @enum {string}
+             */
+            ui_locales?: "en" | "et";
+        };
+        StartIdentityLinkResponse: {
+            /**
+             * Format: uri
+             * @description The identity provider URL to navigate the browser to.
+             */
+            authorize_url: string;
+        };
         Session: {
             id: components["schemas"]["Uuid"];
             created_at: components["schemas"]["Timestamp"];
@@ -8393,6 +8486,7 @@ export interface components {
         TenantId: components["schemas"]["Uuid"];
         UserId: components["schemas"]["Uuid"];
         SessionId: components["schemas"]["Uuid"];
+        IdentityId: components["schemas"]["Uuid"];
         InvitationId: components["schemas"]["Uuid"];
         AgentId: components["schemas"]["Uuid"];
         KeyId: components["schemas"]["Uuid"];
@@ -8589,17 +8683,17 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Redirect to `return_to`, with the session cookie set. */
+            /** @description Redirect to `return_to`, with the session cookie set (or kept in link mode). */
             302: {
                 headers: {
                     Location?: string;
-                    /** @description `ruum_session` (HttpOnly, Secure, SameSite=Lax) and `ruum_csrf`. */
+                    /** @description `ruum_session` (HttpOnly, Secure, SameSite=Lax) and `ruum_csrf` on sign-in; clears the `ruum_login_<hash>` flow cookie. */
                     "Set-Cookie"?: string;
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description The request is malformed. A page for a browser (see `loginCallback`). */
+            /** @description The request is malformed, or the flow expired or was already used. A page for a browser (see `loginCallback`). */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8609,8 +8703,28 @@ export interface operations {
                     "text/html": string;
                 };
             };
-            /** @description The sign-in was refused (`unauthenticated`). A page for a browser. */
+            /** @description The sign-in or the link was refused, or the session ended before a link finished (`unauthenticated`). A page for a browser. */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
+            /** @description The link flow belongs to another session (`permission_denied`). A page for a browser. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                    "text/html": string;
+                };
+            };
+            /** @description In link mode, the identity is already linked to another account (`conflict`, hint `identity_already_linked`). A page for a browser. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8729,6 +8843,82 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
+        };
+    };
+    startIdentityLink: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartIdentityLinkRequest"];
+            };
+        };
+        responses: {
+            /** @description The authorization URL to navigate the browser to. */
+            200: {
+                headers: {
+                    /** @description The `ruum_login_<hash>` state cookie bound to this user and session. */
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartIdentityLinkResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            429: components["responses"]["RateLimited"];
+            /** @description The identity provider did not answer (`unavailable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    removeMyIdentity: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                identity_id: components["parameters"]["IdentityId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The identity was removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
         };
     };
     listMySessions: {

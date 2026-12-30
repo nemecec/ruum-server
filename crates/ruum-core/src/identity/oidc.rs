@@ -26,6 +26,9 @@ use serde::Deserialize;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+/// The reserved Zitadel scope that names an identity provider, without the ID.
+const ZITADEL_IDP_SCOPE: &str = "urn:zitadel:iam:org:idp:id:";
+
 /// How long the provider's JWKS is cached.
 const JWKS_TTL: Duration = Duration::from_secs(600);
 
@@ -236,19 +239,20 @@ fn login_scopes(settings: &OidcSettings, idp_hint: Option<&str>) -> String {
         .and_then(|h| settings.idp_ids.get(h))
         .and_then(|id| super::zitadel_idp_id(id))
     {
-        scopes.push_str(" urn:zitadel:iam:org:idp:id:");
+        scopes.push(' ');
+        scopes.push_str(ZITADEL_IDP_SCOPE);
         scopes.push_str(id);
     }
     scopes
 }
 
-#[async_trait]
-impl OidcClient for HttpOidcClient {
-    async fn start_login(
+impl HttpOidcClient {
+    async fn start(
         &self,
         return_to: Option<String>,
         idp_hint: Option<String>,
         language: Option<PageLanguage>,
+        link: bool,
     ) -> Result<LoginStart> {
         let d = self.discovery().await?;
         let state = secret::random_secret("");
@@ -269,6 +273,12 @@ impl OidcClient for HttpOidcClient {
         if let Some(l) = language {
             url.query_pairs_mut().append_pair("ui_locales", l.tag());
         }
+        // A provider that the scope names is asked at once. Else Zitadel would answer with the account
+        // that it knows from the last sign-in, and there would be nothing to add.
+        if link && !scopes.contains(ZITADEL_IDP_SCOPE) {
+            url.query_pairs_mut()
+                .append_pair("prompt", "select_account");
+        }
         Ok(LoginStart {
             authorize_url: url.to_string(),
             state,
@@ -276,6 +286,27 @@ impl OidcClient for HttpOidcClient {
             pkce_verifier,
             return_to: return_to.unwrap_or_else(|| "/".into()),
         })
+    }
+}
+
+#[async_trait]
+impl OidcClient for HttpOidcClient {
+    async fn start_login(
+        &self,
+        return_to: Option<String>,
+        idp_hint: Option<String>,
+        language: Option<PageLanguage>,
+    ) -> Result<LoginStart> {
+        self.start(return_to, idp_hint, language, false).await
+    }
+
+    async fn start_link(
+        &self,
+        return_to: Option<String>,
+        idp_hint: Option<String>,
+        language: Option<PageLanguage>,
+    ) -> Result<LoginStart> {
+        self.start(return_to, idp_hint, language, true).await
     }
 
     async fn finish_login(&self, code: &str, start: &LoginStart) -> Result<VerifiedLogin> {
@@ -470,6 +501,30 @@ mod login_url_tests {
             let url = url::Url::parse(&start.authorize_url).unwrap();
             let found = url.query_pairs().find(|(k, _)| k == "ui_locales");
             assert_eq!(found.map(|(_, v)| v.into_owned()).as_deref(), sent);
+        }
+    }
+
+    /// Adding a way to sign in asks Zitadel to let the person choose an account; a sign-in, and a
+    /// provider that the scope names, do not (card A-34).
+    #[tokio::test]
+    async fn only_a_link_without_a_provider_asks_for_an_account() {
+        let prompt = |start: LoginStart| {
+            let url = url::Url::parse(&start.authorize_url).unwrap();
+            let found = url.query_pairs().find(|(k, _)| k == "prompt");
+            found.map(|(_, v)| v.into_owned())
+        };
+        let client = stub_client(settings(&[("google", GOOGLE)]));
+        for (hint, asks) in [
+            (None, true),
+            (Some("passkey"), true),
+            (Some("microsoft"), true),
+            (Some("google"), false),
+        ] {
+            let hint = hint.map(str::to_string);
+            let link = client.start_link(None, hint.clone(), None).await.unwrap();
+            assert_eq!(prompt(link).as_deref(), asks.then_some("select_account"));
+            let login = client.start_login(None, hint, None).await.unwrap();
+            assert_eq!(prompt(login), None);
         }
     }
 

@@ -377,7 +377,8 @@ paths:
         queues an email notice, and redirects to `return_to` with `?linked=added` or
         `?linked=already_linked`. An identity already belonging to another account is never moved
         and fails with `409 conflict` (`identity_already_linked`) without disclosing whose account
-        it is.
+        it is. A closed server links only an identity that it would sign in (else `401`). The link
+        changes neither the account's email nor the rights that wait for the new address.
 
         A sign-in has 20 minutes from `loginStart` to here (10 minutes for link mode). When it does
         not work, a browser that opens this address as a page (`Sec-Fetch-Mode: navigate`, or
@@ -422,7 +423,7 @@ paths:
               schema:
                 type: string
         '401':
-          description: The sign-in was refused or the session ended before a link finished (`unauthenticated`). A page for a browser.
+          description: The sign-in or the link was refused, or the session ended before a link finished (`unauthenticated`). A page for a browser.
           content:
             application/json:
               schema:
@@ -576,7 +577,8 @@ paths:
         (`ruum_session` + `Ruum-Csrf`) created within the last 10 minutes; older sessions get `403`
         with hint `fresh_sign_in_required`, bearer tokens get `403` with hint
         `web_session_required`, and agents or share links get `403 user_required`. Sets a flow
-        cookie (`ruum_login_<hash>`) bound to this user and session and returns `authorize_url`
+        cookie (`ruum_login_<hash>`) bound to this user and session, which can never finish a
+        sign-in, and returns `authorize_url`
         with `Cache-Control: no-store`. Rate-limited per IP and per user.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -625,7 +627,16 @@ paths:
         with hint `fresh_sign_in_required`) and at least one other identity remaining on the
         account (otherwise `409 conflict` with hint `last_identity`, enforced under concurrency).
         Another user's identity returns `404`. Writes `auth.identity_removed` and queues an email
-        notice. Rate-limited per user.
+        notice to the account's addresses from before the removal. Rate-limited per user.
+
+        Another identity counts only when a sign-in of the last 10 minutes shows that it works: the
+        caller's session began with it, or it was linked in that time. Otherwise `403` with hint
+        `other_sign_in_required`: sign in with the other identity first.
+
+        Every other session of the user that began with the removed identity ends, and so does a
+        session for which Ruum does not know the identity. The caller's session goes on. A later
+        sign-in with the removed identity never joins this account by its verified email: it gets
+        an account of its own. `startIdentityLink` can add it again until then.
       parameters:
         - $ref: '#/components/parameters/IdentityId'
         - $ref: '#/components/parameters/IdempotencyKey'

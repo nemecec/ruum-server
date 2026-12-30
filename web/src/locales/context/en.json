@@ -164,6 +164,11 @@
       "tone": "calm",
       "maxLength": 20
     },
+    "account.identity.remove.address": {
+      "description": "Account page, remove sign-in method dialog. Shown when the method is the only one that proves the account's own email address {email}.",
+      "tone": "calm",
+      "maxLength": 190
+    },
     "account.identity.remove.confirm": {
       "description": "Account page. Confirm button in the remove sign-in method dialog. Verb + object.",
       "tone": "calm",
@@ -174,6 +179,11 @@
       "tone": "calm",
       "maxLength": 120
     },
+    "account.identity.remove.later": {
+      "description": "Account page, remove sign-in method dialog. A later sign-in with the removed method does not reach this account.",
+      "tone": "calm",
+      "maxLength": 100
+    },
     "account.identity.remove.message": {
       "description": "Account page. Body of the remove sign-in method dialog. {name} is the provider name such as Google or Passkey.",
       "tone": "calm",
@@ -183,6 +193,16 @@
       "description": "Account page. Accessible name of the Remove button on a sign-in method row, with provider name {name}.",
       "tone": "calm",
       "maxLength": 60
+    },
+    "account.identity.remove.otherFirst": {
+      "description": "Account page, remove sign-in method dialog. Error when no recent sign-in shows that another sign-in method of the person works.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "account.identity.remove.sessions": {
+      "description": "Account page, remove sign-in method dialog. The other devices that signed in with this method are signed out at once.",
+      "tone": "calm",
+      "maxLength": 120
     },
     "account.identity.remove.title": {
       "description": "Account page. Title of the remove sign-in method dialog. A question.",
