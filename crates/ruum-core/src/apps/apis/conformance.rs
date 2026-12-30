@@ -210,10 +210,49 @@ pub(crate) async fn tenant_and_app_isolation(h: &dyn Harness) {
     assert!(s.get(tb, kb.value.id).await.unwrap().is_some());
 }
 
+pub(crate) async fn active_key_cap_per_app(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app1 = h.app(t, u).await;
+    let app2 = h.app(t, u).await;
+    let c = ctx(t, u);
+
+    let mut first_id = None;
+    for i in 0..MAX_ACTIVE_API_KEYS_PER_APP {
+        let w = s
+            .insert(&c, new_key(app1, u, &format!("partner-{i}"), 30))
+            .await
+            .unwrap();
+        if first_id.is_none() {
+            first_id = Some(w.value.id);
+        }
+    }
+    // Over the active key cap on app1: creating another key is refused.
+    let err = s
+        .insert(&c, new_key(app1, u, "partner-over", 30))
+        .await
+        .unwrap_err();
+    match err {
+        Error::Api(api) => assert_eq!(api.code, ErrorCode::QuotaExceeded),
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
+    // Another app in the same tenant keeps its own cap.
+    s.insert(&c, new_key(app2, u, "partner-other-app", 30))
+        .await
+        .unwrap();
+    // Revoking one active key on app1 frees a slot for a new key.
+    let rev = s.revoke(&c, app1, first_id.unwrap()).await.unwrap();
+    assert!(matches!(rev, Some(Some(_))));
+    s.insert(&c, new_key(app1, u, "partner-replacement", 30))
+        .await
+        .unwrap();
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     insert_list_revoke_and_journal(h).await;
     last_used_updates_at_most_once_a_minute(h).await;
     tenant_and_app_isolation(h).await;
+    active_key_cap_per_app(h).await;
 }
 
 mod runners {

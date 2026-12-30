@@ -9,11 +9,11 @@
 //! - **a total time** from the request's arrival ([`Share::time`]), not only an idle time, which a byte now and then would
 //!   start again: over it the read fails, the client gets `408` and its connection closes;
 //! - **a place** until the gateway's answer is ready: of one client address
-//!   ([`Share::per_address`]; for telemetry of one app, for a sign-in over all apps), of a tenant
-//!   ([`Share::per_tenant`], telemetry and sign-ins only: the report origin knows no tenant yet) and
-//!   in all ([`Share::global`]). Over
-//!   a share: `503` with `Retry-After`, and the body is not read. The shares in all are together
-//!   far below the connection cap;
+//!   ([`Share::per_address`]; for telemetry of one app, for the others over all apps), of one
+//!   client network over all apps ([`Share::per_network`]: an IPv6 `/48`, or the IPv4 address
+//!   itself), of a tenant ([`Share::per_tenant`], telemetry and sign-ins only: the report origin
+//!   knows no tenant yet) and in all ([`Share::global`]). Over a share: `503` with `Retry-After`,
+//!   and the body is not read. The shares in all are together far below the connection cap;
 //! - for a report **a size** ([`REPORT_BYTES`]), because the memory for a report is a multiple of
 //!   it: the parts are copied and their JSON is parsed. Over it: `413`.
 //!
@@ -31,6 +31,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures::StreamExt as _;
 use ruum_core::TenantId;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -54,10 +55,15 @@ pub const SIGN_IN_BODIES: usize = 128;
 /// there, then raises this.
 pub const REPORT_BYTES: usize = 128 * 1024;
 
+/// Provisional: the share of one client network over all apps, as a multiple of
+/// [`Share::per_address`]. With the numbers below one network has at most an eighth of all
+/// telemetry batches and sign-ins, a quarter of the report sessions and half of the reports.
+pub const NETWORK_FACTOR: usize = 2;
+
 /// The limits of one kind of body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Share {
-    /// Bodies of one client address (IPv6: a `/64`).
+    /// Bodies of one client address (IPv6: a `/64`); telemetry counts them for each app.
     pub per_address: usize,
     /// Bodies of one tenant.
     pub per_tenant: usize,
@@ -67,6 +73,13 @@ pub struct Share {
     pub time: Duration,
     /// The most bytes of a body, where the handler's own limit is too high.
     pub bytes: usize,
+}
+
+impl Share {
+    /// Bodies of one client network (an IPv6 `/48`, or an IPv4 address) over all apps.
+    pub fn per_network(&self) -> usize {
+        self.per_address.saturating_mul(NETWORK_FACTOR)
+    }
 }
 
 /// The limits of the bodies that the gateway reads for itself (see the module docs).
@@ -142,15 +155,24 @@ impl Kind {
 #[derive(Default)]
 pub struct OwnBodies {
     pub config: OwnBodyConfig,
-    telemetry: Arc<Counter>,
-    session: Arc<Counter>,
-    report: Arc<Counter>,
-    sign_in: Arc<Counter>,
+    telemetry: Counters,
+    session: Counters,
+    report: Counters,
+    sign_in: Counters,
 }
 
-/// A request that was let in: its place, and why its body was cut, if it was.
+/// The places of one kind of body.
+#[derive(Default)]
+struct Counters {
+    /// By address, by tenant and in all.
+    places: Arc<Counter>,
+    /// By client network over all apps.
+    networks: Arc<Counter>,
+}
+
+/// A request that was let in: its places, and why its body was cut, if it was.
 pub(crate) struct Admitted {
-    _place: Option<Slot>,
+    _places: Option<(Slot, Slot)>,
     cut: Arc<Cut>,
 }
 
@@ -182,7 +204,10 @@ impl OwnBodies {
 
     /// Open bodies of every kind now (for tests).
     pub fn open(&self) -> usize {
-        self.telemetry.total() + self.session.total() + self.report.total() + self.sign_in.total()
+        [&self.telemetry, &self.session, &self.report, &self.sign_in]
+            .iter()
+            .map(|c| c.places.total())
+            .sum()
     }
 
     /// Lets `req` in: takes its place and bounds the time and the size of its body. `None` over a
@@ -195,7 +220,7 @@ impl OwnBodies {
         arrived: Instant,
         req: Request,
     ) -> Option<(Request, Admitted)> {
-        let (counter, share) = match kind {
+        let (counters, share) = match kind {
             Kind::Telemetry => (&self.telemetry, self.config.telemetry),
             Kind::Session => (&self.session, self.config.session),
             Kind::Report => (&self.report, self.config.report),
@@ -203,35 +228,48 @@ impl OwnBodies {
         };
         let cut = Arc::<Cut>::default();
         if req.body().is_end_stream() {
-            return Some((req, Admitted { _place: None, cut }));
+            return Some((req, Admitted { _places: None, cut }));
         }
-        let (tenant, app) = app.unwrap_or((TenantId(Uuid::nil()), Uuid::nil()));
+        let nobody = TenantId(Uuid::nil());
+        let (tenant, app) = app.unwrap_or((nobody, Uuid::nil()));
         let limits = Limits {
             per_key: share.per_address,
             per_tenant: share.per_tenant,
             global: share.global,
         };
+        let network_limits = Limits {
+            per_key: share.per_network(),
+            per_tenant: usize::MAX,
+            global: usize::MAX,
+        };
+        let ip = address::client(reports::peer_of(&req), req.headers()).map(|(ip, _)| ip);
         // Not of one app: an address with bodies on many apps would stop the sign-in of all.
         let key = if kind == Kind::SignIn {
-            address_key(TenantId(Uuid::nil()), Uuid::nil(), &req)
+            address_key(nobody, Uuid::nil(), ip, address::Prefix::Host)
         } else {
-            address_key(tenant, app, &req)
+            address_key(tenant, app, ip, address::Prefix::Host)
         };
-        let place = counter.acquire(tenant, key, limits)?;
+        let prefix = match ip.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V6(_)) => address::Prefix::Network,
+            _ => address::Prefix::Host,
+        };
+        let network = address_key(nobody, Uuid::nil(), ip, prefix);
+        // A refusal by the second share gives the place of the first one back.
+        let place = counters.places.acquire(tenant, key, limits)?;
+        let network = counters.networks.acquire(nobody, network, network_limits)?;
         let until = arrived + share.time;
         let req = req.map(|body| bounded(body, until, share.bytes, cut.clone()));
         let admitted = Admitted {
-            _place: Some(place),
+            _places: Some((place, network)),
             cut,
         };
         Some((req, admitted))
     }
 }
 
-/// The key of a request's client address for an app (nil IDs: for no app in particular).
-fn address_key(tenant: TenantId, app: Uuid, req: &Request) -> Uuid {
-    let bucket = address::client(reports::peer_of(req), req.headers())
-        .and_then(|(ip, _)| address::bucket_key(&[0; 32], tenant, ip, address::Prefix::Host));
+/// The key of the `prefix` of a client address for an app (nil IDs: for no app in particular).
+fn address_key(tenant: TenantId, app: Uuid, ip: Option<IpAddr>, prefix: address::Prefix) -> Uuid {
+    let bucket = ip.and_then(|ip| address::bucket_key(&[0; 32], tenant, ip, prefix));
     let mut h = blake3::Hasher::new();
     h.update(app.as_bytes());
     h.update(&bucket.unwrap_or_default());
@@ -335,4 +373,85 @@ fn report_error(status: StatusCode, code: &str, message: &str) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     proxy::security_headers(h, proxy::Frame::Live, "");
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    /// A request from `ip` whose body never ends.
+    fn unfinished(ip: &str) -> Request {
+        let never = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+        let mut req = Request::new(Body::from_stream(never));
+        let peer = SocketAddr::new(ip.parse().unwrap(), 12345);
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req
+    }
+
+    fn admit(
+        b: &OwnBodies,
+        kind: Kind,
+        app: Option<(TenantId, Uuid)>,
+        ip: &str,
+    ) -> Option<Admitted> {
+        b.admit(kind, app, Instant::now(), unfinished(ip))
+            .map(|(_, admitted)| admitted)
+    }
+
+    #[test]
+    fn a_client_has_one_telemetry_share_over_all_apps() {
+        let b = OwnBodies::new(OwnBodyConfig::default());
+        let share = b.config.telemetry;
+        let app = || Some((TenantId::new(), Uuid::now_v7()));
+        let one = app();
+        let mut held = Vec::new();
+        // Its share of one app, then of others.
+        for _ in 0..share.per_address {
+            held.push(admit(&b, Kind::Telemetry, one, "203.0.113.10").unwrap());
+        }
+        assert!(admit(&b, Kind::Telemetry, one, "203.0.113.10").is_none());
+        while let Some(a) = admit(&b, Kind::Telemetry, app(), "203.0.113.10") {
+            held.push(a);
+            assert!(held.len() <= share.global);
+        }
+        assert_eq!(held.len(), share.per_network());
+        assert!(share.per_network() * 8 <= share.global);
+        // Another address has its own, and a place that is given back is free.
+        assert!(admit(&b, Kind::Telemetry, one, "203.0.113.11").is_some());
+        held.pop();
+        assert!(admit(&b, Kind::Telemetry, app(), "203.0.113.10").is_some());
+    }
+
+    #[test]
+    fn an_ipv6_network_has_a_share_of_every_kind() {
+        for kind in [Kind::Telemetry, Kind::Session, Kind::Report, Kind::SignIn] {
+            let b = OwnBodies::new(OwnBodyConfig::default());
+            let share = match kind {
+                Kind::Telemetry => b.config.telemetry,
+                Kind::Session => b.config.session,
+                Kind::Report => b.config.report,
+                Kind::SignIn => b.config.sign_in,
+            };
+            let app = match kind {
+                Kind::Telemetry | Kind::SignIn => Some((TenantId::new(), Uuid::now_v7())),
+                _ => None,
+            };
+            let mut held = Vec::new();
+            for host in 0..share.global {
+                let ip = format!("2001:db8:1:{host:x}::1");
+                held.extend(admit(&b, kind, app, &ip));
+            }
+            assert_eq!(held.len(), share.per_network(), "{kind:?}");
+            assert!(share.per_network() < share.global, "{kind:?}");
+            let other = admit(&b, kind, app, "2001:db8:2::1");
+            assert!(other.is_some(), "{kind:?}: another network");
+            // A refusal keeps no place.
+            held.clear();
+            drop(other);
+            assert_eq!(b.open(), 0, "{kind:?}");
+            assert!(admit(&b, kind, app, "2001:db8:1::1").is_some(), "{kind:?}");
+        }
+    }
 }

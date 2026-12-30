@@ -319,19 +319,27 @@ pub enum Frame {
     Preview,
 }
 
-/// Removes the `frame-ancestors` directives of one CSP value.
+/// Removes the `frame-ancestors` directives from one CSP header value (including comma-joined
+/// policies per RFC 9110 / CSP3).
 fn without_frame_ancestors(csp: &str) -> String {
-    csp.split(';')
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .filter(|d| {
-            !d.to_ascii_lowercase()
-                .split_whitespace()
-                .next()
-                .is_some_and(|n| n == "frame-ancestors")
+    csp.split(',')
+        .map(|policy| {
+            policy
+                .split(';')
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .filter(|d| {
+                    !d.to_ascii_lowercase()
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|n| n == "frame-ancestors")
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
         })
+        .filter(|policy| !policy.is_empty())
         .collect::<Vec<_>>()
-        .join("; ")
+        .join(", ")
 }
 
 /// Adds the response headers of every answer of an app origin: HSTS, `nosniff`,
@@ -1756,6 +1764,38 @@ mod tests {
         let mut h = map(&[(
             "Content-Security-Policy",
             "default-src 'self'; frame-ancestors https://partner.example",
+        )]);
+        security_headers(&mut h, Frame::Preview, "https://ruum.localhost/");
+        let v: Vec<_> = h
+            .get_all("content-security-policy")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            v,
+            vec![
+                "default-src 'self'",
+                "frame-ancestors https://ruum.localhost"
+            ]
+        );
+        // Comma-joined CSP policies (RFC 9110 / CSP3).
+        assert_eq!(
+            without_frame_ancestors("default-src 'self', frame-ancestors 'none'"),
+            "default-src 'self'"
+        );
+        assert_eq!(
+            without_frame_ancestors("frame-ancestors 'none', default-src 'self'"),
+            "default-src 'self'"
+        );
+        assert_eq!(
+            without_frame_ancestors(
+                "default-src 'self'; frame-ancestors 'none', img-src https:; FRAME-ANCESTORS https://a.example"
+            ),
+            "default-src 'self', img-src https:"
+        );
+        let mut h = map(&[(
+            "Content-Security-Policy",
+            "default-src 'self', frame-ancestors 'none'",
         )]);
         security_headers(&mut h, Frame::Preview, "https://ruum.localhost/");
         let v: Vec<_> = h

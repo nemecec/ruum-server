@@ -468,6 +468,14 @@ impl WorkloadTokenIssuer {
         let keys = self.keys_for(token)?;
         crate::apps::runtime_tokens::verify_credential(token, &keys, &self.issuer, delegated)
     }
+
+    /// Whether `token` carries a valid EdDSA signature of this issuer's key or a published
+    /// workload key (any audience, type or expiry).
+    pub fn signed_by_workload_key(&self, token: &str) -> bool {
+        self.keys_for(token)
+            .and_then(|keys| keys.verify(token))
+            .is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------------- renewal

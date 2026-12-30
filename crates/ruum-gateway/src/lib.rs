@@ -56,6 +56,7 @@ mod recheck;
 pub mod reports;
 pub mod sandbox;
 pub mod session;
+mod shares;
 pub mod static_files;
 pub mod telemetry;
 pub mod token;
@@ -865,8 +866,37 @@ async fn handle_request(gw: Arc<Gateway>, req: Request) -> Response {
                 proxy::log_busy(&site);
                 return pages::busy(site.look());
             };
-            let (parts, _) = req.into_parts();
+            let (mut parts, _) = req.into_parts();
+            let cut = parts.extensions.remove::<Arc<connections::Cut>>();
             let resp = static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await;
+            // A file that is sent at once asks nothing. One that can stay open keeps the rule of
+            // the proxied answers: the right is checked again (card LR-3).
+            let early = gw.proxy.ws_recheck.mul_f64(rand::random());
+            let first = from.allowed_at + gw.proxy.answer_recheck_after.saturating_sub(early);
+            let late = first <= tokio::time::Instant::now();
+            let resp = if static_files::stays_open(&parts.method, &resp) || late {
+                let mut watch = recheck::watch(
+                    gw.clone(),
+                    site.clone(),
+                    parts.headers,
+                    visitor.clone(),
+                    from.allowed_at,
+                    first,
+                    cut,
+                );
+                let now = if late {
+                    watch.changed().await
+                } else {
+                    watch.state()
+                };
+                match now {
+                    recheck::State::Denied => pages::forbidden(site.look()),
+                    recheck::State::Silent => pages::unavailable(site.look()),
+                    _ => resp.map(|body| recheck::guarded(body, watch)),
+                }
+            } else {
+                resp
+            };
             gw.metrics.record_static(&site, &visitor, resp.status());
             resp.map(|body| proxy::holding(body, Arc::new(slot)))
         }
@@ -1320,5 +1350,216 @@ mod moved_tests {
         gw.hosts.invalidate_all();
         let (s, _) = send(&gw, Method::GET, &format!("orchard.acme.{D}"), "/").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod static_recheck_tests {
+    use super::*;
+    use crate::core_api::{CoreApi, CoreResult};
+    use crate::static_files::{FileStream, LinkAnswer, SiteFiles};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+    use ruum_core::identity::app_sign_in::wire::{
+        AgentAnswer, AgentRequest, EndSessionRequest, PartnerKeyInfo, PartnerKeyQuery,
+        RedeemRequest, RedeemResponse, SessionInfo, SessionRequest, StaticFileLink,
+        StaticFileQuery,
+    };
+    use ruum_core::{NodeId, TenantId};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    const D: &str = "ruumapps.localhost";
+
+    struct StaticCore {
+        allowed: AtomicBool,
+        session_checks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CoreApi for StaticCore {
+        async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+            Ok(Some(DeploymentInfo {
+                environment: AppEnv::Live,
+                access: "platform".into(),
+                public_approved: false,
+                public_role: None,
+                serving: true,
+                sandbox: false,
+                telemetry_mode: "privacy".into(),
+                report_widget_enabled: false,
+                report_widget_position: "bottom_right".into(),
+            }))
+        }
+        async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+            Ok(None)
+        }
+        async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+            self.session_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(self.allowed.load(Ordering::SeqCst).then(|| SessionInfo {
+                sub: "pairwise:p1".into(),
+                allowed: true,
+                roles: vec!["member".into()],
+                admitted: true,
+                session_id: None,
+            }))
+        }
+        async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
+            Ok(AgentAnswer::Foreign)
+        }
+        async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+            Ok(None)
+        }
+    }
+
+    struct SlowStaticFiles {
+        big_size: u64,
+        small_size: u64,
+    }
+
+    #[async_trait]
+    impl SiteFiles for SlowStaticFiles {
+        async fn link(&self, q: &StaticFileQuery) -> CoreResult<LinkAnswer> {
+            let (size, url) = match q.path.as_str() {
+                "big.bin" => (self.big_size, "https://objects.test/big.bin"),
+                "small.txt" => (self.small_size, "https://objects.test/small.txt"),
+                _ => return Ok(LinkAnswer::NotFound),
+            };
+            Ok(LinkAnswer::File(StaticFileLink {
+                hash: "deadbeef".into(),
+                size,
+                media_type: "application/octet-stream".into(),
+                url: url.into(),
+            }))
+        }
+
+        async fn open(&self, link: &StaticFileLink) -> CoreResult<FileStream> {
+            if link.size == self.small_size {
+                let data = Bytes::from(vec![b'x'; self.small_size as usize]);
+                return Ok(
+                    futures::stream::once(async move { Ok::<_, std::io::Error>(data) }).boxed(),
+                );
+            }
+            let total = link.size as usize;
+            let chunk_size = 16 * 1024;
+            Ok(futures::stream::unfold(0usize, move |sent| async move {
+                if sent >= total {
+                    return None;
+                }
+                if sent > 0 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let take = chunk_size.min(total - sent);
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; take])),
+                    sent + take,
+                ))
+            })
+            .boxed())
+        }
+    }
+
+    fn setup() -> (Arc<Gateway>, Arc<StaticCore>) {
+        let hosts = Arc::new(host::MemoryHostLookup::default());
+        let h = host::parse(&format!("files.acme.{D}"), D).expect("host");
+        hosts.set(
+            h,
+            Resolved {
+                tenant_id: TenantId::new(),
+                app_id: NodeId::new(),
+                deployment_id: Uuid::now_v7(),
+            },
+        );
+        let core = Arc::new(StaticCore {
+            allowed: AtomicBool::new(true),
+            session_checks: AtomicUsize::new(0),
+        });
+        let files = Arc::new(SlowStaticFiles {
+            big_size: static_files::RECHECK_MIN_BYTES + 64 * 1024,
+            small_size: 128,
+        });
+        let mut gw = Gateway::new(
+            Config {
+                apps_domain: D.into(),
+                platform_url: "https://ruum.localhost".into(),
+                ui_origin: "https://ruum.localhost".into(),
+            },
+            hosts,
+            core.clone(),
+            UserTokenSigner::generate("https://ruum.localhost"),
+            files,
+        );
+        gw.proxy.ws_recheck = Duration::from_millis(20);
+        gw.proxy.answer_recheck_after = Duration::from_millis(30);
+        gw.proxy.recheck_hold = Duration::from_millis(120);
+        (Arc::new(gw), core)
+    }
+
+    #[tokio::test]
+    async fn a_large_file_ends_with_the_right() {
+        let (gw, core) = setup();
+        let cut = Arc::new(connections::Cut::default());
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/big.bin")
+            .header(header::HOST, format!("files.acme.{D}"))
+            .header(header::COOKIE, "__Host-ruum_app=s")
+            .body(Body::empty())
+            .expect("request");
+        req.extensions_mut().insert(cut.clone());
+        let resp = handle(State(gw.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        // First chunk arrives while access is valid.
+        let first = stream.next().await.expect("first chunk").expect("ok");
+        assert!(!first.is_empty());
+        // The right ends; the caches are emptied as the feed does.
+        core.allowed.store(false, Ordering::SeqCst);
+        gw.drop_all();
+        let ended_with_err = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = stream.next().await {
+                if item.is_err() {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("stream should terminate promptly");
+        assert!(ended_with_err, "download must fail once access is revoked");
+        assert!(cut.was_cut(), "connection Cut must fire on revocation");
+    }
+
+    /// The body of `path` for a visitor who keeps the right, read after a pause in which a recheck
+    /// would ask, and how often the core was asked for the session.
+    async fn read(path: &str) -> (usize, usize) {
+        let (gw, core) = setup();
+        let req = Request::builder()
+            .uri(path)
+            .header(header::HOST, format!("files.acme.{D}"))
+            .header(header::COOKIE, "__Host-ruum_app=s")
+            .body(Body::empty())
+            .expect("request");
+        let resp = handle(State(gw.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        gw.drop_all();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("the whole file");
+        (body.len(), core.session_checks.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_small_file_asks_nothing_and_a_large_one_is_whole() {
+        assert_eq!(read("/small.txt").await, (128, 1));
+        let (bytes, asked) = read("/big.bin").await;
+        assert_eq!(bytes as u64, static_files::RECHECK_MIN_BYTES + 64 * 1024);
+        assert!(asked > 1);
     }
 }

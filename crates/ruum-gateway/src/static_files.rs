@@ -32,6 +32,21 @@ use std::time::Duration;
 /// The largest static file the gateway serves (the plan's file size limit is smaller).
 pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// A larger file can stay open with a client that reads slowly. A smaller one fits in the
+/// connection's send buffer, so the gateway has sent it before any recheck would ask.
+pub const RECHECK_MIN_BYTES: u64 = crate::connections::SOCKET_BUFFER as u64;
+
+/// Whether `resp` of [`serve`] can stay open for long.
+pub(crate) fn stays_open(method: &Method, resp: &Response) -> bool {
+    method == Method::GET
+        && resp.status() == StatusCode::OK
+        && resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_none_or(|n| n > RECHECK_MIN_BYTES)
+}
+
 /// How long the gateway waits for the object store to start an answer.
 pub const OBJECT_FIRST_BYTE: Duration = Duration::from_secs(20);
 

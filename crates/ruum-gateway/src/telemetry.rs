@@ -23,6 +23,7 @@ use crate::check::{self, Visitor};
 use crate::core_api::{CoreError, CoreResult, credential_key};
 use crate::proxy;
 use crate::session;
+use crate::shares::{Shares, Started, tenant_share};
 use crate::{Gateway, Site, pages};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -37,7 +38,7 @@ use ruum_core::identity::app_sign_in::wire::{
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,6 +180,8 @@ pub struct TelemetryRateLimits {
     /// re-check finding 2; independent review finding 5).
     pub anonymous_batches_per_window: usize,
     pub anonymous_events_per_window: usize,
+    /// Signed-in visitors and agents with a live window; a tenant has its share of them, as of
+    /// `max_apps` ([`crate::shares`]).
     pub max_visitors: usize,
     pub max_apps: usize,
     pub window: Duration,
@@ -266,17 +269,18 @@ impl WindowCount {
             self.events = 0;
         }
     }
+}
 
-    fn expired(&self, now: Instant, window: Duration) -> bool {
-        now.duration_since(self.started) >= window
+impl Started for WindowCount {
+    fn started(&self) -> Instant {
+        self.started
     }
 }
 
-#[derive(Default)]
 struct LimiterState {
-    visitors: HashMap<(TenantId, NodeId, [u8; 32]), WindowCount>,
-    apps: HashMap<(TenantId, NodeId), WindowCount>,
-    anonymous: HashMap<(TenantId, NodeId), WindowCount>,
+    visitors: Shares<(NodeId, [u8; 32]), WindowCount>,
+    apps: Shares<NodeId, WindowCount>,
+    anonymous: Shares<NodeId, WindowCount>,
 }
 
 /// Bounded fixed-window rate limiter per visitor and per app.
@@ -324,9 +328,16 @@ fn fits(
 
 impl TelemetryLimiter {
     fn new(limits: TelemetryRateLimits) -> Self {
+        let l = &limits;
+        let apps = || Shares::new(l.max_apps, tenant_share(l.max_apps), l.window);
+        let state = LimiterState {
+            visitors: Shares::new(l.max_visitors, tenant_share(l.max_visitors), l.window),
+            apps: apps(),
+            anonymous: apps(),
+        };
         Self {
             limits,
-            state: Mutex::default(),
+            state: Mutex::new(state),
         }
     }
 
@@ -345,32 +356,15 @@ impl TelemetryLimiter {
         let l = self.limits;
         let retry = l.window.as_secs().max(1);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let app_key = (tenant, app);
-
-        if !st.apps.contains_key(&app_key) && st.apps.len() >= l.max_apps {
-            st.apps.retain(|_, c| !c.expired(now, l.window));
-            if st.apps.len() >= l.max_apps {
-                return Err((RateRefusal::Capacity, retry));
+        let st = &mut *st;
+        let has_room = st.apps.room(tenant, app, now).is_ok()
+            && match visitor_key {
+                Some(v) => st.visitors.room(tenant, (app, v), now),
+                None => st.anonymous.room(tenant, app, now),
             }
-        }
-        match visitor_key {
-            Some(v) => {
-                let v_key = (tenant, app, v);
-                if !st.visitors.contains_key(&v_key) && st.visitors.len() >= l.max_visitors {
-                    st.visitors.retain(|_, c| !c.expired(now, l.window));
-                    if st.visitors.len() >= l.max_visitors {
-                        return Err((RateRefusal::Capacity, retry));
-                    }
-                }
-            }
-            None => {
-                if !st.anonymous.contains_key(&app_key) && st.anonymous.len() >= l.max_apps {
-                    st.anonymous.retain(|_, c| !c.expired(now, l.window));
-                    if st.anonymous.len() >= l.max_apps {
-                        return Err((RateRefusal::Capacity, retry));
-                    }
-                }
-            }
+            .is_ok();
+        if !has_room {
+            return Err((RateRefusal::Capacity, retry));
         }
 
         // Check every limit before mutating any counter so a refusal never charges another
@@ -378,7 +372,7 @@ impl TelemetryLimiter {
         match visitor_key {
             None => {
                 if !fits(
-                    st.anonymous.get_mut(&app_key),
+                    st.anonymous.get_mut(tenant, app),
                     now,
                     &l,
                     l.anonymous_batches_per_window,
@@ -390,7 +384,7 @@ impl TelemetryLimiter {
             }
             Some(v) => {
                 if !fits(
-                    st.visitors.get_mut(&(tenant, app, v)),
+                    st.visitors.get_mut(tenant, (app, v)),
                     now,
                     &l,
                     l.visitor_batches_per_window,
@@ -402,7 +396,7 @@ impl TelemetryLimiter {
             }
         }
         if !fits(
-            st.apps.get_mut(&app_key),
+            st.apps.get_mut(tenant, app),
             now,
             &l,
             l.app_batches_per_window,
@@ -416,20 +410,12 @@ impl TelemetryLimiter {
             c.batches += 1;
             c.events += events;
         };
-        add(st
-            .apps
-            .entry(app_key)
-            .or_insert_with(|| WindowCount::new(now)));
-        match visitor_key {
-            Some(v) => add(st
-                .visitors
-                .entry((tenant, app, v))
-                .or_insert_with(|| WindowCount::new(now))),
-            None => add(st
-                .anonymous
-                .entry(app_key)
-                .or_insert_with(|| WindowCount::new(now))),
-        }
+        let new = || WindowCount::new(now);
+        add(st.apps.entry(tenant, app, new));
+        add(match visitor_key {
+            Some(v) => st.visitors.entry(tenant, (app, v), new),
+            None => st.anonymous.entry(tenant, app, new),
+        });
         Ok(())
     }
 }
@@ -1019,11 +1005,22 @@ fn normalize_time(raw: &str) -> OffsetDateTime {
 }
 
 /// Whether the press of the report button may keep traces: it counts as a batch of one event in
-/// the limits of telemetry, so presses cannot fill the visit map faster than batches.
-pub(crate) fn admits_press(gw: &Gateway, site: &Site, session_secret: Option<&str>) -> bool {
+/// the limits of telemetry, keyed by the visitor's pairwise subject (not by session secret), so
+/// one person shares a single allowance across sessions.
+pub(crate) fn admits_press(gw: &Gateway, site: &Site, visitor_subject: Option<&str>) -> bool {
     let (tenant, app) = (site.resolved.tenant_id, site.resolved.app_id);
-    let key = session_secret.map(credential_key);
+    let key = visitor_subject.map(credential_key);
     gw.telemetry.limiter.admit(tenant, app, key, 1).is_ok()
+}
+
+/// The rate-limit key of a visitor on an app: keyed by the visitor's pairwise subject so all
+/// sessions of one signed-in person share one allowance, and `None` for anonymous visitors.
+fn visitor_rate_key(visitor: &Visitor) -> Option<[u8; 32]> {
+    match visitor {
+        Visitor::User { info, .. } => Some(credential_key(&info.sub)),
+        Visitor::Agent { sub, .. } => Some(credential_key(sub)),
+        Visitor::Anonymous { .. } | Visitor::Partner { .. } | Visitor::App { .. } => None,
+    }
 }
 
 /// Keeps for the page `page` the traces of `proofs` that hold for this site and session (at most
@@ -1176,14 +1173,11 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     let family = browser_family(req.headers());
     // An anonymous visitor has no key of its own: a page code proves nothing (see
     // `TelemetryRateLimits::anonymous_batches_per_window`).
-    let (user, session_secret, visitor_key) = match &visitor {
-        Visitor::User { info, session } => (
-            Some(info.sub.clone()),
-            Some(session.as_str()),
-            Some(credential_key(session)),
-        ),
-        Visitor::Anonymous { .. } => (None, None, None),
-        Visitor::Agent { sub, .. } => (Some(sub.clone()), None, Some(credential_key(sub))),
+    let visitor_key = visitor_rate_key(&visitor);
+    let (user, session_secret) = match &visitor {
+        Visitor::User { info, session } => (Some(info.sub.clone()), Some(session.as_str())),
+        Visitor::Anonymous { .. } => (None, None),
+        Visitor::Agent { sub, .. } => (Some(sub.clone()), None),
         Visitor::Partner { .. } | Visitor::App { .. } => return pages::forbidden(site.look()),
     };
 
@@ -1666,5 +1660,86 @@ mod tests {
         assert!(limiter.state.lock().unwrap().visitors.is_empty());
         // Signed-in visitors still pass.
         assert!(limiter.admit(t, a, Some(credential_key("kept")), 1).is_ok());
+    }
+
+    #[test]
+    fn signed_in_sessions_of_one_person_share_one_visitor_allowance() {
+        use ruum_core::identity::app_sign_in::wire::SessionInfo;
+        let info = SessionInfo {
+            sub: "pairwise:same-person".into(),
+            allowed: true,
+            roles: Vec::new(),
+            admitted: true,
+            session_id: None,
+        };
+        let s1 = Visitor::User {
+            info: info.clone(),
+            session: "session-secret-1".into(),
+        };
+        let s2 = Visitor::User {
+            info,
+            session: "session-secret-2".into(),
+        };
+        assert_eq!(visitor_rate_key(&s1), visitor_rate_key(&s2));
+
+        let limiter = TelemetryLimiter::new(TelemetryRateLimits {
+            visitor_batches_per_window: 2,
+            ..TelemetryRateLimits::default()
+        });
+        let t = TenantId::new();
+        let a = NodeId::new();
+        assert!(limiter.admit(t, a, visitor_rate_key(&s1), 1).is_ok());
+        assert!(limiter.admit(t, a, visitor_rate_key(&s2), 1).is_ok());
+        assert_eq!(
+            limiter.admit(t, a, visitor_rate_key(&s2), 1).unwrap_err().0,
+            RateRefusal::Visitor
+        );
+    }
+
+    #[test]
+    fn a_tenant_has_a_share_of_the_visitors_and_the_apps() {
+        let limiter = TelemetryLimiter::new(TelemetryRateLimits {
+            max_visitors: 16,
+            max_apps: 16,
+            ..TelemetryRateLimits::default()
+        });
+        let tenant_a = TenantId::new();
+        let tenant_b = TenantId::new();
+        let app_a = NodeId::new();
+        let app_b = NodeId::new();
+
+        // Tenant A fills its per-tenant share of visitors (16 / 8 = 2).
+        for i in 0..2 {
+            assert!(
+                limiter
+                    .admit(tenant_a, app_a, Some(credential_key(&format!("v-{i}"))), 1)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            limiter
+                .admit(tenant_a, app_a, Some(credential_key("v-extra")), 1)
+                .unwrap_err()
+                .0,
+            RateRefusal::Capacity
+        );
+        // Tenant B is still admitted.
+        assert!(
+            limiter
+                .admit(tenant_b, app_b, Some(credential_key("vb-1")), 1)
+                .is_ok()
+        );
+
+        // Tenant A fills its per-tenant share of apps (16 / 8 = 2; app_a is 1st).
+        let app_a2 = NodeId::new();
+        let app_a3 = NodeId::new();
+        assert!(limiter.admit(tenant_a, app_a2, None, 1).is_ok());
+        assert_eq!(
+            limiter.admit(tenant_a, app_a3, None, 1).unwrap_err().0,
+            RateRefusal::Capacity
+        );
+        // Tenant B can still admit another app.
+        let app_b2 = NodeId::new();
+        assert!(limiter.admit(tenant_b, app_b2, None, 1).is_ok());
     }
 }

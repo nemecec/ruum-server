@@ -536,7 +536,7 @@ impl SandboxHold {
     /// The core's answer for `q`: the question on its way, or a new one.
     fn ask(&self, q: &UpstreamQuery) -> Asked {
         let k = key_of(q);
-        let mut m = self.asked.lock().expect("asked lock");
+        let mut m = self.asked.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = m.get(&k) {
             return a.clone();
         }
@@ -545,7 +545,23 @@ impl SandboxHold {
         let query = q.clone();
         let limit = self.config.hold.min(PROBE_ONE_ADDRESS);
         let max_step = self.config.retry;
+        struct ClearAsk {
+            asked: Arc<Mutex<HashMap<Key, Asked>>>,
+            key: Key,
+        }
+        impl Drop for ClearAsk {
+            fn drop(&mut self) {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.key);
+            }
+        }
         let task = tokio::spawn(async move {
+            let _clear = ClearAsk {
+                asked,
+                key: key_of(&query),
+            };
             let mut r = inner.upstream_told(&query).await.map_err(|e| e.to_string());
             let answered = Instant::now();
             // A running instance whose app does not listen yet is still starting (see the
@@ -560,7 +576,6 @@ impl SandboxHold {
                 tracing::debug!(target: "ruum::gateway", "a sandbox does not take connections yet");
                 r = Ok(UpstreamAnswer::Starting.into());
             }
-            asked.lock().expect("asked lock").remove(&key_of(&query));
             r.map(|a| (a, answered))
         });
         let shared = async move {
@@ -1247,5 +1262,37 @@ mod tests {
         );
         assert_eq!(core.asks.load(Ordering::SeqCst), 2);
         accept2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_flight_clears_its_entry_so_later_requests_succeed() {
+        struct PanicOnce {
+            calls: AtomicUsize,
+            url: String,
+        }
+
+        #[async_trait]
+        impl Sandboxes for PanicOnce {
+            async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("simulated flight panic");
+                }
+                Ok(UpstreamAnswer::Ready {
+                    url: self.url.clone(),
+                })
+            }
+        }
+
+        let url = listening().await;
+        let core = Arc::new(PanicOnce {
+            calls: AtomicUsize::new(0),
+            url: url.clone(),
+        });
+        let hold = SandboxHold::new(core.clone(), HoldConfig::default());
+        let query = q();
+
+        assert_eq!(hold.route(&query).await, Route::Unavailable);
+        assert_eq!(hold.route(&query).await, Route::Ready(url));
+        assert_eq!(core.calls.load(Ordering::SeqCst), 2);
     }
 }

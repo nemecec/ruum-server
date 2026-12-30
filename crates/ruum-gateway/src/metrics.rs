@@ -36,6 +36,7 @@ use ruum_core::identity::app_sign_in::wire::GatewayMetricSample;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -90,6 +91,10 @@ pub const MAX_ENDED_SLOTS: usize = 8;
 /// A slot that the core did not take for this long is dropped (the core ignores it anyway).
 pub const MAX_SLOT_AGE: time::Duration = ruum_core::apps::rollback::METRICS_RETENTION;
 
+/// The wall clock went back when it is this far before the start of a slot. Less than that is two
+/// requests that read the clock at the same time. The core takes slots up to 2 minutes ahead.
+const CLOCK_STEP: time::Duration = time::Duration::seconds(5);
+
 /// Who sent a request, for the visitor counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -105,6 +110,8 @@ type Key = (TenantId, NodeId, Uuid);
 #[derive(Clone, Debug)]
 struct Slot {
     start: OffsetDateTime,
+    /// When it started on the clock that only goes forward.
+    started: Instant,
     requests: u64,
     upstream_5xx: u64,
     gateway_5xx: u64,
@@ -121,9 +128,20 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(start: OffsetDateTime) -> Self {
+    /// Whether the slot ended: its time is over on either clock, or the wall clock went back.
+    fn ended(&self, now: OffsetDateTime, mono: Instant) -> bool {
+        self.older(SLOT, now, mono) || now < self.start - CLOCK_STEP
+    }
+
+    /// Whether the slot started at least `age` ago on either clock.
+    fn older(&self, age: time::Duration, now: OffsetDateTime, mono: Instant) -> bool {
+        now >= self.start + age || mono.saturating_duration_since(self.started) >= age
+    }
+
+    fn new(start: OffsetDateTime, started: Instant) -> Self {
         Self {
             start,
+            started,
             requests: 0,
             upstream_5xx: 0,
             gateway_5xx: 0,
@@ -229,7 +247,7 @@ impl State {
 
     /// A warning, at most once per [`DROP_WARNING_EVERY`].
     fn warn(&mut self, what: &str) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         if self
             .warned_at
             .is_some_and(|at| now.duration_since(at) < DROP_WARNING_EVERY)
@@ -328,6 +346,18 @@ impl DeploymentMetrics {
         gateway_5xx: bool,
         now: OffsetDateTime,
     ) {
+        self.add_at_clock(key, source, upstream_5xx, gateway_5xx, now, Instant::now());
+    }
+
+    fn add_at_clock(
+        &self,
+        key: Key,
+        source: Source,
+        upstream_5xx: bool,
+        gateway_5xx: bool,
+        now: OffsetDateTime,
+        mono: Instant,
+    ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.entries.contains_key(&key) {
             if !st.room_for(key.0) {
@@ -342,14 +372,15 @@ impl DeploymentMetrics {
             ..
         } = &mut *st;
         let entry = entries.entry(key).or_insert_with(|| Entry {
-            current: Slot::new(now),
+            current: Slot::new(now, mono),
             ended: Vec::new(),
             last_at: now,
         });
         entry.last_at = entry.last_at.max(now);
-        if now >= entry.current.start + SLOT {
+        if entry.current.ended(now, mono) {
+            entry.last_at = now;
             // The slot ended: keep its counts (not its visitors) until the core takes them.
-            let mut done = std::mem::replace(&mut entry.current, Slot::new(now));
+            let mut done = std::mem::replace(&mut entry.current, Slot::new(now, mono));
             *keys = keys.saturating_sub(done.named.len());
             release_keys(tenant_keys, key.0, done.named.len());
             if done.version != done.sent {
@@ -478,12 +509,17 @@ impl DeploymentMetrics {
     /// Drops deployments whose slot ended with nothing left to send, and slots too old for the
     /// core. Keeps memory bounded when traffic or the core stops.
     pub fn evict(&self, now: OffsetDateTime) {
+        self.evict_at(now, Instant::now());
+    }
+
+    fn evict_at(&self, now: OffsetDateTime, mono: Instant) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
         for (key, e) in st.entries.iter_mut() {
-            e.ended.retain(|s| s.start + MAX_SLOT_AGE > now);
-            let idle = now >= e.current.start + SLOT
-                && (e.current.version == e.current.sent || e.current.start + MAX_SLOT_AGE <= now);
+            e.ended.retain(|s| !s.older(MAX_SLOT_AGE, now, mono));
+            let idle = e.current.ended(now, mono)
+                && (e.current.version == e.current.sent
+                    || e.current.older(MAX_SLOT_AGE, now, mono));
             if idle && e.ended.is_empty() {
                 gone.push(*key);
             }

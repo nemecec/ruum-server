@@ -292,6 +292,17 @@ impl UserTokenSigner {
         }
         Some(data.claims["v"].clone())
     }
+
+    /// Whether `token` carries a valid EdDSA signature of this signer's key (any audience, type or
+    /// expiry). A gateway-signed token is never forwarded to an app in `Authorization`.
+    pub fn signed_by_gateway(&self, token: &str) -> bool {
+        let mut v = Validation::new(Algorithm::EdDSA);
+        v.required_spec_claims.clear();
+        v.validate_exp = false;
+        v.validate_nbf = false;
+        v.validate_aud = false;
+        jsonwebtoken::decode::<Value>(token, &self.decoding, &v).is_ok()
+    }
 }
 
 #[cfg(test)]

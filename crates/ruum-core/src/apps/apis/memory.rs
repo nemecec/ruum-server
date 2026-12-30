@@ -79,6 +79,18 @@ impl ApiKeyStore for MemoryApiKeyStore {
             revoked_by: None,
         };
         let mut rows = self.rows();
+        let active = rows
+            .values()
+            .filter(|r| {
+                r.tenant_id == ctx.tenant
+                    && r.app_id == key.app_id
+                    && r.revoked_at.is_none()
+                    && r.expires_at > key.created_at
+            })
+            .count();
+        if active >= MAX_ACTIVE_API_KEYS_PER_APP {
+            return Err(active_key_limit_error());
+        }
         if rows.contains_key(&(ctx.tenant, row.id))
             || rows.values().any(|r| r.key_hash == row.key_hash)
         {

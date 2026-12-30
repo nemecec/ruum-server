@@ -814,42 +814,49 @@ pub(crate) async fn open(gw: &Gateway, site: &Site, req: Request) -> Response {
             return pages::bad_request(site.look());
         }
     }
-    let Ok(body) = axum::body::to_bytes(body, MAX_OPEN_BODY).await else {
-        return pages::too_large(site.look());
-    };
-    let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
-    let Some(page) = form.get("page").filter(|p| session::is_page_code(p)) else {
-        return pages::bad_request(site.look());
-    };
-    let mut reference = None;
     let outcome = check::check(gw, site, &parts.headers).await;
     // Not looked up now: the page of the app still has its traces, for another press after the time.
     if let check::Outcome::TooManyUnknown { retry_after } = outcome {
         return pages::too_many_unknown_press(site.look(), retry_after);
     }
-    // Whoever may not use the app proves no trace; the handoff says so to the visitor.
-    if let check::Outcome::Pass { visitor, .. } = outcome {
-        let session = match &visitor {
-            Visitor::User { session, .. } => Some(session.as_str()),
-            Visitor::Anonymous { .. } => None,
-            Visitor::Agent { .. } | Visitor::Partner { .. } | Visitor::App { .. } => {
-                return pages::forbidden(site.look());
+    // Whoever may not use the app proves no trace; the handoff says so to the visitor without
+    // reading the body.
+    let reference = match outcome {
+        check::Outcome::Pass { visitor, .. } => {
+            let (session, visitor_subject) = match &visitor {
+                Visitor::User { info, session } => {
+                    (Some(session.as_str()), Some(info.sub.as_str()))
+                }
+                Visitor::Anonymous { .. } => (None, None),
+                Visitor::Agent { .. } | Visitor::Partner { .. } | Visitor::App { .. } => {
+                    return pages::forbidden(site.look());
+                }
+            };
+            let Ok(body) = axum::body::to_bytes(body, MAX_OPEN_BODY).await else {
+                return pages::too_large(site.look());
+            };
+            let form: HashMap<String, String> =
+                url::form_urlencoded::parse(&body).into_owned().collect();
+            let Some(page) = form.get("page").filter(|p| session::is_page_code(p)) else {
+                return pages::bad_request(site.look());
+            };
+            let now = ruum_core::now().unix_timestamp();
+            let reference = page_ref(&gw.tokens, VisitSite::of(site), session, addr, page, now);
+            // Over the limit the report goes on without these traces.
+            if crate::telemetry::admits_press(gw, site, visitor_subject) {
+                let proofs = form.get("traces").map_or("", String::as_str);
+                let proofs = proofs.split_ascii_whitespace();
+                let proofs_empty = proofs.clone().next().is_none();
+                crate::telemetry::keep_proven(gw, site, page, session, proofs);
+                // The report page may ask another replica at once.
+                if crate::telemetry::reports_on(gw, site) && !proofs_empty {
+                    gw.shared_visits.written().await;
+                }
             }
-        };
-        let now = ruum_core::now().unix_timestamp();
-        reference = page_ref(&gw.tokens, VisitSite::of(site), session, addr, page, now);
-        // Over the limit the report goes on without these traces.
-        if crate::telemetry::admits_press(gw, site, session) {
-            let proofs = form.get("traces").map_or("", String::as_str);
-            let proofs = proofs.split_ascii_whitespace();
-            let proofs_empty = proofs.clone().next().is_none();
-            crate::telemetry::keep_proven(gw, site, page, session, proofs);
-            // The report page may ask another replica at once.
-            if crate::telemetry::reports_on(gw, site) && !proofs_empty {
-                gw.shared_visits.written().await;
-            }
+            reference
         }
-    }
+        _ => None,
+    };
     let query: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("app_origin", &format!("https://{}", site.name))
         .finish();
@@ -2412,5 +2419,110 @@ mod tests {
             store.admit_calls.load(Ordering::SeqCst),
             calls_after_fill + 1
         );
+    }
+
+    #[tokio::test]
+    async fn open_checks_access_before_reading_the_body() {
+        use crate::core_api::{CoreApi, CoreResult};
+        use crate::host::{AppHost, MemoryHostLookup, Resolved};
+        use crate::static_files::NoSiteFiles;
+        use ruum_core::identity::app_sign_in::AppBinding;
+        use ruum_core::identity::app_sign_in::wire::{
+            AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest,
+            PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo,
+            SessionRequest,
+        };
+
+        struct PrivateCore;
+
+        #[async_trait]
+        impl CoreApi for PrivateCore {
+            async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+                Ok(None)
+            }
+            async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+                Ok(None)
+            }
+            async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+                Ok(None)
+            }
+            async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
+                Ok(AgentAnswer::Foreign)
+            }
+            async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+                Ok(None)
+            }
+        }
+
+        let mut gw = Gateway::new(
+            crate::Config {
+                apps_domain: "ruumapps.localhost".into(),
+                platform_url: "https://ruum.test".into(),
+                ui_origin: "https://ruum.test".into(),
+            },
+            Arc::new(MemoryHostLookup::default()),
+            Arc::new(PrivateCore),
+            UserTokenSigner::generate("https://ruum.test"),
+            Arc::new(NoSiteFiles),
+        );
+        gw.reports = ReportState::new(
+            ReportConfig::of_platform_url("https://ruum.test").unwrap(),
+            Arc::new(NoReportCore),
+        );
+        let tenant_id = TenantId::new();
+        let app_id = NodeId::new();
+        let deployment_id = Uuid::now_v7();
+        let site = Site {
+            host: AppHost {
+                tenant_slug: "acme".into(),
+                app_slug: "priv".into(),
+                short_id: None,
+            },
+            name: "priv.acme.ruumapps.localhost".into(),
+            resolved: Resolved {
+                tenant_id,
+                app_id,
+                deployment_id,
+            },
+            info: DeploymentInfo {
+                environment: AppEnv::Live,
+                access: "platform".into(),
+                public_approved: false,
+                public_role: None,
+                serving: true,
+                sandbox: true,
+                telemetry_mode: "privacy".into(),
+                report_widget_enabled: true,
+                report_widget_position: "bottom_right".into(),
+            },
+            binding: AppBinding::live(tenant_id, app_id),
+            ui_origin: "https://ruum.test".into(),
+            custom_domain: false,
+        };
+
+        let stalled = Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(OPEN_PATH)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .body(stalled)
+            .expect("request");
+        let resp = tokio::time::timeout(Duration::from_millis(500), open(&gw, &site, req))
+            .await
+            .expect("unauthenticated open must not wait for a stalled body");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 8192)
+            .await
+            .expect("html");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("https://ruum.test/report?app_origin="));
+        assert!(!text.contains("#page="));
     }
 }
