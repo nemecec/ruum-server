@@ -5736,3 +5736,103 @@ async fn a_resume_after_a_return_stays_refused(pool: sqlx::PgPool) {
         ErrorCode::AgentDisabled
     );
 }
+
+/// Concurrent tenant updates serialize on the tenant row so name changes, policy changes, and
+/// `members_can_share` relationship updates stay consistent.
+async fn concurrent_tenant_updates_keep_policy_and_tuples(a: Area) {
+    let t = team(&a).await;
+    let tid = t.tenant.id;
+    let oc = ctx(tid, t.owner.id);
+    let policy_task = {
+        let tenants = a.tenants.clone();
+        let oc = oc.clone();
+        tokio::spawn(async move {
+            tenants
+                .update(
+                    &oc,
+                    None,
+                    Some(TenantPolicyChange {
+                        allow_guests: Some(false),
+                        members_can_share: Some(false),
+                        ..TenantPolicyChange::default()
+                    }),
+                )
+                .await
+        })
+    };
+    let rename_task = {
+        let tenants = a.tenants.clone();
+        let oc = oc.clone();
+        tokio::spawn(async move { tenants.update(&oc, Some("Renamed".into()), None).await })
+    };
+    policy_task.await.unwrap().unwrap();
+    rename_task.await.unwrap().unwrap();
+    let after = a.tenants.find(tid).await.unwrap();
+    assert_eq!(after.name, "Renamed");
+    assert!(!after.policy.allow_guests);
+    assert!(!after.policy.members_can_share);
+    let tuples = a.tenant_tuples(tid).await;
+    assert!(
+        !tuples.iter().any(|x| x.starts_with("members_can_share@")),
+        "{tuples:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_concurrent_tenant_updates_keep_policy_and_tuples() {
+    concurrent_tenant_updates_keep_policy_and_tuples(crate::identity::tests::memory()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_concurrent_tenant_updates_keep_policy_and_tuples(pool: sqlx::PgPool) {
+    concurrent_tenant_updates_keep_policy_and_tuples(crate::identity::tests::postgres(pool)).await;
+}
+
+/// `PgTenantStore::update` locks the tenant row (`for no key update`) before reading `settings`,
+/// so an update that begins while another transaction changes the policy reads the committed
+/// policy and preserves both Postgres and SpiceDB state.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_update_locks_the_tenant_row(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let tid = t.tenant.id;
+    let oc = ctx(tid, t.owner.id);
+
+    let mut tx = system(&pool).await;
+    hold::lock_for_count(&mut tx, tid).await.unwrap();
+
+    let tenants = a.tenants.clone();
+    let oc2 = oc.clone();
+    let rename = tokio::spawn(async move { tenants.update(&oc2, Some("Renamed".into()), None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(!rename.is_finished(), "update waits for the tenant lock");
+
+    let mut closed = t.tenant.policy.clone();
+    closed.allow_guests = false;
+    closed.members_can_share = false;
+    sqlx::query("update tenants set settings = $2, updated_at = now() where id = $1")
+        .bind(tid)
+        .bind(serde_json::to_value(&closed).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let ups = relations::members_can_share(tid, false);
+    crate::identity::postgres::enqueue(&mut tx, tid, &ups)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let updated = rename.await.unwrap().unwrap();
+    assert_eq!(updated.name, "Renamed");
+    assert!(!updated.policy.allow_guests);
+    assert!(!updated.policy.members_can_share);
+    let stored = a.tenants.find(tid).await.unwrap();
+    assert_eq!(stored.name, "Renamed");
+    assert!(!stored.policy.allow_guests);
+    assert!(!stored.policy.members_can_share);
+    let tuples = a.tenant_tuples(tid).await;
+    assert!(
+        !tuples.iter().any(|x| x.starts_with("members_can_share@")),
+        "{tuples:?}"
+    );
+}

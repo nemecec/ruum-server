@@ -1545,6 +1545,7 @@ impl TenantStore for PgTenantStore {
             .map(|n| check_name("the tenant name", &n, 100))
             .transpose()?;
         let mut tx = self.area.ctx(ctx).await?;
+        hold::lock_for_count(&mut tx, ctx.tenant).await?;
         require_role(role_in(&mut tx, ctx.tenant, user).await?, MemberRole::Admin)?;
         let mut t = tenant_row(&mut tx, ctx.tenant).await?;
         let mut tuples = Vec::new();

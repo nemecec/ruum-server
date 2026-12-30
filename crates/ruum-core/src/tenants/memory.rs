@@ -192,6 +192,7 @@ impl TenantStore for MemoryTenantStore {
         let name = name
             .map(|n| check_name("the tenant name", &n, 100))
             .transpose()?;
+        let _limits = self.area.hold_limits(ctx.tenant).await;
         let (tenant, tuples) = {
             let mut st = self.area.lock();
             require_role(st.role_of(ctx.tenant, user), MemberRole::Admin)?;

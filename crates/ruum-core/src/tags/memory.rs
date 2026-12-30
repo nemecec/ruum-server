@@ -26,6 +26,8 @@ pub struct MemoryTagStore {
     journal: Arc<MemoryJournal>,
     tenants: Arc<dyn TenantStore>,
     state: Mutex<State>,
+    cursor_key: std::sync::RwLock<[u8; 32]>,
+    scan_page: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for MemoryTagStore {
@@ -47,7 +49,19 @@ impl MemoryTagStore {
             journal,
             tenants,
             state: Mutex::new(State::default()),
+            cursor_key: std::sync::RwLock::new(rand::random()),
+            scan_page: std::sync::atomic::AtomicUsize::new(crate::paging::DEFAULT_SCAN_PAGE),
         }
+    }
+
+    /// Sets how many raw rows one `nodes_with` call scans (at least 1; tests use a small page).
+    pub fn set_scan_page(&self, n: usize) {
+        self.scan_page
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn st(&self) -> MutexGuard<'_, State> {
@@ -151,11 +165,16 @@ impl MemoryTagStore {
 
 #[async_trait]
 impl TagStore for MemoryTagStore {
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn list(&self, ctx: &Context, page: PageRequest) -> Result<Page<Tag>> {
+        let key = self.cursor_key();
         let after = page
             .cursor
             .as_ref()
-            .map(node_rules::parse_key_cursor)
+            .map(|c| crate::paging::open_value::<(String, uuid::Uuid)>(&key, "listTags", ctx, c))
             .transpose()?;
         let caller = self.caller(ctx).await?;
         let seen = if caller.sees_all {
@@ -181,8 +200,9 @@ impl TagStore for MemoryTagStore {
         let more = tags.len() > limit;
         tags.truncate(limit);
         let next_cursor = if more {
-            tags.last()
-                .map(|t| node_rules::key_cursor(&rules::name_key(&t.name), t.id.0))
+            tags.last().map(|t| {
+                crate::paging::seal_value(&key, "listTags", ctx, &(rules::name_key(&t.name), t.id.0))
+            })
         } else {
             None
         };
@@ -288,6 +308,7 @@ impl TagStore for MemoryTagStore {
 
     async fn attach(&self, ctx: &Context, node: NodeId, tag: TagId) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
+        self.visible(ctx, tag).await?;
         let n = self
             .nodes
             .live_node(ctx.tenant, node)
@@ -306,6 +327,7 @@ impl TagStore for MemoryTagStore {
 
     async fn detach(&self, ctx: &Context, node: NodeId, tag: TagId) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
+        self.visible(ctx, tag).await?;
         let n = self
             .nodes
             .live_node(ctx.tenant, node)
@@ -339,30 +361,38 @@ impl TagStore for MemoryTagStore {
     }
 
     async fn nodes_with(&self, ctx: &Context, tag: TagId, page: PageRequest) -> Result<Page<Node>> {
+        let key = self.cursor_key();
+        let op = format!("listNodesByTag:{}", tag.0.simple());
         let after = page
             .cursor
             .as_ref()
-            .map(node_rules::parse_key_cursor)
+            .map(|c| crate::paging::open_value::<uuid::Uuid>(&key, &op, ctx, c))
             .transpose()?;
         self.visible(ctx, tag).await?;
         let mut ids: Vec<NodeId> = self.tagged(ctx.tenant, tag).into_iter().collect();
         ids.sort();
-        if let Some((_, a)) = after {
-            ids.retain(|n| n.0 > a);
-        }
         let limit = page.limit() as usize;
-        let more = ids.len() > limit;
-        ids.truncate(limit);
-        let next_cursor = if more {
-            ids.last().map(|n| node_rules::key_cursor("", n.0))
-        } else {
-            None
-        };
-        let nodes: Vec<Node> = ids
-            .iter()
-            .filter_map(|n| self.nodes.live_node(ctx.tenant, *n))
-            .collect();
-        let items = self.nodes.present(ctx, nodes, Some(Role::View)).await?;
+        let budget = self.scan_page.load(std::sync::atomic::Ordering::Relaxed);
+        let ids_ref = &ids;
+        let (items, next) = crate::paging::scan_page(
+            limit,
+            budget,
+            after,
+            |after: Option<uuid::Uuid>, take| async move {
+                let chunk: Vec<Node> = ids_ref
+                    .iter()
+                    .filter(|n| after.is_none_or(|a| n.0 > a))
+                    .filter_map(|n| self.nodes.live_node(ctx.tenant, *n))
+                    .take(take)
+                    .collect();
+                Ok(chunk)
+            },
+            |n: &Node| n.id.0,
+            |batch| async move { self.nodes.present(ctx, batch, Some(Role::View)).await },
+            |n: &Node| n.id.0,
+        )
+        .await?;
+        let next_cursor = next.map(|id| crate::paging::seal_value(&key, &op, ctx, &id));
         Ok(Page { items, next_cursor })
     }
 }

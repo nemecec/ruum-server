@@ -1,10 +1,18 @@
 //! Cursor paging. Lists return `{ items, next_cursor }`; the cursor is opaque to the client.
 
+use crate::actor::Context;
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+
+/// The key derivation purpose for sealed list cursors.
+pub const CURSOR_KEY_PURPOSE: &str = "cursor:list";
+/// The default number of raw rows one permission-filtered list page scans before stopping early
+/// with a sealed continuation cursor.
+pub const DEFAULT_SCAN_PAGE: usize = 1_000;
 
 /// The nonce of [`seal_cursor`] (AES-GCM, 96 bits).
 const CURSOR_NONCE_LEN: usize = 12;
@@ -60,6 +68,105 @@ pub fn open_cursor(key: &[u8; 32], aad: &str, text: &str) -> Option<String> {
         .ok()?;
     let end = plain.iter().position(|b| *b == 0).unwrap_or(plain.len());
     String::from_utf8(plain[..end].to_vec()).ok()
+}
+
+/// The `400 bad_request` error for an invalid, tampered, cross-caller, or old-format cursor.
+pub fn bad_cursor() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::BadRequest, "the cursor is not valid")
+            .with_hint("pass the next_cursor of the last call, or no cursor to start over"),
+    )
+}
+
+/// Associated data binding a sealed cursor to one operation, tenant, and calling principal.
+pub fn cursor_aad(op: &str, ctx: &Context) -> String {
+    format!(
+        "{op}:{}:{:?}:{}",
+        ctx.tenant.0.simple(),
+        ctx.actor.actor.kind,
+        ctx.actor.actor.id.0.simple()
+    )
+}
+
+/// Seals a JSON-serializable cursor position for `(op, ctx)`.
+pub fn seal_value<T: Serialize>(key: &[u8; 32], op: &str, ctx: &Context, value: &T) -> Cursor {
+    let plain = serde_json::to_string(value).unwrap_or_default();
+    Cursor(seal_cursor(key, &cursor_aad(op, ctx), &plain))
+}
+
+/// Opens and deserializes a sealed cursor for `(op, ctx)`. Any unsealed (old-format),
+/// malformed, wrong-operation, wrong-tenant, or wrong-caller cursor returns [`bad_cursor`].
+pub fn open_value<T: for<'de> Deserialize<'de>>(
+    key: &[u8; 32],
+    op: &str,
+    ctx: &Context,
+    cursor: &Cursor,
+) -> Result<T> {
+    let plain = open_cursor(key, &cursor_aad(op, ctx), &cursor.0).ok_or_else(bad_cursor)?;
+    serde_json::from_str(&plain).map_err(|_| bad_cursor())
+}
+
+/// One bounded scan over an ordered list whose rows are filtered by permission after reading.
+///
+/// Reads raw batches up to `budget` rows in all (`fetch(after, take)`). Each batch is filtered
+/// to visible items (`filter`). When more than `limit` visible items are found, returns `limit`
+/// items and the cursor position of the last returned visible item. When `budget` runs out
+/// before the underlying rows end, returns the visible items found so far (possibly none) and
+/// the position of the last raw row checked, which the caller seals with [`seal_value`]. When
+/// the underlying rows end before filling `limit`, returns `None` as the next position.
+pub async fn scan_page<K, R, T, Fetch, FetchFut, Filter, FilterFut>(
+    limit: usize,
+    budget: usize,
+    start: Option<K>,
+    mut fetch: Fetch,
+    row_pos: impl Fn(&R) -> K,
+    mut filter: Filter,
+    item_pos: impl Fn(&T) -> K,
+) -> Result<(Vec<T>, Option<K>)>
+where
+    K: Clone,
+    Fetch: FnMut(Option<K>, usize) -> FetchFut,
+    FetchFut: std::future::Future<Output = Result<Vec<R>>>,
+    Filter: FnMut(Vec<R>) -> FilterFut,
+    FilterFut: std::future::Future<Output = Result<Vec<T>>>,
+{
+    let budget = budget.max(1);
+    let batch = (limit + 1).max(100);
+    let mut items: Vec<T> = Vec::new();
+    let mut cursor = start;
+    let mut scanned = 0usize;
+    let mut ended = false;
+    loop {
+        if scanned >= budget {
+            break;
+        }
+        let take = batch.min(budget - scanned);
+        let raw = fetch(cursor.clone(), take).await?;
+        let read = raw.len();
+        scanned += read;
+        if let Some(last) = raw.last() {
+            cursor = Some(row_pos(last));
+        }
+        if !raw.is_empty() {
+            items.extend(filter(raw).await?);
+        }
+        if read < take {
+            ended = true;
+            break;
+        }
+        if items.len() > limit {
+            break;
+        }
+    }
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(item_pos)
+    } else if !ended && scanned > 0 {
+        cursor
+    } else {
+        None
+    };
+    Ok((items, next))
 }
 
 /// The largest page size that a list returns.

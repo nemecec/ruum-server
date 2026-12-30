@@ -497,6 +497,10 @@ impl Pg {
             ..IdentitySettings::default()
         };
         install(&mut s, &settings, Some(pool.clone())).expect("install the identity area");
+        let cursor_key = s.tokens.derive_key(ruum_core::paging::CURSOR_KEY_PURPOSE);
+        s.nodes.set_cursor_key(cursor_key);
+        s.tags.set_cursor_key(cursor_key);
+        s.search.set_cursor_key(cursor_key);
         let parts = DatabaseParts {
             engines: self.engines.clone(),
             keys: Arc::new(TenantKeys::new(

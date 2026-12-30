@@ -3,7 +3,9 @@
 
 use super::{ChildOrder, LinkKind, Node, NodeKind, OnConflict, TrashedNode};
 use crate::actor::{Context, PrincipalKind};
-use crate::authz::{self, Authz, ObjectRef, RelationshipUpdate, Role, SubjectRef, tuples};
+use crate::authz::{
+    self, Authz, ObjectRef, Permission, RelationshipUpdate, Role, SubjectRef, tuples,
+};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, UserId};
 use crate::nodes::NodeStore;
@@ -18,6 +20,18 @@ use uuid::Uuid;
 
 /// The most nodes that one copy makes (a folder with its subtree).
 pub const MAX_COPY_NODES: usize = 10_000;
+
+/// The most member links in a subtree whose targets are checked when moving or restoring into
+/// another folder.
+pub const MAX_MOVE_MEMBER_LINKS: usize = 1_000;
+
+/// Error when a moved or restored subtree holds more than `max` member links with live or trashed
+/// targets.
+pub fn too_many_member_links(max: usize) -> Error {
+    invalid(format!(
+        "a move or restore into another folder can carry at most {max} member links"
+    ))
+}
 
 // ------------------------------------------------------------------ errors
 
@@ -341,6 +355,31 @@ pub async fn decorate_one(
 ) -> Result<Node> {
     decorate(authz, nodes, ctx, std::slice::from_mut(&mut node)).await?;
     Ok(node)
+}
+
+/// Requires `Permission::Share` on every target of a member link in a moved or restored subtree.
+/// A target that the caller cannot see answers `permission_denied` rather than `not_found`,
+/// because the caller already sees the moved or restored node.
+pub async fn require_share_targets(
+    authz: &dyn Authz,
+    nodes: &dyn NodeStore,
+    ctx: &Context,
+    targets: &[NodeId],
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let views = caller_view(authz, nodes, ctx, targets).await?;
+    for (&target, view) in targets.iter().zip(&views) {
+        if !view.can_share {
+            return match authz::require(authz, nodes, ctx, target, Permission::Share).await {
+                Ok(()) => continue,
+                Err(e) if is_not_found(&e) => Err(Error::permission_denied()),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ relationships

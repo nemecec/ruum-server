@@ -118,6 +118,36 @@ impl State {
         out
     }
 
+    /// Distinct targets of member links in the subtree of `root` (live and trashed) whose target
+    /// still exists in `tenant`. Fails with [`rules::too_many_member_links`] when the subtree
+    /// holds more than `max` such links.
+    fn subtree_member_targets(
+        &self,
+        tenant: TenantId,
+        root: NodeId,
+        max: usize,
+    ) -> Result<HashSet<NodeId>> {
+        let mut targets = HashSet::new();
+        let mut count = 0usize;
+        let mut queue = VecDeque::from([root]);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(r) = self.rows.get(&cur).filter(|r| r.node.tenant_id == tenant)
+                && let Some(tg) = rules::member_target(&r.node)
+                && self.row(tenant, tg).is_ok()
+            {
+                count += 1;
+                if count > max {
+                    return Err(rules::too_many_member_links(max));
+                }
+                targets.insert(tg);
+            }
+            for k in self.children(tenant, cur) {
+                queue.push_back(k.node.id);
+            }
+        }
+        Ok(targets)
+    }
+
     /// Whether a live member link in `folder` points at `target`.
     fn has_member_link(&self, tenant: TenantId, folder: NodeId, target: NodeId) -> bool {
         self.live_children(tenant, folder)
@@ -223,6 +253,11 @@ pub struct MemoryNodeStore {
     writes: Arc<tokio::sync::Mutex<()>>,
     /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
     trash_scan_page: std::sync::atomic::AtomicUsize,
+    /// The most member links checked when moving or restoring a subtree into another folder
+    /// (`rules::MAX_MOVE_MEMBER_LINKS`).
+    max_move_member_links: std::sync::atomic::AtomicUsize,
+    /// The key that seals paging cursors.
+    cursor_key: std::sync::RwLock<[u8; 32]>,
     /// Tests only: the next typed node creation fails after the node is made (the step that
     /// reads the node back), as a Postgres row read after the commit can.
     #[cfg(test)]
@@ -250,6 +285,10 @@ impl MemoryNodeStore {
             state: Mutex::new(State::default()),
             writes: Arc::default(),
             trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
+            max_move_member_links: std::sync::atomic::AtomicUsize::new(
+                rules::MAX_MOVE_MEMBER_LINKS,
+            ),
+            cursor_key: std::sync::RwLock::new(rand::random()),
             #[cfg(test)]
             fail_after_create: std::sync::atomic::AtomicBool::new(false),
         }
@@ -260,6 +299,22 @@ impl MemoryNodeStore {
     pub fn set_trash_scan_page(&self, n: usize) {
         self.trash_scan_page
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets how many member links a move or restore into another folder checks (at least 1;
+    /// tests use a small bound).
+    pub fn set_max_move_member_links(&self, n: usize) {
+        self.max_move_member_links
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn max_move_links(&self) -> usize {
+        self.max_move_member_links
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Tests only: the next typed node creation makes the node and then fails.
@@ -918,6 +973,10 @@ impl NodeStore for MemoryNodeStore {
         let _ = self.hooks.set(hooks);
     }
 
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn root(&self, ctx: &Context) -> Result<Node> {
         let root = self
             .st()
@@ -1086,7 +1145,13 @@ impl NodeStore for MemoryNodeStore {
         order: ChildOrder,
         page: PageRequest,
     ) -> Result<Page<Node>> {
-        let after = page.cursor.as_ref().map(ChildKey::parse).transpose()?;
+        let key = self.cursor_key();
+        let op = format!("listChildren:{}:{order:?}", parent.0.simple());
+        let after = page
+            .cursor
+            .as_ref()
+            .map(|c| crate::paging::open_value::<ChildKey>(&key, &op, ctx, c))
+            .transpose()?;
         self.require(ctx, parent, Role::View).await?;
         let limit = page.limit() as usize;
         let mut rows: Vec<(ChildKey, Node)> = {
@@ -1101,23 +1166,40 @@ impl NodeStore for MemoryNodeStore {
                 .collect()
         };
         rows.sort_by(|a, b| ChildKey::cmp(order, &a.0, &b.0));
-        if let Some(after) = &after {
-            rows.retain(|(k, _)| ChildKey::cmp(order, k, after).is_gt());
-        }
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = if more {
-            rows.last().map(|(k, _)| k.cursor())
-        } else {
-            None
-        };
-        let items = self
-            .present(
-                ctx,
-                rows.into_iter().map(|(_, n)| n).collect(),
-                Some(Role::View),
-            )
-            .await?;
+        let rows_ref = &rows;
+        let (pairs, next) = crate::paging::scan_page(
+            limit,
+            crate::paging::DEFAULT_SCAN_PAGE,
+            after,
+            |after: Option<ChildKey>, take| async move {
+                let chunk: Vec<(ChildKey, Node)> = rows_ref
+                    .iter()
+                    .filter(|(k, _)| {
+                        after
+                            .as_ref()
+                            .is_none_or(|a| ChildKey::cmp(order, k, a).is_gt())
+                    })
+                    .take(take)
+                    .cloned()
+                    .collect();
+                Ok(chunk)
+            },
+            |(k, _): &(ChildKey, Node)| k.clone(),
+            |batch| async move {
+                let keys: HashMap<NodeId, ChildKey> =
+                    batch.iter().map(|(k, n)| (n.id, k.clone())).collect();
+                let nodes: Vec<Node> = batch.into_iter().map(|(_, n)| n).collect();
+                let seen = self.present(ctx, nodes, Some(Role::View)).await?;
+                Ok(seen
+                    .into_iter()
+                    .filter_map(|n| keys.get(&n.id).cloned().map(|k| (k, n)))
+                    .collect::<Vec<(ChildKey, Node)>>())
+            },
+            |(k, _): &(ChildKey, Node)| k.clone(),
+        )
+        .await?;
+        let items = pairs.into_iter().map(|(_, n)| n).collect();
+        let next_cursor = next.map(|k| crate::paging::seal_value(&key, &op, ctx, &k));
         Ok(Page { items, next_cursor })
     }
 
@@ -1205,11 +1287,16 @@ impl NodeStore for MemoryNodeStore {
                 "a folder cannot move into itself or its own subtree",
             ));
         }
-        let target = rules::member_target(&row.node)
-            .filter(|t| old_parent != req.parent_id && self.live(ctx.tenant, *t).is_ok());
-        if let Some(t) = target {
-            self.require(ctx, t, Permission::Share).await?;
-        }
+        let checked_targets = if old_parent != req.parent_id {
+            let targets =
+                self.st()
+                    .subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+            let list: Vec<NodeId> = targets.iter().copied().collect();
+            rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
+            targets
+        } else {
+            HashSet::new()
+        };
         let _w = self.writes.lock().await;
         let mut updates = Vec::new();
         let done = {
@@ -1221,6 +1308,16 @@ impl NodeStore for MemoryNodeStore {
             if row.node.parent_id != Some(old_parent) {
                 return Err(rules::moved_meanwhile());
             }
+            let now_targets = if old_parent != req.parent_id {
+                let now_targets =
+                    st.subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+                if now_targets.iter().any(|tg| !checked_targets.contains(tg)) {
+                    return Err(rules::moved_meanwhile());
+                }
+                now_targets
+            } else {
+                HashSet::new()
+            };
             let wanted = wanted.unwrap_or_else(|| row.node.name.clone());
             if old_parent == req.parent_id && row.node.name == wanted {
                 Err(row.node)
@@ -1257,10 +1354,12 @@ impl NodeStore for MemoryNodeStore {
                                 t, old_parent,
                             )));
                         }
-                        updates.push(RelationshipUpdate::Touch(tuples::member_link(
-                            t,
-                            req.parent_id,
-                        )));
+                        if now_targets.contains(&t) {
+                            updates.push(RelationshipUpdate::Touch(tuples::member_link(
+                                t,
+                                req.parent_id,
+                            )));
+                        }
                     }
                 }
                 let data = rules::moved_data(old_parent, req.parent_id, &row.node.name, &name);
@@ -1661,12 +1760,16 @@ impl NodeStore for MemoryNodeStore {
                 old_parent
             }
         };
-        if dest != old_parent
-            && let Some(t) = rules::member_target(&row.node)
-            && self.live(ctx.tenant, t).is_ok()
-        {
-            self.require(ctx, t, Permission::Share).await?;
-        }
+        let checked_targets = if dest != old_parent {
+            let targets =
+                self.st()
+                    .subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+            let list: Vec<NodeId> = targets.iter().copied().collect();
+            rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
+            targets
+        } else {
+            HashSet::new()
+        };
         let _w = self.writes.lock().await;
         let mut updates = Vec::new();
         let (node, change) = {
@@ -1680,6 +1783,13 @@ impl NodeStore for MemoryNodeStore {
             }
             if row.node.parent_id != Some(old_parent) {
                 return Err(rules::moved_meanwhile());
+            }
+            if dest != old_parent {
+                let now_targets =
+                    st.subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
+                if now_targets.iter().any(|tg| !checked_targets.contains(tg)) {
+                    return Err(rules::moved_meanwhile());
+                }
             }
             st.live(ctx.tenant, dest)?;
             let taken = st.taken(ctx.tenant, dest, Some(id));
@@ -1729,7 +1839,7 @@ impl NodeStore for MemoryNodeStore {
             for n in &members {
                 let Some(r) = st.rows.get(n) else { continue };
                 if let (Some(t), Some(p)) = (rules::member_target(&r.node), r.node.parent_id)
-                    && st.rows.contains_key(&t)
+                    && st.row(ctx.tenant, t).is_ok()
                 {
                     updates.push(RelationshipUpdate::Touch(tuples::member_link(t, p)));
                 }
@@ -1762,10 +1872,12 @@ impl NodeStore for MemoryNodeStore {
     }
 
     async fn list_trash(&self, ctx: &Context, all: bool, page: PageRequest) -> Result<Page<Node>> {
+        let key = self.cursor_key();
+        let op = if all { "listTrash:all" } else { "listTrash" };
         let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_trash_cursor)
+            .map(|c| crate::paging::open_value::<(i64, uuid::Uuid)>(&key, op, ctx, c))
             .transpose()?;
         let admin = self.is_admin(ctx).await?;
         if all && !admin {
@@ -1780,6 +1892,9 @@ impl NodeStore for MemoryNodeStore {
         let windows = self.windows(ctx.tenant).await?;
         let oldest = windows.oldest(all, crate::now());
         let limit = page.limit() as usize;
+        let budget = self
+            .trash_scan_page
+            .load(std::sync::atomic::Ordering::Relaxed);
         let mut rows: Vec<Node> = self
             .st()
             .rows
@@ -1788,25 +1903,34 @@ impl NodeStore for MemoryNodeStore {
             .filter(|r| r.node.trashed_at.is_some_and(|t| t >= oldest))
             .map(|r| r.node.clone())
             .collect();
-        let key = |n: &Node| {
+        let sort_key = |n: &Node| {
             (
                 std::cmp::Reverse(rules::micros(n.trashed_at.unwrap_or(n.updated_at))),
                 n.id.0,
             )
         };
-        rows.sort_by_key(key);
-        if let Some((t, i)) = after {
-            rows.retain(|n| key(n) > (std::cmp::Reverse(t), i));
-        }
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = if more {
-            rows.last()
-                .map(|n| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
-        } else {
-            None
-        };
-        let items = self.present(ctx, rows, Some(Role::Manage)).await?;
+        let pos = |n: &Node| (rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0);
+        rows.sort_by_key(sort_key);
+        let rows_ref = &rows;
+        let (items, next) = crate::paging::scan_page(
+            limit,
+            budget,
+            after,
+            |after: Option<(i64, uuid::Uuid)>, take| async move {
+                let chunk: Vec<Node> = rows_ref
+                    .iter()
+                    .filter(|n| after.is_none_or(|(t, i)| sort_key(n) > (std::cmp::Reverse(t), i)))
+                    .take(take)
+                    .cloned()
+                    .collect();
+                Ok(chunk)
+            },
+            pos,
+            |batch| async move { self.present(ctx, batch, Some(Role::Manage)).await },
+            pos,
+        )
+        .await?;
+        let next_cursor = next.map(|p| crate::paging::seal_value(&key, op, ctx, &p));
         Ok(Page { items, next_cursor })
     }
 
@@ -1817,10 +1941,12 @@ impl NodeStore for MemoryNodeStore {
         all: bool,
         page: PageRequest,
     ) -> Result<Page<TrashedNode>> {
+        let key = self.cursor_key();
+        let op = format!("listTrashOfType:{all}:{}", node_type.to_lowercase());
         let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_trash_cursor)
+            .map(|c| crate::paging::open_value::<(i64, uuid::Uuid)>(&key, &op, ctx, c))
             .transpose()?;
         let admin = self.is_admin(ctx).await?;
         if all && !admin {
@@ -1851,59 +1977,43 @@ impl NodeStore for MemoryNodeStore {
             })
             .filter_map(|r| r.trash_root.map(|root| (r.node.clone(), root)))
             .collect();
-        let key = |n: &Node| {
+        let sort_key = |n: &Node| {
             (
                 std::cmp::Reverse(rules::micros(n.trashed_at.unwrap_or(n.updated_at))),
                 n.id.0,
             )
         };
-        rows.sort_by_key(|(n, _)| key(n));
-        if let Some((t, i)) = after {
-            rows.retain(|(n, _)| key(n) > (std::cmp::Reverse(t), i));
-        }
-        // The page and its cursor come only from nodes that the caller may see (Kimi review of
-        // UI-3, finding 1): the check runs before the page is cut, in batches as in Postgres, and
-        // stops at the same scan page.
+        rows.sort_by_key(|(n, _)| sort_key(n));
         let budget = self
             .trash_scan_page
             .load(std::sync::atomic::Ordering::Relaxed);
-        let batch = (limit + 1).max(100);
-        let mut items = Vec::new();
-        let mut scanned = 0usize;
-        // The same batches and the same end rules as Postgres: the scan page is checked before
-        // each batch, the last batch reads only what is left of it, and a short batch is the
-        // end of the rows. When the scan page ends first, the page ends early (card LIM-1).
-        let mut ended = false;
-        loop {
-            if scanned >= budget {
-                break;
-            }
-            let take = batch.min(budget - scanned);
-            let chunk: Vec<(Node, NodeId)> =
-                rows.iter().skip(scanned).take(take).cloned().collect();
-            let read = chunk.len();
-            scanned += read;
-            items.extend(rules::managed_in_root(&*self.authz, self, ctx, chunk).await?);
-            if read < take {
-                ended = true;
-                break;
-            }
-            if items.len() > limit {
-                break;
-            }
-        }
-        let next_cursor = if items.len() > limit {
-            items.truncate(limit);
-            items.last().map(|t| {
-                rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
-            })
-        } else if !ended && scanned > 0 {
-            // The scan page ran out before the page was full: go on after the last node checked.
-            rows.get(scanned - 1)
-                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
-        } else {
-            None
-        };
+        let rows_ref = &rows;
+        let (items, next) = crate::paging::scan_page(
+            limit,
+            budget,
+            after,
+            |after: Option<(i64, uuid::Uuid)>, take| async move {
+                let chunk: Vec<(Node, NodeId)> = rows_ref
+                    .iter()
+                    .filter(|(n, _)| {
+                        after.is_none_or(|(t, i)| sort_key(n) > (std::cmp::Reverse(t), i))
+                    })
+                    .take(take)
+                    .cloned()
+                    .collect();
+                Ok(chunk)
+            },
+            |(n, _): &(Node, NodeId)| (rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0),
+            |batch| async move { rules::managed_in_root(&*self.authz, self, ctx, batch).await },
+            |t: &TrashedNode| {
+                (
+                    rules::micros(t.node.trashed_at.unwrap_or(t.node.updated_at)),
+                    t.node.id.0,
+                )
+            },
+        )
+        .await?;
+        let next_cursor = next.map(|p| crate::paging::seal_value(&key, &op, ctx, &p));
         Ok(Page { items, next_cursor })
     }
 

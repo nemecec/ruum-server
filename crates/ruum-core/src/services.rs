@@ -201,6 +201,10 @@ impl Services {
             nodes.clone(),
             tags.clone(),
         ));
+        let cursor_key = tokens.derive_key(crate::paging::CURSOR_KEY_PURPOSE);
+        nodes.set_cursor_key(cursor_key);
+        tags.set_cursor_key(cursor_key);
+        search.set_cursor_key(cursor_key);
         // The content store (uploads, downloads, versions). The node store is `heads`
         // (`versions::HeadUpdate`), so a new version sets the file's `head_version` and
         // `size_bytes`; the content store copies the head of a file for `copyNode`.

@@ -171,6 +171,18 @@ pub fn guests_refused() -> Error {
     )
 }
 
+/// The conflict error when a role, membership or sharing setting checked before the lock changed
+/// before the write lock was taken.
+pub fn rights_changed() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "sharing rights changed while this request was running",
+        )
+        .with_hint("read the current sharing state and try again"),
+    )
+}
+
 /// Checks a new share link against the tenant policy and the caller's role.
 pub fn check_new_link(
     policy: &TenantPolicy,

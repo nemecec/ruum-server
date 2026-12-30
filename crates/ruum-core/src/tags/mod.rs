@@ -78,6 +78,11 @@ mod double_option {
 
 #[async_trait]
 pub trait TagStore: Send + Sync {
+    /// Sets the key that seals paging cursors (derived from `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     async fn list(&self, ctx: &Context, page: PageRequest) -> Result<Page<Tag>>;
     async fn create(
         &self,

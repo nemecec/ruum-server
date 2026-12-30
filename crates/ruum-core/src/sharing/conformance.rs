@@ -1811,3 +1811,565 @@ fn email_grants_carry_may_add_guest() {
     let d = rules::grant_added_data(GrantId::new(), &user_grantee(UserId::new()), Role::View);
     assert!(d.get("may_add_guest").is_none());
 }
+
+// ------------------------------------------------------------------ lock order, pool safety and right re-checks
+
+/// An authz wrapper that pauses one `check` call so tests can change roles or memberships between
+/// the pre-lock check and acquiring the store lock.
+struct SharingGate {
+    inner: Arc<MemoryAuthz>,
+    at: std::sync::Mutex<Option<(&'static str, ObjectRef)>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl SharingGate {
+    fn new(w: &World) -> Arc<Self> {
+        Arc::new(Self {
+            inner: w.authz.clone(),
+            at: std::sync::Mutex::new(None),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn stop_at(&self, permission: &'static str, node: NodeId) {
+        *self.at.lock().unwrap() = Some((permission, ObjectRef::node(node)));
+    }
+
+    async fn pass(&self, permission: &str, object: &ObjectRef) {
+        let stop = {
+            let mut at = self.at.lock().unwrap();
+            let hit = at
+                .as_ref()
+                .is_some_and(|(p, o)| *p == permission && o == object);
+            if hit {
+                *at = None;
+            }
+            hit
+        };
+        if stop {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl Authz for SharingGate {
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<crate::authz::Relationship>> {
+        self.inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await
+    }
+
+    async fn check(
+        &self,
+        subject: &SubjectRef,
+        permission: &str,
+        object: &ObjectRef,
+        at_least: Option<&crate::authz::ConsistencyToken>,
+    ) -> Result<bool> {
+        let res = self.inner.check(subject, permission, object, at_least).await;
+        self.pass(permission, object).await;
+        res
+    }
+
+    async fn check_bulk(
+        &self,
+        subject: &SubjectRef,
+        permission: &str,
+        objects: &[ObjectRef],
+    ) -> Result<Vec<bool>> {
+        self.inner.check_bulk(subject, permission, objects).await
+    }
+
+    async fn write(
+        &self,
+        updates: Vec<RelationshipUpdate>,
+    ) -> Result<crate::authz::ConsistencyToken> {
+        self.inner.write(updates).await
+    }
+
+    async fn read(&self, object: &ObjectRef) -> Result<Vec<crate::authz::Relationship>> {
+        self.inner.read(object).await
+    }
+}
+
+#[async_trait]
+trait RaceBackend: Send + Sync {
+    fn store(&self) -> Arc<dyn SharingStore>;
+    async fn set_membership(&self, w: &World, user: UserId, role: Option<MemberRole>);
+}
+
+struct MemoryRace {
+    store: Arc<memory::MemorySharingStore>,
+    tenants: Arc<TestTenants>,
+}
+
+#[async_trait]
+impl RaceBackend for MemoryRace {
+    fn store(&self) -> Arc<dyn SharingStore> {
+        self.store.clone()
+    }
+
+    async fn set_membership(&self, w: &World, user: UserId, role: Option<MemberRole>) {
+        let mut roles = self.tenants.roles.write().unwrap();
+        match role {
+            Some(r) => {
+                roles.insert((w.a, user), r);
+            }
+            None => {
+                roles.remove(&(w.a, user));
+            }
+        }
+    }
+}
+
+struct PgRace {
+    store: Arc<postgres::PgSharingStore>,
+    pool: PgPool,
+}
+
+#[async_trait]
+impl RaceBackend for PgRace {
+    fn store(&self) -> Arc<dyn SharingStore> {
+        self.store.clone()
+    }
+
+    async fn set_membership(&self, w: &World, user: UserId, role: Option<MemberRole>) {
+        let mut tx = system_tx(&self.pool).await;
+        match role {
+            Some(r) => {
+                sqlx::query(
+                    "insert into memberships (tenant_id, user_id, role, content_role, \
+                     created_kind, created_by) values ($1, $2, $3, \
+                     case when $3 = 'member'::member_role then 'manage'::grant_role else null end, \
+                     'user', $2) \
+                     on conflict (tenant_id, user_id) do update \
+                     set role = excluded.role, content_role = excluded.content_role",
+                )
+                .bind(w.a.0)
+                .bind(user.0)
+                .bind(r)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            None => {
+                sqlx::query("delete from memberships where tenant_id = $1 and user_id = $2")
+                    .bind(w.a.0)
+                    .bind(user.0)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+    }
+}
+
+/// Every sharing write re-checks under its lock that the role, membership and sharing settings
+/// checked before the lock did not change meanwhile.
+async fn rechecks_rights_under_lock(w: &World, gate: &Arc<SharingGate>, b: &dyn RaceBackend) {
+    let s = b.store();
+    let o = w.user(w.owner);
+    let m = w.user(w.member);
+    let ge = w.user(w.guest_edit);
+    let gm = w.user(w.guest_manage);
+    let gv_grant = grant_fixture(w, s.as_ref()).await;
+    let gm_grant = s
+        .list_grants(&o, w.projects, PageRequest::default())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|g| g.grantee == user_grantee(w.guest_manage))
+        .unwrap()
+        .id;
+
+    // 1. Target grant role changes between pre-lock check and lock -> 409 on update and remove.
+    gate.stop_at("share", w.projects);
+    let s_task = Arc::clone(&s);
+    let ge_task = ge.clone();
+    let node = w.projects;
+    let task = tokio::spawn(async move {
+        s_task
+            .update_grant(&ge_task, node, gv_grant, Role::Comment)
+            .await
+    });
+    gate.entered.notified().await;
+    s.update_grant(&o, w.projects, gv_grant, Role::Manage)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+
+    // Reset gv_grant to View and verify remove_grant enforces the same rule.
+    s.update_grant(&o, w.projects, gv_grant, Role::View)
+        .await
+        .unwrap();
+    gate.stop_at("share", w.projects);
+    let s_task = Arc::clone(&s);
+    let ge_task = ge.clone();
+    let task = tokio::spawn(async move { s_task.remove_grant(&ge_task, node, gv_grant).await });
+    gate.entered.notified().await;
+    s.update_grant(&o, w.projects, gv_grant, Role::Manage)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+    let still = s
+        .list_grants(&o, w.projects, PageRequest::default())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|g| g.id == gv_grant)
+        .expect("the grant was not removed");
+    assert_eq!(still.role, Role::Manage);
+
+    // 2. Removed membership between pre-lock check and lock -> 404 on remove_grant,
+    //    revoke_share_link, and update_node_sharing.
+    let link = s
+        .create_share_link(
+            &o,
+            w.projects,
+            NewShareLink {
+                role: ShareLinkRole::View,
+                expires_at: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+
+    // 2a. remove_grant
+    gate.stop_at("share", w.projects);
+    let s_task = Arc::clone(&s);
+    let gm_task = gm.clone();
+    let task = tokio::spawn(async move { s_task.remove_grant(&gm_task, node, gv_grant).await });
+    gate.entered.notified().await;
+    b.set_membership(w, w.guest_manage, None).await;
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "404");
+    b.set_membership(w, w.guest_manage, Some(MemberRole::Guest))
+        .await;
+
+    // 2b. revoke_share_link
+    gate.stop_at("share", w.projects);
+    let s_task = Arc::clone(&s);
+    let gm_task = gm.clone();
+    let task = tokio::spawn(async move { s_task.revoke_share_link(&gm_task, link).await });
+    gate.entered.notified().await;
+    b.set_membership(w, w.guest_manage, None).await;
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "404");
+    b.set_membership(w, w.guest_manage, Some(MemberRole::Guest))
+        .await;
+
+    // 2c. update_node_sharing
+    gate.stop_at("manage", w.projects);
+    let s_task = Arc::clone(&s);
+    let gm_task = gm.clone();
+    let task = tokio::spawn(async move {
+        s_task
+            .update_node_sharing(&gm_task, node, Some(false), None)
+            .await
+    });
+    gate.entered.notified().await;
+    b.set_membership(w, w.guest_manage, None).await;
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "404");
+    b.set_membership(w, w.guest_manage, Some(MemberRole::Guest))
+        .await;
+
+    // 3. Membership role changed between pre-lock check and lock -> 409 on add_grant,
+    //    create_share_link, revoke_share_link, and update_node_sharing.
+    gate.stop_at("share", w.projects);
+    let s_task = Arc::clone(&s);
+    let m_task = m.clone();
+    let email_g = email("race-member@example.test");
+    let task =
+        tokio::spawn(async move { s_task.add_grant(&m_task, node, email_g, Role::View).await });
+    gate.entered.notified().await;
+    b.set_membership(w, w.member, Some(MemberRole::Guest)).await;
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+    b.set_membership(w, w.member, Some(MemberRole::Member))
+        .await;
+
+    gate.stop_at("manage", w.projects);
+    let s_task = Arc::clone(&s);
+    let m_task = m.clone();
+    let task = tokio::spawn(async move {
+        s_task
+            .update_node_sharing(&m_task, node, Some(false), None)
+            .await
+    });
+    gate.entered.notified().await;
+    b.set_membership(w, w.member, Some(MemberRole::Guest)).await;
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+    b.set_membership(w, w.member, Some(MemberRole::Member))
+        .await;
+
+    // 4. Caller's own grant downgraded between pre-lock check and lock -> 409.
+    gate.stop_at("manage", w.projects);
+    let s_task = Arc::clone(&s);
+    let gm_task = gm.clone();
+    let task = tokio::spawn(async move {
+        s_task
+            .update_node_sharing(&gm_task, node, Some(false), None)
+            .await
+    });
+    gate.entered.notified().await;
+    s.update_grant(&o, w.projects, gm_grant, Role::View)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+    assert!(
+        authz::editors_can_share_effective(&*w.authz, w.projects)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn memory_sharing_rechecks_rights_under_lock() {
+    let w = World::new();
+    w.seed().await;
+    let gate = SharingGate::new(&w);
+    let store = Arc::new(memory::MemorySharingStore::new(
+        gate.clone(),
+        w.nodes.clone(),
+        w.tenants.clone(),
+        Arc::new(MemoryJournal::default()),
+    ));
+    let b = MemoryRace {
+        store,
+        tenants: w.tenants.clone(),
+    };
+    rechecks_rights_under_lock(&w, &gate, &b).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_sharing_rechecks_rights_under_lock(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let gate = SharingGate::new(&w);
+    let store = Arc::new(postgres::PgSharingStore::new(
+        pool.clone(),
+        gate.clone(),
+        w.nodes.clone(),
+    ));
+    let b = PgRace {
+        store: store.clone(),
+        pool: pool.clone(),
+    };
+    rechecks_rights_under_lock(&w, &gate, &b).await;
+
+    // Content role downgrade (`manage` -> `view`) while member role stays `member` -> 409.
+    let m = w.user(w.member);
+    let node = w.projects;
+    gate.stop_at("manage", node);
+    let s_task = Arc::clone(&store);
+    let m_task = m.clone();
+    let task = tokio::spawn(async move {
+        s_task
+            .update_node_sharing(&m_task, node, Some(false), None)
+            .await
+    });
+    gate.entered.notified().await;
+    let mut tx = system_tx(&pool).await;
+    sqlx::query(
+        "update memberships set content_role = 'view'::grant_role \
+         where tenant_id = $1 and user_id = $2",
+    )
+    .bind(w.a.0)
+    .bind(w.member.0)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    gate.release.notify_one();
+    assert_eq!(code(task.await.unwrap()), "409");
+}
+
+/// No open Postgres transaction queries SpiceDB or takes a second pool connection: a scoped
+/// agent whose every permission check reads ancestors from Postgres finishes all tag and sharing
+/// operations on a single-connection pool.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_scoped_agent_works_on_one_connection_pool(pool: PgPool) {
+    use crate::tags::TagStore;
+    use std::time::Duration;
+
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let nodes = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+        one.clone(),
+        w.authz.clone(),
+    ));
+    let sharing = postgres::PgSharingStore::new(one.clone(), w.authz.clone(), nodes.clone());
+    let tags = crate::tags::postgres::PgTagStore::new(one.clone(), w.authz.clone(), nodes.clone());
+
+    let o = w.user(w.owner);
+    let tag = tags.create(&o, "urgent".into(), None).await.unwrap();
+    tags.attach(&o, w.plan, tag.value.id).await.unwrap();
+    let agent = w.agent(w.owner, Some(w.projects), Role::Manage);
+
+    let limit = Duration::from_secs(5);
+    let listed = tokio::time::timeout(limit, tags.list(&agent, PageRequest::default()))
+        .await
+        .expect("tags.list finishes on a 1-connection pool")
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+
+    let added = tokio::time::timeout(
+        limit,
+        sharing.add_grant(&agent, w.plan, user_grantee(w.guest_view), Role::View),
+    )
+    .await
+    .expect("add_grant finishes on a 1-connection pool")
+    .unwrap();
+    tokio::time::timeout(
+        limit,
+        sharing.update_grant(&agent, w.plan, added.value.id, Role::Comment),
+    )
+    .await
+    .expect("update_grant finishes on a 1-connection pool")
+    .unwrap();
+    tokio::time::timeout(limit, sharing.remove_grant(&agent, w.plan, added.value.id))
+        .await
+        .expect("remove_grant finishes on a 1-connection pool")
+        .unwrap();
+
+    let link = tokio::time::timeout(
+        limit,
+        sharing.create_share_link(
+            &agent,
+            w.plan,
+            NewShareLink {
+                role: ShareLinkRole::View,
+                expires_at: None,
+                password: None,
+            },
+        ),
+    )
+    .await
+    .expect("create_share_link finishes on a 1-connection pool")
+    .unwrap();
+    tokio::time::timeout(limit, sharing.revoke_share_link(&agent, link.value.id))
+        .await
+        .expect("revoke_share_link finishes on a 1-connection pool")
+        .unwrap();
+
+    tokio::time::timeout(
+        limit,
+        sharing.update_node_sharing(&agent, w.plan, Some(false), None),
+    )
+    .await
+    .expect("update_node_sharing finishes on a 1-connection pool")
+    .unwrap();
+
+    one.close().await;
+}
+
+/// `revoke_share_link` follows the lock order in `tenants::hold`: it locks `nodes` (rank 4)
+/// before `share_links` (rank 7), so a transaction that holds the node row never collides with a
+/// link lock held ahead of it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_revoke_share_link_locks_node_before_link(pool: PgPool) {
+    use std::time::Duration;
+
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let gate = SharingGate::new(&w);
+    let store = Arc::new(postgres::PgSharingStore::new(
+        pool.clone(),
+        gate.clone(),
+        w.nodes.clone(),
+    ));
+    let o = w.user(w.owner);
+    let link = store
+        .create_share_link(
+            &o,
+            w.plan,
+            NewShareLink {
+                role: ShareLinkRole::View,
+                expires_at: None,
+                password: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+
+    // Hold the node row exclusively (rank 4), as a purge does.
+    let mut hold = postgres::begin(&pool, &o).await.unwrap();
+    sqlx::query(
+        "select id from nodes where tenant_id = $1 and id = $2 and trashed_at is null for update",
+    )
+    .bind(w.a.0)
+    .bind(w.plan.0)
+    .fetch_one(&mut *hold)
+    .await
+    .unwrap();
+
+    gate.stop_at("share", w.plan);
+    let s_task = Arc::clone(&store);
+    let o_task = o.clone();
+    let task = tokio::spawn(async move { s_task.revoke_share_link(&o_task, link).await });
+
+    // During the pre-lock check, `share_links` is not locked. Probe on a separate transaction so
+    // `hold` only ever holds `nodes`.
+    gate.entered.notified().await;
+    let mut probe = postgres::begin(&pool, &o).await.unwrap();
+    sqlx::query("select id from share_links where tenant_id = $1 and id = $2 for update nowait")
+        .bind(w.a.0)
+        .bind(link.0)
+        .fetch_one(&mut *probe)
+        .await
+        .expect("share_links is not locked during the engine check");
+    probe.commit().await.unwrap();
+
+    // After releasing the check, `revoke_share_link` waits on `nodes` (rank 4) before taking
+    // `share_links` (rank 7).
+    gate.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut probe = postgres::begin(&pool, &o).await.unwrap();
+    sqlx::query("select id from share_links where tenant_id = $1 and id = $2 for update nowait")
+        .bind(w.a.0)
+        .bind(link.0)
+        .fetch_one(&mut *probe)
+        .await
+        .expect("revoke_share_link waits on nodes before locking share_links");
+    probe.commit().await.unwrap();
+
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("revoke_share_link completes once the node lock is released")
+        .unwrap()
+        .unwrap();
+}

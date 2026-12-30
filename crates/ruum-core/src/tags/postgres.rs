@@ -81,6 +81,8 @@ pub struct PgTagStore {
     pool: PgPool,
     authz: Arc<dyn Authz>,
     nodes: Arc<dyn NodeStore>,
+    cursor_key: std::sync::RwLock<[u8; 32]>,
+    scan_page: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PgTagStore {
@@ -91,7 +93,23 @@ impl std::fmt::Debug for PgTagStore {
 
 impl PgTagStore {
     pub fn new(pool: PgPool, authz: Arc<dyn Authz>, nodes: Arc<dyn NodeStore>) -> Self {
-        Self { pool, authz, nodes }
+        Self {
+            pool,
+            authz,
+            nodes,
+            cursor_key: std::sync::RwLock::new(rand::random()),
+            scan_page: std::sync::atomic::AtomicUsize::new(crate::paging::DEFAULT_SCAN_PAGE),
+        }
+    }
+
+    /// Sets how many raw rows one `nodes_with` call scans (at least 1; tests use a small page).
+    pub fn set_scan_page(&self, n: usize) {
+        self.scan_page
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn caller(&self, ctx: &Context) -> Result<TagCaller> {
@@ -143,6 +161,7 @@ impl PgTagStore {
         attach: bool,
     ) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
+        self.visible(ctx, tag).await?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         // Locked: a discard of the node (`NodeStore::discard_created`, which checks the node's
         // journal in its trash) and this tag never both happen (Kimi re-check of REPORT-4).
@@ -212,22 +231,29 @@ impl PgTagStore {
 
 #[async_trait]
 impl TagStore for PgTagStore {
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn list(&self, ctx: &Context, page: PageRequest) -> Result<Page<Tag>> {
+        let key = self.cursor_key();
         let after = page
             .cursor
             .as_ref()
-            .map(node_rules::parse_key_cursor)
+            .map(|c| crate::paging::open_value::<(String, Uuid)>(&key, "listTags", ctx, c))
             .transpose()?;
         let caller = self.caller(ctx).await?;
         let limit = page.limit() as usize;
-        let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
         let seen: Option<Vec<Uuid>> = if caller.sees_all {
             None
         } else {
+            let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
             let pairs = live_pairs(&mut c, ctx.tenant, None).await?;
+            c.commit().await?;
             let seen = rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs).await?;
             Some(seen.into_iter().map(|t| t.0).collect())
         };
+        let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {TAG_COLS}, lower(name) as name_key from tags where tenant_id = $1 \
              and ($2::uuid[] is null or id = any($2)) \
@@ -250,7 +276,7 @@ impl TagStore for PgTagStore {
             items.push(t);
         }
         let next_cursor = if rows.len() > limit {
-            last.map(|(k, i)| node_rules::key_cursor(&k, i))
+            last.map(|(k, i)| crate::paging::seal_value(&key, "listTags", ctx, &(k, i)))
         } else {
             None
         };
@@ -414,40 +440,61 @@ impl TagStore for PgTagStore {
     }
 
     async fn nodes_with(&self, ctx: &Context, tag: TagId, page: PageRequest) -> Result<Page<Node>> {
+        let key = self.cursor_key();
+        let op = format!("listNodesByTag:{}", tag.0.simple());
         let after = page
             .cursor
             .as_ref()
-            .map(node_rules::parse_key_cursor)
+            .map(|c| crate::paging::open_value::<Uuid>(&key, &op, ctx, c))
             .transpose()?;
         self.visible(ctx, tag).await?;
         let limit = page.limit() as usize;
-        let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let budget = self.scan_page.load(std::sync::atomic::Ordering::Relaxed);
+        let sql_first = format!(
             "select {} from nodes n join node_tags nt on nt.tenant_id = n.tenant_id \
              and nt.node_id = n.id where n.tenant_id = $1 and nt.tag_id = $2 \
-             and n.trashed_at is null and ($3::uuid is null or n.id > $3) \
-             order by n.id limit $4",
+             and n.trashed_at is null order by n.id limit $3",
             crate::nodes::postgres::COLUMNS
-        )))
-        .bind(ctx.tenant.0)
-        .bind(tag.0)
-        .bind(after.map(|(_, i)| i))
-        .bind((limit + 1) as i64)
-        .fetch_all(&mut *c)
+        );
+        let sql_after = format!(
+            "select {} from nodes n join node_tags nt on nt.tenant_id = n.tenant_id \
+             and nt.node_id = n.id where n.tenant_id = $1 and nt.tag_id = $2 \
+             and n.trashed_at is null and n.id > $4 order by n.id limit $3",
+            crate::nodes::postgres::COLUMNS
+        );
+        let sql_first_ref = &sql_first;
+        let sql_after_ref = &sql_after;
+        let (items, next) = crate::paging::scan_page(
+            limit,
+            budget,
+            after,
+            |after: Option<Uuid>, take| async move {
+                let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
+                let query = match after {
+                    None => sqlx::query(sqlx::AssertSqlSafe(sql_first_ref.clone())),
+                    Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after_ref.clone())),
+                }
+                .bind(ctx.tenant.0)
+                .bind(tag.0)
+                .bind(take as i64);
+                let query = match after {
+                    Some(i) => query.bind(i),
+                    None => query,
+                };
+                let rows = query.fetch_all(&mut *c).await?;
+                c.commit().await?;
+                rows.iter()
+                    .map(|r| Ok(node_of(r)?.node))
+                    .collect::<Result<Vec<Node>>>()
+            },
+            |n: &Node| n.id.0,
+            |batch| async move {
+                node_rules::visible(&*self.authz, &*self.nodes, ctx, batch, Role::View).await
+            },
+            |n: &Node| n.id.0,
+        )
         .await?;
-        c.commit().await?;
-        let more = rows.len() > limit;
-        let nodes = rows
-            .iter()
-            .take(limit)
-            .map(|r| Ok(node_of(r)?.node))
-            .collect::<Result<Vec<Node>>>()?;
-        let next_cursor = if more {
-            nodes.last().map(|n| node_rules::key_cursor("", n.id.0))
-        } else {
-            None
-        };
-        let items = node_rules::visible(&*self.authz, &*self.nodes, ctx, nodes, Role::View).await?;
+        let next_cursor = next.map(|id| crate::paging::seal_value(&key, &op, ctx, &id));
         Ok(Page { items, next_cursor })
     }
 }

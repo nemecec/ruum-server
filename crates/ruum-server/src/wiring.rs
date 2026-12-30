@@ -107,6 +107,12 @@ pub async fn services_with(
     // The identity, tenants and agents area: token key, OIDC, mail, plans, Postgres stores. It
     // takes `services.authz`, so it runs after the engine is chosen.
     install(&mut services, identity, pool.clone()).context("set up the identity area")?;
+    let cursor_key = services
+        .tokens
+        .derive_key(ruum_core::paging::CURSOR_KEY_PURPOSE);
+    services.nodes.set_cursor_key(cursor_key);
+    services.tags.set_cursor_key(cursor_key);
+    services.search.set_cursor_key(cursor_key);
     install_databases(&mut services, pool.clone(), &handles).await?;
     // The workload key before the apps area: node22 instances get tokens it signs (card I6-13).
     let token_settings = crate::config::WorkloadTokenSettings::from_env();

@@ -58,6 +58,11 @@ pub struct SearchHit {
 
 #[async_trait]
 pub trait Search: Send + Sync {
+    /// Sets the key that seals paging cursors (derived from `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     async fn by_name(&self, ctx: &Context, query: SearchQuery) -> Result<Page<SearchHit>>;
 }
 

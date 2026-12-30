@@ -55,6 +55,14 @@ struct State {
     editors_can_share: HashMap<(TenantId, NodeId), Option<bool>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RightsSnapshot {
+    access: Option<(MemberRole, Option<Role>)>,
+    members_can_share: bool,
+    chain: Vec<(NodeId, Option<bool>)>,
+    grants: Vec<(GrantId, Role)>,
+}
+
 /// The in-memory store. It takes the other in-memory modules it works with.
 pub struct MemorySharingStore {
     authz: Arc<dyn Authz>,
@@ -240,6 +248,76 @@ impl MemorySharingStore {
         Ok(())
     }
 
+    /// Reads the facts that affect `ctx`'s right on `node`, matching the Postgres store's
+    /// snapshot so any concurrent change to membership, content role, sharing settings, ancestor
+    /// chain or grants is caught under the lock.
+    async fn rights_snapshot(&self, ctx: &Context, node: NodeId) -> Result<RightsSnapshot> {
+        let access = match ctx.actor.effective_user() {
+            Some(u) => self.tenants.access_of(ctx.tenant, u).await?,
+            None => None,
+        };
+        let members_can_share = match self.tenants.find(ctx.tenant).await {
+            Ok(t) => t.policy.members_can_share,
+            Err(_) => true,
+        };
+        let chain_ids = match self.nodes.ancestors(ctx, node).await {
+            Ok(mut a) => {
+                a.push(node);
+                a
+            }
+            Err(_) => Vec::new(),
+        };
+        let caller = ctx.actor.effective_user();
+        let (chain, grants) = {
+            let st = self.state();
+            let chain = chain_ids
+                .iter()
+                .map(|id| {
+                    (
+                        *id,
+                        st.editors_can_share
+                            .get(&(ctx.tenant, *id))
+                            .copied()
+                            .flatten(),
+                    )
+                })
+                .collect();
+            let mut grants: Vec<(GrantId, Role)> = st
+                .grants
+                .iter()
+                .filter(|g| g.tenant == ctx.tenant && chain_ids.contains(&g.grant.node_id))
+                .filter(|g| match &g.grant.grantee {
+                    Grantee::User { id } => caller == Some(*id),
+                    Grantee::TenantMembers => true,
+                    Grantee::Email { .. } => false,
+                })
+                .map(|g| (g.grant.id, g.grant.role))
+                .collect();
+            grants.sort_by_key(|(id, _)| *id);
+            (chain, grants)
+        };
+        Ok(RightsSnapshot {
+            access,
+            members_can_share,
+            chain,
+            grants,
+        })
+    }
+
+    async fn recheck_rights(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        before: &RightsSnapshot,
+    ) -> Result<()> {
+        self.check_caller(ctx).await?;
+        let after = self.rights_snapshot(ctx, node).await?;
+        if after != *before {
+            return Err(rules::rights_changed());
+        }
+        Ok(())
+    }
+
     /// Binds the email grants of `email` in `tenant` to `user` (invitation accepted, or a verified
     /// email of a trusted provider). Returns the bound grants. Those on a
     /// node in the trash wait for its restore (as in the Postgres store).
@@ -383,6 +461,7 @@ impl SharingStore for MemorySharingStore {
         if mine > m::ADD_GRANT_PER_USER || all > m::ADD_GRANT_PER_TENANT {
             return Err(m::add_grant_rate_limited());
         }
+        let before = self.rights_snapshot(ctx, node).await?;
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, role).await?;
         let n = self.nodes.get(ctx, node).await?;
         let email = rules::check_grantee(&grantee)?;
@@ -390,6 +469,12 @@ impl SharingStore for MemorySharingStore {
             Some(email) => Grantee::Email { email },
             None => grantee,
         };
+        // Hold the tenant's limit lock, so a concurrent `removeMember` either finishes before the
+        // membership checks or waits until after the insert, and then ends the grant to the person
+        // or to their address (backlog S-53, card PEOPLE).
+        let hold = self.tenants.hold_limits(ctx.tenant).await?;
+        let write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
         let policy = self.tenants.find(ctx.tenant).await?.policy;
         let caller_role = match ctx.actor.effective_user() {
             Some(u) => self.tenants.role_of(ctx.tenant, u).await?,
@@ -411,12 +496,6 @@ impl SharingStore for MemorySharingStore {
             }
             other => other,
         };
-        // Hold the tenant's limit lock, so a concurrent `removeMember` either finishes before the
-        // membership checks or waits until after the insert, and then ends the grant to the person
-        // or to their address (backlog S-53, card PEOPLE).
-        let hold = self.tenants.hold_limits(ctx.tenant).await?;
-        let write = self.grant_writes.lock().await;
-        self.check_caller(ctx).await?;
         match &grantee {
             Grantee::User { id } => {
                 // Only people already in the tenant (see the Postgres store).
@@ -525,13 +604,18 @@ impl SharingStore for MemorySharingStore {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let n = self.nodes.get(ctx, node).await?;
-        // A person whose removal came first changes no right (card PEOPLE).
-        let _limits = self.tenants.hold_limits(ctx.tenant).await?;
-        self.check_caller(ctx).await?;
-        let _write = self.grant_writes.lock().await;
+        let before = self.rights_snapshot(ctx, node).await?;
         let old = self.find_grant(ctx.tenant, node, grant)?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;
-        let mut updated = old.clone();
+        // A person whose removal came first changes no right (card PEOPLE).
+        let _limits = self.tenants.hold_limits(ctx.tenant).await?;
+        let _write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
+        let locked = self.find_grant(ctx.tenant, node, grant)?;
+        if locked.role != old.role {
+            return Err(rules::rights_changed());
+        }
+        let mut updated = locked.clone();
         updated.role = role;
         {
             let mut st = self.state();
@@ -543,9 +627,9 @@ impl SharingStore for MemorySharingStore {
             }
         }
         crate::identity::idempotency::store_committed();
-        if let Some(subject) = Self::grant_subject(ctx.tenant, &old.grantee) {
+        if let Some(subject) = Self::grant_subject(ctx.tenant, &locked.grantee) {
             self.authz
-                .write(tuples::change_grant(node, old.role, role, subject))
+                .write(tuples::change_grant(node, locked.role, role, subject))
                 .await?;
         }
         let change = self.append(
@@ -553,8 +637,8 @@ impl SharingStore for MemorySharingStore {
             &n,
             EventType::GrantUpdated,
             json!({
-                "grant_id": grant, "grantee": old.grantee,
-                "old_role": old.role, "new_role": role,
+                "grant_id": grant, "grantee": locked.grantee,
+                "old_role": locked.role, "new_role": role,
             }),
         )?;
         Ok(Written {
@@ -572,18 +656,27 @@ impl SharingStore for MemorySharingStore {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
         let n = self.nodes.get(ctx, node).await?;
-        let _write = self.grant_writes.lock().await;
+        let before = self.rights_snapshot(ctx, node).await?;
         let old = self.find_grant(ctx.tenant, node, grant)?;
         rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, None).await?;
+        let _limits = self.tenants.hold_limits(ctx.tenant).await?;
+        let _write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
+        let locked = self.find_grant(ctx.tenant, node, grant)?;
+        if locked.role != old.role {
+            return Err(rules::rights_changed());
+        }
         {
             let mut st = self.state();
             st.grants.retain(|g| g.grant.id != grant);
             st.index.retain(|i| i.grant != grant);
         }
-        if let Some(subject) = Self::grant_subject(ctx.tenant, &old.grantee) {
+        if let Some(subject) = Self::grant_subject(ctx.tenant, &locked.grantee) {
             self.authz
                 .write(vec![RelationshipUpdate::Delete(tuples::grant(
-                    node, old.role, subject,
+                    node,
+                    locked.role,
+                    subject,
                 ))])
                 .await?;
         }
@@ -591,7 +684,7 @@ impl SharingStore for MemorySharingStore {
             ctx,
             &n,
             EventType::GrantRemoved,
-            json!({ "grant_id": grant, "grantee": old.grantee, "role": old.role }),
+            json!({ "grant_id": grant, "grantee": locked.grantee, "role": locked.role }),
         )?;
         Ok(Written { value: (), change })
     }
@@ -628,11 +721,13 @@ impl SharingStore for MemorySharingStore {
         node: NodeId,
         req: NewShareLink,
     ) -> Result<Written<ShareLink>> {
+        let before = self.rights_snapshot(ctx, node).await?;
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let n = self.nodes.get(ctx, node).await?;
         // A removal of the person ends their links (as in the Postgres store).
         let _hold = self.tenants.hold_limits(ctx.tenant).await?;
-        self.check_caller(ctx).await?;
+        let _write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
         let policy = self.tenants.find(ctx.tenant).await?.policy;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();
@@ -685,16 +780,30 @@ impl SharingStore for MemorySharingStore {
             .cloned()
             .ok_or_else(|| Error::not_found("share link"))?;
         let node = row.link.node_id;
+        let before = self.rights_snapshot(ctx, node).await?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::Share).await?;
         let n = self.nodes.get(ctx, node).await?;
-        for l in self.state().links.iter_mut().filter(|l| l.link.id == link) {
-            l.link.revoked_at = Some(crate::now());
-        }
+        let _hold = self.tenants.hold_limits(ctx.tenant).await?;
+        let _write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
+        let role = {
+            let mut st = self.state();
+            let target = st
+                .links
+                .iter_mut()
+                .find(|l| {
+                    l.tenant == ctx.tenant
+                        && l.link.id == link
+                        && l.link.node_id == node
+                        && l.link.revoked_at.is_none()
+                })
+                .ok_or_else(|| Error::not_found("share link"))?;
+            target.link.revoked_at = Some(crate::now());
+            target.link.role
+        };
         self.authz
             .write(vec![RelationshipUpdate::Delete(tuples::share_link(
-                node,
-                link,
-                row.link.role,
+                node, link, role,
             ))])
             .await?;
         let change = self.append(
@@ -825,8 +934,12 @@ impl SharingStore for MemorySharingStore {
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
         rules::refuse_share_links(ctx)?;
+        let before = self.rights_snapshot(ctx, node).await?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::Manage).await?;
         let n = self.nodes.get(ctx, node).await?;
+        let hold = self.tenants.hold_limits(ctx.tenant).await?;
+        let write = self.grant_writes.lock().await;
+        self.recheck_rights(ctx, node, &before).await?;
         if if_revision.is_some_and(|r| r != n.revision) {
             return Err(Error::api(
                 ErrorCode::PreconditionFailed,
@@ -842,6 +955,8 @@ impl SharingStore for MemorySharingStore {
         self.authz
             .write(tuples::editors_can_share(node, editors_can_share))
             .await?;
+        drop(write);
+        drop(hold);
         let change = self.append(
             ctx,
             &n,
