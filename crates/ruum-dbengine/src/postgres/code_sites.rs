@@ -11,7 +11,7 @@
 //! one form ([`only_stamps`]): a trigger function that only sets columns of the new row to a constant,
 //! the time or a random ID. Many databases have one (`updated_at`), and it reads nothing.
 //!
-//! Not seen: the functions of the allow-listed extensions. They are not the tenant's.
+//! The functions of the allow-listed extensions are not the tenant's and do not count.
 
 use super::errors::internal;
 use crate::error::EngineError;
@@ -33,12 +33,23 @@ select p.oid::pg_catalog.int8 as oid, p.proname::pg_catalog.text as name, p.pros
          select n.oid from pg_catalog.pg_namespace n
           where pg_catalog.has_schema_privilege($1, n.oid, 'CREATE'))";
 
+/// The built-in functions that take a query or the name of a table as text.
+macro_rules! text_query {
+    () => {
+        "'_to_xml|ts_stat|ts_rewrite'"
+    };
+}
+
 /// Where the functions `$1` are used, and which relations have a trigger that calls no function of
 /// `$2` (the harmless ones) or a rule (`_RETURN` is the query of a view; Postgres refuses the name for
 /// every other rule). `rel` is null for an object that is of no relation: an operator, a cast, a type,
-/// the check of a domain. A default can also read rows through a built-in function that takes a query or the
-/// name of a table as text.
-const SITES: &str = "
+/// the check of a domain. Every policy counts: it can read other relations, and what a view or another
+/// policy there calls is no dependency of this one. A default (also of a
+/// domain), a check and the WHEN of a trigger can also
+/// read rows through a built-in function that takes a query or the name of a table as text
+/// (`text_query`).
+const SITES: &str = concat!(
+    "
 with uses as (
   select d.classid, d.objid
     from pg_catalog.pg_depend d
@@ -72,11 +83,33 @@ with uses as (
    where r.rulename operator(pg_catalog.<>) '_RETURN'
      and r.ev_class operator(pg_catalog.>=) 16384::pg_catalog.oid
   union all
+  select y.polrelid from pg_catalog.pg_policy y
+  union all
   select ad.adrelid from pg_catalog.pg_attrdef ad
-   where pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)
-         operator(pg_catalog.~) '_to_xml|ts_stat|ts_rewrite'
+   where pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) operator(pg_catalog.~) ",
+    text_query!(),
+    "
+  union all
+  select nullif(k.conrelid, 0::pg_catalog.oid) from pg_catalog.pg_constraint k
+   where k.contype operator(pg_catalog.=) 'c'
+     and pg_catalog.pg_get_expr(k.conbin, k.conrelid) operator(pg_catalog.~) ",
+    text_query!(),
+    "
+  union all
+  -- The default of a domain: a column of the type can be in any table.
+  select null::pg_catalog.oid from pg_catalog.pg_type y
+   where pg_catalog.pg_get_expr(y.typdefaultbin, 0::pg_catalog.oid) operator(pg_catalog.~) ",
+    text_query!(),
+    "
+  union all
+  select t.tgrelid from pg_catalog.pg_trigger t
+   where t.tgqual is not null
+     and pg_catalog.pg_get_triggerdef(t.oid) operator(pg_catalog.~) ",
+    text_query!(),
+    "
 )
-select distinct s.rel::pg_catalog.int8 as rel from sites s";
+select distinct s.rel::pg_catalog.int8 as rel from sites s"
+);
 
 /// Whoever owns it: the platform makes none, and Postgres lets only a superuser make one.
 const EVENTS: &str = "

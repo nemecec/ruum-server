@@ -162,12 +162,13 @@ pub async fn check_secret_reach(
 /// - a change that names such a function where it can be a call ([`rules::called_names`]);
 /// - rows, a rename or a retype in a table where a write starts one (a trigger, a rule, a default, a
 ///   check, an index), also in the tables that the change goes on to through foreign keys and in child
-///   tables;
+///   tables. A schema change that goes through the rows of a table counts as well
+///   ([`rules::runs_code_of_rows`]);
 /// - when an operator, a cast or a type calls one: every change but a drop, a comment and a view;
 /// - when the database has an event trigger: every change.
 ///
 /// Not refused: a trigger that only stamps the new row (`updated_at`), and a change that reaches none
-/// of them. Not seen: a function of an extension of the allow-list.
+/// of them. The functions of the allow-listed extensions are not the tenant's and do not count.
 pub async fn check_code_reach(
     engine: EngineKind,
     sql: &str,
@@ -187,16 +188,17 @@ pub async fn check_code_reach(
         return Ok(());
     }
     let text = sql.to_string();
-    let (reach, words, called) = tokio::task::spawn_blocking(move || {
+    let (reach, rows, words, called) = tokio::task::spawn_blocking(move || {
         (
             rules::secret_reach(engine, &text),
+            rules::runs_code_of_rows(engine, &text),
             rules::statement_words(engine, &text),
             rules::called_names(engine, &text),
         )
     })
     .await
     .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
-    let starts = match starts_code(&sites, reach, called.as_ref()) {
+    let starts = match starts_code(&sites, reach, rows, called.as_ref()) {
         Some(starts) => starts,
         None => {
             let catalog = e
@@ -221,10 +223,12 @@ pub async fn check_code_reach(
 }
 
 /// Whether a change starts a function of the database, as far as its words say; `None` when the tables
-/// that it names decide ([`reaches_code`]).
+/// that it names decide ([`reaches_code`]). `rows`: it goes through the rows of a table
+/// ([`rules::runs_code_of_rows`]).
 fn starts_code(
     sites: &CodeSites,
     reach: SecretReach,
+    rows: bool,
     called: Option<&BTreeSet<String>>,
 ) -> Option<bool> {
     if sites.events {
@@ -243,7 +247,7 @@ fn starts_code(
     {
         return Some(true);
     }
-    (reach == SecretReach::Nothing).then_some(false)
+    (reach == SecretReach::Nothing && !rows).then_some(false)
 }
 
 /// Whether a write to a table that `words` can mean starts code. In every schema: a change can name a
@@ -798,21 +802,29 @@ mod tests {
             anywhere,
             ..CodeSites::default()
         };
-        for (sites, reach, called, want) in [
-            (code(false, false), Nothing, None, Some(false)),
-            (code(false, false), Nothing, Some(&none), Some(false)),
-            (code(false, false), Nothing, Some(&leak), Some(true)),
-            (code(false, false), Names, Some(&none), None),
-            (code(false, false), Rows, Some(&none), None),
-            (code(false, false), Everything, Some(&none), Some(true)),
-            (code(false, true), Nothing, None, Some(false)),
-            (code(false, true), Nothing, Some(&none), Some(true)),
-            (code(true, false), Nothing, None, Some(true)),
+        for (sites, reach, rows, called, want) in [
+            (code(false, false), Nothing, false, None, Some(false)),
+            (code(false, false), Nothing, false, Some(&none), Some(false)),
+            (code(false, false), Nothing, true, Some(&none), None),
+            (code(false, false), Nothing, true, Some(&leak), Some(true)),
+            (code(false, false), Nothing, false, Some(&leak), Some(true)),
+            (code(false, false), Names, false, Some(&none), None),
+            (code(false, false), Rows, false, Some(&none), None),
+            (
+                code(false, false),
+                Everything,
+                false,
+                Some(&none),
+                Some(true),
+            ),
+            (code(false, true), Nothing, false, None, Some(false)),
+            (code(false, true), Nothing, false, Some(&none), Some(true)),
+            (code(true, false), Nothing, false, None, Some(true)),
         ] {
             assert_eq!(
-                starts_code(&sites, reach, called),
+                starts_code(&sites, reach, rows, called),
                 want,
-                "{sites:?} {reach:?} {called:?}"
+                "{sites:?} {reach:?} {rows} {called:?}"
             );
         }
     }
