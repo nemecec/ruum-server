@@ -1133,7 +1133,7 @@ and the old one goes on with the calls that it has.
 
 - A stop gives the app `SIGTERM` and 10 s. So two versions run for up to about 70 s. An app that may
   exist only once needs a lock in its database.
-- An app that sleeps stays asleep.
+- An app that sleeps stays asleep. In a space that its usage cap stops, no new instance starts.
 - **The second line is the sweep of each server (every 30 s).** It reads the slots of retired deployments
   from the store, 100 at a time, also those of a server process that is gone. The old instance then stops
   within about 100 s. With more than 100 such slots it takes one sweep for each 100. A start
