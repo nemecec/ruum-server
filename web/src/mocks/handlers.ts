@@ -456,6 +456,9 @@ export const handlers: HttpHandler[] = [
     if (db.identities.length <= 1) {
       throw new Fail(409, 'conflict', 'Cannot remove your last way to sign in.', 'last_identity')
     }
+    if (!db.otherWayWorks) {
+      throw new Fail(403, 'permission_denied', 'Sign in with another of your ways to sign in before you remove this one.', 'other_sign_in_required')
+    }
     db.identities = db.identities.filter((i) => i.id !== params.identity_id)
   }),
   route('get', '/v1/me/sessions', () => ({ items: db.sessions })),

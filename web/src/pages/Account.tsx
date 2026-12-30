@@ -48,8 +48,22 @@ const addProviders: { idp: Idp; label: MessageKey }[] = [
   { idp: 'microsoft', label: 'account.identities.add.microsoft' },
 ]
 
+/** The provider when the server names one, else the address: the issuer is one URL for all of them. */
 function identityLabel(i: Schemas['Identity']): string {
-  return providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : (i.provider ?? i.issuer)
+  const known = providerNames[i.provider ?? '']
+  return known ? t(known) : (i.provider ?? i.email ?? i.issuer)
+}
+
+/** Two addresses are one when only the case of A to Z differs (`same_email` of the server). */
+function sameAddress(a: string, b: string): boolean {
+  const lower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase()) // i18n-ignore
+  return lower(a) === lower(b)
+}
+
+/** The account's address, when `identity` is the only way to sign in that still proves it. */
+function addressLostWith(identity: Schemas['Identity'], items: Schemas['Identity'][], account: string): string | null {
+  const proves = (i: Schemas['Identity']) => Boolean(i.email && i.email_verified && sameAddress(i.email, account))
+  return proves(identity) && !items.some((i) => i.id !== identity.id && proves(i)) ? account : null
 }
 
 /** The account page: profile, sign-in methods, sessions, app passwords and new team tenants. */
@@ -91,7 +105,14 @@ export function AccountPage() {
 
       <LanguageCard />
 
-      <IdentitiesCard identities={identities} onNotice={setNotice} />
+      <IdentitiesCard
+        identities={identities}
+        account={me.user.email}
+        onRemoved={() => {
+          setNotice(t('account.identity.removed'))
+          sessions.reload()
+        }}
+      />
 
       <Card aria-labelledby="sessions-title">
         <h2 id="sessions-title">{t('account.sessions')}</h2>
@@ -151,13 +172,15 @@ function FreshSignInNote() {
 
 function IdentitiesCard({
   identities,
-  onNotice,
+  account,
+  onRemoved,
 }: {
   identities: ApiState<{ items: Schemas['Identity'][] }>
-  onNotice: (text: string) => void
+  account: string
+  onRemoved: () => void
 }) {
   const [adding, setAdding] = useState(false)
-  const [removing, setRemoving] = useState<Schemas['Identity'] | null>(null)
+  const [removing, setRemoving] = useState<{ identity: Schemas['Identity']; lost: string | null } | null>(null)
 
   return (
     <Card aria-labelledby="identities-title">
@@ -175,7 +198,7 @@ function IdentitiesCard({
                   <ListRow key={i.id}>
                     <ListRowMain>
                       {label}
-                      {i.email && (
+                      {i.email && i.email !== label && (
                         <Text as="span" tone="muted">
                           {' '}
                           {t('account.identity.email', { email: i.email })}
@@ -196,7 +219,7 @@ function IdentitiesCard({
                         <Button
                           size="sm"
                           aria-label={t('account.identity.remove.named', { name: label })}
-                          onClick={() => setRemoving(i)}
+                          onClick={() => setRemoving({ identity: i, lost: addressLostWith(i, items, account) })}
                         >
                           {t('account.identity.remove')}
                         </Button>
@@ -215,11 +238,12 @@ function IdentitiesCard({
       {adding && <AddIdentityDialog onClose={() => setAdding(false)} />}
       {removing && (
         <RemoveIdentityDialog
-          identity={removing}
+          identity={removing.identity}
+          lost={removing.lost}
           onClose={() => setRemoving(null)}
           onRemoved={() => {
             setRemoving(null)
-            onNotice(t('account.identity.removed'))
+            onRemoved()
             identities.reload()
           }}
         />
@@ -289,10 +313,13 @@ function AddIdentityDialog({ onClose }: { onClose: () => void }) {
 
 function RemoveIdentityDialog({
   identity,
+  lost,
   onClose,
   onRemoved,
 }: {
   identity: Schemas['Identity']
+  /** The address that the account stops holding, if any. */
+  lost: string | null
   onClose: () => void
   onRemoved: () => void
 }) {
@@ -316,10 +343,15 @@ function RemoveIdentityDialog({
     <Dialog title={t('account.identity.remove.title')} open onClose={() => !busy && onClose()} closeDisabled={busy}>
       <Stack gap={4}>
         <Text>{t('account.identity.remove.message', { name: label })}</Text>
+        <Text>{t('account.identity.remove.sessions')}</Text>
+        <Text>{t('account.identity.remove.later')}</Text>
+        {lost && <Text>{t('account.identity.remove.address', { email: lost })}</Text>}
         {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (
           <FreshSignInNote />
         ) : error instanceof RuumApiError && error.hint === 'last_identity' ? (
           <ErrorNote error={error} text={t('account.identity.remove.last')} />
+        ) : error instanceof RuumApiError && error.hint === 'other_sign_in_required' ? (
+          <ErrorNote error={error} text={t('account.identity.remove.otherFirst')} />
         ) : (
           <ErrorNote error={error} />
         )}

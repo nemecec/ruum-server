@@ -18,7 +18,7 @@ use crate::nodes::NodeStore;
 use crate::paging::{Cursor, Page, PageRequest};
 use crate::tenants::mail::{Mailer, MemoryMailer};
 use crate::tenants::{Invitation, MemberCleanup, MemberRole, RootCreated, Tenant};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The stores of other areas that the in-memory stores of this area call.
@@ -201,6 +201,8 @@ pub(crate) struct State {
     pub app_sessions: HashMap<(TenantId, [u8; 32]), AppSessionRow>,
     /// In-flight identity link flows, by SHA-256 of the state (card A-34).
     pub identity_link_flows: HashMap<[u8; 32], IdentityLinkFlowRow>,
+    /// The identities that a person removed (`removed_identities`): user, issuer and subject.
+    pub removed_identities: HashSet<(UserId, String, String)>,
     /// The grace periods of version history after a smaller plan (card PLAN-2, T-316).
     pub version_graces: HashMap<TenantId, crate::tenants::VersionGrace>,
     pub order: u64,
@@ -543,6 +545,31 @@ impl MemoryIdentityStore {
         }
     }
 
+    /// Tells the gateways which app sessions of the platform session `id` ended with it
+    /// (`record_sign_out` in Postgres).
+    fn app_sessions_ended(&self, id: Uuid, now: OffsetDateTime) {
+        let ended: Vec<(TenantId, NodeId, Uuid)> = self
+            .area
+            .lock()
+            .app_sessions
+            .values()
+            .filter(|row| {
+                row.session.platform_session_id == id
+                    && row.ended_at.is_none()
+                    && row.session.expires_at > now
+            })
+            .map(|row| &row.session)
+            .map(|s| (s.binding.tenant_id, s.binding.app_id, s.id))
+            .collect();
+        for (tenant, app, session) in ended {
+            self.area.record_invalidation(
+                crate::gateway_invalidations::NewInvalidation::app_session_ended(
+                    tenant, app, session,
+                ),
+            );
+        }
+    }
+
     fn count_identity_change(
         &self,
         user: UserId,
@@ -708,6 +735,11 @@ impl IdentityStore for MemoryIdentityStore {
                         same_email(&r.user.email, &email) && st.address_of(r.user.id).is_some()
                     })
                     .map(|r| r.user.clone())
+                    // The person removed this identity: it does not come back by itself.
+                    .filter(|u| {
+                        let key = (u.id, login.issuer.clone(), login.subject.clone());
+                        !st.removed_identities.contains(&key)
+                    })
             } else {
                 None
             };
@@ -971,7 +1003,11 @@ impl IdentityStore for MemoryIdentityStore {
         let Some(row) = st.identity_link_flows.get_mut(&secret::sha256(state)) else {
             return Ok(false);
         };
-        if row.user != user || row.session != session || row.used_at.is_some() || row.expires_at <= now {
+        if row.user != user
+            || row.session != session
+            || row.used_at.is_some()
+            || row.expires_at <= now
+        {
             return Ok(false);
         }
         row.used_at = Some(now);
@@ -1013,13 +1049,8 @@ impl IdentityStore for MemoryIdentityStore {
                 .filter(|i| i.user_id == user)
                 .cloned()
                 .collect();
-            let mut recipients = notice_addresses(&user_row, &before);
-            if recipients.is_empty()
-                && login.email_verified
-                && let Some(e) = login.email.as_deref().filter(|e| !e.is_empty())
-            {
-                recipients.push(e.to_string());
-            }
+            // Only the addresses from before the link: whoever adds an identity cannot hide it.
+            let recipients = notice_addresses(&user_row, &before);
             let identity = Identity {
                 id: Uuid::now_v7(),
                 user_id: user,
@@ -1045,9 +1076,17 @@ impl IdentityStore for MemoryIdentityStore {
             .record_audit(&ctx_of(user_row.home_tenant_id, user), entry)
             .await
         {
-            self.area.lock().identities.retain(|i| i.id != new_identity.id);
+            self.area
+                .lock()
+                .identities
+                .retain(|i| i.id != new_identity.id);
             return Err(e);
         }
+        self.area.lock().removed_identities.remove(&(
+            user,
+            login.issuer.clone(),
+            login.subject.clone(),
+        ));
         let fields = crate::mailing::IdentityLinkedFields {
             account_email: user_row.email.clone(),
             linked_at: now,
@@ -1072,13 +1111,14 @@ impl IdentityStore for MemoryIdentityStore {
             crate::mailing::IDENTITY_CHANGE_WINDOW_SECONDS,
         )?;
         let now = crate::now();
-        let (user_row, removed, cleared_sessions, recipients) = {
+        let removed_key;
+        let (user_row, removed, recipients, ended) = {
             let mut st = self.area.lock();
-            let created_at = st
+            let (created_at, session_identity) = st
                 .sessions
                 .get(&session)
                 .filter(|r| r.session.user_id == user && r.lives(now))
-                .map(|r| r.session.created_at)
+                .map(|r| (r.session.created_at, r.identity_id))
                 .ok_or_else(|| unauthenticated("your session has ended", "sign in again"))?;
             if !is_fresh_sign_in(created_at, now) {
                 return Err(fresh_sign_in_required());
@@ -1096,34 +1136,67 @@ impl IdentityStore for MemoryIdentityStore {
             if before.len() <= 1 {
                 return Err(last_identity_error());
             }
-            let mut cleared = Vec::new();
-            for (sid, srow) in st.sessions.iter_mut() {
-                if srow.identity_id == Some(identity_id) {
-                    srow.identity_id = None;
-                    cleared.push(*sid);
+            let mut others = before.iter().filter(|i| i.id != identity_id);
+            if !others.any(|i| works_now(i, session_identity, now)) {
+                return Err(other_sign_in_required());
+            }
+            let recipients = notice_addresses(&user_row, &before);
+            let ended: Vec<Uuid> = st
+                .sessions
+                .iter()
+                .filter(|(id, r)| {
+                    **id != session
+                        && r.session.user_id == user
+                        && r.ended_at.is_none()
+                        && r.identity_id.is_none_or(|i| i == identity_id)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ended {
+                if let Some(r) = st.sessions.get_mut(id) {
+                    r.ended_at = Some(now);
                 }
             }
+            // The session that asks goes on, without an identity (`on delete set null`).
+            if session_identity == Some(identity_id)
+                && let Some(r) = st.sessions.get_mut(&session)
+            {
+                r.identity_id = None;
+            }
             st.identities.retain(|i| i.id != identity_id);
-            let recipients = notice_addresses(&user_row, &before);
-            (user_row, removed, cleared, recipients)
+            removed_key = (user, removed.issuer.clone(), removed.subject.clone());
+            st.removed_identities.insert(removed_key.clone());
+            (user_row, removed, recipients, (session_identity, ended))
         };
+        let (session_identity, ended) = ended;
         let entry = crate::audit::NewAuditEntry::new(IDENTITY_REMOVED)
             .target("identity", identity_id)
             .client(client.ip.clone(), client.user_agent.clone())
-            .data(serde_json::json!({ "issuer": removed.issuer }));
+            .data(serde_json::json!({
+                "issuer": removed.issuer,
+                "sessions_ended": ended.len(),
+            }));
         if let Err(e) = self
             .area
             .record_audit(&ctx_of(user_row.home_tenant_id, user), entry)
             .await
         {
+            // No audit entry, no change.
             let mut st = self.area.lock();
             st.identities.push(removed);
-            for sid in cleared_sessions {
-                if let Some(srow) = st.sessions.get_mut(&sid) {
-                    srow.identity_id = Some(identity_id);
+            st.removed_identities.remove(&removed_key);
+            for id in &ended {
+                if let Some(r) = st.sessions.get_mut(id) {
+                    r.ended_at = None;
                 }
             }
+            if let Some(r) = st.sessions.get_mut(&session) {
+                r.identity_id = session_identity;
+            }
             return Err(e);
+        }
+        for id in ended {
+            self.app_sessions_ended(id, now);
         }
         let fields = crate::mailing::IdentityRemovedFields { removed_at: now };
         self.send_notices(recipients, |to, url| fields.render(to, url))
@@ -1166,32 +1239,13 @@ impl IdentityStore for MemoryIdentityStore {
 
     async fn end_session(&self, user: UserId, id: Uuid) -> Result<()> {
         let now = crate::now();
-        let ended: Vec<(TenantId, NodeId, Uuid)> = {
-            let mut st = self.area.lock();
-            match st.sessions.get_mut(&id) {
-                Some(r) if r.session.user_id == user && r.ended_at.is_none() => {
-                    r.ended_at = Some(now);
-                }
-                _ => return Err(Error::not_found("session")),
+        match self.area.lock().sessions.get_mut(&id) {
+            Some(r) if r.session.user_id == user && r.ended_at.is_none() => {
+                r.ended_at = Some(now);
             }
-            st.app_sessions
-                .values()
-                .filter(|row| {
-                    row.session.platform_session_id == id
-                        && row.ended_at.is_none()
-                        && row.session.expires_at > now
-                })
-                .map(|row| &row.session)
-                .map(|s| (s.binding.tenant_id, s.binding.app_id, s.id))
-                .collect()
-        };
-        for (tenant, app, session) in ended {
-            self.area.record_invalidation(
-                crate::gateway_invalidations::NewInvalidation::app_session_ended(
-                    tenant, app, session,
-                ),
-            );
+            _ => return Err(Error::not_found("session")),
         }
+        self.app_sessions_ended(id, now);
         Ok(())
     }
 

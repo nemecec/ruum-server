@@ -65,6 +65,44 @@ describe('account page', () => {
     expect(within(methods).queryByRole('button', { name: /Remove sign-in method/ })).not.toBeInTheDocument()
   })
 
+  it('says what a removal means before it happens', async () => {
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    const address = 'This account stops holding the address ada@example.com. New shares and invitations to that address won\'t reach it.'
+    await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
+    let d = await dialog('Remove this sign-in method?')
+    expect(within(d).getByText('Devices that signed in with it are signed out. This device stays signed in.')).toBeInTheDocument()
+    expect(within(d).getByText('If anyone signs in with it later, they get a new, empty account.')).toBeInTheDocument()
+    expect(within(d).queryByText(address)).not.toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Cancel' }))
+    // The only method with the verified address of the account.
+    await user.click(within(methods).getByRole('button', { name: 'Remove sign-in method Google' }))
+    d = await dialog('Remove this sign-in method?')
+    expect(within(d).getByText(address)).toBeInTheDocument()
+  })
+
+  it('does not name the address while another method still proves it', async () => {
+    db.identities.push({ ...db.identities[0], id: '0190a000-0000-7000-8000-000000000c03', provider: undefined, email: 'ADA@example.com' })
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    // Without a provider name the address is the name of the method.
+    expect(await within(methods).findByRole('button', { name: 'Remove sign-in method ADA@example.com' })).toBeInTheDocument()
+    await user.click(within(methods).getByRole('button', { name: 'Remove sign-in method Google' }))
+    const d = await dialog('Remove this sign-in method?')
+    expect(within(d).queryByText(/stops holding the address/)).not.toBeInTheDocument()
+  })
+
+  it('asks for a sign-in with another method when none is known to work', async () => {
+    db.otherWayWorks = false
+    const { user } = renderApp(`${personal}/account`)
+    const methods = await screen.findByRole('region', { name: 'Sign-in methods' })
+    await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
+    const d = await dialog('Remove this sign-in method?')
+    await user.click(within(d).getByRole('button', { name: 'Remove sign-in method' }))
+    expect(await within(d).findByText(/^First show that you keep a way in/)).toBeInTheDocument()
+    expect(db.identities).toHaveLength(2)
+  })
+
   it('asks for a fresh sign-in when removing with an older session', async () => {
     db.freshSignIn = false
     const { user } = renderApp(`${personal}/account`)

@@ -726,13 +726,15 @@ pub fn identity_linked_mail(m: &IdentityLinkedMail<'_>) -> Mail {
 pub fn identity_removed_mail(to: &str, at: OffsetDateTime, account_url: &str) -> Mail {
     let day = date_words(at);
     let text = format!(
-        "A way to sign in was removed from your Ruum account on {day}.\n\n\
+        "A way to sign in was removed from your Ruum account on {day}. The devices that signed in \
+         with it were signed out, except the one that removed it.\n\n\
          If this was you, you have nothing to do.\n\n\
          If this was not you, open your account page, end the sessions you do not know, and tell \
          the people who run this Ruum server:\n{account_url}\n"
     );
     let html = format!(
-        "<p>A way to sign in was removed from your Ruum account on {day}.</p>\n\
+        "<p>A way to sign in was removed from your Ruum account on {day}. The devices that signed in \
+         with it were signed out, except the one that removed it.</p>\n\
          <p>If this was you, you have nothing to do.</p>\n\
          <p>If this was not you, open your <a href=\"{url}\">account page</a>, end the sessions \
          you do not know, and tell the people who run this Ruum server.</p>\n",
@@ -972,7 +974,11 @@ mod tests {
             account_url: "https://x/account",
             explicit: true,
         });
-        assert!(explicit.body.contains("account settings"), "{}", explicit.body);
+        assert!(
+            explicit.body.contains("account settings"),
+            "{}",
+            explicit.body
+        );
         assert!(explicit.body.contains("https://x/account"));
 
         let removed = identity_removed_mail(
@@ -984,8 +990,17 @@ mod tests {
             removed.subject,
             "A way to sign in was removed from your Ruum account"
         );
-        assert!(removed.body.contains("22 December 2026"), "{}", removed.body);
+        assert!(
+            removed.body.contains("22 December 2026"),
+            "{}",
+            removed.body
+        );
         assert!(removed.body.contains("https://x/account"));
+        assert!(
+            removed
+                .body
+                .contains("signed out, except the one that removed it")
+        );
         assert!(
             removed
                 .html

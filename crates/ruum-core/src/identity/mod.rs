@@ -301,6 +301,16 @@ pub trait OidcClient: Send + Sync {
         idp_hint: Option<String>,
         language: Option<page_language::PageLanguage>,
     ) -> Result<LoginStart>;
+    /// Like [`OidcClient::start_login`], for a person who adds a way to sign in (card A-34): the
+    /// provider lets the person choose an account, also when it knows one from an earlier sign-in.
+    async fn start_link(
+        &self,
+        return_to: Option<String>,
+        idp_hint: Option<String>,
+        language: Option<page_language::PageLanguage>,
+    ) -> Result<LoginStart> {
+        self.start_login(return_to, idp_hint, language).await
+    }
     /// Exchanges the code and verifies the ID token (signature, issuer, audience, nonce).
     async fn finish_login(&self, code: &str, start: &LoginStart) -> Result<VerifiedLogin>;
     /// The end-session URL at the identity provider.
@@ -546,9 +556,11 @@ pub trait IdentityStore: Send + Sync {
         ))
     }
     /// Removes `identity_id` from `user`, requiring a live `session` created within
-    /// [`LINK_SIGN_IN_MINUTES`] and at least one other identity remaining (including under
-    /// concurrent requests; card A-34). Enforces the per-user rate limit, clears
-    /// `sessions.identity_id`, writes `auth.identity_removed`, and queues an email notice.
+    /// [`LINK_SIGN_IN_MINUTES`] and another identity that works ([`works_now`]), including under
+    /// concurrent requests (card A-34). Enforces the per-user rate limit, ends every other session
+    /// that began with this identity or with an unknown one, writes `auth.identity_removed`, and
+    /// queues an email notice. A later sign-in with the removed identity never links to `user` by
+    /// its verified address; [`IdentityStore::link_identity`] can add it again.
     async fn remove_identity(
         &self,
         user: UserId,
@@ -674,6 +686,8 @@ pub const IDENTITY_EMAIL_CHANGED: &str = "auth.identity_email_changed";
 pub const FRESH_SIGN_IN_HINT: &str = "fresh_sign_in_required";
 /// Error hint when removing an identity would leave the account with none.
 pub const LAST_IDENTITY_HINT: &str = "last_identity";
+/// Error hint when nothing shows that another identity of the account still works.
+pub const OTHER_SIGN_IN_HINT: &str = "other_sign_in_required";
 /// Error hint when linking an identity that already belongs to another account.
 pub const IDENTITY_TAKEN_HINT: &str = "identity_already_linked";
 
@@ -699,6 +713,17 @@ pub fn last_identity_error() -> Error {
     )
 }
 
+/// `403 permission_denied`, hint `other_sign_in_required` (card A-34).
+pub fn other_sign_in_required() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::PermissionDenied,
+            "sign in with another of your ways to sign in before you remove this one",
+        )
+        .with_hint(OTHER_SIGN_IN_HINT),
+    )
+}
+
 /// `409 conflict`, hint `identity_already_linked` (card A-34). Never reveals whose account it
 /// belongs to.
 pub fn identity_belongs_to_another_account() -> Error {
@@ -714,6 +739,18 @@ pub fn identity_belongs_to_another_account() -> Error {
 /// Whether a session created at `created_at` is fresh enough to add or remove a sign-in method.
 pub fn is_fresh_sign_in(created_at: OffsetDateTime, now: OffsetDateTime) -> bool {
     now - created_at <= time::Duration::minutes(LINK_SIGN_IN_MINUTES)
+}
+
+/// Whether the last [`LINK_SIGN_IN_MINUTES`] showed that a person can sign in with `identity`: the
+/// session that asks (a fresh one, [`is_fresh_sign_in`]) began with it, or it was linked in that
+/// time, which takes a sign-in too. An identity whose provider was switched off is still in the
+/// account, and Ruum cannot see that. So only a recent sign-in counts as a way that remains.
+pub(crate) fn works_now(
+    identity: &Identity,
+    session_identity: Option<Uuid>,
+    now: OffsetDateTime,
+) -> bool {
+    session_identity == Some(identity.id) || is_fresh_sign_in(identity.linked_at, now)
 }
 
 /// Where the notice of a new link or of a changed address goes: the account's verified address and

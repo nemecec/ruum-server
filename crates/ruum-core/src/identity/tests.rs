@@ -1518,7 +1518,13 @@ async fn explicit_identity_link_adds_identity_audits_and_notices(a: Area) {
         .await
         .unwrap();
     let (other_session, _) = a.identity.create_session(u.id, None).await.unwrap();
-    assert!(a.identity.session_created_at(u.id, s.id).await.unwrap().is_some());
+    assert!(
+        a.identity
+            .session_created_at(u.id, s.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let state = secret::random_secret("");
     a.identity
@@ -1586,7 +1592,11 @@ async fn explicit_identity_link_adds_identity_audits_and_notices(a: Area) {
     let sent = a.mailer.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].to, u.email);
-    assert!(sent[0].body.contains("account settings"), "{}", sent[0].body);
+    assert!(
+        sent[0].body.contains("account settings"),
+        "{}",
+        sent[0].body
+    );
     assert!(sent[0].body.contains("/account"), "{}", sent[0].body);
 }
 
@@ -1598,7 +1608,11 @@ async fn explicit_identity_link_never_moves_another_accounts_identity_and_keeps_
 ) {
     let alice_email = format!("alice-{}@example.test", Uuid::now_v7().simple());
     let bob_email = format!("bob-{}@example.test", Uuid::now_v7().simple());
-    let alice = a.identity.upsert_from_login(&login(&alice_email)).await.unwrap();
+    let alice = a
+        .identity
+        .upsert_from_login(&login(&alice_email))
+        .await
+        .unwrap();
     let mut bob_login = login(&bob_email);
     bob_login.name = Some("Bob Secretname".into());
     let bob = a.identity.upsert_from_login(&bob_login).await.unwrap();
@@ -1620,7 +1634,11 @@ async fn explicit_identity_link_never_moves_another_accounts_identity_and_keeps_
     assert_eq!(err.hint.as_deref(), Some(IDENTITY_TAKEN_HINT));
     assert!(!err.message.contains(&bob_email), "{}", err.message);
     assert!(!err.message.contains("Bob"), "{}", err.message);
-    assert!(!err.message.contains(&bob.id.to_string()), "{}", err.message);
+    assert!(
+        !err.message.contains(&bob.id.to_string()),
+        "{}",
+        err.message
+    );
     assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 1);
     assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
 
@@ -1819,18 +1837,8 @@ async fn remove_identity_requires_another_remaining_including_concurrent_request
         _ => panic!("expected Linked"),
     };
     let (r1, r2) = tokio::join!(
-        a.identity.remove_identity(
-            u.id,
-            s.id,
-            second_id,
-            &crate::audit::events::ClientInfo::default()
-        ),
-        a.identity.remove_identity(
-            u.id,
-            s.id,
-            third_id,
-            &crate::audit::events::ClientInfo::default()
-        ),
+        a.identity.remove_identity(u.id, s.id, second_id, &client),
+        a.identity.remove_identity(u.id, s.id, third_id, &client),
     );
     let results = [r1, r2];
     let ok_count = results.iter().filter(|r| r.is_ok()).count();
@@ -1908,6 +1916,343 @@ async fn identity_change_rate_limits_apply_per_user(a: Area) {
     );
 }
 
+/// Links `who` to `u` on purpose, from the session `s`, and returns the identity.
+async fn link(a: &Area, u: &User, s: &Session, who: &VerifiedLogin) -> Identity {
+    match a
+        .identity
+        .link_identity(u.id, s.id, who, &Default::default())
+        .await
+        .unwrap()
+    {
+        LinkIdentityOutcome::Linked(i) => i,
+        LinkIdentityOutcome::AlreadyMine(i) => panic!("already linked: {i:?}"),
+    }
+}
+
+/// A web session of `u` that began with `who`.
+async fn signed_in(a: &Area, u: &User, who: &VerifiedLogin) -> Session {
+    a.identity
+        .create_session_signed_in(u.id, None, &who.issuer, &who.subject)
+        .await
+        .unwrap()
+        .0
+}
+
+fn hint(e: Error) -> String {
+    e.to_api().hint.unwrap_or_default()
+}
+
+/// Card A-34: a removal ends the sessions that began with the removed identity, and those that
+/// nobody can tell, but not the one that asks nor one of another identity. The notice goes to the
+/// addresses from before the removal, also to the removed one.
+async fn a_removal_ends_the_sessions_of_the_identity(a: Area) {
+    let first = login(&format!("stolen-{}@example.test", Uuid::now_v7().simple()));
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let asks = signed_in(&a, &u, &first).await;
+    let second = login(&format!("kept-{}@example.test", Uuid::now_v7().simple()));
+    link(&a, &u, &asks, &second).await;
+    a.deliver().await;
+    // The link told the address of before it, not the new one.
+    let to: Vec<String> = a.mailer.sent().into_iter().map(|m| m.to).collect();
+    assert_eq!(to, vec![u.email.clone()]);
+
+    let stolen = signed_in(&a, &u, &first).await;
+    let kept = signed_in(&a, &u, &second).await;
+    let (unknown, _) = a.identity.create_session(u.id, None).await.unwrap();
+    let stranger = user(&a, "stranger").await;
+    let (theirs, _) = a.identity.create_session(stranger.id, None).await.unwrap();
+    let removed = a.identity.identities_of(u.id).await.unwrap()[0].id;
+    a.identity
+        .remove_identity(u.id, asks.id, removed, &Default::default())
+        .await
+        .unwrap();
+
+    let mut live: Vec<Uuid> = a
+        .identity
+        .sessions_of(u.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    live.sort();
+    let mut expected = vec![asks.id, kept.id];
+    expected.sort();
+    assert_eq!(live, expected, "ended: {} and {}", stolen.id, unknown.id);
+    assert_eq!(
+        a.identity.sessions_of(stranger.id).await.unwrap()[0].id,
+        theirs.id
+    );
+    let entries = home_audit(&a, &u, IDENTITY_REMOVED).await;
+    assert_eq!(entries[0].data["sessions_ended"], 2);
+
+    a.deliver().await;
+    let mut to: Vec<String> = a.mailer.sent().into_iter().skip(1).map(|m| m.to).collect();
+    to.sort();
+    let mut expected = vec![first.email.unwrap(), second.email.unwrap()];
+    expected.sort();
+    assert_eq!(to, expected);
+}
+
+/// Card A-34: a removed identity gets an account of its own at its next sign-in, also while the
+/// account that removed it still holds the same verified address. The person can add it again
+/// before that.
+async fn a_removed_identity_does_not_come_back_by_itself(a: Area) {
+    let email = format!("same-{}@example.test", Uuid::now_v7().simple());
+    let (google, passkey) = (login(&email), login(&email));
+    let u = a.identity.upsert_from_login(&google).await.unwrap();
+    assert_eq!(
+        a.identity.upsert_from_login(&passkey).await.unwrap().id,
+        u.id
+    );
+    let s = signed_in(&a, &u, &passkey).await;
+    let id_of = async |who: &VerifiedLogin| {
+        let ids = a.identity.identities_of(u.id).await.unwrap();
+        ids.into_iter()
+            .find(|i| i.subject == who.subject)
+            .unwrap()
+            .id
+    };
+    let remove = async |id: Uuid| {
+        a.identity
+            .remove_identity(u.id, s.id, id, &Default::default())
+            .await
+            .unwrap();
+    };
+    // Removed and added again on purpose: it is a way to sign in as before.
+    remove(id_of(&google).await).await;
+    link(&a, &u, &s, &google).await;
+    assert_eq!(
+        a.identity.upsert_from_login(&google).await.unwrap().id,
+        u.id
+    );
+
+    remove(id_of(&google).await).await;
+    let links = home_audit(&a, &u, IDENTITY_LINKED).await.len();
+    let other = a.identity.upsert_from_login(&google).await.unwrap();
+    assert_ne!(other.id, u.id);
+    assert_ne!(other.home_tenant_id, u.home_tenant_id);
+    assert!(
+        !other.email_verified,
+        "the address is still the first account's"
+    );
+    assert_eq!(
+        a.identity.upsert_from_login(&google).await.unwrap().id,
+        other.id
+    );
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 1);
+    assert_eq!(home_audit(&a, &u, IDENTITY_LINKED).await.len(), links);
+    // Another new identity with the address links as before.
+    let third = login(&email);
+    assert_eq!(a.identity.upsert_from_login(&third).await.unwrap().id, u.id);
+}
+
+/// Card A-34: after the identity with the account's address is gone, the account does not hold the
+/// address any more. Somebody else who signs in with it does not join the account.
+async fn an_account_without_the_identity_of_its_address_does_not_hold_it(a: Area) {
+    let first = login(&format!("gone-{}@example.test", Uuid::now_v7().simple()));
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let s = signed_in(&a, &u, &first).await;
+    let new_address = format!("other-{}@example.test", Uuid::now_v7().simple());
+    link(&a, &u, &s, &login(&new_address)).await;
+    // An added address is not the account's address: nobody finds the account by it.
+    let after = a.identity.get_user(u.id).await.unwrap();
+    assert_eq!(
+        (after.email.as_str(), after.email_verified),
+        (u.email.as_str(), true)
+    );
+    assert!(
+        a.identity
+            .find_verified_email(&new_address)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        a.identity
+            .find_verified_email(&u.email)
+            .await
+            .unwrap()
+            .map(|f| f.id),
+        Some(u.id)
+    );
+
+    let removed = a.identity.identities_of(u.id).await.unwrap()[0].id;
+    a.identity
+        .remove_identity(u.id, s.id, removed, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        a.identity
+            .find_verified_email(&u.email)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let somebody = a
+        .identity
+        .upsert_from_login(&login(&u.email))
+        .await
+        .unwrap();
+    assert_ne!(somebody.id, u.id);
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 1);
+}
+
+/// Card A-34: two sessions that each remove the way of the other at the same time end with one way
+/// to sign in and one session.
+async fn two_sessions_cannot_remove_each_others_way(a: Area) {
+    for _ in 0..5 {
+        let first = login(&format!("both-{}@example.test", Uuid::now_v7().simple()));
+        let u = a.identity.upsert_from_login(&first).await.unwrap();
+        let s1 = signed_in(&a, &u, &first).await;
+        let second = login(&format!("both2-{}@example.test", Uuid::now_v7().simple()));
+        let id2 = link(&a, &u, &s1, &second).await.id;
+        let id1 = a.identity.identities_of(u.id).await.unwrap()[0].id;
+        let s2 = signed_in(&a, &u, &second).await;
+        let client = crate::audit::events::ClientInfo::default();
+        let (r1, r2) = tokio::join!(
+            a.identity.remove_identity(u.id, s1.id, id2, &client),
+            a.identity.remove_identity(u.id, s2.id, id1, &client),
+        );
+        assert!(r1.is_ok() != r2.is_ok(), "{r1:?} {r2:?}");
+        let lost = r1.err().or(r2.err()).unwrap();
+        assert_eq!(lost.to_api().code, ErrorCode::Unauthenticated, "{lost:?}");
+        assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 1);
+        assert_eq!(a.identity.sessions_of(u.id).await.unwrap().len(), 1);
+    }
+}
+
+/// Card A-34: an identity counts as the way that remains only when a sign-in of the last 10
+/// minutes showed that it works: the one of the session that asks, or the link of the identity.
+/// `age` makes the links of a user an hour old.
+async fn a_removal_needs_another_way_that_works(a: &Area, age: impl AsyncFn(UserId)) {
+    let first = login(&format!("works-{}@example.test", Uuid::now_v7().simple()));
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let s1 = signed_in(a, &u, &first).await;
+    let second = login(&format!("off-{}@example.test", Uuid::now_v7().simple()));
+    let id2 = link(a, &u, &s1, &second).await.id;
+    let id1 = a.identity.identities_of(u.id).await.unwrap()[0].id;
+    age(u.id).await;
+    let (unknown, _) = a.identity.create_session(u.id, None).await.unwrap();
+    let client = crate::audit::events::ClientInfo::default();
+    // Nothing shows that the second one still works, or that either does.
+    for (session, id) in [(s1.id, id1), (unknown.id, id1), (unknown.id, id2)] {
+        let e = a
+            .identity
+            .remove_identity(u.id, session, id, &client)
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_api().code, ErrorCode::PermissionDenied);
+        assert_eq!(hint(e), OTHER_SIGN_IN_HINT);
+    }
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap().len(), 2);
+    assert_eq!(a.identity.sessions_of(u.id).await.unwrap().len(), 2);
+    // A session that began with the second one shows it.
+    let s2 = signed_in(a, &u, &second).await;
+    a.identity
+        .remove_identity(u.id, s2.id, id1, &client)
+        .await
+        .unwrap();
+    assert_eq!(a.identity.identities_of(u.id).await.unwrap()[0].id, id2);
+}
+
+#[tokio::test]
+async fn memory_a_removal_needs_another_way_that_works() {
+    let (a, area) = memory_with_area();
+    a_removal_needs_another_way_that_works(&a, async |user| {
+        for i in area.lock().identities.iter_mut() {
+            if i.user_id == user {
+                i.linked_at -= time::Duration::hours(1);
+            }
+        }
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_removal_needs_another_way_that_works(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    a_removal_needs_another_way_that_works(&a, async |user| {
+        let mut c = system(&pool).await;
+        sqlx::query(
+            "update identities set linked_at = linked_at - interval '1 hour' where user_id = $1",
+        )
+        .bind(user)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+/// Card A-34: a sign-in that runs next to the removal of its identity never leaves a session: the
+/// removal waits for the session that is being written, and ends it; and a session that is written
+/// after the removal finds no identity.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_removal_finds_the_session_of_a_sign_in_that_runs(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let first = login("runs@example.test");
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let s = signed_in(&a, &u, &first).await;
+    let second = login("runs-second@example.test");
+    let id2 = link(&a, &u, &s, &second).await.id;
+    let begin = async || {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+
+    // The sign-in wrote its session, but did not commit.
+    let mut tx = begin().await;
+    let running = Uuid::now_v7();
+    sqlx::query(
+        "insert into sessions (id, tenant_id, user_id, secret_hash, expires_at, identity_id) \
+         values ($1, $2, $3, $4, now() + interval '1 day', $5)",
+    )
+    .bind(running)
+    .bind(u.home_tenant_id)
+    .bind(u.id)
+    .bind(vec![7u8; 32])
+    .bind(id2)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let store = a.identity.clone();
+    let (user, session) = (u.id, s.id);
+    let task = tokio::spawn(async move {
+        store
+            .remove_identity(user, session, id2, &Default::default())
+            .await
+    });
+    wait_for_a_lock_wait(&pool).await;
+    tx.commit().await.unwrap();
+    task.await.unwrap().unwrap();
+    let live = a.identity.sessions_of(u.id).await.unwrap();
+    assert_eq!(live.iter().map(|s| s.id).collect::<Vec<_>>(), vec![s.id]);
+
+    // The removal deleted the identity, but did not commit.
+    let id3 = link(&a, &u, &s, &second).await.id;
+    let mut tx = begin().await;
+    sqlx::query("delete from identities where id = $1")
+        .bind(id3)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let store = a.identity.clone();
+    let task = tokio::spawn(async move {
+        store
+            .create_session_signed_in(user, None, &second.issuer, &second.subject)
+            .await
+    });
+    wait_for_a_lock_wait(&pool).await;
+    tx.commit().await.unwrap();
+    assert_eq!(code(task.await.unwrap()), ErrorCode::Unauthenticated);
+    assert_eq!(a.identity.sessions_of(u.id).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn memory_identity_changes_need_a_fresh_sign_in() {
     let (a, area) = memory_with_area();
@@ -1928,8 +2273,12 @@ async fn memory_identity_changes_need_a_fresh_sign_in() {
         _ => panic!("expected Linked"),
     };
     // Age the session past LINK_SIGN_IN_MINUTES (10 minutes).
-    area.lock().sessions.get_mut(&s.id).unwrap().session.created_at =
-        crate::now() - time::Duration::minutes(LINK_SIGN_IN_MINUTES + 1);
+    area.lock()
+        .sessions
+        .get_mut(&s.id)
+        .unwrap()
+        .session
+        .created_at = crate::now() - time::Duration::minutes(LINK_SIGN_IN_MINUTES + 1);
     let link_err = a
         .identity
         .create_identity_link_flow(NewIdentityLinkFlow {
@@ -2032,6 +2381,10 @@ crate::conformance!(
     explicit_identity_link_refuses_ended_session,
     remove_identity_requires_another_remaining_including_concurrent_requests,
     identity_change_rate_limits_apply_per_user,
+    a_removal_ends_the_sessions_of_the_identity,
+    a_removed_identity_does_not_come_back_by_itself,
+    an_account_without_the_identity_of_its_address_does_not_hold_it,
+    two_sessions_cannot_remove_each_others_way,
 );
 
 mod idempotency_tests {

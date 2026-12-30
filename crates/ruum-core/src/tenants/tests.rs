@@ -2739,6 +2739,29 @@ mod email_grants {
             .unwrap()
     }
 
+    /// Card A-34: a way to sign in that a person adds brings its address, but not the rights that
+    /// wait for that address; the address of the account stays too.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn an_added_identity_binds_no_rights_of_its_address(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let t = team(&a).await;
+        let who = user(&a, "adds").await;
+        let (session, _) = a.identity.create_session(who.id, None).await.unwrap();
+        let added = login("added@example.test");
+        let grant = email_grant(&pool, &t, "added@example.test", "view").await;
+        a.identity
+            .link_identity(who.id, session.id, &added, &Default::default())
+            .await
+            .unwrap();
+        // Neither the link, nor a check of the session, nor a sign-in with the new identity.
+        let bound = a.identity.bind_email_grants(who.id, session.id, true).await;
+        assert_eq!(bound.unwrap(), 0);
+        let again = a.identity.upsert_from_login(&added).await.unwrap();
+        assert_eq!((again.id, &again.email), (who.id, &who.email));
+        assert_eq!(grantee_kind(&pool, grant).await.as_deref(), Some("email"));
+        assert_eq!(a.tenants.role_of(t.tenant.id, who.id).await.unwrap(), None);
+    }
+
     /// A web session binds the email grants of the user's verified email and makes the user a
     /// guest (`member.added` with `via: email_grant`); the check runs at most once a minute
     /// unless forced; another user's session binds nothing.

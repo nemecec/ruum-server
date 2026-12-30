@@ -8,7 +8,7 @@
 //! - The language is one of [`PageLanguage`], never a text of the request.
 //! - The page has no script.
 
-use super::{sign_in_can_return_to, valid_return_to};
+use super::{Idp, sign_in_can_return_to, valid_return_to};
 use crate::error::ErrorReference;
 use crate::state::AppState;
 use axum::body::Body;
@@ -67,7 +67,10 @@ pub(super) enum Problem {
     /// `return_to` does not fit into the cookie of the sign-in.
     ReturnToTooLong,
     /// Link mode (card A-34): the identity already belongs to another account.
-    LinkAlreadyTaken,
+    /// The page names the provider that the person picked, never the account.
+    LinkAlreadyTaken(Option<Idp>),
+    /// Link mode (card A-34): the address is not on the list of a closed server.
+    LinkNotInvited,
     /// Link mode (card A-34): the session that started the link ended before the callback.
     LinkSessionEnded,
     /// Link mode (card A-34): the person cancelled at the identity provider.
@@ -135,13 +138,21 @@ fn texts(problem: Problem, language: PageLanguage) -> Texts {
             "See link on liiga pikk",
             "Avatud link on liiga pikk, et seda sisselogimise ajal meeles pidada. Logi kõigepealt sisse ja ava siis link uuesti.",
         ),
-        (Problem::LinkAlreadyTaken, En) => (
+        (Problem::LinkAlreadyTaken(_), En) => (
             "Sign-in method already used",
             "This sign-in method is already linked to another account. Pick a different sign-in method, or sign out and sign in with that one.",
         ),
-        (Problem::LinkAlreadyTaken, Et) => (
+        (Problem::LinkAlreadyTaken(_), Et) => (
             "Sisselogimisviis on juba kasutusel",
             "See sisselogimisviis on juba seotud teise kontoga. Vali mõni muu sisselogimisviis või logi välja ja logi sellega sisse.",
+        ),
+        (Problem::LinkNotInvited, En) => (
+            "This server is by invitation only",
+            "Right now only invited addresses can sign in here, and the address of this sign-in method is not one of them. It was not added.",
+        ),
+        (Problem::LinkNotInvited, Et) => (
+            "Siia pääseb ainult kutsega",
+            "Praegu saavad siin sisse logida ainult kutsutud aadressid ja selle sisselogimisviisi aadress ei ole nende seas. Seda ei lisatud.",
         ),
         (Problem::LinkSessionEnded, En) => (
             "Session ended",
@@ -265,14 +276,12 @@ pub(super) fn page(
             ),
             None,
         ),
-        Problem::LinkAlreadyTaken
+        Problem::LinkAlreadyTaken(_)
+        | Problem::LinkNotInvited
         | Problem::LinkCancelled
         | Problem::LinkExpired
         | Problem::LinkFailed => (
-            (
-                return_to.unwrap_or("/account").to_string(),
-                back_to_account,
-            ),
+            (return_to.unwrap_or("/account").to_string(), back_to_account),
             None,
         ),
         Problem::LinkSessionEnded => (
@@ -301,6 +310,21 @@ pub(super) fn page(
         })
         .unwrap_or_default();
     let Texts { title, body } = texts(problem, language);
+    let picked = match problem {
+        Problem::LinkAlreadyTaken(Some(idp)) => {
+            let name = match idp {
+                Idp::Google => "Google",
+                Idp::Microsoft => "Microsoft",
+                Idp::Passkey if en => "Passkey",
+                Idp::Passkey => "Pääsuvõti",
+            };
+            format!(
+                "<p>{}: {name}</p>",
+                if en { "You picked" } else { "Sinu valik" }
+            )
+        }
+        _ => String::new(),
+    };
     let html = format!(
         "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -311,7 +335,7 @@ pub(super) fn page(
          a{{display:block;margin:.75rem 0;padding:.75rem 1rem;border:1px solid;border-radius:.5rem;\
          text-align:center;color:inherit;text-decoration:none}}\
          .first{{font-weight:600;border-width:2px}}\
-         </style><main><h1>{title}</h1><p>{body}</p>{links}{reference}</main></html>",
+         </style><main><h1>{title}</h1><p>{body}</p>{picked}{links}{reference}</main></html>",
         lang = language.tag(),
         title = html_escape(title),
         body = html_escape(body),
@@ -338,11 +362,13 @@ pub(super) fn page(
 mod tests {
     use super::super::tests::{app, sign_in};
     use super::super::{
-        LOGIN_KEEP_SECONDS, LOGIN_SECONDS, LoginFlow, Problem, code_failure, login_cookie_name,
+        Idp, LOGIN_KEEP_SECONDS, LOGIN_SECONDS, LoginFlow, Problem, code_failure, login_cookie_name,
     };
+    use crate::error::HttpError;
     use crate::{AppState, router};
     use axum::body::Body;
     use axum::http::{HeaderMap, Request, StatusCode};
+    use axum::response::IntoResponse;
     use http_body_util::BodyExt;
     use ruum_core::identity::memory::MemoryOidcClient;
     use ruum_core::identity::page_language::PageLanguage;
@@ -469,6 +495,36 @@ mod tests {
             let (_, _, html) = get(&app, "/v1/auth/callback?code=no&state=s1", &headers).await;
             let link = format!("href=\"/v1/auth/login?{link}\"");
             assert!(html.contains(&link), "{asked:?} {browser}: {html}");
+        }
+    }
+
+    /// Card A-34: the page of an identity of another account names the provider that the person
+    /// picked and goes back to the account; nothing else about the other account.
+    #[tokio::test]
+    async fn a_taken_identity_names_the_provider_only() {
+        let (_, _, state) = app();
+        for (language, idp, text) in [
+            (PageLanguage::En, Idp::Google, "You picked: Google"),
+            (PageLanguage::En, Idp::Passkey, "You picked: Passkey"),
+            (PageLanguage::Et, Idp::Microsoft, "Sinu valik: Microsoft"),
+            (PageLanguage::Et, Idp::Passkey, "Sinu valik: Pääsuvõti"),
+        ] {
+            let answer = HttpError(ruum_core::identity::identity_belongs_to_another_account());
+            let page = super::page(
+                &state,
+                &HeaderMap::new(),
+                answer.into_response(),
+                Problem::LinkAlreadyTaken(Some(idp)),
+                Some(language),
+                Some("/account"),
+            );
+            let (parts, body) = page.into_parts();
+            assert_eq!(parts.status, StatusCode::CONFLICT);
+            let body = body.collect().await.unwrap().to_bytes();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            is_page(&parts.headers, &html);
+            assert!(html.contains(text), "{html}");
+            assert!(html.contains("href=\"/account\""), "{html}");
         }
     }
 
