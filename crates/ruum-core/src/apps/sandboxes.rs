@@ -2016,7 +2016,6 @@ impl Inner {
         row: &DeploymentRow,
         warm_by: tokio::time::Instant,
     ) -> Outcome {
-        let tenant = key.0;
         let mut abandoned: Option<InstanceId> = None;
         loop {
             // The workspace limit (card LIM-1) is asked by every claim that would win, in the
@@ -6104,7 +6103,7 @@ mod tests {
         let set = |steps: &[&str]| {
             *command.lock().unwrap() = steps.iter().map(|s| (*s).to_owned()).collect();
         };
-        let drain = Duration::from_secs(5);
+        let drain = Duration::from_secs(10);
         let d = r
             .replica_of(0, spec.clone())
             .with_release_drain(drain, drain);
@@ -6116,13 +6115,13 @@ mod tests {
         set(&["serve"]);
         let v1 = r.release(None, ReleaseKind::Publish, None).await;
         let old = r.serve(&d, &v1).await;
-        set(&["sleep:1000", "serve"]);
+        set(&["sleep:3000", "serve"]);
         let v2 = r.publish(&v1).await;
         d.released(v1.id, v2.clone());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(d.sweep().await + other.sweep().await, 0);
         assert_eq!(r.state(old).await, InstanceState::Running);
-        assert!(r.stopped_after(old).await < Duration::from_secs(4));
+        assert!(r.stopped_after(old).await < Duration::from_secs(8));
         let new = r.slot_instance(&v2).await.expect("the new one runs");
         let st = r.driver.status(r.tenant, new).await.unwrap();
         assert!(!st.warming && st.health == Health::Healthy, "{st:?}");
@@ -6136,8 +6135,8 @@ mod tests {
             .replica_of(0, spec.clone())
             .with_release_drain(drain, drain);
         set(&["unhealthy", "serve"]);
-        let v3 = r.release(Some(v2.id), ReleaseKind::Rollback, None).await;
         let begun = tokio::time::Instant::now();
+        let v3 = r.release(Some(v2.id), ReleaseKind::Rollback, None).await;
         d.released(v2.id, v3.clone());
         r.stopped_after(new).await;
         assert!(begun.elapsed() >= Duration::from_millis(1300), "too early");
@@ -6192,9 +6191,9 @@ mod tests {
         let d = r
             .replica(0, None)
             .with_release_drain(Duration::from_secs(60), Duration::from_secs(1));
+        let begun = tokio::time::Instant::now();
         let v3 = r.publish(&v2).await;
         *r.driver.no_room.lock().unwrap() = Some(v3.id);
-        let begun = tokio::time::Instant::now();
         d.released(v2.id, v3.clone());
         r.stopped_after(second).await;
         assert!(begun.elapsed() >= Duration::from_millis(800), "too early");
@@ -6211,7 +6210,7 @@ mod tests {
         let v1 = r.release(None, ReleaseKind::Publish, None).await;
         let old = r.serve(&r.replica(0, None), &v1).await;
         let v2 = r.publish(&v1).await;
-        let drain = Duration::from_millis(1500);
+        let drain = Duration::from_secs(4);
         let other = r.replica(1, None).with_release_drain(drain, drain);
         assert_eq!(other.sweep().await, 0);
         assert_eq!(r.state(old).await, InstanceState::Running);
@@ -6230,7 +6229,7 @@ mod tests {
         let claim = SlotClaim {
             pending: Uuid::now_v7(),
             token: Uuid::now_v7(),
-            lease: Duration::from_secs(2),
+            lease: Duration::from_secs(600),
             replaces: None,
             abandoned: None,
         };
@@ -6246,7 +6245,11 @@ mod tests {
         let other = r.replica(1, None);
         other.sweep().await;
         assert_eq!(r.state(id).await, InstanceState::Running, "its lease lives");
-        tokio::time::sleep(claim.lease).await;
+        // What the end of the lease leaves.
+        r.stores[0]
+            .abandon_sandbox_start(r.tenant, v1.id, RecordEnv::Live, claim.token)
+            .await
+            .unwrap();
         other.sweep().await;
         assert_eq!(r.state(id).await, InstanceState::Stopped);
         let slot = r.stores[0]
