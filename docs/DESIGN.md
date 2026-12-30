@@ -289,7 +289,8 @@ alternative, but thousands of realms are hard to run; its newer "organizations" 
   keys, published as JWKS). Third-party SSO is upstream of this issuer.
 - A user has many **identities**: Google, Microsoft, Apple, the SAML or OIDC provider of the
   employer, a passkey. Link identities only by an explicit action of the signed-in user, or by a
-  verified email from a trusted provider. Automatic linking by email alone allows account takeover.
+  verified email from a trusted provider, to the account that holds that address now: an identity of
+  the account still has it as verified. Automatic linking by email alone allows account takeover.
   A link by a verified email is never silent: it writes `auth.identity_linked` in the person's
   activity log and mails every verified address that the account is known by. When a provider
   reports another address for a known identity, Ruum notes it on that identity

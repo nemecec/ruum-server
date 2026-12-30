@@ -422,9 +422,11 @@ pub trait TokenIssuer: Send + Sync {
 #[async_trait]
 pub trait IdentityStore: Send + Sync {
     /// Finds the user of a login, or makes a new user with a personal tenant. A login whose
-    /// identity is unknown links to an existing user only when its email is verified and equal
-    /// to the verified email of that user; otherwise it makes a new user. An unverified email
-    /// that a verified user already has is kept on the new user, but not as verified.
+    /// identity is unknown links to an existing user only when its email is verified and that
+    /// user holds the address now (their account is verified and an identity of theirs still has
+    /// the address as verified at its provider, as in `holds_address!`); otherwise it makes a
+    /// new user. An address that a verified user row already holds is kept on the new user, but
+    /// not as verified.
     ///
     /// A new link to an existing user is never silent (card MAIL-1, AUTH-1; design 4.2.1): it
     /// writes `auth.identity_linked` in the user's home tenant and mails a notice to every
@@ -434,7 +436,7 @@ pub trait IdentityStore: Send + Sync {
     /// had until then; the address of the user (`users.email`) does not move (backlog A-33).
     async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User>;
     async fn get_user(&self, id: UserId) -> Result<User>;
-    /// The user with this verified email, if any.
+    /// The user who holds this verified address now, if any.
     async fn find_verified_email(&self, email: &str) -> Result<Option<User>>;
     async fn identities_of(&self, user: UserId) -> Result<Vec<Identity>>;
     /// The preferences of `user`. An unknown user is `not_found`.

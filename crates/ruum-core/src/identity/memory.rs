@@ -665,12 +665,14 @@ impl IdentityStore for MemoryIdentityStore {
                 return Ok(row.user.clone());
             }
             let email = login.email.clone().unwrap_or_default();
-            // 2. A verified email of a trusted provider links to the user with that verified
-            //    email (design 4.2).
+            // 2. A verified email of a trusted provider links to the user who holds that address
+            //    now (design 4.2; the rule of `holds_address!` in Postgres).
             let linked = if login.email_verified && !email.is_empty() {
                 st.users
                     .values()
-                    .find(|r| r.user.email_verified && r.user.email.eq_ignore_ascii_case(&email))
+                    .find(|r| {
+                        same_email(&r.user.email, &email) && st.address_of(r.user.id).is_some()
+                    })
                     .map(|r| r.user.clone())
             } else {
                 None
@@ -808,12 +810,11 @@ impl IdentityStore for MemoryIdentityStore {
     }
 
     async fn find_verified_email(&self, email: &str) -> Result<Option<User>> {
-        Ok(self
-            .area
-            .lock()
+        let st = self.area.lock();
+        Ok(st
             .users
             .values()
-            .find(|r| r.user.email_verified && r.user.email.eq_ignore_ascii_case(email.trim()))
+            .find(|r| same_email(&r.user.email, email) && st.address_of(r.user.id).is_some())
             .map(|r| r.user.clone()))
     }
 
