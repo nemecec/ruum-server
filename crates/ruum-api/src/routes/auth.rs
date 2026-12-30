@@ -297,9 +297,14 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
         ));
     }
     let session = match crate::auth::cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
-        Some(secret) => ruum_core::identity::auth::authenticate_session(&state.services, &secret)
-            .await
-            .ok(),
+        Some(secret) => {
+            match ruum_core::identity::auth::authenticate_session(&state.services, &secret).await {
+                Ok(who) => Some(who),
+                Err(Error::Api(_)) => None,
+                // Nobody knows whether the person is signed in: no new sign-in for that.
+                Err(e) => return Err(HttpError(e)),
+            }
+        }
         None => None,
     };
     let Some(who) = session else {
@@ -330,6 +335,9 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
     let Some(app) = store.get_app(tenant, node).await? else {
         return Err(app_login_refused());
     };
+    if crate::internal::gateway::app_in_trash(state, tenant, node).await? {
+        return Err(app_login_refused());
+    }
     let Some(dep) = store.get_deployment(tenant, node, deployment).await? else {
         return Err(app_login_refused());
     };
@@ -2625,5 +2633,119 @@ pub(crate) mod tests {
         assert_eq!(listed["app_slug"], json!("sluggy-apps"));
         assert_eq!(listed["app_approval"], one.body["app_approval"]);
         assert_eq!(listed, one.body);
+    }
+
+    #[tokio::test]
+    async fn app_login_refuses_trashed_apps() {
+        use ruum_core::apps::store::{
+            Archive, DeploymentSource, DeploymentState, Environment, NewDeployment,
+        };
+        use ruum_core::nodes::OnConflict;
+
+        let state = AppState::in_memory();
+        let app = router(state.clone());
+        let identity = &state.services.identity;
+        let login = VerifiedLogin {
+            issuer: "https://issuer.example".into(),
+            subject: "appowner".into(),
+            email: Some("appowner@example.test".into()),
+            email_verified: true,
+            name: None,
+            id_token: None,
+        };
+        let owner = identity.upsert_from_login(&login).await.unwrap().id;
+        let (_, secret) = identity.create_session(owner, None).await.unwrap();
+        let cookie = format!("ruum_session={secret}");
+        let team = state
+            .services
+            .tenants
+            .create_team(&ruum_core::Actor::user(owner), "LoginTeam".into())
+            .await
+            .unwrap();
+        let store = state.services.apps.store();
+        store
+            .ensure_tenant_settings(team.id, &["loginteam".into()])
+            .await
+            .unwrap();
+        let ctx = ruum_core::Context {
+            tenant: team.id,
+            actor: ruum_core::Actor::user(owner),
+            scope: None,
+            idempotency_key: None,
+        };
+        let created = state
+            .services
+            .apps
+            .create(
+                &ctx,
+                ruum_core::apps::CreateApp {
+                    reuse_retired_address: false,
+                    parent_id: team.root_node_id,
+                    name: "garden".into(),
+                    settings: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        let dep_id = uuid::Uuid::now_v7();
+        store
+            .insert_deployment(
+                &ctx,
+                NewDeployment {
+                    image_digest: None,
+                    id: dep_id,
+                    app_node_id: created.node.id,
+                    environment: Environment::Preview,
+                    state: DeploymentState::Ready,
+                    short_id: ruum_core::apps::slugs::short_id(),
+                    label: None,
+                    draft: None,
+                    new_chunks: Vec::new(),
+                    source: DeploymentSource {
+                        kind: "folder".into(),
+                        node_id: None,
+                        version_id: None,
+                        files: Some(Vec::new()),
+                    },
+                    archive: Archive {
+                        content_hash: [7u8; 32],
+                        size: 1,
+                        chunks: Vec::new(),
+                    },
+                    manifest: Some(serde_json::json!({ "runtime": "static" })),
+                    stages: serde_json::json!([]),
+                    migrations: serde_json::json!([]),
+                    published_from: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let uri = |app_id: uuid::Uuid| {
+            format!(
+                "/v1/auth/login?app_tenant={}&app_id={app_id}&app_deployment={dep_id}\
+                 &app_state=validstatevalue12345",
+                team.id
+            )
+        };
+        let login =
+            async |id| call(&app, Method::GET, &uri(id), &[("cookie", &cookie)], None).await;
+        let before = login(created.node.id.0).await;
+        assert_eq!(before.status, StatusCode::OK);
+
+        // In the trash it is refused as an app that does not exist.
+        state
+            .services
+            .nodes
+            .trash(&ctx, created.node.id, None)
+            .await
+            .unwrap();
+        let after = login(created.node.id.0).await;
+        let missing = login(uuid::Uuid::now_v7()).await;
+        assert_eq!(after.status, StatusCode::BAD_REQUEST);
+        assert_eq!((after.status, after.body), (missing.status, missing.body));
     }
 }

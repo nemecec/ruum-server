@@ -1647,13 +1647,33 @@ impl Inner {
         }
         let me = self.clone();
         let row = row.clone();
+        struct FlightGuard {
+            me: Arc<Inner>,
+            key: Key,
+            app: crate::ids::NodeId,
+            landed: bool,
+        }
+        impl Drop for FlightGuard {
+            fn drop(&mut self) {
+                if !self.landed {
+                    self.me.land(&self.key, None, self.app);
+                }
+            }
+        }
         let task = tokio::spawn(async move {
+            let mut guard = FlightGuard {
+                me: me.clone(),
+                key,
+                app: row.app_node_id,
+                landed: false,
+            };
             let warm_by = tokio::time::Instant::now() + HEALTH_UNTIL;
             let run = me.run(key, action, &row, warm_by);
             let (out, started) = tokio::time::timeout(FLIGHT_LIMIT, run)
                 .await
                 .unwrap_or((Flight::NotRunning, None));
             me.land(&key, started, row.app_node_id);
+            guard.landed = true;
             out
         });
         let shared = async move { task.await.unwrap_or(Flight::NotRunning) }
@@ -1666,7 +1686,7 @@ impl Inner {
     /// Ends a flight: a started instance becomes the slot's instance, with the secret
     /// revision read before its spec.
     fn land(&self, key: &Key, started: Option<(InstanceId, Option<i64>)>, app: crate::ids::NodeId) {
-        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let slot = slots.entry(*key).or_default();
         if let Some((id, rev)) = started {
             slot.instance = Some(id);
@@ -2209,6 +2229,8 @@ mod tests {
         starting: Mutex<Option<(InstanceId, u32)>>,
         /// Happens right after the next status (card LR-2: a change by another replica).
         after_status: Mutex<Option<BoxFuture<'static, ()>>>,
+        /// The next wake panics to verify single-flight cleanup on task unwind.
+        panic_next_wake: std::sync::atomic::AtomicBool,
     }
 
     impl Counting {
@@ -2230,6 +2252,7 @@ mod tests {
                 failing_stops: Mutex::new(Vec::new()),
                 starting: Mutex::new(None),
                 after_status: Mutex::new(None),
+                panic_next_wake: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -2332,6 +2355,9 @@ mod tests {
             i: InstanceId,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
             self.wakes.fetch_add(1, Ordering::SeqCst);
+            if self.panic_next_wake.swap(false, Ordering::SeqCst) {
+                panic!("simulated wake panic");
+            }
             self.inner.wake(t, i).await
         }
         async fn logs(
@@ -5548,5 +5574,43 @@ mod tests {
             old_token.is_none(),
             "a live deployment that the app no longer names"
         );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_flight_clears_its_slot_so_the_next_request_wakes() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("panicwake").await;
+        let row = w
+            .deployment(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        let mut spec = spec_for(identity_of(&row), Vec::new());
+        if let WorkloadKind::Service(ref mut svc) = spec.kind {
+            svc.idle_timeout = Some(Duration::from_millis(20));
+        }
+        let st = w.driver.start(spec).await.unwrap();
+        let d = w.directory(None);
+        d.register(a.tenant, st.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            w.driver.status(a.tenant, st.id).await.unwrap().state,
+            InstanceState::ScaledToZero
+        );
+
+        w.driver.panic_next_wake.store(true, Ordering::SeqCst);
+        let q = query(&row, AppEnv::Preview);
+        assert_eq!(d.upstream(&q).await.unwrap(), UpstreamAnswer::NotRunning);
+        assert_eq!(
+            d.upstream(&q).await.unwrap(),
+            UpstreamAnswer::Ready {
+                url: format!("http://sandbox-{}.internal:3000", row.id.simple())
+            }
+        );
+        assert_eq!(w.driver.wakes.load(Ordering::SeqCst), 2);
     }
 }

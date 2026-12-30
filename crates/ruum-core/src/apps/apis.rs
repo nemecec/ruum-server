@@ -77,6 +77,23 @@ pub const MAX_EXPIRES_IN_DAYS: i32 = 365;
 /// Maximum character length of a partner key name.
 pub const MAX_NAME_LEN: usize = 100;
 
+/// Maximum number of active (non-revoked, unexpired) partner API keys per app.
+/// Apps that already have more keep their existing keys; only creating a new key is refused.
+pub const MAX_ACTIVE_API_KEYS_PER_APP: usize = 50;
+
+pub(crate) fn active_key_limit_error() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "this app already has the maximum of {MAX_ACTIVE_API_KEYS_PER_APP} active \
+                 partner API keys"
+            ),
+        )
+        .with_hint("revoke an unused partner API key before creating a new one"),
+    )
+}
+
 /// Minimum interval between `last_used_at` updates for one key (at most once a minute).
 pub const LAST_USED_MIN_INTERVAL: time::Duration = time::Duration::minutes(1);
 

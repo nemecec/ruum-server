@@ -349,7 +349,7 @@ pub mod gateway {
     }
 
     /// The deployment of a host, as the core sees it. `None` when the app or the deployment is
-    /// gone.
+    /// gone, or the app is in the trash.
     pub async fn deployment_info(
         s: &AppState,
         tenant: TenantId,
@@ -360,6 +360,10 @@ pub mod gateway {
         let Some(row) = store.get_app(tenant, app).await? else {
             return Ok(None);
         };
+        // An app in the trash serves nothing (the host lookup leaves it out too).
+        if app_in_trash(s, tenant, app).await? {
+            return Ok(None);
+        }
         let Some(dep) = store.get_deployment(tenant, app, deployment).await? else {
             return Ok(None);
         };
@@ -436,6 +440,11 @@ pub mod gateway {
     /// that is no fault of the app.
     /// A deployment that a usage cap stops (card I-8) answers `over_limit` and starts nothing.
     async fn upstream(State(s): State<AppState>, Json(q): Json<UpstreamQuery>) -> Response {
+        match app_in_trash(&s, q.tenant_id, q.app_id).await {
+            Ok(false) => {}
+            Ok(true) => return Json(UpstreamAnswer::NotRunning).into_response(),
+            Err(e) => return failed("upstream trash", e),
+        }
         if capped(&s, q.tenant_id, q.environment) {
             return Json(UpstreamAnswer::OverLimit).into_response();
         }
@@ -470,12 +479,6 @@ pub mod gateway {
             Ok(_) => return no_static_file(),
             Err(e) => return failed("static file", e),
         }
-        // An app in the trash serves nothing (the host lookup leaves it out too).
-        match app_in_trash(&s, q.tenant_id, q.app_id).await {
-            Ok(false) => {}
-            Ok(true) => return no_static_file(),
-            Err(e) => return failed("static file", e),
-        }
         match sites
             .link(q.tenant_id, q.deployment_id, &q.path, q.navigation)
             .await
@@ -500,7 +503,11 @@ pub mod gateway {
 
     /// Whether the app node is in the trash (or gone), read as the app itself (no permission
     /// check, like the runtime API's check that an app still serves).
-    async fn app_in_trash(s: &AppState, tenant: TenantId, app: NodeId) -> ruum_core::Result<bool> {
+    pub(crate) async fn app_in_trash(
+        s: &AppState,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> ruum_core::Result<bool> {
         let ctx = ruum_core::Context {
             tenant,
             actor: ruum_core::Actor {
@@ -547,11 +554,6 @@ pub mod gateway {
         let Some(live_id) = row.live_deployment_id else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        match app_in_trash(&s, q.tenant_id, q.app_id).await {
-            Ok(false) => {}
-            Ok(true) => return StatusCode::NOT_FOUND.into_response(),
-            Err(e) => return failed("live deployment trash", e),
-        }
         match deployment_info(&s, q.tenant_id, q.app_id, live_id).await {
             Ok(Some(info)) if info.serving && info.environment == AppEnv::Live => {
                 Json(LiveDeploymentInfo {
@@ -813,7 +815,12 @@ pub mod gateway {
             match ruum_core::identity::auth::authenticate_app_agent(&s.services, &r.token).await {
                 Ok(who) => who,
                 Err(ruum_core::Error::Api(_)) => {
-                    return Ok(if s.services.tokens.signed_by_platform(&r.token) {
+                    let platform = s.services.tokens.signed_by_platform(&r.token)
+                        || s.services
+                            .workload_tokens
+                            .as_ref()
+                            .is_some_and(|w| w.signed_by_workload_key(&r.token));
+                    return Ok(if platform {
                         AgentAnswer::Platform
                     } else {
                         AgentAnswer::Foreign
@@ -827,22 +834,31 @@ pub mod gateway {
         let b = &r.binding;
         let sub = subject(s, b.tenant_id, b.app_id, who.actor.actor.id.0).await?;
         let on_behalf_of = subject(s, b.tenant_id, b.app_id, user.0).await?;
-        // Only previews, only in the agent's own tenant, only with open_preview of its user and
-        // a scope that allows edit on the app node (decision 0006-10).
+        // Only previews, only in the agent's own tenant, only while the app is not in the trash,
+        // and only with open_preview of its user and a scope that allows edit on the app node
+        // (decision 0006-10).
         let mut allowed = b.environment == AppEnv::Preview && bound == b.tenant_id;
-        if allowed {
+        if allowed && app_in_trash(s, b.tenant_id, b.app_id).await? {
+            allowed = false;
+        }
+        if allowed && may_open(s, b, user).await? {
             let ctx = ruum_core::identity::auth::context_for(&s.services, &who, Some(bound), None)
                 .await?;
-            allowed = may_open(s, b, user).await?
-                && ruum_core::authz::require(
-                    s.services.authz.as_ref(),
-                    s.services.nodes.as_ref(),
-                    &ctx,
-                    b.app_id,
-                    Role::Edit,
-                )
-                .await
-                .is_ok();
+            allowed = match ruum_core::authz::require(
+                s.services.authz.as_ref(),
+                s.services.nodes.as_ref(),
+                &ctx,
+                b.app_id,
+                Role::Edit,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(ruum_core::Error::Api(_)) => false,
+                Err(e) => return Err(e),
+            };
+        } else {
+            allowed = false;
         }
         Ok(AgentAnswer::Agent {
             allowed,
@@ -933,11 +949,6 @@ pub mod gateway {
             Ok(_) => return StatusCode::NOT_FOUND.into_response(),
             Err(e) => return failed("browser telemetry deployment", e),
         };
-        match app_in_trash(&s, req.tenant_id, req.app_id).await {
-            Ok(false) => {}
-            Ok(true) => return StatusCode::NOT_FOUND.into_response(),
-            Err(e) => return failed("browser telemetry app", e),
-        }
         let identity = SourceIdentity {
             tenant: req.tenant_id,
             app: req.app_id,
@@ -1141,9 +1152,6 @@ pub mod gateway {
             }
             _ => return Ok(Err(ReportRefusal::NotFound)),
         };
-        if app_in_trash(s, v.tenant_id, v.app_id).await? {
-            return Ok(Err(ReportRefusal::NotFound));
-        }
         // The gateway's `public_open`: a live app that is open to everyone, approved by the
         // tenant. Its visitors may report, signed in or not.
         let public =
@@ -1392,6 +1400,7 @@ pub mod gateway {
         let newest = now + METRICS_SLOT_SKEW;
         let mut by_tenant: std::collections::BTreeMap<TenantId, Vec<GatewayMetricSlot>> =
             std::collections::BTreeMap::new();
+        let mut skewed = 0usize;
         for sample in req.samples {
             let slot = GatewayMetricSlot {
                 tenant_id: sample.tenant_id,
@@ -1407,10 +1416,27 @@ pub mod gateway {
                 anonymous: sample.anonymous,
                 anonymous_error: sample.anonymous_error,
             };
-            if !slot.is_valid() || slot.slot_at < oldest || slot.slot_at > newest {
+            if !slot.is_valid() {
+                continue;
+            }
+            if slot.slot_at < oldest || slot.slot_at > newest {
+                skewed += 1;
                 continue;
             }
             by_tenant.entry(slot.tenant_id).or_default().push(slot);
+        }
+        if skewed > 0 {
+            const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() >= EVERY) {
+                *last = Some(std::time::Instant::now());
+                tracing::warn!(
+                    target: "ruum::gateway_api",
+                    skewed,
+                    "samples of a gateway are too old or in the future (its clock?): not counted"
+                );
+            }
         }
         let mut failed_tenants = 0usize;
         for (tenant, slots) in by_tenant {
@@ -3148,6 +3174,298 @@ mod tests {
                     .unwrap();
                 assert_eq!(info.sandbox, want);
             }
+        }
+
+        async fn register_preview_agent(state: &AppState, q: &UpstreamQuery) -> String {
+            let dep = state
+                .services
+                .apps
+                .store()
+                .get_deployment(q.tenant_id, q.app_id, q.deployment_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let owner = dep.created_by.effective_user().unwrap();
+            let ctx = Context {
+                tenant: q.tenant_id,
+                actor: Actor::user(owner),
+                scope: None,
+                idempotency_key: None,
+            };
+            let agent = state
+                .services
+                .agents
+                .register(
+                    &ctx,
+                    ruum_core::agents::NewAgent {
+                        name: "preview-bot".into(),
+                        description: None,
+                        scope: ruum_core::agents::AgentScope {
+                            subtree: None,
+                            max_role: ruum_core::authz::Role::Edit,
+                            expires_at: None,
+                            budget: ruum_core::agents::Budget::default(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let mut claims = ruum_core::identity::AccessClaims::new(
+                state.services.tokens.as_ref(),
+                ruum_core::identity::TokenType::Agent,
+                agent.id.0,
+                300,
+            );
+            claims.aud = ruum_core::identity::APPS_AGENT_AUDIENCE.into();
+            claims.tid = Some(q.tenant_id);
+            claims.obo = Some(owner);
+            claims.agent = Some(agent.id);
+            state.services.tokens.issue(&claims).unwrap()
+        }
+
+        #[tokio::test]
+        async fn trashed_app_is_refused_by_deployment_upstream_and_agent() {
+            use ruum_core::identity::app_sign_in::AppBinding;
+            use ruum_core::identity::app_sign_in::wire::{
+                AgentAnswer, AgentRequest, DeploymentQuery,
+            };
+
+            let mut state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            let token = register_preview_agent(&state, &q).await;
+
+            // Wire a running sandbox directory so `upstream` would answer `Ready` if not trashed.
+            let registry = MemoryRegistry::new();
+            let driver = Arc::new(MemoryDriver::new(
+                registry.clone(),
+                Arc::new(MemoryUsage::new()),
+            ));
+            let identity = WorkloadIdentity {
+                tenant: q.tenant_id,
+                app: q.app_id,
+                deployment: q.deployment_id,
+                environment: ruum_core::runtime::Environment::Preview,
+            };
+            let digest = OciDigest::of(b"trash-check-image");
+            registry.push(&identity, &digest);
+            let st = driver
+                .start(WorkloadSpec {
+                    identity,
+                    kind: WorkloadKind::Service(ServiceSpec {
+                        port: 3000,
+                        health: None,
+                        idle_timeout: None,
+                    }),
+                    image: ImageRef::Oci(digest),
+                    command: Vec::new(),
+                    env: Vec::new(),
+                    previous_secrets: Vec::new(),
+                    workload_token: SecretValue::new("trash-check-token"),
+                    limits: Limits {
+                        cpu_millis: 100,
+                        memory_bytes: 1 << 26,
+                        disk_bytes: 1 << 26,
+                    },
+                    routes: Vec::new(),
+                    egress_allow: None,
+                })
+                .await
+                .unwrap();
+            let locator: Locator = Arc::new(|_| {
+                Some(Upstream {
+                    host: "10.89.0.8".into(),
+                    port: 3000,
+                })
+            });
+            let dir = SandboxDirectory::new(state.services.apps.store().clone(), driver, locator);
+            dir.register(q.tenant_id, st.id).await.unwrap();
+            state.services.sandboxes = Some(Arc::new(dir));
+
+            let app = routes(state.clone());
+            let dep_req = || {
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{PREFIX}/deployment"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&DeploymentQuery {
+                            tenant_id: q.tenant_id,
+                            app_id: q.app_id,
+                            deployment_id: q.deployment_id,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap()
+            };
+            let agent_req = || {
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{PREFIX}/agent"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&AgentRequest {
+                            binding: AppBinding::preview(q.tenant_id, q.app_id, q.deployment_id),
+                            token: token.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap()
+            };
+
+            // Before trashing: deployment is 200, upstream is Ready, agent is allowed.
+            assert_eq!(
+                app.clone().oneshot(dep_req()).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                ask(&app, &q).await,
+                (
+                    StatusCode::OK,
+                    Some(UpstreamAnswer::Ready {
+                        url: "http://10.89.0.8:3000".into(),
+                    })
+                )
+            );
+            let before_agent = app.clone().oneshot(agent_req()).await.unwrap();
+            assert_eq!(before_agent.status(), StatusCode::OK);
+            let before_body = http_body_util::BodyExt::collect(before_agent.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let before_ans: AgentAnswer = serde_json::from_slice(&before_body).unwrap();
+            assert!(matches!(
+                before_ans,
+                AgentAnswer::Agent { allowed: true, .. }
+            ));
+
+            // Trash the app node.
+            let dep = state
+                .services
+                .apps
+                .store()
+                .get_deployment(q.tenant_id, q.app_id, q.deployment_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let owner_ctx = Context {
+                tenant: q.tenant_id,
+                actor: dep.created_by,
+                scope: None,
+                idempotency_key: None,
+            };
+            state
+                .services
+                .nodes
+                .trash(&owner_ctx, q.app_id, None)
+                .await
+                .unwrap();
+
+            // After trashing: deployment is 404, upstream is NotRunning, agent is allowed: false.
+            assert_eq!(
+                app.clone().oneshot(dep_req()).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                ask(&app, &q).await,
+                (StatusCode::OK, Some(UpstreamAnswer::NotRunning))
+            );
+            let after_agent = app.clone().oneshot(agent_req()).await.unwrap();
+            assert_eq!(after_agent.status(), StatusCode::OK);
+            let after_body = http_body_util::BodyExt::collect(after_agent.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let after_ans: AgentAnswer = serde_json::from_slice(&after_body).unwrap();
+            assert!(matches!(
+                after_ans,
+                AgentAnswer::Agent { allowed: false, .. }
+            ));
+        }
+
+        #[tokio::test]
+        async fn agent_answer_propagates_authz_internal_errors_as_500() {
+            use ruum_core::authz::{
+                Authz, ConsistencyToken, ObjectRef, Relationship, RelationshipUpdate, SubjectRef,
+            };
+            use ruum_core::identity::app_sign_in::AppBinding;
+            use ruum_core::identity::app_sign_in::wire::AgentRequest;
+
+            struct FailingEditAuthz {
+                inner: Arc<dyn Authz>,
+            }
+
+            #[async_trait::async_trait]
+            impl Authz for FailingEditAuthz {
+                async fn check(
+                    &self,
+                    subject: &SubjectRef,
+                    permission: &str,
+                    object: &ObjectRef,
+                    at_least: Option<&ConsistencyToken>,
+                ) -> ruum_core::Result<bool> {
+                    if permission == "edit" {
+                        return Err(ruum_core::Error::Internal("authz unavailable".into()));
+                    }
+                    self.inner
+                        .check(subject, permission, object, at_least)
+                        .await
+                }
+
+                async fn check_bulk(
+                    &self,
+                    subject: &SubjectRef,
+                    permission: &str,
+                    objects: &[ObjectRef],
+                ) -> ruum_core::Result<Vec<bool>> {
+                    self.inner.check_bulk(subject, permission, objects).await
+                }
+
+                async fn write(
+                    &self,
+                    updates: Vec<RelationshipUpdate>,
+                ) -> ruum_core::Result<ConsistencyToken> {
+                    self.inner.write(updates).await
+                }
+
+                async fn read(&self, object: &ObjectRef) -> ruum_core::Result<Vec<Relationship>> {
+                    self.inner.read(object).await
+                }
+
+                async fn find(
+                    &self,
+                    object_type: &str,
+                    object_id: Option<&str>,
+                    relation: &str,
+                    subject: &SubjectRef,
+                    limit: u32,
+                ) -> ruum_core::Result<Vec<Relationship>> {
+                    self.inner
+                        .find(object_type, object_id, relation, subject, limit)
+                        .await
+                }
+            }
+
+            let mut state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            let token = register_preview_agent(&state, &q).await;
+            state.services.authz = Arc::new(FailingEditAuthz {
+                inner: state.services.authz.clone(),
+            });
+            let app = routes(state);
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("{PREFIX}/agent"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&AgentRequest {
+                        binding: AppBinding::preview(q.tenant_id, q.app_id, q.deployment_id),
+                        token,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
 

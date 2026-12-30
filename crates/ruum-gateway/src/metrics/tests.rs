@@ -680,3 +680,33 @@ fn report_batches_keep_the_order_and_both_limits() {
     assert_eq!(next, samples.len());
     assert!(report_batches(&[]).is_empty());
 }
+
+/// A slot has the time of its requests, also after the wall clock went back, and ends after
+/// [`SLOT`] on the clock that only goes forward.
+#[test]
+fn a_slot_follows_the_clock_when_it_goes_back() {
+    let m = DeploymentMetrics::new();
+    let key = DeploymentMetrics::key(&site(AppEnv::Live)).unwrap();
+    let (t, mono) = (ruum_core::now(), std::time::Instant::now());
+    let add = |at, mono, failed| m.add_at_clock(key, Source::Anonymous, failed, false, at, mono);
+    let ahead = t + time::Duration::minutes(10);
+    add(ahead, mono, false);
+    // Two requests that read the clock at the same time stay in one slot.
+    add(ahead - time::Duration::milliseconds(20), mono, false);
+    assert_eq!(m.pending().len(), 1);
+    add(t, mono, true);
+    let of = |at| {
+        let all = m.pending();
+        let p = all.iter().find(|p| p.sample.slot_at == at).expect("slot");
+        (p.sample.requests, p.sample.upstream_5xx)
+    };
+    assert_eq!((of(ahead), of(t)), ((2, 0), (1, 1)));
+
+    m.acknowledge(&m.pending());
+    let slot = std::time::Duration::try_from(SLOT).unwrap();
+    add(t, mono + slot - std::time::Duration::from_secs(1), true);
+    assert_eq!(of(t), (2, 2));
+    m.acknowledge(&m.pending());
+    add(t, mono + slot, true);
+    assert_eq!(of(t), (1, 1));
+}

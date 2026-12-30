@@ -14,6 +14,7 @@
 use crate::cache::LruTtlMap;
 use crate::core_api::{CACHE_MAX, CHECK_TTL, REFUSAL_TTL};
 use crate::invalidations::Changes;
+use crate::shares::{Shares, Started, tenant_share};
 use async_trait::async_trait;
 use ruum_core::TenantId;
 use std::collections::HashMap;
@@ -199,37 +200,49 @@ struct RateWindow {
     count: u32,
 }
 
-/// Fixed 1-minute per-key rate limiter for partner API keys.
-#[derive(Default)]
+impl Started for RateWindow {
+    fn started(&self) -> Instant {
+        self.start
+    }
+}
+
+/// Fixed 1-minute per-key rate limiter for partner API keys. The windows have a cap in all, and
+/// a tenant has its share of them ([`crate::shares`]).
 pub struct PartnerRateLimiter {
-    windows: Mutex<HashMap<Uuid, RateWindow>>,
+    windows: Mutex<Shares<Uuid, RateWindow>>,
+}
+
+impl Default for PartnerRateLimiter {
+    fn default() -> Self {
+        Self::with_max(RATE_PRUNE_AT)
+    }
 }
 
 impl PartnerRateLimiter {
-    /// Counts one request for `key_id` against `limit` requests per minute.
+    fn with_max(max: usize) -> Self {
+        Self {
+            windows: Mutex::new(Shares::new(max, tenant_share(max), RATE_WINDOW)),
+        }
+    }
+
+    /// Counts one request for `key_id` of `tenant` against `limit` requests per minute.
     /// Returns `None` when allowed, or `Some(retry_after_seconds)` when over the limit.
-    pub fn hit(&self, key_id: Uuid, limit: u32) -> Option<u64> {
-        self.hit_at(key_id, limit, Instant::now())
+    pub fn hit(&self, tenant: TenantId, key_id: Uuid, limit: u32) -> Option<u64> {
+        self.hit_at(tenant, key_id, limit, Instant::now())
     }
 
     /// Same as [`Self::hit`] at a given clock instant (for deterministic unit tests).
-    pub fn hit_at(&self, key_id: Uuid, limit: u32, now: Instant) -> Option<u64> {
+    pub fn hit_at(&self, tenant: TenantId, key_id: Uuid, limit: u32, now: Instant) -> Option<u64> {
         if limit == 0 {
             return Some(RATE_WINDOW.as_secs());
         }
         let mut w = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        if w.len() >= RATE_PRUNE_AT && !w.contains_key(&key_id) {
-            w.retain(|_, x| now.duration_since(x.start) < RATE_WINDOW);
-            // Never drop a live counter: that would reset keys that are over their limit (Kimi
-            // review of B-3a, finding 3). When every slot holds a live window, a key without one
-            // waits until a window ends (fail closed).
-            if w.len() >= RATE_PRUNE_AT {
-                let oldest = w.values().map(|x| x.start).min().unwrap_or(now);
-                let left = RATE_WINDOW.saturating_sub(now.duration_since(oldest));
-                return Some(left.as_secs().max(1));
-            }
+        // Never drop a live counter: that would reset keys that are over their limit (Kimi review
+        // of B-3a, finding 3). A key without one waits until a window ends (fail closed).
+        if let Err(left) = w.room(tenant, key_id, now) {
+            return Some(left.as_secs().max(1));
         }
-        let x = w.entry(key_id).or_insert(RateWindow {
+        let x = w.entry(tenant, key_id, || RateWindow {
             start: now,
             count: 0,
         });
@@ -255,39 +268,66 @@ mod tests {
     #[test]
     fn rate_limiter_enforces_per_key_and_resets_after_a_minute() {
         let limiter = PartnerRateLimiter::default();
+        let t = TenantId::new();
         let k1 = Uuid::now_v7();
         let k2 = Uuid::now_v7();
         let t0 = Instant::now();
 
-        assert_eq!(limiter.hit_at(k1, 2, t0), None);
-        assert_eq!(limiter.hit_at(k1, 2, t0), None);
-        let retry = limiter.hit_at(k1, 2, t0);
+        assert_eq!(limiter.hit_at(t, k1, 2, t0), None);
+        assert_eq!(limiter.hit_at(t, k1, 2, t0), None);
+        let retry = limiter.hit_at(t, k1, 2, t0);
         assert!(retry.is_some_and(|s| (1..=60).contains(&s)));
 
         // Another key has its own window.
-        assert_eq!(limiter.hit_at(k2, 1, t0), None);
-        assert!(limiter.hit_at(k2, 1, t0).is_some());
+        assert_eq!(limiter.hit_at(t, k2, 1, t0), None);
+        assert!(limiter.hit_at(t, k2, 1, t0).is_some());
 
         // After 60 s the window resets.
-        assert_eq!(limiter.hit_at(k1, 2, t0 + RATE_WINDOW), None);
+        assert_eq!(limiter.hit_at(t, k1, 2, t0 + RATE_WINDOW), None);
     }
 
     #[test]
     fn a_full_rate_limiter_keeps_live_counters_and_refuses_new_keys() {
-        let limiter = PartnerRateLimiter::default();
+        let limiter = PartnerRateLimiter::with_max(16);
         let t0 = Instant::now();
-        let over = Uuid::now_v7();
-        assert_eq!(limiter.hit_at(over, 1, t0), None);
-        assert!(limiter.hit_at(over, 1, t0).is_some());
-        for _ in 1..RATE_PRUNE_AT {
-            assert_eq!(limiter.hit_at(Uuid::now_v7(), 10, t0), None);
+        let (first, over) = (TenantId::new(), Uuid::now_v7());
+        assert_eq!(limiter.hit_at(first, over, 1, t0), None);
+        assert!(limiter.hit_at(first, over, 1, t0).is_some());
+        assert_eq!(limiter.hit_at(first, Uuid::now_v7(), 10, t0), None);
+        for _ in 0..7 {
+            let tenant = TenantId::new();
+            for _ in 0..2 {
+                assert_eq!(limiter.hit_at(tenant, Uuid::now_v7(), 10, t0), None);
+            }
         }
         // Full: a new key is refused, and the key over its limit stays refused.
-        assert!(limiter.hit_at(Uuid::now_v7(), 10, t0).is_some());
-        assert!(limiter.hit_at(over, 1, t0).is_some());
+        let new = TenantId::new();
+        assert!(limiter.hit_at(new, Uuid::now_v7(), 10, t0).is_some());
+        assert!(limiter.hit_at(first, over, 1, t0).is_some());
         // When the windows end, slots free up again.
-        assert_eq!(limiter.hit_at(Uuid::now_v7(), 10, t0 + RATE_WINDOW), None);
-        assert_eq!(limiter.hit_at(over, 1, t0 + RATE_WINDOW), None);
+        let later = t0 + RATE_WINDOW;
+        assert_eq!(limiter.hit_at(new, Uuid::now_v7(), 10, later), None);
+        assert_eq!(limiter.hit_at(first, over, 1, later), None);
+    }
+
+    #[test]
+    fn a_tenant_has_a_share_of_the_windows() {
+        let limiter = PartnerRateLimiter::default();
+        let t0 = Instant::now();
+        let (a, b) = (TenantId::new(), TenantId::new());
+        let mine = Uuid::now_v7();
+        assert_eq!(limiter.hit_at(a, mine, 10, t0), None);
+        for _ in 1..RATE_PRUNE_AT / 8 {
+            assert_eq!(limiter.hit_at(a, Uuid::now_v7(), 10, t0), None);
+        }
+        assert_eq!(limiter.hit_at(a, Uuid::now_v7(), 10, t0), Some(60));
+        // Its keys with a window go on, and so do the other tenants.
+        assert_eq!(limiter.hit_at(a, mine, 10, t0), None);
+        assert_eq!(limiter.hit_at(b, Uuid::now_v7(), 10, t0), None);
+        assert_eq!(
+            limiter.hit_at(a, Uuid::now_v7(), 10, t0 + RATE_WINDOW),
+            None
+        );
     }
 
     #[tokio::test]

@@ -102,6 +102,27 @@ async fn journal(
 impl ApiKeyStore for PgApiKeyStore {
     async fn insert(&self, ctx: &Context, key: NewApiKey) -> Result<Written<ApiKeyRow>> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // Serialize key creation per app so concurrent creates cannot pass the active-key cap.
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtext('app_api_key_app'), hashtext($1::text))",
+        )
+        .bind(key.app_id)
+        .execute(&mut *tx)
+        .await?;
+        let active: i64 = sqlx::query_scalar(
+            "select count(*) from app_api_keys \
+             where tenant_id = $1 and app_node_id = $2 \
+               and revoked_at is null and expires_at > $3",
+        )
+        .bind(ctx.tenant)
+        .bind(key.app_id)
+        .bind(key.created_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active >= MAX_ACTIVE_API_KEYS_PER_APP as i64 {
+            tx.rollback().await?;
+            return Err(active_key_limit_error());
+        }
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into app_api_keys (tenant_id, id, app_node_id, name, prefix, key_hash, api, \
              scopes, rate_limit_per_minute, expires_at, created_by, created_at) \

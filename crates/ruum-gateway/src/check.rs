@@ -3,9 +3,11 @@
 //!
 //! - A bearer JWT in `Authorization` goes to the core first. An agent token of the audience
 //!   `ruumapps` opens a preview when its user has `open_preview` and its scope allows `edit` on
-//!   the app; a live host refuses it (`403`). Any other platform credential (an API token, a
-//!   share-link token, another audience) is refused (`401`) and never reaches the app. A token
-//!   that is not the platform's is the app's own scheme and passes unchanged.
+//!   the app; a live host refuses it (`403`). Any other token that Ruum signed (of the platform,
+//!   the runtime or this gateway; any audience, also after its end) is refused (`401`) and never
+//!   reaches the app. A token that is not Ruum's is the app's own and passes unchanged.
+//! - The same under every other scheme and behind `Basic` ([`eddsa_jwts`]): there no token of Ruum
+//!   opens anything, so each is refused (`401`).
 //! - Any other `Authorization` that holds a platform secret (`secret::PLATFORM_SECRET_PREFIXES`:
 //!   agent keys, app passwords, refresh tokens, invitations and so on; card GW-2) gets `401`
 //!   before the session and the public checks, and never reaches the app: as a bearer value,
@@ -131,26 +133,81 @@ fn on_apps_domain_host(site_name: &str, host: &crate::host::AppHost, apps_domain
     site_name == host.name(&apps_domain.trim_matches('.').to_ascii_lowercase())
 }
 
-/// The token of `Authorization: Bearer <token>` when it has the form of a JWT (three base64url
-/// parts), or a partner key; `None` for any other value (the app's own scheme).
+/// The most EdDSA tokens of others in one `Authorization` that is not `Bearer <token>`: each new
+/// one is a question to the core. No scheme we know sends more than one; tokens with another
+/// algorithm and all other values do not count.
+const MAX_EDDSA_JWTS: usize = 4;
+
+/// The form of a JWT: three base64url parts.
+fn is_jwt(token: &str) -> bool {
+    token.split('.').count() == 3
+        && token.split('.').all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// The token of `Authorization: Bearer <token>` when it has the form of a JWT, or a partner key;
+/// `None` for any other value (the app's own scheme). Any white space may follow the scheme.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let v = headers
         .get(http::header::AUTHORIZATION)?
         .to_str()
         .ok()?
         .trim();
-    let (scheme, token) = v.split_once(' ')?;
+    let (scheme, token) = v.split_once(|c: char| c.is_ascii_whitespace())?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
     let token = token.trim();
-    let jwt = token.split('.').count() == 3
-        && token.split('.').all(|p| {
-            !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
-    (jwt || token.starts_with(PARTNER_KEY_PREFIX)).then_some(token)
+    (is_jwt(token) || token.starts_with(PARTNER_KEY_PREFIX)).then_some(token)
+}
+
+/// The JWTs with the algorithm `EdDSA` that `Authorization` holds: in the raw value, or in what
+/// base64 hides (as [`refused_secret`] reads it). Every token of Ruum has this algorithm, so
+/// nothing else needs a question. Ends at one more than [`MAX_EDDSA_JWTS`], which is refused.
+fn eddsa_jwts(headers: &HeaderMap) -> Vec<String> {
+    let Some(value) = headers.get(http::header::AUTHORIZATION) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for text in [value.as_bytes(), &hidden_credentials(value.as_bytes())] {
+        let runs = text.split(|b| !(b.is_ascii_alphanumeric() || b"-_.".contains(b)));
+        for run in runs.filter_map(|r| std::str::from_utf8(r).ok()) {
+            let parts: Vec<&str> = run.split('.').collect();
+            for three in parts.windows(3).filter(|w| has_eddsa_header(w[0])) {
+                let token = three.join(".");
+                if is_jwt(&token) && !found.contains(&token) {
+                    found.push(token);
+                }
+                if found.len() > MAX_EDDSA_JWTS {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether `part` is the header of a JWT with the algorithm `EdDSA`.
+fn has_eddsa_header(part: &str) -> bool {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|h| h["alg"] == "EdDSA")
+}
+
+/// What base64 hides in the credentials of `Authorization` (`Basic`; read under every scheme, as
+/// an app may name its own).
+fn hidden_credentials(value: &[u8]) -> Vec<u8> {
+    let credentials = value
+        .trim_ascii()
+        .splitn(2, |b| b.is_ascii_whitespace())
+        .last();
+    lenient_base64(credentials.unwrap_or_default())
 }
 
 /// The bytes that a lenient base64 reader (Node's `Buffer.from`) gets from `value`: both alphabets,
@@ -191,13 +248,7 @@ fn refused_secret(headers: &HeaderMap) -> Option<&'static str> {
     if bearer(headers).is_some_and(|t| t.starts_with(PARTNER_KEY_PREFIX)) {
         return None;
     }
-    platform_secret_in(value).or_else(|| {
-        let credentials = value
-            .trim_ascii()
-            .splitn(2, |b| b.is_ascii_whitespace())
-            .last()?;
-        platform_secret_in(&lenient_base64(credentials))
-    })
+    platform_secret_in(value).or_else(|| platform_secret_in(&hidden_credentials(value)))
 }
 
 /// Whether the request has at most one `Authorization` header.
@@ -318,9 +369,11 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
         return Outcome::Forbidden;
     }
     if count_rate
-        && let Some(retry_after) = gw
-            .partner_rates
-            .hit(info.key_id, info.rate_limit_per_minute)
+        && let Some(retry_after) = gw.partner_rates.hit(
+            site.resolved.tenant_id,
+            info.key_id,
+            info.rate_limit_per_minute,
+        )
     {
         return Outcome::RateLimited { retry_after };
     }
@@ -397,6 +450,28 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: b
     }
 }
 
+/// Whose token `token` is, from the cache or the core; a new one counts for its source.
+async fn ask_agent(gw: &Gateway, site: &Site, token: &str) -> Result<AgentAnswer, Box<Outcome>> {
+    let answer = match gw.core.cached_agent(&site.binding, token) {
+        Some(answer) => Ok(answer),
+        None => {
+            let value = Value::bearer(&site.binding, token);
+            let lookup = match gw.lookup_limits.enter(value).await {
+                Ok(lookup) => lookup,
+                Err(retry_after) => return Err(Box::new(Outcome::TooManyUnknown { retry_after })),
+            };
+            let answer = gw.core.agent(&site.binding, token).await;
+            let valid = |a: &AgentAnswer| matches!(a, AgentAnswer::Agent { .. });
+            lookup.answered(answer.as_ref().ok().map(valid));
+            answer
+        }
+    };
+    answer.map_err(|e| {
+        tracing::warn!(target: "ruum::gateway", error = %e, "the agent check failed");
+        Box::new(Outcome::Unavailable)
+    })
+}
+
 async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate: bool) -> Outcome {
     if !one_authorization(headers) {
         return Outcome::BadRequest;
@@ -422,32 +497,19 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
             }
             Some(
                 ruum_core::apps::workload_tokens::WORKLOAD_TYP
-                | ruum_core::apps::workload_tokens::DELEGATED_TYP,
+                | ruum_core::apps::workload_tokens::DELEGATED_TYP
+                | ruum_core::apps::workload_tokens::CALL_TICKET_TYP,
             ) => {
-                // Workload and delegated tokens are strictly for ruum.internal, never the gateway.
+                // These are strictly for ruum.internal, never the gateway.
                 return Outcome::Unauthorized;
             }
             _ => {}
         }
-        let agent_answer = match gw.core.cached_agent(&site.binding, token) {
-            Some(answer) => Ok(answer),
-            None => {
-                let value = Value::bearer(&site.binding, token);
-                let lookup = match gw.lookup_limits.enter(value).await {
-                    Ok(lookup) => lookup,
-                    Err(retry_after) => return Outcome::TooManyUnknown { retry_after },
-                };
-                let answer = gw.core.agent(&site.binding, token).await;
-                let valid = |a: &AgentAnswer| matches!(a, AgentAnswer::Agent { .. });
-                lookup.answered(answer.as_ref().ok().map(valid));
-                answer
-            }
-        };
-        match agent_answer {
-            Err(e) => {
-                tracing::warn!(target: "ruum::gateway", error = %e, "the agent check failed");
-                return Outcome::Unavailable;
-            }
+        if gw.tokens.signed_by_gateway(token) {
+            return Outcome::Unauthorized;
+        }
+        match ask_agent(gw, site, token).await {
+            Err(outcome) => return *outcome,
             Ok(AgentAnswer::Agent {
                 allowed,
                 sub,
@@ -463,6 +525,23 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
             }
             Ok(AgentAnswer::Platform) => return Outcome::Unauthorized,
             Ok(AgentAnswer::Foreign) => {}
+        }
+    } else {
+        let tokens = eddsa_jwts(headers);
+        if tokens.len() > MAX_EDDSA_JWTS {
+            return Outcome::Unauthorized;
+        }
+        for token in &tokens {
+            if gw.tokens.signed_by_gateway(token) {
+                return Outcome::Unauthorized;
+            }
+            match ask_agent(gw, site, token).await {
+                Err(outcome) => return *outcome,
+                Ok(AgentAnswer::Agent { .. } | AgentAnswer::Platform) => {
+                    return Outcome::Unauthorized;
+                }
+                Ok(AgentAnswer::Foreign) => {}
+            }
         }
     }
     let public_open = site.info.environment == AppEnv::Live
@@ -698,5 +777,260 @@ mod tests {
             HeaderValue::from_static("Bearer aaa.bbb.ccc"),
         );
         assert!(!one_authorization(&two));
+    }
+
+    #[tokio::test]
+    async fn tokens_of_ruum_never_pass_and_the_apps_own_pass_unchanged() {
+        use crate::core_api::{CoreApi, CoreResult};
+        use crate::host::{AppHost, MemoryHostLookup, Resolved};
+        use crate::static_files::NoSiteFiles;
+        use crate::token::{TokenSubject, UserTokenSigner, live_aud};
+        use async_trait::async_trait;
+        use base64::Engine as _;
+        use ruum_core::apps::runtime_tokens::{BindingTokenClaims, CallTicketClaims, Workload};
+        use ruum_core::apps::workload_tokens::WorkloadTokenIssuer;
+        use ruum_core::identity::app_sign_in::AppBinding;
+        use ruum_core::identity::app_sign_in::wire::{
+            AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, RedeemRequest,
+            RedeemResponse, SessionRequest,
+        };
+        use ruum_core::identity::{JwtTokenIssuer, TokenIssuer, issue_user_token};
+        use ruum_core::runtime::{Environment, WorkloadIdentity};
+        use ruum_core::{NodeId, TenantId, UserId};
+        use std::sync::Arc;
+
+        struct PlatformCore {
+            platform: JwtTokenIssuer,
+            workload: WorkloadTokenIssuer,
+        }
+
+        #[async_trait]
+        impl CoreApi for PlatformCore {
+            async fn deployment(&self, _: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+                Ok(None)
+            }
+            async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+                Ok(None)
+            }
+            async fn session(&self, _: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+                Ok(None)
+            }
+            async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn agent(&self, r: &AgentRequest) -> CoreResult<AgentAnswer> {
+                if self.platform.signed_by_platform(&r.token)
+                    || self.workload.signed_by_workload_key(&r.token)
+                {
+                    Ok(AgentAnswer::Platform)
+                } else {
+                    Ok(AgentAnswer::Foreign)
+                }
+            }
+            async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+                Ok(None)
+            }
+        }
+
+        let platform = JwtTokenIssuer::generate("https://ruum.test", "https://ruum.test");
+        let workload_issuer = WorkloadTokenIssuer::generate("https://ruum.test");
+        let platform_jwt = issue_user_token(&platform, UserId::new(), 60).unwrap();
+        let tenant_id = TenantId::new();
+        let app_id = NodeId::new();
+        let deployment_id = Uuid::now_v7();
+        let wid = WorkloadIdentity {
+            tenant: tenant_id,
+            app: app_id,
+            deployment: deployment_id,
+            environment: Environment::Live,
+        };
+        let workload_jwt = workload_issuer.issue(&wid).unwrap().expose().to_string();
+        let w = Workload {
+            tenant: tenant_id,
+            app: app_id,
+            principal: app_id.0,
+            deployment: deployment_id,
+            environment: AppEnv::Live,
+        };
+        let delegated_jwt = workload_issuer
+            .sign_delegated(&w, vec!["doc".into()], Uuid::now_v7(), None)
+            .unwrap()
+            .expose()
+            .to_string();
+        let binding_jwt = workload_issuer
+            .sign_binding_token(&BindingTokenClaims::new(
+                "https://ruum.test",
+                &w,
+                NodeId::new(),
+                Uuid::now_v7(),
+                "orders".into(),
+                vec!["orders.read".into()],
+                None,
+                None,
+                Vec::new(),
+            ))
+            .unwrap()
+            .expose()
+            .to_string();
+        let ticket_jwt = workload_issuer
+            .sign_call_ticket(&CallTicketClaims::new(
+                "https://ruum.test",
+                &w,
+                NodeId::new(),
+                Uuid::now_v7(),
+                "orders".into(),
+                vec!["orders.read".into()],
+                None,
+                Vec::new(),
+            ))
+            .unwrap()
+            .expose()
+            .to_string();
+
+        let tokens = UserTokenSigner::generate("https://ruum.test");
+        let who = TokenSubject {
+            sub: "pairwise:abc".into(),
+            actor: "user",
+            name: None,
+            on_behalf_of: None,
+            chain: None,
+            roles: Vec::new(),
+            api: None,
+            scopes: None,
+        };
+        let user_jwt = tokens
+            .sign(&tokens.claims(live_aud(app_id), "live", "acme", &who))
+            .unwrap();
+
+        let foreign_issuer =
+            JwtTokenIssuer::generate("https://other.example", "https://other.example");
+        let foreign_jwt = issue_user_token(&foreign_issuer, UserId::new(), 60).unwrap();
+
+        let core = Arc::new(PlatformCore {
+            platform,
+            workload: workload_issuer,
+        });
+        let gw = Gateway::new(
+            crate::Config {
+                apps_domain: "ruumapps.localhost".into(),
+                platform_url: "https://ruum.test".into(),
+                ui_origin: "https://ruum.test".into(),
+            },
+            Arc::new(MemoryHostLookup::default()),
+            core,
+            tokens,
+            Arc::new(NoSiteFiles),
+        );
+        let site = Site {
+            host: AppHost {
+                tenant_slug: "acme".into(),
+                app_slug: "garden".into(),
+                short_id: None,
+            },
+            name: "garden.acme.ruumapps.localhost".into(),
+            resolved: Resolved {
+                tenant_id,
+                app_id,
+                deployment_id,
+            },
+            info: DeploymentInfo {
+                environment: AppEnv::Live,
+                access: "public".into(),
+                public_approved: true,
+                public_role: None,
+                serving: true,
+                sandbox: true,
+                telemetry_mode: "privacy".into(),
+                report_widget_enabled: false,
+                report_widget_position: "bottom_right".into(),
+            },
+            binding: AppBinding {
+                tenant_id,
+                app_id,
+                environment: AppEnv::Live,
+                deployment_id: None,
+            },
+            ui_origin: "https://ruum.test".into(),
+            custom_domain: false,
+        };
+
+        let ruum_tokens = [
+            ("platform", platform_jwt.as_str()),
+            ("workload", workload_jwt.as_str()),
+            ("delegated", delegated_jwt.as_str()),
+            ("binding", binding_jwt.as_str()),
+            ("ticket", ticket_jwt.as_str()),
+            ("gateway_user", user_jwt.as_str()),
+        ];
+        for (kind, tok) in ruum_tokens {
+            let basic = base64::engine::general_purpose::STANDARD.encode(format!("u:{tok}"));
+            let forms = [
+                format!("Bearer {tok}"),
+                format!("Bearer\t{tok}"),
+                format!("Bearer\t {tok}"),
+                format!("Token {tok}"),
+                format!("Token\t{tok}"),
+                format!("Custom key=\"{tok}\""),
+                format!("Custom v1.{tok}"),
+                format!("Bearer {tok} {tok}"),
+                format!("Bearer {tok}, x"),
+                format!("Basic {basic}"),
+                tok.to_string(),
+            ];
+            for form in forms {
+                let out = check(&gw, &site, &auth(&form)).await;
+                assert_eq!(out, Outcome::Unauthorized, "{kind}: {form}");
+            }
+            // A byte outside ASCII changes nothing.
+            let raw = [b"Bearer \xff ".as_slice(), tok.as_bytes()].concat();
+            let mut h = HeaderMap::new();
+            let raw = HeaderValue::from_bytes(&raw).unwrap();
+            h.insert(http::header::AUTHORIZATION, raw);
+            assert_eq!(check(&gw, &site, &h).await, Outcome::Unauthorized, "{kind}");
+        }
+
+        // What is not Ruum's is the app's and passes unchanged, also with the look of a token.
+        let b64 = |v: &str| base64::engine::general_purpose::STANDARD.encode(v);
+        let part = |v: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        let own_jwt = |alg: &str, n: usize| {
+            let header = part(&format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#));
+            format!("{header}.{}.c2ln", part(&format!(r#"{{"n":{n}}}"#)))
+        };
+        let many = |alg: &str, n: usize| {
+            let all: Vec<_> = (0..n).map(|n| own_jwt(alg, n)).collect();
+            format!("Multi {}", all.join(", "))
+        };
+        let own = [
+            format!("Bearer {foreign_jwt}"),
+            format!("Bearer\t{foreign_jwt}"),
+            format!("Bearer {}", own_jwt("RS256", 1)),
+            "Bearer an-opaque-token".to_string(),
+            format!("Token {foreign_jwt}"),
+            foreign_jwt.clone(),
+            format!("Basic {}", b64(&format!("u:{foreign_jwt}"))),
+            format!("Basic {}", b64("ann:correct horse. battery. staple")),
+            format!("Basic {}", b64("ann@mail.example.com:www.example.com")),
+            r#"Digest username="ann", realm="www.example.com", nonce="a.b.c""#.to_string(),
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261230/eu/s3/aws4_request, \
+             SignedHeaders=host;x-amz-date, Signature=fe5f80"
+                .to_string(),
+            many("HS256", 20),
+            many("EdDSA", MAX_EDDSA_JWTS),
+        ];
+        for own in own {
+            let out = check(&gw, &site, &auth(&own)).await;
+            assert_eq!(
+                out,
+                Outcome::Pass {
+                    visitor: Visitor::Anonymous { roles: Vec::new() },
+                    strip_authorization: false,
+                },
+                "{own}"
+            );
+        }
+        let over = auth(&many("EdDSA", MAX_EDDSA_JWTS + 1));
+        assert_eq!(check(&gw, &site, &over).await, Outcome::Unauthorized);
+        let far_over = auth(&many("EdDSA", 1000));
+        assert_eq!(eddsa_jwts(&far_over).len(), MAX_EDDSA_JWTS + 1);
     }
 }

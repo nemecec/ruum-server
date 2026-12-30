@@ -32,7 +32,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -306,10 +306,20 @@ fn client_gone(e: &io::Error) -> bool {
 /// How often a [`Warning`] is written at most.
 const WARNING_EVERY: u64 = 10;
 
+/// The seconds since the first call, from 1 on. A change of the wall clock does not move them.
+pub(crate) fn monotonic_secs() -> u64 {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1)
+}
+
 /// A warning that a client can cause as often as it wants: written at most once each
 /// [`WARNING_EVERY`] seconds, with the number of those left out before it.
 pub(crate) struct Warning {
-    /// The second since the Unix epoch of the last one (0: none yet).
+    /// The second ([`monotonic_secs`]) of the last one (0: none yet).
     last: AtomicU64,
     left_out: AtomicU64,
 }
@@ -324,10 +334,7 @@ impl Warning {
 
     /// `Some`: write it now, with the number left out since the last one.
     pub(crate) fn due(&self) -> Option<u64> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.due_at(now)
+        self.due_at(monotonic_secs())
     }
 
     fn due_at(&self, now: u64) -> Option<u64> {
@@ -428,6 +435,11 @@ impl Cut {
         self.writer.register(cx.waker());
         self.cut.load(Ordering::SeqCst)
     }
+
+    #[cfg(test)]
+    pub(crate) fn was_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
 }
 
 /// The [`Cut`] of the answer that a connection writes now. Each has its own, so one that comes late
@@ -525,6 +537,10 @@ mod tests {
         }
         assert_eq!(w.due_at(1_000 + WARNING_EVERY), Some(3));
         assert_eq!(w.due_at(1_000 + WARNING_EVERY), None);
+        // It counts the time of this process, not the wall clock (decades since the epoch).
+        let w = Warning::new();
+        assert_eq!(w.due(), Some(0));
+        assert!((1..100_000_000).contains(&w.last.load(Ordering::Relaxed)));
     }
 
     /// Both buffers of a connection to an app are set, so the kernel does not grow them. It asks

@@ -42,8 +42,12 @@ fn wide() -> Share {
 }
 
 async fn world(share: Share, most: usize) -> World {
+    world_of(config(share), most).await
+}
+
+async fn world_of(own_bodies: OwnBodyConfig, most: usize) -> World {
     World::with(Opts {
-        own_bodies: config(share),
+        own_bodies,
         connections: ConnectionConfig {
             most,
             ..ConnectionConfig::default()
@@ -303,4 +307,24 @@ async fn telemetry_bodies_are_counted_per_tenant_and_in_all() {
     drop(c);
     until_open(&w, 2).await;
     assert_eq!(batch(&w, &hosts[2], "203.0.113.4").await, 202);
+}
+
+/// An office has one address: its people send their batches from several apps, and all pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hundred_people_behind_one_address_send_their_batches() {
+    let w = std::sync::Arc::new(world_of(OwnBodyConfig::default(), 1000).await);
+    let hosts = [public_app(&w, "acme").await, public_app(&w, "globex").await];
+    let mut people = tokio::task::JoinSet::new();
+    for n in 0..100 {
+        let (w, host) = (w.clone(), hosts[n % 2].clone());
+        people.spawn(async move {
+            // 50 batches a second; 100 open pages send about 20.
+            tokio::time::sleep(Duration::from_millis(20 * n as u64)).await;
+            batch(&w, &host, ONE).await
+        });
+    }
+    while let Some(status) = people.join_next().await {
+        assert_eq!(status.unwrap(), 202);
+    }
+    assert_eq!(w.gw.own_bodies.open(), 0);
 }

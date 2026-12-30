@@ -21,6 +21,7 @@
 //! tenant (so two tenants' buckets of one address cannot be linked) and to the prefix length. A
 //! bucket lives one window (an hour) and the sweep deletes it.
 
+use crate::connections::monotonic_secs;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use ruum_core::TenantId;
@@ -94,7 +95,7 @@ pub fn client(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Sour
     })
 }
 
-/// The seconds since the Unix epoch of the last warning of [`Source::ProxyItself`].
+/// The second ([`monotonic_secs`]) of the last warning of [`Source::ProxyItself`].
 static LAST_PROXY_WARNING: AtomicU64 = AtomicU64::new(0);
 
 /// How often [`client_or_warn`] warns of [`Source::ProxyItself`] at most.
@@ -119,14 +120,8 @@ pub const PROXY_WARNING: &str = "a report request came from a local proxy withou
 /// proxy sent no usable `X-Forwarded-For`.
 pub fn client_or_warn(peer: Option<IpAddr>, headers: &HeaderMap) -> Option<(IpAddr, Source)> {
     let (addr, source) = client(peer, headers)?;
-    if source == Source::ProxyItself {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if warning_due(&LAST_PROXY_WARNING, now) {
-            tracing::warn!(target: "ruum::gateway", "{PROXY_WARNING}");
-        }
+    if source == Source::ProxyItself && warning_due(&LAST_PROXY_WARNING, monotonic_secs()) {
+        tracing::warn!(target: "ruum::gateway", "{PROXY_WARNING}");
     }
     Some((addr, source))
 }
@@ -313,6 +308,10 @@ mod tests {
         assert!(!warning_due(&last, 1_000 + PROXY_WARNING_EVERY - 1));
         assert!(warning_due(&last, 1_000 + PROXY_WARNING_EVERY));
         assert!(!warning_due(&last, 1_000 + PROXY_WARNING_EVERY + 1));
+        // It counts the time of this process, not the wall clock (decades since the epoch).
+        let local = Some(IpAddr::from([127, 0, 0, 1]));
+        assert!(client_or_warn(local, &HeaderMap::new()).is_some());
+        assert!((1..100_000_000).contains(&LAST_PROXY_WARNING.load(Ordering::Relaxed)));
         // The message names no address.
         assert!(!PROXY_WARNING.chars().any(|c| c.is_ascii_digit()));
     }

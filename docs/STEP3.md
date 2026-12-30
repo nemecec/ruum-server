@@ -227,7 +227,12 @@ builds, so a new kind joins the list with its first test. The gateway answers `4
 `Authorization` that holds one (as the bearer value, under any scheme, in the user or password of
 `Basic`), before the session and the public checks, and logs `gateway.platform_secret_refused` with
 the kind and the app, never the value. Only a partner key as the bearer value goes on, to its own
-check. What this does not cover: backlog T-495.
+check. What this does not cover: backlog T-495. The same holds for every token that Ruum signed (of
+the platform, the runtime API or the gateway): only an agent's token and the token of a
+calling app open something, as the bearer value, and no such token reaches an app. All of them use
+EdDSA, so the gateway asks the core only about tokens with that algorithm outside `Bearer`. An app's own
+tokens, passwords and schemes pass unchanged; a header of another scheme with more than four different
+EdDSA tokens gets `401`.
 
 **Open requests.** A request to an app or for a static file takes a place from the time it is sent
 until its answer's body and its own body are gone: per app (128), per tenant (256) and in all (1024;
@@ -245,11 +250,13 @@ GATEWAY-3, the code of a sign-in) take no such
 place, so they have limits of their own (`own_bodies.rs`); without them a client that never ends its
 body could take every connection, of every tenant. The body has a total time of 20 s from the
 request's head: over it `408`, and the connection closes. Until the gateway's answer is ready
-it keeps a place: telemetry 8 per client address and app, 32 per tenant, 128 in all; requests for a
+it keeps a place: telemetry 8 per client address and app, 16 per address over all apps, 32 per tenant,
+128 in all; requests for a
 report session 8 per address, 64 in all; reports 2 per address, 8 in all; sign-in codes 8 per address
 over all apps, 64 per tenant, 128 in all, with a time of 3 s and at most 4 KiB (provisional). They count over all
 apps because any serving app's host takes the post before the access check: one address must not
-stop the sign-in of other apps. Over a share: `503` with
+stop the sign-in of other apps. An IPv6 `/48` has twice the places of an address over all apps, of each
+kind (provisional). Over a share: `503` with
 `Retry-After`. These are far below the connection cap. A report has at most 128 KiB (`413`), because
 JSON made for it takes about 130 times its size once parsed. The report page sends no screenshot today;
 the card that stores them first bounds the text parts, then raises this limit.
@@ -1090,8 +1097,9 @@ Kubernetes come on top; they are not measured.
 
 **Open connections and a removed right (card LR-3; the numbers are provisional).** The gateway asks again
 about every second whether an open WebSocket, or an answer of an app's own code that is open for more than
-about 4 s, is still allowed (`crates/ruum-gateway/src/recheck.rs`). A file of a static app is checked when it
-is asked for and then sent to its end, as the design says (`2026-12-22-long-running-apps.md`, section 2).
+about 4 s, is still allowed (`crates/ruum-gateway/src/recheck.rs`). This holds for a
+file of a static app too, when it is larger than the send buffer of a connection (64 KiB); a smaller one is
+sent at once and asks nothing.
 
 - **A removed right ends such a connection within 5 s**: a role, a sign-in, a public approval, a partner key or a binding.
   An answer breaks off, so a download never looks complete (an HTTP/1.0 client cannot tell). A visitor
@@ -1642,7 +1650,8 @@ published. The limit of one large cell and the classes of children and partition
   random bits), stored as a SHA-256 hash with an 18-character display prefix; users with `manage`
   create keys for a live `external` + `http` API that lists `partners` in its audience; scopes a
   subset of the API's, 1 to 6000 requests a minute (default 60), expiry 1 to 365 days (default
-  90). The gateway checks a key only on live apps that run a server (a static site or a preview
+  90). An app has at most 50 keys that work (provisional); one with more keeps them, and
+  a new key gets `403 quota_exceeded`. The gateway checks a key only on live apps that run a server (a static site or a preview
   answers `403`), only on the app's apps-domain host (never on a custom domain until W-5 adds its
   own test), refuses a malformed key before any lookup, and answers one `401` for unknown, other
   tenant, other app, revoked and expired keys. It strips `Authorization` and sends `Ruum-User`

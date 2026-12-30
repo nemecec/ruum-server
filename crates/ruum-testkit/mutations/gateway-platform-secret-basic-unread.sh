@@ -2,6 +2,6 @@
 # S-2). Security rule: as gateway-platform-secret-forwarded; WebDAV app passwords are sent as Basic.
 DESCRIPTION="a platform secret as a Basic user or password reaches a public app"
 FILE="crates/ruum-gateway/src/check.rs"
-PERL='s/platform_secret_in\(&lenient_base64\(credentials\)\)/platform_secret_in(credentials)/'
+PERL='s/platform_secret_in\(&hidden_credentials\(value\)\)/platform_secret_in(value)/'
 TESTS="-p ruum-gateway --test t6_world"
 PLACEHOLDER=0
