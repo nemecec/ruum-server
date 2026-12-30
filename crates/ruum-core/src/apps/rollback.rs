@@ -784,12 +784,20 @@ async fn proven(
 /// Where an automatic rollback goes back to.
 pub(super) struct RollbackTarget {
     pub(super) deployment: DeploymentRow,
-    /// When it stopped being live.
-    pub(super) ended: OffsetDateTime,
+    /// The live release that it replaces.
+    live: Uuid,
     /// The releases between the live one and the target, newest first: none is proven.
     skipped: Vec<Uuid>,
     /// A release after the target changed the schema of a database.
     pub(super) crossed_migration: bool,
+}
+
+impl RollbackTarget {
+    /// Whether the target went live before the release `id`: the walk of [`proven_target`] saw
+    /// every release after the target.
+    pub(super) fn is_before(&self, id: Uuid) -> bool {
+        id == self.live || self.skipped.contains(&id)
+    }
 }
 
 /// The newest proven release before `live` ([`proven`]); `None` when there is none that stopped
@@ -846,7 +854,7 @@ pub(super) async fn proven_target(
         if row.artifacts_reclaimed_at.is_none() && proven(store, &row, ended).await? {
             return Ok(Some(RollbackTarget {
                 deployment: row,
-                ended,
+                live: live.id,
                 skipped,
                 crossed_migration,
             }));
