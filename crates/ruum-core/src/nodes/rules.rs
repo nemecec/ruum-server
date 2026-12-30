@@ -3,7 +3,9 @@
 
 use super::{ChildOrder, LinkKind, Node, NodeKind, OnConflict, TrashedNode};
 use crate::actor::{Context, PrincipalKind};
-use crate::authz::{self, Authz, ObjectRef, RelationshipUpdate, Role, SubjectRef, tuples};
+use crate::authz::{
+    self, Authz, ObjectRef, Permission, RelationshipUpdate, Role, SubjectRef, tuples,
+};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, UserId};
 use crate::nodes::NodeStore;
@@ -18,6 +20,40 @@ use uuid::Uuid;
 
 /// The most nodes that one copy makes (a folder with its subtree).
 pub const MAX_COPY_NODES: usize = 10_000;
+
+/// The most member links in a subtree whose targets are checked when moving or restoring into
+/// another folder: as many as one copy checks. `nodes::statement_times_tests` measures such a move.
+pub const MAX_MOVE_MEMBER_LINKS: usize = MAX_COPY_NODES;
+
+/// Error when a moved or restored subtree holds more than `max` member links with live or trashed
+/// targets.
+pub fn too_many_member_links(max: usize) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::ValidationFailed,
+            format!("a move or restore into another folder can carry at most {max} member links"),
+        )
+        .with_hint(
+            "make a folder in the new place and move the content there in parts; restore from the \
+             trash to the old place first",
+        ),
+    )
+}
+
+/// `403`: a move or restore gives the people of the new folder access to what the member links
+/// inside point to, and the caller may not share all of that.
+pub fn links_not_shareable() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::PermissionDenied,
+            "this holds a member link to an item that you may not share, so you cannot bring it \
+             into another folder",
+        )
+        .with_hint(
+            "ask a person who may share the linked items to do it, or remove those links first",
+        ),
+    )
+}
 
 // ------------------------------------------------------------------ errors
 
@@ -343,6 +379,49 @@ pub async fn decorate_one(
     Ok(node)
 }
 
+/// How many targets [`require_share_targets`] checks at a time: one bulk check of the engine.
+const SHARE_CHECK_BATCH: usize = 500;
+
+/// Requires `Permission::Share` on every target of a member link in a moved or restored subtree,
+/// with the rules of [`authz::require`] but bulk checks, so the work for many links stays small.
+/// It stops at the first batch with a target that the caller may not share. The answer is
+/// [`links_not_shareable`], also for a target that the caller cannot see: they see the moved
+/// node, so `not_found` would name the wrong thing.
+pub async fn require_share_targets(
+    authz: &dyn Authz,
+    nodes: &dyn NodeStore,
+    ctx: &Context,
+    targets: &[NodeId],
+) -> Result<()> {
+    let subject = authz::subject_of(ctx);
+    // The highest role that the scope leaves (`Manage` without a scope).
+    let cap = authz::effective_role(Some(Role::Manage), ctx.scope.as_ref(), true, crate::now());
+    for batch in targets.chunks(SHARE_CHECK_BATCH) {
+        let objects: Vec<ObjectRef> = batch.iter().map(|n| ObjectRef::node(*n)).collect();
+        let share = authz.check_bulk(&subject, "share", &objects).await?;
+        for (&target, share) in batch.iter().zip(share) {
+            if share
+                && cap == Some(Role::Manage)
+                && ctx.actor.actor.kind != PrincipalKind::ShareLink
+                && authz::in_scope_subtree(nodes, ctx, target).await?
+            {
+                continue;
+            }
+            // The single check decides, also for a scope with a lower role.
+            match authz::require(authz, nodes, ctx, target, Permission::Share).await {
+                Ok(()) => {}
+                Err(Error::Api(e))
+                    if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+                {
+                    return Err(links_not_shareable());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ relationships
 
 /// The tuples of a new node: its parent and its tenant, and the `collection` tuple of a member
@@ -483,12 +562,7 @@ fn encode<T: Serialize>(prefix: &str, v: &T) -> Cursor {
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(prefix: &str, c: &Cursor) -> Result<T> {
-    let bad = || {
-        Error::Api(
-            ApiError::new(ErrorCode::BadRequest, "the cursor is not valid")
-                .with_hint("pass the next_cursor of the last call, or no cursor to start over"),
-        )
-    };
+    let bad = crate::paging::bad_cursor;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(c.0.as_bytes())
         .map_err(|_| bad())?;
@@ -531,12 +605,10 @@ impl ChildKey {
         }
     }
 
+    /// The cursor of an earlier release (tests: the lists refuse it).
+    #[cfg(test)]
     pub fn cursor(&self) -> Cursor {
         encode("c1.", self)
-    }
-
-    pub fn parse(c: &Cursor) -> Result<Self> {
-        decode("c1.", c)
     }
 }
 
@@ -545,16 +617,13 @@ pub fn micros(t: OffsetDateTime) -> i64 {
     (t.unix_timestamp_nanos() / 1000) as i64
 }
 
-/// The cursor of the trash list: `(trashed_at, id)`, newest first.
+/// The trash cursor of an earlier release (tests: the lists refuse it).
+#[cfg(test)]
 pub fn trash_cursor(at: OffsetDateTime, id: NodeId) -> Cursor {
     encode("t1.", &(micros(at), id.0))
 }
 
-pub fn parse_trash_cursor(c: &Cursor) -> Result<(i64, Uuid)> {
-    decode("t1.", c)
-}
-
-/// An offset cursor (search results).
+/// An offset cursor (the template gallery, which everybody sees whole).
 pub fn offset_cursor(offset: u64) -> Cursor {
     encode("o1.", &offset)
 }
@@ -563,13 +632,10 @@ pub fn parse_offset_cursor(c: &Cursor) -> Result<u64> {
     decode("o1.", c)
 }
 
-/// A cursor of one sort key and an ID (tags by name, nodes by ID).
+/// The tag cursor of an earlier release (tests: the lists refuse it).
+#[cfg(test)]
 pub fn key_cursor(key: &str, id: Uuid) -> Cursor {
     encode("k1.", &(key, id))
-}
-
-pub fn parse_key_cursor(c: &Cursor) -> Result<(String, Uuid)> {
-    decode("k1.", c)
 }
 
 // ------------------------------------------------------------------ journal data
@@ -722,8 +788,7 @@ mod tests {
             s: 7,
             i: Uuid::now_v7(),
         };
-        assert_eq!(ChildKey::parse(&k.cursor()).unwrap(), k);
-        assert!(ChildKey::parse(&offset_cursor(3)).is_err());
+        assert!(parse_offset_cursor(&k.cursor()).is_err());
         assert_eq!(parse_offset_cursor(&offset_cursor(42)).unwrap(), 42);
     }
 

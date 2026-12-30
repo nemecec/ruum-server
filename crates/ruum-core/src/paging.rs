@@ -1,10 +1,18 @@
 //! Cursor paging. Lists return `{ items, next_cursor }`; the cursor is opaque to the client.
 
+use crate::actor::Context;
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+
+/// The key derivation purpose for sealed list cursors.
+pub const CURSOR_KEY_PURPOSE: &str = "cursor:list";
+/// The default number of raw rows one permission-filtered list page scans before stopping early
+/// with a sealed continuation cursor.
+pub const DEFAULT_SCAN_PAGE: usize = 1_000;
 
 /// The nonce of [`seal_cursor`] (AES-GCM, 96 bits).
 const CURSOR_NONCE_LEN: usize = 12;
@@ -62,6 +70,105 @@ pub fn open_cursor(key: &[u8; 32], aad: &str, text: &str) -> Option<String> {
     String::from_utf8(plain[..end].to_vec()).ok()
 }
 
+/// The `400 bad_request` error for an invalid, tampered, cross-caller, or old-format cursor.
+pub fn bad_cursor() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::BadRequest, "the cursor is not valid")
+            .with_hint("pass the next_cursor of the last call, or no cursor to start over"),
+    )
+}
+
+/// Associated data binding a sealed cursor to one operation, tenant, and calling principal.
+pub fn cursor_aad(op: &str, ctx: &Context) -> String {
+    format!(
+        "{op}:{}:{:?}:{}",
+        ctx.tenant.0.simple(),
+        ctx.actor.actor.kind,
+        ctx.actor.actor.id.0.simple()
+    )
+}
+
+/// Seals a JSON-serializable cursor position for `(op, ctx)`.
+pub fn seal_value<T: Serialize>(key: &[u8; 32], op: &str, ctx: &Context, value: &T) -> Cursor {
+    let plain = serde_json::to_string(value).unwrap_or_default();
+    Cursor(seal_cursor(key, &cursor_aad(op, ctx), &plain))
+}
+
+/// Opens and deserializes a sealed cursor for `(op, ctx)`. Any unsealed (old-format),
+/// malformed, wrong-operation, wrong-tenant, or wrong-caller cursor returns [`bad_cursor`].
+pub fn open_value<T: for<'de> Deserialize<'de>>(
+    key: &[u8; 32],
+    op: &str,
+    ctx: &Context,
+    cursor: &Cursor,
+) -> Result<T> {
+    let plain = open_cursor(key, &cursor_aad(op, ctx), &cursor.0).ok_or_else(bad_cursor)?;
+    serde_json::from_str(&plain).map_err(|_| bad_cursor())
+}
+
+/// One bounded scan over an ordered list whose rows are filtered by permission after reading.
+///
+/// Reads raw batches up to `budget` rows in all (`fetch(after, take)`). Each batch is filtered
+/// to visible items (`filter`). When more than `limit` visible items are found, returns `limit`
+/// items and the cursor position of the last returned visible item. When `budget` runs out
+/// before the underlying rows end, returns the visible items found so far (possibly none) and
+/// the position of the last raw row checked, which the caller seals with [`seal_value`]. When
+/// the underlying rows end before filling `limit`, returns `None` as the next position.
+pub async fn scan_page<K, R, T, Fetch, FetchFut, Filter, FilterFut>(
+    limit: usize,
+    budget: usize,
+    start: Option<K>,
+    mut fetch: Fetch,
+    row_pos: impl Fn(&R) -> K,
+    mut filter: Filter,
+    item_pos: impl Fn(&T) -> K,
+) -> Result<(Vec<T>, Option<K>)>
+where
+    K: Clone,
+    Fetch: FnMut(Option<K>, usize) -> FetchFut,
+    FetchFut: std::future::Future<Output = Result<Vec<R>>>,
+    Filter: FnMut(Vec<R>) -> FilterFut,
+    FilterFut: std::future::Future<Output = Result<Vec<T>>>,
+{
+    let budget = budget.max(1);
+    let batch = (limit + 1).max(100);
+    let mut items: Vec<T> = Vec::new();
+    let mut cursor = start;
+    let mut scanned = 0usize;
+    let mut ended = false;
+    loop {
+        if scanned >= budget {
+            break;
+        }
+        let take = batch.min(budget - scanned);
+        let raw = fetch(cursor.clone(), take).await?;
+        let read = raw.len();
+        scanned += read;
+        if let Some(last) = raw.last() {
+            cursor = Some(row_pos(last));
+        }
+        if !raw.is_empty() {
+            items.extend(filter(raw).await?);
+        }
+        if read < take {
+            ended = true;
+            break;
+        }
+        if items.len() > limit {
+            break;
+        }
+    }
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(item_pos)
+    } else if !ended && scanned > 0 {
+        cursor
+    } else {
+        None
+    };
+    Ok((items, next))
+}
+
 /// The largest page size that a list returns.
 pub const MAX_PAGE_SIZE: u32 = 1000;
 /// The page size when the client does not ask for one.
@@ -108,6 +215,63 @@ impl<T> Page<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages through the numbers `1..=rows` of which `visible` picks some, until the end.
+    /// Returns the items and the number of pages; no page reads more than `budget` rows.
+    async fn walk(
+        rows: u32,
+        limit: usize,
+        budget: usize,
+        visible: fn(u32) -> bool,
+    ) -> (Vec<u32>, u32) {
+        let (mut all, mut pages, mut start) = (Vec::new(), 0, None);
+        loop {
+            let read = std::cell::Cell::new(0usize);
+            let read_ref = &read;
+            let (items, next) = scan_page(
+                limit,
+                budget,
+                start,
+                |after: Option<u32>, take| async move {
+                    let from = after.unwrap_or(0) + 1;
+                    let batch: Vec<u32> = (from..=rows).take(take).collect();
+                    read_ref.set(read_ref.get() + batch.len());
+                    Ok(batch)
+                },
+                |r| *r,
+                |batch| async move { Ok(batch.into_iter().filter(|r| visible(*r)).collect()) },
+                |r| *r,
+            )
+            .await
+            .unwrap();
+            assert!(read.get() <= budget && items.len() <= limit);
+            pages += 1;
+            assert!(pages < 1_000, "the list ends");
+            all.extend(items);
+            start = next;
+            if start.is_none() {
+                return (all, pages);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_finds_every_visible_row_once() {
+        for rows in [0, 1, 2, 7, 99, 100, 101, 250] {
+            for limit in [1, 3, 100, 120] {
+                for budget in [1, 2, 100, 1_000] {
+                    let (all, _) = walk(rows, limit, budget, |_| true).await;
+                    assert_eq!(all, (1..=rows).collect::<Vec<_>>());
+                    let (some, _) = walk(rows, limit, budget, |r| r % 7 == 0).await;
+                    assert_eq!(some, (1..=rows).filter(|r| r % 7 == 0).collect::<Vec<_>>());
+                }
+            }
+        }
+        // Pages without an item go on: only the last row is visible.
+        assert_eq!(walk(50, 10, 10, |r| r == 50).await, (vec![50], 6));
+        // Hidden rows after the last visible one make no further page inside one scan.
+        assert_eq!(walk(50, 1, 1_000, |r| r == 1).await, (vec![1], 1));
+    }
 
     #[test]
     fn a_sealed_cursor_opens_only_with_its_key_and_aad() {

@@ -7,8 +7,11 @@
 //! - Creating and changing a tag needs the tenant role `member` (not guests); deleting needs
 //!   `admin` or the creator of the tag. An agent needs that of its user and a scope with
 //!   `max_role` of at least `edit`.
-//! - Attaching and detaching need `edit` on the node. Attaching twice and detaching a tag that is
-//!   not attached are no-ops without a journal entry. Creating and changing a tag write no
+//! - Attaching and detaching need `edit` on the node and a tag that the caller sees, or that the
+//!   caller made itself and may still change ([`rules::TagCaller::links_unseen`]: a new tag is on no
+//!   node yet). Another tag is `not_found`. Attaching twice and detaching a tag that is not
+//!   attached are no-ops without a journal entry; a limited caller that detached another's tag
+//!   from the last node it sees no longer sees the tag, so the next call is `not_found`. Creating and changing a tag write no
 //!   journal entry (the journal is about nodes); deleting writes `tag.detached` for each node.
 
 pub mod memory;
@@ -78,6 +81,11 @@ mod double_option {
 
 #[async_trait]
 pub trait TagStore: Send + Sync {
+    /// Sets the key that seals paging cursors (derived from `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     async fn list(&self, ctx: &Context, page: PageRequest) -> Result<Page<Tag>>;
     async fn create(
         &self,

@@ -157,6 +157,23 @@ describe('design system fixes (UX panel)', () => {
     expect(await screen.findByRole('table', { name: 'Items in the trash' })).toBeInTheDocument()
   })
 
+  it('goes on past pages of the trash that hold no item', async () => {
+    const asked: (string | null)[] = []
+    server.use(
+      http.get('*/v1/trash', ({ request }) => {
+        const cursor = new URL(request.url).searchParams.get('cursor')
+        asked.push(cursor)
+        if (cursor === null) return HttpResponse.json({ items: [], next_cursor: 'a' })
+        if (cursor === 'a') return HttpResponse.json({ items: [], next_cursor: 'b' })
+        const item = { ...db.nodes[0], id: ids.teamSpecs, name: 'found.txt', kind: 'file', trashed_at: '2026-12-01T10:00:00Z' }
+        return HttpResponse.json({ items: [item], next_cursor: null })
+      }),
+    )
+    renderApp(`${team}/trash`)
+    expect(await screen.findByText('found.txt')).toBeInTheDocument()
+    expect(asked.slice(0, 3)).toEqual([null, 'a', 'b'])
+  })
+
   it('names the page in the document title', async () => {
     renderApp(`${team}/trash`)
     await screen.findByRole('heading', { name: 'Trash' })

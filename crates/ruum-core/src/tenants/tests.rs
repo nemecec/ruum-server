@@ -3807,6 +3807,25 @@ mod email_grants {
         (authz, std::sync::Arc::new(sharing))
     }
 
+    /// Returns when `n` sessions of the test's database wait for a lock. A fixed sleep is no proof
+    /// of the order: on a busy server the first request may not have its locks yet.
+    pub(super) async fn waits_for_a_lock(pool: &sqlx::PgPool, n: i64) {
+        for _ in 0..600 {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("fewer than {n} sessions wait for a lock");
+    }
+
     fn view_for(grantee: crate::sharing::Grantee) -> crate::sharing::NewGrant {
         crate::sharing::NewGrant {
             grantee,
@@ -3836,7 +3855,7 @@ mod email_grants {
             grant
         };
         sharing.share(&oc, app, manage(t.guest.id)).await.unwrap();
-        for what in ["grant", "role", "link", "password"] {
+        for what in ["grant", "role", "link", "link by role", "password"] {
             let person = user(&a, "leaves").await;
             let (_, token) = a
                 .tenants
@@ -3847,7 +3866,16 @@ mod email_grants {
                 .accept_invitation(&Actor::user(person.id), &token)
                 .await
                 .unwrap();
-            sharing.share(&oc, app, manage(person.id)).await.unwrap();
+            if what == "link by role" {
+                // The right comes from the person's role alone: no grant of theirs is there for
+                // the removal to wait for, only the membership.
+                use crate::authz::{Authz as _, RelationshipUpdate, SubjectRef, tuples};
+                let right = tuples::grant(app, Role::Manage, SubjectRef::user(person.id));
+                let right = vec![RelationshipUpdate::Touch(right)];
+                authz.write(right).await.unwrap();
+            } else {
+                sharing.share(&oc, app, manage(person.id)).await.unwrap();
+            }
             let (authz, sharing) = (authz.clone(), sharing.clone());
             let mut held = system(&pool).await;
             let hold = match what {
@@ -3875,7 +3903,7 @@ mod email_grants {
                         let done = roles.add_checked(&gc, authz.as_ref(), grant).await;
                         done.map(|_| ())
                     }
-                    "link" => {
+                    "link" | "link by role" => {
                         let link = NewShareLink {
                             role: ShareLinkRole::View,
                             expires_at: None,
@@ -3890,11 +3918,11 @@ mod email_grants {
                     }
                 }
             });
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            waits_for_a_lock(&pool, 1).await;
             assert!(!request.is_finished(), "{what}: stopped before its commit");
             let (tenants, oc) = (a.tenants.clone(), oc.clone());
             let remove = tokio::spawn(async move { tenants.remove_member(&oc, person.id).await });
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            waits_for_a_lock(&pool, 2).await;
             assert!(!remove.is_finished(), "{what}: the removal waits");
             held.commit().await.unwrap();
             request.await.unwrap().unwrap();
@@ -5939,4 +5967,140 @@ async fn a_resume_after_a_return_stays_refused(pool: sqlx::PgPool) {
         code(a.agents.authenticate(tid, id).await),
         ErrorCode::AgentDisabled
     );
+}
+
+/// Concurrent tenant updates serialize on the tenant row so name changes, policy changes, and
+/// `members_can_share` relationship updates stay consistent.
+async fn concurrent_tenant_updates_keep_policy_and_tuples(a: Area) {
+    let t = team(&a).await;
+    let tid = t.tenant.id;
+    let oc = ctx(tid, t.owner.id);
+    let policy_task = {
+        let tenants = a.tenants.clone();
+        let oc = oc.clone();
+        tokio::spawn(async move {
+            tenants
+                .update(
+                    &oc,
+                    None,
+                    Some(TenantPolicyChange {
+                        allow_guests: Some(false),
+                        members_can_share: Some(false),
+                        ..TenantPolicyChange::default()
+                    }),
+                )
+                .await
+        })
+    };
+    let rename_task = {
+        let tenants = a.tenants.clone();
+        let oc = oc.clone();
+        tokio::spawn(async move { tenants.update(&oc, Some("Renamed".into()), None).await })
+    };
+    policy_task.await.unwrap().unwrap();
+    rename_task.await.unwrap().unwrap();
+    let after = a.tenants.find(tid).await.unwrap();
+    assert_eq!(after.name, "Renamed");
+    assert!(!after.policy.allow_guests);
+    assert!(!after.policy.members_can_share);
+    let tuples = a.tenant_tuples(tid).await;
+    assert!(
+        !tuples.iter().any(|x| x.starts_with("members_can_share@")),
+        "{tuples:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_concurrent_tenant_updates_keep_policy_and_tuples() {
+    concurrent_tenant_updates_keep_policy_and_tuples(crate::identity::tests::memory()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_concurrent_tenant_updates_keep_policy_and_tuples(pool: sqlx::PgPool) {
+    concurrent_tenant_updates_keep_policy_and_tuples(crate::identity::tests::postgres(pool)).await;
+}
+
+/// `PgTenantStore::update` locks the tenant row (`for no key update`) before reading `settings`,
+/// so an update that begins while another transaction changes the policy reads the committed
+/// policy and preserves both Postgres and SpiceDB state.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_update_locks_the_tenant_row(pool: sqlx::PgPool) {
+    let a = crate::identity::tests::postgres(pool.clone());
+    let t = team(&a).await;
+    let tid = t.tenant.id;
+    let oc = ctx(tid, t.owner.id);
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    hold::lock_for_count(&mut tx, tid).await.unwrap();
+
+    let tenants = a.tenants.clone();
+    let oc2 = oc.clone();
+    let rename =
+        tokio::spawn(async move { tenants.update(&oc2, Some("Renamed".into()), None).await });
+    email_grants::waits_for_a_lock(&pool, 1).await;
+    assert!(!rename.is_finished(), "update waits for the tenant lock");
+
+    let mut closed = t.tenant.policy.clone();
+    closed.allow_guests = false;
+    closed.members_can_share = false;
+    sqlx::query("update tenants set settings = $2, updated_at = now() where id = $1")
+        .bind(tid)
+        .bind(serde_json::to_value(&closed).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let ups = relations::members_can_share(tid, false);
+    crate::identity::postgres::enqueue(&mut tx, tid, &ups)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let updated = rename.await.unwrap().unwrap();
+    assert_eq!(updated.name, "Renamed");
+    assert!(!updated.policy.allow_guests);
+    assert!(!updated.policy.members_can_share);
+    let stored = a.tenants.find(tid).await.unwrap();
+    assert_eq!(stored.name, "Renamed");
+    assert!(!stored.policy.allow_guests);
+    assert!(!stored.policy.members_can_share);
+    let tuples = a.tenant_tuples(tid).await;
+    assert!(
+        !tuples.iter().any(|x| x.starts_with("members_can_share@")),
+        "{tuples:?}"
+    );
+}
+
+/// `PgTenantStore::update` works on a pool of one connection: it takes no second one while its
+/// transaction is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_update_works_on_one_connection(pool: sqlx::PgPool) {
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let a = crate::identity::tests::postgres(one.clone());
+    let t = team(&a).await;
+    let change = TenantPolicyChange {
+        members_can_share: Some(false),
+        ..TenantPolicyChange::default()
+    };
+    let updated = a
+        .tenants
+        .update(
+            &ctx(t.tenant.id, t.owner.id),
+            Some("One".into()),
+            Some(change),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "One");
+    assert!(!updated.policy.members_can_share);
+    drop(a);
+    one.close().await;
 }

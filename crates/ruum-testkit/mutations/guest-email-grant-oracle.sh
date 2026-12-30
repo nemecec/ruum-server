@@ -4,6 +4,6 @@
 # `403 guests_refused` for every email grant (decision 0003-2, reviewer 1 #1).
 DESCRIPTION="the guest email grant oracle while guests are off (Postgres)"
 FILE="crates/ruum-core/src/sharing/postgres.rs"
-PERL='s/(tell the email of a member from any other\.\n)(\s*)if !policy\.allow_guests \{/$1$2if false {/'
+PERL='s/\(Grantee::Email \{ email \}, !policy\.allow_guests\)/(Grantee::Email { email }, false)/'
 TESTS="-p ruum-core --lib sharing::conformance::postgres_email_grants_conform -- --exact"
 PLACEHOLDER=0

@@ -25,10 +25,6 @@ use serde::{Deserialize, Serialize};
 /// The longest query, in characters.
 pub const MAX_QUERY_CHARS: usize = 255;
 
-/// At most this many candidate batches are read for one page (so a page of a search where the
-/// caller sees little stays cheap; the page may then be short, with a cursor).
-pub const MAX_BATCHES: usize = 10;
-
 /// A search by name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchQuery {
@@ -58,6 +54,11 @@ pub struct SearchHit {
 
 #[async_trait]
 pub trait Search: Send + Sync {
+    /// Sets the key that seals paging cursors (derived from `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     async fn by_name(&self, ctx: &Context, query: SearchQuery) -> Result<Page<SearchHit>>;
 }
 
@@ -69,6 +70,17 @@ pub const MAX_TYPE_CHARS: usize = 255;
 pub struct Filters {
     pub q: Option<String>,
     pub node_type: Option<TypeFilter>,
+}
+
+impl Filters {
+    /// The operation that a cursor of this search is bound to: a position among the candidates of
+    /// one search means nothing in another one. A hash of the checked filters, so its length does
+    /// not depend on them.
+    pub fn cursor_op(&self, query: &SearchQuery) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!("{:?}", (self, query.kind, query.tag, query.within));
+        format!("searchNodes:{}", hex::encode(Sha256::digest(text)))
+    }
 }
 
 /// The `type` filter, lower case.

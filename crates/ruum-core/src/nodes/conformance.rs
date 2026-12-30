@@ -106,6 +106,17 @@ impl World {
             .unwrap();
     }
 
+    async fn revoke(&self, node: NodeId, role: Role, user: UserId) {
+        self.authz
+            .write(vec![RelationshipUpdate::Delete(tuples::grant(
+                node,
+                role,
+                SubjectRef::user(user),
+            ))])
+            .await
+            .unwrap();
+    }
+
     async fn sees(&self, user: UserId, node: NodeId) -> bool {
         self.authz
             .check(
@@ -132,6 +143,12 @@ trait Backend: Send + Sync {
     fn hooks(&self) -> &SuiteHooks;
     /// Sets the store's trash scan page (card LIM-1).
     fn set_trash_scan_page(&self, n: usize);
+    /// Sets the tag store's `nodes_with` scan page.
+    fn set_tag_scan_page(&self, n: usize);
+    /// Sets the search store's scan page.
+    fn set_search_scan_page(&self, n: usize);
+    /// Sets the store's bound on member links checked by move and restore.
+    fn set_max_move_member_links(&self, n: usize);
     /// Sets the times of a root of the trash of tenant A, and of what went with it.
     async fn set_trash_times(
         &self,
@@ -216,8 +233,10 @@ async fn run(w: &World, b: &dyn Backend) {
     isolation(w, b).await;
     tags(w, b).await;
     search(w, b).await;
+    sealed_cursors_and_bounded_paging(w, b).await;
     typed_nodes(w, b).await;
     typed_rules(w, b).await;
+    member_link_share_on_move_and_restore(w, b).await;
     long_writes_and_twin_links(w, b).await;
     let events = b.events(w).await;
     for e in [
@@ -1619,6 +1638,177 @@ async fn member_link_loops(w: &World, b: &dyn Backend) {
     assert!(!w.sees(w.guest, t.id).await);
 }
 
+/// Moving or restoring a member link or a folder containing member links into another folder
+/// requires `Permission::Share` on every existing (live or trashed) target, bounded by
+/// `MAX_MOVE_MEMBER_LINKS`; a link to a purged typed-node tombstone writes no `collection` tuple.
+async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let o = w.user(w.owner);
+    let g = w.user(w.guest);
+    let s = b.nodes();
+    let mv = |parent: NodeId| MoveRequest {
+        parent_id: parent,
+        name: None,
+        on_conflict: OnConflict::Fail,
+        if_revision: None,
+    };
+    let rs = |parent: NodeId| RestoreRequest {
+        parent_id: Some(parent),
+        ..RestoreRequest::default()
+    };
+
+    let priv_f = mk(b, &m, folder(w.root, "LinkSharePrivate")).await;
+    let box_f = mk(b, &m, folder(w.root, "LinkShareBox")).await;
+    let shared = mk(b, &m, folder(w.root, "LinkShareShared")).await;
+    w.grant(box_f.id, Role::Manage, w.guest).await;
+    w.grant(shared.id, Role::Edit, w.guest).await;
+    w.grant(shared.id, Role::View, w.viewer).await;
+
+    // Direct member link to a trashed target: restoring or moving it into another folder needs
+    // `share` on the target, even while the target is in the trash.
+    let t1 = mk(b, &m, file(priv_f.id, "t1.txt")).await;
+    let l1 = mk(b, &m, link(box_f.id, "l1", LinkKind::Member, t1.id)).await;
+    s.trash(&m, t1.id, None).await.unwrap();
+    s.trash(&m, l1.id, None).await.unwrap();
+    assert_eq!(code(s.restore(&g, l1.id, rs(shared.id)).await), "403");
+    assert!(
+        !w.authz
+            .read(&ObjectRef::node(t1.id))
+            .await
+            .unwrap()
+            .contains(&tuples::member_link(t1.id, shared.id))
+    );
+    w.grant(t1.id, Role::View, w.guest).await;
+    assert_eq!(code(s.restore(&g, l1.id, rs(shared.id)).await), "403");
+    assert!(
+        !w.authz
+            .read(&ObjectRef::node(t1.id))
+            .await
+            .unwrap()
+            .contains(&tuples::member_link(t1.id, shared.id))
+    );
+    s.restore(&m, l1.id, RestoreRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(code(s.move_node(&g, l1.id, mv(shared.id)).await), "403");
+    assert!(
+        !w.authz
+            .read(&ObjectRef::node(t1.id))
+            .await
+            .unwrap()
+            .contains(&tuples::member_link(t1.id, shared.id))
+    );
+    w.grant(t1.id, Role::Manage, w.guest).await;
+    s.move_node(&g, l1.id, mv(shared.id)).await.unwrap();
+    s.restore(&m, t1.id, RestoreRequest::default())
+        .await
+        .unwrap();
+    assert!(w.sees(w.viewer, t1.id).await);
+    w.revoke(t1.id, Role::Manage, w.guest).await;
+    w.revoke(t1.id, Role::View, w.guest).await;
+
+    // Folder holding a member link: moving or restoring the folder into another folder needs
+    // `share` on every member-link target inside its subtree.
+    let t2 = mk(b, &m, file(priv_f.id, "t2.txt")).await;
+    let sub = mk(b, &m, folder(box_f.id, "SubWithLink")).await;
+    let _l2 = mk(b, &m, link(sub.id, "l2", LinkKind::Member, t2.id)).await;
+    assert_eq!(code(s.move_node(&g, sub.id, mv(shared.id)).await), "403");
+    assert!(!w.sees(w.viewer, t2.id).await);
+    s.trash(&g, sub.id, None).await.unwrap();
+    assert_eq!(code(s.restore(&g, sub.id, rs(shared.id)).await), "403");
+    assert!(!w.sees(w.viewer, t2.id).await);
+    s.restore(&m, sub.id, rs(shared.id)).await.unwrap();
+    assert!(w.sees(w.viewer, t2.id).await);
+
+    // Purged typed-node target: restoring a member link to a purged typed node writes no
+    // `collection` tuple even while the tombstone waits for its `purged` hook delivery.
+    let _ = drain(b).await;
+    let db = s
+        .create_typed(
+            &m,
+            NewTyped {
+                parent_id: priv_f.id,
+                name: "TombTarget".into(),
+                node_type: "database".into(),
+                provider: "ruum.database".into(),
+                manifest: serde_json::json!({
+                    "engine": "sqlite",
+                    "version": "3",
+                    "plan": "shared-small"
+                }),
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let ldb = mk(b, &m, link(box_f.id, "ldb", LinkKind::Member, db.id)).await;
+    s.trash(&m, ldb.id, None).await.unwrap();
+    s.trash(&m, db.id, None).await.unwrap();
+    s.purge(&o, db.id).await.unwrap();
+    s.restore(&m, ldb.id, rs(shared.id)).await.unwrap();
+    assert!(
+        w.authz
+            .read(&ObjectRef::node(db.id))
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.relation != "collection")
+    );
+    let _ = drain(b).await;
+
+    // An agent carries links only to targets inside its scope, also when its person may share the
+    // others.
+    let agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            on_behalf_of: Some(w.member),
+        },
+        scope: Some(crate::authz::Scope {
+            subtree: Some(box_f.id),
+            max_role: Role::Manage,
+            expires_at: None,
+        }),
+        ..m.clone()
+    };
+    let into = mk(b, &m, folder(box_f.id, "AgentInto")).await;
+    let holds = mk(b, &m, folder(box_f.id, "AgentHolds")).await;
+    let inside = mk(b, &m, file(box_f.id, "inside.txt")).await;
+    let outside = mk(b, &m, file(priv_f.id, "outside.txt")).await;
+    mk(b, &m, link(holds.id, "in", LinkKind::Member, inside.id)).await;
+    let lo = mk(b, &m, link(holds.id, "out", LinkKind::Member, outside.id)).await;
+    assert_eq!(
+        code(s.move_node(&agent, holds.id, mv(into.id)).await),
+        "403"
+    );
+    s.move_node(&m, lo.id, mv(box_f.id)).await.unwrap();
+    s.move_node(&agent, holds.id, mv(into.id)).await.unwrap();
+
+    // Bound on member links checked when moving or restoring a subtree into another folder.
+    let bounded = mk(b, &m, folder(box_f.id, "BoundedLinks")).await;
+    for i in 0..3 {
+        let tg = mk(b, &m, file(priv_f.id, &format!("bt{i}.txt"))).await;
+        mk(
+            b,
+            &m,
+            link(bounded.id, &format!("bl{i}"), LinkKind::Member, tg.id),
+        )
+        .await;
+    }
+    b.set_max_move_member_links(2);
+    assert_eq!(
+        code(s.move_node(&m, bounded.id, mv(shared.id)).await),
+        "422"
+    );
+    s.trash(&m, bounded.id, None).await.unwrap();
+    assert_eq!(code(s.restore(&m, bounded.id, rs(shared.id)).await), "422");
+    b.set_max_move_member_links(rules::MAX_MOVE_MEMBER_LINKS);
+    s.restore(&m, bounded.id, rs(shared.id)).await.unwrap();
+}
+
 /// Card TREE-1, AUTHZ-1: a folder with two member links to one target, and more nodes than one
 /// engine write takes. The engine of the suite has SpiceDB's limits, so a store that sends one
 /// long write, or one relationship twice, fails here.
@@ -1886,6 +2076,72 @@ async fn tags(w: &World, b: &dyn Backend) {
             .is_none()
     );
     t.attach(&m, book.id, garden.id).await.unwrap();
+    // Guests and scoped agents attach or detach only tags they can see; another tag is 404.
+    let guest_box = mk(b, &m, folder(w.root, "TagGuestBox")).await;
+    let doc = mk(b, &m, file(guest_box.id, "doc.txt")).await;
+    w.grant(guest_box.id, Role::Edit, w.guest).await;
+    assert_eq!(code(t.attach(&g, doc.id, secret.id).await), "404");
+    assert_eq!(code(t.detach(&g, doc.id, secret.id).await), "404");
+    assert!(t.tags_of(&g, doc.id).await.unwrap().is_empty());
+    t.attach(&g, doc.id, garden.id).await.unwrap();
+    assert_eq!(
+        t.tags_of(&g, doc.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>(),
+        vec![garden.id]
+    );
+    t.detach(&g, doc.id, garden.id).await.unwrap();
+    let scoped = Context {
+        tenant: w.a,
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            on_behalf_of: Some(w.member),
+        },
+        scope: Some(crate::authz::Scope {
+            subtree: Some(guest_box.id),
+            max_role: Role::Edit,
+            expires_at: None,
+        }),
+        idempotency_key: None,
+    };
+    assert_eq!(code(t.attach(&scoped, doc.id, secret.id).await), "404");
+    assert_eq!(code(t.detach(&scoped, doc.id, secret.id).await), "404");
+    assert!(t.tags_of(&scoped, doc.id).await.unwrap().is_empty());
+    // An agent uses a tag that it made, also while the tag is on no node: attach, attach again
+    // and detach again (no-ops), attach once more.
+    let own = t
+        .create(&scoped, "AgentMade".into(), None)
+        .await
+        .unwrap()
+        .value;
+    let wrote = |r: Result<Written<()>>| r.unwrap().change.seq.is_some();
+    assert!(!wrote(t.detach(&scoped, doc.id, own.id).await));
+    for _ in 0..2 {
+        assert!(wrote(t.attach(&scoped, doc.id, own.id).await));
+        assert!(!wrote(t.attach(&scoped, doc.id, own.id).await));
+        assert!(wrote(t.detach(&scoped, doc.id, own.id).await));
+        assert!(!wrote(t.detach(&scoped, doc.id, own.id).await));
+    }
+    // Only on nodes that it may edit, and another agent of the same person does not reach it.
+    assert_eq!(code(t.attach(&scoped, book.id, own.id).await), "404");
+    let other_agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            ..scoped.actor
+        },
+        ..scoped.clone()
+    };
+    assert_eq!(code(t.attach(&other_agent, doc.id, own.id).await), "404");
+    assert_eq!(code(t.detach(&other_agent, doc.id, own.id).await), "404");
     // Tenant B never sees A's tags.
     let ob = w.user(w.owner_b);
     assert_eq!(code(t.get(&ob, garden.id).await), "404");
@@ -1900,6 +2156,7 @@ async fn tags(w: &World, b: &dyn Backend) {
     // Delete: only admins and the creator.
     assert_eq!(code(t.delete(&w.user(w.guest), garden.id).await), "403");
     t.delete(&o, secret.id).await.unwrap();
+    t.delete(&o, own.id).await.unwrap();
     assert_eq!(code(t.get(&m, secret.id).await), "404");
     t.delete(&m, garden.id).await.unwrap();
     assert!(t.tags_of(&m, book.id).await.unwrap().is_empty());
@@ -2081,6 +2338,369 @@ async fn search(w: &World, b: &dyn Backend) {
     );
 }
 
+/// All filtered lists use bounded paging (`paging::scan_page`) with sealed cursors bound to
+/// `(op, tenant, actor)`: cursors never expose hidden node IDs or offsets, and old unsealed
+/// cursors return `400 bad_request`.
+async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
+    use base64::Engine as _;
+    let m = w.user(w.member);
+    let g = w.user(w.guest);
+    let v = w.user(w.viewer);
+    let s = b.nodes();
+    let t = b.tags();
+    let sr = b.search();
+
+    let assert_hides = |cursor: &crate::paging::Cursor, hidden: &[NodeId]| {
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor.0.as_bytes())
+            .unwrap_or_default();
+        for id in hidden {
+            let text = id.0.to_string();
+            assert!(!cursor.0.contains(&text), "the cursor names {text}");
+            assert!(
+                !decoded.windows(text.len()).any(|w| w == text.as_bytes()),
+                "the cursor names {text}"
+            );
+            assert!(
+                !decoded.windows(16).any(|w| w == id.0.as_bytes()),
+                "the cursor holds the bytes of {text}"
+            );
+        }
+    };
+
+    // 1. `list_trash`: viewer manages only one trashed root; hidden trashed roots produce no
+    // trailing cursor under the default budget, and bounded early-stop cursors stay sealed and
+    // bound to the caller.
+    let priv_f = mk(b, &m, folder(w.root, "CursorPriv")).await;
+    let guest_f = mk(b, &m, folder(w.root, "CursorGuest")).await;
+    w.grant(guest_f.id, Role::View, w.guest).await;
+    w.grant(guest_f.id, Role::Manage, w.viewer).await;
+    let mut hidden_trash = Vec::new();
+    for i in 0..3 {
+        let f = mk(b, &m, file(priv_f.id, &format!("ht{i}.txt"))).await;
+        s.trash(&m, f.id, None).await.unwrap();
+        hidden_trash.push(f.id);
+    }
+    let vis_trash = mk(b, &m, file(guest_f.id, "gt.txt")).await;
+    s.trash(&m, vis_trash.id, None).await.unwrap();
+
+    let first = s
+        .list_trash(
+            &v,
+            false,
+            PageRequest {
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.items.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![vis_trash.id]
+    );
+    assert!(first.next_cursor.is_none());
+
+    b.set_trash_scan_page(2);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut saw_cursor = false;
+    for _ in 0..50 {
+        let p = s
+            .list_trash(
+                &v,
+                false,
+                PageRequest {
+                    cursor,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        seen.extend(p.items.into_iter().map(|n| n.id));
+        if let Some(c) = &p.next_cursor {
+            saw_cursor = true;
+            assert_hides(c, &hidden_trash);
+            assert_eq!(
+                code(
+                    s.list_trash(
+                        &g,
+                        false,
+                        PageRequest {
+                            cursor: Some(c.clone()),
+                            limit: Some(1),
+                        },
+                    )
+                    .await
+                ),
+                "400"
+            );
+        }
+        cursor = p.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    b.set_trash_scan_page(rules::TRASH_SCAN_PAGE);
+    assert!(saw_cursor);
+    assert_eq!(seen, vec![vis_trash.id]);
+
+    // Old unsealed `t1.` cursors return `400 bad_request`, never a crash.
+    let old_trash = rules::trash_cursor(crate::now(), w.root);
+    assert_eq!(
+        code(
+            s.list_trash(
+                &m,
+                false,
+                PageRequest {
+                    cursor: Some(old_trash.clone()),
+                    limit: Some(1),
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+    assert_eq!(
+        code(
+            s.list_trash_of_type(
+                &m,
+                "database",
+                false,
+                PageRequest {
+                    cursor: Some(old_trash),
+                    limit: Some(1),
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+
+    // 2. `TagStore::nodes_with`: sealed bounded paging; no hidden node UUIDs in cursors; old
+    // `k1.` cursors return `400`.
+    let tag = t.create(&m, "CursorTag".into(), None).await.unwrap().value;
+    let vis_tagged = mk(b, &m, file(guest_f.id, "curtag_vis.txt")).await;
+    t.attach(&m, vis_tagged.id, tag.id).await.unwrap();
+    let mut hidden_tagged = Vec::new();
+    for i in 0..3 {
+        let f = mk(b, &m, file(priv_f.id, &format!("curtag_hid{i}.txt"))).await;
+        t.attach(&m, f.id, tag.id).await.unwrap();
+        hidden_tagged.push(f.id);
+    }
+    let tp = t
+        .nodes_with(
+            &g,
+            tag.id,
+            PageRequest {
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tp.items.iter().map(|n| n.id).collect::<Vec<_>>(),
+        vec![vis_tagged.id]
+    );
+    assert!(tp.next_cursor.is_none());
+
+    b.set_tag_scan_page(2);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut saw_cursor = false;
+    for _ in 0..50 {
+        let p = t
+            .nodes_with(
+                &g,
+                tag.id,
+                PageRequest {
+                    cursor,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        seen.extend(p.items.into_iter().map(|n| n.id));
+        if let Some(c) = &p.next_cursor {
+            saw_cursor = true;
+            assert_hides(c, &hidden_tagged);
+            assert_eq!(
+                code(
+                    t.nodes_with(
+                        &v,
+                        tag.id,
+                        PageRequest {
+                            cursor: Some(c.clone()),
+                            limit: Some(1),
+                        },
+                    )
+                    .await
+                ),
+                "400"
+            );
+        }
+        cursor = p.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    b.set_tag_scan_page(crate::paging::DEFAULT_SCAN_PAGE);
+    assert!(saw_cursor);
+    assert_eq!(seen, vec![vis_tagged.id]);
+    let old_key = rules::key_cursor("", vis_tagged.id.0);
+    assert_eq!(
+        code(
+            t.nodes_with(
+                &m,
+                tag.id,
+                PageRequest {
+                    cursor: Some(old_key.clone()),
+                    limit: Some(1),
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+    assert_eq!(
+        code(
+            t.list(
+                &m,
+                PageRequest {
+                    cursor: Some(old_key),
+                    limit: Some(1),
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+
+    // 3. `Search::by_name`: sealed bounded paging; old `o1.` cursors return `400`.
+    let sp = sr
+        .by_name(
+            &g,
+            SearchQuery {
+                q: Some("curtag_".into()),
+                page: PageRequest {
+                    cursor: None,
+                    limit: Some(1),
+                },
+                ..SearchQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sp.items.iter().map(|h| h.node.id).collect::<Vec<_>>(),
+        vec![vis_tagged.id]
+    );
+    assert!(sp.next_cursor.is_none());
+
+    b.set_search_scan_page(2);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut saw_cursor = false;
+    for _ in 0..50 {
+        let p = sr
+            .by_name(
+                &g,
+                SearchQuery {
+                    q: Some("curtag_".into()),
+                    page: PageRequest {
+                        cursor,
+                        limit: Some(1),
+                    },
+                    ..SearchQuery::default()
+                },
+            )
+            .await
+            .unwrap();
+        seen.extend(p.items.into_iter().map(|h| h.node.id));
+        if let Some(c) = &p.next_cursor {
+            saw_cursor = true;
+            assert_hides(c, &hidden_tagged);
+            // The cursor belongs to its search: another text or filter does not take it.
+            for (q, within, kind) in [
+                ("curtag", None, None),
+                ("curtag_", Some(guest_f.id), None),
+                ("curtag_", None, Some(NodeKind::File)),
+            ] {
+                let other = SearchQuery {
+                    q: Some(q.into()),
+                    within,
+                    kind,
+                    page: PageRequest {
+                        cursor: Some(c.clone()),
+                        limit: Some(1),
+                    },
+                    ..SearchQuery::default()
+                };
+                assert_eq!(code(sr.by_name(&g, other).await), "400");
+            }
+            assert_eq!(
+                code(
+                    sr.by_name(
+                        &v,
+                        SearchQuery {
+                            q: Some("curtag_".into()),
+                            page: PageRequest {
+                                cursor: Some(c.clone()),
+                                limit: Some(1),
+                            },
+                            ..SearchQuery::default()
+                        },
+                    )
+                    .await
+                ),
+                "400"
+            );
+        }
+        cursor = p.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    b.set_search_scan_page(crate::paging::DEFAULT_SCAN_PAGE);
+    assert!(saw_cursor);
+    assert_eq!(seen, vec![vis_tagged.id]);
+    assert_eq!(
+        code(
+            sr.by_name(
+                &m,
+                SearchQuery {
+                    q: Some("curtag_".into()),
+                    page: PageRequest {
+                        cursor: Some(rules::offset_cursor(1)),
+                        limit: Some(1),
+                    },
+                    ..SearchQuery::default()
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+
+    // 4. `list_children`: old `c1.` cursor returns `400`.
+    assert_eq!(
+        code(
+            s.list_children(
+                &m,
+                guest_f.id,
+                ChildOrder::Name,
+                PageRequest {
+                    cursor: Some(rules::ChildKey::of(&vis_tagged).cursor()),
+                    limit: Some(1),
+                },
+            )
+            .await
+        ),
+        "400"
+    );
+}
+
 // ------------------------------------------------------------------ memory
 
 struct Mem {
@@ -2118,6 +2738,15 @@ impl Backend for Mem {
     }
     fn set_trash_scan_page(&self, n: usize) {
         self.nodes.set_trash_scan_page(n);
+    }
+    fn set_tag_scan_page(&self, n: usize) {
+        self.tags.set_scan_page(n);
+    }
+    fn set_search_scan_page(&self, n: usize) {
+        self.search.set_scan_page(n);
+    }
+    fn set_max_move_member_links(&self, n: usize) {
+        self.nodes.set_max_move_member_links(n);
     }
     async fn set_trash_times(
         &self,
@@ -2227,6 +2856,15 @@ impl Backend for Pg {
     fn set_trash_scan_page(&self, n: usize) {
         self.nodes.set_trash_scan_page(n);
     }
+    fn set_tag_scan_page(&self, n: usize) {
+        self.tags.set_scan_page(n);
+    }
+    fn set_search_scan_page(&self, n: usize) {
+        self.search.set_scan_page(n);
+    }
+    fn set_max_move_member_links(&self, n: usize) {
+        self.nodes.set_max_move_member_links(n);
+    }
     async fn set_trash_times(
         &self,
         w: &World,
@@ -2329,6 +2967,24 @@ async fn seed_pg(pool: &PgPool, w: &World) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_stores_conform(pool: PgPool) {
+    postgres_conforms(pool).await;
+}
+
+/// The same suite with a pool of one connection: no operation of the node, tag and search stores
+/// takes a second connection while its transaction is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_stores_conform_on_one_connection(pool: PgPool) {
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    postgres_conforms(one.clone()).await;
+    one.close().await;
+}
+
+async fn postgres_conforms(pool: PgPool) {
     let w = World::new();
     w.seed().await;
     seed_pg(&pool, &w).await;

@@ -381,6 +381,42 @@ async fn ancestors_with_names(
         .collect())
 }
 
+/// Distinct targets of member links in the subtree of `root` (live and trashed) whose target
+/// still exists in `tenant` and is not a hidden purged typed-node tombstone. Fails with
+/// [`rules::too_many_member_links`] when the subtree holds more than `max` such links.
+pub(super) async fn subtree_member_targets(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    root: NodeId,
+    max: usize,
+) -> Result<HashSet<NodeId>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive sub(id, depth) as ( \
+             select id, 0 from nodes where tenant_id = $1 and id = $2 \
+             union all \
+             select c.id, sub.depth + 1 from nodes c join sub on c.parent_id = sub.id \
+             where c.tenant_id = $1 and sub.depth < 10000) \
+         select n.link_target from nodes n join sub on sub.id = n.id \
+         where n.tenant_id = $1 and n.link_kind = 'member' and n.link_target is not null \
+         and exists ( \
+             select 1 from nodes t where t.tenant_id = $1 and t.id = n.link_target \
+             and t.trash_root is distinct from ( \
+                 select r.id from nodes r where r.tenant_id = $1 and r.parent_id is null \
+             ) \
+         ) \
+         limit $3",
+    )
+    .bind(tenant.0)
+    .bind(root.0)
+    .bind((max + 1) as i64)
+    .fetch_all(conn)
+    .await?;
+    if rows.len() > max {
+        return Err(rules::too_many_member_links(max));
+    }
+    Ok(rows.into_iter().map(NodeId).collect())
+}
+
 /// The node and its descendants, parents before children. With `live_only`, trashed
 /// descendants (and what is below them) are left out.
 async fn subtree(
@@ -450,6 +486,11 @@ pub struct PgNodeStore {
     tree_turns: TreeTurns,
     /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
     trash_scan_page: std::sync::atomic::AtomicUsize,
+    /// The most member links checked when moving or restoring a subtree into another folder
+    /// (`rules::MAX_MOVE_MEMBER_LINKS`).
+    max_move_member_links: std::sync::atomic::AtomicUsize,
+    /// The key that seals paging cursors.
+    cursor_key: std::sync::RwLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for PgNodeStore {
@@ -474,7 +515,15 @@ impl PgNodeStore {
             hooks: OnceLock::new(),
             tree_turns: TreeTurns::default(),
             trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
+            max_move_member_links: std::sync::atomic::AtomicUsize::new(
+                rules::MAX_MOVE_MEMBER_LINKS,
+            ),
+            cursor_key: std::sync::RwLock::new(rand::random()),
         }
+    }
+
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sets how many trashed nodes one `list_trash_of_type` call checks (at least 1; tests use
@@ -482,6 +531,18 @@ impl PgNodeStore {
     pub fn set_trash_scan_page(&self, n: usize) {
         self.trash_scan_page
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets how many member links a move or restore into another folder checks (at least 1;
+    /// tests use a small bound).
+    pub fn set_max_move_member_links(&self, n: usize) {
+        self.max_move_member_links
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn max_move_links(&self) -> usize {
+        self.max_move_member_links
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn hooks(&self) -> Option<&dyn TypedHooks> {
@@ -1162,6 +1223,10 @@ impl NodeStore for PgNodeStore {
         let _ = self.hooks.set(hooks);
     }
 
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn root(&self, ctx: &Context) -> Result<Node> {
         let mut c = self.conn(ctx).await?;
         let sql =
@@ -1343,7 +1408,13 @@ impl NodeStore for PgNodeStore {
         order: ChildOrder,
         page: PageRequest,
     ) -> Result<Page<Node>> {
-        let after = page.cursor.as_ref().map(ChildKey::parse).transpose()?;
+        let key = self.cursor_key();
+        let op = format!("listChildren:{}:{order:?}", parent.0.simple());
+        let after = page
+            .cursor
+            .as_ref()
+            .map(|c| crate::paging::open_value::<ChildKey>(&key, &op, ctx, c))
+            .transpose()?;
         self.require(ctx, parent, Role::View).await?;
         let p = self.live(ctx, parent).await?;
         // A typed node lists the children its type makes (database branches, card P-3).
@@ -1374,44 +1445,52 @@ impl NodeStore for PgNodeStore {
                   or $7::bigint is null or true) \
              order by {ord} limit $8"
         );
-        let a = after.as_ref();
-        let mut c = self.conn(ctx).await?;
-        let raw = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(ctx.tenant.0)
-            .bind(parent.0)
-            .bind(a.map(|k| k.k))
-            .bind(a.map(|k| k.n.clone()))
-            .bind(a.map(|k| k.i))
-            .bind(a.map(|k| from_micros(k.t)))
-            .bind(a.map(|k| k.s))
-            .bind((limit + 1) as i64)
-            .fetch_all(&mut *c)
-            .await?;
-        c.commit().await?;
-        let rows = raw
-            .iter()
-            .map(|r| {
-                let n = node_of(r)?.node;
-                let mut k = ChildKey::of(&n);
-                k.n = r.try_get("name_key")?;
-                Ok((k, n))
-            })
-            .collect::<Result<Vec<(ChildKey, Node)>>>()?;
-        let more = rows.len() > limit;
-        let rows: Vec<(ChildKey, Node)> = rows.into_iter().take(limit).collect();
-        let next_cursor = if more {
-            rows.last().map(|(k, _)| k.cursor())
-        } else {
-            None
-        };
-        let items = rules::visible(
-            &*self.authz,
-            self,
-            ctx,
-            rows.into_iter().map(|(_, n)| n).collect(),
-            Role::View,
+        let sql_ref = &sql;
+        let (pairs, next) = crate::paging::scan_page(
+            limit,
+            // Who sees the folder sees its children, so a full page never ends early.
+            crate::paging::DEFAULT_SCAN_PAGE.max(limit + 1),
+            after,
+            |after: Option<ChildKey>, take| async move {
+                let a = after.as_ref();
+                let mut c = self.conn(ctx).await?;
+                let raw = sqlx::query(sqlx::AssertSqlSafe(sql_ref.clone()))
+                    .bind(ctx.tenant.0)
+                    .bind(parent.0)
+                    .bind(a.map(|k| k.k))
+                    .bind(a.map(|k| k.n.clone()))
+                    .bind(a.map(|k| k.i))
+                    .bind(a.map(|k| from_micros(k.t)))
+                    .bind(a.map(|k| k.s))
+                    .bind(take as i64)
+                    .fetch_all(&mut *c)
+                    .await?;
+                c.commit().await?;
+                raw.iter()
+                    .map(|r| {
+                        let n = node_of(r)?.node;
+                        let mut k = ChildKey::of(&n);
+                        k.n = r.try_get("name_key")?;
+                        Ok((k, n))
+                    })
+                    .collect::<Result<Vec<(ChildKey, Node)>>>()
+            },
+            |(k, _): &(ChildKey, Node)| k.clone(),
+            |batch| async move {
+                let keys: HashMap<NodeId, ChildKey> =
+                    batch.iter().map(|(k, n)| (n.id, k.clone())).collect();
+                let nodes: Vec<Node> = batch.into_iter().map(|(_, n)| n).collect();
+                let seen = rules::visible(&*self.authz, self, ctx, nodes, Role::View).await?;
+                Ok(seen
+                    .into_iter()
+                    .filter_map(|n| keys.get(&n.id).cloned().map(|k| (k, n)))
+                    .collect::<Vec<(ChildKey, Node)>>())
+            },
+            |(k, _): &(ChildKey, Node)| k.clone(),
         )
         .await?;
+        let items = pairs.into_iter().map(|(_, n)| n).collect();
+        let next_cursor = next.map(|k| crate::paging::seal_value(&key, &op, ctx, &k));
         Ok(Page { items, next_cursor })
     }
 
@@ -1524,14 +1603,17 @@ impl NodeStore for PgNodeStore {
                 "a folder cannot move into itself or its own subtree",
             ));
         }
-        let mut target = None;
-        if let Some(t) = rules::member_target(&row.node)
-            && old_parent != req.parent_id
-            && self.live(ctx, t).await.is_ok()
-        {
-            self.require(ctx, t, Permission::Share).await?;
-            target = Some(t);
-        }
+        let checked_targets = if old_parent != req.parent_id {
+            let mut c = self.conn(ctx).await?;
+            let targets =
+                subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
+            c.commit().await?;
+            let list: Vec<NodeId> = targets.iter().copied().collect();
+            rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
+            targets
+        } else {
+            HashSet::new()
+        };
         let mut t = self.begin_tree(ctx).await?;
         // The shared publication lock before any node lock (`crate::publication::postgres::
         // lock_publications_shared`): a publication save takes it exclusive before its node locks.
@@ -1548,6 +1630,16 @@ impl NodeStore for PgNodeStore {
         if row.node.parent_id != Some(old_parent) {
             return Err(rules::moved_meanwhile());
         }
+        let now_targets = if old_parent != req.parent_id {
+            let now_targets =
+                subtree_member_targets(&mut t.tx, ctx.tenant, id, self.max_move_links()).await?;
+            if now_targets.iter().any(|tg| !checked_targets.contains(tg)) {
+                return Err(rules::moved_meanwhile());
+            }
+            now_targets
+        } else {
+            HashSet::new()
+        };
         let wanted = wanted.unwrap_or_else(|| row.node.name.clone());
         if old_parent == req.parent_id && row.node.name == wanted {
             drop(t);
@@ -1602,7 +1694,7 @@ impl NodeStore for PgNodeStore {
                             tg, old_parent,
                         )));
                 }
-                if target.is_some() {
+                if now_targets.contains(&tg) {
                     t.updates
                         .push(RelationshipUpdate::Touch(tuples::member_link(
                             tg,
@@ -2048,12 +2140,17 @@ impl NodeStore for PgNodeStore {
                 old_parent
             }
         };
-        if dest != old_parent
-            && let Some(tg) = rules::member_target(&row.node)
-            && self.live(ctx, tg).await.is_ok()
-        {
-            self.require(ctx, tg, Permission::Share).await?;
-        }
+        let checked_targets = if dest != old_parent {
+            let mut c = self.conn(ctx).await?;
+            let targets =
+                subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
+            c.commit().await?;
+            let list: Vec<NodeId> = targets.iter().copied().collect();
+            rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
+            targets
+        } else {
+            HashSet::new()
+        };
         let mut t = self.begin_tree(ctx).await?;
         lock_tree(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
@@ -2067,6 +2164,13 @@ impl NodeStore for PgNodeStore {
         // Restored, moved and trashed again since the checks.
         if row.node.parent_id != Some(old_parent) {
             return Err(rules::moved_meanwhile());
+        }
+        if dest != old_parent {
+            let now_targets =
+                subtree_member_targets(&mut t.tx, ctx.tenant, id, self.max_move_links()).await?;
+            if now_targets.iter().any(|tg| !checked_targets.contains(tg)) {
+                return Err(rules::moved_meanwhile());
+            }
         }
         load_live(&mut t.tx, ctx.tenant, dest).await?;
         let name = pick_name(
@@ -2134,7 +2238,8 @@ impl NodeStore for PgNodeStore {
                     )));
             }
         }
-        // The member links that come back give access again (their targets still exist).
+        // The member links that come back give access again (their targets still exist and are
+        // not hidden tombstones of purged typed nodes).
         let links: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "with recursive sub(id, depth) as ( \
                  select id, 0 from nodes where tenant_id = $1 and id = $2 \
@@ -2143,7 +2248,12 @@ impl NodeStore for PgNodeStore {
                  where c.tenant_id = $1 and c.trashed_at is null and sub.depth < 10000) \
              select n.link_target, n.parent_id from nodes n join sub on sub.id = n.id \
              where n.tenant_id = $1 and n.link_kind = 'member' \
-             and exists (select 1 from nodes t where t.tenant_id = $1 and t.id = n.link_target)",
+             and exists ( \
+                 select 1 from nodes t where t.tenant_id = $1 and t.id = n.link_target \
+                 and t.trash_root is distinct from ( \
+                     select r.id from nodes r where r.tenant_id = $1 and r.parent_id is null \
+                 ) \
+             )",
         )
         .bind(ctx.tenant.0)
         .bind(id.0)
@@ -2192,10 +2302,12 @@ impl NodeStore for PgNodeStore {
     }
 
     async fn list_trash(&self, ctx: &Context, all: bool, page: PageRequest) -> Result<Page<Node>> {
+        let key = self.cursor_key();
+        let op = if all { "listTrash:all" } else { "listTrash" };
         let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_trash_cursor)
+            .map(|c| crate::paging::open_value::<(i64, Uuid)>(&key, op, ctx, c))
             .transpose()?;
         let admin = self.is_admin(ctx).await?;
         if all && !admin {
@@ -2210,36 +2322,55 @@ impl NodeStore for PgNodeStore {
         let windows = self.windows(ctx).await?;
         let oldest = windows.oldest(all, crate::now());
         let limit = page.limit() as usize;
-        let sql = format!(
+        let budget = self
+            .trash_scan_page
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let sql_first = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
              and n.trash_root = n.id and n.trashed_at >= $2 \
-             and ($3::timestamptz is null or n.trashed_at < $3 \
-                  or (n.trashed_at = $3 and n.id > $4)) \
-             order by n.trashed_at desc, n.id limit $5"
+             order by n.trashed_at desc, n.id limit $3"
         );
-        let mut c = self.conn(ctx).await?;
-        let raw = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(ctx.tenant.0)
-            .bind(oldest)
-            .bind(after.map(|(t, _)| from_micros(t)))
-            .bind(after.map(|(_, i)| i))
-            .bind((limit + 1) as i64)
-            .fetch_all(&mut *c)
+        let sql_after = format!(
+            "select {COLS} from nodes n where n.tenant_id = $1 \
+             and n.trash_root = n.id and n.trashed_at >= $2 \
+             and (n.trashed_at < $4 or (n.trashed_at = $4 and n.id > $5)) \
+             order by n.trashed_at desc, n.id limit $3"
+        );
+        let sql_first_ref = &sql_first;
+        let sql_after_ref = &sql_after;
+        let pos = |n: &Node| (rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0);
+        let (items, next) =
+            crate::paging::scan_page(
+                limit,
+                budget,
+                after,
+                |after: Option<(i64, Uuid)>, take| async move {
+                    let mut c = self.conn(ctx).await?;
+                    let query = match after {
+                        None => sqlx::query(sqlx::AssertSqlSafe(sql_first_ref.clone())),
+                        Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after_ref.clone())),
+                    }
+                    .bind(ctx.tenant.0)
+                    .bind(oldest)
+                    .bind(take as i64);
+                    let query = match after {
+                        Some((t, i)) => query.bind(from_micros(t)).bind(i),
+                        None => query,
+                    };
+                    let raw = query.fetch_all(&mut *c).await?;
+                    c.commit().await?;
+                    raw.iter()
+                        .map(|r| Ok(node_of(r)?.node))
+                        .collect::<Result<Vec<Node>>>()
+                },
+                pos,
+                |batch| async move {
+                    rules::visible(&*self.authz, self, ctx, batch, Role::Manage).await
+                },
+                pos,
+            )
             .await?;
-        c.commit().await?;
-        let rows = raw
-            .iter()
-            .map(|r| Ok(node_of(r)?.node))
-            .collect::<Result<Vec<Node>>>()?;
-        let more = rows.len() > limit;
-        let rows: Vec<Node> = rows.into_iter().take(limit).collect();
-        let next_cursor = if more {
-            rows.last()
-                .map(|n| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
-        } else {
-            None
-        };
-        let items = rules::visible(&*self.authz, self, ctx, rows, Role::Manage).await?;
+        let next_cursor = next.map(|p| crate::paging::seal_value(&key, op, ctx, &p));
         Ok(Page { items, next_cursor })
     }
 
@@ -2250,10 +2381,12 @@ impl NodeStore for PgNodeStore {
         all: bool,
         page: PageRequest,
     ) -> Result<Page<TrashedNode>> {
-        let mut after = page
+        let key = self.cursor_key();
+        let op = format!("listTrashOfType:{all}:{}", node_type.to_lowercase());
+        let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_trash_cursor)
+            .map(|c| crate::paging::open_value::<(i64, Uuid)>(&key, &op, ctx, c))
             .transpose()?;
         let admin = self.is_admin(ctx).await?;
         if all && !admin {
@@ -2292,76 +2425,52 @@ impl NodeStore for PgNodeStore {
              and (n.trashed_at < $5 or (n.trashed_at = $5 and n.id > $6)) \
              order by n.trashed_at desc, n.id limit $3"
         );
-        // The page and its cursor come only from nodes that the caller may see: rows are read in
-        // batches and checked until one more visible node than the page holds is found or the
-        // rows end, so a cursor or an empty page never tells of a node the caller cannot manage
-        // (Kimi review of UI-3, finding 1).
         let budget = self
             .trash_scan_page
             .load(std::sync::atomic::Ordering::Relaxed);
-        let batch = (limit + 1).max(100);
-        let mut items: Vec<TrashedNode> = Vec::new();
-        let mut scanned = 0usize;
-        // When the scan page runs out before the page is full, the page ends early with a
-        // cursor after the last node checked (card LIM-1).
-        let mut ended = false;
-        loop {
-            if scanned >= budget {
-                break;
-            }
-            // Never past the scan page: the last batch reads only what is left of it.
-            let take = batch.min(budget - scanned);
-            let mut c = self.conn(ctx).await?;
-            let query = match after {
-                None => sqlx::query(sqlx::AssertSqlSafe(sql_first.clone())),
-                Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after.clone())),
-            }
-            .bind(ctx.tenant.0)
-            .bind(oldest)
-            .bind(take as i64)
-            .bind(node_type);
-            let query = match after {
-                Some((t, i)) => query.bind(from_micros(t)).bind(i),
-                None => query,
-            };
-            let raw = query.fetch_all(&mut *c).await?;
-            c.commit().await?;
-            let read = raw.len();
-            scanned += read;
-            let rows = raw
-                .iter()
-                .map(|r| {
-                    let row = node_of(r)?;
-                    let root = row.trash_root.ok_or_else(|| {
-                        Error::Internal("nodes: a trashed node without a root".into())
-                    })?;
-                    Ok((row.node, root))
-                })
-                .collect::<Result<Vec<(Node, NodeId)>>>()?;
-            if let Some((n, _)) = rows.last() {
-                after = Some((rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0));
-            }
-            items.extend(rules::managed_in_root(&*self.authz, self, ctx, rows).await?);
-            if read < take {
-                ended = true;
-                break;
-            }
-            if items.len() > limit {
-                break;
-            }
-        }
-        let next_cursor = if items.len() > limit {
-            items.truncate(limit);
-            items.last().map(|t| {
-                rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
-            })
-        } else if !ended && scanned > 0 {
-            // The scan page ran out before the page was full: go on after the last node checked
-            // (`after` is the last row read).
-            after.map(|(t, i)| rules::trash_cursor(from_micros(t), NodeId(i)))
-        } else {
-            None
-        };
+        let sql_first_ref = &sql_first;
+        let sql_after_ref = &sql_after;
+        let (items, next) = crate::paging::scan_page(
+            limit,
+            budget,
+            after,
+            |after: Option<(i64, Uuid)>, take| async move {
+                let mut c = self.conn(ctx).await?;
+                let query = match after {
+                    None => sqlx::query(sqlx::AssertSqlSafe(sql_first_ref.clone())),
+                    Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after_ref.clone())),
+                }
+                .bind(ctx.tenant.0)
+                .bind(oldest)
+                .bind(take as i64)
+                .bind(node_type);
+                let query = match after {
+                    Some((t, i)) => query.bind(from_micros(t)).bind(i),
+                    None => query,
+                };
+                let raw = query.fetch_all(&mut *c).await?;
+                c.commit().await?;
+                raw.iter()
+                    .map(|r| {
+                        let row = node_of(r)?;
+                        let root = row.trash_root.ok_or_else(|| {
+                            Error::Internal("nodes: a trashed node without a root".into())
+                        })?;
+                        Ok((row.node, root))
+                    })
+                    .collect::<Result<Vec<(Node, NodeId)>>>()
+            },
+            |(n, _): &(Node, NodeId)| (rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0),
+            |batch| async move { rules::managed_in_root(&*self.authz, self, ctx, batch).await },
+            |t: &TrashedNode| {
+                (
+                    rules::micros(t.node.trashed_at.unwrap_or(t.node.updated_at)),
+                    t.node.id.0,
+                )
+            },
+        )
+        .await?;
+        let next_cursor = next.map(|p| crate::paging::seal_value(&key, &op, ctx, &p));
         Ok(Page { items, next_cursor })
     }
 

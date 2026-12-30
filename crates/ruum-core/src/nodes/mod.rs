@@ -401,6 +401,11 @@ pub trait NodeStore: Send + Sync {
         let _ = hooks;
     }
 
+    /// Sets the key that seals paging cursors (derived from `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     /// The root folder of the tenant.
     async fn root(&self, ctx: &Context) -> Result<Node>;
     async fn create(&self, ctx: &Context, req: NewNode) -> Result<Written<Node>>;

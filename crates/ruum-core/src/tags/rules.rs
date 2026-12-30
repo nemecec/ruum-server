@@ -117,6 +117,16 @@ impl TagCaller {
         check_scope_write(ctx)
     }
 
+    /// Whether the caller may attach and detach `tag` without seeing it on a node: this same actor
+    /// made the tag and may still write tags. A new tag is on no node yet, so a limited caller
+    /// could else never use a tag that it made.
+    ///
+    /// The actor is the same principal acting for the same user. An agent does not get this for
+    /// the tags of its user or of the user's other agents: its scope hides those from it.
+    pub fn links_unseen(&self, ctx: &Context, tag: &Tag) -> bool {
+        tag.created_by == ctx.actor && self.check_write(ctx).is_ok()
+    }
+
     /// Checks that the caller may delete `tag`: a tenant admin, or the creator of the tag while
     /// it can still edit team content (decision 0003-1).
     pub fn check_delete(&self, ctx: &Context, tag: &Tag) -> Result<()> {
@@ -194,6 +204,62 @@ mod tests {
             scope: None,
             idempotency_key: None,
         }
+    }
+
+    /// The rule of [`TagCaller::links_unseen`]: only the actor that made the tag, and only while
+    /// it may write tags.
+    #[test]
+    fn only_the_maker_links_a_tag_it_does_not_see() {
+        let user = UserId::new();
+        let agent = |id: uuid::Uuid, max_role| Context {
+            actor: Actor {
+                actor: crate::actor::PrincipalRef {
+                    kind: PrincipalKind::Agent,
+                    id: crate::ids::PrincipalId(id),
+                },
+                on_behalf_of: Some(user),
+            },
+            scope: Some(crate::authz::Scope {
+                subtree: None,
+                max_role,
+                expires_at: None,
+            }),
+            ..user_ctx(user)
+        };
+        let id = uuid::Uuid::now_v7();
+        let ctx = agent(id, Role::Edit);
+        let made_by = |actor| Tag {
+            id: TagId::new(),
+            tenant_id: ctx.tenant,
+            name: "t".into(),
+            color: None,
+            created_by: actor,
+            created_at: crate::now(),
+        };
+        let own = made_by(ctx.actor);
+        let links = |c: &Context, role, content, tag: &Tag| {
+            TagCaller::new(c, Some(role), content).links_unseen(c, tag)
+        };
+        let edit = Some(Role::Edit);
+        assert!(links(&ctx, MemberRole::Member, edit, &own));
+        // The scope or the membership no longer lets the agent write tags.
+        assert!(!links(
+            &agent(id, Role::View),
+            MemberRole::Member,
+            edit,
+            &own
+        ));
+        assert!(!links(&ctx, MemberRole::Member, Some(Role::View), &own));
+        assert!(!links(&ctx, MemberRole::Guest, None, &own));
+        // Another agent of the same user, the user, and a tag of the user.
+        let other = agent(uuid::Uuid::now_v7(), Role::Edit);
+        assert!(!links(&other, MemberRole::Member, edit, &own));
+        assert!(!links(
+            &ctx,
+            MemberRole::Member,
+            edit,
+            &made_by(Actor::user(user))
+        ));
     }
 
     /// Decision 0003-1: view and comment members see every tag but create and change none;

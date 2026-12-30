@@ -31,6 +31,8 @@ pub struct PgSharingStore {
     authz: Arc<dyn Authz>,
     nodes: Arc<dyn NodeStore>,
     freshness: Arc<dyn authz::Freshness>,
+    /// The key that seals paging cursors.
+    cursor_key: std::sync::RwLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for PgSharingStore {
@@ -219,18 +221,272 @@ async fn lock_member_role(
     .await?)
 }
 
+/// The role and content role of the caller's effective user, locked `for share` (rank 5 in
+/// `tenants::hold`). `404` for a person who is no more in the tenant: a removed person changes
+/// no rights (card PEOPLE; Kimi PEOPLE-R2-1).
+async fn lock_caller_access(
+    conn: &mut PgConnection,
+    ctx: &Context,
+) -> Result<Option<(MemberRole, Option<Role>)>> {
+    let Some(user) = ctx.actor.effective_user() else {
+        return Ok(None);
+    };
+    let access: Option<(MemberRole, Option<Role>)> = sqlx::query_as(
+        "select role, content_role from memberships where tenant_id = $1 AND user_id = $2 \
+         for share",
+    )
+    .bind(ctx.tenant.0)
+    .bind(user.0)
+    .fetch_optional(conn)
+    .await?;
+    access.map(Some).ok_or_else(|| Error::not_found("tenant"))
+}
+
 /// The role of the caller's effective user, locked `for share`. `404` for a person who is no more
-/// in the tenant: the check of the permission can be older than a removal, and a removed person
-/// gives no rights, least of all to their own address (card PEOPLE; Kimi PEOPLE-R2-1).
+/// in the tenant.
 pub(crate) async fn caller_role(
     conn: &mut PgConnection,
     ctx: &Context,
 ) -> Result<Option<MemberRole>> {
-    let Some(user) = ctx.actor.effective_user() else {
-        return Ok(None);
+    Ok(lock_caller_access(conn, ctx).await?.map(|(r, _)| r))
+}
+
+/// The Postgres facts that a pre-lock permission check on `node` rests on: the caller's
+/// membership and content role, the tenant's `members_can_share` policy, the node's ancestor
+/// chain with each `editors_can_share` setting, and the caller's direct or `tenant_members`
+/// grants along that chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RightsSnapshot {
+    access: Option<(MemberRole, Option<Role>)>,
+    members_can_share: bool,
+    chain: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<bool>)>,
+    grants: Vec<(uuid::Uuid, Role)>,
+}
+
+/// `(id, parent_id, editors_can_share)` from `node` up to the tenant root, read on `conn`.
+async fn node_chain(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<bool>)>> {
+    Ok(sqlx::query_as(
+        "with recursive chain(id, parent_id, editors_can_share, depth) as ( \
+             select id, parent_id, editors_can_share, 0 \
+             from nodes where tenant_id = $1 AND id = $2 and trashed_at is null \
+             union all \
+             select n.id, n.parent_id, n.editors_can_share, c.depth + 1 \
+             from nodes n join chain c on n.id = c.parent_id \
+             where n.tenant_id = $1 AND c.depth < 128 \
+         ) \
+         select id, parent_id, editors_can_share from chain order by depth",
+    )
+    .bind(tenant.0)
+    .bind(node.0)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Reads the facts that affect `ctx`'s right on `node` on `conn`, without taking row locks.
+/// Missing rows yield empty/default fields so the engine check that follows produces the
+/// canonical error (`404`, `403`, or `scope_exceeded`).
+async fn read_rights_on(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    node: NodeId,
+) -> Result<RightsSnapshot> {
+    let access: Option<(MemberRole, Option<Role>)> = match ctx.actor.effective_user() {
+        Some(u) => {
+            sqlx::query_as(
+                "select role, content_role from memberships \
+             where tenant_id = $1 AND user_id = $2",
+            )
+            .bind(ctx.tenant.0)
+            .bind(u.0)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        None => None,
     };
-    let role = lock_member_role(conn, ctx.tenant, user).await?;
-    role.map(Some).ok_or_else(|| Error::not_found("tenant"))
+    let members_can_share =
+        sqlx::query_scalar::<_, serde_json::Value>("select settings from tenants where id = $1")
+            .bind(ctx.tenant.0)
+            .fetch_optional(&mut *conn)
+            .await?
+            .and_then(|v| serde_json::from_value::<TenantPolicy>(v).ok())
+            .map(|p| p.members_can_share)
+            .unwrap_or(true);
+    let chain = node_chain(&mut *conn, ctx.tenant, node).await?;
+    let chain_ids: Vec<uuid::Uuid> = chain.iter().map(|(id, _, _)| *id).collect();
+    let grants: Vec<(uuid::Uuid, Role)> = if chain_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select id, role from grants where tenant_id = $1 AND node_id = any($2) \
+             and ((grantee_kind = 'user' and grantee_user_id = $3) \
+                  or grantee_kind = 'tenant_members') \
+             order by id",
+        )
+        .bind(ctx.tenant.0)
+        .bind(&chain_ids)
+        .bind(ctx.actor.effective_user().map(|u| u.0))
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    Ok(RightsSnapshot {
+        access,
+        members_can_share,
+        chain,
+        grants,
+    })
+}
+
+async fn read_rights_snapshot(
+    pool: &PgPool,
+    ctx: &Context,
+    node: NodeId,
+) -> Result<RightsSnapshot> {
+    let mut tx = begin(pool, ctx).await?;
+    let snap = read_rights_on(&mut tx, ctx, node).await?;
+    tx.commit().await?;
+    Ok(snap)
+}
+
+/// Locks the caller's direct and `tenant_members` grants along `chain_ids` in `id` order
+/// (`for share`, rank 6 in `tenants::hold`).
+async fn lock_caller_grants(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    chain_ids: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, Role)>> {
+    if chain_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "select id, role from grants where tenant_id = $1 AND node_id = any($2) \
+         and ((grantee_kind = 'user' and grantee_user_id = $3) \
+              or grantee_kind = 'tenant_members') \
+         order by id for share",
+    )
+    .bind(ctx.tenant.0)
+    .bind(chain_ids)
+    .bind(ctx.actor.effective_user().map(|u| u.0))
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Locks the target grant and the caller's direct and `tenant_members` grants along `chain_ids`
+/// in one `order by id for update` query (rank 6 in `tenants::hold`), so multiple rows of
+/// `grants` are always locked in `id` order and the target row is never upgraded from `for share`.
+async fn lock_target_and_caller_grants(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    node: NodeId,
+    grant: GrantId,
+    chain_ids: &[uuid::Uuid],
+) -> Result<(Grant, Vec<(uuid::Uuid, Role)>)> {
+    let rows = sqlx::query(concat!(
+        "select ",
+        grant_columns!(),
+        " from grants where tenant_id = $1 AND ( \
+             (node_id = $2 and id = $3) \
+             or (node_id = any($4) and ( \
+                 (grantee_kind = 'user' and grantee_user_id = $5) \
+                 or grantee_kind = 'tenant_members')) \
+         ) order by id for update"
+    ))
+    .bind(ctx.tenant.0)
+    .bind(node.0)
+    .bind(grant.0)
+    .bind(chain_ids)
+    .bind(ctx.actor.effective_user().map(|u| u.0))
+    .fetch_all(conn)
+    .await?;
+    let caller = ctx.actor.effective_user();
+    let mut target = None;
+    let mut caller_grants = Vec::new();
+    for row in &rows {
+        let g = grant_of(row)?;
+        let is_caller_grant = chain_ids.contains(&g.node_id.0)
+            && match &g.grantee {
+                Grantee::User { id } => caller == Some(*id),
+                Grantee::TenantMembers => true,
+                Grantee::Email { .. } => false,
+            };
+        if is_caller_grant {
+            caller_grants.push((g.id.0, g.role));
+        }
+        if g.node_id == node && g.id == grant {
+            target = Some(g);
+        }
+    }
+    let target = target.ok_or_else(|| Error::not_found("grant"))?;
+    Ok((target, caller_grants))
+}
+
+/// Checks under the lock of `node` that nothing changed in what the permission check before the
+/// lock rested on (`before`), and locks the caller's grants (rank 6). `access` comes from
+/// [`lock_caller_access`] (rank 5), `policy` from the same transaction. `409` when something
+/// changed: the caller reads the current state and tries again.
+async fn recheck_rights(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    node: NodeId,
+    access: Option<(MemberRole, Option<Role>)>,
+    policy: &TenantPolicy,
+    before: &RightsSnapshot,
+) -> Result<()> {
+    let chain = node_chain(&mut *conn, ctx.tenant, node).await?;
+    let chain_ids: Vec<uuid::Uuid> = chain.iter().map(|(id, _, _)| *id).collect();
+    let grants = lock_caller_grants(conn, ctx, &chain_ids).await?;
+    same_rights(
+        before,
+        &RightsSnapshot {
+            access,
+            members_can_share: policy.members_can_share,
+            chain,
+            grants,
+        },
+    )
+}
+
+/// `409` unless the two snapshots are the same.
+fn same_rights(before: &RightsSnapshot, now: &RightsSnapshot) -> Result<()> {
+    if now != before {
+        return Err(rules::rights_changed());
+    }
+    Ok(())
+}
+
+/// Locks the caller's membership (rank 5), then the grant and the caller's own grants (rank 6),
+/// for a change of the grant under the lock of its node. The rights and the role of the grant
+/// must be those of the check before the lock. Returns the locked grant.
+async fn lock_grant_for_change(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    node: NodeId,
+    grant: GrantId,
+    old_role: Role,
+    before: &RightsSnapshot,
+) -> Result<Grant> {
+    // A person whose removal came first changes no right (card PEOPLE).
+    let access = lock_caller_access(&mut *conn, ctx).await?;
+    let policy = policy_of(&mut *conn, ctx.tenant).await?;
+    let chain = node_chain(&mut *conn, ctx.tenant, node).await?;
+    let chain_ids: Vec<uuid::Uuid> = chain.iter().map(|(id, _, _)| *id).collect();
+    let (old, grants) = lock_target_and_caller_grants(conn, ctx, node, grant, &chain_ids).await?;
+    same_rights(
+        before,
+        &RightsSnapshot {
+            access,
+            members_can_share: policy.members_can_share,
+            chain,
+            grants,
+        },
+    )?;
+    if old.role != old_role {
+        return Err(rules::rights_changed());
+    }
+    Ok(old)
 }
 
 async fn append(
@@ -278,6 +534,8 @@ pub async fn remove_member_sharing(
     user: UserId,
 ) -> Result<Option<i64>> {
     let mut updates = Vec::new();
+    // Change grants (rank 6) and share links (rank 7) before appending journal entries (rank 9),
+    // following the lock order in `tenants::hold`.
     let grants = sqlx::query(concat!(
         "delete from grants where tenant_id = $1 AND grantee_kind = 'user' \
          and grantee_user_id = $2 returning ",
@@ -285,6 +543,19 @@ pub async fn remove_member_sharing(
     ))
     .bind(ctx.tenant.0)
     .bind(user.0)
+    .fetch_all(&mut *conn)
+    .await?;
+    let links = sqlx::query(concat!(
+        "update share_links set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
+         revoked_obo = $5 where tenant_id = $1 AND coalesce(created_obo, created_by) = $2 \
+         and revoked_at is null returning ",
+        link_columns!()
+    ))
+    .bind(ctx.tenant.0)
+    .bind(user.0)
+    .bind(ctx.actor.actor.kind)
+    .bind(ctx.actor.actor.id.0)
+    .bind(ctx.actor.on_behalf_of.map(|u| u.0))
     .fetch_all(&mut *conn)
     .await?;
     for row in &grants {
@@ -305,19 +576,6 @@ pub async fn remove_member_sharing(
             tuples::grant_subject_user(user),
         )));
     }
-    let links = sqlx::query(concat!(
-        "update share_links set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
-         revoked_obo = $5 where tenant_id = $1 AND coalesce(created_obo, created_by) = $2 \
-         and revoked_at is null returning ",
-        link_columns!()
-    ))
-    .bind(ctx.tenant.0)
-    .bind(user.0)
-    .bind(ctx.actor.actor.kind)
-    .bind(ctx.actor.actor.id.0)
-    .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-    .fetch_all(&mut *conn)
-    .await?;
     for row in &links {
         let l = link_of(row)?;
         let revision = node_revision(conn, ctx.tenant, l.node_id).await?;
@@ -440,6 +698,7 @@ impl PgSharingStore {
             authz,
             nodes,
             freshness,
+            cursor_key: std::sync::RwLock::new(rand::random()),
         }
     }
 
@@ -447,6 +706,10 @@ impl PgSharingStore {
     pub fn with_freshness(mut self, freshness: Arc<dyn authz::Freshness>) -> Self {
         self.freshness = freshness;
         self
+    }
+
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
     }
 
     async fn after_commit(&self, tenant: TenantId, ids: &[i64]) {
@@ -484,33 +747,33 @@ impl PgSharingStore {
         Ok(())
     }
 
-    /// Loads a grant and locks its row until the commit (`for update`), so two concurrent
-    /// changes of one grant run one after the other and the second sees the role the first
-    /// wrote. The role checks ([`rules::check_change`]) then run on the locked role.
-    async fn load_grant(
+    /// Reads a grant's current role without locking, before the engine check runs outside any
+    /// transaction.
+    async fn peek_grant_role(
         &self,
         conn: &mut PgConnection,
         tenant: TenantId,
         node: NodeId,
         grant: GrantId,
-    ) -> Result<Grant> {
-        let row = sqlx::query(concat!(
-            "select ",
-            grant_columns!(),
-            " from grants where tenant_id = $1 AND node_id = $2 and id = $3 for update"
-        ))
+    ) -> Result<Role> {
+        sqlx::query_scalar(
+            "select role from grants where tenant_id = $1 AND node_id = $2 and id = $3",
+        )
         .bind(tenant.0)
         .bind(node.0)
         .bind(grant.0)
         .fetch_optional(conn)
         .await?
-        .ok_or_else(|| Error::not_found("grant"))?;
-        grant_of(&row)
+        .ok_or_else(|| Error::not_found("grant"))
     }
 }
 
 #[async_trait]
 impl SharingStore for PgSharingStore {
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn list_grants(
         &self,
         ctx: &Context,
@@ -568,6 +831,7 @@ impl SharingStore for PgSharingStore {
         // The limits count every call, also refused ones, in their own committed transaction
         // (decision 0003-2), so probing with refused calls is limited too.
         self.count_add_grant(ctx).await?;
+        let before = read_rights_snapshot(&self.pool, ctx, node).await?;
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, role).await?;
         let email = rules::check_grantee(&grantee)?;
         let grantee = match email {
@@ -598,39 +862,45 @@ impl SharingStore for PgSharingStore {
             Some(u) => member_role(&mut tx, ctx.tenant, u).await?.map(|r| (u, r)),
             None => None,
         };
-        let caller_role = caller_role(&mut tx, ctx).await?;
-        let grantee = match grantee {
+        let caller_access = lock_caller_access(&mut tx, ctx).await?;
+        let caller_role = caller_access.map(|(r, _)| r);
+        let (grantee, guest_email_refused) = match grantee {
             Grantee::Email { email } if is_inside(caller_role) => {
                 // (a) A caller who may list the members gets a user grant for the verified
                 // email of a person of the tenant; the answer tells them nothing new.
                 match holder {
-                    Some((id, _)) => Grantee::User { id },
-                    None => Grantee::Email { email },
+                    Some((id, _)) => (Grantee::User { id }, false),
+                    None => (Grantee::Email { email }, false),
                 }
             }
             Grantee::Email { email } => {
                 // (a') A guest caller (or an agent of a guest) always gets an email grant, and
                 // while guests are off the same refusal for every email, so a guest cannot
                 // tell the email of a member from any other.
-                if !policy.allow_guests {
-                    return Err(rules::guests_refused());
-                }
-                Grantee::Email { email }
+                (Grantee::Email { email }, !policy.allow_guests)
             }
-            other => other,
+            other => (other, false),
         };
+        // Lock the target's membership row at rank 5 (before locking `grants` at rank 6) so a
+        // concurrent `removeMember` never misses this grant (backlog S-53).
+        let target_role_in_tenant = match &grantee {
+            Grantee::User { id } => Some(lock_member_role(&mut tx, ctx.tenant, *id).await?),
+            _ => None,
+        };
+        recheck_rights(&mut tx, ctx, node, caller_access, &policy, &before).await?;
+        if guest_email_refused {
+            return Err(rules::guests_refused());
+        }
         let mut updates = Vec::new();
         match &grantee {
-            Grantee::User { id } => {
+            Grantee::User { .. } => {
                 // A grant by user ID only reaches people already in the tenant (members and
                 // guests). It never makes a guest: that would show a stranger's email to the
                 // tenant (listMembers) and put the tenant in their list unasked. People from
                 // outside come in through an email grant or an invitation, which bind by token
                 // or verified email. An unknown ID and a user of another tenant get the same
                 // answer, so the call tells nothing about other tenants' users.
-                // Lock the membership row `for share` so a concurrent `removeMember` never
-                // misses this grant (backlog S-53).
-                let role_in_tenant = lock_member_role(&mut tx, ctx.tenant, *id).await?;
+                let role_in_tenant = target_role_in_tenant.flatten();
                 if role_in_tenant.is_none() {
                     return Err(rules::no_such_user());
                 }
@@ -759,12 +1029,16 @@ impl SharingStore for PgSharingStore {
     ) -> Result<Written<Grant>> {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
+        let mut peek = begin(&self.pool, ctx).await?;
+        let old_role = self
+            .peek_grant_role(&mut peek, ctx.tenant, node, grant)
+            .await?;
+        let before = read_rights_on(&mut peek, ctx, node).await?;
+        peek.commit().await?;
+        rules::check_change(&*self.authz, &*self.nodes, ctx, node, old_role, Some(role)).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
-        // A person whose removal came first changes no right (card PEOPLE).
-        caller_role(&mut tx, ctx).await?;
-        let old = self.load_grant(&mut tx, ctx.tenant, node, grant).await?;
-        rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, Some(role)).await?;
+        let old = lock_grant_for_change(&mut tx, ctx, node, grant, old_role, &before).await?;
         sqlx::query(
             "update grants set role = $3::grant_role, updated_at = now(), updated_kind = $4, \
              updated_by = $5, updated_obo = $6 where tenant_id = $1 AND id = $2",
@@ -826,10 +1100,16 @@ impl SharingStore for PgSharingStore {
     ) -> Result<Written<()>> {
         rules::refuse_share_links(ctx)?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::View).await?;
+        let mut peek = begin(&self.pool, ctx).await?;
+        let old_role = self
+            .peek_grant_role(&mut peek, ctx.tenant, node, grant)
+            .await?;
+        let before = read_rights_on(&mut peek, ctx, node).await?;
+        peek.commit().await?;
+        rules::check_change(&*self.authz, &*self.nodes, ctx, node, old_role, None).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
-        let old = self.load_grant(&mut tx, ctx.tenant, node, grant).await?;
-        rules::check_change(&*self.authz, &*self.nodes, ctx, node, old.role, None).await?;
+        let old = lock_grant_for_change(&mut tx, ctx, node, grant, old_role, &before).await?;
         sqlx::query("delete from grants where tenant_id = $1 AND id = $2")
             .bind(ctx.tenant.0)
             .bind(grant.0)
@@ -900,13 +1180,15 @@ impl SharingStore for PgSharingStore {
         node: NodeId,
         req: NewShareLink,
     ) -> Result<Written<ShareLink>> {
+        let before = read_rights_snapshot(&self.pool, ctx, node).await?;
         rules::check_grant(&*self.authz, &*self.nodes, ctx, node, req.role.as_role()).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, _) = lock_node(&mut tx, ctx.tenant, node).await?;
         // A removal of the person ends their links: it waits for this one, or it came first
         // (card PEOPLE).
-        caller_role(&mut tx, ctx).await?;
+        let access = lock_caller_access(&mut tx, ctx).await?;
         let policy = policy_of(&mut tx, ctx.tenant).await?;
+        recheck_rights(&mut tx, ctx, node, access, &policy, &before).await?;
         rules::check_new_link(&policy, &req, crate::now())?;
         let token = rules::new_link_token();
         let password_hash = req
@@ -970,28 +1252,40 @@ impl SharingStore for PgSharingStore {
 
     async fn revoke_share_link(&self, ctx: &Context, link: ShareLinkId) -> Result<Written<()>> {
         rules::refuse_share_links(ctx)?;
+        let mut peek = begin(&self.pool, ctx).await?;
+        let node_id = NodeId(
+            sqlx::query_scalar(
+                "select node_id from share_links where tenant_id = $1 AND id = $2 \
+                 and revoked_at is null",
+            )
+            .bind(ctx.tenant.0)
+            .bind(link.0)
+            .fetch_optional(&mut *peek)
+            .await?
+            .ok_or_else(|| Error::not_found("share link"))?,
+        );
+        let before = read_rights_on(&mut peek, ctx, node_id).await?;
+        peek.commit().await?;
+        authz::require(&*self.authz, &*self.nodes, ctx, node_id, Permission::Share).await?;
         let mut tx = begin(&self.pool, ctx).await?;
+        // Lock order (`tenants::hold`): nodes (4) -> memberships (5) -> grants (6) -> share_links (7).
+        let (revision, _) = lock_node(&mut tx, ctx.tenant, node_id).await?;
+        let access = lock_caller_access(&mut tx, ctx).await?;
+        let policy = policy_of(&mut tx, ctx.tenant).await?;
+        recheck_rights(&mut tx, ctx, node_id, access, &policy, &before).await?;
         let row = sqlx::query(concat!(
             "select ",
             link_columns!(),
-            " from share_links where tenant_id = $1 AND id = $2 \
+            " from share_links where tenant_id = $1 AND id = $2 and node_id = $3 \
              and revoked_at is null for update"
         ))
         .bind(ctx.tenant.0)
         .bind(link.0)
+        .bind(node_id.0)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::not_found("share link"))?;
         let l = link_of(&row)?;
-        authz::require(
-            &*self.authz,
-            &*self.nodes,
-            ctx,
-            l.node_id,
-            Permission::Share,
-        )
-        .await?;
-        let (revision, _) = lock_node(&mut tx, ctx.tenant, l.node_id).await?;
         sqlx::query(
             "update share_links set revoked_at = now(), revoked_kind = $3, revoked_by = $4, \
              revoked_obo = $5 where tenant_id = $1 AND id = $2",
@@ -1067,7 +1361,7 @@ impl SharingStore for PgSharingStore {
         let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_shared_cursor)
+            .map(|c| rules::open_shared_cursor(&self.cursor_key(), ctx, c))
             .transpose()?;
         // Agents are bound to one tenant and see only its items.
         let only_tenant = ctx.scope.as_ref().map(|_| ctx.tenant.0);
@@ -1179,7 +1473,7 @@ impl SharingStore for PgSharingStore {
         Ok(Page {
             items,
             next_cursor: if more {
-                last.map(|(at, n)| rules::shared_cursor(at, n))
+                last.map(|(at, n)| rules::seal_shared_cursor(&self.cursor_key(), ctx, at, n))
             } else {
                 None
             },
@@ -1194,6 +1488,7 @@ impl SharingStore for PgSharingStore {
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
         rules::refuse_share_links(ctx)?;
+        let before = read_rights_snapshot(&self.pool, ctx, node).await?;
         authz::require(&*self.authz, &*self.nodes, ctx, node, Permission::Manage).await?;
         let mut tx = begin(&self.pool, ctx).await?;
         let (revision, old): (i64, Option<bool>) = sqlx::query_as(
@@ -1205,6 +1500,9 @@ impl SharingStore for PgSharingStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::not_found("node"))?;
+        let access = lock_caller_access(&mut tx, ctx).await?;
+        let policy = policy_of(&mut tx, ctx.tenant).await?;
+        recheck_rights(&mut tx, ctx, node, access, &policy, &before).await?;
         if if_revision.is_some_and(|r| r != revision) {
             return Err(Error::api(
                 ErrorCode::PreconditionFailed,

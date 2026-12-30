@@ -156,6 +156,12 @@ pub struct SharedItem {
 
 #[async_trait]
 pub trait SharingStore: Send + Sync {
+    /// Sets the key that seals the cursors of "Shared with me" (derived from
+    /// `TokenIssuer::derive_key`).
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        let _ = key;
+    }
+
     /// The direct and inherited grants on a node. Needs `view` on the node.
     async fn list_grants(
         &self,

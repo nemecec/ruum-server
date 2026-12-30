@@ -3,6 +3,6 @@
 # no right, least of all to their own address. Needs DATABASE_URL.
 DESCRIPTION="a removed caller still grants in Postgres"
 FILE="crates/ruum-core/src/sharing/postgres.rs"
-PERL='s/role\.map\(Some\)\.ok_or_else\(\|\| Error::not_found\("tenant"\)\)/Ok(role)/'
+PERL='s/access\.map\(Some\)\.ok_or_else\(\|\| Error::not_found\("tenant"\)\)/Ok(access)/'
 TESTS="-p ruum-core --lib tenants::tests::email_grants::postgres_a_removed_person_gives_themselves_nothing -- --exact"
 PLACEHOLDER=0
