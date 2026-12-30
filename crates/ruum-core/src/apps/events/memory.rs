@@ -203,15 +203,16 @@ impl EventStore for MemoryEventStore {
                 return Ok(Published::RateLimited(wait));
             }
         };
-        let same = |o: &&mut Event| e.key_hash.is_some() && o.key_hash == e.key_hash;
+        let same = |o: &&Event| e.key_hash.is_some() && o.key_hash == e.key_hash;
+        let mut old_key = None;
         if let Some(old) = rows
             .events
-            .values_mut()
+            .values()
             .filter(|o| o.row.app == e.app)
             .find(same)
         {
             if old.row.published_at + KEY_KEPT <= now {
-                old.key_hash = None;
+                old_key = Some(old.row.id);
             } else if old.content_hash != e.content_hash {
                 return Ok(Published::KeyReused);
             } else {
@@ -238,24 +239,32 @@ impl EventStore for MemoryEventStore {
             .collect();
         if !subs.is_empty() {
             let cost = e.content.len() as i64 + ROW_BYTES * (1 + subs.len() as i64);
-            let mut need = rows.stored() + cost - limits.bytes(total);
+            let need = rows.stored() + cost - limits.bytes(total);
+            let (mut freed, mut touched, mut more) = (0, 0, false);
             // Choose first: a refused publish changes nothing.
             let mut gone = Vec::new();
-            for id in rows.settled() {
+            let settled = if need > 0 { rows.settled() } else { Vec::new() };
+            for id in settled {
                 let old = &rows.events[&id];
-                if need <= 0 {
-                    break;
-                }
                 if old.emptied {
                     continue;
+                }
+                if freed >= need {
+                    break;
+                }
+                if touched >= BATCH as usize {
+                    more = true;
+                    break;
                 }
                 let deliveries = rows.deliveries.values().filter(|d| d.event == id).count();
                 let keep = old.key_hash.is_some() && old.row.published_at + KEY_KEPT > now;
                 let rows_gone = deliveries as i64 + i64::from(!keep);
-                need -= old.row.content.len() as i64 + ROW_BYTES * rows_gone;
+                freed += old.row.content.len() as i64 + ROW_BYTES * rows_gone;
+                touched += deliveries + 1;
                 gone.push((id, keep));
             }
-            if need > 0 {
+            let room = room(need, cost, freed, more);
+            if room == Room::Full {
                 return Ok(Published::StorageFull);
             }
             for (id, keep) in gone {
@@ -266,6 +275,12 @@ impl EventStore for MemoryEventStore {
                     old.row.content = Vec::new();
                     old.emptied = true;
                 }
+            }
+            if room == Room::MakeMore {
+                return Ok(Published::MakingRoom);
+            }
+            if let Some(old) = old_key.and_then(|id| rows.events.get_mut(&id)) {
+                old.key_hash = None;
             }
             let person = e
                 .on_behalf_of
@@ -573,13 +588,13 @@ impl EventStore for MemoryEventStore {
 #[cfg(test)]
 type LookedAt = (
     Vec<(DeliveryState, Option<String>)>,
-    Vec<(bool, Option<UserId>)>,
+    Vec<(bool, Option<UserId>, bool)>,
 );
 
 #[cfg(test)]
 impl MemoryEventStore {
-    /// The deliveries, the events (whether emptied, and for whom), the number of subscriptions and
-    /// the bytes stored.
+    /// The deliveries, the events (whether emptied, for whom, whether with a key), the number of
+    /// subscriptions and the bytes stored.
     pub(super) fn look<T>(&self, t: TenantId, f: impl Fn(LookedAt, usize, i64) -> T) -> T {
         let mut all = self.lock();
         let rows = all.entry(t).or_default();
@@ -593,7 +608,7 @@ impl MemoryEventStore {
         let events = rows
             .events
             .values()
-            .map(|e| (e.emptied, e.row.on_behalf_of));
+            .map(|e| (e.emptied, e.row.on_behalf_of, e.key_hash.is_some()));
         f(
             (deliveries.collect(), events.collect()),
             rows.subs.len(),

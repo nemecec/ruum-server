@@ -30,6 +30,8 @@ struct Seen {
     /// Events with content, and those that lost it.
     events: usize,
     emptied: usize,
+    /// Events with an idempotency key.
+    keys: usize,
     people: Vec<UserId>,
     subscriptions: usize,
     stored: i64,
@@ -158,9 +160,10 @@ impl Pair {
                 .await
                 .unwrap();
         deliveries.sort();
-        let (events, emptied, subscriptions, stored): (i64, i64, i64, i64) = sqlx::query_as(
+        let (events, emptied, keys, subscriptions, stored): (i64, i64, i64, i64, i64) = sqlx::query_as(
             "select (select count(*) from app_events where tenant_id = $1 and content is not null), \
                     (select count(*) from app_events where tenant_id = $1 and content is null), \
+                    (select count(*) from app_events where tenant_id = $1 and key_hash is not null), \
                     (select count(*) from app_event_subscriptions where tenant_id = $1), \
                     coalesce((select stored_bytes from app_event_usage where tenant_id = $1), 0)",
         )
@@ -177,6 +180,7 @@ impl Pair {
             deliveries,
             events: events as usize,
             emptied: emptied as usize,
+            keys: keys as usize,
             people: sqlx::query_scalar(
                 "select on_behalf_of from app_events where tenant_id = $1 \
                  and on_behalf_of is not null order by 1",
@@ -225,6 +229,7 @@ impl MemoryEventStore {
                 deliveries,
                 emptied: events.iter().filter(|e| e.0).count(),
                 events: events.iter().filter(|e| !e.0).count(),
+                keys: events.iter().filter(|e| e.2).count(),
                 people,
                 subscriptions,
                 stored,
@@ -953,6 +958,97 @@ async fn erasure(h: &Pair) {
     assert_eq!(h.seen(t).await.people.len(), 2, "the mark is gone");
 }
 
+/// 1,100 settled events of `bytes` whose receiver is gone, and a new receiver. One publish looks at
+/// 1,000 of them. Also the first event.
+async fn many_settled(h: &Pair, bytes: usize, keys: bool) -> (TenantId, NodeId, NewEvent) {
+    let (t, u) = h.tenant().await;
+    let [shop, gone, next] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[gone], TOPIC).await;
+    let make = || NewEvent {
+        content: vec![7; bytes],
+        key_hash: keys.then(rand::random),
+        ..event(t, shop)
+    };
+    let first = make();
+    subscribers(h.a.publish(&first, &limits()).await.unwrap());
+    for _ in 1..1_100 {
+        subscribers(h.a.publish(&make(), &limits()).await.unwrap());
+    }
+    while h.a.purge_app(t, gone, BATCH).await.unwrap() > 0 {}
+    h.subscribe(t, shop, &[next], TOPIC).await;
+    (t, shop, first)
+}
+
+/// The cap falls far below what is stored (a smaller plan): events go on, and the storage comes down.
+async fn a_fallen_cap(h: &Pair) {
+    let (t, shop, _) = many_settled(h, 28, false).await;
+    let (old, cost) = (28 + ROW_BYTES, 28 + 2 * ROW_BYTES);
+    assert_eq!(h.seen(t).await.stored, 1_100 * old);
+    let l = EventLimits {
+        tenant_bytes: 3 * cost,
+        ..limits()
+    };
+    for (left, new) in [(100, 1), (1, 2), (0, 3)] {
+        subscribers(h.a.publish(&event(t, shop), &l).await.unwrap());
+        let seen = h.seen(t).await;
+        assert_eq!(seen.stored, left * old + new * cost);
+        assert_eq!(seen.count(DeliveryState::Waiting) as i64, new);
+    }
+    let seen = h.seen(t).await;
+    let p = h.a.publish(&event(t, shop), &l).await.unwrap();
+    assert_eq!(p, Published::StorageFull, "only waiting events are left");
+    assert_eq!(h.seen(t).await, seen);
+}
+
+/// Old events that free little each make room for a large one in steps, and no step is lost.
+async fn room_in_steps(h: &Pair) {
+    let (t, shop, first) = many_settled(h, 100, true).await;
+    let stored = 1_100 * (100 + ROW_BYTES);
+    let l = EventLimits {
+        tenant_bytes: stored,
+        ..limits()
+    };
+    let large = NewEvent {
+        content: vec![7; 100_000],
+        ..event(t, shop)
+    };
+    let p = h.a.publish(&large, &l).await.unwrap();
+    assert_eq!(p, Published::MakingRoom);
+    let seen = h.seen(t).await;
+    assert_eq!((seen.events, seen.emptied), (100, 1_000));
+    assert_eq!(seen.stored, stored - 100_000);
+    subscribers(h.b.publish(&large, &l).await.unwrap());
+    let seen = h.seen(t).await;
+    assert_eq!((seen.events, seen.emptied), (90, 1_011));
+    assert!(seen.stored <= stored);
+    assert_eq!(first_event(h, &first, &l).await, first.id, "its key counts");
+}
+
+/// A refused event leaves the key of an event that is older than a day.
+async fn a_refused_event_keeps_an_old_key(h: &Pair) {
+    let (t, u) = h.tenant().await;
+    let [shop, one] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[one], TOPIC).await;
+    let with_key = || NewEvent {
+        key_hash: Some([4; 32]),
+        ..event(t, shop)
+    };
+    let full = EventLimits {
+        tenant_bytes: 28 + 2 * ROW_BYTES,
+        ..limits()
+    };
+    subscribers(h.a.publish(&with_key(), &full).await.unwrap());
+    h.age(DAY + Duration::from_secs(1)).await;
+    let seen = h.seen(t).await;
+    assert_eq!(seen.keys, 1);
+    let p = h.a.publish(&with_key(), &full).await.unwrap();
+    assert_eq!(p, Published::StorageFull);
+    assert_eq!(h.seen(t).await, seen);
+    subscribers(h.a.publish(&with_key(), &limits()).await.unwrap());
+    let seen = h.seen(t).await;
+    assert_eq!((seen.events, seen.keys), (2, 1), "the key moved");
+}
+
 /// The cases whose claims must find nothing of another case, so each gets rows of its own.
 macro_rules! suite {
     ($($case:ident),*) => {
@@ -983,7 +1079,10 @@ suite!(
     other_outcomes,
     clean_up,
     purge,
-    erasure
+    erasure,
+    a_fallen_cap,
+    room_in_steps,
+    a_refused_event_keeps_an_old_key
 );
 
 // ------------------------------------------------------------------------------- only Postgres
@@ -1416,6 +1515,39 @@ async fn postgres_erasures_take_turns(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(jobs, 0);
+}
+
+/// A job that comes while a pass runs waits for the next pass, and the pass says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_pass_tells_of_a_newer_erasure(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, _) = h.tenant().await;
+    let (first, newer) = (UserId::new(), UserId::new());
+    // The erasure of the first person brings the job of the other one.
+    let sql = format!(
+        "create function newer_job() returns trigger language plpgsql as $$ begin \
+             insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants) \
+                 values (new.tenant_id, '{newer}', false); return null; end; $$; \
+         create trigger newer_job after insert on app_event_erased_people for each row \
+             when (new.user_id = '{first}') execute function newer_job();"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = system(&pool).await;
+    sqlx::query(
+        "insert into app_event_erasure_jobs (tenant_id, user_id, all_tenants) \
+         values ($1, $2, false)",
+    )
+    .bind(t)
+    .bind(first)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(h.a.erase_pending(300).await.unwrap(), "one is left");
+    assert!(!h.a.erase_pending(300).await.unwrap(), "nothing is left");
 }
 
 /// A row that comes between the last step of the purge and the end of the app makes the end fail, so

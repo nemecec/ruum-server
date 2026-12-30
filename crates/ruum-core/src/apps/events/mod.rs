@@ -17,7 +17,7 @@
 //! 2. rows of `apps`: `for key share`, and `for no key update` only in `set_subscriptions`. Postgres
 //!    lets these two stand together (`for key share` waits only for `for update`), so two apps that
 //!    listen to each other never wait for each other;
-//! 3. the tenant's row of `app_event_usage` (`for update`), then the app's row of
+//! 3. the tenant's row of `app_event_usage` (by an upsert that changes nothing), then the app's row of
 //!    `app_event_rates`;
 //! 4. subscriptions by ID, `for no key update`: the insert of a delivery takes `for key share` on
 //!    its subscription through the foreign key, which `for update` would block;
@@ -198,7 +198,8 @@ pub struct NewEvent {
     pub content_hash: [u8; 32],
 }
 
-/// The answer of [`EventStore::publish`]. Every answer but `Accepted` wrote nothing.
+/// The answer of [`EventStore::publish`]. Every answer but `Accepted` and `MakingRoom` wrote nothing,
+/// and only `Accepted` counts in the rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
     /// Stored, with one delivery for each subscriber. Without a subscriber nothing is stored but
@@ -214,8 +215,11 @@ pub enum Published {
     RateLimited(Duration),
     /// The key was used in the last 24 hours with another topic or content.
     KeyReused,
-    /// The tenant's storage is full of events that wait or failed for good.
+    /// The tenant's storage is full of events that wait or failed for good, and of idempotency keys.
     StorageFull,
+    /// The event is not stored. This call removed old settled events, up to its limit, but there are
+    /// more, and the event needs more room: try again at once.
+    MakingRoom,
 }
 
 /// A stored event.
@@ -352,7 +356,8 @@ pub struct Done {
 pub trait EventStore: Send + Sync {
     /// Makes the active subscriptions of the app exactly `wanted`. One that stays keeps its waiting
     /// deliveries and its position; one that is gone ends; an ended one that comes back starts from
-    /// now. One whose publishing app does not exist is left out. How many are active.
+    /// now. One whose publishing app does not exist is left out. No two of `wanted` may have the same
+    /// key. How many are active.
     async fn set_subscriptions(
         &self,
         tenant: TenantId,
@@ -361,7 +366,10 @@ pub trait EventStore: Send + Sync {
     ) -> Result<u32>;
 
     /// Accepts an event: counts it, makes room if need be, and stores it with one delivery for each
-    /// active subscription that matches its topic and scope, in one transaction.
+    /// active subscription that matches its topic and scope, in one transaction. One call removes
+    /// about [`BATCH`] rows for room. When the cap fell far below what is stored (a smaller plan),
+    /// that is not enough: then the event is accepted when it takes no more than the call freed, so
+    /// each publish brings the storage nearer to its cap.
     async fn publish(&self, event: &NewEvent, limits: &EventLimits) -> Result<Published>;
 
     /// Leases due deliveries, at most one of each subscription (all tenants, in turns). Leases that
@@ -398,6 +406,31 @@ pub trait EventStore: Send + Sync {
 }
 
 // -------------------------------------------------------------------------------------- rules
+
+/// What a publish does after it looked for room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    /// Removes what it chose, and stores the event.
+    Store,
+    /// Removes what it chose, and does not store the event.
+    MakeMore,
+    /// Changes nothing.
+    Full,
+}
+
+/// The settled events that a publish chose free `freed` bytes. It must free `need` bytes to end below
+/// the cap, and adds `cost`. `more`: it stopped at its limit, and other settled events are left.
+fn room(need: i64, cost: i64, freed: i64, more: bool) -> Room {
+    if freed >= need {
+        Room::Store
+    } else if !more {
+        Room::Full
+    } else if freed >= cost {
+        Room::Store
+    } else {
+        Room::MakeMore
+    }
+}
 
 /// Whether a subscription to `pattern` gets `topic`. `orders.*` means one or more further parts.
 pub fn matches(pattern: &str, topic: &str) -> bool {

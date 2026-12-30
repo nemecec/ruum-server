@@ -17,10 +17,8 @@ const LOCK_TIMEOUT: Duration = Duration::from_millis(900);
 const TENANTS_PER_ROUND: i32 = 500;
 /// The leases that ran out which one round ends.
 const EXPIRED_PER_ROUND: i64 = 100;
-/// The settled events that a publish looks at for room, at a time and in all. The smallest frees 512
-/// bytes and the largest event needs about 270 KiB, so these are enough.
+/// The settled events that a publish reads at a time when it looks for room.
 const ROOM_STEP: i64 = 50;
-const ROOM_STEPS: usize = 12;
 /// How long the sum of all tenants' storage is used again.
 const TOTAL_KEPT: Duration = Duration::from_secs(10);
 
@@ -33,6 +31,17 @@ pub struct PgEventStore {
     /// What all tenants store, and when it was read.
     total: Mutex<Option<(Instant, i64)>>,
     total_kept: Duration,
+}
+
+/// The settled events that a publish removes for room.
+#[derive(Default)]
+struct Chosen {
+    /// They lose only their content and deliveries: their idempotency keys are still needed.
+    keep: Vec<Uuid>,
+    go: Vec<Uuid>,
+    freed: i64,
+    /// The search stopped at its limit, and other settled events are left.
+    more: bool,
 }
 
 /// A locked subscription.
@@ -445,67 +454,86 @@ impl PgEventStore {
         }))
     }
 
-    /// Makes room for `need` bytes: the oldest settled events lose their content and deliveries, and
-    /// go whole when their idempotency key is not needed any more. The bytes freed; less than
-    /// `need` when there is no more.
-    async fn make_room(
+    /// Chooses the oldest settled events until they free `need` bytes, there are no more, or they
+    /// have about [`BATCH`] rows. It changes nothing.
+    async fn choose_room(
         tx: &mut Tx,
         tenant: TenantId,
         need: i64,
         now: OffsetDateTime,
-    ) -> Result<i64> {
-        let mut freed = 0;
-        for _ in 0..ROOM_STEPS {
+    ) -> Result<Chosen> {
+        let mut chosen = Chosen::default();
+        let mut touched = 0;
+        let mut after = (OffsetDateTime::UNIX_EPOCH, Uuid::nil());
+        loop {
             let rows = sqlx::query(
-                "select e.id, e.bytes, e.key_hash is not null and e.published_at > $2 as keep, \
+                "select e.id, e.bytes, e.published_at, \
+                        e.key_hash is not null and e.published_at > $2 as keep, \
                         (select count(*) from app_event_deliveries d \
                          where d.tenant_id = $1 and d.event_id = e.id) as deliveries \
                  from app_events e \
                  where e.tenant_id = $1 and e.open = 0 and e.content is not null \
+                   and (e.published_at, e.id) > ($4, $5) \
                  order by e.published_at, e.id limit $3",
             )
             .bind(tenant)
             .bind(now - KEY_KEPT)
             .bind(ROOM_STEP)
+            .bind(after.0)
+            .bind(after.1)
             .fetch_all(&mut **tx)
             .await?;
-            let (mut keep, mut go) = (Vec::new(), Vec::new());
             for row in &rows {
-                if freed >= need {
-                    break;
+                if chosen.freed >= need {
+                    return Ok(chosen);
+                }
+                if touched >= i64::from(BATCH) {
+                    chosen.more = true;
+                    return Ok(chosen);
                 }
                 let id: Uuid = row.try_get("id")?;
-                let kept: bool = row.try_get("keep")?;
-                let gone = row.try_get::<i64, _>("deliveries")? + i64::from(!kept);
-                freed += i64::from(row.try_get::<i32, _>("bytes")?) + ROW_BYTES * gone;
-                if kept { &mut keep } else { &mut go }.push(id);
+                let keep: bool = row.try_get("keep")?;
+                let deliveries: i64 = row.try_get("deliveries")?;
+                touched += deliveries + 1;
+                chosen.freed += i64::from(row.try_get::<i32, _>("bytes")?)
+                    + ROW_BYTES * (deliveries + i64::from(!keep));
+                let list = if keep {
+                    &mut chosen.keep
+                } else {
+                    &mut chosen.go
+                };
+                list.push(id);
+                after = (row.try_get("published_at")?, id);
             }
-            let all: Vec<Uuid> = keep.iter().chain(&go).copied().collect();
-            sqlx::query(
-                "delete from app_event_deliveries where tenant_id = $1 and event_id = any($2)",
-            )
+            if rows.len() < ROOM_STEP as usize {
+                return Ok(chosen);
+            }
+        }
+    }
+
+    /// Removes what was chosen: the deliveries, the events, and only the content of an event whose
+    /// idempotency key is still needed.
+    async fn remove(tx: &mut Tx, tenant: TenantId, chosen: &Chosen) -> Result<()> {
+        let all: Vec<Uuid> = chosen.keep.iter().chain(&chosen.go).copied().collect();
+        sqlx::query("delete from app_event_deliveries where tenant_id = $1 and event_id = any($2)")
             .bind(tenant)
             .bind(&all)
             .execute(&mut **tx)
             .await?;
-            sqlx::query("delete from app_events where tenant_id = $1 and id = any($2)")
-                .bind(tenant)
-                .bind(&go)
-                .execute(&mut **tx)
-                .await?;
-            sqlx::query(
-                "update app_events set content = null, bytes = 0 \
-                 where tenant_id = $1 and id = any($2)",
-            )
+        sqlx::query("delete from app_events where tenant_id = $1 and id = any($2)")
             .bind(tenant)
-            .bind(&keep)
+            .bind(&chosen.go)
             .execute(&mut **tx)
             .await?;
-            if freed >= need || rows.len() < ROOM_STEP as usize {
-                break;
-            }
-        }
-        Ok(freed)
+        sqlx::query(
+            "update app_events set content = null, bytes = 0 \
+             where tenant_id = $1 and id = any($2)",
+        )
+        .bind(tenant)
+        .bind(&chosen.keep)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     /// The next jobs of erasure after `after`, the oldest first: home tenant, person, whether for all
@@ -836,9 +864,17 @@ impl EventStore for PgEventStore {
             let need = stored + cost - cap;
             let mut freed = 0;
             if need > 0 {
-                freed = Self::make_room(&mut tx, e.tenant, need, now).await?;
-                if freed < need {
-                    return Ok(Published::StorageFull);
+                let chosen = Self::choose_room(&mut tx, e.tenant, need, now).await?;
+                freed = chosen.freed;
+                match room(need, cost, freed, chosen.more) {
+                    Room::Full => return Ok(Published::StorageFull),
+                    Room::Store => Self::remove(&mut tx, e.tenant, &chosen).await?,
+                    Room::MakeMore => {
+                        Self::remove(&mut tx, e.tenant, &chosen).await?;
+                        free_bytes(&mut tx, e.tenant, freed).await?;
+                        tx.commit().await?;
+                        return Ok(Published::MakingRoom);
+                    }
                 }
             }
             added = cost - freed;
@@ -1350,6 +1386,8 @@ impl EventStore for PgEventStore {
             if jobs.is_empty() {
                 break;
             }
+            // A newer job waits for the next pass.
+            pending |= after > last;
             for job in jobs.iter().filter(|j| Some(j.4) <= last) {
                 match self.erase_job(job, &mut budget).await {
                     Ok(finished) => pending |= !finished,

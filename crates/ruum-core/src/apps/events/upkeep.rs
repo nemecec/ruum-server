@@ -10,8 +10,8 @@ use std::time::Duration;
 pub const ERASE_EVERY: Duration = Duration::from_secs(5);
 /// The tenants that one look for people goes over.
 pub const ERASE_TENANTS: u32 = 256;
-/// Every how many looks the clean-up runs: once a minute.
-const CLEAN_EVERY: u32 = 12;
+/// How often the clean-up runs.
+const CLEAN_EVERY: Duration = Duration::from_secs(60);
 /// The tenants read at a time.
 const TENANTS: u32 = 200;
 /// The turns of one clean-up. Every tenant gets one step in a turn, so a large one never holds up
@@ -58,23 +58,33 @@ pub async fn clean_all(store: &dyn EventStore, limit: u32) -> Result<u64> {
     Ok(changed)
 }
 
-/// Runs the upkeep for ever.
-pub async fn run(store: Arc<dyn EventStore>) {
-    let mut tick = tokio::time::interval(ERASE_EVERY);
+fn ticks(every: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n = 0u32;
-    loop {
-        tick.tick().await;
-        if let Err(e) = store.erase_pending(ERASE_TENANTS).await {
-            let error = crate::providers::store::error_text(&e);
-            tracing::warn!(error = %error, "the erasure of people from app events will retry");
+    tick
+}
+
+/// Runs the upkeep for ever. A long clean-up does not hold up the erasures.
+pub async fn run(store: Arc<dyn EventStore>) {
+    let erase = async {
+        let mut tick = ticks(ERASE_EVERY);
+        loop {
+            tick.tick().await;
+            if let Err(e) = store.erase_pending(ERASE_TENANTS).await {
+                let error = crate::providers::store::error_text(&e);
+                tracing::warn!(error = %error, "the erasure of people from app events will retry");
+            }
         }
-        if n.is_multiple_of(CLEAN_EVERY)
-            && let Err(e) = clean_all(&*store, BATCH).await
-        {
-            let error = crate::providers::store::error_text(&e);
-            tracing::warn!(error = %error, "the clean-up of app events will retry");
+    };
+    let clean = async {
+        let mut tick = ticks(CLEAN_EVERY);
+        loop {
+            tick.tick().await;
+            if let Err(e) = clean_all(&*store, BATCH).await {
+                let error = crate::providers::store::error_text(&e);
+                tracing::warn!(error = %error, "the clean-up of app events will retry");
+            }
         }
-        n = n.wrapping_add(1);
-    }
+    };
+    tokio::join!(erase, clean);
 }
