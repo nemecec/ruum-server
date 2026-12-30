@@ -526,8 +526,8 @@ export function PublishDialog(props: {
   // scheduled jobs, hidden items, and `summary_hash` to verify on publish.
   const hasManifest = Boolean(d.manifest)
   const summary = useApi(
-    () => (hasManifest ? getDeploymentChanges(app.node.id, d.id, force) : Promise.resolve(null)),
-    [app.node.id, d.id, force, hasManifest],
+    () => (hasManifest ? getDeploymentChanges(app.node.id, d.id) : Promise.resolve(null)),
+    [app.node.id, d.id, hasManifest],
   )
   const serverChanges = summary.data?.changes ?? null
   const summaryHash = summary.data?.summary_hash
@@ -596,6 +596,8 @@ export function PublishDialog(props: {
       }
       if (e instanceof RuumApiError && e.status === 409 && e.hint === 'summary_stale') {
         setError(e)
+        // The new summary names the columns again; the choices that were made stay.
+        setExtraColumns([])
         summary.reload()
         return
       }

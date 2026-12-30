@@ -3022,3 +3022,5 @@ async fn a_request_names_removed_secrets_and_binds_them() {
     let id2 = w.ask(&agent, app, dep).await;
     assert_eq!(w.row(app, id2).await.changes["secrets_removed"], json!([]));
 }
+
+mod bound;

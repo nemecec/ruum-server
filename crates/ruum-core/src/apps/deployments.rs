@@ -1118,7 +1118,7 @@ impl AppService {
             if ctx.actor.is_user()
                 && let Some(expected) = req.summary_hash.as_deref()
             {
-                self.verify_publish_summary_hash(ctx, &row, &dep, req.force, seen, expected)
+                self.verify_publish_summary_hash(ctx, &row, &dep, seen, None, expected)
                     .await?;
             }
             // After a restore of the app its live bindings stay revoked until a person
@@ -1149,8 +1149,8 @@ impl AppService {
                         ctx,
                         &current,
                         &dep,
-                        req.force,
                         fresh_trash,
+                        None,
                         expected,
                     )
                     .await?;
@@ -1208,7 +1208,7 @@ impl AppService {
         // again under the live switch lock in `release_as` so nothing races between here and
         // the switch.
         if let Some(expected) = req.summary_hash.as_deref() {
-            self.verify_publish_summary_hash(ctx, &row, &dep, req.force, seen, expected)
+            self.verify_publish_summary_hash(ctx, &row, &dep, seen, None, expected)
                 .await?;
         }
         // A rollback is the same as `restoreVersion` of the old deployment's version: the new
@@ -1684,7 +1684,8 @@ impl AppService {
         // nothing changed since the summary was computed (backlog S-107).
         if let Some(expected) = summary_hash {
             let fresh_trash = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
-            self.verify_publish_summary_hash(ctx, &current, dep, force, fresh_trash, expected)
+            let migrations = Some(planned_migrations.as_slice());
+            self.verify_publish_summary_hash(ctx, &current, dep, fresh_trash, migrations, expected)
                 .await?;
         }
         let before = match app.live_deployment_id {
@@ -2231,8 +2232,7 @@ impl AppService {
                 now,
             )
             .await?;
-        self.view_approval_for_caller(ctx, &row, public_url, crate::now())
-            .await
+        self.view_for(ctx, &row, public_url, crate::now()).await
     }
 
     /// What ends with previews that expired or were interrupted: their site indexes, their

@@ -642,6 +642,9 @@ not_exposed:
   - operation: decideAppApproval
     reason: user_only
     note: 'a person approves or denies the publish of an agent'
+  - operation: getAppDeploymentChanges
+    reason: not_for_agents
+    note: 'the summary of a person''s own publish; an agent''s publish request answers with the same changes'
   - operation: createAppApiKey
     reason: user_only
     note: 'a person makes a partner API key'

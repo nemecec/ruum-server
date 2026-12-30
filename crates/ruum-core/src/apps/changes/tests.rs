@@ -14,6 +14,7 @@
 //!   (`#[sqlx::test(migrations = "../../migrations")]`).
 
 use super::*;
+use crate::Services;
 use crate::actor::{Actor, PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::apps::CreateApp;
@@ -24,21 +25,19 @@ use crate::apps::store::{ApprovalChange, DeploymentState};
 use crate::databases::CreateDatabase;
 use crate::identity::VerifiedLogin;
 use crate::ids::{TenantId, UserId};
-use crate::nodes::{NewNode, NodeKind, OnConflict};
+use crate::nodes::{ChildOrder, NewNode, NodeKind, OnConflict};
 use crate::paging::PageRequest;
 use crate::providers::ProviderState;
 use crate::runtime::SecretValue;
 use crate::sharing::Grantee;
 use crate::telemetry::FieldKind;
 use crate::tenants::{MemberRole, Tenant};
-use crate::Services;
 use std::sync::Arc;
 use std::time::Duration;
 
 const INDEX: &[u8] = b"<!doctype html><h1>Plants</h1>\n";
 const SPEC: &[u8] = b"openapi: 3.1.0\ninfo:\n  title: Orders\n  version: 1.0.0\npaths: {}\n";
-const MIG_PLANTS: &str =
-    "-- ruum:classes public.plants.id=normal public.plants.owner_email=personal\n\
+const MIG_PLANTS: &str = "-- ruum:classes public.plants.id=normal public.plants.owner_email=personal\n\
      create table plants (id integer primary key, owner_email text)\n";
 const URL: &str = "https://ruum.test";
 
@@ -113,12 +112,12 @@ fn services_postgres(pool: sqlx::PgPool) -> Services {
     )));
     let nodes: Arc<dyn NodeStore> = Arc::new(PgNodeStore::new(pool.clone(), s.authz.clone()));
     s.nodes = nodes.clone();
-    s.tags = Arc::new(PgTagStore::new(pool.clone(), s.authz.clone(), nodes.clone()));
-    s.search = Arc::new(PgSearch::new(
+    s.tags = Arc::new(PgTagStore::new(
         pool.clone(),
         s.authz.clone(),
         nodes.clone(),
     ));
+    s.search = Arc::new(PgSearch::new(pool.clone(), s.authz.clone(), nodes.clone()));
     s.audit = Arc::new(PgAuditLog::new(pool.clone()));
     s.sharing = Arc::new(PgSharingStore::new(
         pool.clone(),
@@ -187,8 +186,8 @@ impl World {
             .accept_invitation(&Actor::user(limited.id), &token)
             .await
             .unwrap();
-        let shared_folder = Self::make_node(&s, &o, team.root_node_id, "Shared", NodeKind::Folder)
-            .await;
+        let shared_folder =
+            Self::make_node(&s, &o, team.root_node_id, "Shared", NodeKind::Folder).await;
         let private_folder =
             Self::make_node(&s, &o, team.root_node_id, "Vault", NodeKind::Folder).await;
         s.sharing
@@ -310,6 +309,7 @@ impl World {
                         "version": "17",
                         "plan": "shared-small",
                     }),
+                    source: None,
                     on_conflict: OnConflict::Fail,
                 },
             )
@@ -318,7 +318,7 @@ impl World {
             .value
             .node
             .id;
-        for _ in 0..100 {
+        for _ in 0..600 {
             let view = self.s.databases.get(&self.o(), db).await.unwrap();
             if view.status.state == ProviderState::Ready {
                 return db;
@@ -342,7 +342,7 @@ impl World {
                 let existing = self
                     .s
                     .nodes
-                    .list_children(c, parent, PageRequest::default())
+                    .list_children(c, parent, ChildOrder::default(), PageRequest::default())
                     .await
                     .unwrap()
                     .items
@@ -357,7 +357,7 @@ impl World {
             let existing = self
                 .s
                 .nodes
-                .list_children(c, parent, PageRequest::default())
+                .list_children(c, parent, ChildOrder::default(), PageRequest::default())
                 .await
                 .unwrap()
                 .items
@@ -419,10 +419,7 @@ impl World {
         dep: Uuid,
         req: PublishDeployment,
     ) -> Result<Published> {
-        self.s
-            .apps
-            .publish_deployment(c, app, dep, req, URL)
-            .await
+        self.s.apps.publish_deployment(c, app, dep, req, URL).await
     }
 
     async fn live(&self, app: NodeId) -> Option<Uuid> {
@@ -732,12 +729,11 @@ async fn run_every_kind_of_change_table(w: &World) {
         next_files.extend(case.extra_files.iter().copied());
         w.put_files(&w.o(), folder, &next_files).await;
         let dep = w.preview(&w.o(), app, folder).await;
-        let summary = w
-            .s
-            .apps
-            .publish_changes(&w.o(), app, dep, false)
-            .await
-            .unwrap_or_else(|e| panic!("case {} failed: {e:?}", case.name));
+        let summary =
+            w.s.apps
+                .publish_changes(&w.o(), app, dep)
+                .await
+                .unwrap_or_else(|e| panic!("case {} failed: {e:?}", case.name));
         (case.check)(&summary);
     }
 
@@ -796,7 +792,7 @@ async fn run_every_kind_of_change_table(w: &World) {
         )
         .await;
     let p2 = w.preview(&w.o(), app, folder_b).await;
-    let summary_p2 = w.s.apps.publish_changes(&w.o(), app, p2, false).await.unwrap();
+    let summary_p2 = w.s.apps.publish_changes(&w.o(), app, p2).await.unwrap();
     assert_eq!(
         summary_p2.changes["source"],
         json!({ "from": folder_a, "to": folder_b })
@@ -807,10 +803,19 @@ async fn run_every_kind_of_change_table(w: &World) {
     );
     assert_eq!(summary_p2.changes["unconfirmed_telemetry_fields"], json!(1));
     // Publish p2 (applies 0001_plants on live db), then inspect rollback summary to l1.
-    w.publish(&w.o(), app, p2, PublishDeployment::default())
-        .await
-        .unwrap();
-    let rb_summary = w.s.apps.publish_changes(&w.o(), app, l1.id, false).await.unwrap();
+    // The check under the live switch runs before the migrations, so the hash still fits.
+    w.publish(
+        &w.o(),
+        app,
+        p2,
+        PublishDeployment {
+            summary_hash: Some(summary_p2.summary_hash),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let rb_summary = w.s.apps.publish_changes(&w.o(), app, l1.id).await.unwrap();
     assert_eq!(rb_summary.release_kind, "rollback");
     assert_eq!(rb_summary.changes["force_required"], json!(true));
     assert_eq!(
@@ -818,12 +823,19 @@ async fn run_every_kind_of_change_table(w: &World) {
         1
     );
     assert_eq!(rb_summary.changes.get("force"), None);
-    let rb_forced = w.s.apps.publish_changes(&w.o(), app, l1.id, true).await.unwrap();
-    assert_eq!(rb_forced.changes["force"], json!(true));
-    assert_eq!(
-        rb_forced.changes["force_across"].as_array().unwrap().len(),
-        1
-    );
+    // The person says yes to that: the same summary, so the same hash, with `force`.
+    w.publish(
+        &w.o(),
+        app,
+        l1.id,
+        PublishDeployment {
+            force: true,
+            summary_hash: Some(rb_summary.summary_hash),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 
     // Pure diff checks for runtime, egress, and scheduled jobs (without requiring a node22 builder).
     let live_m = json!({
@@ -845,7 +857,7 @@ async fn run_every_kind_of_change_table(w: &World) {
         json!({ "from": null, "to": { "any": false, "hosts": ["api.example.test"] } })
     );
     assert_eq!(
-        jobs_changed(&next_m, Some(&live_m)),
+        json!(jobs_changed(&next_m, Some(&live_m))),
         json!([{
             "job": "nightly",
             "from": null,
@@ -924,7 +936,7 @@ async fn run_fewer_rights_redacts(w: &World) {
     let dep = w.preview(&w.o(), app, next_src).await;
 
     // 1. Check `getAppDeploymentChanges` as `limited` (edit on app, no view on Vault).
-    let limited_summary = w.s.apps.publish_changes(&w.l(), app, dep, false).await.unwrap();
+    let limited_summary = w.s.apps.publish_changes(&w.l(), app, dep).await.unwrap();
     let serialized = serde_json::to_string(&limited_summary).unwrap();
     for forbidden in [
         "TopSecretNotes",
@@ -964,8 +976,10 @@ async fn run_fewer_rights_redacts(w: &World) {
         "expected 1 hidden source change: {hidden:?}"
     );
 
-    // 2. Check `getAppApproval` and `listAppApprovals` as `limited` for an agent's request of the
-    //    same preview: must ALSO redact every unreadable target, database, and folder!
+    // 2. `getAppApproval` and `listAppApprovals` as `limited` for an agent's request of the same
+    //    preview: no name of a target or a folder, no table change. The bindings and the source
+    //    stay, by app.yaml name and ID (`getAppDeployment` gives an editor of the app both): a page
+    //    of the release before shows only those lines, and must not say that nothing changes.
     let owners_agent = w.agent(w.owner).await;
     let Published::ApprovalRequired(req_body) = w
         .publish(&owners_agent, app, dep, PublishDeployment::default())
@@ -980,35 +994,45 @@ async fn run_fewer_rights_redacts(w: &World) {
         .parse()
         .unwrap();
 
-    let limited_approval = w
-        .s
-        .apps
-        .get_approval(&w.l(), app, approval_id, Duration::ZERO, URL)
-        .await
-        .unwrap();
+    let limited_approval =
+        w.s.apps
+            .get_approval(&w.l(), app, approval_id, Duration::ZERO, URL)
+            .await
+            .unwrap();
     let approval_raw = serde_json::to_string(&limited_approval).unwrap();
     for forbidden in [
         "TopSecretNotes",
-        &secret_node.to_string(),
         "PayrollDb",
-        &secret_db.to_string(),
         "0001_payroll",
         "owner_email",
         "PrivateSourceFolder",
-        &secret_src.to_string(),
     ] {
         assert!(
             !approval_raw.contains(forbidden),
             "getAppApproval leaked {forbidden:?} to fewer-rights caller: {approval_raw}"
         );
     }
+    let lines = limited_approval["changes"]["bindings_added"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        lines.iter().map(|b| &b["name"]).collect::<Vec<_>>(),
+        ["notes", "payroll"]
+    );
+    assert!(lines.iter().all(|b| b.get("target_name").is_none()));
+    assert_eq!(
+        limited_approval["changes"]["source"]["from"],
+        json!(secret_src)
+    );
+    assert_eq!(limited_approval["changes"].get("source_names"), None);
     let app_hidden = limited_approval["changes"]["hidden"].as_array().unwrap();
     assert!(
         app_hidden.contains(&json!({ "kind": "binding", "count": 2, "ask": "target_owner" })),
         "approval hidden bindings: {app_hidden:?}"
     );
     assert!(
-        app_hidden.contains(&json!({ "kind": "migrations", "count": 1, "ask": "database_manager" })),
+        app_hidden
+            .contains(&json!({ "kind": "migrations", "count": 1, "ask": "database_manager" })),
         "approval hidden migrations: {app_hidden:?}"
     );
     assert!(
@@ -1016,23 +1040,21 @@ async fn run_fewer_rights_redacts(w: &World) {
         "approval hidden source: {app_hidden:?}"
     );
 
-    let listed = w
-        .s
-        .apps
-        .list_approvals(&w.l(), app, None, PageRequest::default(), URL)
-        .await
-        .unwrap();
+    let listed =
+        w.s.apps
+            .list_approvals(&w.l(), app, None, PageRequest::default(), URL)
+            .await
+            .unwrap();
     let listed_raw = serde_json::to_string(&listed.items).unwrap();
     assert!(!listed_raw.contains("TopSecretNotes"));
     assert!(!listed_raw.contains("0001_payroll"));
 
     // Owner sees full details and empty `hidden`.
-    let owner_approval = w
-        .s
-        .apps
-        .get_approval(&w.o(), app, approval_id, Duration::ZERO, URL)
-        .await
-        .unwrap();
+    let owner_approval =
+        w.s.apps
+            .get_approval(&w.o(), app, approval_id, Duration::ZERO, URL)
+            .await
+            .unwrap();
     assert_eq!(owner_approval["changes"]["hidden"], json!([]));
     assert_eq!(
         owner_approval["changes"]["migrations"]
@@ -1047,12 +1069,7 @@ async fn run_fewer_rights_redacts(w: &World) {
     w.publish(&w.o(), app, dep, PublishDeployment::default())
         .await
         .unwrap();
-    let limited_rb = w
-        .s
-        .apps
-        .publish_changes(&w.l(), app, l1.id, false)
-        .await
-        .unwrap();
+    let limited_rb = w.s.apps.publish_changes(&w.l(), app, l1.id).await.unwrap();
     let rb_raw = serde_json::to_string(&limited_rb).unwrap();
     assert!(!rb_raw.contains("PayrollDb"));
     assert!(!rb_raw.contains(&secret_db.to_string()));
@@ -1079,17 +1096,22 @@ async fn run_fewer_rights_redacts(w: &World) {
         .site(
             w.shared_folder,
             "PublicCheckSrc",
-            &[("app.yaml", b"runtime: static\naccess: public\n"), ("index.html", INDEX)],
+            &[
+                ("app.yaml", b"runtime: static\naccess: public\n"),
+                ("index.html", INDEX),
+            ],
         )
         .await;
     let pub_dep = w.preview(&w.o(), pub_app, pub_src).await;
-    let pub_summary = w
-        .s
-        .apps
-        .publish_changes(&w.l(), pub_app, pub_dep, false)
-        .await
-        .unwrap();
-    assert_eq!(pub_summary.changes["public_access"]["opens_public"], json!(false));
+    let pub_summary =
+        w.s.apps
+            .publish_changes(&w.l(), pub_app, pub_dep)
+            .await
+            .unwrap();
+    assert_eq!(
+        pub_summary.changes["public_access"]["opens_public"],
+        json!(false)
+    );
     assert_eq!(
         pub_summary.changes["public_access"]["blocked_reason"],
         json!("no_manage")
@@ -1124,7 +1146,7 @@ async fn run_summary_hash_recheck(w: &World) {
         .unwrap();
 
     let dep1 = w.preview(&w.o(), app, folder).await;
-    let sum1 = w.s.apps.publish_changes(&w.o(), app, dep1, false).await.unwrap();
+    let sum1 = w.s.apps.publish_changes(&w.o(), app, dep1).await.unwrap();
     assert!(sum1.summary_hash.starts_with("blake3:"));
 
     // Tampered / wrong hash fails with `409 summary_stale`, changing nothing.
@@ -1164,7 +1186,7 @@ async fn run_summary_hash_recheck(w: &World) {
 
     // Compute summary for dep2, then publish dep3 first -> dep2's summary_hash is now stale.
     let dep2 = w.preview(&w.o(), app, folder).await;
-    let sum2 = w.s.apps.publish_changes(&w.o(), app, dep2, false).await.unwrap();
+    let sum2 = w.s.apps.publish_changes(&w.o(), app, dep2).await.unwrap();
     let dep3 = w.preview(&w.o(), app, folder).await;
     let Published::Live(live3) = w
         .publish(&w.o(), app, dep3, PublishDeployment::default())
@@ -1189,9 +1211,64 @@ async fn run_summary_hash_recheck(w: &World) {
     assert_eq!(hint(&err).as_deref(), Some("summary_stale"));
     assert_eq!(w.live(app).await, Some(live3.id));
 
+    // What says nothing about the publish changes no hash: a log field that waits for a class.
+    let noisy = w.preview(&w.o(), app, folder).await;
+    let before = w.s.apps.publish_changes(&w.o(), app, noisy).await.unwrap();
+    w.s.telemetry
+        .fields()
+        .record_seen(
+            w.team.id,
+            app,
+            &[(FieldKind::LogField, "visitor_city".into())],
+            crate::now(),
+        )
+        .await
+        .unwrap();
+    let after = w.s.apps.publish_changes(&w.o(), app, noisy).await.unwrap();
+    assert_ne!(
+        before.changes["unconfirmed_telemetry_fields"],
+        after.changes["unconfirmed_telemetry_fields"]
+    );
+    assert_eq!(before.summary_hash, after.summary_hash);
+
+    // Nobody can work the hash out without the key, also not with everything that it covers.
+    let row = w.s.apps.store().get_app(w.team.id, app).await.unwrap();
+    let row = row.unwrap();
+    let dep = w.s.apps.store().get_deployment(w.team.id, app, noisy).await;
+    let dep = dep.unwrap().unwrap();
+    let mode = ChangesMode::Review {
+        trash_seq: w
+            .s
+            .apps
+            .deps
+            .typed
+            .last_trash(w.team.id, app)
+            .await
+            .unwrap(),
+        migrations: None,
+    };
+    let found =
+        w.s.apps
+            .compute_publish_changes(&w.o(), &row, &dep, mode)
+            .await
+            .unwrap();
+    let mut open = blake3::Hasher::new();
+    open.update(SUMMARY_HASH_VERSION);
+    open.update(&canonical(&found.fingerprint));
+    assert_ne!(
+        after.summary_hash,
+        format!("blake3:{}", open.finalize().to_hex())
+    );
+    let with_key =
+        w.s.apps
+            .summary_hash(w.team.id, app, &found.fingerprint)
+            .await
+            .unwrap();
+    assert_eq!(after.summary_hash, with_key);
+
     // Re-fetching summary gets a fresh hash, and changing a secret invalidates it too.
     let dep4 = w.preview(&w.o(), app, folder).await;
-    let sum4 = w.s.apps.publish_changes(&w.o(), app, dep4, false).await.unwrap();
+    let sum4 = w.s.apps.publish_changes(&w.o(), app, dep4).await.unwrap();
     w.s.apps
         .delete_app_secret(&w.o(), app, "API_TOKEN")
         .await
@@ -1213,18 +1290,16 @@ async fn run_summary_hash_recheck(w: &World) {
     assert_eq!(w.live(app).await, Some(live3.id));
 
     // A caller with only `view` on the app is refused `403`, and a share link gets `403 user_required`.
-    let viewer = w
-        .s
-        .identity
-        .upsert_from_login(&login("viewer"))
-        .await
-        .unwrap();
-    let (_, tok) = w
-        .s
-        .tenants
-        .invite(&w.o(), viewer.email.clone(), MemberRole::Guest, None)
-        .await
-        .unwrap();
+    let viewer =
+        w.s.identity
+            .upsert_from_login(&login("viewer"))
+            .await
+            .unwrap();
+    let (_, tok) =
+        w.s.tenants
+            .invite(&w.o(), viewer.email.clone(), MemberRole::Guest, None)
+            .await
+            .unwrap();
     w.s.tenants
         .accept_invitation(&Actor::user(viewer.id), &tok)
         .await
@@ -1233,12 +1308,11 @@ async fn run_summary_hash_recheck(w: &World) {
         .add_grant(&w.o(), app, Grantee::User { id: viewer.id }, Role::View)
         .await
         .unwrap();
-    let view_err = w
-        .s
-        .apps
-        .publish_changes(&ctx(w.team.id, viewer.id), app, dep4, false)
-        .await
-        .unwrap_err();
+    let view_err =
+        w.s.apps
+            .publish_changes(&ctx(w.team.id, viewer.id), app, dep4)
+            .await
+            .unwrap_err();
     assert_eq!(view_err.http_status(), 403);
 
     let link_ctx = Context {
@@ -1246,19 +1320,18 @@ async fn run_summary_hash_recheck(w: &World) {
         actor: Actor {
             actor: PrincipalRef {
                 kind: PrincipalKind::ShareLink,
-                id: Uuid::now_v7(),
+                id: crate::ids::PrincipalId(Uuid::now_v7()),
             },
             on_behalf_of: None,
         },
         scope: None,
         idempotency_key: None,
     };
-    let link_err = w
-        .s
-        .apps
-        .publish_changes(&link_ctx, app, dep4, false)
-        .await
-        .unwrap_err();
+    let link_err =
+        w.s.apps
+            .publish_changes(&link_ctx, app, dep4)
+            .await
+            .unwrap_err();
     assert_eq!(link_err.to_api().code, ErrorCode::UserRequired);
 
     // Changing app settings (public access) also invalidates `summary_hash`.
@@ -1274,7 +1347,7 @@ async fn run_summary_hash_recheck(w: &World) {
         )
         .await
         .unwrap();
-    let sum5 = w.s.apps.publish_changes(&w.o(), app, dep4, false).await.unwrap();
+    let sum5 = w.s.apps.publish_changes(&w.o(), app, dep4).await.unwrap();
     w.s.apps
         .set_tenant_approval(
             w.team.id,

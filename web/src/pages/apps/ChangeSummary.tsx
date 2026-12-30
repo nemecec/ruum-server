@@ -7,8 +7,8 @@
 
 import { useId } from 'react'
 import { currentIntl, t, tr, type MessageKey } from '../../i18n'
-import { Code, ErrorNote, List, ListRow, Note, shownName, Skeleton, Stack, Text, UntrustedNote, VisuallyHidden } from '../../ui'
-import type { AppHiddenChange, AppPublishChanges, Deployment } from './api'
+import { Actions, Button, Code, ErrorNote, List, ListRow, Note, shownName, Skeleton, Stack, Text, UntrustedNote, VisuallyHidden } from '../../ui'
+import { isMissingAddress, type AppHiddenChange, type AppPublishChanges, type Deployment } from './api'
 import { changesFromServer, type Change, type ChangeSign } from './changes'
 import { SourceFolder } from './DeploymentPage'
 
@@ -152,7 +152,8 @@ export function ChangeSummary({
   const mapped = changes ? changesFromServer(changes) : null
   const lines = mapped?.lines ?? []
   const complete = mapped?.complete ?? false
-  const hidden = changes?.hidden ?? []
+  // An approval names both folders by ID; that line itself says when one cannot be seen.
+  const hidden = (changes?.hidden ?? []).filter((h) => !(h.kind === 'source' && changes?.source))
   const forceAcross = changes?.force_across ?? []
   const showForceNote = Boolean(changes && (changes.force || (changes.force_required && forceAcross.length > 0)))
   const hasAnything = Boolean(
@@ -171,7 +172,17 @@ export function ChangeSummary({
       {d && <CheckLine d={d} />}
       <h3 id={titleId}>{t('apps.changes.title')}</h3>
       {error ? (
-        <ErrorNote error={error} text={t('apps.changes.loadFailed')} onRetry={onRetry} />
+        <Stack gap={2}>
+          <ErrorNote error={error} text={t(isMissingAddress(error) ? 'apps.changes.serverOld' : 'apps.changes.loadFailed')} />
+          {/* The note offers a retry only for some errors; without the summary nothing can be published. */}
+          {onRetry && (
+            <Actions>
+              <Button size="sm" icon="refresh" onClick={onRetry} busy={loading}>
+                {t('ui.error.retry')}
+              </Button>
+            </Actions>
+          )}
+        </Stack>
       ) : loading ? (
         <Skeleton lines={3} />
       ) : !changes ? (

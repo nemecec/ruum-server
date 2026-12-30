@@ -1,7 +1,7 @@
-# Mutation: publishAppDeployment stops verifying summary_hash against what publishing changes.
-DESCRIPTION="publishAppDeployment skips summary_hash re-check"
+# publishAppDeployment does not compare the summary_hash with what the publish changes now (card
+# CHANGESUM).
+DESCRIPTION="a publish goes live although it changes something else than the summary"
 FILE="crates/ruum-core/src/apps/changes.rs"
-PERL='s/if computed\.summary_hash != expected_hash \{/if false \&\& computed.summary_hash != expected_hash {/'
-TESTS=(
-  "cargo test -p ruum-core --lib apps::changes::tests::summary_hash_recheck_memory"
-)
+PERL='s/if hash != expected \{/if false \&\& hash != expected {/'
+TESTS="-p ruum-core --lib apps::changes::tests::summary_hash_recheck_memory -- --exact"
+PLACEHOLDER=0

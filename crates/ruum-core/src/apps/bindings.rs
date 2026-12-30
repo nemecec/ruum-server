@@ -2271,7 +2271,7 @@ fn revoked_cursors() -> std::sync::MutexGuard<'static, std::collections::HashMap
 }
 
 /// The node type of a typed node.
-pub(crate) fn typed_type(n: &Node) -> Option<String> {
+fn typed_type(n: &Node) -> Option<String> {
     (n.kind == NodeKind::Typed)
         .then(|| n.node_type.clone())
         .flatten()

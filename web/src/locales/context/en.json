@@ -1044,6 +1044,11 @@
       "tone": "calm",
       "maxLength": 70
     },
+    "apps.changes.serverOld": {
+      "description": "App publish dialog: error shown with a Try again button while Ruum is being updated and the server does not know the address of the change summary yet. Publish stays disabled.",
+      "tone": "calm",
+      "maxLength": 150
+    },
     "apps.changes.sign.added": {
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Hidden word for screen readers before a line that adds something (the screen shows +).",
       "tone": "neutral",

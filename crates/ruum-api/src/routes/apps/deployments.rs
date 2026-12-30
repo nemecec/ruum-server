@@ -2,7 +2,7 @@
 //! `getAppDeploymentChanges` (publish change summary, backlog S-107), and `publishAppDeployment`
 //! (publish and rollback). The rules are in `ruum_core::apps::{deployments, changes}`.
 
-use crate::auth::{JsonBody, QueryParams, RequestContext};
+use crate::auth::{JsonBody, RequestContext};
 use crate::error::ApiResult;
 use crate::routes::nodes::{path_id, to_json};
 use crate::state::AppState;
@@ -15,7 +15,6 @@ use axum::routing::{get, post};
 use ruum_core::apps::deployments::{CreateDeployment, PublishDeployment, Published};
 use ruum_core::apps::store::Environment;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId};
-use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -35,13 +34,6 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-/// Query parameters for `getAppDeploymentChanges`.
-#[derive(Debug, Default, Deserialize)]
-pub struct DeploymentChangesQuery {
-    #[serde(default)]
-    pub force: Option<bool>,
-}
-
 /// What publishing this deployment would change against the live deployment.
 /// `GET /v1/apps/{node_id}/deployments/{deployment_id}/changes`
 /// (operationId `getAppDeploymentChanges`).
@@ -49,7 +41,6 @@ pub async fn get_app_deployment_changes(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
     ids: Result<Path<(Uuid, Uuid)>, PathRejection>,
-    QueryParams(q): QueryParams<DeploymentChangesQuery>,
 ) -> ApiResult<Json<Value>> {
     let (node, deployment) = ids.map(|Path(v)| v).map_err(|e| {
         Error::Api(
@@ -60,7 +51,7 @@ pub async fn get_app_deployment_changes(
     let summary = state
         .services
         .apps
-        .publish_changes(&ctx, NodeId(node), deployment, q.force.unwrap_or(false))
+        .publish_changes(&ctx, NodeId(node), deployment)
         .await?;
     Ok(Json(to_json(&summary)?))
 }

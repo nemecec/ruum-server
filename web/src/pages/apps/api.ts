@@ -3,7 +3,8 @@
 // getAppDeploymentChanges (backlog S-107), searchAppLogs, listAppRoles, list/add/removeAppRoleGrant,
 // listAppSecrets, setAppSecret, deleteAppSecret, rotateAppSecret, searchNodes (type `webapp`),
 // getTenant, and for apps in the trash (card UI-3) listTrash (`type=webapp`), getNode, restoreNode
-// and purgeNode. Every call under /v1/apps carries the tenant header (src/api/client.ts).
+// and purgeNode. A new version from another folder (card APP-2) is createAppDeployment
+// with that folder as its source: no new operation. Every call under /v1/apps carries the tenant header (src/api/client.ts).
 
 import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
 
@@ -22,46 +23,11 @@ export type AppApiKey = Schemas['AppApiKey']
 export type AppApiKeyCreated = Schemas['AppApiKeyCreated']
 export type CreateAppApiKeyRequest = Schemas['CreateAppApiKeyRequest']
 export type AppApiTerms = Schemas['AppApiTerms']
-export type AppHiddenChange = {
-  kind: 'binding' | 'api_binding' | 'binding_removed' | 'migrations' | 'rollback_migrations' | 'source'
-  count: number
-  ask: 'target_owner' | 'database_manager' | 'app_manager'
-}
-export type AppPublicAccessSummary = {
-  first_publish: boolean
-  app_is_public: boolean
-  manifest_asks_public: boolean
-  opens_public: boolean
-  blocked_reason: 'by_agent' | 'no_manage' | 'not_admin' | 'not_approved' | null
-  public_role: string | null
-  public_role_added: string | null
-}
-export type AppRemovedBinding = {
-  name: string
-  kind: 'node' | 'api'
-  target_node_id: string
-  target_name: string
-  role?: Schemas['Role'] | null
-  api?: string | null
-  scopes: string[]
-}
-export type AppSourceNames = { from: string; to: string }
-/** Server-computed publish changes shared by `getAppDeploymentChanges` and `AppApproval.changes`. */
-export type AppPublishChanges = Schemas['AppApproval']['changes'] & {
-  bindings_removed_details?: AppRemovedBinding[]
-  source_names?: AppSourceNames
-  public_access?: AppPublicAccessSummary
-  force_required?: boolean
-  hidden?: AppHiddenChange[]
-}
-export type AppPublishSummary = {
-  deployment_id: string
-  live_deployment_id: string | null
-  release_kind: 'publish' | 'rollback' | 'live'
-  summary_hash: string
-  changes: AppPublishChanges
-}
-export type AppApproval = Omit<Schemas['AppApproval'], 'changes'> & { changes: AppPublishChanges }
+export type AppHiddenChange = Schemas['AppHiddenChange']
+/** What a publish changes: the same shape in `getAppDeploymentChanges` and `AppApproval.changes`. */
+export type AppPublishChanges = Schemas['AppPublishChanges']
+export type AppPublishSummary = Schemas['AppPublishSummary']
+export type AppApproval = Schemas['AppApproval']
 export type DecideAppApprovalRequest = Schemas['DecideAppApprovalRequest']
 export type AppMetrics = Schemas['AppMetrics']
 export type AppTrace = Schemas['AppTrace']
@@ -273,22 +239,22 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
 }
 
 /**
- * Server-computed summary of what publishing (or rolling back to) `deploymentId` would change
- * against the currently live deployment (`getAppDeploymentChanges`, backlog S-107). Returns
- * `summary_hash` to send with {@link publish}.
+ * What publishing (or going back to) `deploymentId` changes against the live version, worked out by
+ * the server (`getAppDeploymentChanges`, backlog S-107), with the `summary_hash` for {@link publish}.
  */
-export function getDeploymentChanges(appId: string, deploymentId: string, force = false): Promise<AppPublishSummary> {
-  // Typed explicitly here so the code compiles both before and after `npm run gen:api` adds
-  // `/v1/apps/{node_id}/deployments/{deployment_id}/changes` to generated `schema.d.ts`.
-  const get = client.GET as (
-    path: string,
-    init: { params: { path: { node_id: string; deployment_id: string }; query: { force?: boolean } } },
-  ) => Promise<{ data?: AppPublishSummary; error?: unknown; response: Response }>
+export function getDeploymentChanges(appId: string, deploymentId: string): Promise<AppPublishSummary> {
   return unwrap(
-    get('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
-      params: { path: { node_id: appId, deployment_id: deploymentId }, query: force ? { force: true } : {} },
+    client.GET('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
+      params: { path: { node_id: appId, deployment_id: deploymentId } },
     }),
   )
+}
+
+/** True when the server is older than this page and does not have `getAppDeploymentChanges` yet. */
+export function isMissingAddress(e: unknown): boolean {
+  // The hint of the server's answer for an address that it does not know (`route_not_found`); a
+  // deployment that is gone has another one.
+  return e instanceof RuumApiError && e.status === 404 && Boolean(e.hint?.startsWith('see contracts/openapi.yaml'))
 }
 
 /** The class a person chose for one column that a publish makes or changes. */
@@ -309,13 +275,13 @@ export async function publish(
   classes?: PublishClass[],
   summaryHash?: string,
 ) {
-  const body: Record<string, unknown> = { force }
+  const body: Schemas['PublishAppDeploymentRequest'] = { force }
   if (classes) body.classes = classes
   if (summaryHash) body.summary_hash = summaryHash
   const res = await unwrap(
     client.POST('/v1/apps/{node_id}/deployments/{deployment_id}/publish', {
       params: { path: { node_id: appId, deployment_id: deploymentId } },
-      body: body as Schemas['PublishAppDeploymentRequest'],
+      body,
     }),
   )
   return res

@@ -1323,12 +1323,30 @@ describe('server publish change summary (backlog S-107)', () => {
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
     expect(await within(d).findByText('Access to a file, folder or database you cannot view changes.')).toBeInTheDocument()
-    expect(within(d).getByText('Ask the owner of that item, or someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask the owner of that file, folder or database, or someone who manages this app.')).toBeInTheDocument()
     expect(within(d).getByText('Tables change in a database you cannot view.')).toBeInTheDocument()
     expect(within(d).getByText('Ask someone who manages that database.')).toBeInTheDocument()
     expect(within(d).getByText('This version comes from a different folder that you cannot view.')).toBeInTheDocument()
     expect(within(d).getByText('Ask someone who manages this app.')).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('says that the server is older when it does not know the address of the summary', async () => {
+    const { user } = renderApp(app)
+    const open = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
+    server.use(
+      http.get('*/v1/apps/:id/deployments/:dep/changes', () =>
+        HttpResponse.json(
+          { error: { code: 'not_found', message: 'no such route', hint: 'see contracts/openapi.yaml for the list of endpoints' } },
+          { status: 404 },
+        ),
+      ),
+    )
+    await user.click(open)
+    const d = await dialog('Publish Sortable plant list?')
+    expect(await within(d).findByText(/^This page is newer than the server/)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
   })
 
   it('reloads the summary and explains when publish returns 409 summary_stale', async () => {

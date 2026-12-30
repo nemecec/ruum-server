@@ -1,68 +1,78 @@
-//! Server-computed publish change summaries for web apps (backlog S-107).
+//! What publishing a version changes, worked out by the server (backlog S-107).
 //!
-//! One function ([`AppService::compute_publish_changes`]) computes what publishing a deployment
-//! changes against the live deployment for **both** ways an app goes live:
+//! [`AppService::compute_publish_changes`] compares a deployment with the live one for both ways an
+//! app goes live:
 //!
-//! 1. **An agent's publish approval** ([`ChangesMode::Approval`], called by
-//!    [`AppService::requested`] in [`super::approvals`]): produces the exact `CHANGE_KEYS`
-//!    payload, `bound_bindings`, and `manifest_hash` that `app_approvals` binds to (keeping
-//!    `BOUND_VERSION` and `REVIEW_RULES` unchanged).
-//! 2. **A person's publish review** ([`ChangesMode::Review`], called by
-//!    [`AppService::publish_changes`] for `GET /v1/apps/{node_id}/deployments/{deployment_id}/changes`
-//!    and verified again by `publishAppDeployment` via `summary_hash`): produces the caller-safe
-//!    change summary plus `public_access`, `hidden`, `force_required`, `bindings_removed_details`,
-//!    `source_names`, and `summary_hash`.
+//! 1. The approval of an agent's publish ([`ChangesMode::Approval`], [`AppService::requested`]):
+//!    the `changes`, the binding targets and the manifest hash that `app_approvals` is bound to.
+//! 2. A person's own publish ([`ChangesMode::Review`], `getAppDeploymentChanges`): the same keys
+//!    for the eyes of the caller, with names, public access and a `summary_hash`.
+//!    `publishAppDeployment` takes that hash and refuses with `409 conflict`, hint `summary_stale`,
+//!    when the publish would change something else by then.
 //!
-//! # Privacy for callers with fewer rights
+//! # What the caller may not see
 //!
-//! A caller with `edit` on the app may lack `view` on a binding target, a bound database, or a
-//! source folder. Neither `getAppDeploymentChanges` nor `getAppApproval` / `listAppApprovals`
-//! ever leaks a name, node ID, database ID, migration name, or column name that the caller may
-//! not read. Instead, unreadable changes are stripped and replaced by entries in `changes.hidden`
-//! (`{ kind, count, ask }`) saying that something changes that they cannot see and whom to ask.
-//! Unchanged bindings (including preview `database_branch` rows whose source matches the live
-//! database) are compared on the server without revealing unreadable targets and are never
-//! falsely reported as changes.
+//! `edit` on an app gives no `view` on what its bindings name, nor on the folder of its source. The
+//! summary leaves such a change out and counts it in `changes.hidden` (`{kind, count, ask}`), where
+//! `ask` is a kind of person, never a name. An unchanged binding that the caller cannot see is not
+//! counted.
+//!
+//! An approval ([`AppService::approval_changes_for`]) keeps the bindings and the source as the
+//! request stored them: names from app.yaml and IDs, which `getAppDeployment` gives an editor of the
+//! app too. A page of the release before does not know `hidden`; without these lines its reader
+//! would approve what the page does not show. It adds the names that the caller may see and counts
+//! the rest in `hidden`. Table changes of a database that the caller cannot see are left out: such a
+//! caller cannot approve them (`manage` on every listed database).
+//!
+//! # The hash
+//!
+//! `summary_hash` covers what the publish would do, also what is hidden from the caller, so it is a
+//! keyed hash ([`super::secrets::AppSecrets::summary_key`]): nobody can try IDs against it. It does
+//! not cover what says nothing about the publish and can change at any time: the count of
+//! unconfirmed log fields and the names of nodes.
 
 #[cfg(test)]
 mod tests;
 
-use super::approvals::{manifest_hash, refuse_unshown_events};
+use super::approvals::{manifest_hash, refuse_unshown_events, release_kind, status_at};
 use super::bindings::{Resolved, ResolvedKind, has_bindings};
 use super::deployments::canonical;
-use super::deployments::preview_migrations::has_migrations;
+use super::deployments::preview_migrations::{
+    PlannedMigration, ReviewMigrationsPlan, has_migrations,
+};
 use super::roles::{manifest_roles, valid_role_name};
 use super::settings::Access;
 use super::store::{
-    AppRow, ApprovalRow, BindingKind, BindingQuery, BindingRow, DeploymentRow, DeploymentState,
-    Environment, ReleaseKind,
+    AppRow, ApprovalRow, BindingKind, BindingQuery, BindingRow, DeploymentRow, ReleaseKind,
 };
 use super::{AppService, refuse_share_link};
 use crate::actor::Context;
 use crate::authz::{self, Role};
 use crate::error::{ApiError, Error, ErrorCode, Result};
-use crate::ids::NodeId;
+use crate::ids::{NodeId, TenantId};
 use crate::tenants::MemberRole;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Domain prefix for `summary_hash` (changes when the publish fingerprint inputs change).
+/// The version of what a `summary_hash` covers.
 const SUMMARY_HASH_VERSION: &[u8] = b"ruum publish summary 1\n";
 
-/// How [`AppService::compute_publish_changes`] runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChangesMode {
-    /// Agent approval request / bound verification (`approvals::requested`): fails closed on
-    /// unreadable bindings, unshown events, or migration checks, and keeps the exact stored
-    /// `CHANGE_KEYS` shape.
-    Approval,
-    /// Person's publish summary (`getAppDeploymentChanges`) and `summary_hash` re-check on
-    /// `publishAppDeployment`: redacts unreadable targets, databases, and source folders into
-    /// `hidden` instead of leaking or failing with 403.
-    Review,
+/// For whom [`AppService::compute_publish_changes`] works.
+#[derive(Clone, Copy)]
+pub(crate) enum ChangesMode<'a> {
+    /// The request of an agent, or its use: refuses bindings that the agent's user cannot grant,
+    /// changes that the request does not show, and migrations that break the rules. `force`: the
+    /// publish's `force` (a rollback across a release that ran migrations).
+    Approval { force: bool },
+    /// The summary of a person's own publish. `trash_seq`: the last trash of the app. `migrations`:
+    /// those of the deployment when the caller has read them already.
+    Review {
+        trash_seq: i64,
+        migrations: Option<&'a [PlannedMigration]>,
+    },
 }
 
 /// One grouped redaction notice in `changes.hidden`.
@@ -73,15 +83,16 @@ pub struct HiddenChange {
     pub ask: &'static str,
 }
 
-/// Outcome of computing what publishing a deployment changes.
+/// What [`AppService::compute_publish_changes`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ComputedChanges {
     pub changes: Value,
     pub bound_bindings: Value,
     pub manifest_hash: [u8; 32],
-    pub summary_hash: String,
-    pub release_kind: &'static str,
-    pub live_deployment_id: Option<Uuid>,
+    /// What `summary_hash` covers ([`ChangesMode::Review`] only). Never for the caller: it names
+    /// what is hidden.
+    fingerprint: Value,
+    release_kind: &'static str,
 }
 
 /// Response of `getAppDeploymentChanges` (`AppPublishSummary`).
@@ -106,6 +117,11 @@ pub(crate) fn summary_stale() -> Error {
         .with_details(json!({ "reason": "summary_changed" })),
     )
 }
+
+/// The names of the nodes that one answer asked for: each node is read once. `None`: the caller
+/// cannot see it.
+#[derive(Default)]
+pub(crate) struct SeenNodes(HashMap<NodeId, Option<String>>);
 
 /// Accumulates redaction notices grouped by `(kind, ask)` in deterministic order.
 #[derive(Default)]
@@ -371,38 +387,13 @@ fn summary_release_kind(
     app: &AppRow,
     dep: &DeploymentRow,
 ) -> Result<(Option<ReleaseKind>, &'static str)> {
-    if app.live_deployment_id == Some(dep.id)
-        && dep.environment == Environment::Live
-        && dep.state == DeploymentState::Live
-    {
+    if app.live_deployment_id == Some(dep.id) {
         return Ok((None, "live"));
     }
-    match (dep.environment, dep.state) {
-        (Environment::Preview, DeploymentState::Ready) => Ok((Some(ReleaseKind::Publish), "publish")),
-        (Environment::Live, DeploymentState::Superseded | DeploymentState::RolledBack) => {
-            Ok((Some(ReleaseKind::Rollback), "rollback"))
-        }
-        _ => Err(Error::Api(
-            ApiError::new(
-                ErrorCode::Conflict,
-                format!(
-                    "a {} deployment in state {} cannot go live",
-                    dep.environment.as_str(),
-                    dep.state.as_str()
-                ),
-            )
-            .with_hint("publish a ready preview, or an earlier live deployment"),
-        )),
-    }
-}
-
-fn hex_of(bytes: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+    Ok(match release_kind(dep)? {
+        k @ ReleaseKind::Publish => (Some(k), "publish"),
+        k @ ReleaseKind::Rollback => (Some(k), "rollback"),
+    })
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -418,11 +409,17 @@ impl AppService {
         ctx: &Context,
         app_id: NodeId,
         deployment_id: Uuid,
-        force: bool,
     ) -> Result<PublishSummary> {
         refuse_share_link(ctx)?;
         self.app_node(ctx, app_id).await?;
-        authz::require(&*self.deps.authz, &*self.deps.nodes, ctx, app_id, Role::Edit).await?;
+        authz::require(
+            &*self.deps.authz,
+            &*self.deps.nodes,
+            ctx,
+            app_id,
+            Role::Edit,
+        )
+        .await?;
         let app = self
             .deps
             .store
@@ -440,54 +437,81 @@ impl AppService {
         }
         let trash_seq = self.deps.typed.last_trash(ctx.tenant, app_id).await?;
         let computed = self
-            .compute_publish_changes(ctx, &app, &dep, force, trash_seq, ChangesMode::Review)
+            .compute_publish_changes(
+                ctx,
+                &app,
+                &dep,
+                ChangesMode::Review {
+                    trash_seq,
+                    migrations: None,
+                },
+            )
             .await?;
         Ok(PublishSummary {
             deployment_id: dep.id,
-            live_deployment_id: computed.live_deployment_id,
+            live_deployment_id: app.live_deployment_id,
             release_kind: computed.release_kind,
-            summary_hash: computed.summary_hash,
+            summary_hash: self
+                .summary_hash(ctx.tenant, app.node_id, &computed.fingerprint)
+                .await?,
             changes: computed.changes,
         })
     }
 
-    /// Verifies that `expected_hash` matches what publishing `dep` on `app` would change now.
-    /// Returns `409 summary_stale` if anything changed since the summary was computed.
+    /// `409 summary_stale` unless `expected` is the hash of what publishing `dep` changes now.
+    /// `migrations`: those of `dep` when the caller has read them.
     pub(crate) async fn verify_publish_summary_hash(
         &self,
         ctx: &Context,
         app: &AppRow,
         dep: &DeploymentRow,
-        force: bool,
         trash_seq: i64,
-        expected_hash: &str,
+        migrations: Option<&[PlannedMigration]>,
+        expected: &str,
     ) -> Result<()> {
-        let computed = self
-            .compute_publish_changes(ctx, app, dep, force, trash_seq, ChangesMode::Review)
+        let mode = ChangesMode::Review {
+            trash_seq,
+            migrations,
+        };
+        let now = self.compute_publish_changes(ctx, app, dep, mode).await?;
+        let hash = self
+            .summary_hash(ctx.tenant, app.node_id, &now.fingerprint)
             .await?;
-        if computed.summary_hash != expected_hash {
+        if hash != expected {
             return Err(summary_stale());
         }
         Ok(())
     }
 
-    /// The single core function that computes what publishing `dep` changes against the live
-    /// deployment of `app`, used by both agent approval requests ([`ChangesMode::Approval`]) and
-    /// person publish summaries / re-checks ([`ChangesMode::Review`]).
+    /// The keyed hash of `fingerprint` (module docs).
+    async fn summary_hash(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        fingerprint: &Value,
+    ) -> Result<String> {
+        let secrets = self
+            .secrets()
+            .ok_or_else(|| Error::Internal("the app secrets are not installed".into()))?;
+        let mut h = blake3::Hasher::new_keyed(&secrets.summary_key(tenant, app).await?);
+        h.update(SUMMARY_HASH_VERSION);
+        h.update(&canonical(fingerprint));
+        Ok(format!("blake3:{}", h.finalize().to_hex()))
+    }
+
+    /// What publishing `dep` changes against the live deployment of `app` (module docs).
     pub(crate) async fn compute_publish_changes(
         &self,
         ctx: &Context,
         app: &AppRow,
         dep: &DeploymentRow,
-        force: bool,
-        trash_seq: i64,
-        mode: ChangesMode,
+        mode: ChangesMode<'_>,
     ) -> Result<ComputedChanges> {
         let tenant = ctx.tenant;
         let (release_kind_opt, release_kind_str) = summary_release_kind(app, dep)?;
         let manifest = match mode {
-            ChangesMode::Approval => dep.manifest.clone().unwrap_or(Value::Null),
-            ChangesMode::Review => dep.manifest.clone().ok_or_else(|| {
+            ChangesMode::Approval { .. } => dep.manifest.clone().unwrap_or(Value::Null),
+            ChangesMode::Review { .. } => dep.manifest.clone().ok_or_else(|| {
                 Error::Api(
                     ApiError::new(
                         ErrorCode::Conflict,
@@ -509,50 +533,11 @@ impl AppService {
         let live_source = live.as_ref().and_then(source_folder);
         let live_manifest = live.as_ref().and_then(|d| d.manifest.as_ref());
 
-        if mode == ChangesMode::Approval {
+        if matches!(mode, ChangesMode::Approval { .. }) {
             refuse_unshown_events(&manifest, live_manifest)?;
         }
 
-        let live_rows = if app.live_deployment_id.is_some() {
-            self.deps
-                .store
-                .list_bindings(
-                    tenant,
-                    &BindingQuery {
-                        principal: Some(app.node_id.0),
-                        active_only: true,
-                        limit: 500,
-                        ..Default::default()
-                    },
-                )
-                .await?
-        } else {
-            Vec::new()
-        };
-
-        let dep_rows = if has_bindings(&manifest) {
-            self.deps
-                .store
-                .list_bindings(
-                    tenant,
-                    &BindingQuery {
-                        app: Some(app.node_id),
-                        deployment: Some(dep.id),
-                        limit: 500,
-                        ..Default::default()
-                    },
-                )
-                .await?
-        } else {
-            Vec::new()
-        };
-        let branch_sources = self.branch_sources(tenant, &dep_rows).await?;
-        let recorded_targets: BTreeMap<String, NodeId> = dep_rows
-            .iter()
-            .filter(|b| matches!(b.kind, BindingKind::Node | BindingKind::Api))
-            .map(|b| (b.name.clone(), b.target_node_id))
-            .chain(branch_sources.into_iter())
-            .collect();
+        let live_rows = self.live_binding_rows(tenant, app).await?;
 
         let spec_of = |m: Option<&Value>, name: &str| {
             m.and_then(|m| m.get("bindings"))
@@ -568,16 +553,10 @@ impl AppService {
             names.sort();
             names
         };
-        let (new_names, old_names) = (
-            binding_names(Some(&manifest)),
-            binding_names(live_manifest),
-        );
+        let (new_names, old_names) = (binding_names(Some(&manifest)), binding_names(live_manifest));
 
-        let user_ctx = Context {
-            scope: None,
-            ..ctx.clone()
-        };
         let mut hidden = HiddenTracker::default();
+        let mut seen = SeenNodes::default();
         let mut readable_targets: BTreeMap<String, NodeId> = BTreeMap::new();
         let mut bindings_removed_details: Vec<Value> = Vec::new();
         let mut fingerprint_bindings: BTreeMap<String, Value> = BTreeMap::new();
@@ -591,19 +570,15 @@ impl AppService {
             unconfirmed_columns,
             migrations_fingerprint,
         ) = match mode {
-            ChangesMode::Approval => {
-                let planned = if has_bindings(&manifest) {
-                    self.check_bindings(
-                        ctx,
-                        app.node_id,
-                        &manifest,
-                        Environment::Live,
-                        &recorded_targets,
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
+            ChangesMode::Approval { .. } => {
+                // The new side is the plan that the release will grant, with the publisher's right
+                // and on the targets that the deployment recorded (a database branch as its
+                // source); the old side is what the live principal holds now. A binding is removed
+                // and added again when its spec or its grant differs, also when one side has no
+                // grant (a restored app has no live rows; Kimi W-3b, 1 and its re-checks).
+                let planned = self
+                    .check_publish_bindings(ctx, app.node_id, dep.id, &manifest)
+                    .await?;
                 let (new_side, old_side) = binding_sides(&planned, &live_rows);
                 let differs = |name: &str| {
                     spec_of(live_manifest, name) != spec_of(Some(&manifest), name)
@@ -636,41 +611,30 @@ impl AppService {
                     })
                     .collect();
                 let bound = bound_of(&new_side, &old_side);
-                let (migs, cols, unconf) =
-                    if release_kind_opt == Some(ReleaseKind::Publish) && has_migrations(&manifest) {
-                        self.plan_approval_migrations(ctx, dep, &manifest, &planned)
-                            .await?
-                    } else {
-                        (Vec::new(), Vec::new(), 0)
-                    };
-                for (name, g) in &new_side {
-                    fingerprint_bindings.insert(name.clone(), g.clone());
-                }
+                let (migs, cols, unconf) = if release_kind_opt == Some(ReleaseKind::Publish)
+                    && has_migrations(&manifest)
+                {
+                    self.plan_approval_migrations(ctx, dep, &manifest, &planned)
+                        .await?
+                } else {
+                    (Vec::new(), Vec::new(), 0)
+                };
                 (added, removed, bound, migs, cols, unconf, Vec::new())
             }
-            ChangesMode::Review => {
-                let old_side: BTreeMap<String, Value> = live_rows
-                    .iter()
-                    .map(|b| {
-                        (
-                            b.name.clone(),
-                            grant_json(
-                                b.target_node_id,
-                                b.role,
-                                &b.api,
-                                &b.scopes,
-                                b.on_behalf_of_user,
-                            ),
-                        )
-                    })
-                    .collect();
+            ChangesMode::Review { migrations, .. } => {
+                let recorded_targets = self.recorded_targets(ctx, app, dep, &manifest).await?;
+                // The path of a binding resolves with the user's right, as in the publish.
+                let user_ctx = Context {
+                    scope: None,
+                    ..ctx.clone()
+                };
+                let (_, old_side) = binding_sides(&[], &live_rows);
                 let live_by_name: BTreeMap<&str, &BindingRow> =
                     live_rows.iter().map(|b| (b.name.as_str(), b)).collect();
 
                 let mut added: Vec<Value> = Vec::new();
                 let mut removed: Vec<String> = Vec::new();
                 let mut new_side_map: BTreeMap<String, Value> = BTreeMap::new();
-                let mut hidden_names: BTreeSet<String> = BTreeSet::new();
 
                 for name in &new_names {
                     let Some(spec) = spec_of(Some(&manifest), name) else {
@@ -678,51 +642,27 @@ impl AppService {
                     };
                     let reference = spec.get("node").and_then(Value::as_str).unwrap_or_default();
                     let recorded = recorded_targets.get(name).copied();
-                    let viewed_node = match self
-                        .resolve_target(&user_ctx, app.node_id, reference, recorded)
-                        .await?
-                    {
-                        Some(n) => self.viewable_node(ctx, n.id).await?,
-                        None => None,
-                    };
+                    let target = self
+                        .seen_target(ctx, &user_ctx, app.node_id, reference, recorded, &mut seen)
+                        .await?;
                     let is_api = spec.get("api").and_then(Value::as_str).is_some();
 
-                    if let Some(node) = viewed_node {
-                        readable_targets.insert(name.clone(), node.id);
-                        let grant = manifest_binding_grant(node.id, &spec);
+                    if let Some((target, target_name)) = target {
+                        readable_targets.insert(name.clone(), target);
+                        let grant = manifest_binding_grant(target, &spec);
                         fingerprint_bindings.insert(name.clone(), grant.clone());
                         new_side_map.insert(name.clone(), grant.clone());
                         let differs = spec_of(live_manifest, name) != Some(spec.clone())
                             || old_side.get(name) != Some(&grant);
                         if differs {
-                            let api_name = spec.get("api").and_then(Value::as_str);
-                            let scopes: Vec<String> = spec
-                                .get("scopes")
-                                .and_then(Value::as_array)
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let role = if is_api {
-                                None
-                            } else {
-                                match spec.get("role").and_then(Value::as_str) {
-                                    Some("view") => Some(Role::View),
-                                    Some("edit") => Some(Role::Edit),
-                                    _ => None,
-                                }
-                            };
                             added.push(json!({
                                 "name": name,
                                 "kind": if is_api { "api" } else { "node" },
-                                "target_node_id": node.id,
-                                "target_name": node.name,
-                                "role": role,
-                                "api": api_name,
-                                "scopes": scopes,
+                                "target_node_id": target,
+                                "target_name": target_name,
+                                "role": grant["role"],
+                                "api": grant["api"],
+                                "scopes": grant["scopes"],
                                 "granted_by": ctx.actor,
                             }));
                             if old_names.contains(name) || old_side.contains_key(name) {
@@ -742,13 +682,11 @@ impl AppService {
                         );
                         let unchanged = match (&internal_grant, old_side.get(name)) {
                             (Some(new_g), Some(old_g)) => {
-                                spec_of(live_manifest, name) == Some(spec.clone())
-                                    && new_g == old_g
+                                spec_of(live_manifest, name) == Some(spec.clone()) && new_g == old_g
                             }
                             _ => false,
                         };
                         if !unchanged {
-                            hidden_names.insert(name.clone());
                             if is_api {
                                 hidden.add("api_binding", "app_manager", 1);
                             } else {
@@ -759,37 +697,25 @@ impl AppService {
                 }
 
                 // Purely removed bindings (in live manifest or live rows, not in new manifest).
-                let mut old_only: BTreeSet<String> = old_names
+                let old_only: BTreeSet<String> = old_names
                     .iter()
                     .chain(old_side.keys())
-                    .filter(|n| !new_names.contains(*n) && !hidden_names.contains(*n))
+                    .filter(|n| !new_names.contains(*n))
                     .cloned()
                     .collect();
-                for name in std::mem::take(&mut old_only) {
+                for name in old_only {
                     if let Some(old_row) = live_by_name.get(name.as_str()) {
-                        match self.viewable_node(ctx, old_row.target_node_id).await? {
-                            Some(node) => {
+                        match self
+                            .node_name(ctx, old_row.target_node_id, &mut seen)
+                            .await?
+                        {
+                            Some(target_name) => {
                                 removed.push(name.clone());
-                                bindings_removed_details.push(json!({
-                                    "name": old_row.name,
-                                    "kind": match old_row.kind {
-                                        BindingKind::Api => "api",
-                                        _ => "node",
-                                    },
-                                    "target_node_id": old_row.target_node_id,
-                                    "target_name": node.name,
-                                    "role": old_row.role,
-                                    "api": old_row.api,
-                                    "scopes": old_row.scopes,
-                                }));
+                                bindings_removed_details
+                                    .push(removed_detail(old_row, &target_name));
                             }
                             None => {
-                                let ask = if old_row.kind == BindingKind::Api {
-                                    "app_manager"
-                                } else {
-                                    "target_owner"
-                                };
-                                hidden.add("binding_removed", ask, 1);
+                                hidden.add("binding_removed", ask_of(old_row), 1);
                             }
                         }
                     } else if let Some(old_spec) = spec_of(live_manifest, &name) {
@@ -798,28 +724,29 @@ impl AppService {
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         let is_api = old_spec.get("api").and_then(Value::as_str).is_some();
-                        let viewed = match self
-                            .resolve_target(&user_ctx, app.node_id, reference, None)
-                            .await?
-                        {
-                            Some(n) => self.viewable_node(ctx, n.id).await?,
-                            None => None,
-                        };
-                        match viewed {
-                            Some(node) => {
+                        let target = self
+                            .seen_target(ctx, &user_ctx, app.node_id, reference, None, &mut seen)
+                            .await?;
+                        match target {
+                            Some((target, target_name)) => {
+                                let grant = manifest_binding_grant(target, &old_spec);
                                 removed.push(name.clone());
                                 bindings_removed_details.push(json!({
                                     "name": name,
                                     "kind": if is_api { "api" } else { "node" },
-                                    "target_node_id": node.id,
-                                    "target_name": node.name,
-                                    "role": old_spec.get("role"),
-                                    "api": old_spec.get("api"),
-                                    "scopes": old_spec.get("scopes").cloned().unwrap_or_else(|| json!([])),
+                                    "target_node_id": target,
+                                    "target_name": target_name,
+                                    "role": grant["role"],
+                                    "api": grant["api"],
+                                    "scopes": grant["scopes"],
                                 }));
                             }
                             None => {
-                                let ask = if is_api { "app_manager" } else { "target_owner" };
+                                let ask = if is_api {
+                                    "app_manager"
+                                } else {
+                                    "target_owner"
+                                };
                                 hidden.add("binding_removed", ask, 1);
                             }
                         }
@@ -838,10 +765,11 @@ impl AppService {
                         &manifest,
                         &recorded_targets,
                         &readable_targets,
+                        migrations,
                     )
                     .await?
                 } else {
-                    Default::default()
+                    ReviewMigrationsPlan::default()
                 };
                 hidden.add("migrations", "database_manager", mig_plan.hidden_databases);
                 (
@@ -875,50 +803,35 @@ impl AppService {
         // Approval requests check live secrets before asking (`check_live_secrets`); in Review
         // mode we report every missing entered secret by name only (never values).
         let secrets_missing = match mode {
-            ChangesMode::Approval => Vec::new(),
-            ChangesMode::Review => {
+            ChangesMode::Approval { .. } => Vec::new(),
+            ChangesMode::Review { .. } => {
                 self.missing_live_secrets(tenant, app.node_id, &manifest)
                     .await?
             }
         };
 
-        let raw_crossed = if release_kind_opt == Some(ReleaseKind::Rollback) {
-            self.rollback_crossed_runs(tenant, app.node_id, dep).await?
-        } else {
-            Vec::new()
+        let raw_crossed = match (release_kind_opt, mode) {
+            (Some(ReleaseKind::Rollback), ChangesMode::Review { .. })
+            | (Some(ReleaseKind::Rollback), ChangesMode::Approval { force: true }) => {
+                self.rollback_crossed_runs(tenant, app.node_id, dep).await?
+            }
+            _ => Vec::new(),
         };
-        let force_required = !raw_crossed.is_empty();
 
         let raw_source = changed_pair(live_source.as_ref(), source_folder(dep).as_ref());
         let (source_val, source_names) = match mode {
-            ChangesMode::Approval => (raw_source.clone(), None),
-            ChangesMode::Review => {
-                self.redact_source_pair(ctx, &raw_source, &mut hidden)
+            ChangesMode::Approval { .. } => (raw_source.clone(), None),
+            ChangesMode::Review { .. } => {
+                self.redact_source_pair(ctx, &raw_source, &mut seen, &mut hidden)
                     .await?
             }
         };
 
-        let visible_crossed = match mode {
-            ChangesMode::Approval => {
-                if force {
-                    raw_crossed.clone()
-                } else {
-                    Vec::new()
-                }
+        let public_access = match mode {
+            ChangesMode::Approval { .. } => None,
+            ChangesMode::Review { .. } => {
+                Some(self.compute_public_access(ctx, app, dep, &manifest).await?)
             }
-            ChangesMode::Review => {
-                self.redact_crossed_runs(ctx, &raw_crossed, &mut hidden)
-                    .await?
-            }
-        };
-
-        let public_access = if mode == ChangesMode::Review {
-            Some(
-                self.compute_public_access(ctx, ctx, app, dep, &manifest)
-                    .await?,
-            )
-        } else {
-            None
         };
 
         let mut changes = json!({
@@ -945,13 +858,15 @@ impl AppService {
         });
 
         match mode {
-            ChangesMode::Approval => {
-                if force && !raw_crossed.is_empty() {
+            ChangesMode::Approval { .. } => {
+                // Both keys are left out otherwise, so a request and its use must agree on
+                // `force` ([`super::approvals::check_bound`], review W-3a-m 1, Kimi 7).
+                if !raw_crossed.is_empty() {
                     changes["force"] = json!(true);
-                    changes["force_across"] = Value::Array(visible_crossed);
+                    changes["force_across"] = json!(raw_crossed);
                 }
             }
-            ChangesMode::Review => {
+            ChangesMode::Review { .. } => {
                 changes["bindings_removed_details"] = Value::Array(bindings_removed_details);
                 if let Some(names) = source_names {
                     changes["source_names"] = names;
@@ -959,62 +874,83 @@ impl AppService {
                 if let Some(pa) = &public_access {
                     changes["public_access"] = pa.clone();
                 }
-                changes["force_required"] = json!(force_required);
-                if force_required {
-                    if force {
-                        changes["force"] = json!(true);
-                    }
-                    changes["force_across"] = Value::Array(visible_crossed);
+                changes["force_required"] = json!(!raw_crossed.is_empty());
+                if !raw_crossed.is_empty() {
+                    let visible = self
+                        .redact_crossed_runs(ctx, &raw_crossed, &mut seen, &mut hidden)
+                        .await?;
+                    changes["force_across"] = json!(visible);
                 }
                 changes["hidden"] = json!(hidden.into_vec());
             }
         }
 
-        let dep_manifest_hash = manifest_hash(&manifest);
-        let live_manifest_hash = live_manifest.map(manifest_hash);
-        let summary_hash = compute_summary_hash(&json!({
-            "app_id": app.node_id,
-            "deployment_id": dep.id,
-            "archive_hash": hex_of(&dep.archive.content_hash),
-            "manifest_hash": hex_of(&dep_manifest_hash),
-            "live_deployment_id": app.live_deployment_id,
-            "live_manifest_hash": live_manifest_hash.as_ref().map(hex_of),
-            "release_kind": release_kind_str,
-            "force": force,
-            "trash_seq": trash_seq,
-            "bindings_plan": fingerprint_bindings,
-            "live_bindings": live_rows
-                .iter()
-                .map(|b| (
-                    b.name.clone(),
-                    grant_json(b.target_node_id, b.role, &b.api, &b.scopes, b.on_behalf_of_user),
-                ))
-                .collect::<BTreeMap<_, _>>(),
-            "secrets_missing": secrets_missing,
-            "migrations": migrations_fingerprint,
-            "crossed_runs": raw_crossed,
-            "public_access": public_access,
-        }));
-
+        let fingerprint = match mode {
+            ChangesMode::Approval { .. } => Value::Null,
+            ChangesMode::Review { trash_seq, .. } => json!({
+                "deployment_id": dep.id,
+                "archive_hash": hex::encode(dep.archive.content_hash),
+                "manifest_hash": hex::encode(manifest_hash(&manifest)),
+                "live_deployment_id": app.live_deployment_id,
+                "trash_seq": trash_seq,
+                "bindings": fingerprint_bindings,
+                "live_bindings": binding_sides(&[], &live_rows).1,
+                "secrets_missing": secrets_missing,
+                "migrations": migrations_fingerprint,
+                // With the class that each column has now, as an approval (T-595).
+                "planned_columns": changes["planned_columns"],
+                "crossed_runs": raw_crossed,
+                "public_access": public_access,
+            }),
+        };
         Ok(ComputedChanges {
             changes,
             bound_bindings,
-            manifest_hash: dep_manifest_hash,
-            summary_hash,
+            manifest_hash: manifest_hash(&manifest),
+            fingerprint,
             release_kind: release_kind_str,
-            live_deployment_id: app.live_deployment_id,
         })
     }
 
-    /// Computes what publishing `dep` will do to the app's public access and public role, using
-    /// the exact same rules as [`AppService::apply_manifest_access`].
-    ///
-    /// Checks `by_agent`, `no_manage`, and `not_admin` before `public_apps_approved` so a caller
-    /// who is not a space owner/admin never learns the tenant's approval flag.
+    /// The targets that `dep` recorded for its bindings, by name; a database branch as its source.
+    async fn recorded_targets(
+        &self,
+        ctx: &Context,
+        app: &AppRow,
+        dep: &DeploymentRow,
+        manifest: &Value,
+    ) -> Result<BTreeMap<String, NodeId>> {
+        if !has_bindings(manifest) {
+            return Ok(BTreeMap::new());
+        }
+        let rows = self
+            .deps
+            .store
+            .list_bindings(
+                ctx.tenant,
+                &BindingQuery {
+                    app: Some(app.node_id),
+                    deployment: Some(dep.id),
+                    limit: 500,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let sources = self.branch_sources(ctx.tenant, &rows).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|b| matches!(b.kind, BindingKind::Node | BindingKind::Api))
+            .map(|b| (b.name, b.target_node_id))
+            .chain(sources)
+            .collect())
+    }
+
+    /// What publishing `dep` as `ctx` does to the public access and the public role of the app, by
+    /// the rules of [`AppService::apply_manifest_access`]. Whether the space may have public apps is
+    /// checked last: only its owners and admins learn it.
     pub(crate) async fn compute_public_access(
         &self,
-        _viewer_ctx: &Context,
-        publisher_ctx: &Context,
+        ctx: &Context,
         app: &AppRow,
         dep: &DeploymentRow,
         manifest: &Value,
@@ -1026,24 +962,27 @@ impl AppService {
         let manifest_public_role = manifest
             .get("public_role")
             .and_then(Value::as_str)
-            .filter(|r| {
-                valid_role_name(r) && manifest_roles(manifest).iter().any(|m| m.name == *r)
-            })
+            .filter(|r| valid_role_name(r) && manifest_roles(manifest).iter().any(|m| m.name == *r))
             .map(str::to_string);
 
-        let by_person = publisher_ctx.actor.is_user()
+        // Only the first publish takes them from app.yaml.
+        let reads_yaml = first_publish && (manifest_asks_public || manifest_public_role.is_some());
+        let by_person = reads_yaml
+            && ctx.actor.is_user()
             && dep.created_by.is_user()
-            && self.manifest_by_person(publisher_ctx, &dep.source).await;
+            && self.manifest_by_person(ctx, &dep.source).await;
         let has_manage = if by_person {
-            authz::require(
-                &*self.deps.authz,
-                &*self.deps.nodes,
-                publisher_ctx,
-                app.node_id,
-                Role::Manage,
-            )
-            .await
-            .is_ok()
+            let d = &self.deps;
+            match authz::require(&*d.authz, &*d.nodes, ctx, app.node_id, Role::Manage).await {
+                Ok(_) => true,
+                Err(Error::Api(e))
+                    if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+                {
+                    false
+                }
+                // Never "it stays private" because the right could not be read.
+                Err(e) => return Err(e),
+            }
         } else {
             false
         };
@@ -1057,14 +996,14 @@ impl AppService {
             } else if !has_manage {
                 blocked_reason = Some("no_manage");
             } else {
-                let role = self.tenant_role(publisher_ctx).await?;
+                let role = self.tenant_role(ctx).await?;
                 if !matches!(role, Some(MemberRole::Owner | MemberRole::Admin)) {
                     blocked_reason = Some("not_admin");
                 } else {
                     let approved = self
                         .deps
                         .store
-                        .tenant_settings(publisher_ctx.tenant)
+                        .tenant_settings(ctx.tenant)
                         .await?
                         .is_some_and(|t| t.public_apps_approved);
                     if !approved {
@@ -1103,357 +1042,241 @@ impl AppService {
         }))
     }
 
-    /// Renders an [`ApprovalRow`] for the calling viewer (`getAppApproval` and `listAppApprovals`),
-    /// enriching readable targets/folders with their names and redacting any binding target,
-    /// database, or source folder that the viewer cannot `view` into `changes.hidden`.
-    pub(crate) async fn view_approval_for_caller(
+    /// The `changes` of an approval request for the caller of `ctx` (module docs). `seen`: the nodes
+    /// that the same answer read before.
+    pub(crate) async fn approval_changes_for(
         &self,
         ctx: &Context,
         row: &ApprovalRow,
-        public_url: &str,
         at: OffsetDateTime,
+        seen: &mut SeenNodes,
     ) -> Result<Value> {
-        let mut out = super::approvals::view(row, public_url, at);
-        let Some(changes) = out.get_mut("changes").and_then(Value::as_object_mut) else {
-            return Ok(out);
-        };
+        let mut changes = row.changes.clone();
+        if !changes.is_object() {
+            return Ok(changes);
+        }
         let mut hidden = HiddenTracker::default();
-        let mut hidden_binding_names: BTreeSet<String> = BTreeSet::new();
-
-        // 1. Redact / enrich `bindings_added`.
-        let added = changes
-            .get("bindings_added")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut visible_added = Vec::with_capacity(added.len());
-        for mut item in added {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
+        let list = |changes: &Value, key: &str| -> Vec<Value> {
+            changes
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
                 .unwrap_or_default()
-                .to_string();
-            let is_api = item.get("kind").and_then(Value::as_str) == Some("api");
-            let target = item
-                .get("target_node_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .map(NodeId);
-            match target {
-                Some(id) => match self.viewable_node(ctx, id).await? {
-                    Some(node) => {
-                        item["target_name"] = json!(node.name);
-                        visible_added.push(item);
-                    }
-                    None => {
-                        hidden_binding_names.insert(name);
-                        if is_api {
-                            hidden.add("api_binding", "app_manager", 1);
-                        } else {
-                            hidden.add("binding", "target_owner", 1);
-                        }
-                    }
-                },
-                None => {
-                    hidden_binding_names.insert(name);
-                    hidden.add("binding", "target_owner", 1);
+        };
+        // Later the live version is another one, and its rows say nothing about this request.
+        let open = matches!(status_at(row, at), "pending" | "approved");
+
+        let mut added = list(&changes, "bindings_added");
+        for b in &mut added {
+            let name = match id_of(b, "target_node_id") {
+                Some(id) => self.node_name(ctx, id, seen).await?,
+                None => None,
+            };
+            match name {
+                Some(name) => b["target_name"] = json!(name),
+                None if b.get("kind").and_then(Value::as_str) == Some("api") => {
+                    hidden.add("api_binding", "app_manager", 1);
                 }
+                None => hidden.add("binding", "target_owner", 1),
             }
         }
-        changes.insert("bindings_added".into(), Value::Array(visible_added));
-
-        // 2. Redact / enrich `bindings_removed`.
-        let removed: Vec<String> = changes
-            .get("bindings_removed")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let added_names: BTreeSet<String> = changes
-            .get("bindings_added")
-            .and_then(Value::as_array)
+        let gone: Vec<Value> = list(&changes, "bindings_removed")
             .into_iter()
-            .flatten()
-            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+            .filter(|name| !added.iter().any(|b| b.get("name") == Some(name)))
             .collect();
-        let live_rows = if !removed.is_empty() {
-            self.deps
-                .store
-                .list_bindings(
-                    ctx.tenant,
-                    &BindingQuery {
-                        principal: Some(row.app_node_id.0),
-                        active_only: true,
-                        limit: 500,
-                        ..Default::default()
-                    },
-                )
-                .await?
-        } else {
-            Vec::new()
-        };
-        let live_by_name: BTreeMap<&str, &BindingRow> =
-            live_rows.iter().map(|b| (b.name.as_str(), b)).collect();
-        let mut visible_removed: Vec<String> = Vec::new();
-        let mut removed_details: Vec<Value> = Vec::new();
-        for name in removed {
-            if hidden_binding_names.contains(&name) {
-                continue;
-            }
-            if added_names.contains(&name) {
-                // Binding was changed and its new target is readable to the viewer.
-                visible_removed.push(name);
-                continue;
-            }
-            if let Some(old_row) = live_by_name.get(name.as_str()) {
-                match self.viewable_node(ctx, old_row.target_node_id).await? {
-                    Some(node) => {
-                        visible_removed.push(name);
-                        removed_details.push(json!({
-                            "name": old_row.name,
-                            "kind": match old_row.kind {
-                                BindingKind::Api => "api",
-                                _ => "node",
-                            },
-                            "target_node_id": old_row.target_node_id,
-                            "target_name": node.name,
-                            "role": old_row.role,
-                            "api": old_row.api,
-                            "scopes": old_row.scopes,
-                        }));
-                    }
-                    None => {
-                        let ask = if old_row.kind == BindingKind::Api {
-                            "app_manager"
-                        } else {
-                            "target_owner"
-                        };
-                        hidden.add("binding_removed", ask, 1);
+        changes["bindings_added"] = Value::Array(added);
+
+        if open {
+            let app = self.deps.store.get_app(ctx.tenant, row.app_node_id).await?;
+            if let (Some(app), false) = (&app, gone.is_empty()) {
+                let live = self.live_binding_rows(ctx.tenant, app).await?;
+                let mut details = Vec::new();
+                for b in live.iter().filter(|b| gone.contains(&json!(b.name))) {
+                    match self.node_name(ctx, b.target_node_id, seen).await? {
+                        Some(name) => details.push(removed_detail(b, &name)),
+                        None => hidden.add("binding_removed", ask_of(b), 1),
                     }
                 }
-            } else {
-                // Live binding was already removed/revoked since the request; keep the name from
-                // the manifest (the viewer has edit on the app).
-                visible_removed.push(name);
+                changes["bindings_removed_details"] = Value::Array(details);
             }
-        }
-        changes.insert("bindings_removed".into(), json!(visible_removed));
-        changes.insert(
-            "bindings_removed_details".into(),
-            Value::Array(removed_details),
-        );
-
-        // 3. Redact / enrich `source`.
-        let raw_source = changes.get("source").cloned().unwrap_or(Value::Null);
-        let (source_val, source_names) = self
-            .redact_source_pair(ctx, &raw_source, &mut hidden)
-            .await?;
-        changes.insert("source".into(), source_val);
-        if let Some(names) = source_names {
-            changes.insert("source_names".into(), names);
-        }
-
-        // 4. Redact `migrations` and `planned_columns` by database view rights.
-        let migs = changes
-            .get("migrations")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let cols = changes
-            .get("planned_columns")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut db_ids: BTreeSet<Uuid> = BTreeSet::new();
-        for item in migs.iter().chain(cols.iter()) {
-            if let Some(id) = item
-                .get("database_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-            {
-                db_ids.insert(id);
-            }
-        }
-        let mut readable_dbs: BTreeSet<Uuid> = BTreeSet::new();
-        let mut hidden_dbs = 0usize;
-        for id in db_ids {
-            match self.viewable_node(ctx, NodeId(id)).await? {
-                Some(_) => {
-                    readable_dbs.insert(id);
-                }
-                None => {
-                    hidden_dbs += 1;
-                }
-            }
-        }
-        hidden.add("migrations", "database_manager", hidden_dbs);
-        let has_readable_db = |item: &Value| {
-            item.get("database_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .is_some_and(|id| readable_dbs.contains(&id))
-        };
-        let visible_migs: Vec<Value> = migs.into_iter().filter(has_readable_db).collect();
-        let visible_cols: Vec<Value> = cols.into_iter().filter(has_readable_db).collect();
-        changes.insert("unconfirmed_columns".into(), json!(visible_cols.len()));
-        changes.insert("migrations".into(), Value::Array(visible_migs));
-        changes.insert("planned_columns".into(), Value::Array(visible_cols));
-
-        // 5. Redact `force_across` by database view rights.
-        let raw_crossed = changes
-            .get("force_across")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let force_required =
-            changes.get("force").and_then(Value::as_bool) == Some(true) || !raw_crossed.is_empty();
-        changes.insert("force_required".into(), json!(force_required));
-        if !raw_crossed.is_empty() {
-            let visible_crossed = self
-                .redact_crossed_runs(ctx, &raw_crossed, &mut hidden)
-                .await?;
-            changes.insert("force_across".into(), Value::Array(visible_crossed));
-        }
-
-        // 6. Attach `public_access` computed for the requesting actor (agent).
-        if let Some(app_row) = self
-            .deps
-            .store
-            .get_app(ctx.tenant, row.app_node_id)
-            .await?
-            && let Some(dep_row) = self
+            let dep = self
                 .deps
                 .store
                 .get_deployment(ctx.tenant, row.app_node_id, row.deployment_id)
-                .await?
-            && let Some(manifest) = dep_row.manifest.as_ref()
-        {
-            let publisher_ctx = Context {
-                tenant: ctx.tenant,
-                actor: row.requested_by,
-                scope: None,
-                idempotency_key: None,
-            };
-            let pa = self
-                .compute_public_access(ctx, &publisher_ctx, &app_row, &dep_row, manifest)
                 .await?;
-            changes.insert("public_access".into(), pa);
+            if let (Some(app), Some(dep)) = (&app, &dep)
+                && let Some(manifest) = dep.manifest.as_ref()
+            {
+                // The agent publishes, not the reader.
+                let agent = Context {
+                    tenant: ctx.tenant,
+                    actor: row.requested_by,
+                    scope: None,
+                    idempotency_key: None,
+                };
+                changes["public_access"] = self
+                    .compute_public_access(&agent, app, dep, manifest)
+                    .await?;
+            }
         }
 
-        changes.insert("hidden".into(), json!(hidden.into_vec()));
-        Ok(out)
+        let source = changes.get("source").cloned().unwrap_or(Value::Null);
+        let (_, names) = self
+            .redact_source_pair(ctx, &source, seen, &mut hidden)
+            .await?;
+        if let Some(names) = names {
+            changes["source_names"] = names;
+        }
+
+        let mut hidden_dbs: BTreeSet<NodeId> = BTreeSet::new();
+        for key in ["migrations", "planned_columns"] {
+            let mut visible = Vec::new();
+            for item in list(&changes, key) {
+                match id_of(&item, "database_id") {
+                    Some(id) if self.node_name(ctx, id, seen).await?.is_none() => {
+                        hidden_dbs.insert(id);
+                    }
+                    _ => visible.push(item),
+                }
+            }
+            if key == "planned_columns" {
+                changes["unconfirmed_columns"] = json!(visible.len());
+            }
+            changes[key] = Value::Array(visible);
+        }
+        hidden.add("migrations", "database_manager", hidden_dbs.len());
+
+        let crossed = list(&changes, "force_across");
+        if !crossed.is_empty() {
+            let visible = self
+                .redact_crossed_runs(ctx, &crossed, seen, &mut hidden)
+                .await?;
+            changes["force_required"] = json!(true);
+            changes["force_across"] = Value::Array(visible);
+        }
+        changes["hidden"] = json!(hidden.into_vec());
+        Ok(changes)
     }
 
-    /// Reads `id` with `ctx` (including any agent scope): returns `Ok(None)` when the node is
-    /// missing, trashed, or unreadable (`404`/`403`), and propagates real store/internal errors.
-    async fn viewable_node(
+    /// The name of node `id` when `ctx` may see it (with the scope of an agent): `None` when it is
+    /// gone, in the trash, or not for the caller. A failed read is an error, never "hidden".
+    async fn node_name(
         &self,
         ctx: &Context,
         id: NodeId,
-    ) -> Result<Option<crate::nodes::Node>> {
-        match self.deps.nodes.get(ctx, id).await {
-            Ok(n) if n.trashed_at.is_none() => Ok(Some(n)),
-            Ok(_) => Ok(None),
+        seen: &mut SeenNodes,
+    ) -> Result<Option<String>> {
+        if let Some(known) = seen.0.get(&id) {
+            return Ok(known.clone());
+        }
+        let name = match self.deps.nodes.get(ctx, id).await {
+            Ok(n) => n.trashed_at.is_none().then_some(n.name),
             Err(Error::Api(e))
                 if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
             {
-                Ok(None)
+                None
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        seen.0.insert(id, name.clone());
+        Ok(name)
     }
 
-    /// Checks whether `ctx` can `view` both folders of a `{from, to}` source change.
-    /// Returns `(Value::Null, None)` and records a hidden item if either folder is unreadable.
+    /// The target of a binding and its name, when `ctx` may see it: the `recorded` node, else what
+    /// `reference` names for the user of `user_ctx` (as [`Self::resolve_target`]).
+    async fn seen_target(
+        &self,
+        ctx: &Context,
+        user_ctx: &Context,
+        app: NodeId,
+        reference: &str,
+        recorded: Option<NodeId>,
+        seen: &mut SeenNodes,
+    ) -> Result<Option<(NodeId, String)>> {
+        let id = match recorded {
+            Some(id) => id,
+            None => match self.resolve_target(user_ctx, app, reference, None).await? {
+                Some(n) => n.id,
+                None => return Ok(None),
+            },
+        };
+        Ok(self.node_name(ctx, id, seen).await?.map(|name| (id, name)))
+    }
+
+    /// The source change when `ctx` may see both folders, with their names; else nothing, and a
+    /// hidden change.
     async fn redact_source_pair(
         &self,
         ctx: &Context,
-        raw_source: &Value,
+        source: &Value,
+        seen: &mut SeenNodes,
         hidden: &mut HiddenTracker,
     ) -> Result<(Value, Option<Value>)> {
-        let Some(obj) = raw_source.as_object() else {
+        if source.is_null() {
             return Ok((Value::Null, None));
-        };
-        let from_id = obj
-            .get("from")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .map(NodeId);
-        let to_id = obj
-            .get("to")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .map(NodeId);
-        let (Some(from_id), Some(to_id)) = (from_id, to_id) else {
-            hidden.add("source", "app_manager", 1);
-            return Ok((Value::Null, None));
-        };
-        let from_node = self.viewable_node(ctx, from_id).await?;
-        let to_node = self.viewable_node(ctx, to_id).await?;
-        match (from_node, to_node) {
-            (Some(a), Some(b)) => {
-                Ok((raw_source.clone(), Some(json!({ "from": a.name, "to": b.name }))))
-            }
-            _ => {
-                hidden.add("source", "app_manager", 1);
-                Ok((Value::Null, None))
+        }
+        if let (Some(from), Some(to)) = (id_of(source, "from"), id_of(source, "to")) {
+            let from = self.node_name(ctx, from, seen).await?;
+            let to = self.node_name(ctx, to, seen).await?;
+            if let (Some(from), Some(to)) = (from, to) {
+                return Ok((source.clone(), Some(json!({ "from": from, "to": to }))));
             }
         }
+        hidden.add("source", "app_manager", 1);
+        Ok((Value::Null, None))
     }
 
-    /// Filters `force_across` entries to databases `ctx` can `view`, recording one hidden
-    /// `rollback_migrations` entry per unreadable database.
+    /// The runs of `crossed` on databases that `ctx` may see; the other databases are counted.
     async fn redact_crossed_runs(
         &self,
         ctx: &Context,
-        raw_crossed: &[Value],
+        crossed: &[Value],
+        seen: &mut SeenNodes,
         hidden: &mut HiddenTracker,
     ) -> Result<Vec<Value>> {
-        if raw_crossed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut checked: BTreeMap<Uuid, bool> = BTreeMap::new();
-        let mut visible = Vec::with_capacity(raw_crossed.len());
-        let mut hidden_dbs = 0usize;
-        for run in raw_crossed {
-            let db_id = run
-                .get("database_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            match db_id {
-                Some(id) => {
-                    let can_view = match checked.get(&id).copied() {
-                        Some(v) => v,
-                        None => {
-                            let ok = self.viewable_node(ctx, NodeId(id)).await?.is_some();
-                            checked.insert(id, ok);
-                            if !ok {
-                                hidden_dbs += 1;
-                            }
-                            ok
-                        }
-                    };
-                    if can_view {
-                        visible.push(run.clone());
-                    }
-                }
-                None => {
-                    hidden_dbs += 1;
-                }
+        let mut visible = Vec::with_capacity(crossed.len());
+        let mut hidden_dbs: BTreeSet<Option<NodeId>> = BTreeSet::new();
+        for run in crossed {
+            let id = id_of(run, "database_id");
+            let name = match id {
+                Some(id) => self.node_name(ctx, id, seen).await?,
+                None => None,
+            };
+            if name.is_some() {
+                visible.push(run.clone());
+            } else {
+                hidden_dbs.insert(id);
             }
         }
-        hidden.add("rollback_migrations", "database_manager", hidden_dbs);
+        hidden.add("rollback_migrations", "database_manager", hidden_dbs.len());
         Ok(visible)
     }
 }
 
-fn compute_summary_hash(fingerprint: &Value) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(SUMMARY_HASH_VERSION);
-    h.update(&canonical(fingerprint));
-    format!("blake3:{}", h.finalize().to_hex())
+/// The node ID at `key` of `v`.
+fn id_of(v: &Value, key: &str) -> Option<NodeId> {
+    let id = v.get(key)?.as_str()?;
+    Uuid::parse_str(id).ok().map(NodeId)
+}
+
+/// An entry of `bindings_removed_details` for the live row `b`.
+fn removed_detail(b: &BindingRow, target_name: &str) -> Value {
+    json!({
+        "name": b.name,
+        "kind": if b.kind == BindingKind::Api { "api" } else { "node" },
+        "target_node_id": b.target_node_id,
+        "target_name": target_name,
+        "role": b.role,
+        "api": b.api,
+        "scopes": b.scopes,
+    })
+}
+
+/// Whom to ask about the target of `b`.
+fn ask_of(b: &BindingRow) -> &'static str {
+    if b.kind == BindingKind::Api {
+        "app_manager"
+    } else {
+        "target_owner"
+    }
 }

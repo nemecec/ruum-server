@@ -86,11 +86,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::changes::{ChangesMode, binding_sides, bound_of};
+use super::changes::{ChangesMode, SeenNodes, binding_sides, bound_of};
 #[cfg(test)]
 use super::changes::{
-    apis_changed, changed_pair, egress_changed, egress_of, jobs_changed, roles_changed,
-    secret_names,
+    apis_changed, changed_pair, egress_changed, jobs_changed, roles_changed, secret_names,
 };
 use super::store::{
     ApprovalDecision, ApprovalQuery, ApprovalRow, DeploymentRow, DeploymentState, Environment,
@@ -501,7 +500,7 @@ pub fn check_bound(a: &ApprovalRow, archive_hash: &[u8; 32], now: &Requested) ->
 }
 
 /// The kind of release `dep` makes, or `409 conflict` (the rules of `publishAppDeployment`).
-fn release_kind(dep: &DeploymentRow) -> Result<ReleaseKind> {
+pub(super) fn release_kind(dep: &DeploymentRow) -> Result<ReleaseKind> {
     match (dep.environment, dep.state) {
         (Environment::Preview, DeploymentState::Ready) => Ok(ReleaseKind::Publish),
         (Environment::Live, DeploymentState::Superseded | DeploymentState::RolledBack) => {
@@ -770,7 +769,7 @@ pub(crate) struct ApprovedRelease<'a> {
 
 impl AppService {
     /// The live principal's active binding rows (none before the first publish).
-    async fn live_binding_rows(
+    pub(super) async fn live_binding_rows(
         &self,
         tenant: crate::ids::TenantId,
         app: &super::store::AppRow,
@@ -818,9 +817,10 @@ impl AppService {
     /// the live deployment of `app`, the preview's binding targets and the manifest hash. The
     /// request stores it; the use compares it again ([`check_bound`]).
     ///
-    /// Computed by the shared [`AppService::compute_publish_changes`] function in
-    /// [`ChangesMode::Approval`], keeping [`BOUND_VERSION`], [`REVIEW_RULES`], and [`CHANGE_KEYS`]
-    /// unchanged.
+    /// `force`: the publish's `force`. When a rollback crosses a release that ran migrations,
+    /// `changes.force` is `true` and `changes.force_across` lists the crossed runs (the decider
+    /// sees which newer schema the databases keep); otherwise both keys are left out, so a request
+    /// and its use must agree on it ([`check_bound`], review W-3a-m 1, Kimi 7).
     pub(crate) async fn requested(
         &self,
         ctx: &Context,
@@ -829,7 +829,7 @@ impl AppService {
         force: bool,
     ) -> Result<Requested> {
         let computed = self
-            .compute_publish_changes(ctx, app, dep, force, 0, ChangesMode::Approval)
+            .compute_publish_changes(ctx, app, dep, ChangesMode::Approval { force })
             .await?;
         Ok(Requested {
             changes: computed.changes,
@@ -910,6 +910,21 @@ impl AppService {
         .await
     }
 
+    /// [`view`] with the `changes` that the caller of `ctx` may see.
+    pub(super) async fn view_for(
+        &self,
+        ctx: &Context,
+        a: &ApprovalRow,
+        public_url: &str,
+        at: OffsetDateTime,
+    ) -> Result<Value> {
+        let mut v = view(a, public_url, at);
+        v["changes"] = self
+            .approval_changes_for(ctx, a, at, &mut SeenNodes::default())
+            .await?;
+        Ok(v)
+    }
+
     /// The app node for an approval operation: `view` (else `404`), then `edit` (else `403`).
     async fn approvals_app(&self, ctx: &Context, app: NodeId) -> Result<crate::nodes::Node> {
         refuse_share_link(ctx)?;
@@ -946,8 +961,11 @@ impl AppService {
             .list_approvals(ctx.tenant, app, q, page, now)
             .await?;
         let mut items = Vec::with_capacity(p.items.len());
+        let mut seen = SeenNodes::default();
         for a in p.items.iter().filter(|a| Self::reads(ctx, a)) {
-            items.push(self.view_approval_for_caller(ctx, a, public_url, now).await?);
+            let mut v = view(a, public_url, now);
+            v["changes"] = self.approval_changes_for(ctx, a, now, &mut seen).await?;
+            items.push(v);
         }
         Ok(Page {
             items,
@@ -983,9 +1001,7 @@ impl AppService {
         let wait = wait.min(self.deps.config.max_wait).min(super::MAX_WAIT);
         let status = status_at(&first, start);
         if wait.is_zero() || !matches!(status, "pending" | "approved") {
-            return self
-                .view_approval_for_caller(ctx, &first, public_url, start)
-                .await;
+            return self.view_for(ctx, &first, public_url, start).await;
         }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -996,7 +1012,7 @@ impl AppService {
             let at = crate::now();
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if status_at(&a, at) != status || left.is_zero() {
-                return self.view_approval_for_caller(ctx, &a, public_url, at).await;
+                return self.view_for(ctx, &a, public_url, at).await;
             }
             // A pending or approved request also changes when it expires. Here the status is
             // still the first one (pending or approved), so `expires_at` is ahead: past it, the
@@ -1167,16 +1183,19 @@ impl AppService {
             trash_seq,
             event,
         };
+        // Read before the write: a decision that is stored never answers with a failed read.
+        let changes = self
+            .approval_changes_for(ctx, &a, now, &mut SeenNodes::default())
+            .await?;
         let w = d
             .store
             .decide_approval(ctx, app, id, decision, crate::now())
             .await?;
         self.notify_changed();
-        let rendered = self
-            .view_approval_for_caller(ctx, &w.value, public_url, crate::now())
-            .await?;
+        let mut value = view(&w.value, public_url, crate::now());
+        value["changes"] = changes;
         Ok(Written {
-            value: rendered,
+            value,
             change: w.change,
         })
     }

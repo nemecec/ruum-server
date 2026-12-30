@@ -778,6 +778,15 @@ impl AppSecrets {
         let key = self.keys.app_secrets_key(tenant, app).await?;
         Ok(Sealer::new(&key, tenant, app))
     }
+
+    /// The key of the publish summaries of an app ([`super::changes`]), derived for that use.
+    pub(crate) async fn summary_key(&self, tenant: TenantId, app: NodeId) -> Result<[u8; 32]> {
+        let key = self.keys.app_secrets_key(tenant, app).await?;
+        Ok(blake3::derive_key(
+            "ruum 2026-12-30 app publish summary v1",
+            key.as_bytes(),
+        ))
+    }
 }
 
 /// Removes the rows and values of a purged app (before its `apps` row goes).

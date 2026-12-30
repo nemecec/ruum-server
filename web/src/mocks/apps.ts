@@ -6,7 +6,7 @@
 // adds one app, "Garden planner", in the folder "Garden site" of the team space (the personal
 // space stays as the file tests know it).
 
-import { http, HttpResponse, type HttpHandler } from 'msw'
+import { http, type HttpHandler } from 'msw'
 import type { Schemas } from '../api/client'
 import type { AppApiTerms, AppApproval, AppHiddenChange, AppPublishChanges, AppPublishSummary } from '../pages/apps/api'
 import { REVIEW_RULES } from '../pages/apps/changes'
@@ -694,7 +694,7 @@ function mockEgressOf(m: MockObj | null): Schemas['AppEgressReach'] | null {
 }
 
 /** Computes the server-side `AppPublishSummary` in the mock API (backlog S-107). */
-function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string, force: boolean): AppPublishSummary {
+function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string): AppPublishSummary {
   if (!d.manifest) {
     throw new Fail(409, 'conflict', 'this deployment has no app.yaml yet', 'manifest_not_ready')
   }
@@ -888,7 +888,6 @@ function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string, f
       public_role_added,
     },
     force_required: false,
-    ...(force ? { force: true } : {}),
     hidden: s.hiddenChanges ?? [],
   }
 
@@ -896,7 +895,6 @@ function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string, f
     deployment_id: d.id,
     live_deployment_id: s.liveId,
     release_kind,
-    force,
     settings: s.settings,
     secrets_missing,
     changes,
@@ -1108,34 +1106,22 @@ export const appHandlers: HttpHandler[] = [
     return deploymentView(d, s)
   }),
   // Server-computed publish change summary (`getAppDeploymentChanges`, backlog S-107).
-  http.get('*/v1/apps/:node_id/deployments/:deployment_id/changes', ({ request, params }) => {
-    try {
-      const tenant = request.headers.get('Ruum-Tenant') ?? ''
-      const { s } = findApp(String(params.node_id), tenant)
-      if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading publish changes needs edit on the app.')
-      advance(s)
-      const d = s.deployments.find((x) => x.id === String(params.deployment_id))
-      if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
-      const force = new URL(request.url).searchParams.get('force') === 'true'
-      return HttpResponse.json(computeMockPublishSummary(s, d, tenant, force))
-    } catch (e) {
-      if (e instanceof Fail) {
-        return HttpResponse.json(
-          { error: { code: e.code, message: e.message, ...(e.hint ? { hint: e.hint } : {}), ...(e.details ? { details: e.details } : {}) } },
-          { status: e.status },
-        )
-      }
-      throw e
-    }
+  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}/changes', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading publish changes needs edit on the app.')
+    advance(s)
+    const d = s.deployments.find((x) => x.id === params.deployment_id)
+    if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
+    return computeMockPublishSummary(s, d, tenant)
   }),
   route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, body, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
     if (!s.perms.publish) throw new Fail(403, 'permission_denied', 'Publishing needs edit on the app.')
-    const reqBody = (body ?? {}) as Schemas['PublishAppDeploymentRequest'] & { summary_hash?: string }
+    const reqBody = (body ?? {}) as Schemas['PublishAppDeploymentRequest']
     if (reqBody.summary_hash) {
-      const current = computeMockPublishSummary(s, d, tenant, Boolean(reqBody.force))
+      const current = computeMockPublishSummary(s, d, tenant)
       if (current.summary_hash !== reqBody.summary_hash) {
         throw new Fail(
           409,

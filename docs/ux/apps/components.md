@@ -142,6 +142,13 @@ icon and words (never a colour alone): added (+), removed (−, warning style), 
   *60 seconds*" /
   "No longer runs the scheduled job *nightly*".
 - Nothing: "Nothing changes in access, roles or tables. Only the code is new."
+- Hidden: "Access to a file, folder or database you cannot view changes." with the kind of person to
+  ask, never a name (warning style). With such a line the summary never says "Nothing changes".
+
+The server works the summary out (`getAppDeploymentChanges`, backlog S-107); the browser compares
+nothing. Without an answer the dialog shows an error with "Try again" and Publish stays off, never
+an empty list. Publish sends the summary's hash: when something changed since, nothing goes live
+and the dialog shows the new summary.
 
 **Binding row** (Access tab, preview page). The target's name (a link when visible), the kind
 icon (database, folder, file, app), the access in words ("can read", "can change data", "can call

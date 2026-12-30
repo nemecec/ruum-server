@@ -1019,7 +1019,8 @@ impl AppService {
     /// (checksum conflicts still return `409 migration_changed`). Databases the caller cannot
     /// `view` are never named or listed: if any migration for such a database is pending (or its
     /// target cannot be verified as already applied), `hidden_databases` is incremented and only
-    /// `fingerprint` records the internal pending state for `summary_hash`.
+    /// `fingerprint` records the internal pending state for `summary_hash`. `known`: the migrations
+    /// of `dep` when the caller has read its archive already.
     pub(crate) async fn plan_review_migrations(
         &self,
         ctx: &Context,
@@ -1027,10 +1028,18 @@ impl AppService {
         manifest: &Value,
         recorded_targets: &BTreeMap<String, NodeId>,
         readable_targets: &BTreeMap<String, NodeId>,
+        known: Option<&[PlannedMigration]>,
     ) -> Result<ReviewMigrationsPlan> {
-        let planned_migs = self
-            .deployment_migrations(ctx.tenant, dep, manifest)
-            .await?;
+        let read;
+        let planned_migs = match known {
+            Some(m) => m,
+            None => {
+                read = self
+                    .deployment_migrations(ctx.tenant, dep, manifest)
+                    .await?;
+                &read
+            }
+        };
         if planned_migs.is_empty() {
             return Ok(ReviewMigrationsPlan::default());
         }
@@ -1039,7 +1048,7 @@ impl AppService {
         };
         let store = db_bindings.databases.deps().store.clone();
         let mut by_binding: BTreeMap<&str, Vec<&PlannedMigration>> = BTreeMap::new();
-        for m in &planned_migs {
+        for m in planned_migs {
             by_binding.entry(m.binding.as_str()).or_default().push(m);
         }
         let mut out = ReviewMigrationsPlan::default();
@@ -1047,22 +1056,8 @@ impl AppService {
         let mut new_runs = 0usize;
 
         for (binding, list) in by_binding {
-            let readable_id = readable_targets.get(binding).copied();
-            let target_id = readable_id.or_else(|| recorded_targets.get(binding).copied());
-            let can_view_db = match target_id {
-                Some(id) if readable_id.is_some() => true,
-                Some(id) => match self.deps.nodes.get(ctx, id).await {
-                    Ok(n) if n.trashed_at.is_none() => true,
-                    Ok(_) => false,
-                    Err(Error::Api(e))
-                        if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
-                    {
-                        false
-                    }
-                    Err(e) => return Err(e),
-                },
-                None => false,
-            };
+            let readable = readable_targets.get(binding);
+            let target_id = readable.or_else(|| recorded_targets.get(binding)).copied();
             let live_db = match target_id {
                 Some(id) => match db_bindings.row(ctx.tenant, id).await? {
                     Some(b) if b.branch_of.is_none() => Some(b),
@@ -1071,11 +1066,10 @@ impl AppService {
                 None => None,
             };
 
-            if can_view_db && let Some(live_db) = live_db {
-                let existing = db_bindings
-                    .databases
-                    .live_column_keys(ctx.tenant, live_db.node_id)
-                    .await?;
+            if readable.is_some()
+                && let Some(live_db) = &live_db
+            {
+                let mut live = db_bindings.databases.live_columns(live_db).await?;
                 for m in list {
                     let applied = store
                         .applied_migration(ctx.tenant, live_db.node_id, &m.name)
@@ -1102,7 +1096,7 @@ impl AppService {
                         "name": m.name,
                         "checksum": checksum(&m.up),
                     }));
-                    columns.add(&live_db, m, &existing)?;
+                    columns.add(live_db, m, &mut live)?;
                 }
             } else {
                 // Caller cannot view this database (or target is unresolved). Never leak database

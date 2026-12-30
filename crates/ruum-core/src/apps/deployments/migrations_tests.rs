@@ -2535,6 +2535,7 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
                     approval_id,
                     force,
                     classes: None,
+                    summary_hash: None,
                 },
                 "https://ruum.test",
             )

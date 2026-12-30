@@ -34,6 +34,9 @@ import { getDeploymentChanges, type App, type AppBinding, type Deployment } from
 import { versionNumbers } from './status'
 import { deploymentTitle } from './useAppData'
 
+/** How many of the newest ready previews the tab asks the server about, one after the other. */
+const CHECKED_PREVIEWS = 5
+
 function changesBindings(c: { bindings_added: unknown[]; bindings_removed: unknown[]; hidden?: { kind: string }[] }): boolean {
   return (
     c.bindings_added.length > 0 ||
@@ -51,6 +54,7 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
   const canDeploy = Boolean(app.my_permissions?.deploy)
   const readyIds = deployments
     .filter((d) => d.environment === 'preview' && d.state === 'ready')
+    .slice(0, CHECKED_PREVIEWS)
     .map((d) => d.id)
   const readyKey = readyIds.join(',')
   const changing = useApi(async () => {

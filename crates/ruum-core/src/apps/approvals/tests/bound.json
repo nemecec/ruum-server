@@ -1,0 +1,700 @@
+{
+ "API binding added": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {
+    "shop": {
+     "api": "orders",
+     "on_behalf_of_user": false,
+     "role": null,
+     "scopes": [
+      "orders.write",
+      "orders.read"
+     ],
+     "target_node_id": "<orders>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [
+    {
+     "api": "orders",
+     "granted_by": {
+      "actor": {
+       "id": "<agent>",
+       "kind": "agent"
+      },
+      "on_behalf_of": "<owner>"
+     },
+     "kind": "api",
+     "name": "shop",
+     "role": null,
+     "scopes": [
+      "orders.write",
+      "orders.read"
+     ],
+     "target_node_id": "<orders>"
+    }
+   ],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "413eba234c8d78a24325c3ea88b2aeedffd95cb2fb50265e1ed61c66d1e7cdc6"
+ },
+ "binding added": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {
+    "docs": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs a>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [
+    {
+     "api": null,
+     "granted_by": {
+      "actor": {
+       "id": "<agent>",
+       "kind": "agent"
+      },
+      "on_behalf_of": "<owner>"
+     },
+     "kind": "node",
+     "name": "docs",
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs a>"
+    }
+   ],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "a055e2042fbdfedb66799d10d54e170915479719975f44fa3da6f5212a88a55b"
+ },
+ "bindings changed, kept and removed": {
+  "bound_bindings": {
+   "live_rows": {
+    "docs": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs a>"
+    },
+    "kept": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs a>"
+    },
+    "old": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs b>"
+    }
+   },
+   "plan": {
+    "docs": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs b>"
+    },
+    "kept": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs a>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [
+    {
+     "api": null,
+     "granted_by": {
+      "actor": {
+       "id": "<agent>",
+       "kind": "agent"
+      },
+      "on_behalf_of": "<owner>"
+     },
+     "kind": "node",
+     "name": "docs",
+     "role": "view",
+     "scopes": [],
+     "target_node_id": "<docs b>"
+    }
+   ],
+   "bindings_removed": [
+    "docs",
+    "old"
+   ],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "908b4851e6144af0ef586ccc4c3c160e135c5ceeb65ab3d97f0a32095768723b"
+ },
+ "events": {
+  "refused": "events_need_a_person"
+ },
+ "first publish": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": null,
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "dca16504fb3f2b8c3dbf8612f480163d95e726f32f1ba7b2b9e73d3b8b039215"
+ },
+ "forced rollback": {
+  "bound_bindings": {
+   "live_rows": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   },
+   "plan": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "force": true,
+   "force_across": [
+    {
+     "database_id": "<database>",
+     "deployment_id": "<id>",
+     "name": "0001_plants"
+    }
+   ],
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<tables folder>",
+    "to": "<bare folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "7cf64bb2d27e8e87af600d52b36b411d4e4619d6042a3a8d80ae4c4c8f3c357a"
+ },
+ "offered API": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [
+    {
+     "api": "orders",
+     "from": null,
+     "to": {
+      "audience": [
+       "partners",
+       "users"
+      ],
+      "granted_by": null,
+      "preview_scopes": [],
+      "protocol": "http",
+      "scopes": [
+       "orders.read"
+      ],
+      "visibility": "external"
+     }
+    }
+   ],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "8c2fe04b19c2ee52be39d5be3807f67645e306a141ebc0f9c6e35c931caf0429"
+ },
+ "one more table change": {
+  "bound_bindings": {
+   "live_rows": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   },
+   "plan": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [
+    {
+     "binding": "db",
+     "database_id": "<database>",
+     "name": "0002_city",
+     "status": "pending"
+    }
+   ],
+   "planned_columns": [
+    {
+     "change": "added",
+     "column": "city",
+     "current_class": null,
+     "database_id": "<database>",
+     "schema": "public",
+     "suggested_class": null,
+     "table": "plants",
+     "type": "TEXT"
+    }
+   ],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": null,
+   "unconfirmed_columns": 1,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "87bc71af75fe9d16f04654a0978ac1da26ff46b6abc471e532bc7f0b52e5758b"
+ },
+ "only code": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "dca16504fb3f2b8c3dbf8612f480163d95e726f32f1ba7b2b9e73d3b8b039215"
+ },
+ "public": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [
+    "guest"
+   ],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": null,
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "9d7eb0bb6404c6500d20515b3f2e7385b668ce4a2ead88e3c77178607e1c93ec"
+ },
+ "roles": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [
+    "editor"
+   ],
+   "roles_changed": [
+    {
+     "default": {
+      "from": false,
+      "to": true
+     },
+     "grants_roles": {
+      "from": false,
+      "to": false
+     },
+     "role": "editor"
+    },
+    {
+     "default": {
+      "from": true,
+      "to": false
+     },
+     "grants_roles": {
+      "from": false,
+      "to": true
+     },
+     "role": "viewer"
+    }
+   ],
+   "roles_removed": [
+    "legacy"
+   ],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "dbaa994a016377758dc3e534e11ef12bdcd1f7eaa6c0e6e4db8082be78a25d28"
+ },
+ "rollback": {
+  "bound_bindings": {
+   "live_rows": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   },
+   "plan": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<tables folder>",
+    "to": "<bare folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "7cf64bb2d27e8e87af600d52b36b411d4e4619d6042a3a8d80ae4c4c8f3c357a"
+ },
+ "secrets": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [
+    "NEW_KEY"
+   ],
+   "secrets_missing": [],
+   "secrets_removed": [
+    "OLD_KEY"
+   ],
+   "source": {
+    "from": "<live folder>",
+    "to": "<new folder>"
+   },
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "d69fcd65809c456f7fef0ce940212452a06abf0a01db05cce307a810b0f50879"
+ },
+ "server": {
+  "bound_bindings": {
+   "live_rows": {},
+   "plan": {}
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": {
+    "from": null,
+    "to": {
+     "any": false,
+     "hosts": [
+      "a.example.test",
+      "b.example.test"
+     ]
+    }
+   },
+   "jobs_changed": [
+    {
+     "from": null,
+     "job": "nightly",
+     "to": {
+      "path": "/nightly",
+      "schedule": "0 3 * * *",
+      "timeout_seconds": 60
+     }
+    }
+   ],
+   "migrations": [],
+   "planned_columns": [],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": {
+    "from": "static",
+    "to": "node22"
+   },
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": null,
+   "unconfirmed_columns": 0,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "db9dd5f1b67716ffc5b915c3fb6a9c4669fb705195d4a5dcecfae154779c7c75"
+ },
+ "tables": {
+  "bound_bindings": {
+   "live_rows": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   },
+   "plan": {
+    "db": {
+     "api": null,
+     "on_behalf_of_user": false,
+     "role": "edit",
+     "scopes": [],
+     "target_node_id": "<database>"
+    }
+   }
+  },
+  "changes": {
+   "apis_changed": [],
+   "bindings_added": [],
+   "bindings_removed": [],
+   "egress": null,
+   "jobs_changed": [],
+   "migrations": [
+    {
+     "binding": "db",
+     "database_id": "<database>",
+     "name": "0001_plants",
+     "status": "pending"
+    }
+   ],
+   "planned_columns": [
+    {
+     "change": "added",
+     "column": "id",
+     "current_class": null,
+     "database_id": "<database>",
+     "schema": "public",
+     "suggested_class": "normal",
+     "table": "plants",
+     "type": "INTEGER"
+    },
+    {
+     "change": "added",
+     "column": "owner_email",
+     "current_class": null,
+     "database_id": "<database>",
+     "schema": "public",
+     "suggested_class": "personal",
+     "table": "plants",
+     "type": "TEXT"
+    }
+   ],
+   "roles_added": [],
+   "roles_changed": [],
+   "roles_removed": [],
+   "runtime": null,
+   "secrets_added": [],
+   "secrets_missing": [],
+   "secrets_removed": [],
+   "source": {
+    "from": "<bare folder>",
+    "to": "<tables folder>"
+   },
+   "unconfirmed_columns": 2,
+   "unconfirmed_telemetry_fields": 0
+  },
+  "manifest_hash": "87bc71af75fe9d16f04654a0978ac1da26ff46b6abc471e532bc7f0b52e5758b"
+ }
+}

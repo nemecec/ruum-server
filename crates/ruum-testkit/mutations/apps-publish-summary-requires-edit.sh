@@ -1,8 +1,7 @@
-# Mutation: getAppDeploymentChanges drops the edit permission check on the app.
-DESCRIPTION="getAppDeploymentChanges allows view-only callers without edit"
+# getAppDeploymentChanges without the `edit` check (card CHANGESUM): a person who can only view the
+# app reads what a preview changes.
+DESCRIPTION="getAppDeploymentChanges answers a caller with only view"
 FILE="crates/ruum-core/src/apps/changes.rs"
-PERL='s/authz::require\(&\*self\.deps\.authz, &\*self\.deps\.nodes, ctx, app_id, Role::Edit\)\.await\?;/let _ = (&self.deps.authz, &self.deps.nodes, ctx, app_id, Role::Edit);/'
-TESTS=(
-  "cargo test -p ruum-core --lib apps::changes::tests::summary_hash_recheck_memory"
-  "cargo test -p ruum-testkit --test permissions"
-)
+PERL='s/(self\.app_node\(ctx, app_id\)\.await\?;\s+authz::require\([^;]*?)Role::Edit,/${1}Role::View,/'
+TESTS="-p ruum-core --lib apps::changes::tests::summary_hash_recheck_memory -- --exact"
+PLACEHOLDER=0

@@ -215,7 +215,7 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     renderApp(`${app}/approvals/${approval.id}`)
     const d = await dialog('Publish request from Claude Code')
     expect(within(d).getByText('Access to 2 files, folders or databases you cannot view changes.')).toBeInTheDocument()
-    expect(within(d).getByText('Ask the owner of that item, or someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask the owner of that file, folder or database, or someone who manages this app.')).toBeInTheDocument()
     expect(within(d).getByText('Tables change in a database you cannot view.')).toBeInTheDocument()
     expect(within(d).getByText('Ask someone who manages that database.')).toBeInTheDocument()
     expect(within(d).getByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()

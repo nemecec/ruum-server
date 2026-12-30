@@ -5356,25 +5356,19 @@ paths:
       x-ruum-area: apps
       summary: Preview what publishing a deployment would change
       description: |
-        Server-computed summary of what publishing (or rolling back to) this deployment would
-        change against the currently live deployment: bindings, app roles and powers, offered
-        APIs, public access and public role, database migrations and planned columns (or
-        migrations crossed by a rollback), unconfirmed telemetry log fields, secrets by name
-        (added, removed, and missing — never values), runtime, source folder, egress, and
-        scheduled jobs. Uses the same server computation as `AppApproval.changes`.
+        What publishing (or going back to) this deployment would change against the live
+        deployment, worked out by the server as for `AppApproval.changes`: bindings, app roles and
+        powers, offered APIs, public access and public role, database migrations and planned columns
+        (or the migrations that a rollback crosses), unconfirmed telemetry log fields, secrets by
+        name (added, removed and missing, never values), runtime, source folder, egress and
+        scheduled jobs.
 
-        Needs `edit` on the app; share links are refused (`403 user_required`). Never reveals a
-        binding target, database, or folder that the caller may not `view`; unreadable changes
-        are reported in `changes.hidden` with whom to ask. Returns `summary_hash`, which a
-        person's `publishAppDeployment` call may send so the server checks again before switching
-        live (`409 conflict`, hint `summary_stale`, if anything changed since the summary).
-      parameters:
-        - name: force
-          in: query
-          description: Set `true` when reviewing a forced rollback across newer database migrations.
-          schema:
-            type: boolean
-            default: false
+        Needs `edit` on the app; share links are refused (`403 user_required`). Never gives a name
+        or an ID of a binding target, a database or a folder that the caller may not `view`: such a
+        change is counted in `changes.hidden`, with the kind of person to ask.
+
+        A person's `publishAppDeployment` may send the `summary_hash`; the server then checks again
+        before it switches live (`409 conflict`, hint `summary_stale`, when something changed since).
       responses:
         '200':
           description: What publishing this deployment would change, with a `summary_hash` to verify on publish.
@@ -11780,8 +11774,9 @@ components:
           enum: [publish, rollback, live]
         summary_hash:
           type: string
-          description: Opaque fingerprint of the publish state; pass to `publishAppDeployment.summary_hash` to verify nothing changed before switching live.
+          description: Opaque. Send it with `publishAppDeployment`; the server then refuses the publish when it would change something else than this summary (also something hidden).
         changes:
+          x-ruum-content-trust: untrusted
           $ref: '#/components/schemas/AppPublishChanges'
     AppHiddenChange:
       type: object
@@ -11849,7 +11844,6 @@ components:
         to:
           type: string
     AppPublishChanges:
-      x-ruum-content-trust: untrusted
       type: object
       description: What the publish changes against the live deployment. Names come from the archive.
       required: [bindings_added, bindings_removed, roles_added, roles_removed, secrets_missing, migrations, planned_columns, unconfirmed_telemetry_fields, unconfirmed_columns]
@@ -11902,7 +11896,7 @@ components:
                   type: string
             - type: 'null'
         source:
-          description: The code comes from another folder than the live version's (its node IDs); `null` when it does not, when one of them is not from a folder, or when the caller cannot view both folders (in which case `hidden` reports `source`).
+          description: The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder. In a summary (`getAppDeploymentChanges`) also `null` when the caller cannot view both folders; `hidden` then says so.
           oneOf:
             - type: object
               required: [from, to]
@@ -12000,13 +11994,13 @@ components:
           $ref: '#/components/schemas/AppPublicAccessSummary'
         force_required:
           type: boolean
-          description: True when this rollback crosses a release that ran database migrations and requires `force: true`.
+          description: True when this rollback crosses a release that ran database migrations and needs `force` set to `true`.
         force:
           type: boolean
-          description: Present (`true`) only when the publish is a rollback across a release that ran database migrations and `force` was requested; the databases keep their newer schema.
+          description: In an approval only, present (`true`) when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`.
         force_across:
           type: array
-          description: Migration runs of the releases that a rollback crosses, newest release first (filtered to databases the caller may view).
+          description: With `force` or `force_required`, the migration runs of the releases that the rollback crosses, newest release first, on databases that the caller may view; the databases keep them. A release with migrations that comes later makes an approval stale.
           items:
             type: object
             required: [deployment_id, database_id, name]
@@ -12019,7 +12013,7 @@ components:
                 type: string
         hidden:
           type: array
-          description: Changes the caller cannot read (for example a binding target, database, or folder they may not view), grouped with whom to ask.
+          description: Changes of which the caller may not view a part (a binding target, a database or a folder), counted by kind, with the kind of person to ask. An approval still lists its bindings and its source by the names of app.yaml and by ID. An answer without this key says nothing about hidden changes.
           items:
             $ref: '#/components/schemas/AppHiddenChange'
     AppApproval:
@@ -12035,6 +12029,7 @@ components:
         status:
           $ref: '#/components/schemas/ApprovalStatus'
         changes:
+          x-ruum-content-trust: untrusted
           $ref: '#/components/schemas/AppPublishChanges'
         requested_by:
           $ref: '#/components/schemas/ActorPair'
