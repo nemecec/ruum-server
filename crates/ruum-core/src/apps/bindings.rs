@@ -1287,8 +1287,11 @@ impl AppService {
     }
 
     /// Whether `app` had exactly the binding `planned` (its name too: two bindings can swap their
-    /// databases) while the release of `to` was live. The rows of a release are written after it,
-    /// under its live switch, so before the next one.
+    /// databases) while the release of `to` was live. The release that a row names decides, never
+    /// a time: releases and rows take their times from different clocks (Kimi review of W-3d,
+    /// round 4). Either the target made the row, or the row is active since a release before the
+    /// target. A binding that came from an older release, ended after the target and came back is
+    /// not proven: the safe side.
     pub(super) async fn was_bound_live(
         &self,
         tenant: TenantId,
@@ -1312,9 +1315,8 @@ impl AppService {
             .await?;
         Ok(rows.iter().any(|b| {
             planned.same_as(b)
-                && b.created_at < to.ended
-                && b.revoked_at
-                    .is_none_or(|at| to.deployment.published_at.is_some_and(|from| at > from))
+                && (b.deployment_id == to.deployment.id
+                    || (b.revoked_at.is_none() && !to.is_before(b.deployment_id)))
         }))
     }
 

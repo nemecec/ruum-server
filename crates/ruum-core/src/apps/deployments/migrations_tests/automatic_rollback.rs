@@ -835,14 +835,15 @@ async fn rollback_safety_memory() {
     run_cases(&world_on(memory(), true).await).await;
 }
 
+fn bound(db: NodeId) -> String {
+    format!("runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n")
+}
+
 /// The live release moved a binding to a database that the target never ran on, for example a
 /// copy of a database that was restored: the target does not go live there, also when that
 /// database is older than the target (a copy fills later). A database that the target does not
 /// use is no obstacle.
 async fn new_database(w: &World) {
-    let bound = |db: NodeId| {
-        format!("runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n")
-    };
     let old = w.database(w.data, "Before").await;
     let new = w.database(w.data, "Copy").await;
     let moved = w.app(w.data, "Moved").await;
@@ -907,9 +908,64 @@ async fn new_database(w: &World) {
     }
 }
 
+/// The release that made a row decides whether the target had it, not a time.
+async fn database_of_older_release(w: &World, pool: Option<&sqlx::PgPool>) {
+    let old = w.database(w.data, "Before").await;
+    let new = w.database(w.data, "Other").await;
+    // The target got its database from a release before it: it still has it.
+    let app = w.app(w.data, "Inherited").await;
+    publish(w, app, PLAIN, &[]).await;
+    publish(w, app, &bound(old), &[]).await;
+    let good = publish(w, app, &bound(old), &[]).await;
+    pass(w, good).await;
+    let bad = publish(w, app, &bound(old), &[]).await;
+    errors(w, app, bad, 5).await;
+    tick(w).await;
+    assert_eq!(watch(w, bad).await.state, RollbackWatchState::RolledBack);
+
+    // The target moved away from a database, and the live release went back to it. The server that
+    // published the target had a slow clock: the row that its publish ended seems to end later.
+    let app = w.app(w.data, "Back").await;
+    publish(w, app, PLAIN, &[]).await;
+    publish(w, app, &bound(new), &[]).await;
+    let good = publish(w, app, &bound(old), &[]).await;
+    pass(w, good).await;
+    if let Some(pool) = pool {
+        let mut tx = crate::journal::postgres::begin_tenant(pool, w.team.id)
+            .await
+            .unwrap();
+        for sql in [
+            "update app_deployments set published_at = published_at - interval '1 minute' \
+             where tenant_id = $1 and id = $2",
+            "update app_rollback_watches set published_at = published_at - interval '1 minute' \
+             where tenant_id = $1 and deployment_id = $2",
+        ] {
+            let done = sqlx::query(sql)
+                .bind(w.team.id)
+                .bind(good)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(done.rows_affected(), 1);
+        }
+        tx.commit().await.unwrap();
+    }
+    let bad = publish(w, app, &bound(new), &[]).await;
+    errors(w, app, bad, 5).await;
+    tick(w).await;
+    let row = watch(w, bad).await;
+    assert_eq!(row.state, RollbackWatchState::MigrationBlocked);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(migrations::ROLLBACK_HISTORY_UNPROVEN)
+    );
+    assert_eq!(live(w, app).await, bad);
+}
+
 #[tokio::test]
 async fn new_database_memory() {
     new_database(&world_on(memory(), true).await).await;
+    database_of_older_release(&world_on(memory(), true).await, None).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -919,6 +975,17 @@ async fn new_database_postgres(
 ) {
     crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
         new_database(&pg_world(pool).await).await;
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn new_database_of_older_release_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        database_of_older_release(&pg_world(pool.clone()).await, Some(&pool)).await;
     })
     .await;
 }
