@@ -57,9 +57,10 @@
 use crate::error::ErrorCode;
 use ruum_dbengine::EngineKind;
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, ArrayElemTypeDef, ColumnOption, CommentObject,
-    DataType, Expr, FromTable, FunctionArguments, ObjectName, ObjectType, Query, SetExpr,
-    Statement, TableFactor, TableObject, TableWithJoins,
+    AlterColumnOperation, AlterIndexOperation, AlterTableOperation, AlterTypeOperation,
+    ArrayElemTypeDef, ColumnOption, CommentObject, DataType, Expr, FromTable, FunctionArguments,
+    ObjectName, ObjectType, Query, SetExpr, Statement, TableConstraint, TableFactor, TableObject,
+    TableWithJoins,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -602,53 +603,131 @@ fn alter_reach(op: &AlterTableOperation) -> SecretReach {
     }
 }
 
-/// Whether a schema change goes through the rows that a table has already with the expressions that
-/// the table has already: it checks a constraint, or it writes the table again and with it the
-/// indexes. Then code of the table runs, although the change moves no value ([`SecretReach::Nothing`]).
-/// A list of the forms that do not; every other form of `ALTER TABLE`, and a text that does not
-/// parse, does. The other statements of [`SecretReach::Nothing`] touch no row that was there with an
-/// expression that was there.
-pub fn runs_code_of_rows(engine: EngineKind, sql: &str) -> bool {
-    read_statements(engine, sql, |all| {
-        all.iter().any(|s| match s {
-            Statement::AlterTable(a) => a.operations.iter().any(alter_runs_code_of_rows),
-            _ => false,
-        })
-    })
-    .unwrap_or(true)
+/// The code that a change can run although no word of it says so, in the tables that it names and in
+/// those that they refer to with a foreign key. In order: each covers the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RowCode {
+    /// None by itself; what the change does with rows is its [`SecretReach`].
+    Nothing,
+    /// The code of its own tables: Postgres writes a table again and with it the indexes, or reads
+    /// its checks.
+    Own,
+    /// Rows are written, so Postgres looks up the referred rows with a query of its own: there only
+    /// what the plan of the query reads counts.
+    Referred,
+    /// Postgres goes through the rows of the tables on both sides of a foreign key.
+    Both,
 }
 
-fn alter_runs_code_of_rows(op: &AlterTableOperation) -> bool {
+/// The [`RowCode`] of `sql`. A list of the forms that run less than [`RowCode::Both`], measured on
+/// Postgres 17; every other form, and a text that does not parse, is `Both`.
+pub fn row_code(engine: EngineKind, sql: &str) -> RowCode {
+    read_statements(engine, sql, |all| {
+        all.iter()
+            .map(statement_row_code)
+            .max()
+            .unwrap_or(RowCode::Nothing)
+    })
+    .unwrap_or(RowCode::Both)
+}
+
+fn statement_row_code(statement: &Statement) -> RowCode {
+    use RowCode::*;
+    match statement {
+        Statement::AlterTable(a) => a
+            .operations
+            .iter()
+            .map(alter_row_code)
+            .max()
+            .unwrap_or(Both),
+        Statement::CreateTable(c) if c.query.is_none() && c.clone.is_none() => Nothing,
+        Statement::CreateView(c) if !c.materialized => Nothing,
+        Statement::AlterIndex {
+            operation: AlterIndexOperation::RenameIndex { .. },
+            ..
+        } => Nothing,
+        Statement::AlterType(a) => match a.operation {
+            AlterTypeOperation::Rename(_)
+            | AlterTypeOperation::AddValue(_)
+            | AlterTypeOperation::RenameValue(_) => Nothing,
+        },
+        Statement::Query(q) if !query_has_into(q) && modifying_statements(q).is_empty() => Nothing,
+        Statement::CreateIndex(_)
+        | Statement::CreateDomain(_)
+        | Statement::CreateSequence { .. }
+        | Statement::CreateType { .. }
+        | Statement::Comment { .. }
+        | Statement::Drop { .. }
+        | Statement::DropFunction(_)
+        | Statement::DropTrigger(_)
+        | Statement::DropDomain(_)
+        | Statement::RenameTable(_)
+        | Statement::Truncate(_) => Nothing,
+        // Also a `DELETE`: it can set a column of another table to its default (`ON DELETE SET
+        // DEFAULT`), and that column can refer to a third table.
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_) => Referred,
+        _ => Both,
+    }
+}
+
+fn alter_row_code(op: &AlterTableOperation) -> RowCode {
+    use RowCode::*;
     match op {
-        // Postgres writes the table again for a default that differs from row to row, and for a type
-        // with a check of its own (a domain) or a sequence (`serial`).
         AlterTableOperation::AddColumn { column_def, .. } => {
-            !is_builtin_type(&column_def.data_type)
-                || column_def.options.iter().any(|o| match &o.option {
-                    ColumnOption::Default(e) => !is_default_of(e, STABLE_DEFAULTS),
-                    ColumnOption::Null
-                    | ColumnOption::NotNull
-                    | ColumnOption::PrimaryKey(_)
-                    | ColumnOption::Unique(_)
-                    | ColumnOption::ForeignKey(_)
-                    | ColumnOption::Check(_)
-                    | ColumnOption::Collation(_) => false,
-                    _ => true,
-                })
+            // Postgres writes the table again for a type with a check of its own (a domain) or a
+            // sequence (`serial`), and for a default that differs from row to row.
+            let of_type = if is_builtin_type(&column_def.data_type) {
+                Nothing
+            } else {
+                Own
+            };
+            let options = column_def.options.iter().map(|o| match &o.option {
+                ColumnOption::Default(e) if is_default_of(e, STABLE_DEFAULTS) => Nothing,
+                ColumnOption::Null
+                | ColumnOption::NotNull
+                | ColumnOption::Unique(_)
+                | ColumnOption::Check(_)
+                | ColumnOption::Collation(_) => Nothing,
+                ColumnOption::Default(_) | ColumnOption::PrimaryKey(_) => Own,
+                _ => Both,
+            });
+            options.fold(of_type, RowCode::max)
         }
-        // A new constraint runs only its own expression, which the change shows.
-        AlterTableOperation::AddConstraint { .. }
-        | AlterTableOperation::DropConstraint { .. }
+        AlterTableOperation::AddConstraint {
+            constraint,
+            not_valid,
+        } => match constraint {
+            // Postgres checks the rows of a new foreign key with a query over both tables.
+            TableConstraint::ForeignKey(_) if !not_valid => Both,
+            // These run only their own expression, which the change shows.
+            TableConstraint::ForeignKey(_)
+            | TableConstraint::Check(_)
+            | TableConstraint::Unique(_)
+            | TableConstraint::UniqueUsingIndex(_)
+            | TableConstraint::Exclude(_) => Nothing,
+            // As `SET NOT NULL`.
+            TableConstraint::PrimaryKey(_) | TableConstraint::PrimaryKeyUsingIndex(_) => Own,
+            _ => Both,
+        },
+        AlterTableOperation::DropConstraint { .. }
         | AlterTableOperation::RenameConstraint { .. }
-        | AlterTableOperation::DropColumn { .. } => false,
-        AlterTableOperation::AlterColumn { op, .. } => !matches!(
-            op,
-            AlterColumnOperation::SetNotNull
-                | AlterColumnOperation::DropNotNull
-                | AlterColumnOperation::SetDefault { .. }
-                | AlterColumnOperation::DropDefault
-        ),
-        _ => true,
+        | AlterTableOperation::RenameColumn { .. }
+        | AlterTableOperation::RenameTable { .. }
+        | AlterTableOperation::DropColumn { .. } => Nothing,
+        AlterTableOperation::AlterColumn { op, .. } => match op {
+            AlterColumnOperation::DropNotNull
+            | AlterColumnOperation::SetDefault { .. }
+            | AlterColumnOperation::DropDefault => Nothing,
+            // Postgres reads the checks of the table for it.
+            AlterColumnOperation::SetNotNull => Own,
+            // A new type also checks the foreign keys of the column again.
+            _ => Both,
+        },
+        _ => Both,
     }
 }
 
@@ -3716,66 +3795,129 @@ mod tests {
         }
     }
 
-    /// T-573: the forms of a schema change that run code of the rows that are there. Measured on
-    /// Postgres 17 with an index and a check that call a function.
+    /// T-573: the forms of a change that run code which the tables have already. Measured on Postgres 17
+    /// with an index, a check and a policy that call a function.
     #[test]
     fn the_forms_that_run_code_of_the_rows() {
+        use RowCode::*;
         for (sql, want) in [
-            ("alter table a validate constraint c", true),
+            ("alter table a validate constraint c", Both),
             (
                 "alter table a add column b integer, validate constraint c",
-                true,
+                Both,
             ),
             (
                 "create table b (id integer); alter table a validate constraint c",
-                true,
+                Both,
             ),
             (
                 "alter table a add column b uuid default gen_random_uuid()",
-                true,
+                Own,
             ),
             (
                 "alter table a add column b text default gen_random_uuid()::text",
-                true,
+                Own,
             ),
             // A cast to a domain in the default: Postgres 17 does not write the table again.
             (
                 "alter table a add column b integer default (1::some_domain)::integer",
-                false,
+                Nothing,
             ),
-            ("alter table a add column b serial", true),
-            ("alter table a add column b some_domain", true),
-            ("alter table a add column b string", true),
-            ("alter table a enable trigger t", true),
-            ("no statement", true),
-            ("alter table a add column b integer", false),
-            ("alter table a add column b float", false),
+            ("alter table a add column b serial", Own),
+            ("alter table a add column b some_domain", Own),
+            ("alter table a add column b string", Own),
+            ("alter table a enable trigger t", Both),
+            ("no statement", Both),
+            ("alter table a add column b integer", Nothing),
+            ("alter table a add column b float", Nothing),
             (
                 "alter table a add column b float(3) default -1::real",
-                false,
+                Nothing,
             ),
             (
                 "alter table a add column b jsonb default '{}'::jsonb",
-                false,
+                Nothing,
             ),
-            ("alter table a add column b text[] default '{}'", false),
+            ("alter table a add column b text[] default '{}'", Nothing),
             (
                 "alter table a add column b timestamptz not null default now()",
-                false,
+                Nothing,
             ),
             (
                 "alter table a add column b integer default 1 check (b > 0)",
-                false,
+                Nothing,
             ),
-            ("alter table a add constraint c check (b > 0)", false),
-            ("alter table a add primary key (b)", false),
-            ("alter table a drop column b", false),
-            ("alter table a alter column b set not null", false),
-            ("alter table a alter column b set default 1", false),
-            ("create index i on a (b)", false),
-            ("create table b (id uuid default gen_random_uuid())", false),
+            ("alter table a add constraint c check (b > 0)", Nothing),
+            ("alter table a add constraint c unique (b)", Nothing),
+            (
+                "alter table a add constraint c unique using index i",
+                Nothing,
+            ),
+            (
+                "alter table a add constraint c exclude using gist (b with =)",
+                Nothing,
+            ),
+            ("alter table a add primary key (b)", Own),
+            ("alter table a add primary key using index i", Own),
+            ("alter table a add column b integer primary key", Own),
+            ("alter table a drop column b", Nothing),
+            ("alter table a alter column b set not null", Own),
+            ("alter table a alter column b drop not null", Nothing),
+            ("alter table a alter column b type bigint", Both),
+            ("alter table a rename column b to c", Nothing),
+            // A new foreign key goes through the rows of both tables, unless it leaves them out.
+            ("alter table a add foreign key (b) references c", Both),
+            (
+                "alter table a add constraint f foreign key (b) references c (d) on delete cascade",
+                Both,
+            ),
+            (
+                "alter table a add constraint f foreign key (b) references c not valid",
+                Nothing,
+            ),
+            (
+                "alter table a add constraint f foreign key (b) references c not valid, \
+                 add constraint g foreign key (b) references d",
+                Both,
+            ),
+            ("alter table a add column b integer references c", Both),
+            (
+                "alter table a add column b integer default 1 references c",
+                Both,
+            ),
+            ("create table b (id integer references c)", Nothing),
+            // The other statements: only known forms do not count.
+            ("create table b as select 1 as id", Both),
+            ("create view v as select id from a", Nothing),
+            ("create materialized view v as select id from a", Both),
+            ("alter index i rename to j", Nothing),
+            ("alter type t add value 'x'", Nothing),
+            ("comment on table a is 'x'", Nothing),
+            ("drop table a", Nothing),
+            ("insert into a values (1)", Referred),
+            ("delete from a", Referred),
+            (
+                "with x as (delete from a returning b) select b from x",
+                Referred,
+            ),
+            ("select b from a", Nothing),
+            ("truncate a", Nothing),
+            ("alter table a add column b serial references c", Both),
+            ("analyze a", Both),
+            ("vacuum full a", Both),
+            (
+                "create trigger t before insert on a for each row execute function f()",
+                Both,
+            ),
+            ("copy a from stdin", Both),
+            ("alter table a alter column b set default 1", Nothing),
+            ("create index i on a (b)", Nothing),
+            (
+                "create table b (id uuid default gen_random_uuid())",
+                Nothing,
+            ),
         ] {
-            assert_eq!(runs_code_of_rows(PG, sql), want, "{sql}");
+            assert_eq!(row_code(PG, sql), want, "{sql}");
         }
     }
 

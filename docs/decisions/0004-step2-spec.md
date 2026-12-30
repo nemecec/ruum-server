@@ -1414,9 +1414,16 @@ default or a check of a table starts it.
 - (c) **Two ways to start a function count.** The change names one where it can be a call, or it writes rows,
   renames or retypes in a table where a write starts one: a trigger, a rule, a default, a check, a generated
   column, an index, a policy (every policy: it can read a view or a table that calls one). A schema change that
-  goes through the rows of such a table counts too: `VALIDATE CONSTRAINT`, and a new column that makes Postgres
-  write the table again (a random default, `serial`, a type that is not built in). Foreign keys and child tables count at every depth. When an operator, a cast or a type
-  calls a function, no name shows it, so then only a drop, a comment or a view waits for a person. An event
+  goes through the rows of such a table, or makes Postgres read its checks, counts too: `VALIDATE CONSTRAINT`,
+  `SET NOT NULL`, a new primary key, a new type of a column, a new column that makes Postgres write the table again
+  (a random default, `serial`, a type that is not built in), and a new foreign key. The list names the forms that do
+  not count, as measured on Postgres 17; a form that is not in it counts. A foreign key counts for both of its tables,
+  because Postgres checks the rows with a query over both; so while a column is `secret`, one from or to a table with
+  any such code (also a trigger) is refused. With `NOT VALID` it checks no row and waits for a person as before.
+  Tables that refer to a changed table, and child tables, count at every depth. A table that the changed one refers to
+  counts for a new or checked foreign key and for a new type of a column; for a write of rows it counts when an index
+  or a check there calls a function. When an operator, a cast, a type, extended statistics or the key of a
+  partitioned table calls a function, no name shows it, so then only a drop, a comment or a view waits for a person. An event
   trigger (only a superuser can make one) starts with every schema change, so with one nothing waits.
 - (d) **What a function reads is not judged.** Its body is text. One form is known to read nothing: a trigger
   that only sets columns of the new row to a constant, the time or a random ID (`updated_at`). It does not count.
@@ -1427,5 +1434,6 @@ default or a check of a table starts it.
 `docs/backlog/2027-01-04-dbgate2.md` (DG2-1, DG2-2).
 
 **Tests.** `an_agents_change_never_starts_a_function_beside_a_secret_on_postgres` (core),
-`each_place_that_starts_a_function_is_found` and `only_a_body_that_reads_nothing_is_harmless` (engine), and eight
-mutations (`databases-query-code-reach-*`, `dbengine-code-sites-*`).
+`each_place_that_starts_a_function_is_found` and `only_a_body_that_reads_nothing_is_harmless` (engine),
+`the_forms_that_run_code_of_the_rows` and `code_on_a_referred_table_is_reached` (core, without a database), and
+thirteen mutations (`databases-query-code-reach-*`, `dbengine-code-sites-*`).
