@@ -1322,33 +1322,6 @@ impl AppStore for MemoryAppStore {
             .and_then(|id| id.parse().ok()))
     }
 
-    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>> {
-        let st = self.st();
-        if let Some(watch) = st.rollback_watches.values().find(|w| {
-            w.tenant_id == dep.tenant_id
-                && w.app_node_id == dep.app_node_id
-                && w.previous_deployment_id == dep.id
-        }) {
-            return Ok(Some(watch.published_at));
-        }
-        let Some(journal) = &self.journal else {
-            return Ok(None);
-        };
-        let entries = journal.entries(dep.tenant_id);
-        let successor = entries
-            .iter()
-            .find(|e| {
-                e.node_id == Some(dep.app_node_id)
-                    && e.event == EventType::AppDeployed
-                    && e.data["previous_deployment_id"] == serde_json::json!(dep.id)
-            })
-            .and_then(|e| e.data["deployment_id"].as_str())
-            .and_then(|id| id.parse().ok());
-        Ok(successor
-            .and_then(|id| st.deployments.get(&(dep.tenant_id, id)))
-            .and_then(|row| row.published_at))
-    }
-
     async fn list_deployments(
         &self,
         tenant: TenantId,

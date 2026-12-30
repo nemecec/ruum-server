@@ -1869,27 +1869,6 @@ impl AppStore for PgAppStore {
         Ok(previous.flatten())
     }
 
-    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>> {
-        let mut tx = begin_tenant(&self.pool, dep.tenant_id).await?;
-        let at = sqlx::query_scalar(
-            "select coalesce(
-            (select published_at from app_rollback_watches where tenant_id=$1
-             and app_node_id=$2 and previous_deployment_id=$3 limit 1),
-            (select d.published_at from journal j join app_deployments d
-             on d.tenant_id=j.tenant_id and d.app_node_id=j.node_id
-             and d.id=(j.data->>'deployment_id')::uuid
-             where j.tenant_id=$1 and j.node_id=$2 and j.type='app.deployed'
-             and j.data->>'previous_deployment_id'=$3::uuid::text limit 1))",
-        )
-        .bind(dep.tenant_id)
-        .bind(dep.app_node_id)
-        .bind(dep.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(at)
-    }
-
     async fn list_deployments(
         &self,
         tenant: TenantId,
