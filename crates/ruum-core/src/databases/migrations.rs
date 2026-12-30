@@ -687,6 +687,16 @@ pub(crate) fn rollback_schema_changed() -> Error {
     )
 }
 
+pub(crate) fn rollback_history_unproven() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "Ruum cannot prove that the older release ran on the databases as they are now",
+        )
+        .with_hint(ROLLBACK_HISTORY_UNPROVEN),
+    )
+}
+
 /// A change of a database's schema: an applied migration, a run whose outcome nobody knows, or a
 /// finished in-place restore (but not the restore that undid a failed publish).
 #[derive(Clone, Debug)]
@@ -706,8 +716,6 @@ pub struct SchemaChange {
 pub struct SchemaHistory {
     /// The journal entry of the target's release, while the journal has it.
     pub release_seq: Option<i64>,
-    /// When the database was made (by hand, or as a copy or a restore of another one).
-    pub created_at: Option<OffsetDateTime>,
     pub changes: Vec<SchemaChange>,
 }
 
@@ -719,9 +727,6 @@ pub(crate) struct RollbackPoint<'a> {
     pub published_at: OffsetDateTime,
     /// `app_deployments.migrations`: the runs of its own publish.
     pub runs: &'a serde_json::Value,
-    /// The databases that the release gets when it goes live again: those that the app holds now
-    /// under the names of its bindings, so not always the ones that it ran on.
-    pub uses: &'a [NodeId],
 }
 
 /// Whether the schema of a database is the one that a release ran on.
@@ -741,10 +746,6 @@ const UNJOURNALED_MARGIN: time::Duration = time::Duration::days(1);
 /// entries. The journal gives up its oldest entries first, so a change that it still has is
 /// newer than a release that it gave up. Without the entry of the change its time decides, with
 /// a margin, and the runs of the release's own publish are older than the release.
-///
-/// A database that was made after the release and that the release would use proves nothing: the
-/// release never ran on it, and a copy does not tell what happened to its source (Kimi review of
-/// W-3d, round 1).
 pub(crate) fn schema_since(
     history: &SchemaHistory,
     node: NodeId,
@@ -759,8 +760,6 @@ pub(crate) fn schema_since(
             })
         })
     };
-    let strange =
-        point.uses.contains(&node) && history.created_at.is_none_or(|at| at >= point.published_at);
     history
         .changes
         .iter()
@@ -772,7 +771,6 @@ pub(crate) fn schema_since(
             (None, _) if c.name.as_deref().is_some_and(own) => SchemaSince::Unchanged,
             (None, _) => SchemaSince::Unproven,
         })
-        .chain(strange.then_some(SchemaSince::Unproven))
         .max()
         .unwrap_or(SchemaSince::Unchanged)
 }
@@ -800,13 +798,7 @@ pub(crate) async fn guard_rollback(
     match since {
         SchemaSince::Unchanged => Ok(locks),
         SchemaSince::Changed => Err(rollback_schema_changed()),
-        SchemaSince::Unproven => Err(Error::Api(
-            ApiError::new(
-                ErrorCode::Conflict,
-                "Ruum cannot prove that no migration ran since the older release",
-            )
-            .with_hint(ROLLBACK_HISTORY_UNPROVEN),
-        )),
+        SchemaSince::Unproven => Err(rollback_history_unproven()),
     }
 }
 
