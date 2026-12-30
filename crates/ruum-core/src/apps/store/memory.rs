@@ -1305,6 +1305,50 @@ impl AppStore for MemoryAppStore {
             .cloned())
     }
 
+    async fn previous_release(&self, dep: &DeploymentRow) -> Result<Option<Uuid>> {
+        let Some(journal) = &self.journal else {
+            return Ok(None);
+        };
+        let entries = journal.entries(dep.tenant_id);
+        Ok(entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.node_id == Some(dep.app_node_id)
+                    && e.event == EventType::AppDeployed
+                    && e.data["deployment_id"] == serde_json::json!(dep.id)
+            })
+            .and_then(|e| e.data["previous_deployment_id"].as_str())
+            .and_then(|id| id.parse().ok()))
+    }
+
+    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>> {
+        let st = self.st();
+        if let Some(watch) = st.rollback_watches.values().find(|w| {
+            w.tenant_id == dep.tenant_id
+                && w.app_node_id == dep.app_node_id
+                && w.previous_deployment_id == dep.id
+        }) {
+            return Ok(Some(watch.published_at));
+        }
+        let Some(journal) = &self.journal else {
+            return Ok(None);
+        };
+        let entries = journal.entries(dep.tenant_id);
+        let successor = entries
+            .iter()
+            .find(|e| {
+                e.node_id == Some(dep.app_node_id)
+                    && e.event == EventType::AppDeployed
+                    && e.data["previous_deployment_id"] == serde_json::json!(dep.id)
+            })
+            .and_then(|e| e.data["deployment_id"].as_str())
+            .and_then(|id| id.parse().ok());
+        Ok(successor
+            .and_then(|id| st.deployments.get(&(dep.tenant_id, id)))
+            .and_then(|row| row.published_at))
+    }
+
     async fn list_deployments(
         &self,
         tenant: TenantId,
@@ -1904,13 +1948,19 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
-    async fn release_of_run(
+    async fn release_with_locks(
         &self,
         ctx: &Context,
         d: NewDeployment,
         r: Release,
         fence: Option<RunFence>,
+        mut locks: crate::databases::migrations::RollbackLocks,
     ) -> Result<Released> {
+        for guard in &mut locks.guards {
+            if !guard.held().await {
+                return Err(crate::databases::migrations::lock_busy());
+            }
+        }
         #[cfg(test)]
         Faults::hit(&self.faults.releases)?;
         if !d.is_release() {
@@ -3160,6 +3210,12 @@ impl AppStore for MemoryAppStore {
             if *t != tenant || *a != app || *d != deployment || *slot_at < from || *slot_at >= to {
                 continue;
             }
+            let slot_errors = v.error_sources.saturating_add(u64::from(v.anonymous_error));
+            let upstream_visitors = slot_errors
+                .saturating_sub(v.gateway_5xx)
+                .min(v.upstream_5xx);
+            out.min_upstream_error_visitors =
+                out.min_upstream_error_visitors.max(upstream_visitors);
             out.requests = out.requests.saturating_add(v.requests);
             out.gateway_5xx = out.gateway_5xx.saturating_add(v.gateway_5xx);
             out.upstream_5xx = out.upstream_5xx.saturating_add(v.upstream_5xx);
@@ -3329,7 +3385,11 @@ impl AppStore for MemoryAppStore {
     ) -> Result<bool> {
         let mut st = self.st();
         match st.rollback_watches.get_mut(&(tenant, deployment)) {
-            Some(w) if w.state == RollbackWatchState::Watching && w.claim_token == from => {
+            Some(w)
+                if w.state == RollbackWatchState::Watching
+                    && from.is_some()
+                    && w.claim_token == from =>
+            {
                 w.claim_token = to;
                 w.claimed_until = Some(until);
                 Ok(true)
@@ -3383,7 +3443,12 @@ impl AppStore for MemoryAppStore {
         rolled_back_to_id: Option<Uuid>,
     ) -> Result<bool> {
         let mut st = self.st();
-        let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment)) else {
+        let Inner {
+            rollback_watches,
+            apps,
+            ..
+        } = &mut *st;
+        let Some(w) = rollback_watches.get_mut(&(tenant, deployment)) else {
             return Ok(false);
         };
         if w.state != RollbackWatchState::Watching || w.claim_token != claim {
@@ -3391,6 +3456,15 @@ impl AppStore for MemoryAppStore {
         }
         w.state = state;
         w.resolved_at = Some(now);
+        let reason = if state == RollbackWatchState::Passed
+            && apps
+                .get(&(tenant, w.app_node_id))
+                .is_none_or(|a| !a.settings.auto_rollback.enabled)
+        {
+            Some("setting_off")
+        } else {
+            reason
+        };
         w.reason = reason.map(str::to_owned);
         w.issue_node_id = issue_node_id;
         w.rolled_back_to_id = rolled_back_to_id;

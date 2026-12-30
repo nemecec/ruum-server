@@ -1644,15 +1644,35 @@ impl AppService {
             self.check_release_plan(ctx.tenant, app, &planned, a)
                 .await?;
         }
-        let before = match app.live_deployment_id {
-            Some(live) => self
-                .deps
-                .store
-                .get_deployment(ctx.tenant, app.node_id, live)
-                .await?
-                .and_then(|d| d.manifest),
+        let live = match current.live_deployment_id {
+            Some(id) => {
+                self.deps
+                    .store
+                    .get_deployment(ctx.tenant, app.node_id, id)
+                    .await?
+            }
             None => None,
         };
+        // An automatic rollback (card W-3d): the target is still the newest proven release, and
+        // these are the databases of the live principal, read before the release drops a binding
+        // of one. Under the live switch no other release writes the live bindings. A database
+        // without an active binding does not count: the target gets no access to it either.
+        let mut rollback_databases: Vec<NodeId> = Vec::new();
+        if auto.is_some() {
+            let live = live.as_ref().ok_or_else(store::live_changed)?;
+            let target = super::rollback::proven_target(&*self.deps.store, live).await?;
+            if target.as_ref().is_none_or(|t| t.deployment.id != dep.id) {
+                return Err(Error::api(
+                    ErrorCode::Conflict,
+                    "the rollback target is no longer proven",
+                ));
+            }
+            if target.is_some_and(|t| t.crossed_migration) {
+                return Err(crate::databases::migrations::rollback_schema_changed());
+            }
+            rollback_databases = self.live_databases(ctx.tenant, app.node_id).await?;
+        }
+        let before = live.and_then(|d| d.manifest);
         let id = Uuid::now_v7();
         // Every write of this release to the live side needs its record (card PUBLISH-2).
         let run = store::RunFence::of_release(id);
@@ -1920,26 +1940,54 @@ impl AppService {
                     )
                     .await?;
                 }
+                // After the hooks and before the first grant ends: a database whose schema changed
+                // since the target went live stops the automatic rollback here. The migration locks
+                // stay held until the switch is written (`rollback` module docs, "Locks").
+                let migration_locks = if rollback_databases.is_empty() {
+                    Default::default()
+                } else {
+                    let db = self.db().ok_or_else(|| {
+                        Error::api(ErrorCode::Unavailable, "database bindings unavailable")
+                    })?;
+                    crate::databases::migrations::guard_rollback(
+                        &*db.databases.deps().store,
+                        ctx.tenant,
+                        &rollback_databases,
+                        crate::databases::migrations::RollbackPoint {
+                            app: app.node_id,
+                            deployment: dep.id,
+                            published_at: dep.published_at.ok_or_else(|| {
+                                Error::Internal(format!("release {} has no time", dep.id))
+                            })?,
+                            runs: &dep.migrations,
+                        },
+                    )
+                    .await?
+                };
                 // The live grants that this release drops end before it commits (Kimi run 13
                 // B-1, finding 1): a failure here stops the release, so no committed release
                 // leaves a dropped grant active.
                 self.revoke_unplanned_live(ctx, app.node_id, &planned, run)
                     .await?;
-                Ok::<_, Error>(live_migs)
+                // Card REG-CAP (Kimi review, finding 1): the image is still in the registry when
+                // the release commits; a publish that took longer than the sweep's grace time
+                // could have lost it. Inside the time limit, because an automatic rollback holds
+                // its migration locks here.
+                if let Some(digest) = &image_digest {
+                    self.check_image_present(ctx.tenant, app.node_id, digest)
+                        .await?;
+                }
+                Ok::<_, Error>((live_migs, migration_locks))
             };
-            let live_migs = match release_limit {
+            // The limit would cut a batch of migrations in the middle (backlog T-248, 1): only a
+            // publish plans migrations, and only an automatic rollback has a limit.
+            debug_assert!(release_limit.is_none() || planned_migrations.is_empty());
+            let (live_migs, migration_locks) = match release_limit {
                 Some(limit) => tokio::time::timeout(limit, prepared)
                     .await
                     .unwrap_or_else(|_| Err(super::rollback::release_took_too_long())),
                 None => prepared.await,
             }?;
-            // Card REG-CAP (Kimi review, finding 1): the image is still in the registry when
-            // the release commits; a publish that took longer than the sweep's grace time
-            // could have lost it.
-            if let Some(digest) = &image_digest {
-                self.check_image_present(ctx.tenant, app.node_id, digest)
-                    .await?;
-            }
             let now = crate::now();
             let d = NewDeployment {
                 image_digest: image_digest.clone(),
@@ -1966,7 +2014,7 @@ impl AppService {
             };
             self.deps
                 .store
-                .release_of_run(
+                .release_with_locks(
                     ctx,
                     d,
                     Release {
@@ -1979,6 +2027,7 @@ impl AppService {
                         rollback: auto,
                     },
                     Some(run),
+                    migration_locks,
                 )
                 .await
         }

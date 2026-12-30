@@ -28,6 +28,14 @@
 //!   - A slot of the window takes no report that the core receives after the window ends, so
 //!     a request after the window never counts. The last few seconds of the window (the
 //!     gateway sends every 5 s) may not count either.
+//!   - Only errors that **the app itself answered** count (decision 0011-3): one visitor who
+//!     crashes the instance gives a `502` page to everybody who comes next. A report does not say
+//!     which visitors got which kind of error, so each gateway error takes one visitor off the
+//!     count ([`GatewayMetricTotals::min_upstream_error_visitors`]). The result is never higher
+//!     than the real number of visitors with an error of the app.
+//! - Sandbox crashes and failed health checks are read too, but they never release anything
+//!   (decision 0011-3): one visitor can cause them. A release that is down at the last reading
+//!   of its window stays live, and an issue says so.
 //! - Sandbox crashes observed directly from [`crate::runtime::RuntimeDriver::status`]: only
 //!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
 //!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
@@ -42,13 +50,13 @@
 //!
 //! Accepted limits (for the person and the digest):
 //! - A public app whose visitors are all anonymous or signed-in outsiders never reaches the
-//!   floor of five visitors: for it only crashes and failed health checks roll back.
-//! - Five colluding admitted people or partner keys can force a rollback (one person with
-//!   `manage` can make five partner keys, but can also roll back by hand). Gateway replicas do
-//!   not lower this number.
-//! - One event of the crash or health rule rolls back (thresholds of 1): a visitor who can make
-//!   the new version exit (an input that crashes it or uses up its memory) or fail its health
-//!   checks (a load spike) forces a rollback, also when the old version has the same bug.
+//!   floor of five visitors, and an app that only crashes is never taken back (cards W-3f1 and
+//!   W-3f2 add a start check that no visitor can reach).
+//! - Many gateway errors next to errors of the app can hide the latter, so Ruum does nothing
+//!   although it could (card W-3e lets the gateway count the two apart).
+//! - Five colluding admitted people, or five partner keys, agents or calling apps, can force a
+//!   rollback (one person with `manage` can make five partner keys, but can also roll back by
+//!   hand). Gateway replicas do not lower this number.
 //! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
 //!   its first 100 visitors and up to 20 visitors with a server error past that
 //!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
@@ -56,19 +64,32 @@
 //!   more than `error_rate_factor` times the share of the hour before).
 //! - Issue retries go tenant by tenant, fewest tries first: a tenant's lost issue waits at most
 //!   until the rows of other tenants with fewer or as many tries have had one more try.
-//! - In every case the only impact is that the previous version goes live again and an issue
+//! - In every case the only impact is that an older, proven version goes live again and an issue
 //!   is opened.
 //!
-//! When a threshold is crossed:
-//! - If the new live deployment (or any release after the previous deployment) applied database
-//!   migrations (W-3a-m), automatic rollback **never** undoes a migration and **never** switches
-//!   back automatically: it marks the watch `migration_blocked` and opens an issue with actor
-//!   `the app` explaining what happened.
-//! - Otherwise it publishes the previous live deployment the way a person's rollback does
-//!   ([`super::AppService::go_live_as`], under the app's live switch) with
-//!   actor `the app` (`{kind: app, id: <app node>}`, `on_behalf_of: null`), marks the replaced
-//!   deployment `rolled_back`, writes `app.rolled_back` (`error_rate` or `failed_check`), stops
-//!   the broken sandbox instance, and opens an issue with actor `the app`.
+//! **The target** (card W-3d) is the newest live release before this one that is *proven*
+//! ([`proven`]) and stopped being live at most 24 hours before the publish; it is not simply
+//! "what was live before", which can be broken too. Without one, Ruum opens an issue.
+//!
+//! When the rule fires:
+//! - If a migration or an in-place restore changed the schema of a database of the app after
+//!   the target went live (a publish's migration, or one that somebody ran directly), or Ruum
+//!   cannot prove that none did, automatic rollback **never** switches back: it marks the watch
+//!   `migration_blocked` and opens an issue with actor `the app` explaining what happened.
+//! - Otherwise it publishes the target the way a person's rollback does
+//!   ([`super::AppService::go_live_as`]) with actor `the app` (`{kind: app, id: <app node>}`,
+//!   `on_behalf_of: null`), marks the replaced deployment `rolled_back`, writes
+//!   `app.rolled_back` (`error_rate`), stops the broken sandbox instance, and opens an issue with
+//!   actor `the app`.
+//!
+//! **Locks of the release**, always in this order: the app's live switch (as every publish and
+//! rollback); the migration locks of the app's databases, in node order, all or none, for at
+//! most 2 seconds, on the transaction that commits the switch; the row of the app; the row of
+//! the watch. Under them the target and the history of the databases are read again. A publish
+//! takes the live switch first too. A direct migration and a restore take one migration lock and
+//! never wait for the live switch while they hold it. The purge of an app takes the rows only.
+//! Every wait has a limit, so the worst case of a clash is a failed try, which comes again. An
+//! app without databases takes no migration lock.
 
 use super::store::{
     self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
@@ -107,9 +128,9 @@ pub const MIN_ERROR_RATE: f64 = 0.01;
 /// Minimum visitors (admitted people and partner keys; all other visitors together count as
 /// one) that got a server error in the watch window before the 5xx rule can fire.
 pub const DEFAULT_MIN_ERROR_VISITORS: u64 = 5;
-/// Default number of unexpected live service crashes that trigger a rollback.
+/// Default number of unexpected crashes to flag in a runtime reading.
 pub const DEFAULT_CRASH_THRESHOLD: i32 = 1;
-/// Default number of `Health::Unhealthy` observations that trigger a rollback.
+/// Default number of unhealthy readings to flag.
 pub const DEFAULT_UNHEALTHY_THRESHOLD: i32 = 1;
 /// Maximum active watches evaluated in one background tick.
 pub const MAX_WATCHES_PER_TICK: u32 = 64;
@@ -325,7 +346,7 @@ impl RollbackTrigger {
                 ..
             } => format!(
                 "The share of visitors who got a server error (5xx) rose from {:.2}% to {:.2}% \
-                 ({after_error_visitors} of {after_visitors} visitors; {after_errors} of \
+                 (at least {after_error_visitors} of {after_visitors} visitors; {after_errors} of \
                  {after_requests} requests; threshold {factor:.1}x and > 1.00%; admitted people \
                  and partner keys count one each, all other visitors together count as one)",
                 before_rate * 100.0,
@@ -392,13 +413,20 @@ pub fn evaluate_error_rate(
     factor: f64,
     cfg: &AutoRollbackConfig,
 ) -> Option<RollbackTrigger> {
-    if after.visitors_with_errors() < cfg.min_error_visitors.max(1) {
+    // Older reports combine app and gateway failures in the distinct visitor count.
+    // Discount one possible visitor per gateway failure, including crash pages.
+    let app_errors = after
+        .visitors_with_errors()
+        .saturating_sub(after.gateway_5xx)
+        .max(after.min_upstream_error_visitors)
+        .min(after.upstream_5xx);
+    if app_errors < cfg.min_error_visitors.max(1) {
         return None;
     }
     if !factor.is_finite() || factor <= 0.0 {
         return None;
     }
-    let after_rate = after.error_rate();
+    let after_rate = app_errors as f64 / after.visitors().max(1) as f64;
     let before_rate = before.error_rate();
     // "At least `factor` times": a rounding error of the product never decides (0.05 * 3).
     if after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor {
@@ -407,7 +435,7 @@ pub fn evaluate_error_rate(
             before_error_visitors: before.visitors_with_errors(),
             before_rate,
             after_visitors: after.visitors(),
-            after_error_visitors: after.visitors_with_errors(),
+            after_error_visitors: app_errors,
             after_rate,
             after_requests: after.requests,
             after_errors: after.errors_5xx(),
@@ -691,6 +719,139 @@ struct Release {
     seen: i64,
 }
 
+/// The reason of a watch that passed with the setting on and without a hint of a problem: only
+/// this one proves a release. A server of the release before writes no reason, also when the
+/// setting was off, so such a pass proves nothing (card W-3d, rollout).
+pub const PASSED_CLEAN: &str = "clean";
+/// The app was down at the last reading of its window. Only a hint, so the release stays live.
+const FAILED_CHECK: &str = "failed_check";
+const NO_PROVEN_RELEASE: &str = "no_proven_release";
+/// Why Ruum did not go back, for people.
+const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that no database \
+     migration ran since the older version went live. It keeps the exact order of changes for 90 \
+     days, the older version is older than that, and a migration ran within a day of its publish. \
+     So Ruum cannot tell which of the two came first.";
+const LEFT_LIVE_TEXT: &str = "Ruum left it live: one visitor alone can make an app stop or \
+     fail its health check, so that is no reason to take a version back.";
+
+/// Whether the live release `candidate`, which stopped being live at `ended`, is known to work:
+/// its watch passed as [`PASSED_CLEAN`]; or it has no watch (a first publish or a rollback) and
+/// was live for 24 hours, or copies an older live release that is proven. A watch always
+/// decides, however long the release was live after it.
+async fn proven(
+    store: &dyn store::AppStore,
+    candidate: &DeploymentRow,
+    ended: OffsetDateTime,
+) -> Result<bool> {
+    let mut row = candidate.clone();
+    let mut end = Some(ended);
+    loop {
+        if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
+            return Ok(
+                w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
+            );
+        }
+        let replaced_at = match end {
+            Some(at) => Some(at),
+            None => store.next_release_time(&row).await?,
+        };
+        if let (Some(start), Some(stop)) = (row.published_at, replaced_at)
+            && stop - start >= time::Duration::days(1)
+        {
+            return Ok(true);
+        }
+        let Some(id) = row.published_from else {
+            return Ok(false);
+        };
+        let Some(parent) = store
+            .get_deployment(row.tenant_id, row.app_node_id, id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if parent.environment != Environment::Live
+            || parent.version_id.is_none()
+            || (parent.created_at, parent.id) >= (row.created_at, row.id)
+        {
+            return Ok(false);
+        }
+        end = None;
+        row = parent;
+    }
+}
+
+/// Where an automatic rollback goes back to.
+pub(super) struct RollbackTarget {
+    pub(super) deployment: DeploymentRow,
+    /// The releases between the live one and the target, newest first: none is proven.
+    skipped: Vec<Uuid>,
+    /// A release after the target changed the schema of a database.
+    pub(super) crossed_migration: bool,
+}
+
+/// The newest proven release before `live` ([`proven`]); `None` when there is none that stopped
+/// being live at most 24 hours before `live` was published.
+pub(super) async fn proven_target(
+    store: &dyn store::AppStore,
+    live: &DeploymentRow,
+) -> Result<Option<RollbackTarget>> {
+    let Some(published) = live.published_at else {
+        return Ok(None);
+    };
+    let mut skipped = Vec::new();
+    let mut seen = std::collections::HashSet::from([live.id]);
+    let mut crossed_migration = false;
+    let mut current = live.clone();
+    // Follow the release transaction's predecessor, including across a watchless manual
+    // rollback. Timestamps alone cannot order commits from different server replicas.
+    loop {
+        let Some(ended) = current.published_at else {
+            return Ok(None);
+        };
+        if published - ended > time::Duration::days(1) {
+            return Ok(None);
+        }
+        crossed_migration |= current
+            .migrations
+            .as_array()
+            .is_some_and(|runs| runs.iter().any(|r| r["status"] == "applied"));
+        let previous = match store
+            .get_rollback_watch(current.tenant_id, current.id)
+            .await?
+        {
+            Some(watch) => {
+                crossed_migration |= watch.migrations_applied > 0
+                    || watch.state == RollbackWatchState::MigrationBlocked;
+                Some(watch.previous_deployment_id)
+            }
+            None => store.previous_release(&current).await?,
+        };
+        let Some(id) = previous else { return Ok(None) };
+        let Some(row) = store
+            .get_deployment(live.tenant_id, live.app_node_id, id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if row.environment != Environment::Live
+            || row.version_id.is_none()
+            || row.published_at.is_none_or(|start| start > ended)
+            || !seen.insert(row.id)
+        {
+            return Ok(None);
+        }
+        if row.artifacts_reclaimed_at.is_none() && proven(store, &row, ended).await? {
+            return Ok(Some(RollbackTarget {
+                deployment: row,
+                skipped,
+                crossed_migration,
+            }));
+        }
+        skipped.push(row.id);
+        current = row;
+    }
+}
+
 /// Evaluates the signals of one watch and decides: an outcome, or a release that is due.
 async fn decide(
     services: &Services,
@@ -705,16 +866,25 @@ async fn decide(
     // Before the first read of the app: a trash after this ends the release.
     let seen = services.typed_nodes.last_trash(tenant, app).await?;
     let Some(app_row) = store.get_app(tenant, app).await? else {
-        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     };
     if app_row.live_deployment_id != Some(watch.deployment_id)
         || app_in_trash(services, tenant, app).await?
     {
-        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     }
     if !app_row.settings.auto_rollback.enabled {
         if now >= watch.watch_until {
-            return outcome(resolve(&**store, watch, RollbackWatchState::Passed, now).await);
+            return outcome(
+                resolve(
+                    &**store,
+                    watch,
+                    RollbackWatchState::Passed,
+                    now,
+                    Some("setting_off"),
+                )
+                .await,
+            );
         }
         return Ok(Decision::Outcome(WatchOutcome::Disabled));
     }
@@ -722,7 +892,7 @@ async fn decide(
         .get_deployment(tenant, app, watch.deployment_id)
         .await?
     else {
-        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     };
 
     // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
@@ -730,8 +900,8 @@ async fn decide(
     // pass: a failed read is an error (tried again, then given up with an issue), so a sandbox
     // watch never passes without a reading at or after the end of the window (Kimi round 2,
     // finding 4).
-    let mut trigger = check_runtime_signals(services, watch, &live_dep, cfg).await?;
-    if trigger.is_none() {
+    let runtime_signal = check_runtime_signals(services, watch, &live_dep, cfg).await?;
+    let trigger = {
         // The previous deployment's slots of the hour before the publish (a slot that started
         // up to one slot length earlier still overlaps it), and the new deployment's slots of
         // the window (the gateway's clock may be a little ahead).
@@ -753,17 +923,31 @@ async fn decide(
                 watch.watch_until,
             )
             .await?;
-        trigger = evaluate_error_rate(
+        evaluate_error_rate(
             before,
             after,
             app_row.settings.auto_rollback.error_rate_factor,
             cfg,
-        );
-    }
+        )
+    };
 
     let Some(trigger) = trigger else {
         if now >= watch.watch_until {
-            return outcome(resolve(&**store, watch, RollbackWatchState::Passed, now).await);
+            if let Some(hint) = runtime_signal {
+                return blocked(services, watch, hint, Block::LeftLive, None, now)
+                    .await
+                    .map(Decision::Outcome);
+            }
+            return outcome(
+                resolve(
+                    &**store,
+                    watch,
+                    RollbackWatchState::Passed,
+                    now,
+                    Some(PASSED_CLEAN),
+                )
+                .await,
+            );
         }
         return Ok(Decision::Outcome(WatchOutcome::StillWatching));
     };
@@ -786,11 +970,22 @@ async fn decide(
     {
         return Ok(Decision::Outcome(WatchOutcome::Superseded));
     }
-    let Some(prev_dep) = store
-        .get_deployment(tenant, app, watch.previous_deployment_id)
-        .await?
+    let Some(RollbackTarget {
+        deployment: prev_dep,
+        skipped,
+        crossed_migration,
+    }) = proven_target(&**store, &live_dep).await?
     else {
-        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
+        return blocked(
+            services,
+            watch,
+            trigger,
+            Block::Other(NO_PROVEN_RELEASE),
+            None,
+            now,
+        )
+        .await
+        .map(Decision::Outcome);
     };
 
     // W-3a-m rule: never undo a database migration automatically; if the new version (or any
@@ -799,42 +994,17 @@ async fn decide(
         .apps
         .rollback_crossed_runs(tenant, app, &prev_dep)
         .await?;
-    if fresh_watch.migrations_applied > 0 || !crossed.is_empty() {
-        let summary = trigger.summary();
-        let plan = IssuePlan::new(
-            IssueKind::MigrationBlocked {
-                crossed: &crossed,
-                migrations_applied: fresh_watch.migrations_applied,
-            },
-            Some(&trigger),
+    if crossed_migration || !crossed.is_empty() {
+        return blocked(
+            services,
             &fresh_watch,
-        );
-        // The plan of the issue is stored while the watch still watches, so a later try at the
-        // issue tells the same story (Kimi round 3, finding 4).
-        plan.store(services, watch).await?;
-        // The watch is resolved first: a release since the first read (a person's, or another
-        // replica's rollback) superseded it in its own transaction, and then no issue is opened
-        // (Kimi finding 10).
-        if !store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                watch.claim_token,
-                RollbackWatchState::MigrationBlocked,
-                now,
-                Some(&summary),
-                None,
-                None,
-            )
-            .await?
-        {
-            return Ok(Decision::Outcome(WatchOutcome::Superseded));
-        }
-        let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
-        return Ok(Decision::Outcome(WatchOutcome::MigrationBlocked {
-            issue_node_id,
             trigger,
-        }));
+            Block::Migration(&crossed),
+            Some(prev_dep.id),
+            now,
+        )
+        .await
+        .map(Decision::Outcome);
     }
 
     // Past the release deadline no release starts again: the watcher gives up with an issue.
@@ -850,14 +1020,15 @@ async fn decide(
 
     // The plan of the rolled-back issue (the new deployment's ID is the watch's
     // `rolled_back_to_id` after the release).
-    let rolled_back_plan = IssuePlan::new(
+    let mut rolled_back_plan = IssuePlan::new(
         IssueKind::RolledBack {
-            restored_from_deployment: prev_dep.id,
+            restored_from_deployment: Some(prev_dep.id),
             new_deployment_id: None,
         },
         Some(&trigger),
         &fresh_watch,
     );
+    rolled_back_plan.skipped = skipped;
     rolled_back_plan.store(services, watch).await?;
     let (error_rate_before, error_rate_after) = trigger.error_rates();
     let details = RollbackDetails {
@@ -950,7 +1121,7 @@ impl Release {
                     return Ok(WatchOutcome::Disabled);
                 }
             }
-            _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now).await,
+            _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await,
         }
         // A passing failure (a busy switch, the build slots of the workspace, an outage) goes
         // to the caller, which counts the try and backs off, or, past one more watch window,
@@ -958,36 +1129,118 @@ impl Release {
         if is_transient(&e) {
             return Err(e);
         }
-        let reason = match &e {
-            Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
-            _ => "the rollback failed on the server".to_string(),
+        let message;
+        let block = match &e {
+            Error::Api(a)
+                if a.hint.as_deref()
+                    == Some(crate::databases::migrations::ROLLBACK_SCHEMA_CHANGED) =>
+            {
+                Block::Migration(&[])
+            }
+            Error::Api(a)
+                if a.hint.as_deref()
+                    == Some(crate::databases::migrations::ROLLBACK_HISTORY_UNPROVEN) =>
+            {
+                Block::Unproven
+            }
+            Error::Api(a) => {
+                message = format!("{}: {}", a.code.as_str(), a.message);
+                Block::Other(&message)
+            }
+            _ => Block::Other("the rollback failed on the server"),
         };
-        let plan = IssuePlan::new(
-            IssueKind::RollbackBlocked { reason: &reason },
-            Some(&trigger),
+        blocked(
+            services,
             &fresh_watch,
-        );
-        plan.store(services, watch).await?;
-        if !store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                watch.claim_token,
-                RollbackWatchState::RollbackBlocked,
-                now,
-                Some(&reason),
-                None,
-                None,
-            )
-            .await?
-        {
-            return Ok(WatchOutcome::Superseded);
-        }
-        let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
+            trigger,
+            block,
+            Some(prev_dep.id),
+            now,
+        )
+        .await
+    }
+}
+
+/// Why Ruum leaves a release live although a signal came.
+enum Block<'a> {
+    /// The rollback would cross a migration or an in-place restore.
+    Migration(&'a [Value]),
+    /// Ruum cannot prove that it would not.
+    Unproven,
+    /// Only a crash or a failed health check.
+    LeftLive,
+    Other(&'a str),
+}
+
+/// Ends the watch without a rollback and opens its issue. The plan of the issue is stored while
+/// the watch still watches, so a later try at the issue tells the same story (Kimi round 3,
+/// finding 4). The watch is resolved before the issue is opened: a release since the first read
+/// superseded it in its own transaction, and then no issue is opened (Kimi finding 10).
+async fn blocked(
+    services: &Services,
+    watch: &RollbackWatch,
+    trigger: RollbackTrigger,
+    block: Block<'_>,
+    target: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    let (state, kind, reason) = match block {
+        Block::Migration(crossed) => (
+            RollbackWatchState::MigrationBlocked,
+            IssueKind::MigrationBlocked {
+                crossed,
+                migrations_applied: watch.migrations_applied,
+            },
+            "migration",
+        ),
+        // The state of a crossed migration, so a later rollback does not go behind it either.
+        Block::Unproven => (
+            RollbackWatchState::MigrationBlocked,
+            IssueKind::HistoryUnproven,
+            crate::databases::migrations::ROLLBACK_HISTORY_UNPROVEN,
+        ),
+        Block::LeftLive => (
+            RollbackWatchState::RollbackBlocked,
+            IssueKind::LeftLive,
+            FAILED_CHECK,
+        ),
+        Block::Other(reason) => (
+            RollbackWatchState::RollbackBlocked,
+            IssueKind::RollbackBlocked { reason },
+            reason,
+        ),
+    };
+    let mut plan = IssuePlan::new(kind, Some(&trigger), watch);
+    plan.restored_from = target;
+    plan.store(services, watch).await?;
+    if !services
+        .apps
+        .store()
+        .resolve_rollback_watch(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            state,
+            now,
+            Some(reason),
+            None,
+            None,
+        )
+        .await?
+    {
+        return Ok(WatchOutcome::Superseded);
+    }
+    let issue_node_id = open_issue_and_link(services, watch, &plan).await;
+    if state == RollbackWatchState::MigrationBlocked {
+        Ok(WatchOutcome::MigrationBlocked {
+            issue_node_id,
+            trigger,
+        })
+    } else {
         Ok(WatchOutcome::RollbackBlocked {
             issue_node_id,
             trigger,
-            reason,
+            reason: reason.into(),
         })
     }
 }
@@ -1059,6 +1312,7 @@ async fn resolve(
     watch: &RollbackWatch,
     state: RollbackWatchState,
     now: OffsetDateTime,
+    reason: Option<&str>,
 ) -> Result<WatchOutcome> {
     let resolved = store
         .resolve_rollback_watch(
@@ -1067,7 +1321,7 @@ async fn resolve(
             watch.claim_token,
             state,
             now,
-            None,
+            reason,
             None,
             None,
         )
@@ -1097,13 +1351,17 @@ async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
 
 enum IssueKind<'a> {
     RolledBack {
-        restored_from_deployment: Uuid,
+        restored_from_deployment: Option<Uuid>,
         new_deployment_id: Option<Uuid>,
     },
     MigrationBlocked {
         crossed: &'a [Value],
         migrations_applied: i32,
     },
+    /// Ruum cannot prove that no migration ran after the target went live.
+    HistoryUnproven,
+    /// The app was down, but only visitors' errors take a release back.
+    LeftLive,
     RollbackBlocked {
         reason: &'a str,
     },
@@ -1118,7 +1376,9 @@ enum IssueKind<'a> {
 /// It holds IDs, counts, migration names and the signal summary: never visitor input.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct IssuePlan {
-    /// `rolled_back`, `migration_blocked`, `rollback_blocked` or `gave_up`.
+    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`
+    /// or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
+    /// kind it does not know.
     kind: String,
     /// What happened, for the title.
     what: String,
@@ -1132,6 +1392,8 @@ struct IssuePlan {
     migrations_applied: i32,
     #[serde(default)]
     restored_from: Option<Uuid>,
+    #[serde(default)]
+    skipped: Vec<Uuid>,
     #[serde(default)]
     new_deployment: Option<Uuid>,
 }
@@ -1156,6 +1418,7 @@ impl IssuePlan {
             migrations: Vec::new(),
             migrations_applied: watch.migrations_applied,
             restored_from: None,
+            skipped: Vec::new(),
             new_deployment: None,
         };
         match kind {
@@ -1164,7 +1427,7 @@ impl IssuePlan {
                 new_deployment_id,
             } => {
                 plan.kind = "rolled_back".into();
-                plan.restored_from = Some(restored_from_deployment);
+                plan.restored_from = restored_from_deployment;
                 plan.new_deployment = new_deployment_id;
             }
             IssueKind::MigrationBlocked {
@@ -1177,6 +1440,14 @@ impl IssuePlan {
                     .iter()
                     .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_owned))
                     .collect();
+            }
+            IssueKind::HistoryUnproven => {
+                plan.kind = "history_unproven".into();
+                plan.reason = Some(HISTORY_UNPROVEN_TEXT.into());
+            }
+            IssueKind::LeftLive => {
+                plan.kind = "left_live".into();
+                plan.reason = Some(LEFT_LIVE_TEXT.into());
             }
             IssueKind::RollbackBlocked { reason } => {
                 plan.kind = "rollback_blocked".into();
@@ -1209,7 +1480,7 @@ impl IssuePlan {
             .unwrap_or("the rollback did not complete");
         let kind = match watch.state {
             RollbackWatchState::RolledBack => IssueKind::RolledBack {
-                restored_from_deployment: watch.previous_deployment_id,
+                restored_from_deployment: None,
                 new_deployment_id: watch.rolled_back_to_id,
             },
             RollbackWatchState::MigrationBlocked => IssueKind::MigrationBlocked {
@@ -1330,66 +1601,126 @@ async fn open_rollback_issue(
     };
     let signal_summary = plan.signal.clone();
     let what = plan.what.as_str();
-    let reason = plan.reason.as_deref().unwrap_or("not recorded");
+    let reason = match plan.reason.as_deref() {
+        Some(NO_PROVEN_RELEASE) => {
+            "Ruum goes back only to a version that is known to work: one that had no problems in \
+             the 15 minutes after its publish, or one that was live for a day without being \
+             watched. No such version was live in the 24 hours before this publish."
+        }
+        Some(reason) => reason,
+        None => "not recorded",
+    };
     let (title, error_type, severity, body) = match plan.kind.as_str() {
         "rolled_back" => {
             let title = format!("Automatic rollback: {what}");
             let new_live = plan
                 .new_deployment
                 .map_or_else(|| "not recorded".to_string(), |d| d.to_string());
+            let source = match (plan.restored_from, plan.new_deployment) {
+                (Some(id), _) => Some(id),
+                (None, Some(id)) => services
+                    .apps
+                    .store()
+                    .get_deployment(tenant, app, id)
+                    .await?
+                    .and_then(|d| d.published_from),
+                _ => None,
+            };
+            let skipped = if plan.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Skipped deployments: {}.",
+                    plan.skipped
+                        .iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
             let body = format!(
-                "Ruum automatically rolled back deployment `{}` to the previous live release `{}` \
-                 (new live deployment `{new_live}`).\n\n\
+                "Ruum automatically rolled back deployment `{}` to live release `{}` \
+                 (new live deployment `{new_live}`).{skipped}\n\n\
                  Signal: {signal_summary}\n\n\
-                 Only server-side signals (gateway 5xx responses, runtime crashes and health \
-                 checks) triggered this rollback. Inspect the deployment logs, fix the issue in a \
+                 Inspect the deployment logs, fix the issue in a \
                  new preview, and publish again.",
                 watch.deployment_id,
-                plan.restored_from.unwrap_or(watch.previous_deployment_id),
+                source.map_or_else(|| "unrecorded".into(), |id| id.to_string()),
             );
             (title, "AutoRollback", "high", body)
         }
         "migration_blocked" => {
             let mig_note = if plan.migrations.is_empty() {
-                format!("{} database migration(s)", plan.migrations_applied)
+                "a migration or an in-place restore".to_string()
             } else {
                 format!("database migration(s): {}", plan.migrations.join(", "))
             };
             let title = format!("Automatic rollback skipped (migrations applied): {what}");
             let body = format!(
                 "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
-                 did **not** roll back automatically because this release applied {mig_note}.\n\n\
+                 did **not** roll back automatically because the rollback crosses {mig_note}.\n\n\
                  Signal: {signal_summary}\n\n\
                  Ruum never undoes database migrations automatically. Inspect the deployment logs \
-                 and either publish a forward fix or manually roll back to `{}` with `force: true` \
-                 (which keeps the current database schema).",
-                watch.deployment_id, watch.previous_deployment_id,
+                 and either publish a forward fix or review the target ({}) \
+                 and manually roll back with `force: true` (which keeps the current database schema).",
+                watch.deployment_id,
+                plan.restored_from
+                    .map_or_else(|| "unrecorded".into(), |id| id.to_string()),
             );
             (title, "AutoRollbackBlocked", "critical", body)
+        }
+        "history_unproven" => {
+            let title = format!("Automatic rollback skipped (history not known): {what}");
+            let body = format!(
+                "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
+                 did **not** roll back automatically. {reason}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 If the older version ({}) works with the database as it is now, roll back \
+                 manually. Otherwise publish a fix.",
+                watch.deployment_id,
+                plan.restored_from
+                    .map_or_else(|| "unrecorded".into(), |id| id.to_string()),
+            );
+            (title, "AutoRollbackBlocked", "critical", body)
+        }
+        "left_live" => {
+            let title = format!("The new version has a problem and stays live: {what}");
+            let body = format!(
+                "Deployment `{}` had a problem at the end of the 15 minutes after its publish. \
+                 {reason}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 Open the app and read the logs of the deployment. If it does not work, roll \
+                 back or publish a fix.",
+                watch.deployment_id,
+            );
+            (title, "AutoRollbackBlocked", "high", body)
         }
         "gave_up" => {
             let title = "Automatic rollback stopped watching after publish".to_string();
             let body = format!(
                 "Ruum could not finish watching deployment `{}` after its publish, so it did not \
-                 decide whether to roll back to `{}`.\n\n\
+                 complete the rollback decision.\n\n\
                  Signal: {signal_summary}\n\
                  Reason: {reason}\n\n\
                  Check the app's logs and health, then roll back or publish a fix manually if \
                  the new release does not work.",
-                watch.deployment_id, watch.previous_deployment_id,
+                watch.deployment_id,
             );
             (title, "AutoRollbackBlocked", "high", body)
         }
         _ => {
             let title = "Automatic rollback could not complete after publish".to_string();
+            let target = plan
+                .restored_from
+                .map_or_else(String::new, |id| format!(" to release `{id}`"));
             let body = format!(
                 "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
-                 could not restore the previous live release `{}` automatically.\n\n\
+                 could not complete an automatic rollback{target}.\n\n\
                  Signal: {signal_summary}\n\
                  Reason: {reason}\n\n\
                  Inspect the app's bindings, secrets and deployment logs, then roll back or \
                  publish a fix manually.",
-                watch.deployment_id, watch.previous_deployment_id,
+                watch.deployment_id,
             );
             (title, "AutoRollbackBlocked", "critical", body)
         }
@@ -1748,7 +2079,7 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     from = %watch.deployment_id,
                     to = %to_deployment_id,
                     reason = trigger.reason().as_str(),
-                    "automatic rollback switched live deployment back to previous release"
+                    "automatic rollback restored a proven release"
                 );
             }
             Checked::Outcome(WatchOutcome::MigrationBlocked { trigger, .. }) => {

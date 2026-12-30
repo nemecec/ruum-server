@@ -2082,11 +2082,11 @@ impl Inner {
     /// `Killed` here for a launched pod, but its write then loses to the newer record, and the
     /// caller looks again.
     ///
-    /// A service whose pod is being deleted while its record says that it runs was ended by the
-    /// platform too (a node drain, a delete by hand): its app ends on the `SIGTERM` of the
-    /// delete with a code of its own (often 143), and the pod shows that code for a moment
-    /// before it goes. An app that ended before the delete keeps its exit
-    /// ([`ended_before_its_delete`]). The driver's own stops change the record first, and an app
+    /// A service whose pod Kubernetes removed while its record says that it runs was ended by the
+    /// platform too (a node drain, an eviction, a delete by hand): its app ends on the `SIGTERM`
+    /// with a code of its own (often 143), and the pod shows that code for a while.
+    /// [`pod::view_for_run`] gives `Killed` for it. An app that ended before the delete keeps its
+    /// exit ([`ended_before_its_delete`]). The driver's own stops change the record first, and an app
     /// cannot delete its pod. A job keeps its exit: its code is its result.
     fn exit_of_the_app(
         &self,
@@ -2104,17 +2104,6 @@ impl Inner {
                 .unwrap_or_default()
                 .to_owned()
         };
-        if exit.reason == ExitReason::Completed
-            && matches!(rec.kind, KindRec::Service { .. })
-            && pod.is_some_and(|p| {
-                p.pointer("/metadata/deletionTimestamp")
-                    .is_some_and(|t| !t.is_null())
-                    && !ended_before_its_delete(p)
-            })
-        {
-            tracing::warn!(target: "ruum::runtime", instance = %rec.instance.0, run = rec.run, "a sandbox pod ended because it is being deleted");
-            return ExitStatus::of(ExitReason::Killed);
-        }
         let pod_uid = pod.map(uid).unwrap_or_default();
         let app_ran = self
             .unsealed(rec, &uid(cm))
@@ -2148,7 +2137,9 @@ impl Inner {
             }
             let pod_n = pod_name(id, rec.run);
             let pod = self.api.get(Kind::Pod, &pod_n).await?;
-            let view = pod.as_ref().map(pod::view);
+            let view = pod
+                .as_ref()
+                .map(|p| pod::view_for_run(p, matches!(rec.kind, KindRec::Service { .. })));
             if !matches!(view, Some(PodView::Running { .. })) {
                 self.keep_addr(id, None);
             }
