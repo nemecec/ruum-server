@@ -890,6 +890,65 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
 }
 
+/// Card LR-4: the rollback stops the broken instance, but never one of another deployment that the
+/// slot names.
+#[tokio::test]
+async fn a_rollback_stops_only_an_instance_of_its_deployment() {
+    for own in [true, false] {
+        let w = world().await;
+        let app = w.app("foreign-slot").await;
+        let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+        let v2 = w
+            .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+            .await;
+        let of = if own { &v2 } else { &v1 };
+        let digest = OciDigest::parse(of.image_digest.as_deref().unwrap()).unwrap();
+        let spec = WorkloadSpec {
+            identity: WorkloadIdentity {
+                tenant: w.team.id,
+                app,
+                deployment: of.id,
+                environment: RuntimeEnv::Live,
+            },
+            kind: WorkloadKind::Service(ServiceSpec {
+                port: 3000,
+                health: None,
+                idle_timeout: None,
+            }),
+            image: ImageRef::Oci(digest),
+            command: command(&[Step::Serve]),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: SecretValue::new("tok"),
+            limits: Limits {
+                cpu_millis: 250,
+                memory_bytes: 128 * 1024 * 1024,
+                disk_bytes: 64 * 1024 * 1024,
+            },
+            routes: Vec::new(),
+            egress_allow: None,
+        };
+        let inst = w.driver.start(spec).await.unwrap();
+        w.s.apps
+            .store()
+            .put_sandbox_instance(w.team.id, v2.id, Environment::Live, inst.id.0, None)
+            .await
+            .unwrap();
+        w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+        let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(round.rolled_back, 1);
+        let st = w.driver.status(w.team.id, inst.id).await.unwrap();
+        let want = if own {
+            InstanceState::Stopped
+        } else {
+            InstanceState::Running
+        };
+        assert_eq!(st.state, want);
+    }
+}
+
 /// Card SANDBOX-2: a crashed instance is replaced at the next request, long before the watcher
 /// looks. The slot then names a healthy instance, and the crash still rolls the release back;
 /// an instance that the platform ended does not.

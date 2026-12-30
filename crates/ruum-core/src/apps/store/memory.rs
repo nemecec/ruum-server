@@ -1638,7 +1638,8 @@ impl AppStore for MemoryAppStore {
             .sandbox_slots
             .iter()
             .filter_map(|((tenant, deployment, env), slot)| {
-                let instance_id = slot.instance?;
+                let lease_live = slot.lease_live(std::time::Instant::now());
+                let instance_id = slot.instance.or(slot.pending.filter(|_| !lease_live))?;
                 if !after.is_none_or(|cur| (*tenant, *deployment) > cur) {
                     return None;
                 }
@@ -1668,6 +1669,7 @@ impl AppStore for MemoryAppStore {
                     deployment_id: *deployment,
                     environment: *env,
                     instance_id,
+                    pending: slot.instance.is_none(),
                     secrets_rev: slot.secrets_rev,
                 })
             })

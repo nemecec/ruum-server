@@ -1,9 +1,9 @@
 -- no-transaction
 --
 -- The index of the sweep that finds the sandbox instances of retired deployments (card LR-4,
--- `AppStore::retired_sandbox_slots`): every server process reads the slots that name an instance,
--- in the order of the key, every 30 s. A slot stays after its instance stopped, so most rows are
--- history; only those with an instance are in this index.
+-- `AppStore::retired_sandbox_slots`): every server process reads the slots that name an instance
+-- or a start, in the order of the key, every 30 s. A slot stays after its instance stopped, so most
+-- rows are history; only those that name one are in this index.
 --
 -- Expand only (design 12.7, decision 42): a new index that the previous release does not need. As
 -- in migration 0015 it is built with `CONCURRENTLY` (a plain `create index` holds a SHARE lock on
@@ -16,4 +16,4 @@
 -- `if not exists` on purpose: that would accept the invalid index, which the planner ignores.
 create index concurrently sandbox_slots_instance_idx
     on sandbox_slots (tenant_id, deployment_id)
-    where instance_id is not null;
+    where instance_id is not null or pending_id is not null;

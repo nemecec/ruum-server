@@ -4650,6 +4650,25 @@ pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
             .await
             .unwrap()
     );
+    // A start of a retired deployment: once its lease ran out.
+    let mut claimed = Vec::new();
+    for lease in [0, 600] {
+        let d = deployment(na, Environment::Preview, DeploymentState::Superseded);
+        let row = s.insert_deployment(&ca, d).await.unwrap();
+        let claim = SlotClaim {
+            pending: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+            lease: std::time::Duration::from_secs(lease),
+            replaces: None,
+            abandoned: None,
+        };
+        let env = Environment::Preview;
+        let lost = s.claim_sandbox_slot(a, row.id, env, claim).await.unwrap();
+        assert!(lost.is_none());
+        claimed.push((a, row.id, env, claim.pending));
+    }
+    let abandoned = claimed[0];
+    want.push(abandoned);
     want.sort_by_key(|(t, d, _, _)| (*t, *d));
 
     let read = async || {
@@ -4667,6 +4686,7 @@ pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
                     .filter(|r| r.tenant_id == a || r.tenant_id == b)
                     .map(|r| {
                         assert_eq!(r.app_node_id, if r.tenant_id == a { na } else { nb });
+                        assert_eq!(r.pending, r.deployment_id == abandoned.1);
                         (r.tenant_id, r.deployment_id, r.environment, r.instance_id)
                     }),
             );

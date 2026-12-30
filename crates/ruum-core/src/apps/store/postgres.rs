@@ -1029,10 +1029,12 @@ pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
     };
     format!(
         "select s.tenant_id, d.app_node_id, s.deployment_id, s.environment::text as environment, \
-         s.instance_id, s.secrets_rev from sandbox_slots s \
+         coalesce(s.instance_id, s.pending_id) as instance_id, s.instance_id is null as pending, \
+         s.secrets_rev from sandbox_slots s \
          join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
          join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
-         where s.instance_id is not null {cursor}\
+         where (s.instance_id is not null or s.pending_id is not null) {cursor}\
+         and (s.instance_id is not null or s.lease_until is null or s.lease_until <= now()) \
          and not (s.environment = d.environment and case d.environment \
           when 'live' then d.state = 'live' and a.live_deployment_id is not distinct from d.id \
           else d.state in ('pending', 'running', 'ready') \
@@ -2288,6 +2290,7 @@ impl AppStore for PgAppStore {
                     environment: Environment::parse(&env)
                         .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
                     instance_id: r.try_get("instance_id")?,
+                    pending: r.try_get("pending")?,
                     secrets_rev: r.try_get("secrets_rev")?,
                 })
             })
