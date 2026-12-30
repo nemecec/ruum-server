@@ -170,11 +170,13 @@ impl TagStore for MemoryTagStore {
     }
 
     async fn list(&self, ctx: &Context, page: PageRequest) -> Result<Page<Tag>> {
-        let key = self.cursor_key();
+        let cursor_key = self.cursor_key();
         let after = page
             .cursor
             .as_ref()
-            .map(|c| crate::paging::open_value::<(String, uuid::Uuid)>(&key, "listTags", ctx, c))
+            .map(|c| {
+                crate::paging::open_value::<(String, uuid::Uuid)>(&cursor_key, "listTags", ctx, c)
+            })
             .transpose()?;
         let caller = self.caller(ctx).await?;
         let seen = if caller.sees_all {
@@ -201,7 +203,12 @@ impl TagStore for MemoryTagStore {
         tags.truncate(limit);
         let next_cursor = if more {
             tags.last().map(|t| {
-                crate::paging::seal_value(&key, "listTags", ctx, &(rules::name_key(&t.name), t.id.0))
+                crate::paging::seal_value(
+                    &cursor_key,
+                    "listTags",
+                    ctx,
+                    &(rules::name_key(&t.name), t.id.0),
+                )
             })
         } else {
             None

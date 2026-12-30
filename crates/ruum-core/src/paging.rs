@@ -216,6 +216,63 @@ impl<T> Page<T> {
 mod tests {
     use super::*;
 
+    /// Pages through the numbers `1..=rows` of which `visible` picks some, until the end.
+    /// Returns the items and the number of pages; no page reads more than `budget` rows.
+    async fn walk(
+        rows: u32,
+        limit: usize,
+        budget: usize,
+        visible: fn(u32) -> bool,
+    ) -> (Vec<u32>, u32) {
+        let (mut all, mut pages, mut start) = (Vec::new(), 0, None);
+        loop {
+            let read = std::cell::Cell::new(0usize);
+            let read_ref = &read;
+            let (items, next) = scan_page(
+                limit,
+                budget,
+                start,
+                |after: Option<u32>, take| async move {
+                    let from = after.unwrap_or(0) + 1;
+                    let batch: Vec<u32> = (from..=rows).take(take).collect();
+                    read_ref.set(read_ref.get() + batch.len());
+                    Ok(batch)
+                },
+                |r| *r,
+                |batch| async move { Ok(batch.into_iter().filter(|r| visible(*r)).collect()) },
+                |r| *r,
+            )
+            .await
+            .unwrap();
+            assert!(read.get() <= budget && items.len() <= limit);
+            pages += 1;
+            assert!(pages < 1_000, "the list ends");
+            all.extend(items);
+            start = next;
+            if start.is_none() {
+                return (all, pages);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_finds_every_visible_row_once() {
+        for rows in [0, 1, 2, 7, 99, 100, 101, 250] {
+            for limit in [1, 3, 100, 120] {
+                for budget in [1, 2, 100, 1_000] {
+                    let (all, _) = walk(rows, limit, budget, |_| true).await;
+                    assert_eq!(all, (1..=rows).collect::<Vec<_>>());
+                    let (some, _) = walk(rows, limit, budget, |r| r % 7 == 0).await;
+                    assert_eq!(some, (1..=rows).filter(|r| r % 7 == 0).collect::<Vec<_>>());
+                }
+            }
+        }
+        // Pages without an item go on: only the last row is visible.
+        assert_eq!(walk(50, 10, 10, |r| r == 50).await, (vec![50], 6));
+        // Hidden rows after the last visible one make no further page inside one scan.
+        assert_eq!(walk(50, 1, 1_000, |r| r == 1).await, (vec![1], 1));
+    }
+
     #[test]
     fn a_sealed_cursor_opens_only_with_its_key_and_aad() {
         let key = [7u8; 32];

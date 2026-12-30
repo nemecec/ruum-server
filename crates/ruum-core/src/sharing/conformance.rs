@@ -185,6 +185,7 @@ fn code<T>(r: Result<T>) -> &'static str {
     match r {
         Ok(_) => "ok",
         Err(Error::Api(e)) => match e.code {
+            ErrorCode::BadRequest => "400",
             ErrorCode::NotFound => "404",
             ErrorCode::PermissionDenied => "403",
             ErrorCode::ScopeExceeded => "scope",
@@ -442,10 +443,22 @@ async fn run(w: &World, b: &dyn Backend) {
             .unwrap();
         seen.extend(p.items.iter().map(|i| i.node.id));
         cursor = p.next_cursor;
-        if cursor.is_none() {
+        let Some(c) = &cursor else {
             break;
-        }
+        };
+        // The cursor is sealed: it names no node, and no other caller can use it.
+        assert!(rules::parse_shared_cursor(c).is_err());
+        let theirs = PageRequest {
+            cursor: Some(c.clone()),
+            limit: Some(1),
+        };
+        assert_eq!(code(s.shared_with_me(&o, theirs).await), "400");
     }
+    let old = PageRequest {
+        cursor: Some(rules::shared_cursor(crate::now(), w.private)),
+        limit: Some(1),
+    };
+    assert_eq!(code(s.shared_with_me(&w.user(w.member), old).await), "400");
     seen.sort();
     let mut expected: Vec<NodeId> = member_items.iter().map(|i| i.node.id).collect();
     expected.sort();
@@ -1877,7 +1890,10 @@ impl Authz for SharingGate {
         object: &ObjectRef,
         at_least: Option<&crate::authz::ConsistencyToken>,
     ) -> Result<bool> {
-        let res = self.inner.check(subject, permission, object, at_least).await;
+        let res = self
+            .inner
+            .check(subject, permission, object, at_least)
+            .await;
         self.pass(permission, object).await;
         res
     }

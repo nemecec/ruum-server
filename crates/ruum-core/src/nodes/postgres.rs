@@ -1448,7 +1448,8 @@ impl NodeStore for PgNodeStore {
         let sql_ref = &sql;
         let (pairs, next) = crate::paging::scan_page(
             limit,
-            crate::paging::DEFAULT_SCAN_PAGE,
+            // Who sees the folder sees its children, so a full page never ends early.
+            crate::paging::DEFAULT_SCAN_PAGE.max(limit + 1),
             after,
             |after: Option<ChildKey>, take| async move {
                 let a = after.as_ref();
@@ -2338,34 +2339,37 @@ impl NodeStore for PgNodeStore {
         let sql_first_ref = &sql_first;
         let sql_after_ref = &sql_after;
         let pos = |n: &Node| (rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0);
-        let (items, next) = crate::paging::scan_page(
-            limit,
-            budget,
-            after,
-            |after: Option<(i64, Uuid)>, take| async move {
-                let mut c = self.conn(ctx).await?;
-                let query = match after {
-                    None => sqlx::query(sqlx::AssertSqlSafe(sql_first_ref.clone())),
-                    Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after_ref.clone())),
-                }
-                .bind(ctx.tenant.0)
-                .bind(oldest)
-                .bind(take as i64);
-                let query = match after {
-                    Some((t, i)) => query.bind(from_micros(t)).bind(i),
-                    None => query,
-                };
-                let raw = query.fetch_all(&mut *c).await?;
-                c.commit().await?;
-                raw.iter()
-                    .map(|r| Ok(node_of(r)?.node))
-                    .collect::<Result<Vec<Node>>>()
-            },
-            pos,
-            |batch| async move { rules::visible(&*self.authz, self, ctx, batch, Role::Manage).await },
-            pos,
-        )
-        .await?;
+        let (items, next) =
+            crate::paging::scan_page(
+                limit,
+                budget,
+                after,
+                |after: Option<(i64, Uuid)>, take| async move {
+                    let mut c = self.conn(ctx).await?;
+                    let query = match after {
+                        None => sqlx::query(sqlx::AssertSqlSafe(sql_first_ref.clone())),
+                        Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after_ref.clone())),
+                    }
+                    .bind(ctx.tenant.0)
+                    .bind(oldest)
+                    .bind(take as i64);
+                    let query = match after {
+                        Some((t, i)) => query.bind(from_micros(t)).bind(i),
+                        None => query,
+                    };
+                    let raw = query.fetch_all(&mut *c).await?;
+                    c.commit().await?;
+                    raw.iter()
+                        .map(|r| Ok(node_of(r)?.node))
+                        .collect::<Result<Vec<Node>>>()
+                },
+                pos,
+                |batch| async move {
+                    rules::visible(&*self.authz, self, ctx, batch, Role::Manage).await
+                },
+                pos,
+            )
+            .await?;
         let next_cursor = next.map(|p| crate::paging::seal_value(&key, op, ctx, &p));
         Ok(Page { items, next_cursor })
     }

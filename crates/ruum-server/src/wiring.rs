@@ -111,6 +111,7 @@ pub async fn services_with(
         .tokens
         .derive_key(ruum_core::paging::CURSOR_KEY_PURPOSE);
     services.nodes.set_cursor_key(cursor_key);
+    services.sharing.set_cursor_key(cursor_key);
     services.tags.set_cursor_key(cursor_key);
     services.search.set_cursor_key(cursor_key);
     install_databases(&mut services, pool.clone(), &handles).await?;

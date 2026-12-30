@@ -203,6 +203,7 @@ impl Services {
         ));
         let cursor_key = tokens.derive_key(crate::paging::CURSOR_KEY_PURPOSE);
         nodes.set_cursor_key(cursor_key);
+        sharing.set_cursor_key(cursor_key);
         tags.set_cursor_key(cursor_key);
         search.set_cursor_key(cursor_key);
         // The content store (uploads, downloads, versions). The node store is `heads`

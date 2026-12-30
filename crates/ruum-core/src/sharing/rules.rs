@@ -364,6 +364,29 @@ pub fn parse_shared_cursor(c: &Cursor) -> Result<(OffsetDateTime, NodeId)> {
     Ok((at, NodeId(node)))
 }
 
+/// The sealed cursor of "Shared with me": a call can stop at an item that the caller does not see
+/// (in the trash, outside an agent's scope), so the cursor tells nothing about it.
+pub fn seal_shared_cursor(
+    key: &[u8; 32],
+    ctx: &Context,
+    at: OffsetDateTime,
+    node: NodeId,
+) -> Cursor {
+    crate::paging::seal_value(key, SHARED_LIST, ctx, &shared_cursor(at, node))
+}
+
+/// Reads a cursor of [`seal_shared_cursor`]. Any other cursor is the usual `400`.
+pub fn open_shared_cursor(
+    key: &[u8; 32],
+    ctx: &Context,
+    c: &Cursor,
+) -> Result<(OffsetDateTime, NodeId)> {
+    parse_shared_cursor(&crate::paging::open_value(key, SHARED_LIST, ctx, c)?)
+}
+
+/// The list that the cursors of [`seal_shared_cursor`] are bound to.
+const SHARED_LIST: &str = "listSharedWithMe";
+
 /// Keeps one row per `(tenant, node)` of "Shared with me": the one with the highest role (a
 /// node can have a direct grant to the user and a grant to `tenant#member`). The first row wins
 /// a tie, so callers put the direct rows first.

@@ -25,10 +25,6 @@ use serde::{Deserialize, Serialize};
 /// The longest query, in characters.
 pub const MAX_QUERY_CHARS: usize = 255;
 
-/// At most this many candidate batches are read for one page (so a page of a search where the
-/// caller sees little stays cheap; the page may then be short, with a cursor).
-pub const MAX_BATCHES: usize = 10;
-
 /// A search by name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchQuery {

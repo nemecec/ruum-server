@@ -81,6 +81,8 @@ pub struct MemorySharingStore {
     counters: MemoryCounters,
     /// The share mails sent: tenant, recipient (lower case), node and time.
     recent_mails: Mutex<Vec<(TenantId, String, NodeId, OffsetDateTime)>>,
+    /// The key that seals paging cursors.
+    cursor_key: std::sync::RwLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for MemorySharingStore {
@@ -90,6 +92,10 @@ impl std::fmt::Debug for MemorySharingStore {
 }
 
 impl MemorySharingStore {
+    fn cursor_key(&self) -> [u8; 32] {
+        *self.cursor_key.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The store over the shared in-memory modules (`Services::in_memory` builds them once).
     /// There is no `Default`: a store with its own private modules would write grants to an
     /// engine that no other area checks.
@@ -105,6 +111,7 @@ impl MemorySharingStore {
             tenants,
             journal,
             state: Mutex::new(State::default()),
+            cursor_key: std::sync::RwLock::new(rand::random()),
             grant_writes: tokio::sync::Mutex::new(()),
             mail: std::sync::OnceLock::new(),
             counters: MemoryCounters::default(),
@@ -402,6 +409,10 @@ impl MemorySharingStore {
 
 #[async_trait]
 impl SharingStore for MemorySharingStore {
+    fn set_cursor_key(&self, key: [u8; 32]) {
+        *self.cursor_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
     async fn list_grants(
         &self,
         ctx: &Context,
@@ -848,7 +859,7 @@ impl SharingStore for MemorySharingStore {
         let after = page
             .cursor
             .as_ref()
-            .map(rules::parse_shared_cursor)
+            .map(|c| rules::open_shared_cursor(&self.cursor_key(), ctx, c))
             .transpose()?;
         let (mut rows, members_grants): (Vec<IndexRow>, Vec<GrantRow>) = {
             let st = self.state();
@@ -919,7 +930,7 @@ impl SharingStore for MemorySharingStore {
         Ok(Page {
             items,
             next_cursor: if more {
-                last.map(|(at, n)| rules::shared_cursor(at, n))
+                last.map(|(at, n)| rules::seal_shared_cursor(&self.cursor_key(), ctx, at, n))
             } else {
                 None
             },

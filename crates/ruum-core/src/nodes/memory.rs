@@ -1169,7 +1169,8 @@ impl NodeStore for MemoryNodeStore {
         let rows_ref = &rows;
         let (pairs, next) = crate::paging::scan_page(
             limit,
-            crate::paging::DEFAULT_SCAN_PAGE,
+            // Who sees the folder sees its children, so a full page never ends early.
+            crate::paging::DEFAULT_SCAN_PAGE.max(limit + 1),
             after,
             |after: Option<ChildKey>, take| async move {
                 let chunk: Vec<(ChildKey, Node)> = rows_ref

@@ -3807,6 +3807,25 @@ mod email_grants {
         (authz, std::sync::Arc::new(sharing))
     }
 
+    /// Returns when `n` sessions of the test's database wait for a lock. A fixed sleep is no proof
+    /// of the order: on a busy server the first request may not have its locks yet.
+    async fn waits_for_a_lock(pool: &sqlx::PgPool, n: i64) {
+        for _ in 0..600 {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("fewer than {n} sessions wait for a lock");
+    }
+
     fn view_for(grantee: crate::sharing::Grantee) -> crate::sharing::NewGrant {
         crate::sharing::NewGrant {
             grantee,
@@ -3836,7 +3855,7 @@ mod email_grants {
             grant
         };
         sharing.share(&oc, app, manage(t.guest.id)).await.unwrap();
-        for what in ["grant", "role", "link", "password"] {
+        for what in ["grant", "role", "link", "link by role", "password"] {
             let person = user(&a, "leaves").await;
             let (_, token) = a
                 .tenants
@@ -3847,7 +3866,16 @@ mod email_grants {
                 .accept_invitation(&Actor::user(person.id), &token)
                 .await
                 .unwrap();
-            sharing.share(&oc, app, manage(person.id)).await.unwrap();
+            if what == "link by role" {
+                // The right comes from the person's role alone: no grant of theirs is there for
+                // the removal to wait for, only the membership.
+                use crate::authz::{Authz as _, RelationshipUpdate, SubjectRef, tuples};
+                let right = tuples::grant(app, Role::Manage, SubjectRef::user(person.id));
+                let right = vec![RelationshipUpdate::Touch(right)];
+                authz.write(right).await.unwrap();
+            } else {
+                sharing.share(&oc, app, manage(person.id)).await.unwrap();
+            }
             let (authz, sharing) = (authz.clone(), sharing.clone());
             let mut held = system(&pool).await;
             let hold = match what {
@@ -3875,7 +3903,7 @@ mod email_grants {
                         let done = roles.add_checked(&gc, authz.as_ref(), grant).await;
                         done.map(|_| ())
                     }
-                    "link" => {
+                    "link" | "link by role" => {
                         let link = NewShareLink {
                             role: ShareLinkRole::View,
                             expires_at: None,
@@ -3890,11 +3918,11 @@ mod email_grants {
                     }
                 }
             });
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            waits_for_a_lock(&pool, 1).await;
             assert!(!request.is_finished(), "{what}: stopped before its commit");
             let (tenants, oc) = (a.tenants.clone(), oc.clone());
             let remove = tokio::spawn(async move { tenants.remove_member(&oc, person.id).await });
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            waits_for_a_lock(&pool, 2).await;
             assert!(!remove.is_finished(), "{what}: the removal waits");
             held.commit().await.unwrap();
             request.await.unwrap().unwrap();
@@ -5798,12 +5826,17 @@ async fn postgres_update_locks_the_tenant_row(pool: sqlx::PgPool) {
     let tid = t.tenant.id;
     let oc = ctx(tid, t.owner.id);
 
-    let mut tx = system(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     hold::lock_for_count(&mut tx, tid).await.unwrap();
 
     let tenants = a.tenants.clone();
     let oc2 = oc.clone();
-    let rename = tokio::spawn(async move { tenants.update(&oc2, Some("Renamed".into()), None).await });
+    let rename =
+        tokio::spawn(async move { tenants.update(&oc2, Some("Renamed".into()), None).await });
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(!rename.is_finished(), "update waits for the tenant lock");
 
@@ -5835,4 +5868,35 @@ async fn postgres_update_locks_the_tenant_row(pool: sqlx::PgPool) {
         !tuples.iter().any(|x| x.starts_with("members_can_share@")),
         "{tuples:?}"
     );
+}
+
+/// `PgTenantStore::update` works on a pool of one connection: it takes no second one while its
+/// transaction is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_update_works_on_one_connection(pool: sqlx::PgPool) {
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let a = crate::identity::tests::postgres(one.clone());
+    let t = team(&a).await;
+    let change = TenantPolicyChange {
+        members_can_share: Some(false),
+        ..TenantPolicyChange::default()
+    };
+    let updated = a
+        .tenants
+        .update(
+            &ctx(t.tenant.id, t.owner.id),
+            Some("One".into()),
+            Some(change),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.name, "One");
+    assert!(!updated.policy.members_can_share);
+    drop(a);
+    one.close().await;
 }

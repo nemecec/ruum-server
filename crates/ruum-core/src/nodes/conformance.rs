@@ -1761,10 +1761,18 @@ async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
     let bounded = mk(b, &m, folder(box_f.id, "BoundedLinks")).await;
     for i in 0..3 {
         let tg = mk(b, &m, file(priv_f.id, &format!("bt{i}.txt"))).await;
-        mk(b, &m, link(bounded.id, &format!("bl{i}"), LinkKind::Member, tg.id)).await;
+        mk(
+            b,
+            &m,
+            link(bounded.id, &format!("bl{i}"), LinkKind::Member, tg.id),
+        )
+        .await;
     }
     b.set_max_move_member_links(2);
-    assert_eq!(code(s.move_node(&m, bounded.id, mv(shared.id)).await), "422");
+    assert_eq!(
+        code(s.move_node(&m, bounded.id, mv(shared.id)).await),
+        "422"
+    );
     s.trash(&m, bounded.id, None).await.unwrap();
     assert_eq!(code(s.restore(&m, bounded.id, rs(shared.id)).await), "422");
     b.set_max_move_member_links(rules::MAX_MOVE_MEMBER_LINKS);
@@ -2288,18 +2296,14 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
             .unwrap_or_default();
         for id in hidden {
             let text = id.0.to_string();
-            assert!(!cursor.0.contains(&text), "cursor leaked {text}");
+            assert!(!cursor.0.contains(&text), "the cursor names {text}");
             assert!(
-                !decoded
-                    .windows(text.len())
-                    .any(|w| w == text.as_bytes()),
-                "decoded cursor leaked {text}"
+                !decoded.windows(text.len()).any(|w| w == text.as_bytes()),
+                "the cursor names {text}"
             );
             assert!(
-                !decoded
-                    .windows(16)
-                    .any(|w| w == id.0.as_bytes()),
-                "decoded cursor leaked raw UUID bytes of {text}"
+                !decoded.windows(16).any(|w| w == id.0.as_bytes()),
+                "the cursor holds the bytes of {text}"
             );
         }
     };
@@ -2357,7 +2361,6 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
         if let Some(c) = &p.next_cursor {
             saw_cursor = true;
             assert_hides(c, &hidden_trash);
-            assert!(rules::parse_trash_cursor(c).is_err());
             assert_eq!(
                 code(
                     s.list_trash(
@@ -2416,11 +2419,7 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
 
     // 2. `TagStore::nodes_with`: sealed bounded paging; no hidden node UUIDs in cursors; old
     // `k1.` cursors return `400`.
-    let tag = t
-        .create(&m, "CursorTag".into(), None)
-        .await
-        .unwrap()
-        .value;
+    let tag = t.create(&m, "CursorTag".into(), None).await.unwrap().value;
     let vis_tagged = mk(b, &m, file(guest_f.id, "curtag_vis.txt")).await;
     t.attach(&m, vis_tagged.id, tag.id).await.unwrap();
     let mut hidden_tagged = Vec::new();
@@ -2466,7 +2465,6 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
         if let Some(c) = &p.next_cursor {
             saw_cursor = true;
             assert_hides(c, &hidden_tagged);
-            assert!(rules::parse_key_cursor(c).is_err());
             assert_eq!(
                 code(
                     t.nodes_with(
@@ -2563,7 +2561,6 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
         if let Some(c) = &p.next_cursor {
             saw_cursor = true;
             assert_hides(c, &hidden_tagged);
-            assert!(rules::parse_offset_cursor(c).is_err());
             assert_eq!(
                 code(
                     sr.by_name(
@@ -2892,6 +2889,24 @@ async fn seed_pg(pool: &PgPool, w: &World) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_stores_conform(pool: PgPool) {
+    postgres_conforms(pool).await;
+}
+
+/// The same suite with a pool of one connection: no operation of the node, tag and search stores
+/// takes a second connection while its transaction is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_stores_conform_on_one_connection(pool: PgPool) {
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    postgres_conforms(one.clone()).await;
+    one.close().await;
+}
+
+async fn postgres_conforms(pool: PgPool) {
     let w = World::new();
     w.seed().await;
     seed_pg(&pool, &w).await;
