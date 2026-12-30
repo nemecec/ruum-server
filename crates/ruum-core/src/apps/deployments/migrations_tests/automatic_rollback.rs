@@ -493,6 +493,12 @@ async fn forgotten_history(w: &World, pool: &sqlx::PgPool) {
         .await;
         if target_age.is_some() {
             exec(
+                "update nodes set created_at = $3 where tenant_id = $1 and id = $2",
+                db.0,
+                published - days(3),
+            )
+            .await;
+            exec(
                 "update app_deployments set published_at = $3 where tenant_id = $1 and id = $2",
                 good,
                 published,
@@ -835,6 +841,63 @@ async fn rollback_safety_memory() {
     run_cases(&world_on(memory(), true).await).await;
 }
 
+/// The live release moved a binding to a database that is newer than the target, for example a
+/// copy of a database that was restored: the target never ran on it, so it does not go live there.
+/// A new database that the target does not use is no obstacle.
+async fn new_database(w: &World) {
+    let bound = |db: NodeId| {
+        format!("runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n")
+    };
+    let old = w.database(w.data, "Before").await;
+    let moved = w.app(w.data, "Moved").await;
+    publish(w, moved, PLAIN, &[]).await;
+    let good = publish(w, moved, &bound(old), &[]).await;
+    pass(w, good).await;
+    let plain = w.app(w.data, "First database").await;
+    publish(w, plain, PLAIN, &[]).await;
+    let plain_good = publish(w, plain, PLAIN, &[]).await;
+    pass(w, plain_good).await;
+
+    let new = w.database(w.data, "After").await;
+    let bad = publish(w, moved, &bound(new), &[]).await;
+    errors(w, moved, bad, 5).await;
+    let plain_bad = publish(w, plain, &bound(new), &[]).await;
+    errors(w, plain, plain_bad, 5).await;
+    tick(w).await;
+    let row = watch(w, bad).await;
+    assert_eq!(row.state, RollbackWatchState::MigrationBlocked);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(migrations::ROLLBACK_HISTORY_UNPROVEN)
+    );
+    assert_eq!(live(w, moved).await, bad);
+    assert!(
+        issue(w, &row)
+            .await
+            .contains("made after the older version went live")
+    );
+    assert_eq!(
+        watch(w, plain_bad).await.state,
+        RollbackWatchState::RolledBack
+    );
+}
+
+#[tokio::test]
+async fn new_database_memory() {
+    new_database(&world_on(memory(), true).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn new_database_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        new_database(&pg_world(pool).await).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn parallel_rollbacks_memory() {
     parallel(&world_on(memory(), true).await).await;
@@ -897,6 +960,7 @@ fn the_history_decides_only_on_proof() {
         deployment: Uuid::now_v7(),
         published_at,
         runs: &runs,
+        uses: &[],
     };
     let hour = time::Duration::hours(1);
     use SchemaSince::{Changed, Unchanged, Unproven};
@@ -918,6 +982,7 @@ fn the_history_decides_only_on_proof() {
     ] {
         let history = SchemaHistory {
             release_seq,
+            created_at: None,
             changes: vec![SchemaChange {
                 name: Some(name.into()),
                 at: published_at - before,
@@ -930,8 +995,23 @@ fn the_history_decides_only_on_proof() {
             "{name} {before} {seq:?} {release_seq:?}"
         );
     }
-    assert_eq!(
-        schema_since(&SchemaHistory::default(), node, point),
-        Unchanged
-    );
+    // A database without a change: the release ran on it, when it is old enough.
+    let made = |created_at| SchemaHistory {
+        created_at,
+        ..Default::default()
+    };
+    let uses = [node];
+    let used = RollbackPoint {
+        uses: &uses,
+        ..point
+    };
+    for (created_at, want) in [
+        (Some(published_at - hour), Unchanged),
+        (Some(published_at), Unproven),
+        (Some(published_at + hour), Unproven),
+        (None, Unproven),
+    ] {
+        assert_eq!(schema_since(&made(created_at), node, point), Unchanged);
+        assert_eq!(schema_since(&made(created_at), node, used), want);
+    }
 }
