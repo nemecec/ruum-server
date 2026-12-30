@@ -525,6 +525,9 @@ impl GatewayMetricSlot {
 /// the visitors, so a real outage still reaches the floor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatewayMetricTotals {
+    /// Largest number of visitors one slot can attribute to app responses even if each
+    /// gateway error in that slot affected a different visitor.
+    pub min_upstream_error_visitors: u64,
     pub requests: u64,
     pub gateway_5xx: u64,
     pub upstream_5xx: u64,
@@ -1724,6 +1727,12 @@ pub trait AppStore: Send + Sync {
         id: Uuid,
     ) -> Result<Option<DeploymentRow>>;
 
+    /// The release replaced by a watchless release, from its app.deployed event.
+    async fn previous_release(&self, dep: &DeploymentRow) -> Result<Option<Uuid>>;
+
+    /// When the next live release of this app replaced `dep`.
+    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>>;
+
     /// The deployments of an app, newest first.
     async fn list_deployments(
         &self,
@@ -2005,6 +2014,19 @@ pub trait AppStore: Send + Sync {
         d: NewDeployment,
         r: Release,
         fence: Option<RunFence>,
+    ) -> Result<Released> {
+        self.release_with_locks(ctx, d, r, fence, Default::default())
+            .await
+    }
+
+    /// The release transaction also owns the rollback's migration locks.
+    async fn release_with_locks(
+        &self,
+        ctx: &Context,
+        d: NewDeployment,
+        r: Release,
+        fence: Option<RunFence>,
+        locks: crate::databases::migrations::RollbackLocks,
     ) -> Result<Released>;
 
     /// Takes the live-switch lock of `app` across processes and holds it until the guard
@@ -2562,7 +2584,7 @@ pub trait AppStore: Send + Sync {
     ) -> Result<()>;
 
     /// Hands the claim of an active watch from token `from` to token `to` until `until`, and
-    /// answers whether it did: only while the watch still watches and still holds `from`. The
+    /// answers whether it did: only while the watch still watches and holds a non-null `from`. The
     /// automatic release takes the claim this way before it changes anything (Kimi round 7,
     /// finding 2), so neither the deciding tick's own later writes nor another tick can end
     /// the claim while the release runs; a failed release hands it back.

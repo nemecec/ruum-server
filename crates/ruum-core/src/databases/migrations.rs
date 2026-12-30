@@ -651,6 +651,49 @@ pub fn lock_busy() -> Error {
     )
 }
 
+/// Held from the history read through the live switch. Postgres commits the switch on
+/// the transaction that owns these locks, so a lost session cannot commit an unfenced release.
+#[derive(Default)]
+pub struct RollbackLocks {
+    pub(crate) guards: Vec<MigrationLock>,
+    pub(crate) transaction: Option<sqlx::Transaction<'static, sqlx::Postgres>>,
+}
+
+pub(crate) const ROLLBACK_SCHEMA_CHANGED: &str = "auto_rollback_migration";
+
+pub(crate) fn rollback_schema_changed() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the rollback crosses a migration or an in-place restore",
+        )
+        .with_hint(ROLLBACK_SCHEMA_CHANGED),
+    )
+}
+
+/// Keep the same locks used by direct migrations until the app's release commits.
+pub(crate) async fn guard_rollback(
+    store: &dyn super::DatabaseStore,
+    tenant: TenantId,
+    nodes: &[NodeId],
+    app: NodeId,
+    target: Uuid,
+) -> Result<RollbackLocks> {
+    let guards = store.lock_rollback_databases(tenant, nodes).await?;
+    for &node in nodes {
+        if store.restoring(tenant, node).await? {
+            return Err(lock_busy());
+        }
+        if store
+            .rollback_schema_changed(tenant, node, app, target)
+            .await?
+        {
+            return Err(rollback_schema_changed());
+        }
+    }
+    Ok(guards)
+}
+
 fn name_taken() -> Error {
     Error::Api(
         ApiError::new(

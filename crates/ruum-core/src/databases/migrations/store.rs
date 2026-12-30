@@ -361,7 +361,18 @@ pub(crate) async fn pg_lock(
     node: NodeId,
     wait: Duration,
 ) -> Result<MigrationLock> {
-    let key = lock_key(tenant, node);
+    Ok(MigrationLock::new(PgLock(
+        pg_locks(pool, tenant, &[node], wait).await?,
+    )))
+}
+
+pub(crate) async fn pg_locks(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    nodes: &[NodeId],
+    wait: Duration,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let keys: Vec<_> = nodes.iter().map(|&node| lock_key(tenant, node)).collect();
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let mut tx = tokio::time::timeout_at(
@@ -370,16 +381,23 @@ pub(crate) async fn pg_lock(
         )
         .await
         .map_err(|_| lock_busy())??;
-        let got: bool = tokio::time::timeout_at(
-            deadline,
-            sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&key)
-                .fetch_one(&mut *tx),
-        )
-        .await
-        .map_err(|_| lock_busy())??;
+        let mut got = true;
+        for key in &keys {
+            let acquired: bool = tokio::time::timeout_at(
+                deadline,
+                sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(key)
+                    .fetch_one(&mut *tx),
+            )
+            .await
+            .map_err(|_| lock_busy())??;
+            if !acquired {
+                got = false;
+                break;
+            }
+        }
         if got {
-            return Ok(MigrationLock::new(PgLock(tx)));
+            return Ok(tx);
         }
         tokio::time::timeout_at(deadline, tx.rollback())
             .await

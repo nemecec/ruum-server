@@ -131,6 +131,21 @@ impl RestoreJob {
         self.tenant == tenant && (self.source == node || self.target == node)
     }
 
+    /// Completed in-place restores that can change the schema seen by an app rollback.
+    pub(super) fn schema_barrier(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        outcome: Option<bool>,
+    ) -> Option<Uuid> {
+        (self.tenant == tenant
+            && self.source == node
+            && self.target == node
+            && outcome.is_some()
+            && (self.publish.is_none() || outcome == Some(false)))
+        .then_some(self.id)
+    }
+
     fn entry(&self, outcome: Option<bool>, revision: i64) -> NewEntry {
         let target = if self.source == self.target {
             Target::InPlace
