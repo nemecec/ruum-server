@@ -445,12 +445,14 @@ fn app_password_from(r: &PgRow) -> Result<AppPassword> {
 const APP_PASSWORD_COLS: &str =
     "id, tenant_id, name, prefix, created_at, expires_at, last_used_at, revoked_at";
 
-const USER_EMAIL_IS_1: &str = email_is!("email", "$1");
+const USER_EMAIL_IS_1: &str = email_is!("u.email", "$1");
+const HOLDS_ADDRESS_U: &str = holds_address!("u");
 
-#[async_trait]
-impl IdentityStore for PgIdentityStore {
-    async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
-        let login = &checked_login(login);
+impl PgIdentityStore {
+    /// One attempt of [`IdentityStore::upsert_from_login`]. Concurrent first sign-ins with the
+    /// same identity or the same verified address can collide on a unique index; the caller
+    /// retries on `23505`.
+    async fn upsert_from_login_once(&self, login: &VerifiedLogin) -> Result<User> {
         let mut tx = self.area.system().await?;
         // 1. A known identity.
         if let Some(r) = sqlx::query(crate::sql!(
@@ -467,64 +469,98 @@ impl IdentityStore for PgIdentityStore {
         {
             let user = user_from(&r)?;
             let stored: Option<String> = r.try_get("identity_email")?;
-            if let Some(email) = changed_address(
-                login,
-                stored.as_deref(),
-                r.try_get("identity_email_verified")?,
-            ) {
-                // Only the identity's own row follows the provider: `users.email` stays (backlog
-                // A-33), so no address and no grant moves silently (card MAIL-1, AUTH-1).
-                let identity: Uuid = r.try_get("identity_id")?;
-                if address_moved(stored.as_deref(), email) {
-                    // Read before the update: the notice goes to the addresses of until now.
-                    let before = identities_in(&mut tx, user.id).await?;
-                    for to in notice_addresses(&user, &before) {
-                        crate::mailing::outbox::queue(
-                            &mut tx,
-                            user.home_tenant_id,
-                            &to,
-                            Some(user.id.0),
-                            &crate::mailing::outbox::Queued::IdentityEmailChanged {
-                                fields: crate::mailing::IdentityEmailChangedFields {
-                                    changed_at: crate::now(),
-                                },
-                            },
-                        )
-                        .await?;
-                    }
+            let stored_verified: bool = r.try_get("identity_email_verified")?;
+            if changed_address(login, stored.as_deref(), stored_verified).is_some() {
+                // Lock the user row before changing the identity's address so a concurrent
+                // sign-in checking `holds_address!` sees the result in order.
+                let alive: Option<i32> = sqlx::query_scalar(
+                    "select 1 from users where id = $1 and deleted_at is null for no key update",
+                )
+                .bind(user.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if alive.is_none() {
+                    return Err(Error::not_found("user"));
                 }
-                sqlx::query("update identities set email = $2, email_verified = $3 where id = $1")
+                let identity: Uuid = r.try_get("identity_id")?;
+                let (stored, stored_verified): (Option<String>, bool) = sqlx::query_as(
+                    "select email, email_verified from identities where id = $1 for no key update",
+                )
+                .bind(identity)
+                .fetch_one(&mut *tx)
+                .await?;
+                if let Some(email) = changed_address(login, stored.as_deref(), stored_verified) {
+                    // Only the identity's own row follows the provider: `users.email` stays
+                    // (backlog A-33), so no address and no grant moves silently (card MAIL-1,
+                    // AUTH-1).
+                    if address_moved(stored.as_deref(), email) {
+                        // Read before the update: the notice goes to the addresses of until now.
+                        let before = identities_in(&mut tx, user.id).await?;
+                        for to in notice_addresses(&user, &before) {
+                            crate::mailing::outbox::queue(
+                                &mut tx,
+                                user.home_tenant_id,
+                                &to,
+                                Some(user.id.0),
+                                &crate::mailing::outbox::Queued::IdentityEmailChanged {
+                                    fields: crate::mailing::IdentityEmailChangedFields {
+                                        changed_at: crate::now(),
+                                    },
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    sqlx::query(
+                        "update identities set email = $2, email_verified = $3 where id = $1",
+                    )
                     .bind(identity)
                     .bind(email)
                     .bind(login.email_verified)
                     .execute(&mut *tx)
                     .await?;
-                audit(
-                    &mut tx,
-                    user.home_tenant_id,
-                    &Actor::user(user.id),
-                    IDENTITY_EMAIL_CHANGED,
-                    "identity",
-                    identity,
-                    serde_json::json!({ "email_verified": login.email_verified }),
-                )
-                .await?;
+                    audit(
+                        &mut tx,
+                        user.home_tenant_id,
+                        &Actor::user(user.id),
+                        IDENTITY_EMAIL_CHANGED,
+                        "identity",
+                        identity,
+                        serde_json::json!({ "email_verified": login.email_verified }),
+                    )
+                    .await?;
+                }
             }
             tx.commit().await?;
             return Ok(user);
         }
         let email = login.email.clone().unwrap_or_default();
-        // 2. A verified email of a trusted provider links to the user with that verified email.
+        // 2. A verified email of a trusted provider links to the user who holds that address now.
+        // Lock the candidate user row first, then check `holds_address!` in a second statement so
+        // `READ COMMITTED` reads a fresh snapshot of `identities` after any concurrent update.
         let linked = if login.email_verified && !email.is_empty() {
-            sqlx::query(crate::sql!(
-                "select {USER_COLS} from users where {USER_EMAIL_IS_1} and email_verified \
-                 and deleted_at is null"
+            let candidate = sqlx::query(crate::sql!(
+                "select {USER_COLS} from users u where {USER_EMAIL_IS_1} \
+                 and u.email_verified and u.deleted_at is null for no key update"
             ))
             .bind(&email)
             .fetch_optional(&mut *tx)
             .await?
             .map(|r| user_from(&r))
-            .transpose()?
+            .transpose()?;
+            match candidate {
+                Some(u) => {
+                    let held: bool = sqlx::query_scalar(crate::sql!(
+                        "select exists (select 1 from users u where u.id = $1 \
+                         and u.deleted_at is null and {HOLDS_ADDRESS_U})"
+                    ))
+                    .bind(u.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    held.then_some(u)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -639,6 +675,23 @@ impl IdentityStore for PgIdentityStore {
         }
         Ok(user)
     }
+}
+
+#[async_trait]
+impl IdentityStore for PgIdentityStore {
+    async fn upsert_from_login(&self, login: &VerifiedLogin) -> Result<User> {
+        let login = checked_login(login);
+        let mut attempt = 0;
+        loop {
+            match self.upsert_from_login_once(&login).await {
+                Ok(user) => return Ok(user),
+                Err(e) if attempt < 2 && db_code(&e).as_deref() == Some("23505") => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 
     async fn get_user(&self, id: UserId) -> Result<User> {
         let mut tx = self.area.system().await?;
@@ -683,8 +736,8 @@ impl IdentityStore for PgIdentityStore {
     async fn find_verified_email(&self, email: &str) -> Result<Option<User>> {
         let mut tx = self.area.system().await?;
         let r = sqlx::query(crate::sql!(
-            "select {USER_COLS} from users where {USER_EMAIL_IS_1} and email_verified \
-             and deleted_at is null"
+            "select {USER_COLS} from users u where {USER_EMAIL_IS_1} \
+             and u.deleted_at is null and {HOLDS_ADDRESS_U}"
         ))
         .bind(email.trim())
         .fetch_optional(&mut *tx)
