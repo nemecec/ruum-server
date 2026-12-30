@@ -1325,6 +1325,27 @@ async fn postgres_a_place_in_the_journal_is_delivered_and_cleaned(pool: sqlx::Pg
     assert_eq!(h.seen(t).await.stored, 0);
 }
 
+/// The claims of one tenant take turns: while one is open, another one leases nothing, because it could
+/// not see the first one's lease and would go over the tenant's limit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_claims_of_a_tenant_take_turns(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [shop, one, two] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[one, two], TOPIC).await;
+    h.a.publish(&event(t, shop), &limits()).await.unwrap();
+    let mut open = system(&pool).await;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('app-events:' || $1::text, 0))")
+        .bind(t)
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    assert!(h.claim(1).await.is_empty(), "it waits for its turn");
+    open.commit().await.unwrap();
+    assert_eq!(h.claim(1).await.len(), 1);
+    assert!(h.claim(1).await.is_empty());
+}
+
 /// Two apps that listen to each other sync at the same time: each holds its own row `for no key update`
 /// and takes `for key share` on the other one, which do not block each other.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1568,9 +1589,14 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
         key_hash: Some([4; 32]),
         ..event(a, shop)
     };
-    // One event is delivered to both and settled, one is dead for one, and some wait.
+    // Two events are delivered to both and settled (B's publish makes room with one, its clean-up
+    // removes the other), one is dead for one, and some wait.
     h.a.publish(&keyed, &limits()).await.unwrap();
-    for outcome in [Outcome::Delivered, Outcome::SubscriptionEnded] {
+    for outcome in [
+        Outcome::Delivered,
+        Outcome::Delivered,
+        Outcome::SubscriptionEnded,
+    ] {
         let claimed = h.claim(4).await;
         assert_eq!(claimed.len(), 2);
         for c in claimed {
@@ -1648,6 +1674,14 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    // The next failure of B's leased deliveries is the last one, not that of A's.
+    sqlx::query(
+        "update app_event_deliveries set attempts = 9 where tenant_id = $1 and state = 'leased'",
+    )
+    .bind(b)
+    .execute(&pool)
+    .await
+    .unwrap();
     let before = rows_of(&pool, a).await;
     let same = async |step: &str| {
         assert!(rows_of(&pool, a).await == before, "{step} changed tenant A");
@@ -1662,8 +1696,8 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     };
     assert_eq!(got.content, [8; 28], "the content of B");
     same("start").await;
-    let done = h.a.done(&twin(0), Outcome::Delivered).await.unwrap();
-    assert_eq!(done.unwrap().state, DeliveryState::Delivered);
+    let done = h.a.done(&twin(0), failed("status")).await.unwrap();
+    assert_eq!(done.unwrap().state, DeliveryState::Dead);
     same("done").await;
     sqlx::query(
         "update app_event_deliveries set lease_until = now() - interval '1 second' \
@@ -1683,6 +1717,9 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     assert_eq!(claimed.len(), 2, "the lease that ran out ended");
     assert!(claimed.iter().all(|c| c.lease.tenant == b));
     same("claim").await;
+    let done = h.a.done(&claimed[0].lease, Outcome::Delivered).await;
+    assert_eq!(done.unwrap().unwrap().state, DeliveryState::Delivered);
+    same("done of a delivered one").await;
 
     // A publish with the key of an old event that needs room.
     let stored = h.seen(b).await.stored;
@@ -1697,6 +1734,13 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     };
     assert_eq!(subscribers(h.a.publish(&e, &l).await.unwrap()), 2);
     assert!(h.seen(b).await.stored <= stored);
+    // The key is B's new event now; A's event with the key is the old one.
+    let repeated = Published::Accepted {
+        event: e.id,
+        subscribers: 2,
+        repeated: true,
+    };
+    assert_eq!(h.a.publish(&e, &l).await.unwrap(), repeated);
     same("publish").await;
     // The first of a later window: nothing is counted for A.
     let subs = [wanted("shop", TOPIC, shop, &["other"])];
