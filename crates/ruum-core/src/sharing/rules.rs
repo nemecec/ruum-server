@@ -643,6 +643,7 @@ mod tests {
             .into_iter()
             .filter(|r| r.as_ref().unwrap_err().to_api().code == ErrorCode::Unauthenticated)
             .count();
+        assert!(verified > 0, "no attempt was checked");
         assert!(verified <= LINK_PASSWORD_FAILURES as usize, "{verified}");
     }
 }
