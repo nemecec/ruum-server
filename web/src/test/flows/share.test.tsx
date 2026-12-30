@@ -169,6 +169,73 @@ describe('share dialog', () => {
     expect(within(form).queryByRole('group')).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['a character that does not show', 'Grace Hopper\u200b', 'grace hopper'],
+    ['a second space', 'Grace  Hopper', 'grace hopper'],
+    ['a mark on a space', 'Grace \u0301Hopper', 'grace hopper'],
+    ['another form of its letters', 'Ｇrace Hopper', 'grace hopper'],
+    ['a letter in two parts', 'Zo\u0065\u0308 Hopper', 'hopper', 'Zo\u00eb Hopper'],
+  ])('offers neither of two people whose names differ only by %s', async (_what, guestName, text, memberName = 'Grace Hopper') => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    grace.display_name = memberName
+    db.members.push({ ...grace, user_id: '0190a000-0000-7000-8000-0000000007e1', email: 'dana@example.com', display_name: guestName, role: 'guest', content_role: null })
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    const field = within(form).getByRole('textbox', { name: 'Email' })
+    // The list of people is there.
+    await user.type(field, 'babb')
+    expect(await within(form).findByRole('button', { name: 'Charles Babbage' })).toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, text)
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+  })
+
+  it('does not offer a name with characters that do not show, and shows them after a share', async () => {
+    db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!.display_name = 'Grace\u200b Hopper'
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    const field = within(form).getByRole('textbox', { name: 'Email' })
+    await user.type(field, 'babb')
+    expect(await within(form).findByRole('button', { name: 'Charles Babbage' })).toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, 'hopper')
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, 'grace@example.com')
+    await user.click(within(form).getByRole('button', { name: 'Share' }))
+    expect(await within(d).findByText(/^Shared engine-specs\.txt with Grace⟨U\+200B⟩ Hopper\./)).toBeInTheDocument()
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    expect(await within(people).findByText('Grace⟨U+200B⟩ Hopper')).toBeInTheDocument()
+  })
+
+  it('does not offer a person with the name of the caller', async () => {
+    db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!.display_name = 'Ada Lovelace'
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    const field = within(form).getByRole('textbox', { name: 'Email' })
+    await user.type(field, 'babb')
+    expect(await within(form).findByRole('button', { name: 'Charles Babbage' })).toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, 'lovelace')
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+  })
+
+  it('marks a guest as one, before and after the choice', async () => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    // The first letter of the guest's surname is Cyrillic: the names look the same.
+    const guest = '0190a000-0000-7000-8000-0000000007e1'
+    db.members.push({ ...grace, user_id: guest, email: 'dana@example.com', display_name: 'Grace \u041dopper', role: 'guest', content_role: null })
+    const seen = recordRequests()
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace')
+    expect(await within(form).findByRole('button', { name: 'Grace Hopper' })).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (guest)' }))
+    expect(within(form).getByText('Grace \u041dopper (guest)')).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Share' }))
+    await waitFor(() => expect(seen.find((r) => r.method === 'POST' && r.path === `/v1/nodes/${ids.teamSpecs}/grants`)?.body).toMatchObject({ grantee: { type: 'user', id: guest } }))
+  })
+
   it('shows a share to an address that a member holds no more as one that waits', async () => {
     db.moved.add(ids.grace)
     const seen = recordRequests()

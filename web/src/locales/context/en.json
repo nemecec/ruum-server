@@ -6989,6 +6989,11 @@
       "tone": "neutral",
       "maxLength": 80
     },
+    "share.add.guest": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Button with the name of a person to share with, and the same text after the choice, when the person is a guest of the space (role Guest in the glossary). {name} is the person's name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "share.add.guestsOff": {
       "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {email} is outside the space and guests are off. {personal} is yes in a personal space (its name is a person's name, so say \"your personal space\"; the person is its owner and can change the rules).",
       "tone": "neutral",
