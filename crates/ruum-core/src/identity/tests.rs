@@ -852,8 +852,9 @@ async fn home_audit(a: &Area, u: &User, action: &str) -> Vec<crate::audit::Audit
 }
 
 /// Card MAIL-1, AUTH-1: an identity linked by its verified address is never silent. The account
-/// gets an audit entry and a notice at every address that it is known by, also the one that its
-/// own identity moved to; a first sign-in and a repeated one tell nobody.
+/// gets an audit entry and a notice at every address that it is known by, also the one that an
+/// identity of the account moved to while another identity still holds the account's address; a
+/// first sign-in and a repeated one tell nobody.
 async fn a_linked_identity_is_audited_and_noticed(a: Area) {
     let old = format!("info-{}@firm.test", Uuid::now_v7().simple());
     let new = format!("alice-{}@firm.test", Uuid::now_v7().simple());
@@ -864,24 +865,35 @@ async fn a_linked_identity_is_audited_and_noticed(a: Area) {
     assert!(a.mailer.sent().is_empty());
     assert!(home_audit(&a, &alice, IDENTITY_LINKED).await.is_empty());
 
-    // Her address changes at the provider: her identity follows, her account does not.
+    // A second identity links while Alice holds `old`.
+    let second = login(&old);
+    let linked = a.identity.upsert_from_login(&second).await.unwrap();
+    assert_eq!(linked.id, alice.id);
+    assert_eq!(home_audit(&a, &alice, IDENTITY_LINKED).await.len(), 1);
+    a.deliver().await;
+    let first_link = a.mailer.sent();
+    assert_eq!(first_link.len(), 1);
+    assert_eq!(first_link[0].to, old);
+
+    // Her first identity's address changes at the provider: that identity follows, her account
+    // keeps `old` (and `second` still holds `old`).
     let mut moved = first.clone();
     moved.email = Some(new.clone());
     let same = a.identity.upsert_from_login(&moved).await.unwrap();
     assert_eq!((same.id, same.email.as_str()), (alice.id, old.as_str()));
     let ids = a.identity.identities_of(alice.id).await.unwrap();
-    assert_eq!(ids[0].email.as_deref(), Some(new.as_str()));
-    assert!(ids[0].email_verified);
+    let moved_id = ids.iter().find(|i| i.subject == first.subject).unwrap();
+    assert_eq!(moved_id.email.as_deref(), Some(new.as_str()));
+    assert!(moved_id.email_verified);
     a.identity.upsert_from_login(&moved).await.unwrap();
     assert_eq!(
         home_audit(&a, &alice, IDENTITY_EMAIL_CHANGED).await.len(),
         1,
         "one entry for one change"
     );
-    // One notice to the address of until now, which can be another person's: it does not name the
-    // new one.
+    // One notice to the address of until now: it does not name the new one.
     a.deliver().await;
-    let told = a.mailer.sent();
+    let told: Vec<_> = a.mailer.sent().into_iter().skip(1).collect();
     assert_eq!(told.len(), 1, "one notice for one change");
     assert_eq!(told[0].to, old);
     assert!(told[0].subject.contains("changed"), "{}", told[0].subject);
@@ -894,22 +906,200 @@ async fn a_linked_identity_is_audited_and_noticed(a: Area) {
             .is_none()
     );
 
-    // Somebody else signs in with the old address and is linked.
-    let linked = a.identity.upsert_from_login(&login(&old)).await.unwrap();
+    // A third identity with `old` links while `second` still holds `old`, and both addresses hear.
+    let third = login(&old);
+    let linked = a.identity.upsert_from_login(&third).await.unwrap();
     assert_eq!(linked.id, alice.id);
     let entries = home_audit(&a, &alice, IDENTITY_LINKED).await;
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 2);
     let ids = a.identity.identities_of(alice.id).await.unwrap();
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3);
     assert!(
         ids.iter()
-            .any(|i| entries[0].target_id == Some(i.id.to_string()) && i.email == Some(old.clone()))
+            .any(|i| entries[1].target_id == Some(i.id.to_string()) && i.subject == third.subject)
     );
     a.deliver().await;
-    let sent = a.mailer.sent().into_iter().skip(1);
+    let sent = a.mailer.sent().into_iter().skip(2);
     let mut to: Vec<String> = sent.map(|m| m.to).collect();
     to.sort();
     assert_eq!(to, vec![new, old], "both addresses hear of it");
+}
+
+/// A sign-in with a new identity links to an existing account only while that account holds the
+/// address now (`holds_address!` / `address_of`), matching ASCII case only.
+async fn a_new_identity_links_only_while_the_account_holds_the_address(a: Area) {
+    // 1. Normal link across providers, ignoring ASCII case.
+    let base = format!("alice-{}@corp.test", Uuid::now_v7().simple());
+    let alice = a.identity.upsert_from_login(&login(&base)).await.unwrap();
+    let mut other_idp = login(&base.to_ascii_uppercase());
+    other_idp.issuer = "https://other-idp.ruum.test".into();
+    let linked = a.identity.upsert_from_login(&other_idp).await.unwrap();
+    assert_eq!(linked.id, alice.id);
+    assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 2);
+
+    // 2. Non-ASCII case folding (Kelvin sign U+212A vs ASCII `k`) does not link (`email_is!`).
+    let suffix = format!("{}@corp.test", Uuid::now_v7().simple());
+    let k_user = a
+        .identity
+        .upsert_from_login(&login(&format!("k-{suffix}")))
+        .await
+        .unwrap();
+    let kelvin_user = a
+        .identity
+        .upsert_from_login(&login(&format!("\u{212a}-{suffix}")))
+        .await
+        .unwrap();
+    assert_ne!(kelvin_user.id, k_user.id);
+    assert_eq!(a.identity.identities_of(k_user.id).await.unwrap().len(), 1);
+
+    // 3. Address moved at the provider: the account no longer holds it, so a new identity makes
+    //    its own account (with `email_verified = false` while the old row keeps `users_email_key`).
+    let carol_old = format!("carol-{}@corp.test", Uuid::now_v7().simple());
+    let carol_new = format!("carol-moved-{}@other.test", Uuid::now_v7().simple());
+    let carol_first = login(&carol_old);
+    let carol = a.identity.upsert_from_login(&carol_first).await.unwrap();
+    let mut carol_moved = carol_first.clone();
+    carol_moved.email = Some(carol_new);
+    assert_eq!(
+        a.identity.upsert_from_login(&carol_moved).await.unwrap().id,
+        carol.id
+    );
+    assert!(
+        a.identity
+            .find_verified_email(&carol_old)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let newcomer = a
+        .identity
+        .upsert_from_login(&login(&carol_old.to_ascii_uppercase()))
+        .await
+        .unwrap();
+    assert_ne!(newcomer.id, carol.id);
+    assert!(!newcomer.email_verified);
+    assert_eq!(a.identity.identities_of(carol.id).await.unwrap().len(), 1);
+    let newcomer_ids = a.identity.identities_of(newcomer.id).await.unwrap();
+    assert_eq!(newcomer_ids.len(), 1);
+    assert!(newcomer_ids[0].email_verified);
+    assert!(home_audit(&a, &carol, IDENTITY_LINKED).await.is_empty());
+
+    // 4. Address no longer verified at the provider: a new identity makes its own account.
+    let dan_email = format!("dan-{}@corp.test", Uuid::now_v7().simple());
+    let dan_first = login(&dan_email);
+    let dan = a.identity.upsert_from_login(&dan_first).await.unwrap();
+    let mut dan_unverified = dan_first.clone();
+    dan_unverified.email_verified = false;
+    assert_eq!(
+        a.identity
+            .upsert_from_login(&dan_unverified)
+            .await
+            .unwrap()
+            .id,
+        dan.id
+    );
+    assert!(
+        a.identity
+            .find_verified_email(&dan_email)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let separate = a
+        .identity
+        .upsert_from_login(&login(&dan_email))
+        .await
+        .unwrap();
+    assert_ne!(separate.id, dan.id);
+    assert!(!separate.email_verified);
+    assert_eq!(a.identity.identities_of(dan.id).await.unwrap().len(), 1);
+
+    // Once Dan's identity is verified again, Dan holds the address and a second provider links.
+    assert_eq!(
+        a.identity.upsert_from_login(&dan_first).await.unwrap().id,
+        dan.id
+    );
+    assert_eq!(
+        a.identity
+            .find_verified_email(&dan_email)
+            .await
+            .unwrap()
+            .map(|u| u.id),
+        Some(dan.id)
+    );
+    let dan_second = a
+        .identity
+        .upsert_from_login(&login(&dan_email))
+        .await
+        .unwrap();
+    assert_eq!(dan_second.id, dan.id);
+    assert_eq!(a.identity.identities_of(dan.id).await.unwrap().len(), 2);
+
+    // 5. Whitespace in the address clears `email_verified` (`checked_login`) and never links.
+    let eve_email = format!("eve-{}@corp.test", Uuid::now_v7().simple());
+    let eve = a
+        .identity
+        .upsert_from_login(&login(&eve_email))
+        .await
+        .unwrap();
+    let spaced = a
+        .identity
+        .upsert_from_login(&login(&format!(" {eve_email} ")))
+        .await
+        .unwrap();
+    assert_ne!(spaced.id, eve.id);
+    assert!(!spaced.email_verified);
+}
+
+/// Concurrent sign-ins stay consistent: two new identities with the same verified email link to
+/// one account, the same new identity resolves to one account with one identity, and a concurrent
+/// address move and new sign-in resolve cleanly in one order or the other.
+async fn concurrent_sign_ins_stay_consistent(a: Area) {
+    // Two distinct new identities with the same verified email.
+    let shared = format!("both-{}@corp.test", Uuid::now_v7().simple());
+    let mut l1 = login(&shared);
+    l1.issuer = "https://idp-a.ruum.test".into();
+    let mut l2 = login(&shared);
+    l2.issuer = "https://idp-b.ruum.test".into();
+    let (r1, r2) = tokio::join!(
+        a.identity.upsert_from_login(&l1),
+        a.identity.upsert_from_login(&l2),
+    );
+    let (u1, u2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(u1.id, u2.id);
+    assert_eq!(a.identity.identities_of(u1.id).await.unwrap().len(), 2);
+
+    // The same new `(issuer, subject)` signing in twice at the same time.
+    let dup = login(&format!("dup-{}@corp.test", Uuid::now_v7().simple()));
+    let (r1, r2) = tokio::join!(
+        a.identity.upsert_from_login(&dup),
+        a.identity.upsert_from_login(&dup),
+    );
+    let (u1, u2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(u1.id, u2.id);
+    assert_eq!(a.identity.identities_of(u1.id).await.unwrap().len(), 1);
+
+    // An identity moving away at the same time as a new identity signs in with the old address.
+    let old = format!("race-{}@corp.test", Uuid::now_v7().simple());
+    let new = format!("race-new-{}@other.test", Uuid::now_v7().simple());
+    let first = login(&old);
+    let alice = a.identity.upsert_from_login(&first).await.unwrap();
+    let mut moved = first.clone();
+    moved.email = Some(new);
+    let newcomer = login(&old);
+    let (r_move, r_new) = tokio::join!(
+        a.identity.upsert_from_login(&moved),
+        a.identity.upsert_from_login(&newcomer),
+    );
+    let (u_move, u_new) = (r_move.unwrap(), r_new.unwrap());
+    assert_eq!(u_move.id, alice.id);
+    let alice_ids = a.identity.identities_of(alice.id).await.unwrap();
+    if u_new.id == alice.id {
+        assert_eq!(alice_ids.len(), 2);
+    } else {
+        assert_eq!(alice_ids.len(), 1);
+        assert_eq!(a.identity.identities_of(u_new.id).await.unwrap().len(), 1);
+    }
 }
 
 /// Card MAIL-1, AUTH-6: use moves the end of a session, but never past its last day.
@@ -1126,8 +1316,105 @@ async fn postgres_sessions_end_on_their_last_day(pool: sqlx::PgPool) {
     );
 }
 
+/// A deleted user row is never linked to a new verified sign-in, and its email is free for the
+/// new account.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_deleted_user_does_not_link(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let email = format!("deleted-{}@corp.test", Uuid::now_v7().simple());
+    let alice = a.identity.upsert_from_login(&login(&email)).await.unwrap();
+    let mut c = system(&pool).await;
+    sqlx::query("update users set deleted_at = now() where id = $1")
+        .bind(alice.id)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    drop(c);
+
+    assert!(
+        a.identity
+            .find_verified_email(&email)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let bob = a.identity.upsert_from_login(&login(&email)).await.unwrap();
+    assert_ne!(bob.id, alice.id);
+    assert!(bob.email_verified);
+    assert_eq!(
+        a.identity
+            .find_verified_email(&email)
+            .await
+            .unwrap()
+            .map(|u| u.id),
+        Some(bob.id)
+    );
+    assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+}
+
+/// While a transaction holds the user row lock and moves the identity's address away, a
+/// concurrent sign-in with the old address waits for the lock and re-reads `holds_address!` on a
+/// fresh snapshot, so it creates its own account instead of linking.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_link_waits_for_concurrent_email_move(pool: sqlx::PgPool) {
+    let a = postgres(pool.clone());
+    let old = format!("lock-race-{}@corp.test", Uuid::now_v7().simple());
+    let new = format!("lock-moved-{}@other.test", Uuid::now_v7().simple());
+    let alice = a.identity.upsert_from_login(&login(&old)).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("select 1 from users where id = $1 for no key update")
+        .bind(alice.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+
+    let id = a.identity.clone();
+    let newcomer = login(&old);
+    let task = tokio::spawn(async move { id.upsert_from_login(&newcomer).await });
+
+    // Wait until the concurrent sign-in is blocked on the row lock (or finishes without locking).
+    for _ in 0..200 {
+        if task.is_finished() {
+            break;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_locks \
+             where database = (select oid from pg_database where datname = current_database()) \
+             and not granted)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    sqlx::query("update identities set email = $2 where user_id = $1")
+        .bind(alice.id)
+        .bind(&new)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let bob = task.await.unwrap().unwrap();
+    assert_ne!(bob.id, alice.id);
+    assert!(!bob.email_verified);
+    assert_eq!(a.identity.identities_of(alice.id).await.unwrap().len(), 1);
+    assert_eq!(a.identity.identities_of(bob.id).await.unwrap().len(), 1);
+}
+
 crate::conformance!(
     a_linked_identity_is_audited_and_noticed,
+    a_new_identity_links_only_while_the_account_holds_the_address,
+    concurrent_sign_ins_stay_consistent,
     login_makes_a_user_with_a_personal_tenant,
     only_a_verified_email_links_identities,
     sessions_start_find_and_end,
