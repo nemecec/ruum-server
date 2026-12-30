@@ -1694,7 +1694,7 @@ impl AppService {
             for b in &planned {
                 if b.kind == super::bindings::ResolvedKind::Database
                     && !self
-                        .was_bound_live(ctx.tenant, app.node_id, b.target, &target)
+                        .was_bound_live(ctx.tenant, app.node_id, b, &target)
                         .await?
                 {
                     return Err(crate::databases::migrations::rollback_history_unproven());
