@@ -671,8 +671,7 @@ impl IdentityStore for MemoryIdentityStore {
                 st.users
                     .values()
                     .find(|r| {
-                        st.address_of(r.user.id)
-                            .is_some_and(|e| same_email(&e, &email))
+                        same_email(&r.user.email, &email) && st.address_of(r.user.id).is_some()
                     })
                     .map(|r| r.user.clone())
             } else {
@@ -815,10 +814,7 @@ impl IdentityStore for MemoryIdentityStore {
         Ok(st
             .users
             .values()
-            .find(|r| {
-                st.address_of(r.user.id)
-                    .is_some_and(|e| same_email(&e, email))
-            })
+            .find(|r| same_email(&r.user.email, email) && st.address_of(r.user.id).is_some())
             .map(|r| r.user.clone()))
     }
 

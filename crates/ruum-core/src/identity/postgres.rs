@@ -535,6 +535,16 @@ impl PgIdentityStore {
             return Ok(user);
         }
         let email = login.email.clone().unwrap_or_default();
+        // Whether a verified user row has this address, or one that the unique index takes for it. Read
+        // before the lookup below: a holder who appears after this is either found there, or the
+        // insert of a verified row meets the unique index and the sign-in starts again.
+        let taken: bool = sqlx::query_scalar(
+            "select exists (select 1 from users where lower(email) = lower($1) \
+             and email_verified and deleted_at is null)",
+        )
+        .bind(&email)
+        .fetch_one(&mut *tx)
+        .await?;
         // 2. A verified email of a trusted provider links to the user who holds that address now.
         // Lock the candidate user row first, then check `holds_address!` in a second statement so
         // `READ COMMITTED` reads a fresh snapshot of `identities` after any concurrent update.
@@ -607,13 +617,6 @@ impl PgIdentityStore {
                     .filter(|n| !n.trim().is_empty())
                     .map(|n| n.chars().take(100).collect())
                     .unwrap_or_else(|| memory::default_display_name(&email));
-                let taken: bool = sqlx::query_scalar(
-                    "select exists (select 1 from users where lower(email) = lower($1) \
-                     and email_verified and deleted_at is null)",
-                )
-                .bind(&email)
-                .fetch_one(&mut *tx)
-                .await?;
                 let verified = login.email_verified && !taken;
                 let tid = TenantId::new();
                 let (tenant, tuples) = insert_tenant(
