@@ -84,7 +84,7 @@ pub(crate) struct Faults {
     pub(crate) renewals: std::sync::atomic::AtomicBool,
     /// Another server holds every live switch while this is set.
     pub(crate) switch_taken: std::sync::atomic::AtomicBool,
-    /// Every app read and retired-slot sweep read fails while this is set (card LR-4 tests).
+    /// Reads of apps and of retired slots fail while this is set (card LR-4).
     pub(crate) sandbox_reads: std::sync::atomic::AtomicBool,
 }
 
@@ -1621,7 +1621,7 @@ impl AppStore for MemoryAppStore {
 
     async fn retired_sandbox_slots(
         &self,
-        after: Option<(TenantId, Uuid, Environment)>,
+        after: Option<(TenantId, Uuid)>,
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RetiredSandboxSlot>> {
@@ -1633,35 +1633,32 @@ impl AppStore for MemoryAppStore {
         {
             return Err(Error::Internal("the store failed (test)".into()));
         }
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let instant = std::time::Instant::now();
         let st = self.st();
         let mut out: Vec<RetiredSandboxSlot> = st
             .sandbox_slots
             .iter()
             .filter_map(|((tenant, deployment, env), slot)| {
                 let instance_id = slot.instance?;
-                if !after.is_none_or(|cur| (*tenant, *deployment, *env) > cur) {
+                if !after.is_none_or(|cur| (*tenant, *deployment) > cur) {
                     return None;
                 }
                 let dep = st.deployments.get(&(*tenant, *deployment))?;
                 let app = st.apps.get(&(*tenant, dep.app_node_id))?;
-                let active = match (*env, dep.environment) {
-                    (Environment::Live, Environment::Live) => {
-                        dep.state == DeploymentState::Live && app.live_deployment_id == Some(dep.id)
-                    }
-                    (Environment::Preview, Environment::Preview) => {
-                        matches!(
-                            dep.state,
-                            DeploymentState::Pending
-                                | DeploymentState::Running
-                                | DeploymentState::Ready
-                        ) && dep.expires_at.is_none_or(|t| t > now)
-                    }
-                    _ => false,
-                };
+                let active = *env == dep.environment
+                    && match dep.environment {
+                        Environment::Live => {
+                            dep.state == DeploymentState::Live
+                                && app.live_deployment_id == Some(dep.id)
+                        }
+                        Environment::Preview => {
+                            matches!(
+                                dep.state,
+                                DeploymentState::Pending
+                                    | DeploymentState::Running
+                                    | DeploymentState::Ready
+                            ) && dep.expires_at.is_none_or(|t| t > now)
+                        }
+                    };
                 if active {
                     return None;
                 }
@@ -1671,7 +1668,7 @@ impl AppStore for MemoryAppStore {
                     deployment_id: *deployment,
                     environment: *env,
                     instance_id,
-                    activity: slot.view(instant).activity,
+                    secrets_rev: slot.secrets_rev,
                 })
             })
             .collect();

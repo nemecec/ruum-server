@@ -1016,50 +1016,29 @@ pub(crate) fn open_previews_sql_of(columns: &str, after: bool) -> String {
     )
 }
 
-/// The statement of one keyset page of [`AppStore::retired_sandbox_slots`] (card LR-4):
-/// with `after`, `$1` tenant, `$2` deployment, `$3` environment (`text`), `$4` now, `$5` limit;
-/// without `after`, `$1` now, `$2` limit.
-///
-/// The partial-index predicate `s.instance_id is not null` matches `sandbox_slots_instance_idx`
-/// (migration 0120) word for word, and the cursor has its own statement so Postgres uses
-/// `(tenant_id, deployment_id, environment) > ...` as an index bound also in a generic plan.
-pub(crate) fn retired_sandbox_slots_sql(after: bool) -> &'static str {
-    if after {
-        "select s.tenant_id, d.app_node_id, s.deployment_id, \
-         s.environment::text as environment, s.instance_id, \
-         case when s.active_until > now() \
-          then (extract(epoch from s.active_until) * 1000000)::bigint end as activity \
-         from sandbox_slots s \
-         join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
-         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
-         where s.instance_id is not null \
-         and (s.tenant_id, s.deployment_id, s.environment) > ($1, $2, $3::text::app_environment) \
-         and not ( \
-          (s.environment = 'live' and d.environment = 'live' and d.state = 'live' \
-           and a.live_deployment_id = d.id) \
-          or (s.environment = 'preview' and d.environment = 'preview' \
-           and d.state in ('pending', 'running', 'ready') \
-           and (d.expires_at is null or d.expires_at > $4)) \
-         ) \
-         order by s.tenant_id, s.deployment_id, s.environment limit $5"
+/// The statement of one page of [`AppStore::retired_sandbox_slots`] (card LR-4): `$1` now, `$2`
+/// limit and, `after`, the cursor `$3` (tenant) and `$4` (deployment). The predicate of
+/// `sandbox_slots_instance_idx` (migration 0101) is repeated word for word, and the cursor has its
+/// own statement, as in [`open_previews_sql`]. The environment is not in the cursor: a deployment
+/// has one, and under row security Postgres takes no comparison of an enum as an index bound.
+pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
+    let cursor = if after {
+        "and (s.tenant_id, s.deployment_id) > ($3, $4) "
     } else {
-        "select s.tenant_id, d.app_node_id, s.deployment_id, \
-         s.environment::text as environment, s.instance_id, \
-         case when s.active_until > now() \
-          then (extract(epoch from s.active_until) * 1000000)::bigint end as activity \
-         from sandbox_slots s \
+        ""
+    };
+    format!(
+        "select s.tenant_id, d.app_node_id, s.deployment_id, s.environment::text as environment, \
+         s.instance_id, s.secrets_rev from sandbox_slots s \
          join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
          join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
-         where s.instance_id is not null \
-         and not ( \
-          (s.environment = 'live' and d.environment = 'live' and d.state = 'live' \
-           and a.live_deployment_id = d.id) \
-          or (s.environment = 'preview' and d.environment = 'preview' \
-           and d.state in ('pending', 'running', 'ready') \
-           and (d.expires_at is null or d.expires_at > $1)) \
-         ) \
-         order by s.tenant_id, s.deployment_id, s.environment limit $2"
-    }
+         where s.instance_id is not null {cursor}\
+         and not (s.environment = d.environment and case d.environment \
+          when 'live' then d.state = 'live' and a.live_deployment_id is not distinct from d.id \
+          else d.state in ('pending', 'running', 'ready') \
+           and (d.expires_at is null or d.expires_at > $1) end) \
+         order by s.tenant_id, s.deployment_id limit $2"
+    )
 }
 
 /// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
@@ -2282,32 +2261,22 @@ impl AppStore for PgAppStore {
 
     async fn retired_sandbox_slots(
         &self,
-        after: Option<(TenantId, Uuid, Environment)>,
+        after: Option<(TenantId, Uuid)>,
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RetiredSandboxSlot>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let mut tx = begin_system(&self.pool).await?;
         sqlx::query("set local statement_timeout = '5s'")
             .execute(&mut *tx)
             .await?;
-        let rows = match after {
-            Some((tenant, deployment, env)) => sqlx::query(retired_sandbox_slots_sql(true))
-                .bind(tenant)
-                .bind(deployment)
-                .bind(env.as_str())
-                .bind(now)
-                .bind(i64::from(limit))
-                .fetch_all(&mut *tx)
-                .await?,
-            None => sqlx::query(retired_sandbox_slots_sql(false))
-                .bind(now)
-                .bind(i64::from(limit))
-                .fetch_all(&mut *tx)
-                .await?,
-        };
+        let sql = retired_sandbox_slots_sql(after.is_some());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(i64::from(limit));
+        if let Some((tenant, deployment)) = after {
+            q = q.bind(tenant).bind(deployment);
+        }
+        let rows = q.fetch_all(&mut *tx).await?;
         tx.commit().await?;
         rows.iter()
             .map(|r| {
@@ -2319,7 +2288,7 @@ impl AppStore for PgAppStore {
                     environment: Environment::parse(&env)
                         .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
                     instance_id: r.try_get("instance_id")?,
-                    activity: r.try_get("activity")?,
+                    secrets_rev: r.try_get("secrets_rev")?,
                 })
             })
             .collect()

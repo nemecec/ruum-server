@@ -133,9 +133,7 @@ pub struct NewApp {
 }
 
 /// `AppEnvironment`.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Environment {
     Live,
@@ -284,9 +282,8 @@ pub struct LiveJobs {
     pub deployment_id: Uuid,
 }
 
-/// A shared sandbox slot that names an instance and whose deployment no longer serves (card
-/// LR-4, backlog I613-12): read across tenants in key order by [`AppStore::retired_sandbox_slots`]
-/// so another server replica stops instances left behind by a stopped process.
+/// A sandbox slot that names an instance of a deployment that no longer serves
+/// ([`AppStore::retired_sandbox_slots`], card LR-4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetiredSandboxSlot {
     pub tenant_id: TenantId,
@@ -294,15 +291,13 @@ pub struct RetiredSandboxSlot {
     pub deployment_id: Uuid,
     pub environment: Environment,
     pub instance_id: Uuid,
-    /// The version of `active_until` when the slot still counts as running (card LIM-1), so the
-    /// sweep can mark an ended or scaled-to-zero instance idle.
-    pub activity: Option<i64>,
+    pub secrets_rev: Option<i64>,
 }
 
 impl RetiredSandboxSlot {
-    /// The keyset cursor position of this slot (`(tenant_id, deployment_id, environment)`).
-    pub fn key(&self) -> (TenantId, Uuid, Environment) {
-        (self.tenant_id, self.deployment_id, self.environment)
+    /// Its place in the order of the pages.
+    pub fn key(&self) -> (TenantId, Uuid) {
+        (self.tenant_id, self.deployment_id)
     }
 }
 
@@ -1884,13 +1879,13 @@ pub trait AppStore: Send + Sync {
         instance: Uuid,
     ) -> Result<bool>;
 
-    /// Shared sandbox slots across tenants that name an instance (`instance_id is not null`) and
-    /// whose deployment no longer serves and is not running a start check (card LR-4, backlog
-    /// I613-12), in `(tenant_id, deployment_id, environment)` order after `after` (`None`: from
-    /// the first), at most `limit`. A platform job (the sandbox sweep), not a tenant call.
+    /// The next `limit` slots of all tenants, in the order of their keys after `after` (`None`:
+    /// from the first), that name an instance and whose deployment no longer serves: not the live
+    /// one of its app, and no preview that is ready or still runs its stages before its expiry
+    /// (card LR-4). For the sweep of the platform, not for a tenant's call.
     async fn retired_sandbox_slots(
         &self,
-        after: Option<(TenantId, Uuid, Environment)>,
+        after: Option<(TenantId, Uuid)>,
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RetiredSandboxSlot>>;

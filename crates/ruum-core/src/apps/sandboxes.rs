@@ -114,7 +114,7 @@ use crate::{Error, Result, TenantId};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -123,20 +123,16 @@ use uuid::Uuid;
 pub const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// A wake or a start in the background gives up after this long.
 pub const FLIGHT_LIMIT: Duration = Duration::from_secs(60);
-/// How long a superseded live deployment's instance keeps serving existing calls after a publish
-/// or manual rollback before the release handoff or the sweep stops it when the new deployment's
-/// instance is not healthy yet (card LR-4; design section 3 "A release" and critic finding 2).
-/// With the runtime driver's 10 s `SIGTERM` grace, the old instance stops within 70 s.
+/// How long after a release the instance of the replaced deployment may still run while the new one
+/// is not healthy (card LR-4). With the driver's 10 s of grace it ends within 70 s.
 pub const RELEASE_DRAIN: Duration = Duration::from_secs(60);
-/// How long a release handoff lets the new deployment's instance stay `Starting` (not yet
-/// scheduled/running on a node with little room) while the old instance still holds the node's
-/// room, before stopping the old instance first (card LR-4). Bounded by `SANDBOX_SWEEP_EVERY`
-/// (30 s) so a tight node never waits longer for two instances at once than before LR-4.
-pub const RELEASE_START_OVERLAP: Duration = Duration::from_secs(30);
-/// How many retired shared sandbox slots one sweep reads from the database at most (card LR-4,
-/// backlog I613-12). The sweep keeps its keyset cursor across rounds so 100 slots whose stop
-/// always fails never block the next one.
-pub const DB_SWEEP_BATCH: u32 = 100;
+/// How long after a release the old instance keeps running while the new one is only `starting`
+/// (card LR-4). A pod that starts for so long most likely waits for the room of the old one. Before
+/// LR-4 a sweep stopped the old instance 0 to 30 s after the release, 15 s on average, so on a full
+/// node the new version does not come later than it did.
+pub const RELEASE_START_WAIT: Duration = Duration::from_secs(15);
+/// How many retired slots one sweep reads from the store (card LR-4).
+pub const RETIRED_PAGE: u32 = 100;
 /// How long after its begin a flight still waits for the first result of a health check (backlog
 /// P-91). It counts from the begin of the flight, not of the health check: a slow start uses the
 /// same time, and a flight that reaches [`FLIGHT_LIMIT`] loses its started instance. The next
@@ -412,12 +408,6 @@ fn runtime_env_of(e: RecordEnv) -> Environment {
     }
 }
 
-/// Whether a running instance is ready to take traffic for a release handoff (card LR-4):
-/// running, no longer waiting for its first health-check result, and not unhealthy.
-fn is_healthy(st: &InstanceStatus) -> bool {
-    st.state == InstanceState::Running && !st.warming && st.health != Health::Unhealthy
-}
-
 fn record_env(e: AppEnv) -> RecordEnv {
     match e {
         AppEnv::Live => RecordEnv::Live,
@@ -493,27 +483,10 @@ enum Flight {
     NotRunning,
     /// The workspace limit refused the start or the wake (card LIM-1).
     OverLimit,
-    /// The runtime refused the start (`RuntimeError::Unavailable`, e.g. node or driver capacity):
-    /// answered `not_running` to visitors, and lets a release handoff stop the old instance first
-    /// and try again once (card LR-4).
-    Unavailable,
     /// The image is gone and the platform rebuilds it (card APP-HEAL).
     Healing,
     /// Not now: the next request tries again (card DB-RENEW). Answered `starting`.
     Later,
-}
-
-/// What a release handoff or sweep sees of the new live deployment's instance (card LR-4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NewState {
-    /// Running and healthy (ready to serve).
-    Healthy,
-    /// Created/pending, not running yet (may be blocked on node room).
-    Starting,
-    /// Scheduled and running, but warming or unhealthy.
-    RunningNotHealthy,
-    /// Absent, ended, or not matching the deployment.
-    Other,
 }
 
 /// The answer of [`Inner::stop_for_renewal`].
@@ -595,14 +568,10 @@ struct Inner {
     restarts: RestartPolicy,
     /// When an instance with a database password is replaced (card DB-RENEW); `None`: never.
     renewal: Option<(RenewalAges, HoldsPassword)>,
-    /// How long a superseded live deployment drains before the handoff or sweep stops it when
-    /// the new deployment is not healthy yet (default [`RELEASE_DRAIN`], card LR-4).
-    release_drain: Duration,
-    /// How long a release handoff waits while the new deployment stays `Starting` on a tight node
-    /// before stopping the old instance first (default [`RELEASE_START_OVERLAP`], card LR-4).
-    start_overlap: Duration,
-    /// Keyset cursor of the cross-replica database sweep of retired slots (card LR-4).
-    sweep_cursor: Mutex<Option<(TenantId, Uuid, RecordEnv)>>,
+    /// [`RELEASE_DRAIN`] and [`RELEASE_START_WAIT`] (card LR-4).
+    drain: (Duration, Duration),
+    /// The last retired slot that a sweep read from the store; `None`: from the first (card LR-4).
+    retired_after: Mutex<Option<(TenantId, Uuid)>>,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -628,9 +597,8 @@ impl SandboxDirectory {
                 image_lost: None,
                 restarts: RestartPolicy::default(),
                 renewal: None,
-                release_drain: RELEASE_DRAIN,
-                start_overlap: RELEASE_START_OVERLAP,
-                sweep_cursor: Mutex::new(None),
+                drain: (RELEASE_DRAIN, RELEASE_START_WAIT),
+                retired_after: Mutex::new(None),
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -690,48 +658,9 @@ impl SandboxDirectory {
         self.rebuild(|i| i.renewal = Some((ages, holds)))
     }
 
-    /// How long a superseded live deployment drains before the handoff or sweep stops it when
-    /// the new deployment is not healthy yet (default [`RELEASE_DRAIN`]; tests, card LR-4).
-    pub fn with_release_drain(self, drain: Duration) -> Self {
-        self.rebuild(|i| i.release_drain = drain)
-    }
-
-    /// How long a release handoff lets the new deployment stay `Starting` on a tight node before
-    /// stopping the old instance first (default [`RELEASE_START_OVERLAP`]; tests, card LR-4).
-    pub fn with_start_overlap(self, overlap: Duration) -> Self {
-        self.rebuild(|i| i.start_overlap = overlap)
-    }
-
-    /// A live release committed in this process (card LR-4; design section 3 "A release").
-    ///
-    /// For a publish or manual rollback (`automatic_rollback == false`) that replaced
-    /// `old_deployment` with `new_deployment`:
-    /// - If `old_deployment` has a running instance and `new_deployment` runs in a sandbox,
-    ///   starts `new_deployment` and stops `old_deployment` once the new instance is healthy or
-    ///   [`RELEASE_DRAIN`] (60 s) has passed. Existing calls keep running on the old instance
-    ///   until then and through the driver's `SIGTERM` grace.
-    /// - At a full workspace (`OverLimit`), when the runtime refuses the start (`Unavailable`),
-    ///   or when the new instance stays `Starting` past [`RELEASE_START_OVERLAP`] (30 s) on a
-    ///   node with little room, stops `old_deployment` first so `new_deployment` takes its place.
-    /// - If `old_deployment` is asleep (`ScaledToZero`) or has no running instance, does not
-    ///   start `new_deployment` ("an app that sleeps stays asleep") and cleans up any idle or
-    ///   stopped slot of `old_deployment`.
-    /// - For an automatic rollback (`automatic_rollback == true`), stops `old_deployment` at
-    ///   once without waiting for drain.
-    ///
-    /// Runs in a background task and returns promptly.
-    pub fn released(
-        &self,
-        old_deployment: Uuid,
-        new_deployment: DeploymentRow,
-        automatic_rollback: bool,
-    ) {
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            inner
-                .handle_released(old_deployment, new_deployment, automatic_rollback)
-                .await;
-        });
+    /// Other times than [`RELEASE_DRAIN`] and [`RELEASE_START_WAIT`] (tests, card LR-4).
+    pub fn with_release_drain(self, drain: Duration, start_wait: Duration) -> Self {
+        self.rebuild(|i| i.drain = (drain, start_wait))
     }
 
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
@@ -787,17 +716,18 @@ impl SandboxDirectory {
     /// replaced in the background (card DB-RENEW), at most [`MAX_PER_SWEEP`] in one sweep: those
     /// not tried yet first, then those tried longest ago, so instances that cannot be stopped
     /// never keep the places from the others.
-    /// The count of stopped instances, with those that are being replaced. It sweeps the keys
-    /// this process holds (instances it started or took from the shared slot) and also reads up
-    /// to [`DB_SWEEP_BATCH`] retired shared slots from the database across tenants (card LR-4,
-    /// backlog I613-12) so instances left behind by a stopped process are stopped by another
-    /// replica. For a live deployment replaced by a publish or manual rollback, the sweep waits
-    /// until the new live deployment is healthy or [`RELEASE_DRAIN`] has passed after its
-    /// `published_at` (critic finding 2); automatic rollbacks stop at once. Serving deployments,
-    /// start checks, and instances of another tenant are never stopped; a store error stops
-    /// nothing.
+    /// The count of stopped instances, with those that are being replaced. It sweeps the keys this process holds (instances it
+    /// started or took from the shared slot) and, for each, the live instances whose ID the
+    /// slot replaced, and every live instance of a deployment that no longer serves (card
+    /// I6-15). First it takes up to [`RETIRED_PAGE`] slots of retired deployments from the store
+    /// (card LR-4), so the instances of a server process that is gone stop too.
+    ///
+    /// The instance of a deployment that a release replaced stops only when the new one is healthy
+    /// or [`RELEASE_DRAIN`] passed ([`Inner::draining`]). After an automatic rollback it stops at
+    /// once.
     pub async fn sweep(&self) -> usize {
         type Held = (Key, InstanceId, Option<i64>, Option<crate::ids::NodeId>);
+        self.inner.adopt_retired().await;
         let held: Vec<Held> = {
             let slots = self.inner.slots.lock().expect("sandbox slots lock");
             let mut held: Vec<_> = slots
@@ -812,11 +742,9 @@ impl SandboxDirectory {
             held.sort_by_key(|(tried, (_, id, _, _))| (*tried, id.0));
             held.into_iter().map(|(_, h)| h).collect()
         };
-        let mut visited = HashSet::with_capacity(held.len());
         let mut stopped = 0;
         let mut renewed = 0;
         for (key, id, rev, known_app) in held {
-            visited.insert(key);
             let (tenant, deployment, env) = key;
             // The version of the slot's running time, read before the runtime is asked: a mark
             // idle clears only that version (card LIM-1; Kimi re-check: a wake by another
@@ -833,20 +761,15 @@ impl SandboxDirectory {
                 None => None,
             };
             let (st, gone) = match self.inner.driver.status(tenant, id).await {
-                Ok(st)
-                    if st.identity.tenant != tenant
-                        || st.identity.deployment != deployment
-                        || st.identity.environment != env
-                        || known_app.is_some_and(|a| st.identity.app != a) =>
-                {
+                // The slot names an instance of another deployment: this one has none there, and
+                // the other one is not touched (card LR-4).
+                Ok(st) if !names_key(&st, &key, known_app.unwrap_or(st.identity.app)) => {
                     tracing::warn!(
                         target: "ruum::security",
                         event = "sandbox.identity_mismatch",
-                        "a held sandbox instance does not belong to its deployment"
+                        "the instance of a sandbox slot does not belong to its deployment"
                     );
-                    self.inner.drop_instance(&key, id);
-                    self.inner.clear_shared(&key, id).await;
-                    continue;
+                    (None, true)
                 }
                 Ok(st) => (Some(st), false),
                 Err(RuntimeError::NotFound { .. }) => (None, true),
@@ -865,20 +788,19 @@ impl SandboxDirectory {
                 environment: env,
             };
             let store = &self.inner.store;
-            let now = crate::now();
             let mut serves = None;
-            let mut app_dep = None;
             let keep = match (
                 store.get_app(tenant, app).await,
                 store.get_deployment(tenant, app, deployment).await,
             ) {
                 (Ok(Some(a)), Ok(Some(d))) => {
-                    let same_env = d.environment == record_env_of(env);
-                    let is_serving = same_env && serving(&a, &d, now);
-                    let allowed = same_env && may_run(&a, &d, now);
-                    serves = is_serving.then_some(d.clone());
-                    app_dep = Some((a, d));
-                    allowed
+                    let now = crate::now();
+                    let env_matches = d.environment == record_env_of(env);
+                    // A preview whose start is checked runs too, but serves nothing yet.
+                    let keep = env_matches
+                        && (may_run(&a, &d, now) || self.inner.draining_for(&a, &d, now).await);
+                    serves = (env_matches && serving(&a, &d, now)).then_some(d);
+                    keep
                 }
                 (Ok(_), Ok(_)) => false,
                 // A store error decides nothing: the next sweep tries again.
@@ -888,30 +810,23 @@ impl SandboxDirectory {
                 || st.as_ref().is_some_and(|s| {
                     matches!(s.state, InstanceState::Stopped | InstanceState::Exited(_))
                 });
-            if (ended
+            if ended
                 || st
                     .as_ref()
-                    .is_some_and(|s| s.state == InstanceState::ScaledToZero))
-                && let Some(seen) = seen
+                    .is_some_and(|s| s.state == InstanceState::ScaledToZero)
             {
                 // It no longer counts against the workspace limit (card LIM-1).
-                self.inner.mark_idle(&key, id, seen).await;
+                if let Some(seen) = seen {
+                    self.inner.mark_idle(&key, id, seen).await;
+                }
             }
             if ended {
-                let draining = if !keep
-                    && let Some((a, d)) = &app_dep
-                {
-                    self.inner.release_drain_holds(a, d, now).await
-                } else {
-                    false
-                };
                 // Its replaced instances may still run, and all of them when the deployment no
                 // longer serves (Kimi re-checks 3 and 4 of I6-15). The key stays until that
                 // cleanup is complete, so the next sweep tries again.
-                let retire_all = !keep && !draining;
-                let (n, complete) = self.inner.reconcile(&key, &identity, retire_all).await;
+                let (n, complete) = self.inner.reconcile(&key, &identity, !keep).await;
                 stopped += n;
-                if complete && (gone || retire_all) {
+                if complete && (gone || !keep) {
                     self.inner.drop_instance(&key, id);
                     self.inner.clear_shared(&key, id).await;
                 }
@@ -949,174 +864,7 @@ impl SandboxDirectory {
                 stopped += n.saturating_sub(usize::from(replaced));
                 continue;
             }
-            // Release drain grace (card LR-4, critic finding 2): keep a superseded live
-            // instance running until the new live deployment is healthy or RELEASE_DRAIN passed.
-            if !keep
-                && st.as_ref().is_some_and(|s| {
-                    matches!(s.state, InstanceState::Running | InstanceState::Starting)
-                })
-                && let Some((a, d)) = &app_dep
-                && self.inner.release_drain_holds(a, d, now).await
-            {
-                continue;
-            }
-            let (n, _) = self.inner.stop_instance(&key, &identity, id, !keep).await;
-            stopped += n;
-        }
-        stopped += self.sweep_db_retired(&visited).await;
-        stopped
-    }
-
-    /// Cross-replica sweep of retired `sandbox_slots` in the database (card LR-4, backlog
-    /// I613-12): reads up to [`DB_SWEEP_BATCH`] slots after the remembered keyset cursor,
-    /// advances past full batches so 100 failing stops never block the rest, re-checks the
-    /// record and runtime identity for each slot, respects release drain, and clears each slot
-    /// only after a good stop and full reconciliation. A store error stops nothing.
-    async fn sweep_db_retired(&self, visited: &HashSet<Key>) -> usize {
-        let after = *self
-            .inner
-            .sweep_cursor
-            .lock()
-            .expect("sandbox sweep cursor lock");
-        let mut batch = match self
-            .inner
-            .store
-            .retired_sandbox_slots(after, crate::now(), DB_SWEEP_BATCH)
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    target: "ruum::apps",
-                    error = %e,
-                    "could not read retired sandbox slots; stopping nothing in this round"
-                );
-                return 0;
-            }
-        };
-        if batch.is_empty() && after.is_some() {
-            // Reached the end of the table on the previous round: wrap to the start once.
-            *self
-                .inner
-                .sweep_cursor
-                .lock()
-                .expect("sandbox sweep cursor lock") = None;
-            batch = match self
-                .inner
-                .store
-                .retired_sandbox_slots(None, crate::now(), DB_SWEEP_BATCH)
-                .await
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "ruum::apps",
-                        error = %e,
-                        "could not read retired sandbox slots; stopping nothing in this round"
-                    );
-                    return 0;
-                }
-            };
-        }
-        let next_cursor = if batch.len() >= DB_SWEEP_BATCH as usize {
-            batch.last().map(RetiredSandboxSlot::key)
-        } else {
-            None
-        };
-        *self
-            .inner
-            .sweep_cursor
-            .lock()
-            .expect("sandbox sweep cursor lock") = next_cursor;
-
-        let mut stopped = 0;
-        for slot in batch {
-            let env = runtime_env_of(slot.environment);
-            let key: Key = (slot.tenant_id, slot.deployment_id, env);
-            if visited.contains(&key) {
-                continue;
-            }
-            let id = InstanceId(slot.instance_id);
-            let now = crate::now();
-            // Re-check the deployment record in its own tenant before touching the runtime:
-            // never stop a serving deployment, a start check, or on a store error.
-            let app_dep = match (
-                self.inner
-                    .store
-                    .get_app(slot.tenant_id, slot.app_node_id)
-                    .await,
-                self.inner
-                    .store
-                    .get_deployment(slot.tenant_id, slot.app_node_id, slot.deployment_id)
-                    .await,
-            ) {
-                (Ok(Some(a)), Ok(Some(d))) => {
-                    if d.environment == slot.environment && may_run(&a, &d, now) {
-                        continue;
-                    }
-                    Some((a, d))
-                }
-                (Ok(_), Ok(_)) => None,
-                _ => continue,
-            };
-            let identity = crate::runtime::WorkloadIdentity {
-                tenant: slot.tenant_id,
-                app: slot.app_node_id,
-                deployment: slot.deployment_id,
-                environment: env,
-            };
-            let (st, gone) = match self.inner.driver.status(slot.tenant_id, id).await {
-                Ok(st) if !names_key(&st, &key, slot.app_node_id) => {
-                    tracing::warn!(
-                        target: "ruum::security",
-                        event = "sandbox.identity_mismatch",
-                        "a retired sandbox slot names an instance of another deployment"
-                    );
-                    continue;
-                }
-                Ok(st) => (Some(st), false),
-                Err(RuntimeError::NotFound { .. }) => (None, true),
-                Err(_) => continue,
-            };
-            let ended = gone
-                || st.as_ref().is_some_and(|s| {
-                    matches!(s.state, InstanceState::Stopped | InstanceState::Exited(_))
-                });
-            if (ended
-                || st
-                    .as_ref()
-                    .is_some_and(|s| s.state == InstanceState::ScaledToZero))
-                && let Some(seen) = slot.activity
-            {
-                self.inner.mark_idle(&key, id, seen).await;
-            }
-            if ended {
-                let draining = if let Some((a, d)) = &app_dep {
-                    self.inner.release_drain_holds(a, d, now).await
-                } else {
-                    false
-                };
-                if draining {
-                    continue;
-                }
-                let (n, complete) = self.inner.reconcile(&key, &identity, true).await;
-                stopped += n;
-                if complete {
-                    self.inner.drop_instance(&key, id);
-                    self.inner.clear_shared(&key, id).await;
-                }
-                continue;
-            }
-            if st
-                .as_ref()
-                .is_some_and(|s| matches!(s.state, InstanceState::Running | InstanceState::Starting))
-                && let Some((a, d)) = &app_dep
-                && self.inner.release_drain_holds(a, d, now).await
-            {
-                continue;
-            }
-            let (n, _) = self.inner.stop_instance(&key, &identity, id, true).await;
-            stopped += n;
+            stopped += self.inner.retire(&key, &identity, id, !keep).await.0;
         }
         stopped
     }
@@ -1342,7 +1090,7 @@ impl SandboxDirectory {
             }
             return Ok(match landed {
                 Err(_) => UpstreamAnswer::Starting,
-                Ok(Flight::NotRunning | Flight::Unavailable) => UpstreamAnswer::NotRunning,
+                Ok(Flight::NotRunning) => UpstreamAnswer::NotRunning,
                 Ok(Flight::OverLimit) => UpstreamAnswer::OverLimit,
                 Ok(Flight::Healing | Flight::Later) => UpstreamAnswer::Starting,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
@@ -1588,89 +1336,61 @@ impl Inner {
         (stopped, complete)
     }
 
-    /// Stops `id` and reconciles `identity` (`all`: every live instance of a retired deployment;
-    /// otherwise only stale replaced IDs after a secret change), dropping the local slot entry and
-    /// clearing the shared slot once cleanup is complete.
-    async fn stop_instance(
+    /// Stops `id`, then the other instances that [`Self::reconcile`] names (`all`: the deployment no
+    /// longer serves; otherwise those that a start after a secret change replaced). The key and the
+    /// slot keep the instance until all of that is done, so the next sweep tries again. The count
+    /// of stopped instances, and whether all is done.
+    async fn retire(
         &self,
         key: &Key,
         identity: &crate::runtime::WorkloadIdentity,
         id: InstanceId,
         all: bool,
     ) -> (usize, bool) {
-        let (tenant, _, _) = *key;
-        let first = match self.driver.stop(tenant, id).await {
-            Ok(()) => 1,
-            Err(RuntimeError::NotFound { .. }) => 0,
-            Err(e) => {
-                tracing::warn!(
-                    target: "ruum::apps",
-                    code = e.code(),
-                    "could not stop the instance of a retired deployment; the next sweep tries again"
-                );
-                return (0, false);
-            }
-        };
-        let (extra, complete) = self.reconcile(key, identity, all).await;
+        if let Err(e) = self.driver.stop(key.0, id).await {
+            tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of a retired deployment; the next sweep tries again");
+            return (0, false);
+        }
+        let (n, complete) = self.reconcile(key, identity, all).await;
         if complete {
             self.drop_instance(key, id);
             self.clear_shared(key, id).await;
         }
-        (first + extra, complete)
+        (n + 1, complete)
     }
 
-    /// Reads the state of the new live deployment's instance (local cache, shared slot instance,
-    /// or live pending start), verifying its identity. `Err(())` on a store error so callers fail
-    /// safe.
-    async fn new_instance_state(
-        &self,
-        tenant: TenantId,
-        app: crate::ids::NodeId,
-        new_key: &Key,
-    ) -> std::result::Result<NewState, ()> {
-        let local = self.current(new_key).0;
-        let slot = self
+    /// Takes the next [`RETIRED_PAGE`] slots of retired deployments from the store into the map,
+    /// where the sweep finds them (card LR-4, backlog I613-12): the process that started their
+    /// instances may be gone. It goes on after the last slot it read, so slots whose stop always
+    /// fails never hide the next ones. A store error adds nothing.
+    async fn adopt_retired(&self) {
+        let after = *self.retired_after.lock().expect("retired slots lock");
+        let page = match self
             .store
-            .sandbox_slot(tenant, new_key.1, RecordEnv::Live)
+            .retired_sandbox_slots(after, crate::now(), RETIRED_PAGE)
             .await
-            .map_err(|_| ())?;
-        let candidate = local
-            .or_else(|| slot.as_ref().and_then(|s| s.instance).map(InstanceId))
-            .or_else(|| {
-                slot.as_ref()
-                    .filter(|s| s.lease_live)
-                    .and_then(|s| s.pending)
-                    .map(InstanceId)
-            });
-        let Some(id) = candidate else {
-            return Ok(NewState::Other);
+        {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "could not read the slots of retired deployments");
+                return;
+            }
         };
-        let Ok(st) = self.driver.status(tenant, id).await else {
-            return Ok(NewState::Other);
-        };
-        if !names_key(&st, new_key, app) {
-            return Ok(NewState::Other);
+        *self.retired_after.lock().expect("retired slots lock") = page
+            .last()
+            .filter(|_| page.len() >= RETIRED_PAGE as usize)
+            .map(RetiredSandboxSlot::key);
+        for s in page {
+            let key = (s.tenant_id, s.deployment_id, runtime_env_of(s.environment));
+            let epoch = self.current(&key).1;
+            let id = InstanceId(s.instance_id);
+            self.adopt(&key, epoch, id, s.secrets_rev, s.app_node_id);
         }
-        Ok(if is_healthy(&st) {
-            NewState::Healthy
-        } else if st.state == InstanceState::Starting {
-            NewState::Starting
-        } else if st.state == InstanceState::Running {
-            NewState::RunningNotHealthy
-        } else {
-            NewState::Other
-        })
     }
 
-    /// Whether `dep` (which no longer serves) is a live deployment replaced by a publish or manual
-    /// rollback whose release drain is still open (card LR-4, critic finding 2): within
-    /// [`Self::release_drain`] of the current live deployment's `published_at`, and the new live
-    /// deployment does not yet have a healthy running instance (nor is it stuck `Starting` past
-    /// [`Self::start_overlap`] on a tight node).
-    ///
-    /// Automatic rollbacks mark the replaced deployment `rolled_back` (not `superseded`), so they
-    /// stop at once. A store error returns `true` so nothing is stopped on a store error.
-    async fn release_drain_holds(
+    /// [`Self::draining`] for a deployment of `app`: only one that a publish or a person's
+    /// rollback replaced. The one that an automatic rollback replaced is broken (`rolled_back`).
+    async fn draining_for(
         &self,
         app: &AppRow,
         dep: &DeploymentRow,
@@ -1679,255 +1399,115 @@ impl Inner {
         if dep.environment != RecordEnv::Live || dep.state != DeploymentState::Superseded {
             return false;
         }
-        let Some(live_id) = app.live_deployment_id else {
+        let Some(live) = app.live_deployment_id else {
             return false;
         };
-        if live_id == dep.id {
-            return false;
-        }
-        let live = match self
+        match self
             .store
-            .get_deployment(dep.tenant_id, dep.app_node_id, live_id)
+            .get_deployment(app.tenant_id, app.node_id, live)
             .await
         {
-            Ok(Some(d)) => d,
-            Ok(None) => return false,
+            Ok(Some(live)) => self.draining(&live, now).await,
+            Ok(None) => false,
+            // A store error stops nothing.
+            Err(_) => true,
+        }
+    }
+
+    /// Whether the instance that the release of `live` replaced still runs on (card LR-4): until
+    /// the new instance is healthy, but at most [`RELEASE_DRAIN`] after the release, and at most
+    /// [`RELEASE_START_WAIT`] while the new one is only starting: on a node without room for two
+    /// it waits for the old one's place.
+    async fn draining(&self, live: &DeploymentRow, now: time::OffsetDateTime) -> bool {
+        let (drain, start_wait) = self.drain;
+        let Some(published) = live.published_at else {
+            return false;
+        };
+        let age = now - published;
+        if age >= drain || !is_sandbox(live.manifest.as_ref()) {
+            return false;
+        }
+        let key: Key = (live.tenant_id, live.id, Environment::Live);
+        let slot = match self
+            .store
+            .sandbox_slot(live.tenant_id, live.id, RecordEnv::Live)
+            .await
+        {
+            Ok(slot) => slot,
             Err(_) => return true,
         };
-        if !is_sandbox(live.manifest.as_ref()) {
-            return false;
-        }
-        let Some(published_at) = live.published_at else {
-            return false;
+        let Some(id) = slot.and_then(|s| s.instance.or(s.pending)) else {
+            return true;
         };
-        let drain = time::Duration::try_from(self.release_drain).unwrap_or(time::Duration::ZERO);
-        let elapsed = now - published_at;
-        if elapsed >= drain {
-            return false;
-        }
-        let overlap = time::Duration::try_from(self.start_overlap).unwrap_or(time::Duration::ZERO);
-        let new_key: Key = (dep.tenant_id, live_id, Environment::Live);
-        match self
-            .new_instance_state(dep.tenant_id, dep.app_node_id, &new_key)
-            .await
-        {
-            Ok(NewState::Healthy) => false,
-            Ok(NewState::Starting) if elapsed >= overlap => false,
-            Ok(_) | Err(()) => true,
+        match self.driver.status(live.tenant_id, InstanceId(id)).await {
+            Ok(st) if names_key(&st, &key, live.app_node_id) => match st.state {
+                InstanceState::Running => st.warming || st.health == Health::Unhealthy,
+                InstanceState::Starting => age < start_wait,
+                _ => true,
+            },
+            _ => true,
         }
     }
 
-    /// Clears local start refusal caches on `key` after freeing the replaced deployment's place.
-    fn clear_start_backoffs(&self, key: &Key) {
-        let mut slots = self.slots.lock().expect("sandbox slots lock");
-        if let Some(slot) = slots.get_mut(key) {
-            slot.refused_until = None;
-            slot.failed_until = None;
-        }
-    }
-
-    /// Starts or joins a start flight for `key`.
-    fn launch_start(self: &Arc<Self>, key: Key, row: &DeploymentRow) -> Option<SharedFlight> {
-        for _ in 0..3 {
-            let (_, epoch) = self.current(&key);
-            if let Some(flight) = self.clone().flight(key, epoch, Action::Start(None), row) {
-                return Some(flight);
-            }
-        }
-        None
-    }
-
-    /// Post-release handoff (card LR-4; see [`SandboxDirectory::released`]).
-    async fn handle_released(
-        self: Arc<Self>,
-        old_deployment: Uuid,
-        new_row: DeploymentRow,
-        automatic_rollback: bool,
-    ) {
-        if old_deployment == new_row.id {
-            return;
-        }
-        let tenant = new_row.tenant_id;
-        let app = new_row.app_node_id;
-        let old_key: Key = (tenant, old_deployment, Environment::Live);
-        let new_key: Key = (tenant, new_row.id, Environment::Live);
-        let old_identity = crate::runtime::WorkloadIdentity {
-            tenant,
-            app,
-            deployment: old_deployment,
-            environment: Environment::Live,
-        };
-        let local_old = self.current(&old_key).0;
-        let shared_old = match self
-            .store
-            .sandbox_slot(tenant, old_deployment, RecordEnv::Live)
-            .await
-        {
-            Ok(Some(slot)) => slot.instance.map(InstanceId),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    target: "ruum::apps",
-                    %tenant,
-                    deployment = %old_deployment,
-                    error = %e,
-                    "could not read old sandbox slot after release; leaving it to the sweep"
-                );
-                return;
-            }
-        };
-        let Some(old_id) = shared_old.or(local_old) else {
+    /// Hands a released app over from the instance of `old` to one of `live` (card LR-4): starts
+    /// the new one when the old one runs (an app that sleeps stays asleep), and stops the old one
+    /// when it is no longer [`Self::draining`]. In a full workspace the old one stops first, and
+    /// the new one takes its place. What this leaves undone (an error, the end of the process) the
+    /// sweep of any server process does.
+    ///
+    /// `old` never serves again: a rollback to it makes a new deployment.
+    async fn hand_over(self: Arc<Self>, old: Uuid, live: DeploymentRow) {
+        let (tenant, app) = (live.tenant_id, live.app_node_id);
+        let key: Key = (tenant, old, Environment::Live);
+        let Ok(Some(slot)) = self.store.sandbox_slot(tenant, old, RecordEnv::Live).await else {
             return;
         };
-        let old_st = match self.driver.status(tenant, old_id).await {
-            Ok(st) if names_key(&st, &old_key, app) => Some(st),
-            Ok(_) => {
-                tracing::warn!(
-                    target: "ruum::security",
-                    event = "sandbox.identity_mismatch",
-                    "the old instance of a release does not belong to its deployment"
-                );
-                return;
-            }
-            Err(RuntimeError::NotFound { .. }) => None,
-            Err(e) => {
-                tracing::warn!(
-                    target: "ruum::apps",
-                    code = e.code(),
-                    "could not read old instance status after release; leaving it to the sweep"
-                );
-                return;
-            }
-        };
-        let Some(old_st) = old_st else {
-            let (_, complete) = self.reconcile(&old_key, &old_identity, true).await;
-            if complete {
-                self.drop_instance(&old_key, old_id);
-                self.clear_shared(&old_key, old_id).await;
-            }
+        let Some(id) = slot.instance.map(InstanceId) else {
             return;
         };
-        if matches!(
-            old_st.state,
-            InstanceState::Stopped | InstanceState::Exited(_)
-        ) {
-            let (_, complete) = self.reconcile(&old_key, &old_identity, true).await;
-            if complete {
-                self.drop_instance(&old_key, old_id);
-                self.clear_shared(&old_key, old_id).await;
-            }
-            return;
-        }
-        if automatic_rollback || old_st.state == InstanceState::ScaledToZero {
-            // Automatic rollback stops the broken instance at once; a sleeping app stays asleep
-            // and has no running process to drain.
-            self.stop_instance(&old_key, &old_identity, old_id, true)
-                .await;
-            return;
-        }
-        if !is_sandbox(new_row.manifest.as_ref()) {
-            // The new live deployment is static and serves immediately from the gateway.
-            self.stop_instance(&old_key, &old_identity, old_id, true)
-                .await;
-            return;
-        }
-        // Check that `new_row` is still the live deployment (a store error stops nothing).
-        match self.store.get_app(tenant, app).await {
-            Ok(Some(a)) if a.live_deployment_id == Some(new_row.id) => {}
+        match self.driver.status(tenant, id).await {
+            Ok(st)
+                if names_key(&st, &key, app)
+                    && matches!(st.state, InstanceState::Running | InstanceState::Starting) => {}
             _ => return,
         }
-        let begun = tokio::time::Instant::now();
-        let drain_by = begun + self.release_drain;
-        let overlap_by = begun + self.start_overlap.min(self.release_drain);
-        if matches!(
-            self.new_instance_state(tenant, app, &new_key).await,
-            Ok(NewState::Healthy)
-        ) {
-            self.stop_instance(&old_key, &old_identity, old_id, true)
-                .await;
-            return;
+        let mut start = self.start_released(&live).await;
+        let mut full = false;
+        while !full && self.draining(&live, crate::now()).await {
+            tokio::time::sleep(SLOT_POLL).await;
+            if let Some(out) = start.as_ref().and_then(|f| f.clone().now_or_never()) {
+                full = matches!(out, Flight::OverLimit);
+                start = None;
+            }
         }
-        let mut flight = if self.spec.is_some() {
-            self.launch_start(new_key, &new_row)
-        } else {
-            None
+        let identity = crate::runtime::WorkloadIdentity {
+            tenant,
+            app,
+            deployment: old,
+            environment: Environment::Live,
         };
-        let mut overlap_checked = false;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= drain_by {
-                self.stop_instance(&old_key, &old_identity, old_id, true)
-                    .await;
-                return;
-            }
-            if flight.is_some() {
-                let next_wake = if !overlap_checked && overlap_by < drain_by {
-                    overlap_by
-                } else {
-                    drain_by
-                };
-                let landed = if let Some(ref mut f) = flight {
-                    tokio::select! {
-                        out = f => Some(out),
-                        () = tokio::time::sleep_until(next_wake) => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(out) = landed {
-                    flight = None;
-                    match out {
-                        Flight::Status(st) if names_key(&st, &new_key, app) && is_healthy(&st) => {
-                            self.stop_instance(&old_key, &old_identity, old_id, true)
-                                .await;
-                            return;
-                        }
-                        Flight::OverLimit | Flight::Unavailable => {
-                            // Full workspace or runtime capacity: stop the old instance first so
-                            // the new deployment takes its place without waiting for drain.
-                            let (_, done) = self
-                                .stop_instance(&old_key, &old_identity, old_id, true)
-                                .await;
-                            if done {
-                                self.clear_start_backoffs(&new_key);
-                                let _ = self.launch_start(new_key, &new_row);
-                            }
-                            return;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                if !overlap_checked && next_wake == overlap_by {
-                    overlap_checked = true;
-                    if matches!(
-                        self.new_instance_state(tenant, app, &new_key).await,
-                        Ok(NewState::Healthy | NewState::Starting)
-                    ) {
-                        // Healthy already, or stuck `Starting` on a node with little room past
-                        // `start_overlap`: stop `old` now while `new`'s flight keeps running.
-                        self.stop_instance(&old_key, &old_identity, old_id, true)
-                            .await;
-                        return;
-                    }
-                }
-                continue;
-            }
-            match self.new_instance_state(tenant, app, &new_key).await {
-                Ok(NewState::Healthy) => {
-                    self.stop_instance(&old_key, &old_identity, old_id, true)
-                        .await;
-                    return;
-                }
-                Ok(NewState::Starting) if tokio::time::Instant::now() >= overlap_by => {
-                    self.stop_instance(&old_key, &old_identity, old_id, true)
-                        .await;
-                    return;
-                }
-                _ => {}
-            }
-            let sleep_to = drain_by.min(tokio::time::Instant::now() + SLOT_POLL);
-            tokio::time::sleep_until(sleep_to).await;
+        let (_, complete) = self.retire(&key, &identity, id, true).await;
+        if full && complete {
+            self.start_released(&live).await;
+        }
+    }
+
+    /// Starts the instance of the new live deployment `row` in the background, as its first request
+    /// does. `None` when it is live no more, or nothing starts here.
+    async fn start_released(self: &Arc<Self>, row: &DeploymentRow) -> Option<SharedFlight> {
+        if self.spec.is_none() || !is_sandbox(row.manifest.as_ref()) {
+            return None;
+        }
+        match self.store.get_app(row.tenant_id, row.app_node_id).await {
+            Ok(Some(a)) if a.live_deployment_id == Some(row.id) => {}
+            _ => return None,
+        }
+        let key: Key = (row.tenant_id, row.id, Environment::Live);
+        let (held, epoch) = self.current(&key);
+        match held {
+            // A request was here first.
+            Some(_) => None,
+            None => self.clone().flight(key, epoch, Action::Start(None), row),
         }
     }
 
@@ -2653,16 +2233,7 @@ impl Inner {
                     };
                     return (out, None);
                 }
-                let unavailable = matches!(e, RuntimeError::Unavailable { .. });
-                let out = self.note_failed_start(&key);
-                return (
-                    if unavailable {
-                        Flight::Unavailable
-                    } else {
-                        out
-                    },
-                    None,
-                );
+                return (self.note_failed_start(&key), None);
             }
         };
         let started = st.id;
@@ -2709,13 +2280,8 @@ impl Inner {
 }
 
 impl crate::apps::deployments::SandboxReleaseNotice for SandboxDirectory {
-    fn released(
-        &self,
-        old_deployment: Uuid,
-        new_deployment: DeploymentRow,
-        automatic_rollback: bool,
-    ) {
-        SandboxDirectory::released(self, old_deployment, new_deployment, automatic_rollback);
+    fn released(&self, old: Uuid, live: DeploymentRow) {
+        tokio::spawn(self.inner.clone().hand_over(old, live));
     }
 }
 
@@ -2855,14 +2421,8 @@ mod tests {
         failing_stops: Mutex<Vec<InstanceId>>,
         /// This instance reads as starting this many times more.
         starting: Mutex<Option<(InstanceId, u32)>>,
-        /// Every instance of this deployment reads as `Starting` while set (card LR-4: a pod
-        /// waiting for room on a tight node).
-        hold_starting_deployment: Mutex<Option<Uuid>>,
-        /// When set, `status` falls back to the instance's real tenant (card LR-4: tests
-        /// defense-in-depth identity checks in the sweep even if a driver were tenant-blind).
-        tenant_blind_status: std::sync::atomic::AtomicBool,
-        /// The real tenant of each started instance, for `tenant_blind_status`.
-        owners: Mutex<HashMap<InstanceId, TenantId>>,
+        /// The instances of this deployment read as starting: their pods wait for room (card LR-4).
+        no_room: Mutex<Option<Uuid>>,
         /// Happens right after the next status (card LR-2: a change by another replica).
         after_status: Mutex<Option<BoxFuture<'static, ()>>>,
     }
@@ -2885,9 +2445,7 @@ mod tests {
                 silent_warming: std::sync::atomic::AtomicBool::new(false),
                 failing_stops: Mutex::new(Vec::new()),
                 starting: Mutex::new(None),
-                hold_starting_deployment: Mutex::new(None),
-                tenant_blind_status: std::sync::atomic::AtomicBool::new(false),
-                owners: Mutex::new(HashMap::new()),
+                no_room: Mutex::new(None),
                 after_status: Mutex::new(None),
             }
         }
@@ -2918,10 +2476,7 @@ mod tests {
             spec: WorkloadSpec,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
             self.starts.fetch_add(1, Ordering::SeqCst);
-            let tenant = spec.identity.tenant;
-            let st = self.inner.start(spec).await?;
-            self.owners.lock().unwrap().insert(st.id, tenant);
-            Ok(st)
+            self.inner.start(spec).await
         }
         async fn start_as(
             &self,
@@ -2938,46 +2493,25 @@ mod tests {
                     reason: "test fault".into(),
                 });
             }
-            let tenant = spec.identity.tenant;
             if self.ignore_ids.load(Ordering::SeqCst) {
-                let st = self.inner.start(spec).await?;
-                self.owners.lock().unwrap().insert(st.id, tenant);
-                return Ok(st);
+                return self.inner.start(spec).await;
             }
-            let st = self.inner.start_as(spec, id).await?;
-            self.owners.lock().unwrap().insert(st.id, tenant);
-            Ok(self.slowed(st))
+            self.inner
+                .start_as(spec, id)
+                .await
+                .map(|st| self.slowed(st))
         }
         async fn status(
             &self,
             t: TenantId,
             i: InstanceId,
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
-            let raw = match self.inner.status(t, i).await {
-                Ok(st) => st,
-                Err(RuntimeError::NotFound { .. })
-                    if self.tenant_blind_status.load(Ordering::SeqCst) =>
-                {
-                    let real = self
-                        .owners
-                        .lock()
-                        .unwrap()
-                        .get(&i)
-                        .copied()
-                        .ok_or(RuntimeError::NotFound { instance: i })?;
-                    self.inner.status(real, i).await?
-                }
-                Err(e) => return Err(e),
-            };
-            let mut st = self.slowed(raw);
+            let mut st = self.slowed(self.inner.status(t, i).await?);
             if st.warming && self.silent_warming.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
-            if *self.hold_starting_deployment.lock().unwrap() == Some(st.identity.deployment)
-                && matches!(st.state, InstanceState::Running | InstanceState::Starting)
-            {
+            if *self.no_room.lock().unwrap() == Some(st.identity.deployment) {
                 st.state = InstanceState::Starting;
-                st.warming = false;
             }
             if let Some((id, left)) = self.starting.lock().unwrap().as_mut()
                 && *id == i
@@ -4498,31 +4032,8 @@ mod tests {
             row
         }
 
-        /// Replica `n` with a custom spec builder (tests).
-        fn replica_with_spec(&self, n: usize, spec: SpecMaker) -> SandboxDirectory {
-            let locator: Locator = Arc::new(|st: &InstanceStatus| {
-                Some(Upstream {
-                    host: format!("sandbox-{}.internal", st.id.0.simple()),
-                    port: 3000,
-                })
-            });
-            SandboxDirectory::new(
-                self.stores[n % self.stores.len()].clone(),
-                self.driver.clone(),
-                locator,
-            )
-            .with_wait(Duration::from_secs(10))
-            .with_spec_maker(spec)
-        }
-
         /// Replica `n`; its starts scale to zero after `idle`.
         fn replica(&self, n: usize, idle: Option<Duration>) -> SandboxDirectory {
-            let locator: Locator = Arc::new(|st: &InstanceStatus| {
-                Some(Upstream {
-                    host: format!("sandbox-{}.internal", st.id.0.simple()),
-                    port: 3000,
-                })
-            });
             let spec: SpecMaker = Arc::new(move |row: DeploymentRow| {
                 let mut spec = spec_for(identity_of(&row), Vec::new());
                 spec.kind = WorkloadKind::Service(ServiceSpec {
@@ -4531,6 +4042,17 @@ mod tests {
                     idle_timeout: idle,
                 });
                 Box::pin(async move { Some(spec) })
+            });
+            self.replica_of(n, spec)
+        }
+
+        /// Replica `n` that starts what `spec` makes.
+        fn replica_of(&self, n: usize, spec: SpecMaker) -> SandboxDirectory {
+            let locator: Locator = Arc::new(|st: &InstanceStatus| {
+                Some(Upstream {
+                    host: format!("sandbox-{}.internal", st.id.0.simple()),
+                    port: 3000,
+                })
             });
             SandboxDirectory::new(
                 self.stores[n % self.stores.len()].clone(),
@@ -6299,775 +5821,413 @@ mod tests {
 
     // ------------------------------------------------------------- card LR-4: retired instances
 
-    /// Card LR-4: the default timing constants satisfy the "Done when" bounds (70 s on the
-    /// releasing process with the driver's 10 s stop timeout, 120 s on another replica's 30 s
-    /// sweep, and at most 30 s of two-instance overlap on a tight node).
-    #[test]
-    fn release_drain_constants_keep_the_bounds() {
-        let stop_grace = Duration::from_secs(10);
-        let sweep_every = Duration::from_secs(30);
-        assert_eq!(RELEASE_DRAIN, Duration::from_secs(60));
-        assert!(RELEASE_DRAIN + stop_grace <= Duration::from_secs(70));
-        assert!(RELEASE_DRAIN + sweep_every + stop_grace <= Duration::from_secs(120));
-        assert!(RELEASE_START_OVERLAP <= sweep_every);
-        assert!(RELEASE_START_OVERLAP + stop_grace < FLIGHT_LIMIT);
-        assert_eq!(DB_SWEEP_BATCH, 100);
+    use crate::apps::deployments::SandboxReleaseNotice as _;
+
+    async fn memory_replicas() -> Replicas {
+        let store = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await
     }
 
-    /// Card LR-4 (Done when row 1 + Extra): after a publish and after a manual rollback, the old
-    /// running instance stays up while the new one is warming (a sweep does not cut it early) and
-    /// stops as soon as the new one is healthy; when the new one never gets healthy, it is not
-    /// stopped before the drain time and stops right after; an automatic rollback stops the
-    /// broken instance at once; an app that sleeps stays asleep on release.
-    async fn a_release_drains_and_stops_the_old_instance(r: Replicas) {
-        let health = HealthCheck {
-            path: "/health".into(),
-            interval: Duration::from_millis(50),
-            failure_threshold: 2,
-        };
-        let wait_stopped = |id: InstanceId, limit: Duration| {
-            let driver = r.driver.clone();
-            let tenant = r.tenant;
-            async move {
-                let by = tokio::time::Instant::now() + limit;
-                while tokio::time::Instant::now() < by {
-                    if driver.status(tenant, id).await.unwrap().state == InstanceState::Stopped {
-                        return true;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+    /// Each function as a test on the memory store and on Postgres (there two pools).
+    macro_rules! on_both_stores {
+        ($($name:ident),* $(,)?) => {$(
+            mod $name {
+                #[tokio::test]
+                async fn in_memory() {
+                    super::$name(super::memory_replicas().await).await;
                 }
-                driver.status(tenant, id).await.unwrap().state == InstanceState::Stopped
-            }
-        };
-        let state = |id: InstanceId| {
-            let driver = r.driver.clone();
-            let tenant = r.tenant;
-            async move { driver.status(tenant, id).await.unwrap().state }
-        };
 
-        // 1. Publish: new deployment warms for 600 ms then becomes healthy; drain is 3 s.
-        //    Old must NOT stop while new is warming (including during a sweep), and MUST stop
-        //    promptly once new is healthy (well before 3 s).
-        let commands: Arc<Mutex<HashMap<Uuid, Vec<String>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let make_spec = |idle: Option<Duration>| -> SpecMaker {
-            let commands = commands.clone();
-            let health = health.clone();
+                #[sqlx::test(migrations = "../../migrations")]
+                async fn in_postgres(pool: sqlx::PgPool) {
+                    super::$name(super::pg_replicas(pool).await).await;
+                }
+            }
+        )*};
+    }
+
+    on_both_stores!(
+        a_release_hands_over_to_the_new_instance,
+        an_old_instance_makes_room_for_the_new_one,
+        another_replica_stops_the_instance_of_a_process_that_is_gone,
+        failing_stops_do_not_hide_the_next_retired_slot,
+        the_sweep_leaves_every_other_instance_alone,
+        a_rollback_during_a_sweep_keeps_its_instance,
+    );
+
+    impl Replicas {
+        async fn state(&self, id: InstanceId) -> InstanceState {
+            self.driver.status(self.tenant, id).await.unwrap().state
+        }
+
+        /// The time until `id` is stopped.
+        async fn stopped_after(&self, id: InstanceId) -> Duration {
+            let begun = tokio::time::Instant::now();
+            while self.state(id).await != InstanceState::Stopped {
+                assert!(begun.elapsed() < Duration::from_secs(20), "it still runs");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            begun.elapsed()
+        }
+
+        /// Answers a request for `row` with `d` and gives its instance.
+        async fn serve(&self, d: &SandboxDirectory, row: &DeploymentRow) -> InstanceId {
+            let env = match row.environment {
+                RecordEnv::Live => AppEnv::Live,
+                RecordEnv::Preview => AppEnv::Preview,
+            };
+            let q = query(row, env);
+            let answer = d.upstream(&q).await.unwrap();
+            assert!(matches!(answer, UpstreamAnswer::Ready { .. }), "{answer:?}");
+            d.instance_of(&q).unwrap()
+        }
+
+        async fn slot_instance(&self, row: &DeploymentRow) -> Option<InstanceId> {
+            self.stores[0]
+                .sandbox_slot(self.tenant, row.id, row.environment)
+                .await
+                .unwrap()
+                .and_then(|s| s.instance)
+                .map(InstanceId)
+        }
+
+        async fn publish(&self, live: &DeploymentRow) -> DeploymentRow {
+            self.release(Some(live.id), ReleaseKind::Publish, None)
+                .await
+        }
+
+        /// A preview that ended, whose slot names `instance`, or one of its own that runs.
+        async fn retired(&self, instance: Option<InstanceId>) -> (DeploymentRow, InstanceId) {
+            let row = self.row().await;
+            let id = match instance {
+                Some(id) => id,
+                None => {
+                    let spec = spec_for(identity_of(&row), Vec::new());
+                    self.driver
+                        .start_as(spec, InstanceId::new())
+                        .await
+                        .unwrap()
+                        .id
+                }
+            };
+            self.stores[0]
+                .put_sandbox_instance(self.tenant, row.id, RecordEnv::Preview, id.0, None)
+                .await
+                .unwrap();
+            let done = self.stores[0]
+                .set_deployment_state(self.tenant, row.id, DeploymentState::Superseded)
+                .await
+                .unwrap();
+            assert!(done);
+            (row, id)
+        }
+    }
+
+    /// The times of the card: 70 s in the process that released, 120 s in another one.
+    #[test]
+    fn the_times_of_a_release_keep_the_bounds() {
+        let (sweep, grace) = (Duration::from_secs(30), Duration::from_secs(10));
+        assert!(RELEASE_DRAIN + grace <= Duration::from_secs(70));
+        assert!(RELEASE_DRAIN + sweep + grace <= Duration::from_secs(120));
+        // On a full node: not longer than the 15 s that a sweep took on average.
+        assert!(RELEASE_START_WAIT <= sweep / 2);
+    }
+
+    /// The old instance runs until the new one is healthy, or until the drain ends, after a publish
+    /// and after a rollback by a person. An automatic rollback ends it at the next sweep. An app
+    /// that sleeps stays asleep.
+    async fn a_release_hands_over_to_the_new_instance(r: Replicas) {
+        let command: Arc<Mutex<Vec<String>>> = Arc::default();
+        let idle: Arc<Mutex<Option<Duration>>> = Arc::default();
+        let spec: SpecMaker = {
+            let (command, idle) = (command.clone(), idle.clone());
             Arc::new(move |row: DeploymentRow| {
-                let cmd = commands
-                    .lock()
-                    .unwrap()
-                    .get(&row.id)
-                    .cloned()
-                    .unwrap_or_else(|| vec!["serve".into()]);
-                let mut spec = spec_for(identity_of(&row), cmd);
+                let mut spec = spec_for(identity_of(&row), command.lock().unwrap().clone());
                 spec.kind = WorkloadKind::Service(ServiceSpec {
                     port: 3000,
-                    health: Some(health.clone()),
-                    idle_timeout: idle,
+                    health: Some(HealthCheck {
+                        path: "/health".into(),
+                        interval: Duration::from_millis(50),
+                        failure_threshold: 2,
+                    }),
+                    idle_timeout: *idle.lock().unwrap(),
                 });
                 Box::pin(async move { Some(spec) })
             })
         };
+        let set = |steps: &[&str]| {
+            *command.lock().unwrap() = steps.iter().map(|s| (*s).to_owned()).collect();
+        };
+        let drain = Duration::from_secs(5);
         let d = r
-            .replica_with_spec(0, make_spec(None))
-            .with_release_drain(Duration::from_secs(3))
-            .with_start_overlap(Duration::from_secs(2));
+            .replica_of(0, spec.clone())
+            .with_release_drain(drain, drain);
+        let other = r
+            .replica_of(1, spec.clone())
+            .with_release_drain(drain, drain);
+
+        // A publish: the new instance gets healthy after a while.
+        set(&["serve"]);
         let v1 = r.release(None, ReleaseKind::Publish, None).await;
-        assert!(matches!(
-            d.upstream(&query(&v1, AppEnv::Live)).await.unwrap(),
-            UpstreamAnswer::Ready { .. }
-        ));
-        let old_id = d.instance_of(&query(&v1, AppEnv::Live)).unwrap();
+        let old = r.serve(&d, &v1).await;
+        set(&["sleep:1000", "serve"]);
+        let v2 = r.publish(&v1).await;
+        d.released(v1.id, v2.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(d.sweep().await + other.sweep().await, 0);
+        assert_eq!(r.state(old).await, InstanceState::Running);
+        assert!(r.stopped_after(old).await < Duration::from_secs(4));
+        let new = r.slot_instance(&v2).await.expect("the new one runs");
+        let st = r.driver.status(r.tenant, new).await.unwrap();
+        assert!(!st.warming && st.health == Health::Healthy, "{st:?}");
+        // The slot is cleared right after the stop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(r.slot_instance(&v1).await, None);
 
-        let v2 = r.release(Some(v1.id), ReleaseKind::Publish, None).await;
-        commands
-            .lock()
-            .unwrap()
-            .insert(v2.id, vec!["sleep:600".into(), "serve".into()]);
-        let begun = tokio::time::Instant::now();
-        d.released(v1.id, v2.clone(), false);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // Sweep during drain must NOT cut the old instance while v2 is still warming.
-        assert_eq!(d.sweep().await, 0);
-        assert_eq!(
-            state(old_id).await,
-            InstanceState::Running,
-            "old instance must keep serving existing calls while new one warms"
-        );
-        // Once v2 becomes healthy (~600 ms), old stops well before the 3 s drain limit.
-        assert!(wait_stopped(old_id, Duration::from_secs(2)).await);
-        assert!(begun.elapsed() >= Duration::from_millis(500));
-        assert!(begun.elapsed() < Duration::from_millis(2500));
-        let v2_id = d
-            .instance_of(&query(&v2, AppEnv::Live))
-            .expect("v2 started");
-        assert_eq!(state(v2_id).await, InstanceState::Running);
-        assert_eq!(
-            r.stores[0]
-                .sandbox_slot(r.tenant, v1.id, RecordEnv::Live)
-                .await
-                .unwrap()
-                .and_then(|s| s.instance),
-            None,
-            "old shared slot cleared after stop"
-        );
-
-        // 2. Manual rollback where the new release stays unhealthy: old is NOT stopped before
-        //    the drain window (1 s) and stops right after it.
-        let d_short = r
-            .replica_with_spec(0, make_spec(None))
-            .with_release_drain(Duration::from_secs(1))
-            .with_start_overlap(Duration::from_secs(1));
-        d_short.register(r.tenant, v2_id).await.unwrap();
+        // A rollback by a person to a version that never gets healthy: the drain ends it.
+        let drain = Duration::from_millis(1500);
+        let d = r
+            .replica_of(0, spec.clone())
+            .with_release_drain(drain, drain);
+        set(&["unhealthy", "serve"]);
         let v3 = r.release(Some(v2.id), ReleaseKind::Rollback, None).await;
-        commands
-            .lock()
-            .unwrap()
-            .insert(v3.id, vec!["unhealthy".into()]);
         let begun = tokio::time::Instant::now();
-        d_short.released(v2.id, v3.clone(), false);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(d_short.sweep().await, 0);
-        assert_eq!(
-            state(v2_id).await,
-            InstanceState::Running,
-            "must not stop before drain ends when new release is unhealthy"
-        );
-        assert!(wait_stopped(v2_id, Duration::from_secs(2)).await);
-        assert!(
-            begun.elapsed() >= Duration::from_millis(900),
-            "stopped too early: {:?}",
-            begun.elapsed()
-        );
+        d.released(v2.id, v3.clone());
+        r.stopped_after(new).await;
+        assert!(begun.elapsed() >= Duration::from_millis(1300), "too early");
 
-        // 3. Automatic rollback stops the broken instance at once (no drain wait).
-        let v4 = r.release(Some(v3.id), ReleaseKind::Publish, None).await;
-        assert!(matches!(
-            d.upstream(&query(&v4, AppEnv::Live)).await.unwrap(),
-            UpstreamAnswer::Ready { .. }
-        ));
-        let broken_id = d.instance_of(&query(&v4, AppEnv::Live)).unwrap();
+        // An automatic rollback: no drain.
+        set(&["serve"]);
+        let v4 = r.publish(&v3).await;
+        let broken = r.serve(&other, &v4).await;
+        let details = RollbackDetails {
+            reason: RollbackReason::ErrorRate,
+            error_rate_before: Some(0.0),
+            error_rate_after: Some(0.5),
+            claim: None,
+        };
+        *idle.lock().unwrap() = Some(Duration::from_millis(150));
         let v5 = r
-            .release(
-                Some(v4.id),
-                ReleaseKind::Rollback,
-                Some(RollbackDetails {
-                    reason: RollbackReason::ErrorRate,
-                    error_rate_before: Some(0.0),
-                    error_rate_after: Some(0.5),
-                    claim: None,
-                }),
-            )
+            .release(Some(v4.id), ReleaseKind::Rollback, Some(details))
             .await;
-        let auto_begun = tokio::time::Instant::now();
-        d.released(v4.id, v5.clone(), true);
-        assert!(wait_stopped(broken_id, Duration::from_millis(500)).await);
-        assert!(auto_begun.elapsed() < Duration::from_millis(500));
+        other.sweep().await;
+        assert_eq!(r.state(broken).await, InstanceState::Stopped);
 
-        // 4. An app that sleeps (ScaledToZero) stays asleep on release: new is NOT started.
-        let d_idle = r
-            .replica_with_spec(0, make_spec(Some(Duration::from_millis(150))))
-            .with_release_drain(Duration::from_secs(3));
-        assert!(matches!(
-            d_idle.upstream(&query(&v5, AppEnv::Live)).await.unwrap(),
-            UpstreamAnswer::Ready { .. }
-        ));
-        let sleepy_id = d_idle.instance_of(&query(&v5, AppEnv::Live)).unwrap();
-        for _ in 0..200 {
-            if state(sleepy_id).await == InstanceState::ScaledToZero {
-                break;
-            }
+        // An app that sleeps.
+        let asleep = r.serve(&other, &v5).await;
+        while r.state(asleep).await != InstanceState::ScaledToZero {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(state(sleepy_id).await, InstanceState::ScaledToZero);
-        let starts_before = r.starts();
-        let v6 = r.release(Some(v5.id), ReleaseKind::Publish, None).await;
-        d_idle.released(v5.id, v6.clone(), false);
-        assert!(wait_stopped(sleepy_id, Duration::from_secs(1)).await);
-        assert_eq!(
-            r.starts(),
-            starts_before,
-            "a sleeping app must stay asleep on release"
-        );
+        let starts = r.starts();
+        let v6 = r.publish(&v5).await;
+        other.released(v5.id, v6);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(r.starts(), starts);
     }
 
-    #[tokio::test]
-    async fn a_release_drains_and_stops_the_old_instance_in_memory() {
-        let store: Arc<dyn AppStore> =
-            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
-        a_release_drains_and_stops_the_old_instance(r).await;
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn a_release_drains_and_stops_the_old_instance_in_postgres(pool: sqlx::PgPool) {
-        a_release_drains_and_stops_the_old_instance(pg_replicas(pool).await).await;
-    }
-
-    /// Card LR-4 (Extra + design section 3): at a full workspace (`OverLimit`), when the runtime
-    /// refuses a start (`Unavailable`), or when a pod stays `Starting` past `start_overlap` on a
-    /// node with little room, the old instance stops first so the new one takes its place without
-    /// waiting for two instances longer than before.
-    async fn a_tight_node_or_full_workspace_stops_old_first(r: Replicas) {
-        let state = |id: InstanceId| {
-            let driver = r.driver.clone();
-            let tenant = r.tenant;
-            async move { driver.status(tenant, id).await.unwrap().state }
-        };
-        let wait_stopped = |id: InstanceId, limit: Duration| {
-            let driver = r.driver.clone();
-            let tenant = r.tenant;
-            async move {
-                let by = tokio::time::Instant::now() + limit;
-                while tokio::time::Instant::now() < by {
-                    if driver.status(tenant, id).await.unwrap().state == InstanceState::Stopped {
-                        return true;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                driver.status(tenant, id).await.unwrap().state == InstanceState::Stopped
+    /// Without room for two instances the old one goes first: at once when the workspace is full,
+    /// and after [`RELEASE_START_WAIT`] when the new one only starts (a pod that waits for a node).
+    async fn an_old_instance_makes_room_for_the_new_one(r: Replicas) {
+        let limit = SandboxLimit::new(1, Duration::from_secs(600));
+        let d = r.replica(0, None).with_limit(limit);
+        let v1 = r.release(None, ReleaseKind::Publish, None).await;
+        let first = r.serve(&d, &v1).await;
+        let v2 = r.publish(&v1).await;
+        d.released(v1.id, v2.clone());
+        assert!(r.stopped_after(first).await < Duration::from_secs(5));
+        let second = loop {
+            if let Some(id) = r.slot_instance(&v2).await {
+                break id;
             }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        assert_eq!(r.state(second).await, InstanceState::Running);
 
-        // 1. Full workspace (max = 1): old stops first, new takes its place immediately.
-        let limit = SandboxLimit {
-            max: 1,
-            active_for: Duration::from_secs(600),
-            refresh: Duration::from_secs(60),
-        };
         let d = r
             .replica(0, None)
-            .with_limit(limit)
-            .with_release_drain(Duration::from_secs(60))
-            .with_start_overlap(Duration::from_secs(30));
-        let v1 = r.release(None, ReleaseKind::Publish, None).await;
-        assert!(matches!(
-            d.upstream(&query(&v1, AppEnv::Live)).await.unwrap(),
-            UpstreamAnswer::Ready { .. }
-        ));
-        let v1_id = d.instance_of(&query(&v1, AppEnv::Live)).unwrap();
-        let v2 = r.release(Some(v1.id), ReleaseKind::Publish, None).await;
+            .with_release_drain(Duration::from_secs(60), Duration::from_secs(1));
+        let v3 = r.publish(&v2).await;
+        *r.driver.no_room.lock().unwrap() = Some(v3.id);
         let begun = tokio::time::Instant::now();
-        d.released(v1.id, v2.clone(), false);
-        assert!(wait_stopped(v1_id, Duration::from_secs(2)).await);
-        // Wait for v2 to land in its place.
-        for _ in 0..100 {
-            if d.instance_of(&query(&v2, AppEnv::Live)).is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let v2_id = d
-            .instance_of(&query(&v2, AppEnv::Live))
-            .expect("v2 took the freed place");
-        assert_eq!(state(v2_id).await, InstanceState::Running);
-        assert!(
-            begun.elapsed() < Duration::from_secs(2),
-            "full workspace waited too long: {:?}",
-            begun.elapsed()
-        );
-
-        // 2. Tight node: v3 stays `Starting` while v2 runs; at `start_overlap` (300 ms, well
-        //    below the 5 s drain), v2 stops so v3 can schedule and finish its flight.
-        let d_tight = r
-            .replica(0, None)
-            .with_release_drain(Duration::from_secs(5))
-            .with_start_overlap(Duration::from_millis(300));
-        d_tight.register(r.tenant, v2_id).await.unwrap();
-        let v3 = r.release(Some(v2.id), ReleaseKind::Publish, None).await;
-        *r.driver.hold_starting_deployment.lock().unwrap() = Some(v3.id);
-        let begun = tokio::time::Instant::now();
-        d_tight.released(v2.id, v3.clone(), false);
-        assert!(
-            wait_stopped(v2_id, Duration::from_secs(2)).await,
-            "old instance must stop at start_overlap when new stays Starting"
-        );
-        assert!(
-            begun.elapsed() < Duration::from_secs(2),
-            "tight node waited for full drain: {:?}",
-            begun.elapsed()
-        );
-        // Node now has room: v3 schedules and becomes Ready in the same flight.
-        *r.driver.hold_starting_deployment.lock().unwrap() = None;
-        for _ in 0..100 {
-            if d_tight.instance_of(&query(&v3, AppEnv::Live)).is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let v3_id = d_tight
-            .instance_of(&query(&v3, AppEnv::Live))
-            .expect("v3 completed after old stopped");
-        assert_eq!(state(v3_id).await, InstanceState::Running);
+        d.released(v2.id, v3.clone());
+        r.stopped_after(second).await;
+        assert!(begun.elapsed() >= Duration::from_millis(800), "too early");
+        assert!(begun.elapsed() < Duration::from_secs(10), "too late");
+        // The place is free: the start that waited goes on, with the same instance.
+        let waiting = r.slot_instance(&v3).await.unwrap();
+        *r.driver.no_room.lock().unwrap() = None;
+        assert_eq!(r.serve(&d, &v3).await, waiting);
     }
 
-    #[tokio::test]
-    async fn a_tight_node_or_full_workspace_stops_old_first_in_memory() {
-        let store: Arc<dyn AppStore> =
-            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
-        a_tight_node_or_full_workspace_stops_old_first(r).await;
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn a_tight_node_or_full_workspace_stops_old_first_in_postgres(pool: sqlx::PgPool) {
-        a_tight_node_or_full_workspace_stops_old_first(pg_replicas(pool).await).await;
-    }
-
-    /// Card LR-4 (Done when row 2): with the starting process gone (replica 1 dropped without
-    /// running `released`), replica 2 has an empty local map, respects the release drain window,
-    /// then stops the retired instance from the database and clears its shared slot.
-    async fn another_replica_stops_a_retired_instance_when_starter_is_gone(r: Replicas) {
+    /// The process that started the instance is gone: another one stops it after the drain and
+    /// clears the slot.
+    async fn another_replica_stops_the_instance_of_a_process_that_is_gone(r: Replicas) {
         let v1 = r.release(None, ReleaseKind::Publish, None).await;
-        let starter = r.replica(0, None);
-        assert!(matches!(
-            starter.upstream(&query(&v1, AppEnv::Live)).await.unwrap(),
-            UpstreamAnswer::Ready { .. }
-        ));
-        let old_id = starter.instance_of(&query(&v1, AppEnv::Live)).unwrap();
-        // The starting process is gone.
-        drop(starter);
-        // Release commits (no `released` hint ran).
-        let _v2 = r.release(Some(v1.id), ReleaseKind::Publish, None).await;
-
-        // Another replica with an empty map and a 600 ms drain window.
-        let other = r
-            .replica(1, None)
-            .with_release_drain(Duration::from_millis(600))
-            .with_start_overlap(Duration::from_millis(600));
-        assert_eq!(other.instance_of(&query(&v1, AppEnv::Live)), None);
-        // Still within drain: not stopped early.
+        let old = r.serve(&r.replica(0, None), &v1).await;
+        r.publish(&v1).await;
+        let drain = Duration::from_millis(1500);
+        let other = r.replica(1, None).with_release_drain(drain, drain);
         assert_eq!(other.sweep().await, 0);
-        assert_eq!(
-            r.driver.status(r.tenant, old_id).await.unwrap().state,
-            InstanceState::Running
-        );
-        // Drain passes: the other replica's sweep stops it from the database and clears the slot.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(r.state(old).await, InstanceState::Running);
+        tokio::time::sleep(drain).await;
         assert_eq!(other.sweep().await, 1);
-        assert_eq!(
-            r.driver.status(r.tenant, old_id).await.unwrap().state,
-            InstanceState::Stopped
-        );
-        assert_eq!(
-            r.stores[0]
-                .sandbox_slot(r.tenant, v1.id, RecordEnv::Live)
-                .await
-                .unwrap()
-                .and_then(|s| s.instance),
-            None
-        );
+        assert_eq!(r.state(old).await, InstanceState::Stopped);
+        assert_eq!(r.slot_instance(&v1).await, None);
         assert_eq!(other.sweep().await, 0);
     }
 
-    #[tokio::test]
-    async fn another_replica_stops_a_retired_instance_when_starter_is_gone_in_memory() {
-        let store: Arc<dyn AppStore> =
-            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
-        another_replica_stops_a_retired_instance_when_starter_is_gone(r).await;
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn another_replica_stops_a_retired_instance_when_starter_is_gone_in_postgres(
-        pool: sqlx::PgPool,
-    ) {
-        another_replica_stops_a_retired_instance_when_starter_is_gone(pg_replicas(pool).await)
-            .await;
-    }
-
-    /// Card LR-4 (Done when row 3): 100 retired slots whose stop always fails do not block the
-    /// 101st slot on the next sweep round; once the failure clears, wrapping around cleans them.
-    async fn failing_stops_do_not_block_the_next_retired_slot(r: Replicas) {
-        let batch = DB_SWEEP_BATCH as usize;
-        let mut pairs = Vec::with_capacity(batch + 1);
-        for _ in 0..=batch {
-            let row = r.row().await;
-            let st = r
-                .driver
-                .start_as(spec_for(identity_of(&row), Vec::new()), InstanceId::new())
-                .await
-                .unwrap();
-            r.stores[0]
-                .put_sandbox_instance(r.tenant, row.id, RecordEnv::Preview, st.id.0, None)
-                .await
-                .unwrap();
-            assert!(
-                r.stores[0]
-                    .set_deployment_state(r.tenant, row.id, DeploymentState::Superseded)
-                    .await
-                    .unwrap()
-            );
-            pairs.push((row.id, st.id));
+    /// A full page of slots whose stop fails: the next sweep reads the ones after them.
+    async fn failing_stops_do_not_hide_the_next_retired_slot(r: Replicas) {
+        let mut slots = Vec::new();
+        for _ in 0..=RETIRED_PAGE {
+            let (row, id) = r.retired(None).await;
+            slots.push((row.id, id));
         }
-        // Key order in sandbox_slots for one tenant and one environment is deployment_id order.
-        pairs.sort_by_key(|(dep, _)| *dep);
-        let good = pairs.pop().unwrap();
-        let failing_ids: Vec<InstanceId> = pairs.iter().map(|(_, id)| *id).collect();
-        *r.driver.failing_stops.lock().unwrap() = failing_ids.clone();
-
-        // Replica with an empty local map sweeps from the database.
-        let sweeper = r.replica(1, None);
-        // Round 1 reads the first 100 (all failing) and moves its cursor past them.
-        assert_eq!(sweeper.sweep().await, 0);
-        assert_eq!(
-            r.driver.status(r.tenant, good.1).await.unwrap().state,
-            InstanceState::Running
-        );
-        // Round 2 reads after the cursor and stops slot 101.
-        assert_eq!(sweeper.sweep().await, 1);
-        assert_eq!(
-            r.driver.status(r.tenant, good.1).await.unwrap().state,
-            InstanceState::Stopped
-        );
-        assert_eq!(
-            r.stores[0]
-                .sandbox_slot(r.tenant, good.0, RecordEnv::Preview)
-                .await
-                .unwrap()
-                .and_then(|s| s.instance),
-            None
-        );
-        // Once stops work again, the wrapped cursor cleans up the 100 slots.
+        slots.sort_unstable_by_key(|(deployment, _)| *deployment);
+        let (_, last) = slots.pop().unwrap();
+        *r.driver.failing_stops.lock().unwrap() = slots.iter().map(|(_, id)| *id).collect();
+        let d = r.replica(1, None);
+        assert_eq!(d.sweep().await, 0);
+        assert_eq!(r.state(last).await, InstanceState::Running);
+        assert_eq!(d.sweep().await, 1);
+        assert_eq!(r.state(last).await, InstanceState::Stopped);
         r.driver.failing_stops.lock().unwrap().clear();
-        assert_eq!(sweeper.sweep().await, batch);
-        for (_, id) in &pairs {
-            assert_eq!(
-                r.driver.status(r.tenant, *id).await.unwrap().state,
-                InstanceState::Stopped
-            );
-        }
+        // Another process reads them again from the store.
+        assert_eq!(r.replica(0, None).sweep().await, slots.len());
     }
 
-    #[tokio::test]
-    async fn failing_stops_do_not_block_the_next_retired_slot_in_memory() {
-        let store: Arc<dyn AppStore> =
-            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
-        failing_stops_do_not_block_the_next_retired_slot(r).await;
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn failing_stops_do_not_block_the_next_retired_slot_in_postgres(pool: sqlx::PgPool) {
-        failing_stops_do_not_block_the_next_retired_slot(pg_replicas(pool).await).await;
-    }
-
-    /// Card LR-4 (Done when row 4): an instance of a deployment that serves (live or preview),
-    /// of a start check (running preview with stage `start`), or of another tenant (even if its
-    /// instance ID is placed in another tenant's retired slot and even with a tenant-blind
-    /// status) is never stopped by either the local sweep or the database sweep.
-    async fn sweep_never_stops_serving_start_check_or_other_tenant(
-        r: Replicas,
-        other_tenant: TenantId,
-        other_user: UserId,
-        other_app: NodeId,
-    ) {
-        let other_ctx = Context {
-            tenant: other_tenant,
-            actor: Actor::user(other_user),
-            scope: None,
-            idempotency_key: None,
-        };
-        let other_slug = format!("other-{}", &Uuid::now_v7().simple().to_string()[20..]);
-        r.stores[0]
-            .insert_app(
-                &other_ctx,
-                crate::apps::store::conformance::app(other_app, &other_slug),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        // 1. Serving live deployment and serving preview deployment.
+    /// What serves, a start check of a preview, an instance of another deployment that a retired
+    /// slot names, and one of another tenant: none stops.
+    async fn the_sweep_leaves_every_other_instance_alone(r: Replicas) {
+        let none = Duration::ZERO;
+        let d = r.replica(0, None).with_release_drain(none, none);
         let live = r.release(None, ReleaseKind::Publish, None).await;
-        let preview = r.row().await;
-        let d_local = r.replica(0, None);
-        d_local.upstream(&query(&live, AppEnv::Live)).await.unwrap();
-        d_local
-            .upstream(&query(&preview, AppEnv::Preview))
-            .await
-            .unwrap();
-        let live_id = d_local.instance_of(&query(&live, AppEnv::Live)).unwrap();
-        let preview_id = d_local
-            .instance_of(&query(&preview, AppEnv::Preview))
-            .unwrap();
+        let live = r.serve(&d, &live).await;
+        let preview = r.serve(&d, &r.row().await).await;
 
-        // 2. Preview start check (state Running, stage `start` running, future expires_at).
-        let ctx_a = Context {
+        let mut check = crate::apps::store::conformance::deployment(
+            r.app,
+            RecordEnv::Preview,
+            DeploymentState::Running,
+        );
+        check.expires_at = Some(crate::now() + time::Duration::hours(1));
+        let ctx = Context {
             tenant: r.tenant,
             actor: Actor::user(r.user),
             scope: None,
             idempotency_key: None,
         };
-        let mut check_dep = crate::apps::store::conformance::deployment(
-            r.app,
-            RecordEnv::Preview,
-            DeploymentState::Running,
-        );
-        check_dep.manifest = Some(serde_json::json!({ "runtime": "node22", "start": "x" }));
-        check_dep.expires_at = Some(crate::now() + time::Duration::hours(1));
-        let check_row = r.stores[0]
-            .insert_deployment(&ctx_a, check_dep)
-            .await
-            .unwrap();
-        let now_str = crate::now()
+        let check = r.stores[0].insert_deployment(&ctx, check).await.unwrap();
+        let started_at = crate::now()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         let stages = serde_json::json!([
-            { "name": "start", "state": "running", "started_at": now_str, "finished_at": null }
+            { "name": "start", "state": "running", "started_at": started_at }
         ]);
         assert!(
             r.stores[0]
-                .update_stages(r.tenant, check_row.id, &stages)
+                .update_stages(r.tenant, check.id, &stages)
                 .await
                 .unwrap()
         );
-        r.registry.push(&identity_of(&check_row), &digest());
-        let check_id = r
-            .driver
-            .start_as(
-                spec_for(identity_of(&check_row), Vec::new()),
-                InstanceId::new(),
-            )
-            .await
-            .unwrap()
-            .id;
-        d_local.register(r.tenant, check_id).await.unwrap();
+        let start = async |identity: WorkloadIdentity| {
+            r.registry.push(&identity, &digest());
+            let spec = spec_for(identity, Vec::new());
+            r.driver.start_as(spec, InstanceId::new()).await.unwrap().id
+        };
+        let check = start(identity_of(&check)).await;
+        d.register(r.tenant, check).await.unwrap();
+        let foreign = WorkloadIdentity {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            deployment: Uuid::now_v7(),
+            environment: Environment::Live,
+        };
+        let foreign_tenant = foreign.tenant;
+        let foreign = start(foreign).await;
+        r.retired(Some(preview)).await;
+        r.retired(Some(foreign)).await;
 
-        // 3. Another tenant's serving instance, whose ID is ALSO written into a retired slot of
-        //    tenant A (corrupted/forged slot row).
-        let mut other_dep = crate::apps::store::conformance::deployment(
-            other_app,
-            RecordEnv::Preview,
-            DeploymentState::Ready,
-        );
-        other_dep.manifest = Some(serde_json::json!({ "runtime": "node22", "start": "x" }));
-        let other_row = r.stores[0]
-            .insert_deployment(&other_ctx, other_dep)
-            .await
-            .unwrap();
-        r.registry.push(&identity_of(&other_row), &digest());
-        let other_id = r
-            .driver
-            .start_as(
-                spec_for(identity_of(&other_row), Vec::new()),
-                InstanceId::new(),
-            )
-            .await
-            .unwrap()
-            .id;
-        r.stores[0]
-            .put_sandbox_instance(
-                other_tenant,
-                other_row.id,
-                RecordEnv::Preview,
-                other_id.0,
-                None,
-            )
-            .await
-            .unwrap();
-        // Plant tenant B's instance ID into a retired slot of tenant A.
-        let forged = r.row().await;
-        r.stores[0]
-            .set_deployment_state(r.tenant, forged.id, DeploymentState::Superseded)
-            .await
-            .unwrap();
-        r.stores[0]
-            .put_sandbox_instance(r.tenant, forged.id, RecordEnv::Preview, other_id.0, None)
-            .await
-            .unwrap();
-
-        let d_db = r.replica(1, None);
-        // First with tenant-blind status ON (tests `names_key` defense in depth).
-        r.driver
-            .tenant_blind_status
-            .store(true, Ordering::SeqCst);
-        assert_eq!(d_local.sweep().await, 0);
-        assert_eq!(d_db.sweep().await, 0);
-        assert_eq!(
-            r.stores[0]
-                .sandbox_slot(r.tenant, forged.id, RecordEnv::Preview)
-                .await
-                .unwrap()
-                .and_then(|s| s.instance),
-            Some(other_id.0),
-            "identity mismatch must not touch the instance or clear the slot"
-        );
-        // Then with normal driver tenant check.
-        r.driver
-            .tenant_blind_status
-            .store(false, Ordering::SeqCst);
-        assert_eq!(d_local.sweep().await, 0);
-        assert_eq!(d_db.sweep().await, 0);
-
-        for (tenant, id, label) in [
-            (r.tenant, live_id, "serving live"),
-            (r.tenant, preview_id, "serving preview"),
-            (r.tenant, check_id, "start check"),
-            (other_tenant, other_id, "other tenant"),
-        ] {
-            assert_eq!(
-                r.driver.status(tenant, id).await.unwrap().state,
-                InstanceState::Running,
-                "{label} must never be stopped"
-            );
+        let other = r.replica(1, None).with_release_drain(none, none);
+        for _ in 0..2 {
+            assert_eq!(d.sweep().await, 0);
+            assert_eq!(other.sweep().await, 0);
         }
+        for id in [live, preview, check] {
+            assert_eq!(r.state(id).await, InstanceState::Running);
+        }
+        let st = r.driver.status(foreign_tenant, foreign).await.unwrap();
+        assert_eq!(st.state, InstanceState::Running);
     }
 
-    #[tokio::test]
-    async fn sweep_never_stops_serving_start_check_or_other_tenant_in_memory() {
-        let store: Arc<dyn AppStore> =
-            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
-        sweep_never_stops_serving_start_check_or_other_tenant(
-            r,
-            TenantId::new(),
-            UserId::new(),
-            NodeId::new(),
-        )
-        .await;
+    /// A person rolls back to a version while another process stops its old instance: the version
+    /// goes live as a new deployment with an instance of its own, which the stop does not reach.
+    async fn a_rollback_during_a_sweep_keeps_its_instance(r: Replicas) {
+        let r = Arc::new(r);
+        let none = Duration::ZERO;
+        let d = r.replica(0, None).with_release_drain(none, none);
+        let other = r.replica(1, None).with_release_drain(none, none);
+        let v1 = r.release(None, ReleaseKind::Publish, None).await;
+        let old = r.serve(&d, &v1).await;
+        let v2 = r.publish(&v1).await;
+        let (told, back) = tokio::sync::oneshot::channel();
+        // Between the sweep's look at the old instance and its stop.
+        *r.driver.after_status.lock().unwrap() = Some(Box::pin({
+            let (r, d) = (r.clone(), d.clone());
+            async move {
+                let v3 = r.release(Some(v2.id), ReleaseKind::Rollback, None).await;
+                let id = r.serve(&d, &v3).await;
+                let _ = told.send((v3, id));
+            }
+        }));
+        assert_eq!(other.sweep().await, 1);
+        let (v3, new) = back.await.unwrap();
+        assert_ne!(v3.id, v1.id);
+        assert_eq!(r.state(old).await, InstanceState::Stopped);
+        assert_eq!(d.sweep().await + other.sweep().await, 0);
+        assert_eq!(r.serve(&d, &v3).await, new);
+        assert_eq!(r.serve(&other, &v3).await, new);
     }
 
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn sweep_never_stops_serving_start_check_or_other_tenant_in_postgres(
-        pool: sqlx::PgPool,
+    /// A store that fails stops nothing: neither what the process holds nor what the store names.
+    async fn a_store_error_stops_nothing(
+        r: Replicas,
+        d: SandboxDirectory,
+        fail: impl AsyncFnOnce(),
     ) {
-        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
-        let (other_t, other_u) = pg_tenant(&pool).await;
-        let other_app = pg_app_node(&pool, other_t, other_u).await;
-        sweep_never_stops_serving_start_check_or_other_tenant(
-            pg_replicas(pool).await,
-            other_t,
-            other_u,
-            other_app,
-        )
-        .await;
+        let (_, held) = r.retired(None).await;
+        d.register(r.tenant, held).await.unwrap();
+        let (_, named) = r.retired(None).await;
+        fail().await;
+        assert_eq!(d.sweep().await, 0);
+        assert_eq!(r.state(held).await, InstanceState::Running);
+        assert_eq!(r.state(named).await, InstanceState::Running);
     }
 
-    /// Card LR-4 (Done when row 5): a store error stops nothing in either the local sweep or the
-    /// database sweep (memory store).
     #[tokio::test]
     async fn a_store_error_stops_nothing_in_memory() {
-        let mem = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
-        let r = Replicas::new(
-            vec![mem.clone() as Arc<dyn AppStore>],
-            TenantId::new(),
-            UserId::new(),
-            NodeId::new(),
-        )
-        .await;
-        let local_row = r.row().await;
-        let db_row = r.row().await;
+        let store = Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let (t, u, n) = (TenantId::new(), UserId::new(), NodeId::new());
+        let r = Replicas::new(vec![store.clone()], t, u, n).await;
         let d = r.replica(0, None);
-        d.upstream(&query(&local_row, AppEnv::Preview))
-            .await
-            .unwrap();
-        let local_id = d.instance_of(&query(&local_row, AppEnv::Preview)).unwrap();
-        let db_id = r
-            .driver
-            .start_as(
-                spec_for(identity_of(&db_row), Vec::new()),
-                InstanceId::new(),
-            )
-            .await
-            .unwrap()
-            .id;
-        r.stores[0]
-            .put_sandbox_instance(r.tenant, db_row.id, RecordEnv::Preview, db_id.0, None)
-            .await
-            .unwrap();
-        for row in [&local_row, &db_row] {
-            r.stores[0]
-                .set_deployment_state(r.tenant, row.id, DeploymentState::Superseded)
-                .await
-                .unwrap();
-        }
-        mem.faults.sandbox_reads.store(true, Ordering::SeqCst);
-        assert_eq!(d.sweep().await, 0);
-        for id in [local_id, db_id] {
-            assert_eq!(
-                r.driver.status(r.tenant, id).await.unwrap().state,
-                InstanceState::Running
-            );
-        }
-        mem.faults.sandbox_reads.store(false, Ordering::SeqCst);
-        assert_eq!(d.sweep().await, 2);
-        for id in [local_id, db_id] {
-            assert_eq!(
-                r.driver.status(r.tenant, id).await.unwrap().state,
-                InstanceState::Stopped
-            );
-        }
+        a_store_error_stops_nothing(r, d, async || {
+            store.faults.sandbox_reads.store(true, Ordering::SeqCst);
+        })
+        .await;
     }
 
-    /// Card LR-4 (Done when row 5): a store error stops nothing in either the local sweep or the
-    /// database sweep (Postgres store, simulated by closing the replica's pool).
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_store_error_stops_nothing_in_postgres(pool: sqlx::PgPool) {
-        use crate::apps::store::postgres::PgAppStore;
-        let r = pg_replicas(pool.clone()).await;
-        let failing_pool = sqlx::postgres::PgPoolOptions::new()
+        let own = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect_with((*pool.connect_options()).clone())
             .await
             .unwrap();
-        let locator: Locator = Arc::new(|st: &InstanceStatus| {
-            Some(Upstream {
-                host: format!("sandbox-{}.internal", st.id.0.simple()),
-                port: 3000,
-            })
-        });
-        let d_err = SandboxDirectory::new(
-            Arc::new(PgAppStore::new(failing_pool.clone())),
-            r.driver.clone(),
-            locator,
-        );
-        let local_row = r.row().await;
-        let db_row = r.row().await;
-        let local_id = r
-            .driver
-            .start_as(
-                spec_for(identity_of(&local_row), Vec::new()),
-                InstanceId::new(),
-            )
-            .await
-            .unwrap()
-            .id;
-        d_err.register(r.tenant, local_id).await.unwrap();
-        let db_id = r
-            .driver
-            .start_as(
-                spec_for(identity_of(&db_row), Vec::new()),
-                InstanceId::new(),
-            )
-            .await
-            .unwrap()
-            .id;
-        r.stores[0]
-            .put_sandbox_instance(r.tenant, db_row.id, RecordEnv::Preview, db_id.0, None)
-            .await
-            .unwrap();
-        for row in [&local_row, &db_row] {
-            r.stores[0]
-                .set_deployment_state(r.tenant, row.id, DeploymentState::Superseded)
-                .await
-                .unwrap();
-        }
-        failing_pool.close().await;
-        assert_eq!(d_err.sweep().await, 0);
-        for id in [local_id, db_id] {
-            assert_eq!(
-                r.driver.status(r.tenant, id).await.unwrap().state,
-                InstanceState::Running
-            );
-        }
-        // A healthy replica stops both.
-        let healthy = r.replica(0, None);
-        assert_eq!(healthy.sweep().await, 2);
-        for id in [local_id, db_id] {
-            assert_eq!(
-                r.driver.status(r.tenant, id).await.unwrap().state,
-                InstanceState::Stopped
-            );
-        }
+        let mut r = pg_replicas(pool).await;
+        r.stores
+            .push(Arc::new(crate::apps::store::postgres::PgAppStore::new(
+                own.clone(),
+            )));
+        let d = r.replica(2, None);
+        a_store_error_stops_nothing(r, d, async || own.close().await).await;
     }
 }

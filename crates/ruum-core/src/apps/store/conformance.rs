@@ -4500,10 +4500,9 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     retired_sandbox_slots_follow_their_rules(h).await;
 }
 
-/// Card LR-4 (backlog I613-12): `retired_sandbox_slots` returns slots across tenants that name
-/// an instance and whose deployment no longer serves and is not running a start check, in
-/// `(tenant_id, deployment_id, environment)` key order with keyset pagination, skipping serving
-/// deployments, active previews (pending/running/ready), and slots without an instance.
+/// Card LR-4: the slots of all tenants that name an instance of a deployment that no longer serves,
+/// in pages. Not what is live, a preview that is ready or runs its stages, or a slot without an
+/// instance.
 pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
     let s = h.store();
     let (a, ua) = h.tenant().await;
@@ -4569,11 +4568,10 @@ pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
         .await
         .unwrap()
         .deployment;
-    // Superseded live with no instance_id (cleared): must NOT appear.
-    let r_empty = s
+    let cleared = s
         .insert_deployment(
             &ca,
-            deployment(na, Environment::Live, DeploymentState::Superseded),
+            deployment(na, Environment::Preview, DeploymentState::Superseded),
         )
         .await
         .unwrap();
@@ -4642,65 +4640,42 @@ pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
             want.push((t, dep, env, inst));
         }
     }
-    // A cleared slot (instance_id is null) and a pending-only slot must not appear.
+    // A slot whose instance was cleared.
     let cleared_inst = Uuid::now_v7();
-    s.put_sandbox_instance(a, r_empty.id, Environment::Live, cleared_inst, None)
+    s.put_sandbox_instance(a, cleared.id, Environment::Preview, cleared_inst, None)
         .await
         .unwrap();
     assert!(
-        s.clear_sandbox_instance(a, r_empty.id, Environment::Live, cleared_inst)
+        s.clear_sandbox_instance(a, cleared.id, Environment::Preview, cleared_inst)
             .await
             .unwrap()
     );
-    want.sort_by_key(|(t, d, e, _)| (*t, *d, *e));
+    want.sort_by_key(|(t, d, _, _)| (*t, *d));
 
-    assert!(s.retired_sandbox_slots(None, now, 0).await.unwrap().is_empty());
-
-    // Walk across pages of size 2 and filter to our two tenants.
-    let mut got = Vec::new();
-    let mut after = None;
-    loop {
-        let page = s.retired_sandbox_slots(after, now, 2).await.unwrap();
-        if page.is_empty() {
-            break;
+    let read = async || {
+        let (mut got, mut after) = (Vec::new(), None);
+        loop {
+            let page = s.retired_sandbox_slots(after, now, 2).await.unwrap();
+            assert!(page.len() <= 2);
+            let Some(last) = page.last() else {
+                break got;
+            };
+            after = Some(last.key());
+            // Other tests may share the store.
+            got.extend(
+                page.iter()
+                    .filter(|r| r.tenant_id == a || r.tenant_id == b)
+                    .map(|r| {
+                        assert_eq!(r.app_node_id, if r.tenant_id == a { na } else { nb });
+                        (r.tenant_id, r.deployment_id, r.environment, r.instance_id)
+                    }),
+            );
         }
-        after = page.last().map(RetiredSandboxSlot::key);
-        for row in page {
-            if row.tenant_id == a || row.tenant_id == b {
-                got.push((
-                    row.tenant_id,
-                    row.deployment_id,
-                    row.environment,
-                    row.instance_id,
-                ));
-            }
-        }
-    }
-    assert_eq!(got, want);
-
-    // Clearing a retired slot removes it from subsequent queries.
-    let (ct, cd, ce, ci) = want.remove(0);
-    assert!(s.clear_sandbox_instance(ct, cd, ce, ci).await.unwrap());
-    let mut got_after = Vec::new();
-    let mut after = None;
-    loop {
-        let page = s.retired_sandbox_slots(after, now, 10).await.unwrap();
-        if page.is_empty() {
-            break;
-        }
-        after = page.last().map(RetiredSandboxSlot::key);
-        for row in page {
-            if row.tenant_id == a || row.tenant_id == b {
-                got_after.push((
-                    row.tenant_id,
-                    row.deployment_id,
-                    row.environment,
-                    row.instance_id,
-                ));
-            }
-        }
-    }
-    assert_eq!(got_after, want);
+    };
+    assert_eq!(read().await, want);
+    let (t, dep, env, inst) = want.remove(0);
+    assert!(s.clear_sandbox_instance(t, dep, env, inst).await.unwrap());
+    assert_eq!(read().await, want);
 }
 
 /// Card IMAGE-LIFE (decision 0011-2, backlogs T-304, W2S-4, T-303, T-311): both
@@ -7348,9 +7323,19 @@ pub(crate) mod tests {
         types: &str,
         params: &str,
     ) -> String {
-        let mut tx = crate::journal::postgres::begin_tenant(pool, tenant)
+        let tx = crate::journal::postgres::begin_tenant(pool, tenant)
             .await
             .unwrap();
+        generic_plan_in(tx, sql, types, params).await
+    }
+
+    /// [`generic_plan`] in the transaction `tx`.
+    async fn generic_plan_in(
+        mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+        sql: &str,
+        types: &str,
+        params: &str,
+    ) -> String {
         for setting in [
             "set local plan_cache_mode = force_generic_plan",
             // A test table is small: without these the planner may read it all at once.
@@ -7379,45 +7364,8 @@ pub(crate) mod tests {
         lines.join("\n")
     }
 
-    /// [`generic_plan`] in a system transaction (for platform-wide sweeps).
-    async fn generic_system_plan(
-        pool: &sqlx::PgPool,
-        sql: &str,
-        types: &str,
-        params: &str,
-    ) -> String {
-        let mut tx = pg_system(pool).await;
-        for setting in [
-            "set local plan_cache_mode = force_generic_plan",
-            "set local enable_seqscan = off",
-            "set local enable_bitmapscan = off",
-        ] {
-            sqlx::query(setting).execute(&mut *tx).await.unwrap();
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "prepare retired_page ({types}) as {sql}"
-        )))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        let lines: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "explain (analyze, costs off, timing off, summary off) execute retired_page ({params})"
-        )))
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
-        sqlx::raw_sql("deallocate retired_page")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx.rollback().await.unwrap();
-        lines.join("\n")
-    }
-
-    /// Card LR-4 (Done when row 6): one keyset page of `retired_sandbox_slots` scans the partial
-    /// index `sandbox_slots_instance_idx` (migration 0120) also in a generic plan, with the
-    /// cursor as an index bound, skipping historical slots whose `instance_id` is null and rows
-    /// before the cursor.
+    /// Card LR-4: a page of the retired slots reads the partial index of migration 0101 from the
+    /// cursor on, also in a generic plan: no slot without an instance and none before the cursor.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_retired_sandbox_slots_uses_its_partial_index(pool: sqlx::PgPool) {
         use crate::apps::store::postgres::retired_sandbox_slots_sql;
@@ -7454,10 +7402,10 @@ pub(crate) mod tests {
                 .put_sandbox_instance(t, row.id, Environment::Preview, inst, None)
                 .await
                 .unwrap();
-            active.push((t, row.id, Environment::Preview));
+            active.push((t, row.id));
         }
         active.sort();
-        sqlx::query("analyze sandbox_slots")
+        sqlx::query("analyze sandbox_slots, app_deployments")
             .execute(&pool)
             .await
             .unwrap();
@@ -7485,32 +7433,24 @@ pub(crate) mod tests {
         );
 
         let now_str = now.format(&Rfc3339).unwrap();
-        let late = generic_system_plan(
-            &pool,
-            retired_sandbox_slots_sql(true),
-            "uuid, uuid, text, timestamptz, bigint",
-            &format!(
-                "'{}', '{}', '{}', '{now_str}', 5",
-                cursor.0.0,
-                cursor.1,
-                cursor.2.as_str()
-            ),
+        let late = generic_plan_in(
+            pg_system(&pool).await,
+            &retired_sandbox_slots_sql(true),
+            "timestamptz, bigint, uuid, uuid",
+            &format!("'{now_str}', 5, '{}', '{}'", cursor.0.0, cursor.1),
         )
         .await;
         assert!(late.contains("sandbox_slots_instance_idx"), "{late}");
         assert!(!late.contains("Seq Scan on sandbox_slots"), "{late}");
         assert!(
             late.lines()
-                .any(|l| l.contains("Index Cond:") && l.contains("$1")),
+                .any(|l| l.contains("Index Cond:") && l.contains("$3")),
             "the cursor is not an index bound:\n{late}"
         );
-        assert!(
-            !late.contains("Rows Removed by Filter"),
-            "null slots or rows before the cursor were read and filtered out:\n{late}"
-        );
-        let first = generic_system_plan(
-            &pool,
-            retired_sandbox_slots_sql(false),
+        assert!(!late.contains("Rows Removed by Filter"), "{late}");
+        let first = generic_plan_in(
+            pg_system(&pool).await,
+            &retired_sandbox_slots_sql(false),
             "timestamptz, bigint",
             &format!("'{now_str}', 5"),
         )
@@ -7518,6 +7458,49 @@ pub(crate) mod tests {
         assert!(first.contains("sandbox_slots_instance_idx"), "{first}");
         assert!(!first.contains("Seq Scan on sandbox_slots"), "{first}");
         assert!(!first.contains("Rows Removed by Filter"), "{first}");
+    }
+
+    /// Card LR-4: migration 0101 after a build that was interrupted. The broken index stops the next
+    /// run, and after the repair that the file names the same file makes a valid one.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_the_index_of_slots_survives_an_interrupted_build(pool: sqlx::PgPool) {
+        const MIGRATION: &str =
+            include_str!("../../../../../migrations/0101_sandbox_slots_instance_idx.sql");
+        let repair = "drop index concurrently sandbox_slots_instance_idx";
+        let valid = async || {
+            sqlx::query_scalar::<_, bool>(
+                "select indisvalid from pg_index \
+                 where indexrelid = to_regclass('sandbox_slots_instance_idx')",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        };
+        assert!(MIGRATION.contains(repair));
+        assert_eq!(valid().await, Some(true));
+        sqlx::query(repair).execute(&pool).await.unwrap();
+        // The build waits for this writer until it is stopped.
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("lock table sandbox_slots in row exclusive mode")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        for timeout in ["500ms", "0"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "set statement_timeout = '{timeout}'"
+            )))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            let run = sqlx::raw_sql(MIGRATION).execute(&mut *conn).await;
+            assert!(run.is_err());
+            assert_eq!(valid().await, Some(false));
+        }
+        writer.rollback().await.unwrap();
+        sqlx::query(repair).execute(&pool).await.unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&mut *conn).await.unwrap();
+        assert_eq!(valid().await, Some(true));
     }
 
     /// A late page of the purge of a big app is a range scan from the cursor, also in the

@@ -137,16 +137,12 @@ use uuid::Uuid;
 
 pub use stages::{STAGE_NAMES, StageError};
 
-/// Notified after a live release commits and its live bindings and secret schedules have been
-/// updated (card LR-4): starts the new deployment's sandbox when the replaced one is running and
-/// stops the replaced instance once the new one is healthy or the release drain ends.
+/// Told after a release replaced the live deployment `old` by `live`, when its live bindings and
+/// secret schedules follow it (card LR-4). [`super::sandboxes::SandboxDirectory`] starts the new
+/// instance and stops the old one. Not after an automatic rollback, which stops the broken
+/// instance itself.
 pub trait SandboxReleaseNotice: Send + Sync {
-    fn released(
-        &self,
-        old_deployment: Uuid,
-        new_deployment: DeploymentRow,
-        automatic_rollback: bool,
-    );
+    fn released(&self, old: Uuid, live: DeploymentRow);
 }
 
 /// Called when the live deployment of an app changes (a publish or a rollback; the seam 2 of
@@ -1672,7 +1668,6 @@ impl AppService {
             self.check_release_plan(ctx.tenant, app, &planned, a)
                 .await?;
         }
-        let automatic_rollback = auto.is_some();
         let before = match app.live_deployment_id {
             Some(live) => self
                 .deps
@@ -1711,6 +1706,7 @@ impl AppService {
                     .await?,
             )
         };
+        let automatic = auto.is_some();
         let mut auto = auto;
         let mut held = None;
         // Set before the record of the release is written.
@@ -1722,7 +1718,7 @@ impl AppService {
         // claim of its watch and the live switch for ever. Past the limit the steps stop, and the
         // release fails through the cleanup below (the claim goes back to the deciding tick,
         // which records the try). The final write is not cut off: it commits or not as a whole.
-        let release_limit = auto.is_some().then(|| self.auto_release_timeout());
+        let release_limit = automatic.then(|| self.auto_release_timeout());
         let checked = async {
             let prepared = async {
                 // The automatic release takes the watch's claim from the deciding tick before it
@@ -2062,9 +2058,10 @@ impl AppService {
                         "the access of app.yaml could not be applied at the first publish");
                 }
                 if let Some(old) = app.live_deployment_id
+                    && !automatic
                     && let Some(notice) = self.sandbox_release_notice()
                 {
-                    notice.released(old, r.deployment.clone(), automatic_rollback);
+                    notice.released(old, r.deployment.clone());
                 }
                 self.notify_changed();
                 Ok(r)

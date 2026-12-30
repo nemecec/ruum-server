@@ -661,8 +661,7 @@ pub struct AppService {
     changed: tokio::sync::Notify,
     /// The hooks called when the live deployment changes (card B-2; empty by default).
     hooks: std::sync::RwLock<Vec<Arc<dyn deployments::LiveReleaseHook>>>,
-    /// Notified after a live release commits so the sandbox directory hands over and stops the
-    /// replaced instance (card LR-4).
+    /// Told after each release that replaced a live deployment (card LR-4; none by default).
     sandbox_release: std::sync::RwLock<Option<Arc<dyn deployments::SandboxReleaseNotice>>>,
     /// Where a deployment writes the suggestions of its `telemetry-privacy.yaml` (card O-2;
     /// set by `telemetry::query::install`, none by default: the file is still checked).
@@ -995,22 +994,15 @@ impl AppService {
         self.hooks.write().expect("hook lock").push(hook);
     }
 
-    /// Sets who is notified after a live release commits so the replaced sandbox instance is
-    /// handed over and stopped (card LR-4: [`sandboxes::SandboxDirectory`]).
-    pub fn set_sandbox_release_notice(
-        &self,
-        notice: Arc<dyn deployments::SandboxReleaseNotice>,
-    ) {
+    /// Sets who is told after a release that replaced a live deployment (card LR-4).
+    pub fn set_sandbox_release_notice(&self, notice: Arc<dyn deployments::SandboxReleaseNotice>) {
         *self
             .sandbox_release
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(notice);
     }
 
-    /// Who is notified after a live release commits, if set (card LR-4).
-    pub(crate) fn sandbox_release_notice(
-        &self,
-    ) -> Option<Arc<dyn deployments::SandboxReleaseNotice>> {
+    fn sandbox_release_notice(&self) -> Option<Arc<dyn deployments::SandboxReleaseNotice>> {
         self.sandbox_release
             .read()
             .unwrap_or_else(|e| e.into_inner())

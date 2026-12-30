@@ -1119,6 +1119,31 @@ is asked for and then sent to its end, as the design says (`2026-12-22-long-runn
 
 The app's own close frame goes through as it is, and no second one follows.
 
+**The old instance at a release (card LR-4; the numbers are provisional).** New requests go to the new
+version at once. When an instance of the old version runs, the server that releases starts the new one,
+and the old one goes on with the calls that it has.
+
+| When | The old instance stops |
+|---|---|
+| the new instance is healthy | then |
+| it is not healthy | 60 s after the release |
+| it only starts, so it most likely waits for room on a node | 15 s after the release |
+| the workspace has no free place for it | at once, and the new one takes the place |
+| the platform rolled back a broken version | at once |
+
+- A stop gives the app `SIGTERM` and 10 s. So two versions run for up to about 70 s. An app that may
+  exist only once needs a lock in its database.
+- An app that sleeps stays asleep.
+- **The second line is the sweep of each server (every 30 s).** It reads the slots of retired deployments
+  from the store, 100 at a time, also those of a server process that is gone. The old instance then stops
+  within about 100 s. With more than 100 such slots it takes one sweep for each 100. The third line is
+  the idle time of the app.
+- **While servers of the release before LR-4 still run**, their sweep stops an old instance that they know
+  0 to 30 s after a release, as before. A long answer or an upload can then break off, and the person tries again.
+- On a node with room for one instance of the app it is down for about 15 s and its start. Before, it was
+  0 to 30 s and its start (measured with the Kubernetes driver and a test API server: 15.1 to 15.3 s now,
+  0.1 to 30.1 s before).
+
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when

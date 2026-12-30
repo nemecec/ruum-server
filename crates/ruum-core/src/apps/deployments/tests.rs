@@ -4677,70 +4677,37 @@ async fn old_stuck_previews_end_only_when_the_operator_says_so() {
     }
 }
 
-/// Card LR-4: publishing over an existing live deployment and rolling back manually both notify
-/// the sandbox release notice with `(old_deployment, new_deployment, false)`; the first publish
-/// (no previous live deployment) does not.
+/// Card LR-4: a publish and a rollback tell which deployment they replaced; the first publish
+/// replaces none.
 #[tokio::test]
-async fn publish_and_rollback_notify_sandbox_release_notice() {
-    struct Recorder(Mutex<Vec<(Uuid, Uuid, bool)>>);
-    impl SandboxReleaseNotice for Recorder {
-        fn released(
-            &self,
-            old_deployment: Uuid,
-            new_deployment: DeploymentRow,
-            automatic_rollback: bool,
-        ) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((old_deployment, new_deployment.id, automatic_rollback));
+async fn a_release_tells_which_deployment_it_replaced() {
+    #[derive(Default)]
+    struct Told(Mutex<Vec<(Uuid, Uuid)>>);
+    impl SandboxReleaseNotice for Told {
+        fn released(&self, old: Uuid, live: DeploymentRow) {
+            self.0.lock().unwrap().push((old, live.id));
         }
     }
     let w = world().await;
-    let seen = Arc::new(Recorder(Mutex::new(Vec::new())));
-    w.s.apps.set_sandbox_release_notice(seen.clone());
+    let told = Arc::new(Told::default());
+    w.s.apps.set_sandbox_release_notice(told.clone());
     let app = w.app("Handoff").await;
-    let site1 = w
-        .folder(
-            "site1",
-            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
-        )
-        .await;
-    let p1 = w.preview(app, site1, None).await;
-    let Published::Live(live1) = w.publish(&w.m(), app, p1.id).await.unwrap() else {
-        panic!("a person's publish is live");
-    };
-    assert!(
-        seen.0.lock().unwrap().is_empty(),
-        "first publish has no old live deployment"
-    );
-
-    let site2 = w
-        .folder(
-            "site2",
-            &[
-                ("app.yaml", MANIFEST),
-                ("index.html", b"<!doctype html><p>v2</p>"),
-            ],
-        )
-        .await;
-    let p2 = w.preview(app, site2, None).await;
-    let Published::Live(live2) = w.publish(&w.m(), app, p2.id).await.unwrap() else {
-        panic!("a person's publish is live");
-    };
-    assert_eq!(
-        *seen.0.lock().unwrap(),
-        vec![(live1.id, live2.id, false)]
-    );
-
-    let Published::Live(rolled) = w.publish(&w.m(), app, live1.id).await.unwrap() else {
+    let files: &[(&str, &[u8])] = &[("app.yaml", MANIFEST), ("index.html", INDEX)];
+    let mut live = Vec::new();
+    for name in ["one", "two"] {
+        let site = w.folder(name, files).await;
+        let preview = w.preview(app, site, None).await;
+        let Published::Live(l) = w.publish(&w.m(), app, preview.id).await.unwrap() else {
+            panic!("a person's publish is live");
+        };
+        live.push(l.id);
+    }
+    assert_eq!(*told.0.lock().unwrap(), [(live[0], live[1])]);
+    let Published::Live(back) = w.publish(&w.m(), app, live[0]).await.unwrap() else {
         panic!("a person's rollback is live");
     };
     assert_eq!(
-        *seen.0.lock().unwrap(),
-        vec![
-            (live1.id, live2.id, false),
-            (live2.id, rolled.id, false),
-        ]
+        *told.0.lock().unwrap(),
+        [(live[0], live[1]), (live[1], back.id)]
     );
 }
