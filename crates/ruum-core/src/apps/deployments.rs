@@ -454,15 +454,28 @@ pub fn canonical(v: &Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_default()
 }
 
+/// The deployment features turned on in this server, passed to [`fail_closed`] and
+/// [`checked_manifest`] as named fields (backlog T-618).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DeployFeatures {
+    /// The server has a builder for node22 ([`AppService::set_node22`]).
+    pub(crate) node22: bool,
+    /// The server has a secret store ([`AppService::set_secrets`], card W-4).
+    pub(crate) secrets: bool,
+    /// The server runs scheduled jobs ([`AppService::jobs_enabled`], card R-5).
+    pub(crate) jobs: bool,
+    /// The server takes `events` APIs with topics ([`AppService::events_enabled`], card R-6).
+    pub(crate) events: bool,
+    /// The runtime driver keeps an app to its `egress.allow` list
+    /// ([`crate::runtime::RuntimeDriver::narrows_egress`], card EGRESS-1).
+    pub(crate) narrows_egress: bool,
+}
+
 /// The checked manifest of an archive, with the fail-closed rules applied.
 pub(crate) fn checked_manifest(
     unpacked: &archive::Unpacked,
     plan: &AppPlanLimits,
-    node22_on: bool,
-    secrets_on: bool,
-    jobs_on: bool,
-    events_on: bool,
-    narrows_egress: bool,
+    features: DeployFeatures,
 ) -> Result<Value> {
     let Some(entry) = unpacked.get("app.yaml") else {
         return Err(Error::Api(
@@ -493,34 +506,14 @@ pub(crate) fn checked_manifest(
     if !result.valid {
         return Err(manifest_error(&result.problems));
     }
-    fail_closed(
-        &manifest,
-        node22_on,
-        secrets_on,
-        jobs_on,
-        events_on,
-        narrows_egress,
-    )?;
+    fail_closed(&manifest, features)?;
     Ok(manifest)
 }
 
 /// The parts of a manifest whose cards are not built yet refuse the deployment (fail closed).
-/// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]);
-/// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4);
-/// `jobs_on`: the server runs scheduled jobs ([`AppService::jobs_enabled`], card R-5).
-/// `events_on`: the server takes `events` APIs with topics ([`AppService::events_enabled`], card R-6).
-/// `narrows_egress`: the runtime driver keeps an app to its `egress.allow` list
-/// ([`crate::runtime::RuntimeDriver::narrows_egress`], card EGRESS-1).
-pub(crate) fn fail_closed(
-    m: &Value,
-    node22_on: bool,
-    secrets_on: bool,
-    jobs_on: bool,
-    events_on: bool,
-    narrows_egress: bool,
-) -> Result<()> {
+pub(crate) fn fail_closed(m: &Value, features: DeployFeatures) -> Result<()> {
     let runtime = m.get("runtime").and_then(Value::as_str);
-    let server = node22_on && runtime == Some(node22::RUNTIME);
+    let server = features.node22 && runtime == Some(node22::RUNTIME);
     if runtime != Some("static") && !server {
         return Err(not_ready(
             "server runtimes (node22)",
@@ -529,7 +522,7 @@ pub(crate) fn fail_closed(
         ));
     }
     if server {
-        node22::refuse_unbuilt(m, narrows_egress)?;
+        node22::refuse_unbuilt(m, features.narrows_egress)?;
     }
     let non_empty = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
@@ -537,7 +530,7 @@ pub(crate) fn fail_closed(
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
-    if non_empty("jobs") && !jobs_on {
+    if non_empty("jobs") && !features.jobs {
         return Err(not_ready("scheduled jobs", "runtime_not_ready", "/jobs"));
     }
     // Card EVT-A: the contract has `topics` and `transports` before anything uses them.
@@ -553,7 +546,7 @@ pub(crate) fn fail_closed(
         .into_iter()
         .flatten()
     {
-        if api.get("topics").is_some() && !events_on {
+        if api.get("topics").is_some() && !features.events {
             return Err(not_ready(
                 "events between apps",
                 "runtime_not_ready",
@@ -574,7 +567,7 @@ pub(crate) fn fail_closed(
     }
     // `migrations` run on a preview's branch (card W-2d) and on live at publish (card W-3a-m).
     if non_empty("secrets") {
-        if !secrets_on {
+        if !features.secrets {
             return Err(not_ready("app secrets", "secrets_not_ready", "/secrets"));
         }
         // Card W-4: the key pair generators are not built.
@@ -751,6 +744,16 @@ impl Glob {
 }
 
 impl AppService {
+    fn deploy_features(&self) -> DeployFeatures {
+        DeployFeatures {
+            node22: self.node22().is_some(),
+            secrets: self.secrets().is_some(),
+            jobs: self.jobs_enabled(),
+            events: self.events_enabled(),
+            narrows_egress: self.deps.runtime.narrows_egress(),
+        }
+    }
+
     /// The plan limits of the tenant (P-58: the tenant's own plan, never the free fallback).
     pub(crate) async fn plan_limits(&self, tenant: TenantId) -> Result<AppPlanLimits> {
         Ok(AppPlanLimits::of(
@@ -853,24 +856,12 @@ impl AppService {
         // the blocking pool and never stalls the async workers.
         // The slot goes into the blocking task and comes back with its result: a cancelled
         // request cannot free the slot while the unpacking still runs (Kimi W-2s run 11, 4).
-        let node22_on = self.node22().is_some();
-        let secrets_on = self.secrets().is_some();
-        let jobs_on = self.jobs_enabled();
-        let events_on = self.events_enabled();
-        let narrows_egress = self.deps.runtime.narrows_egress();
+        let features = self.deploy_features();
         let ((packed, manifest, files, need, privacy, migrations), slot) =
             blocking_with_slot(slot, move || {
                 let unpacked =
                     archive::unpack(&packed.bytes, &limits).map_err(|r| r.into_error())?;
-                let manifest = checked_manifest(
-                    &unpacked,
-                    &plan,
-                    node22_on,
-                    secrets_on,
-                    jobs_on,
-                    events_on,
-                    narrows_egress,
-                )?;
+                let manifest = checked_manifest(&unpacked, &plan, features)?;
                 // Card W-2d: the migrations of the archive (a direct `422` when one is bad).
                 let migrations = preview_migrations::planned(&unpacked, &manifest)?;
                 // Card O-2: the privacy file's suggestions (a direct `422` when it is bad).
@@ -1549,14 +1540,7 @@ impl AppService {
             .clone()
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
         // The rules of today, also for an old deployment.
-        fail_closed(
-            &manifest,
-            self.node22().is_some(),
-            self.secrets().is_some(),
-            self.jobs_enabled(),
-            self.events_enabled(),
-            self.deps.runtime.narrows_egress(),
-        )?;
+        fail_closed(&manifest, self.deploy_features())?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;

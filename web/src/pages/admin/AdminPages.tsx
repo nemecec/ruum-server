@@ -210,6 +210,7 @@ export function MembersPage() {
           confirmLabel={t('members.toGuest.confirm')}
           onConfirm={() => changeRole(toGuest, 'guest')}
           onInvitationCancelled={invitationCancelled}
+          onClosedWithList={invitations.reload}
           onClose={() => setToGuest(null)}
         />
       )}
@@ -218,6 +219,7 @@ export function MembersPage() {
           member={toMember}
           space={tenant.name}
           onInvitationCancelled={invitationCancelled}
+          onClosedWithList={invitations.reload}
           onClose={() => setToMember(null)}
           onConfirm={(content_role) =>
             update(toMember, { role: 'member', content_role }, t('members.changed', { name: toMember.display_name, role: memberRoleInline.member }))
@@ -238,6 +240,7 @@ export function MembersPage() {
             ? changeContent(lowering.member, lowering.target.content_role)
             : changeRole(lowering.member, lowering.target.role)}
           onInvitationCancelled={invitationCancelled}
+          onClosedWithList={invitations.reload}
           onClose={() => setLowering(null)}
         />
       )}
@@ -250,6 +253,7 @@ export function MembersPage() {
           confirmLabel={t('members.remove.label', { name: removing.display_name })}
           danger
           onInvitationCancelled={invitationCancelled}
+          onClosedWithList={invitations.reload}
           onClose={() => setRemoving(null)}
           onConfirm={async () => {
             await unwrap(
@@ -427,10 +431,12 @@ function InvitationRow({ invitation: i, action }: { invitation: Invitation; acti
   )
 }
 
-function MemberConfirmDialog({ member, target, onInvitationCancelled, ...props }: ComponentProps<typeof ConfirmDialog> & {
+function MemberConfirmDialog({ member, target, onInvitationCancelled, onClosedWithList, ...props }: ComponentProps<typeof ConfirmDialog> & {
   member: Schemas['Member']
   target: MemberAccess | null
   onInvitationCancelled: (id: string) => void
+  /** The dialog closed after it had read the open invitations: the list of the page can be older than what it showed. */
+  onClosedWithList: () => void
 }) {
   const { items, drop } = useOpenInvitations(grantsMore(member, target) ? member.tenant_id : null)
   const [cancelling, setCancelling] = useState<Invitation | null>(null)
@@ -441,16 +447,27 @@ function MemberConfirmDialog({ member, target, onInvitationCancelled, ...props }
   }, [cancelling, listId])
   return (
     <>
-      <ConfirmDialog {...props}>
+      <ConfirmDialog
+        {...props}
+        onClose={() => {
+          props.onClose()
+          if (Array.isArray(items)) onClosedWithList()
+        }}
+      >
         {grantsMore(member, target) && <InvitationImpact id={listId} member={member} target={target} items={items} onCancel={setCancelling} />}
       </ConfirmDialog>
-      {/* Beside the first dialog, not inside it: React would pass its Escape on to the dialog around it. */}
+      {/* Beside the first dialog, not inside it: the first one stays as it is while this one asks. */}
       {cancelling && (
         <ConfirmDialog
           {...cancelInvitationTexts(cancelling)}
           danger
           onConfirm={async () => {
-            await cancelInvitation(member.tenant_id, cancelling)
+            try {
+              await cancelInvitation(member.tenant_id, cancelling)
+            } catch (e) {
+              // It ended elsewhere meanwhile: gone is what the admin asked for.
+              if (!(e instanceof RuumApiError && e.status === 404)) throw e
+            }
             drop(cancelling.id)
             onInvitationCancelled(cancelling.id)
           }}
@@ -527,6 +544,7 @@ function MakeMemberDialog(props: {
   member: Schemas['Member']
   space: string
   onInvitationCancelled: (id: string) => void
+  onClosedWithList: () => void
   onClose: () => void
   onConfirm: (content: Schemas['ContentRole']) => Promise<void>
 }) {
@@ -555,6 +573,7 @@ function MakeMemberDialog(props: {
       }
       confirmLabel={t('members.toMember.confirm')}
       onInvitationCancelled={props.onInvitationCancelled}
+      onClosedWithList={props.onClosedWithList}
       onConfirm={() => props.onConfirm(content)}
       onClose={props.onClose}
     />

@@ -4932,12 +4932,13 @@ mod tests {
         assert_eq!(state().await, InstanceState::ScaledToZero);
     }
 
-    /// Two replicas over Postgres, each with a connection pool of its own.
+    /// Two replicas over Postgres, each with a connection pool of its own. The pool has room for the
+    /// writes that a test gives up: each keeps its connection until Postgres answers.
     async fn pg_replicas(pool: sqlx::PgPool) -> Replicas {
         use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
         use crate::apps::store::postgres::PgAppStore;
         let second = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(12)
             .connect_with((*pool.connect_options()).clone())
             .await
             .unwrap();
@@ -4954,6 +4955,7 @@ mod tests {
     /// does not count as recorded: the next one writes again.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_report_given_up_during_the_write_is_not_recorded(pool: sqlx::PgPool) {
+        use futures::StreamExt;
         let r = pg_replicas(pool.clone()).await;
         let limit = SandboxLimit::new(10, Duration::from_secs(900));
         let (d1, d2) = (
@@ -4976,16 +4978,62 @@ mod tests {
             .execute(&mut *lock)
             .await
             .unwrap();
-        let short = Duration::from_millis(500);
-        // One after the other, and two at the same time (from two gateways).
-        let report = async || tokio::time::timeout(short, d2.active(&q)).await.is_err();
-        assert!(report().await);
-        assert_eq!(tokio::join!(report(), report()), (true, true));
+        // How many writes wait for that lock. Postgres keeps those that were given up in its queue.
+        let writes = async || -> i64 {
+            sqlx::query_scalar(
+                "select count(*) from pg_locks where not granted \
+                 and database = (select oid from pg_database where datname = current_database()) \
+                 and relation = 'sandbox_slots'::regclass",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let waiting = async |n: i64| {
+            let all = async {
+                while writes().await < n {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let long = Duration::from_secs(60);
+            tokio::time::timeout(long, all)
+                .await
+                .expect("no write waits");
+        };
+        // One after the other, and two at the same time (from two gateways). Each is given up when
+        // its write waits.
+        tokio::select! {
+            r = d2.active(&q) => panic!("{r:?}"),
+            () = waiting(1) => {}
+        }
+        tokio::select! {
+            r = d2.active(&q) => panic!("{r:?}"),
+            r = d2.active(&q) => panic!("{r:?}"),
+            () = waiting(3) => {}
+        }
         assert_eq!(version().await, before);
-        // Of two requests at the same time, one waits for the store.
-        let ask = async || tokio::time::timeout(short, d3.upstream(&q)).await.is_ok();
-        let (one, two) = tokio::join!(ask(), ask());
-        assert!(one ^ two, "{one} {two}");
+        // Of the requests of a second (`MARK_RETRY`), one waits for the store and the next is
+        // answered. On a slow machine a second can pass between two of them: then that one waits too.
+        let mut asks = futures::stream::FuturesUnordered::new();
+        asks.push(d3.upstream(&q));
+        let mut n = 4;
+        tokio::select! {
+            r = asks.next() => panic!("{r:?}"),
+            () = waiting(n) => {}
+        }
+        loop {
+            asks.push(d3.upstream(&q));
+            tokio::select! {
+                r = asks.next() => {
+                    assert!(matches!(r, Some(Ok(UpstreamAnswer::Ready { .. }))), "{r:?}");
+                    break;
+                }
+                () = waiting(n + 1) => n += 1,
+            }
+            assert!(n < 8, "every request waits for the store");
+        }
+        assert_eq!(writes().await, n);
+        drop(asks);
         lock.rollback().await.unwrap();
         assert!(d2.active(&q).await.unwrap());
         assert_ne!(version().await, before);

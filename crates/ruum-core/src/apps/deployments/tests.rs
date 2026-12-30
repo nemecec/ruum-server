@@ -3468,7 +3468,16 @@ mod node22_pipeline {
                 let m = serde_json::json!({ "runtime": runtime, "start": "x", "apis": { "orders": {
                     "visibility": "internal", "protocol": "http", "spec": "o.yaml",
                     "scopes": ["orders.read"], "transports": transports } } });
-                match crate::apps::deployments::fail_closed(&m, true, true, true, true, true) {
+                match crate::apps::deployments::fail_closed(
+                    &m,
+                    crate::apps::deployments::DeployFeatures {
+                        node22: true,
+                        secrets: true,
+                        jobs: true,
+                        events: true,
+                        narrows_egress: true,
+                    },
+                ) {
                     Ok(()) => None,
                     Err(Error::Api(a)) => {
                         assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
@@ -3500,7 +3509,16 @@ mod node22_pipeline {
             serde_json::json!({ "runtime": "static", "apis": { "orders": api } })
         };
         let check = |m: &Value, events_on| {
-            crate::apps::deployments::fail_closed(m, true, true, true, events_on, true)
+            crate::apps::deployments::fail_closed(
+                m,
+                crate::apps::deployments::DeployFeatures {
+                    node22: true,
+                    secrets: true,
+                    jobs: true,
+                    events: events_on,
+                    narrows_egress: true,
+                },
+            )
         };
         let with = m(Some(
             serde_json::json!({ "orders.created": { "scope": "orders.read" } }),

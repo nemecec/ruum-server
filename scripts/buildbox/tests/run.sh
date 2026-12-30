@@ -14,6 +14,9 @@ TMP="$(mktemp -d)"
 unset BUILDBOX_RUN BUILDBOX_NAME
 # The memory and the disk of the machine that runs these tests decide nothing here.
 export BUILDBOX_MIN_FREE_MB=0 BUILDBOX_MIN_FREE_DISK_MB=0
+# Nor do its Docker volumes, and the caller's number of compilers is not the default.
+export BUILDBOX_DOCKER_SOCK="$TMP/docker.sock"
+unset CARGO_BUILD_JOBS
 KEYS="t$$" # the keys of this test; TMPDIR of a run is /tmp/ruum-bb-<key>
 finish() {
   local f
@@ -805,6 +808,203 @@ limited bash -c "$put" put $((9 * mb)) grown2 20
 is "$rc" 125 "a process that only got the PID of an older run does not turn the floor off"
 kill "$older"; rm -f "$BOXHOME/w/.${K}old.pid"
 cp "$HERE/supervise.py" "$TMP/box/supervise.py"
+BOXENV=()
+
+echo "== run.sh: the number of compilers (backlog O-106)"
+compilers() { box "$K" "$TMP/tree" -- "$@" bash -c 'echo "$CARGO_BUILD_JOBS"' 2>/dev/null; }
+is "$(compilers env)" 6 "cargo starts 6 compilers at most"
+BOXENV=(CARGO_BUILD_JOBS=3)
+is "$(compilers env)" 3 "... or what the caller sets for run.sh"
+BOXENV=(CARGO_BUILD_JOBS='3; echo no')
+rc=0; box "$K" "$TMP/tree" -- true >/dev/null 2>&1 || rc=$?
+is "$rc" 2 "... which must be a number"
+BOXENV=()
+is "$(compilers env CARGO_BUILD_JOBS=2)" 2 "... or what the command sets"
+
+echo "== run.sh: the Docker volumes (backlog O-105)"
+# The answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
+# its size, the label of each container that uses it, and its own label. While $FAKE/hold is there,
+# Docker does not say the sizes; with $FAKE/huge its answer is too long; with $FAKE/noexec no
+# database measures its own volume; with $FAKE/nosizes it refuses to say the sizes; while $FAKE/stuck
+# is there it does not answer what volumes there are.
+mkdir -p "$FAKE/volumes"
+cat >"$TMP/dockerd.py" <<'PY'
+import http.server, json, os, socketserver, sys, time, urllib.parse
+folder = os.environ["FAKE"] + "/volumes"
+
+def read_volumes():
+    return {n: open(f"{folder}/{n}").read().split() for n in os.listdir(folder) if not n.endswith(".new")}
+
+class Docker(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _, kind, name, _ = self.path.split("/")
+        if os.path.exists(folder + "/../noexec"):
+            return self.send_error(500)
+        if kind == "containers":  # of volume <name>, which it has at /data/<name>
+            return self.answer(201, json.dumps({"Id": name}).encode() if asked["Cmd"][-1] == "/data/" + name else b"{}")
+        self.answer(200, read_volumes()[name][0].encode() + b"\r\n")
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        while url.path == "/system/df" and os.path.exists(folder + "/../hold"):
+            open(folder + "/../held", "a").close()
+            time.sleep(0.05)
+        while url.path == "/volumes" and os.path.exists(folder + "/../stuck"):
+            open(folder + "/../asked", "a").close()
+            time.sleep(0.05)
+        if url.path == "/system/df" and os.path.exists(folder + "/../nosizes"):
+            open(folder + "/../refused", "a").close()
+            return self.send_error(500)
+        volumes = read_volumes()
+        if url.path == "/containers/json":
+            answer = [{"Id": n, "State": "running", "Labels": dict([c.split("=")]) if c != "-" else None,
+                       "Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n, "Destination": "/data/" + n}]}
+                      for n, v in volumes.items() for c in v[1].split(",")]
+        elif url.path == "/volumes":
+            answer = {"Volumes": [{"Name": n} for n in volumes]}
+        elif url.path == "/system/df" and query == {"type": "volume"}:
+            answer = {"Volumes": [
+                {"Name": n, "Labels": {v[2].partition("=")[0]: v[2].partition("=")[2]} if v[2] != "-" else None,
+                 "UsageData": {"Size": int(v[0]), "RefCount": 1}} for n, v in volumes.items()]}
+            open(folder + "/../looks", "a").write("look\n")
+        else:
+            return self.send_error(404)
+        body = json.dumps(answer).encode()
+        self.answer(200, body + b" " * (5 << 20 if os.path.exists(folder + "/../huge") else 0))
+
+    def answer(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def address_string(self):
+        return "unix"
+
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def handle_error(self, *args):  # a leader that ends, or that does not read to the end
+        pass
+
+Server(sys.argv[1], Docker).serve_forever()
+PY
+python3 "$TMP/dockerd.py" "$BUILDBOX_DOCKER_SOCK" & dockerd=$!
+until_file "$BUILDBOX_DOCKER_SOCK" || bad "control: the fake Docker does not listen"
+volume() { echo "$2 $3 $4" >"$FAKE/volumes/$1.new" && mv "$FAKE/volumes/$1.new" "$FAKE/volumes/$1"; }
+looks() { # <n>: until Docker was asked n more times
+  local want; want=$(($(wc -l <"$FAKE/looks") + $1))
+  for _ in $(seq 1 300); do (($(wc -l <"$FAKE/looks") >= want)) && return 0; sleep 0.1; done; return 1
+}
+anon=com.docker.volume.anonymous=
+: >"$FAKE/looks"
+volume first $((5 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+volume second $((5 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+volume shared $((5 * mb)) "ruum.buildbox.name=${K}v1" - # a volume with a name, which others use too
+volume nobody $((5 * mb)) - "$anon"                     # of no known key
+volume borrowed $((5 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon" # of two keys
+volume lent $((5 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
+BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
+for n in 1 2; do
+  (rc=0; box "${K}v$n" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/vol.err$n" || rc=$?; echo "$rc" >"$TMP/vol.rc$n") &
+  volruns[n]=$!
+done
+for n in 1 2; do until_file "$BOXHOME/w/${K}v$n/started" || bad "control: run $n does not start"; done
+looks 6 || bad "control: the leaders do not ask Docker"
+volume shared $((50 * mb)) "ruum.buildbox.name=${K}v1" -
+volume nobody $((50 * mb)) - "$anon"
+volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
+volume second $((6 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+looks 8
+volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon" # the other key is gone: what it wrote does not count
+volume lent $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon" # ... also when it wrote and left between two looks
+looks 8; sleep 1
+[[ ! -e "$TMP/vol.rc1" && ! -e "$TMP/vol.rc2" ]] && ok "volumes of others, and growth under the limit, stop nobody" || bad "a run was stopped for a volume that is not its own"
+volume second $((9 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+until_file "$TMP/vol.rc2"
+is "$(cat "$TMP/vol.rc2")" 125 "a run whose own volumes grow over the limit is stopped"
+has "$(cat "$TMP/vol.err2")" "its Docker volumes grew by 4 MiB to 9 MiB (BUILDBOX_MAX_VOLUME_MB=2)" "... and run.sh says why"
+# A volume that the run made itself, whatever its name.
+made="ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+volume made $((9 * mb)) "$made,ruum.buildbox.name=${K}other" "$made"
+looks 4; sleep 1
+[[ ! -e "$TMP/vol.rc1" ]] && ok "a volume that the run made and another key uses stops nobody" || bad "a run was stopped for a volume that another key uses"
+volume alone $((9 * mb)) "$made" "$made"
+until_file "$TMP/vol.rc1"
+is "$(cat "$TMP/vol.rc1")" 125 "... also for a volume that the run made"
+touch "$BOXHOME/volumes-end"; wait "${volruns[@]}"
+# What the command writes before Docker's first answer. A large database from before does not count.
+rm -f "$FAKE/volumes"/* "$BOXHOME/volumes-end"
+early() { # <case> [another user of the database]
+  volume first $((50 * mb)) "ruum.buildbox.name=${K}v1${2:+,$2}" "$anon"
+  rm -f "$FAKE/held" "$BOXHOME/w/${K}v1/started"; touch "$FAKE/hold"
+  (rc=0; box "${K}v1" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/early.err" || rc=$?; echo "$rc" >"$TMP/early.new"; mv "$TMP/early.new" "$TMP/early.$1") &
+  early=$!
+  until_file "$BOXHOME/w/${K}v1/started" && until_file "$FAKE/held" || bad "control: Docker is not asked"
+  made="ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+}
+early database
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/hold"; until_file "$TMP/early.database"
+is "$(cat "$TMP/early.database" 2>/dev/null)" 125 "what a run writes into its database before Docker's first answer counts"
+has "$(cat "$TMP/early.err")" "grew by 9 MiB to 59 MiB" "... and what was there before does not"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+early made
+volume own $((9 * mb)) "$made" "$made"
+rm "$FAKE/hold"; until_file "$TMP/early.made"
+is "$(cat "$TMP/early.made" 2>/dev/null)" 125 "... also into a volume that it made"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm -f "$BOXHOME/volumes-end" "$FAKE/volumes/own"
+touch "$FAKE/noexec"
+early unknown
+rm "$FAKE/hold"; looks 4; sleep 1
+[[ ! -e "$TMP/early.unknown" ]] && ok "a database that could not be measured before the command has the size of the first look" || bad "a run was stopped for what was in its database before"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end" "$FAKE/noexec"
+# Who else uses a volume is remembered from every answer: one before the command, and one of a look
+# that fails later.
+early lent "ruum.buildbox.name=${K}other"
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/hold"; looks 4; sleep 1
+[[ ! -e "$TMP/early.lent" ]] && ok "what another key wrote stops nobody, when it was seen before the command only" || bad "a run was stopped for what another key wrote before the first look"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+early failed
+rm "$FAKE/hold"; looks 4
+touch "$FAKE/nosizes"; volume first $((50 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
+until_file "$FAKE/refused" || bad "control: no look fails"
+rm "$FAKE/refused"; until_file "$FAKE/refused" # this look, or the one before, saw the other key
+rm "$FAKE/refused"; until_file "$FAKE/refused"
+volume first $((59 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
+rm "$FAKE/nosizes"; looks 4; sleep 1
+[[ ! -e "$TMP/early.failed" ]] && ok "... or in a look that failed" || bad "a run was stopped for what another key wrote during a look that failed"
+touch "$BOXHOME/volumes-end"; wait "$early"; rm "$BOXHOME/volumes-end"
+# A signal while Docker does not answer before the command.
+touch "$FAKE/stuck"; rm -f "$BOXHOME/w/${K}v1/started"
+(rc=0; box "${K}v1" "$TMP/tree" -- touch started >/dev/null 2>&1 || rc=$?; echo "$rc" >"$TMP/stuck.rc") & early=$!
+until_file "$FAKE/asked" || bad "control: Docker is not asked before the command"
+began=$SECONDS; box "${K}v1" --kill >/dev/null 2>&1; wait "$early"
+((SECONDS - began < 10)) && ok "--kill does not wait for a Docker that does not answer" || bad "--kill waited $((SECONDS - began)) s for Docker"
+[[ "$(cat "$TMP/stuck.rc")" == 143 && ! -e "$BOXHOME/w/${K}v1/started" ]] && ok "... and the command does not start" || bad "the command started, or its status is $(cat "$TMP/stuck.rc")"
+rm "$FAKE/stuck"
+touch "$FAKE/huge"
+rc=0; box "${K}v1" "$TMP/tree" -- sleep 1 >/dev/null 2>"$TMP/e" || rc=$?
+is "$rc" 0 "an answer of Docker that is too long does not stop the run"
+has "$(cat "$TMP/e")" "Docker answers with more than 4 MiB" "... and run.sh says so"
+rm "$FAKE/huge"
+# Without an answer of Docker the run goes on, and the other guards work.
+kill "$dockerd"; rm -f "$BUILDBOX_DOCKER_SOCK"
+BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2)
+rc=0; box "${K}v1" "$TMP/tree" -- sleep 1 >/dev/null 2>"$TMP/e" || rc=$?
+is "$rc" 0 "without an answer of Docker the run goes on"
+has "$(cat "$TMP/e")" "the volumes of this run are not measured" "... and run.sh says so"
+BOXENV+=(BUILDBOX_MAX_DISK_MB=1)
+rc=0; box "${K}v1" "$TMP/tree" -- bash -c "$put" put $((3 * mb)) grown 20 >/dev/null 2>&1 || rc=$?
+is "$rc" 125 "... and its files still count"
+rm -rf "$FAKE/volumes" "$BOXHOME/volumes-end"
+for n in 1 2; do box "${K}v$n" --stop >/dev/null 2>&1; done
 BOXENV=()
 
 echo "== mutation_check.sh: compiler killed vs compile error (backlog B-78)"
