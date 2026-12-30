@@ -118,13 +118,14 @@ async function loadSpacePeople(tenantId: string): Promise<SpacePeople> {
 
 /**
  * A name as it reads, to compare names: without letter case, the form of the characters (NFKC),
- * characters that do not show, marks that belong to no letter, and extra spaces.
+ * characters that do not show, marks that belong to no letter, and extra spaces. The three blanks of
+ * `ui/untrusted/hidden.ts` count as spaces.
  */
 function nameKey(name: string): string {
   const lower = name.normalize('NFKC').toLowerCase() // i18n-ignore: names compared without case, never shown
   return lower
     .normalize('NFKC')
-    .replace(/\s+/gu, ' ')
+    .replace(/[\s\u2800\u{1D159}\uFFFC]+/gu, ' ')
     .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{M}]/gu, '')
     .replace(/ +/g, ' ')
     .trim()

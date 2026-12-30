@@ -5,12 +5,14 @@
  * Characters that change how text reads without being seen (Trojan Source, review U-2a): format
  * and direction controls (U+202A..U+202E, U+2066..U+2069, U+200E/F), zero-width characters and
  * the other default-ignorable characters (fillers, variation selectors), control characters,
- * separators, and spaces other than U+0020.
+ * separators, and spaces other than U+0020. Also three characters that Unicode does not count to
+ * these and that show as nothing or as a gap: U+2800 (Braille blank), U+1D159 (null note head) and
+ * U+FFFC (object replacement).
  * U+27E8, the bracket of the marker below, is in the list so that untrusted text cannot fake a
  * marker.
  */
-const HIDDEN_ALL = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/gu
-const HIDDEN_ONE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/u
+const HIDDEN_ALL = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8\u2800\u{1D159}\uFFFC]/gu
+const HIDDEN_ONE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8\u2800\u{1D159}\uFFFC]/u
 const KEEP = new Set([' ', '\n', '\t'])
 /** In a name (`strict`), only a single space between other characters stays as it is. */
 const KEEP_NAME = new Set([' '])

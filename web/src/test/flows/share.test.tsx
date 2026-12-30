@@ -172,6 +172,8 @@ describe('share dialog', () => {
   it.each([
     ['a character that does not show', 'Grace Hopper\u200b', 'grace hopper'],
     ['a second space', 'Grace  Hopper', 'grace hopper'],
+    ['a blank that is no space', 'Grace\u2800Hopper', 'grace hopper'],
+    ['blanks at the end', 'Grace Hopper\u2800\u{1D159}\uFFFC', 'grace hopper'],
     ['a mark on a space', 'Grace \u0301Hopper', 'grace hopper'],
     ['another form of its letters', 'Ｇrace Hopper', 'grace hopper'],
     ['a letter in two parts', 'Zo\u0065\u0308 Hopper', 'hopper', 'Zo\u00eb Hopper'],
