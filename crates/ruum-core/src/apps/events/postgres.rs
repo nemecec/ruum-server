@@ -1374,14 +1374,12 @@ impl EventStore for PgEventStore {
     async fn erase_pending(&self, budget: u32) -> Result<bool> {
         let mut budget = budget;
         let mut pending = false;
-        let (mut after, mut last) = (None, None);
+        // The pass takes the jobs that are there at the start: one that failed goes to the end of the
+        // queue, so that it never holds up the others, and waits for the next pass.
+        let last = self.last_erasure_job().await?;
+        let mut after = None;
         while budget > 0 {
             let jobs = self.erasure_jobs(after).await?;
-            // The jobs that were there at the start: one that failed goes to the end of the queue,
-            // so that it never holds up the others, and waits for the next pass.
-            if last.is_none() {
-                last = self.last_erasure_job().await?;
-            }
             after = jobs.last().map(|j| j.4);
             if jobs.is_empty() {
                 break;
