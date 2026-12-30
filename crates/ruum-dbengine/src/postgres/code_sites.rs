@@ -42,12 +42,12 @@ macro_rules! text_query {
 
 /// Where the functions `$1` are used, and which relations have a trigger that calls no function of
 /// `$2` (the harmless ones) or a rule (`_RETURN` is the query of a view; Postgres refuses the name for
-/// every other rule). `rel` is null for an object that is of no relation: an operator, a cast, a type,
-/// the check of a domain. Every policy counts: it can read other relations, and what a view or another
-/// policy there calls is no dependency of this one. A default (also of a
-/// domain), a check and the WHEN of a trigger can also
-/// read rows through a built-in function that takes a query or the name of a table as text
-/// (`text_query`).
+/// every other rule). `rel` is null for an object that is of no relation (an operator, a cast, a type,
+/// the check of a domain), and for extended statistics and the key of a partitioned table: Postgres
+/// reads these also for changes that touch no row. `planned`: see [`CodeSites::planned`]. Every policy
+/// counts: it can read other relations, and what a view or another policy there calls is no dependency
+/// of this one. A default (also of a domain), a check and the WHEN of a trigger can also read rows
+/// through a built-in function that takes a query or the name of a table as text (`text_query`).
 const SITES: &str = concat!(
     "
 with uses as (
@@ -71,44 +71,47 @@ with uses as (
            when 'pg_catalog.pg_policy'::pg_catalog.regclass::pg_catalog.oid then
              (select y.polrelid from pg_catalog.pg_policy y where y.oid operator(pg_catalog.=) u.objid)
            when 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid then
-             coalesce((select i.indrelid from pg_catalog.pg_index i
-                        where i.indexrelid operator(pg_catalog.=) u.objid), u.objid)
-         end as rel
+             (select i.indrelid from pg_catalog.pg_index i where i.indexrelid operator(pg_catalog.=) u.objid)
+         end as rel,
+         u.classid operator(pg_catalog.=) any (array[
+           'pg_catalog.pg_class'::pg_catalog.regclass, 'pg_catalog.pg_constraint'::pg_catalog.regclass
+         ]::pg_catalog.oid[]) as planned
     from uses u
   union all
-  select t.tgrelid from pg_catalog.pg_trigger t
+  select t.tgrelid, false from pg_catalog.pg_trigger t
    where not t.tgisinternal and t.tgfoid operator(pg_catalog.<>) all ($2::pg_catalog.oid[])
   union all
-  select r.ev_class from pg_catalog.pg_rewrite r
+  select r.ev_class, false from pg_catalog.pg_rewrite r
    where r.rulename operator(pg_catalog.<>) '_RETURN'
      and r.ev_class operator(pg_catalog.>=) 16384::pg_catalog.oid
   union all
-  select y.polrelid from pg_catalog.pg_policy y
+  select y.polrelid, false from pg_catalog.pg_policy y
   union all
-  select ad.adrelid from pg_catalog.pg_attrdef ad
+  select ad.adrelid, false from pg_catalog.pg_attrdef ad
    where pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) operator(pg_catalog.~) ",
     text_query!(),
     "
   union all
-  select nullif(k.conrelid, 0::pg_catalog.oid) from pg_catalog.pg_constraint k
+  select nullif(k.conrelid, 0::pg_catalog.oid), true from pg_catalog.pg_constraint k
    where k.contype operator(pg_catalog.=) 'c'
      and pg_catalog.pg_get_expr(k.conbin, k.conrelid) operator(pg_catalog.~) ",
     text_query!(),
     "
   union all
   -- The default of a domain: a column of the type can be in any table.
-  select null::pg_catalog.oid from pg_catalog.pg_type y
+  select null::pg_catalog.oid, false from pg_catalog.pg_type y
    where pg_catalog.pg_get_expr(y.typdefaultbin, 0::pg_catalog.oid) operator(pg_catalog.~) ",
     text_query!(),
     "
   union all
-  select t.tgrelid from pg_catalog.pg_trigger t
+  select t.tgrelid, false from pg_catalog.pg_trigger t
    where t.tgqual is not null
      and pg_catalog.pg_get_triggerdef(t.oid) operator(pg_catalog.~) ",
     text_query!(),
     "
 )
-select distinct s.rel::pg_catalog.int8 as rel from sites s"
+select s.rel::pg_catalog.int8 as rel, pg_catalog.bool_or(s.planned) as planned
+  from sites s group by s.rel"
 );
 
 /// Whoever owns it: the platform makes none, and Postgres lets only a superuser make one.
@@ -153,6 +156,9 @@ pub(super) async fn read(conn: &mut PgConnection, owner: &str) -> Result<CodeSit
         match r.get::<Option<i64>, _>("rel") {
             Some(oid) => {
                 sites.relations.insert(oid as u32);
+                if r.get("planned") {
+                    sites.planned.insert(oid as u32);
+                }
             }
             None => sites.anywhere = true,
         }

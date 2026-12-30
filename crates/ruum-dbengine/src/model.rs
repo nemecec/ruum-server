@@ -208,7 +208,11 @@ pub struct CodeSites {
     /// The OIDs of the relations where a write can start such a function (a trigger, a default, a
     /// check, a policy, an index) or that have a rule.
     pub relations: std::collections::BTreeSet<u32>,
-    /// An operator, a cast, a type or the check of a domain calls one: any statement can start it.
+    /// Those of [`Self::relations`] where an index or a check calls one. Postgres can work out such an
+    /// expression while it plans a query over the table, also a query of its own for a foreign key.
+    pub planned: std::collections::BTreeSet<u32>,
+    /// An operator, a cast, a type, the check of a domain, extended statistics or the key of a
+    /// partitioned table calls one: any statement can start it.
     pub anywhere: bool,
     /// The database has an enabled event trigger: every schema change starts it.
     pub events: bool,

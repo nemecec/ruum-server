@@ -25,7 +25,7 @@
 //! ([`DatabaseEngine::truncate_tables`]).
 
 use super::postgres_mask::{ClassMap, VIEW_LIMITS};
-use super::rules::{self, Refusal, RefusalCode, SecretReach};
+use super::rules::{self, Refusal, RefusalCode, RowCode, SecretReach};
 use super::{AgentAccess, own_schema, refusal_error};
 use crate::actor::Context;
 use crate::authz::{self, Role};
@@ -162,9 +162,11 @@ pub async fn check_secret_reach(
 /// - a change that names such a function where it can be a call ([`rules::called_names`]);
 /// - rows, a rename or a retype in a table where a write starts one (a trigger, a rule, a default, a
 ///   check, an index), also in the tables that the change goes on to through foreign keys and in child
-///   tables. A schema change that goes through the rows of a table counts as well
-///   ([`rules::runs_code_of_rows`]);
-/// - when an operator, a cast or a type calls one: every change but a drop, a comment and a view;
+///   tables. A schema change that writes a table again or checks its rows counts as well, and a new or
+///   checked foreign key also in the table that it refers to. A write of rows counts there when an
+///   index or a check calls one ([`rules::row_code`], [`CodeSites::planned`]);
+/// - when an operator, a cast, a type or the key of a partitioned table calls one: every change but a
+///   drop, a comment and a view;
 /// - when the database has an event trigger: every change.
 ///
 /// Not refused: a trigger that only stamps the new row (`updated_at`), and a change that reaches none
@@ -191,7 +193,7 @@ pub async fn check_code_reach(
     let (reach, rows, words, called) = tokio::task::spawn_blocking(move || {
         (
             rules::secret_reach(engine, &text),
-            rules::runs_code_of_rows(engine, &text),
+            rules::row_code(engine, &text),
             rules::statement_words(engine, &text),
             rules::called_names(engine, &text),
         )
@@ -205,7 +207,7 @@ pub async fn check_code_reach(
                 .catalog(db)
                 .await
                 .map_err(|e| super::engine_problem(e, false))?;
-            reaches_code(&sites, &words, &catalog)
+            reaches_code(&sites, &words, &catalog, rows)
         }
     };
     if !starts {
@@ -223,12 +225,11 @@ pub async fn check_code_reach(
 }
 
 /// Whether a change starts a function of the database, as far as its words say; `None` when the tables
-/// that it names decide ([`reaches_code`]). `rows`: it goes through the rows of a table
-/// ([`rules::runs_code_of_rows`]).
+/// that it names decide ([`reaches_code`]). `rows`: see [`rules::row_code`].
 fn starts_code(
     sites: &CodeSites,
     reach: SecretReach,
-    rows: bool,
+    rows: RowCode,
     called: Option<&BTreeSet<String>>,
 ) -> Option<bool> {
     if sites.events {
@@ -247,15 +248,60 @@ fn starts_code(
     {
         return Some(true);
     }
-    (reach == SecretReach::Nothing && !rows).then_some(false)
+    (reach == SecretReach::Nothing && rows == RowCode::Nothing).then_some(false)
 }
 
-/// Whether a write to a table that `words` can mean starts code. In every schema: a change can name a
-/// table with its schema.
-fn reaches_code(sites: &CodeSites, words: &BTreeSet<String>, catalog: &Catalog) -> bool {
+/// Whether a change of a table that `words` can mean starts code. In every schema: a change can name a
+/// table with its schema. Postgres looks into the tables that such a table refers to with queries of
+/// its own; `rows` says what counts there ([`rules::row_code`]).
+fn reaches_code(
+    sites: &CodeSites,
+    words: &BTreeSet<String>,
+    catalog: &Catalog,
+    rows: RowCode,
+) -> bool {
+    let has = |code: &BTreeSet<u32>, t: &CatalogTable| t.oid.is_none_or(|oid| code.contains(&oid));
     let named = |t: &CatalogTable| words.contains(&t.name.to_lowercase());
-    reached_relations(catalog, named)
-        .any(|t| t.oid.is_none_or(|oid| sites.relations.contains(&oid)))
+    let reached: Vec<&CatalogTable> = reached_relations(catalog, named).collect();
+    if reached.iter().any(|t| has(&sites.relations, t)) {
+        return true;
+    }
+    let there = match rows {
+        RowCode::Nothing | RowCode::Own => return false,
+        RowCode::Referred => &sites.planned,
+        RowCode::Both => &sites.relations,
+    };
+    referred_tables(catalog, &reached)
+        .iter()
+        .any(|t| has(there, t))
+}
+
+/// The tables that `from` refer to with a foreign key, and their child tables at every depth.
+fn referred_tables<'a>(catalog: &'a Catalog, from: &[&CatalogTable]) -> Vec<&'a CatalogTable> {
+    let names: BTreeSet<(&str, &str)> = from
+        .iter()
+        .flat_map(|t| &t.foreign_keys)
+        .map(|f| (f.references_schema.as_str(), f.references_table.as_str()))
+        .collect();
+    let mut found: Vec<&CatalogTable> = catalog
+        .tables
+        .iter()
+        .filter(|t| names.contains(&(t.schema.as_str(), t.name.as_str())))
+        .collect();
+    let mut oids: BTreeSet<u32> = found.iter().filter_map(|t| t.oid).collect();
+    loop {
+        let more: Vec<&CatalogTable> = catalog
+            .tables
+            .iter()
+            .filter(|t| t.oid.is_some_and(|oid| !oids.contains(&oid)))
+            .filter(|t| t.parents.iter().any(|p| oids.contains(p)))
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        oids.extend(more.iter().filter_map(|t| t.oid));
+        found.extend(more);
+    }
 }
 
 /// The definitions of the views that a statement names and of the views that they read, for
@@ -803,28 +849,82 @@ mod tests {
             ..CodeSites::default()
         };
         for (sites, reach, rows, called, want) in [
-            (code(false, false), Nothing, false, None, Some(false)),
-            (code(false, false), Nothing, false, Some(&none), Some(false)),
-            (code(false, false), Nothing, true, Some(&none), None),
-            (code(false, false), Nothing, true, Some(&leak), Some(true)),
-            (code(false, false), Nothing, false, Some(&leak), Some(true)),
-            (code(false, false), Names, false, Some(&none), None),
-            (code(false, false), Rows, false, Some(&none), None),
+            (
+                code(false, false),
+                Nothing,
+                RowCode::Nothing,
+                None,
+                Some(false),
+            ),
+            (
+                code(false, false),
+                Nothing,
+                RowCode::Nothing,
+                Some(&none),
+                Some(false),
+            ),
+            (code(false, false), Nothing, RowCode::Own, Some(&none), None),
+            (
+                code(false, false),
+                Nothing,
+                RowCode::Own,
+                Some(&leak),
+                Some(true),
+            ),
+            (
+                code(false, false),
+                Nothing,
+                RowCode::Nothing,
+                Some(&leak),
+                Some(true),
+            ),
+            (
+                code(false, false),
+                Names,
+                RowCode::Nothing,
+                Some(&none),
+                None,
+            ),
+            (
+                code(false, false),
+                Rows,
+                RowCode::Nothing,
+                Some(&none),
+                None,
+            ),
             (
                 code(false, false),
                 Everything,
-                false,
+                RowCode::Nothing,
                 Some(&none),
                 Some(true),
             ),
-            (code(false, true), Nothing, false, None, Some(false)),
-            (code(false, true), Nothing, false, Some(&none), Some(true)),
-            (code(true, false), Nothing, false, None, Some(true)),
+            (
+                code(false, true),
+                Nothing,
+                RowCode::Nothing,
+                None,
+                Some(false),
+            ),
+            (
+                code(false, true),
+                Nothing,
+                RowCode::Nothing,
+                Some(&none),
+                Some(true),
+            ),
+            (
+                code(true, false),
+                Nothing,
+                RowCode::Nothing,
+                None,
+                Some(true),
+            ),
         ] {
             assert_eq!(
                 starts_code(&sites, reach, rows, called),
                 want,
-                "{sites:?} {reach:?} {rows} {called:?}"
+                "{sites:?} {reach:?} {rows:?} {called:?}"
             );
         }
     }
@@ -845,10 +945,62 @@ mod tests {
         };
         let reached = |sql: &str| {
             let words = rules::statement_words(EngineKind::Postgres, sql);
-            reaches_code(&sites, &words, &catalog)
+            reaches_code(&sites, &words, &catalog, RowCode::Referred)
         };
         assert!(reached("insert into h.pots (id) values (1)"));
         assert!(!reached("insert into notes (id) values (1)"));
+    }
+
+    /// T-573: the tables that a changed table refers to, with their child tables: what counts there
+    /// depends on the change.
+    #[test]
+    fn code_on_a_referred_table_is_reached() {
+        use RowCode::{Both, Own, Referred};
+        let refers = |t: CatalogTable, to: &str| CatalogTable {
+            foreign_keys: vec![ForeignKey {
+                actions: String::new(),
+                columns: vec!["r".into()],
+                references_schema: "public".into(),
+                references_table: to.into(),
+                references_columns: vec!["id".into()],
+            }],
+            ..t
+        };
+        let catalog = Catalog {
+            tables: vec![
+                refers(table(1, "cups", &["id", "r"], &[]), "mugs"),
+                table(2, "mugs", &["id"], &[]),
+                table(3, "mugs_1", &["id"], &[2]),
+                table(4, "mugs_1_1", &["id"], &[3]),
+                refers(table(5, "lids", &["id", "r"], &[]), "mugs"),
+                table(6, "notes", &["id"], &[]),
+            ],
+        };
+        let words = rules::statement_words(EngineKind::Postgres, "alter table cups");
+        for (relation, planned, rows, want) in [
+            (2, false, Both, true),
+            (2, false, Referred, false),
+            (2, true, Referred, true),
+            (2, true, Own, false),
+            (2, true, RowCode::Nothing, false),
+            (4, false, Both, true),
+            (4, true, Referred, true),
+            // Another table that refers to the same one, and one that nothing leads to.
+            (5, true, Both, false),
+            (6, true, Both, false),
+        ] {
+            let relations: BTreeSet<u32> = [relation].into();
+            let sites = CodeSites {
+                planned: relations.iter().copied().filter(|_| planned).collect(),
+                relations,
+                ..CodeSites::default()
+            };
+            assert_eq!(
+                reaches_code(&sites, &words, &catalog, rows),
+                want,
+                "{relation} {planned} {rows:?}"
+            );
+        }
     }
 
     /// Defaults of another table, which the approval does not bind.

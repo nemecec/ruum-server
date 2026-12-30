@@ -3106,7 +3106,7 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
              create table beds (id integer primary key, box integer references boxes on delete set null, name text);\n\
              create trigger beds_copy before update on beds for each row execute function copy_key();\n\
              create table tags (id integer primary key, name text default leak());\n\
-             create function seen(text) returns boolean language plpgsql immutable as \
+             create function seen(text) returns boolean language plpgsql immutable set search_path = public as \
                $$ begin return leak() is not null; end $$;\n\
              create table jars (id integer primary key, name text);\n\
              insert into jars values (1, 'a');\n\
@@ -3119,7 +3119,15 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
              alter table trays force row level security;\n\
              create policy trays_p on trays with check ((select k from last_key) is null);\n\
              create table notes (id integer primary key, name text);\n\
-             alter table notes add constraint notes_id check (id > 0) not valid",
+             alter table notes add constraint notes_id check (id > 0) not valid;\n\
+             create table shelves (id integer primary key, tray integer);\n\
+             create table racks (id integer primary key, tray integer);\n\
+             alter table racks add constraint racks_tray foreign key (tray) references trays not valid;\n\
+             create table mugs (id integer primary key);\n\
+             create index mugs_seen on mugs (id) where seen('a');\n\
+             create table cups (id integer primary key, mug integer references mugs);\n\
+             create table halls (id integer primary key);\n\
+             create table hooks (id integer default 2 references halls on delete set default references mugs)",
         ),
         &[("public.keys.k", DataClass::Secret)],
     );
@@ -3146,6 +3154,18 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
         "alter table jars add column u small",
         // Through the view that a policy reads.
         "insert into trays values (1)",
+        // A new foreign key goes through the rows of both tables, and so does an old one that nobody
+        // checked or whose column gets another type.
+        "alter table trays add constraint f foreign key (id) references shelves",
+        "alter table shelves add constraint f foreign key (tray) references trays",
+        "alter table shelves add column other integer default 1 references trays",
+        "alter table racks validate constraint racks_tray",
+        "alter table racks alter column tray type bigint",
+        // Postgres reads the checks of the table, or the index of the referred table.
+        "alter table jars alter column name set not null",
+        "insert into cups values (1, 1)",
+        // The delete sets a column of `hooks` to its default, and that column refers to `mugs` too.
+        "delete from halls where id = 1",
         // Through a foreign key: the delete updates `beds`.
         "delete from boxes where id = 1",
     ] {
@@ -3178,6 +3198,26 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
             "0007_constant",
             "alter table jars add column size integer not null default 1",
         ),
+        (
+            "0007_key",
+            "alter table shelves add constraint f foreign key (tray) references notes",
+        ),
+        (
+            "0007_key_not_valid",
+            "alter table shelves add constraint f foreign key (tray) references trays not valid",
+        ),
+        (
+            "0007_not_null",
+            "alter table notes alter column name set not null",
+        ),
+        ("0007_referred", "insert into racks values (1, 1)"),
+        // Nothing here looks into the referred table.
+        (
+            "0007_own",
+            "alter table racks alter column tray set not null; alter table racks add column n serial",
+        ),
+        ("0007_read", "select * from cups; truncate cups"),
+        ("0007_index", "create index notes_name on notes (name)"),
     ] {
         approval(
             db.apply_migration(&ac, node, req(name, up), "")
@@ -3222,6 +3262,7 @@ async fn an_agents_change_never_starts_a_function_beside_a_secret_on_postgres() 
     for sql in [
         "alter table notes alter column name set default leak()",
         "alter table jars validate constraint jars_seen",
+        "alter table shelves add constraint f foreign key (tray) references trays",
     ] {
         let e = query(db, &ac, node, statement(sql))
             .await

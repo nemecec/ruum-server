@@ -771,7 +771,7 @@ async fn each_place_that_starts_a_function_is_found() {
         catalog.table("public", "t").unwrap().oid.unwrap()
     };
     // The table `t`, or (`None`) no table that can be named.
-    let cases: [(&str, &str, Option<u32>); 17] = [
+    let cases: [(&str, &str, Option<u32>); 19] = [
         (
             "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW WHEN (f(NEW.n) > 0) \
              EXECUTE FUNCTION stamp()",
@@ -858,12 +858,26 @@ async fn each_place_that_starts_a_function_is_found() {
             "DROP CAST (pair AS integer); DROP FUNCTION p(pair); DROP TYPE pair",
             None,
         ),
+        // Postgres reads these two also for a change that touches no row.
+        (
+            "CREATE TABLE parts (id integer) PARTITION BY RANGE (f(id))",
+            "DROP TABLE parts",
+            None,
+        ),
+        (
+            "CREATE STATISTICS x ON (f(n)), id FROM t",
+            "DROP STATISTICS x",
+            None,
+        ),
     ];
     for (make, drop, want) in cases {
         as_owner(&engine, &f, make).await;
         let sites = engine.code_sites(f.db()).await.unwrap();
         assert_eq!(sites.relations.iter().next().copied(), want, "{make}");
         assert_eq!(sites.anywhere, want.is_none(), "{make}");
+        // What the plan of a query over the table can work out: an index or a check.
+        let planned = want.is_some() && (make.contains(" CHECK ") || make.contains(" INDEX "));
+        assert_eq!(sites.planned.contains(&oid), planned, "{make}");
         as_owner(&engine, &f, drop).await;
         let sites = engine.code_sites(f.db()).await.unwrap();
         assert!(
