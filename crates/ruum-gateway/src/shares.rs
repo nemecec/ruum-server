@@ -23,12 +23,19 @@ pub(crate) trait Started {
     fn started(&self) -> Instant;
 }
 
+/// What one tenant holds.
+struct Held {
+    n: usize,
+    /// The start of its oldest entry at the last look, or of its first one after that.
+    oldest: Instant,
+}
+
 pub(crate) struct Shares<K, V> {
     max: usize,
     max_of_tenant: usize,
     window: Duration,
     entries: HashMap<(TenantId, K), V>,
-    of_tenant: HashMap<TenantId, usize>,
+    of_tenant: HashMap<TenantId, Held>,
     /// The last look for entries whose window ended, and the start of the oldest that stayed. A
     /// look reads every entry, so refusals share one ([`Shares::look_every`]).
     looked: Option<(Instant, Instant)>,
@@ -51,9 +58,15 @@ impl<K: Hash + Eq + Copy, V: Started> Shares<K, V> {
         self.window / 60
     }
 
+    /// What the tenant holds, when that is its whole share.
+    fn full_share(&self, tenant: TenantId) -> Option<&Held> {
+        self.of_tenant
+            .get(&tenant)
+            .filter(|h| h.n >= self.max_of_tenant)
+    }
+
     fn full(&self, tenant: TenantId) -> bool {
-        self.entries.len() >= self.max
-            || self.of_tenant.get(&tenant).copied().unwrap_or(0) >= self.max_of_tenant
+        self.entries.len() >= self.max || self.full_share(tenant).is_some()
     }
 
     /// Whether `key` has a place or can get one now. `Err`: no place can be free sooner than this.
@@ -70,7 +83,12 @@ impl<K: Hash + Eq + Copy, V: Started> Shares<K, V> {
                 return Ok(());
             }
         }
-        let oldest = self.looked.map_or(now, |(_, oldest)| oldest);
+        // A full share waits for an entry of its own tenant; an older one of another does not help.
+        let oldest = match (self.full_share(tenant), self.looked) {
+            (Some(held), _) => held.oldest,
+            (None, Some((_, oldest))) => oldest,
+            (None, None) => now,
+        };
         Err(self
             .window
             .saturating_sub(now.saturating_duration_since(oldest)))
@@ -79,14 +97,22 @@ impl<K: Hash + Eq + Copy, V: Started> Shares<K, V> {
     fn drop_ended(&mut self, now: Instant) {
         let (window, of_tenant) = (self.window, &mut self.of_tenant);
         let mut oldest = now;
+        for held in of_tenant.values_mut() {
+            held.oldest = now;
+        }
         self.entries.retain(|(tenant, _), v| {
             let live = now.saturating_duration_since(v.started()) < window;
             if live {
                 oldest = oldest.min(v.started());
-            } else if let Some(n) = of_tenant.get_mut(tenant) {
-                *n -= 1;
-                if *n == 0 {
-                    of_tenant.remove(tenant);
+            }
+            if let Some(held) = of_tenant.get_mut(tenant) {
+                if live {
+                    held.oldest = held.oldest.min(v.started());
+                } else {
+                    held.n -= 1;
+                    if held.n == 0 {
+                        of_tenant.remove(tenant);
+                    }
                 }
             }
             live
@@ -102,8 +128,13 @@ impl<K: Hash + Eq + Copy, V: Started> Shares<K, V> {
     pub(crate) fn entry(&mut self, tenant: TenantId, key: K, new: impl FnOnce() -> V) -> &mut V {
         let of_tenant = &mut self.of_tenant;
         self.entries.entry((tenant, key)).or_insert_with(|| {
-            *of_tenant.entry(tenant).or_default() += 1;
-            new()
+            let v = new();
+            let held = of_tenant.entry(tenant).or_insert(Held {
+                n: 0,
+                oldest: v.started(),
+            });
+            held.n += 1;
+            v
         })
     }
 
@@ -146,7 +177,24 @@ mod tests {
         // The place of the ended window is free, the other is not.
         assert!(put(&mut s, a, 3, t0 + WINDOW).is_ok());
         assert!(put(&mut s, a, 4, t0 + WINDOW).is_err());
-        assert_eq!(s.of_tenant[&a], 2);
+        assert_eq!(s.of_tenant[&a].n, 2);
+    }
+
+    #[test]
+    fn a_full_share_waits_for_the_tenants_own_oldest() {
+        let mut s: Shares<u32, At> = Shares::new(3, 1, WINDOW);
+        let (a, b, c) = (TenantId::new(), TenantId::new(), TenantId::new());
+        let t0 = Instant::now();
+        let later = t0 + WINDOW / 2;
+        s.entry(b, 1, || At(t0));
+        s.entry(a, 1, || At(later));
+        assert_eq!(s.room(a, 2, later), Err(WINDOW));
+        // Also at a refusal that shares the look of another tenant.
+        assert_eq!(s.room(b, 2, later), Err(WINDOW / 2));
+        // Nobody has a place: the oldest entry of all counts, but not for a full share.
+        s.entry(c, 1, || At(later));
+        assert_eq!(s.room(TenantId::new(), 1, later), Err(WINDOW / 2));
+        assert_eq!(s.room(c, 2, later), Err(WINDOW));
     }
 
     #[test]

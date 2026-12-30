@@ -3382,6 +3382,108 @@ mod tests {
             ));
         }
 
+        /// The gateway passes only what this route calls foreign: a token that Ruum signed for a
+        /// running app never is, of whatever kind and also after its end.
+        #[tokio::test]
+        async fn tokens_of_the_runtime_are_the_platforms_own() {
+            use ruum_core::apps::runtime_tokens::{BindingTokenClaims, CallTicketClaims, Workload};
+            use ruum_core::apps::workload_tokens::WorkloadTokenIssuer;
+            use ruum_core::identity::app_sign_in::AppBinding;
+            use ruum_core::identity::app_sign_in::wire::{AgentAnswer, AgentRequest};
+            use ruum_core::identity::{JwtTokenIssuer, issue_user_token};
+            use ruum_core::{NodeId, UserId};
+
+            const ISSUER: &str = "https://ruum.test";
+            let mut state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            let issuer = Arc::new(WorkloadTokenIssuer::generate(ISSUER));
+            state.services.workload_tokens = Some(issuer.clone());
+            let app = routes(state.clone());
+
+            let identity = WorkloadIdentity {
+                tenant: q.tenant_id,
+                app: q.app_id,
+                deployment: q.deployment_id,
+                environment: ruum_core::runtime::Environment::Live,
+            };
+            let w = Workload {
+                tenant: q.tenant_id,
+                app: q.app_id,
+                principal: q.app_id.0,
+                deployment: q.deployment_id,
+                environment: AppEnv::Live,
+            };
+            let mut ended = issuer.claims(&identity);
+            ended.iat -= 7200;
+            ended.nbf -= 7200;
+            ended.exp = ended.iat + 60;
+            let of_ruum = [
+                ("workload", issuer.issue(&identity)),
+                ("ended workload", issuer.sign(&ended)),
+                (
+                    "delegated",
+                    issuer.sign_delegated(&w, vec!["doc".into()], uuid::Uuid::now_v7(), None),
+                ),
+                (
+                    "binding",
+                    issuer.sign_binding_token(&BindingTokenClaims::new(
+                        ISSUER,
+                        &w,
+                        NodeId::new(),
+                        uuid::Uuid::now_v7(),
+                        "orders".into(),
+                        vec!["orders.read".into()],
+                        None,
+                        None,
+                        Vec::new(),
+                    )),
+                ),
+                (
+                    "call ticket",
+                    issuer.sign_call_ticket(&CallTicketClaims::new(
+                        ISSUER,
+                        &w,
+                        NodeId::new(),
+                        uuid::Uuid::now_v7(),
+                        "orders".into(),
+                        vec!["orders.read".into()],
+                        None,
+                        Vec::new(),
+                    )),
+                ),
+            ];
+            let ask_agent = async |token: String| {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(format!("{PREFIX}/agent"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&AgentRequest {
+                            binding: AppBinding::preview(q.tenant_id, q.app_id, q.deployment_id),
+                            token,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let answer = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(answer.status(), StatusCode::OK);
+                let body = http_body_util::BodyExt::collect(answer.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                serde_json::from_slice::<AgentAnswer>(&body).unwrap()
+            };
+            for (kind, token) in of_ruum {
+                let answer = ask_agent(token.unwrap().expose().to_string()).await;
+                assert!(matches!(answer, AgentAnswer::Platform), "{kind}");
+            }
+
+            // The same algorithm with a key that is not Ruum's is the app's own.
+            let other = JwtTokenIssuer::generate(ISSUER, ISSUER);
+            let own = issue_user_token(&other, UserId::new(), 60).unwrap();
+            assert!(matches!(ask_agent(own).await, AgentAnswer::Foreign));
+        }
+
         #[tokio::test]
         async fn agent_answer_propagates_authz_internal_errors_as_500() {
             use ruum_core::authz::{
