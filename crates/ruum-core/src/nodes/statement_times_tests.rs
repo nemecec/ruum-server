@@ -335,3 +335,166 @@ async fn the_longest_statements_of_a_large_workspace(pool: sqlx::PgPool) {
     timed("list the trash", s.nodes.list_trash(&c, false, page())).await;
     timed("purge the big folder", s.nodes.purge(&c, NodeId(big))).await;
 }
+
+/// The move of a flat folder with as many member links as one move carries
+/// (`rules::MAX_MOVE_MEMBER_LINKS`), by a person and by an agent with a scope, on SpiceDB (or, when
+/// it is not configured, on the engine in memory). Run it as the module docs say, with this name.
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "a measurement; see the module docs"]
+async fn the_move_of_a_folder_with_many_member_links(pool: sqlx::PgPool) {
+    use super::{MoveRequest, NodeStore as _, rules};
+    use crate::authz::spicedb::{SpiceDbAuthz, SpiceDbConfig};
+    use crate::authz::{Authz, ObjectRef, RelationshipUpdate, Role, Scope, tuples};
+    let s = pg_services(pool.clone());
+    let user = s
+        .identity
+        .upsert_from_login(&crate::identity::VerifiedLogin {
+            issuer: "https://test.ruum.localhost".into(),
+            subject: "measure".into(),
+            email: Some("measure@example.test".into()),
+            email_verified: true,
+            name: Some("Measure".into()),
+            id_token: None,
+        })
+        .await
+        .unwrap();
+    let c = Context {
+        tenant: user.home_tenant_id,
+        actor: Actor::user(user.id),
+        scope: None,
+        idempotency_key: None,
+    };
+    let root = s.nodes.root(&c).await.unwrap().id;
+    let authz: std::sync::Arc<dyn Authz> = match SpiceDbConfig::from_env() {
+        Some(config) => {
+            println!("MEASURE on SpiceDB");
+            std::sync::Arc::new(SpiceDbAuthz::connect(config).await.unwrap())
+        }
+        None => s.authz.clone(),
+    };
+    for object in [ObjectRef::tenant(c.tenant), ObjectRef::node(root)] {
+        let held = s.authz.read(&object).await.unwrap();
+        let held = held.into_iter().map(RelationshipUpdate::Touch).collect();
+        authz.write(held).await.unwrap();
+    }
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(crate::db_pool::core_options(
+            (*pool.connect_options()).clone(),
+        ))
+        .await
+        .unwrap();
+    let store = super::postgres::PgNodeStore::new(pool.clone(), authz.clone());
+    let mut folders = Vec::new();
+    for name in ["targets", "links", "from", "to"] {
+        let new = NewNode {
+            parent_id: root,
+            name: name.into(),
+            kind: NodeKind::Folder,
+            node_type: None,
+            link: None,
+            on_conflict: OnConflict::Fail,
+        };
+        folders.push(store.create(&c, new).await.unwrap().value.id);
+    }
+    let (targets, links, from, to) = (folders[0], folders[1], folders[2], folders[3]);
+    let max = rules::MAX_MOVE_MEMBER_LINKS;
+
+    // The rows by SQL, and their relationships.
+    let mut tx = system(&pool).await;
+    let nodes = "insert into nodes (id, tenant_id, parent_id, name, kind, link_kind, link_target, \
+         owner_id, created_kind, created_by, updated_kind, updated_by) ";
+    let files: Vec<uuid::Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{nodes} select gen_random_uuid(), $1, $2, 'target ' || i, 'file', null, null, $3, \
+         'user', $3, 'user', $3 from generate_series(1, $4) i returning id"
+    )))
+    .bind(c.tenant.0)
+    .bind(targets.0)
+    .bind(user.id.0)
+    .bind(max as i64)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let made: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{nodes} select gen_random_uuid(), $1, $2, 'link ' || i, 'link', 'member', t, $3, \
+         'user', $3, 'user', $3 from unnest($4::uuid[]) with ordinality as x(t, i) \
+         returning id, link_target"
+    )))
+    .bind(c.tenant.0)
+    .bind(links.0)
+    .bind(user.id.0)
+    .bind(&files)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let mut updates = Vec::new();
+    for (link, target) in made {
+        let (link, target) = (NodeId(link), NodeId(target));
+        for r in [
+            tuples::node_tenant(link, c.tenant),
+            tuples::node_parent(link, links),
+            tuples::node_tenant(target, c.tenant),
+            tuples::node_parent(target, targets),
+            tuples::member_link(target, links),
+        ] {
+            updates.push(RelationshipUpdate::Touch(r));
+        }
+    }
+    authz.write(updates).await.unwrap();
+
+    let agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            on_behalf_of: Some(user.id),
+        },
+        scope: Some(Scope {
+            subtree: Some(root),
+            max_role: Role::Manage,
+            expires_at: None,
+        }),
+        ..c.clone()
+    };
+    let ids: Vec<NodeId> = files.into_iter().map(NodeId).collect();
+    let mv = |parent_id| MoveRequest {
+        parent_id,
+        name: None,
+        on_conflict: OnConflict::Fail,
+        if_revision: None,
+    };
+    println!("MEASURE {max} member links");
+    for round in 1..=3 {
+        println!("MEASURE round {round}");
+        if round == 2 {
+            // With the statistics of the table, as a server that ran for a while has them.
+            let mut tx = system(&pool).await;
+            sqlx::query("analyze nodes")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        timed("read the targets (once more under the tree lock)", async {
+            let mut tx = crate::journal::postgres::begin_tenant(&pool, c.tenant).await?;
+            let t = super::postgres::subtree_member_targets(&mut tx, c.tenant, links, max).await?;
+            assert_eq!(t.len(), max);
+            Ok(())
+        })
+        .await;
+        for (who, ctx, parent) in [("a person", &c, from), ("an agent", &agent, to)] {
+            timed(
+                &format!("check the targets, {who}"),
+                rules::require_share_targets(&*authz, &store, ctx, &ids),
+            )
+            .await;
+            timed(
+                &format!("the whole move, {who}"),
+                store.move_node(ctx, links, mv(parent)),
+            )
+            .await;
+        }
+    }
+}

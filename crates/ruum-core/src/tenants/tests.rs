@@ -3809,7 +3809,7 @@ mod email_grants {
 
     /// Returns when `n` sessions of the test's database wait for a lock. A fixed sleep is no proof
     /// of the order: on a busy server the first request may not have its locks yet.
-    async fn waits_for_a_lock(pool: &sqlx::PgPool, n: i64) {
+    pub(super) async fn waits_for_a_lock(pool: &sqlx::PgPool, n: i64) {
         for _ in 0..600 {
             let waiting: i64 = sqlx::query_scalar(
                 "select count(*) from pg_stat_activity \
@@ -5837,7 +5837,7 @@ async fn postgres_update_locks_the_tenant_row(pool: sqlx::PgPool) {
     let oc2 = oc.clone();
     let rename =
         tokio::spawn(async move { tenants.update(&oc2, Some("Renamed".into()), None).await });
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    email_grants::waits_for_a_lock(&pool, 1).await;
     assert!(!rename.is_finished(), "update waits for the tenant lock");
 
     let mut closed = t.tenant.policy.clone();

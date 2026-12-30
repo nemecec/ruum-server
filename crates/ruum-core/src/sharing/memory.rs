@@ -582,14 +582,14 @@ impl SharingStore for MemorySharingStore {
                 ))])
                 .await?;
         }
-        drop(write);
-        drop(hold);
         let change = self.append(
             ctx,
             &n,
             EventType::GrantAdded,
             rules::grant_added_data(grant.id, &grant.grantee, role),
         )?;
+        drop(write);
+        drop(hold);
         let notified = if notify {
             self.share_mail(ctx, &n, &grant.grantee, role, message.as_deref())
                 .await?
@@ -966,14 +966,14 @@ impl SharingStore for MemorySharingStore {
         self.authz
             .write(tuples::editors_can_share(node, editors_can_share))
             .await?;
-        drop(write);
-        drop(hold);
         let change = self.append(
             ctx,
             &n,
             EventType::NodeSharingUpdated,
             json!({ "old_editors_can_share": old, "new_editors_can_share": editors_can_share }),
         )?;
+        drop(write);
+        drop(hold);
         let node = self.nodes.get(ctx, node).await?;
         Ok(Written {
             value: node,

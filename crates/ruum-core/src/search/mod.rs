@@ -72,6 +72,17 @@ pub struct Filters {
     pub node_type: Option<TypeFilter>,
 }
 
+impl Filters {
+    /// The operation that a cursor of this search is bound to: a position among the candidates of
+    /// one search means nothing in another one. A hash of the checked filters, so its length does
+    /// not depend on them.
+    pub fn cursor_op(&self, query: &SearchQuery) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!("{:?}", (self, query.kind, query.tag, query.within));
+        format!("searchNodes:{}", hex::encode(Sha256::digest(text)))
+    }
+}
+
 /// The `type` filter, lower case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeFilter {

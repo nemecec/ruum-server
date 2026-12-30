@@ -22,8 +22,8 @@ use uuid::Uuid;
 pub const MAX_COPY_NODES: usize = 10_000;
 
 /// The most member links in a subtree whose targets are checked when moving or restoring into
-/// another folder.
-pub const MAX_MOVE_MEMBER_LINKS: usize = 1_000;
+/// another folder: as many as one copy checks. `nodes::statement_times_tests` measures such a move.
+pub const MAX_MOVE_MEMBER_LINKS: usize = MAX_COPY_NODES;
 
 /// Error when a moved or restored subtree holds more than `max` member links with live or trashed
 /// targets.
@@ -33,7 +33,10 @@ pub fn too_many_member_links(max: usize) -> Error {
             ErrorCode::ValidationFailed,
             format!("a move or restore into another folder can carry at most {max} member links"),
         )
-        .with_hint("move the folders inside it one after the other, then the rest"),
+        .with_hint(
+            "make a folder in the new place and move the content there in parts; restore from the \
+             trash to the old place first",
+        ),
     )
 }
 
@@ -376,30 +379,44 @@ pub async fn decorate_one(
     Ok(node)
 }
 
-/// Requires `Permission::Share` on every target of a member link in a moved or restored subtree.
-/// The answer is [`links_not_shareable`], also for a target that the caller cannot see: they see
-/// the moved node, so `not_found` would name the wrong thing.
+/// How many targets [`require_share_targets`] checks at a time: one bulk check of the engine.
+const SHARE_CHECK_BATCH: usize = 500;
+
+/// Requires `Permission::Share` on every target of a member link in a moved or restored subtree,
+/// with the rules of [`authz::require`] but bulk checks, so the work for many links stays small.
+/// It stops at the first batch with a target that the caller may not share. The answer is
+/// [`links_not_shareable`], also for a target that the caller cannot see: they see the moved
+/// node, so `not_found` would name the wrong thing.
 pub async fn require_share_targets(
     authz: &dyn Authz,
     nodes: &dyn NodeStore,
     ctx: &Context,
     targets: &[NodeId],
 ) -> Result<()> {
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let views = caller_view(authz, nodes, ctx, targets).await?;
-    for (&target, view) in targets.iter().zip(&views) {
-        if !view.can_share {
-            return match authz::require(authz, nodes, ctx, target, Permission::Share).await {
-                Ok(()) => continue,
+    let subject = authz::subject_of(ctx);
+    // The highest role that the scope leaves (`Manage` without a scope).
+    let cap = authz::effective_role(Some(Role::Manage), ctx.scope.as_ref(), true, crate::now());
+    for batch in targets.chunks(SHARE_CHECK_BATCH) {
+        let objects: Vec<ObjectRef> = batch.iter().map(|n| ObjectRef::node(*n)).collect();
+        let share = authz.check_bulk(&subject, "share", &objects).await?;
+        for (&target, share) in batch.iter().zip(share) {
+            if share
+                && cap == Some(Role::Manage)
+                && ctx.actor.actor.kind != PrincipalKind::ShareLink
+                && authz::in_scope_subtree(nodes, ctx, target).await?
+            {
+                continue;
+            }
+            // The single check decides, also for a scope with a lower role.
+            match authz::require(authz, nodes, ctx, target, Permission::Share).await {
+                Ok(()) => {}
                 Err(Error::Api(e))
                     if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
                 {
-                    Err(links_not_shareable())
+                    return Err(links_not_shareable());
                 }
-                Err(e) => Err(e),
-            };
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())

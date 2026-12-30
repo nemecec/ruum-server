@@ -384,7 +384,7 @@ async fn ancestors_with_names(
 /// Distinct targets of member links in the subtree of `root` (live and trashed) whose target
 /// still exists in `tenant` and is not a hidden purged typed-node tombstone. Fails with
 /// [`rules::too_many_member_links`] when the subtree holds more than `max` such links.
-async fn subtree_member_targets(
+pub(super) async fn subtree_member_targets(
     conn: &mut PgConnection,
     tenant: TenantId,
     root: NodeId,

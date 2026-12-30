@@ -108,6 +108,15 @@ impl MemoryTagStore {
 
     /// The tag, if the caller sees it.
     async fn visible(&self, ctx: &Context, id: TagId) -> Result<(Tag, TagCaller)> {
+        self.find(ctx, id, false).await
+    }
+
+    /// The tag, if the caller may attach and detach it: it sees the tag or made it.
+    async fn linkable(&self, ctx: &Context, id: TagId) -> Result<(Tag, TagCaller)> {
+        self.find(ctx, id, true).await
+    }
+
+    async fn find(&self, ctx: &Context, id: TagId, to_link: bool) -> Result<(Tag, TagCaller)> {
         let tag = self
             .st()
             .tags
@@ -116,7 +125,7 @@ impl MemoryTagStore {
             .cloned()
             .ok_or_else(rules::tag_not_found)?;
         let caller = self.caller(ctx).await?;
-        if !caller.sees_all {
+        if !caller.sees_all && !(to_link && caller.links_unseen(ctx, &tag)) {
             let pairs: Vec<(TagId, NodeId)> = self
                 .live_pairs(ctx.tenant)
                 .into_iter()
@@ -315,7 +324,7 @@ impl TagStore for MemoryTagStore {
 
     async fn attach(&self, ctx: &Context, node: NodeId, tag: TagId) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
-        self.visible(ctx, tag).await?;
+        self.linkable(ctx, tag).await?;
         let n = self
             .nodes
             .live_node(ctx.tenant, node)
@@ -334,7 +343,7 @@ impl TagStore for MemoryTagStore {
 
     async fn detach(&self, ctx: &Context, node: NodeId, tag: TagId) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
-        self.visible(ctx, tag).await?;
+        self.linkable(ctx, tag).await?;
         let n = self
             .nodes
             .live_node(ctx.tenant, node)

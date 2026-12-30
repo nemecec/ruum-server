@@ -1757,6 +1757,36 @@ async fn member_link_share_on_move_and_restore(w: &World, b: &dyn Backend) {
     );
     let _ = drain(b).await;
 
+    // An agent carries links only to targets inside its scope, also when its person may share the
+    // others.
+    let agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            on_behalf_of: Some(w.member),
+        },
+        scope: Some(crate::authz::Scope {
+            subtree: Some(box_f.id),
+            max_role: Role::Manage,
+            expires_at: None,
+        }),
+        ..m.clone()
+    };
+    let into = mk(b, &m, folder(box_f.id, "AgentInto")).await;
+    let holds = mk(b, &m, folder(box_f.id, "AgentHolds")).await;
+    let inside = mk(b, &m, file(box_f.id, "inside.txt")).await;
+    let outside = mk(b, &m, file(priv_f.id, "outside.txt")).await;
+    mk(b, &m, link(holds.id, "in", LinkKind::Member, inside.id)).await;
+    let lo = mk(b, &m, link(holds.id, "out", LinkKind::Member, outside.id)).await;
+    assert_eq!(
+        code(s.move_node(&agent, holds.id, mv(into.id)).await),
+        "403"
+    );
+    s.move_node(&m, lo.id, mv(box_f.id)).await.unwrap();
+    s.move_node(&agent, holds.id, mv(into.id)).await.unwrap();
+
     // Bound on member links checked when moving or restoring a subtree into another folder.
     let bounded = mk(b, &m, folder(box_f.id, "BoundedLinks")).await;
     for i in 0..3 {
@@ -2083,6 +2113,35 @@ async fn tags(w: &World, b: &dyn Backend) {
     assert_eq!(code(t.attach(&scoped, doc.id, secret.id).await), "404");
     assert_eq!(code(t.detach(&scoped, doc.id, secret.id).await), "404");
     assert!(t.tags_of(&scoped, doc.id).await.unwrap().is_empty());
+    // An agent uses a tag that it made, also while the tag is on no node: attach, attach again
+    // and detach again (no-ops), attach once more.
+    let own = t
+        .create(&scoped, "AgentMade".into(), None)
+        .await
+        .unwrap()
+        .value;
+    let wrote = |r: Result<Written<()>>| r.unwrap().change.seq.is_some();
+    assert!(!wrote(t.detach(&scoped, doc.id, own.id).await));
+    for _ in 0..2 {
+        assert!(wrote(t.attach(&scoped, doc.id, own.id).await));
+        assert!(!wrote(t.attach(&scoped, doc.id, own.id).await));
+        assert!(wrote(t.detach(&scoped, doc.id, own.id).await));
+        assert!(!wrote(t.detach(&scoped, doc.id, own.id).await));
+    }
+    // Only on nodes that it may edit, and another agent of the same person does not reach it.
+    assert_eq!(code(t.attach(&scoped, book.id, own.id).await), "404");
+    let other_agent = Context {
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId(uuid::Uuid::now_v7()),
+            },
+            ..scoped.actor
+        },
+        ..scoped.clone()
+    };
+    assert_eq!(code(t.attach(&other_agent, doc.id, own.id).await), "404");
+    assert_eq!(code(t.detach(&other_agent, doc.id, own.id).await), "404");
     // Tenant B never sees A's tags.
     let ob = w.user(w.owner_b);
     assert_eq!(code(t.get(&ob, garden.id).await), "404");
@@ -2097,6 +2156,7 @@ async fn tags(w: &World, b: &dyn Backend) {
     // Delete: only admins and the creator.
     assert_eq!(code(t.delete(&w.user(w.guest), garden.id).await), "403");
     t.delete(&o, secret.id).await.unwrap();
+    t.delete(&o, own.id).await.unwrap();
     assert_eq!(code(t.get(&m, secret.id).await), "404");
     t.delete(&m, garden.id).await.unwrap();
     assert!(t.tags_of(&m, book.id).await.unwrap().is_empty());
@@ -2561,6 +2621,24 @@ async fn sealed_cursors_and_bounded_paging(w: &World, b: &dyn Backend) {
         if let Some(c) = &p.next_cursor {
             saw_cursor = true;
             assert_hides(c, &hidden_tagged);
+            // The cursor belongs to its search: another text or filter does not take it.
+            for (q, within, kind) in [
+                ("curtag", None, None),
+                ("curtag_", Some(guest_f.id), None),
+                ("curtag_", None, Some(NodeKind::File)),
+            ] {
+                let other = SearchQuery {
+                    q: Some(q.into()),
+                    within,
+                    kind,
+                    page: PageRequest {
+                        cursor: Some(c.clone()),
+                        limit: Some(1),
+                    },
+                    ..SearchQuery::default()
+                };
+                assert_eq!(code(sr.by_name(&g, other).await), "400");
+            }
             assert_eq!(
                 code(
                     sr.by_name(

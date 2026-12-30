@@ -136,13 +136,24 @@ impl PgTagStore {
         ))
     }
 
+    /// The tag, if the caller sees it.
     async fn visible(&self, ctx: &Context, id: TagId) -> Result<(Tag, TagCaller)> {
+        self.find(ctx, id, false).await
+    }
+
+    /// The tag, if the caller may attach and detach it: it sees the tag or made it.
+    async fn linkable(&self, ctx: &Context, id: TagId) -> Result<(Tag, TagCaller)> {
+        self.find(ctx, id, true).await
+    }
+
+    async fn find(&self, ctx: &Context, id: TagId, to_link: bool) -> Result<(Tag, TagCaller)> {
         let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
         let tag = load_tag(&mut c, ctx.tenant, id).await?;
         let pairs = live_pairs(&mut c, ctx.tenant, Some(id)).await?;
         c.commit().await?;
         let caller = self.caller(ctx).await?;
         if !caller.sees_all
+            && !(to_link && caller.links_unseen(ctx, &tag))
             && !rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs)
                 .await?
                 .contains(&id)
@@ -161,7 +172,7 @@ impl PgTagStore {
         attach: bool,
     ) -> Result<Written<()>> {
         authz::require(&*self.authz, &*self.nodes, ctx, node, Role::Edit).await?;
-        self.visible(ctx, tag).await?;
+        self.linkable(ctx, tag).await?;
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         // Locked: a discard of the node (`NodeStore::discard_created`, which checks the node's
         // journal in its trash) and this tag never both happen (Kimi re-check of REPORT-4).

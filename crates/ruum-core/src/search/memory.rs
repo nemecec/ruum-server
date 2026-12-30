@@ -57,13 +57,15 @@ impl Search for MemorySearch {
     }
 
     async fn by_name(&self, ctx: &Context, query: SearchQuery) -> Result<Page<SearchHit>> {
-        let Filters { q, node_type } = filters(&query)?;
+        let f = filters(&query)?;
+        let op = f.cursor_op(&query);
+        let Filters { q, node_type } = f;
         let key = self.cursor_key();
         let after = query
             .page
             .cursor
             .as_ref()
-            .map(|c| crate::paging::open_value::<u64>(&key, "searchNodes", ctx, c))
+            .map(|c| crate::paging::open_value::<u64>(&key, &op, ctx, c))
             .transpose()?;
         let limit = query.page.limit() as usize;
         if let Some(w) = query.within {
@@ -140,7 +142,7 @@ impl Search for MemorySearch {
         }
         Ok(Page {
             items: hits,
-            next_cursor: next.map(|pos| crate::paging::seal_value(&key, "searchNodes", ctx, &pos)),
+            next_cursor: next.map(|pos| crate::paging::seal_value(&key, &op, ctx, &pos)),
         })
     }
 }
