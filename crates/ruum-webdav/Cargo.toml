@@ -33,5 +33,6 @@ ruum-testkit.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true
 reqwest.workspace = true
+sqlx.workspace = true
 tower.workspace = true
 uuid.workspace = true

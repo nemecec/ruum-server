@@ -3340,6 +3340,7 @@ dependencies = [
  "ruum-core",
  "ruum-testkit",
  "serde_json",
+ "sqlx",
  "tempfile",
  "time",
  "tokio",

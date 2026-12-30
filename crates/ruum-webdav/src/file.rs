@@ -12,13 +12,14 @@ use futures::{FutureExt, StreamExt};
 use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::blobs::{ByteRange, ChunkRef, ChunkingParams, Hash, NewUpload, UploadTarget};
+use ruum_core::ids::TenantId;
 use ruum_core::nodes::{Node, OnConflict};
 use ruum_core::tenants::Plan;
 use ruum_core::tenants::limits::{plan_limits, tenant_limits};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 
@@ -27,35 +28,196 @@ use tokio::io::AsyncWriteExt;
 
 // ------------------------------------------------------------------------------------- limits
 
+// The spool folder of a server on staging is a volume of 2 GiB (`spool` in
+// deploy/staging/charts/ruum/templates/server.yaml). All spool files together stay below it.
+
+/// Provisional: the bytes of all spool files of this process at once (1792 MiB).
+pub const DEFAULT_MAX_GLOBAL_SPOOL_BYTES: u64 = 1792 << 20;
+/// Provisional: the bytes of the spool files of one tenant at once (1536 MiB). So this is also the
+/// largest file of a WebDAV upload; the upload flow of REST and the CLI has no such limit. A
+/// part of the budget is always left for the other tenants.
+pub const DEFAULT_MAX_TENANT_SPOOL_BYTES: u64 = 1536 << 20;
+/// Provisional: the writes of one tenant at once. It bounds the open files; a team whose people
+/// save at the same time stays far below it.
+pub const DEFAULT_MAX_TENANT_CONCURRENT_PUTS: usize = 64;
+
+/// Limits on temporary files spooled by in-flight WebDAV writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpoolLimits {
+    /// Total bytes of in-flight WebDAV spool files across all tenants.
+    pub max_global_bytes: u64,
+    /// Total bytes of in-flight WebDAV spool files for one tenant.
+    pub max_tenant_bytes: u64,
+    /// Concurrent in-flight spooled writes for one tenant.
+    pub max_tenant_concurrent: usize,
+}
+
+impl Default for SpoolLimits {
+    fn default() -> Self {
+        Self {
+            max_global_bytes: DEFAULT_MAX_GLOBAL_SPOOL_BYTES,
+            max_tenant_bytes: DEFAULT_MAX_TENANT_SPOOL_BYTES,
+            max_tenant_concurrent: DEFAULT_MAX_TENANT_CONCURRENT_PUTS,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TenantSpool {
+    bytes: u64,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+struct SpoolState {
+    global_bytes: u64,
+    tenants: HashMap<TenantId, TenantSpool>,
+}
+
+/// Tracks active spooled WebDAV writes and their bytes per tenant and globally.
+pub(crate) struct SpoolBudget {
+    limits: SpoolLimits,
+    state: Mutex<SpoolState>,
+}
+
+impl SpoolBudget {
+    pub fn new(limits: SpoolLimits) -> Self {
+        Self {
+            limits,
+            state: Mutex::new(SpoolState::default()),
+        }
+    }
+
+    /// Reserves a concurrent write slot for `tenant` and rejects a known length that exceeds the
+    /// spool caps. The slot and any reserved bytes are released when the guard drops.
+    pub fn acquire(
+        self: &Arc<Self>,
+        tenant: TenantId,
+        expected: Option<u64>,
+    ) -> FsResult<SpoolGuard> {
+        if expected
+            .is_some_and(|n| n > self.limits.max_tenant_bytes || n > self.limits.max_global_bytes)
+        {
+            return Err(FsError::InsufficientStorage);
+        }
+        if self.limits.max_tenant_concurrent == 0 {
+            return Err(FsError::InsufficientStorage);
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .tenants
+            .get(&tenant)
+            .is_some_and(|t| t.in_flight >= self.limits.max_tenant_concurrent)
+        {
+            return Err(FsError::InsufficientStorage);
+        }
+        st.tenants.entry(tenant).or_default().in_flight += 1;
+        Ok(SpoolGuard {
+            budget: Arc::clone(self),
+            tenant,
+            reserved: 0,
+        })
+    }
+}
+
+/// RAII reservation for one spooled WebDAV write.
+pub(crate) struct SpoolGuard {
+    budget: Arc<SpoolBudget>,
+    tenant: TenantId,
+    reserved: u64,
+}
+
+impl std::fmt::Debug for SpoolGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolGuard")
+            .field("tenant", &self.tenant)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+impl SpoolGuard {
+    /// Reserves `bytes` from both the tenant and global spool caps.
+    pub fn reserve(&mut self, bytes: u64) -> FsResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut st = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_global = st.global_bytes.checked_add(bytes);
+        let cur_tenant = st.tenants.get(&self.tenant).map_or(0, |t| t.bytes);
+        let next_tenant = cur_tenant.checked_add(bytes);
+        if next_global.is_none_or(|g| g > self.budget.limits.max_global_bytes)
+            || next_tenant.is_none_or(|t| t > self.budget.limits.max_tenant_bytes)
+        {
+            return Err(FsError::InsufficientStorage);
+        }
+        st.global_bytes = next_global.expect("checked");
+        st.tenants.entry(self.tenant).or_default().bytes = next_tenant.expect("checked");
+        self.reserved = self.reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Releases the byte reservation while keeping the concurrency slot until drop.
+    pub fn release_bytes(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let mut st = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.global_bytes = st.global_bytes.saturating_sub(self.reserved);
+        if let Some(t) = st.tenants.get_mut(&self.tenant) {
+            t.bytes = t.bytes.saturating_sub(self.reserved);
+        }
+        self.reserved = 0;
+    }
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let mut st = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.global_bytes = st.global_bytes.saturating_sub(self.reserved);
+        if let Some(t) = st.tenants.get_mut(&self.tenant) {
+            t.bytes = t.bytes.saturating_sub(self.reserved);
+            t.in_flight = t.in_flight.saturating_sub(1);
+            if t.in_flight == 0 && t.bytes == 0 {
+                st.tenants.remove(&self.tenant);
+            }
+        }
+        self.reserved = 0;
+    }
+}
+
 /// The plan limits that apply to one upload, read before the body is spooled.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UploadLimits {
     /// The largest file of the plan (`max_file_bytes`).
     pub max_file: u64,
-    /// The free storage of the tenant, if the caller may read the usage (members). For others
-    /// the upload flow still checks the quota when the upload is created.
+    /// The remaining storage quota of the tenant, when usage is available.
     pub free: Option<u64>,
 }
 
 impl UploadLimits {
+    /// The maximum bytes this upload may take under the tenant's remaining storage quota
+    /// (`old` is the size of the file being replaced).
+    pub fn quota_cap(&self, old: u64) -> Option<u64> {
+        self.free.map(|free| free.saturating_add(old))
+    }
+
     /// Refuses a body of `size` bytes that replaces `old` bytes: `413` over the largest file,
     /// `507` over the free storage.
     pub fn check(&self, size: u64, old: u64) -> FsResult<()> {
         if size > self.max_file {
             return Err(FsError::TooLarge);
         }
-        if self
-            .free
-            .is_some_and(|free| size > free.saturating_add(old))
-        {
+        if self.quota_cap(old).is_some_and(|cap| size > cap) {
             return Err(FsError::InsufficientStorage);
         }
         Ok(())
     }
 }
 
-/// The upload limits of the tenant of `ctx`. When the plan cannot be read, the largest file of
-/// any plan is the limit, so the spool is still bounded.
+/// The upload limits of the tenant of `ctx`. Reads the tenant usage internally so members and
+/// guests get the same quota enforcement; falls back to the plan's `max_file_bytes` when usage
+/// is unavailable.
 pub(crate) async fn upload_limits(s: &Services, ctx: &Context) -> UploadLimits {
     let Ok(tenant) = s.tenants.get(ctx).await else {
         let max = [Plan::Free, Plan::Personal, Plan::Team]
@@ -68,7 +230,11 @@ pub(crate) async fn upload_limits(s: &Services, ctx: &Context) -> UploadLimits {
             free: None,
         };
     };
-    match s.tenants.usage(ctx).await {
+    let usage = match s.tenants.usage_of(ctx.tenant).await {
+        Ok(u) => Ok(u),
+        Err(_) => s.tenants.usage(ctx).await,
+    };
+    match usage {
         Ok(usage) => {
             let l = tenant_limits(tenant.plan, usage.members);
             UploadLimits {
@@ -236,13 +402,17 @@ pub(crate) struct Writer {
     target: Target,
     /// The `Content-Length` of the request, if known. A shorter body stores nothing.
     expected: Option<u64>,
-    /// The largest body to accept; a longer one fails with `413` while it is written.
-    max: u64,
+    /// The largest file to accept; a longer one fails with `413` while it is written.
+    max_file: u64,
+    /// The tenant's remaining quota cap for this write; a longer body fails with `507`.
+    max_quota: Option<u64>,
     /// Whether the save may join the head version of an existing file (coalescing). Not for MOVE
     /// and COPY over a file: the content that they replace stays in the history.
     may_join: bool,
     /// Where the body is spooled (`None`: the system temporary folder).
     spool_dir: Option<PathBuf>,
+    /// Reservation against the shared WebDAV spool budget.
+    spool_guard: Option<SpoolGuard>,
     spool: Option<tokio::fs::File>,
     written: u64,
     done: Option<Node>,
@@ -259,11 +429,13 @@ impl std::fmt::Debug for Writer {
 }
 
 /// The options of one writer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct WriteOpts {
     pub expected: Option<u64>,
-    pub max: u64,
+    pub max_file: u64,
+    pub max_quota: Option<u64>,
     pub spool_dir: Option<PathBuf>,
+    pub spool_guard: Option<SpoolGuard>,
 }
 
 impl Writer {
@@ -290,8 +462,10 @@ impl Writer {
             Target::Existing(node.clone()),
             WriteOpts {
                 expected: Some(0),
-                max: 0,
+                max_file: 0,
+                max_quota: Some(0),
                 spool_dir: None,
+                spool_guard: None,
             },
         );
         w.done = Some(node);
@@ -304,13 +478,22 @@ impl Writer {
             ctx,
             target,
             expected: opts.expected,
-            max: opts.max,
+            max_file: opts.max_file,
+            max_quota: opts.max_quota,
             may_join: true,
             spool_dir: opts.spool_dir,
+            spool_guard: opts.spool_guard,
             spool: None,
             written: 0,
             done: None,
             started: SystemTime::now(),
+        }
+    }
+
+    fn drop_spool(&mut self) {
+        self.spool = None;
+        if let Some(guard) = self.spool_guard.as_mut() {
+            guard.release_bytes();
         }
     }
 
@@ -333,10 +516,22 @@ impl Writer {
         if data.is_empty() {
             return Ok(());
         }
-        if self.written.saturating_add(data.len() as u64) > self.max {
+        let next = self.written.saturating_add(data.len() as u64);
+        if next > self.max_file {
             // Stop before the disk fills: the body is over the largest file of the plan.
-            self.spool = None;
+            self.drop_spool();
             return Err(FsError::TooLarge);
+        }
+        if self.max_quota.is_some_and(|cap| next > cap) {
+            // Stop before the disk fills: the body is over the tenant's remaining quota.
+            self.drop_spool();
+            return Err(FsError::InsufficientStorage);
+        }
+        if let Some(guard) = self.spool_guard.as_mut()
+            && let Err(e) = guard.reserve(data.len() as u64)
+        {
+            self.drop_spool();
+            return Err(e);
         }
         if self.spool.is_none() {
             let dir = self.spool_dir.clone();
@@ -345,21 +540,27 @@ impl Writer {
                 None => tempfile::tempfile(),
             })
             .await
-            .map_err(|_| FsError::GeneralFailure)?
+            .map_err(|_| {
+                self.drop_spool();
+                FsError::GeneralFailure
+            })?
             .map_err(|e| {
+                self.drop_spool();
                 tracing::error!(error = %e, "webdav: cannot make a spool file");
                 FsError::InsufficientStorage
             })?;
             self.spool = Some(tokio::fs::File::from_std(f));
         }
         let Some(spool) = self.spool.as_mut() else {
+            self.drop_spool();
             return Err(FsError::GeneralFailure);
         };
-        spool.write_all(data).await.map_err(|e| {
+        if let Err(e) = spool.write_all(data).await {
+            self.drop_spool();
             tracing::error!(error = %e, "webdav: cannot write the spool file");
-            FsError::InsufficientStorage
-        })?;
-        self.written += data.len() as u64;
+            return Err(FsError::InsufficientStorage);
+        }
+        self.written = next;
         Ok(())
     }
 
@@ -440,6 +641,8 @@ impl Writer {
                 .map_err(|e| fs_error(&e))
         }
         .await;
+        // The temporary spool file has been closed; release the spool budget now.
+        self.spool_guard = None;
         match result {
             Ok(w) => {
                 self.done = Some(w.value.0);
@@ -695,5 +898,163 @@ mod tests {
             free: None,
         };
         assert!(guest.check(100, 0).is_ok());
+    }
+
+    #[test]
+    fn spool_budget_enforces_tenant_and_global_caps() {
+        let budget = Arc::new(SpoolBudget::new(SpoolLimits {
+            max_global_bytes: 150,
+            max_tenant_bytes: 100,
+            max_tenant_concurrent: 2,
+        }));
+        let t1 = TenantId::new();
+        let t2 = TenantId::new();
+
+        // A known length over the per-tenant or global cap is refused up front.
+        assert!(matches!(
+            budget.acquire(t1, Some(101)),
+            Err(FsError::InsufficientStorage)
+        ));
+
+        let mut g1 = budget.acquire(t1, None).unwrap();
+        let mut g2 = budget.acquire(t1, None).unwrap();
+        // Third concurrent write for the same tenant is refused, while another tenant succeeds.
+        assert!(matches!(
+            budget.acquire(t1, None),
+            Err(FsError::InsufficientStorage)
+        ));
+        let mut g3 = budget.acquire(t2, None).unwrap();
+
+        // Per-tenant byte cap applies across concurrent writes of the same tenant.
+        assert!(g1.reserve(60).is_ok());
+        assert!(g2.reserve(40).is_ok());
+        assert!(matches!(g2.reserve(1), Err(FsError::InsufficientStorage)));
+
+        // Global byte cap applies across tenants (t1 holds 100; global max is 150).
+        assert!(g3.reserve(50).is_ok());
+        assert!(matches!(g3.reserve(1), Err(FsError::InsufficientStorage)));
+
+        // Dropping guards frees both concurrency slots and byte reservations.
+        drop(g1);
+        assert!(g3.reserve(10).is_ok());
+        let _g4 = budget.acquire(t1, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_enforces_quota_cap_on_unsized_put() {
+        let s = Services::in_memory();
+        let owner = s
+            .identity
+            .upsert_from_login(&ruum_core::identity::VerifiedLogin {
+                issuer: "https://id.test".into(),
+                subject: "owner".into(),
+                email: Some("owner@test.example".into()),
+                email_verified: true,
+                name: Some("Owner".into()),
+                id_token: None,
+            })
+            .await
+            .unwrap();
+        let tenant = s
+            .tenants
+            .create_team(&ruum_core::actor::Actor::user(owner.id), "Quota".into())
+            .await
+            .unwrap();
+        let ctx = Context {
+            tenant: tenant.id,
+            actor: ruum_core::actor::Actor::user(owner.id),
+            scope: None,
+            idempotency_key: None,
+        };
+        let root = s.nodes.root(&ctx).await.unwrap();
+        let budget = Arc::new(SpoolBudget::new(SpoolLimits {
+            max_global_bytes: 1024,
+            max_tenant_bytes: 1024,
+            max_tenant_concurrent: 2,
+        }));
+        let guard = budget.acquire(tenant.id, None).unwrap();
+        let mut writer = Writer::new_file(
+            s,
+            ctx,
+            root,
+            "stream.bin".into(),
+            WriteOpts {
+                expected: None,
+                max_file: 1024,
+                max_quota: Some(16),
+                spool_dir: None,
+                spool_guard: Some(guard),
+            },
+        );
+        assert!(writer.write(&[b'a'; 10]).await.is_ok());
+        assert!(matches!(
+            writer.write(&[b'b'; 10]).await,
+            Err(FsError::InsufficientStorage)
+        ));
+        assert!(writer.spool.is_none());
+        let st = budget.state.lock().unwrap();
+        assert_eq!(st.global_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn upload_limits_resolves_quota_for_guests() {
+        let s = Services::in_memory();
+        let owner = s
+            .identity
+            .upsert_from_login(&ruum_core::identity::VerifiedLogin {
+                issuer: "https://id.test".into(),
+                subject: "owner".into(),
+                email: Some("owner@test.example".into()),
+                email_verified: true,
+                name: Some("Owner".into()),
+                id_token: None,
+            })
+            .await
+            .unwrap();
+        let guest = s
+            .identity
+            .upsert_from_login(&ruum_core::identity::VerifiedLogin {
+                issuer: "https://id.test".into(),
+                subject: "guest".into(),
+                email: Some("guest@test.example".into()),
+                email_verified: true,
+                name: Some("Guest".into()),
+                id_token: None,
+            })
+            .await
+            .unwrap();
+        let tenant = s
+            .tenants
+            .create_team(&ruum_core::actor::Actor::user(owner.id), "Guests".into())
+            .await
+            .unwrap();
+        let owner_ctx = Context {
+            tenant: tenant.id,
+            actor: ruum_core::actor::Actor::user(owner.id),
+            scope: None,
+            idempotency_key: None,
+        };
+        let (_inv, token) = s
+            .tenants
+            .invite(
+                &owner_ctx,
+                guest.email.clone(),
+                ruum_core::tenants::MemberRole::Guest,
+                None,
+            )
+            .await
+            .unwrap();
+        s.tenants
+            .accept_invitation(&ruum_core::actor::Actor::user(guest.id), &token)
+            .await
+            .unwrap();
+        let guest_ctx = Context {
+            tenant: tenant.id,
+            actor: ruum_core::actor::Actor::user(guest.id),
+            scope: None,
+            idempotency_key: None,
+        };
+        let limits = upload_limits(&s, &guest_ctx).await;
+        assert!(limits.free.is_some());
     }
 }

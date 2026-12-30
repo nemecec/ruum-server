@@ -80,16 +80,22 @@ impl AuthRejection {
     }
 }
 
-/// The value of one cookie of the request.
+/// The value of one cookie of the request. Splits raw header bytes on `;` so non-ASCII bytes in
+/// an unrelated cookie do not hide other cookies on the same header.
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let target = name.as_bytes();
     headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.trim().to_string())
+        .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
+        .filter_map(|pair| {
+            let pair = pair.trim_ascii();
+            let eq = pair.iter().position(|&b| b == b'=')?;
+            Some((pair[..eq].trim_ascii(), pair[eq + 1..].trim_ascii()))
+        })
+        .find(|(k, _)| *k == target)
+        .and_then(|(_, v)| std::str::from_utf8(v).ok())
+        .map(str::to_string)
 }
 
 /// The `Ruum-Tenant` header, if any. A value that is not a UUID is `bad_request`.
@@ -1537,5 +1543,24 @@ mod tests {
         h.insert(TENANT_HEADER, HeaderValue::from_static("not-a-uuid"));
         let e = tenant_header(&h).unwrap_err();
         assert_eq!(e.to_api().code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn cookie_ignores_non_ascii_sibling_cookies() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"other=caf\xe9; ruum_session=abc123; ruum_csrf=tok9").unwrap(),
+        );
+        assert_eq!(cookie(&h, "ruum_session"), Some("abc123".to_string()));
+        assert_eq!(cookie(&h, "ruum_csrf"), Some("tok9".to_string()));
+        assert_eq!(cookie(&h, "other"), None);
+
+        let mut h2 = HeaderMap::new();
+        h2.append(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"caf\xe9=1; ruum_session = ok ").unwrap(),
+        );
+        assert_eq!(cookie(&h2, "ruum_session"), Some("ok".to_string()));
     }
 }

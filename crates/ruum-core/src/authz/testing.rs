@@ -16,6 +16,8 @@ use std::sync::RwLock;
 pub(crate) struct TreeNodes {
     pub parents: RwLock<HashMap<NodeId, NodeId>>,
     pub nodes: RwLock<HashMap<NodeId, Node>>,
+    pub seen_floors:
+        std::sync::Mutex<Vec<(TenantId, NodeId, Option<crate::authz::ConsistencyToken>)>>,
 }
 
 impl TreeNodes {
@@ -74,6 +76,10 @@ impl NodeStore for TreeNodes {
         unimplemented!()
     }
     async fn get(&self, ctx: &Context, id: NodeId) -> Result<Node> {
+        self.seen_floors
+            .lock()
+            .unwrap()
+            .push((ctx.tenant, id, crate::authz::request_floor()));
         self.nodes
             .read()
             .unwrap()

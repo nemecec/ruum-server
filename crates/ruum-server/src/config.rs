@@ -110,7 +110,9 @@ fn var(name: &str) -> Option<String> {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let public_url = var("RUUM_PUBLIC_URL").unwrap_or_else(|| "https://ruum.localhost".into());
+        let public_url = normalize_public_url(
+            &var("RUUM_PUBLIC_URL").unwrap_or_else(|| "https://ruum.localhost".into()),
+        );
         let dav_bind = var("RUUM_DAV_BIND").unwrap_or_else(|| DEFAULT_DAV_BIND.into());
         let dav_url = var("RUUM_DAV_URL")
             .map(|u| format!("{}/", u.trim_end_matches('/')))
@@ -753,6 +755,12 @@ fn telemetry_settings() -> anyhow::Result<crate::telemetry::TelemetrySettings> {
     })
 }
 
+/// Trims trailing slashes from `RUUM_PUBLIC_URL` so the configured origin matches token issuers
+/// and link builders consistently.
+fn normalize_public_url(url: &str) -> String {
+    url.trim_end_matches('/').to_string()
+}
+
 /// The URL of the WebDAV host when `RUUM_DAV_URL` is not set: `https://dav.<host>/` next to an
 /// https public URL (Caddy on the laptop, the load balancer in production), else the listener.
 fn default_dav_url(public_url: &str, dav_bind: &str) -> String {
@@ -765,6 +773,22 @@ fn default_dav_url(public_url: &str, dav_bind: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_url_trims_trailing_slashes() {
+        assert_eq!(
+            normalize_public_url("https://ruum.space/"),
+            "https://ruum.space"
+        );
+        assert_eq!(
+            normalize_public_url("https://ruum.space///"),
+            "https://ruum.space"
+        );
+        assert_eq!(
+            normalize_public_url("https://ruum.localhost"),
+            "https://ruum.localhost"
+        );
+    }
 
     #[test]
     fn the_dav_url_follows_the_public_url() {

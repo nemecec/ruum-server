@@ -10,13 +10,13 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use futures::StreamExt;
 use ruum_core::actor::Context;
 use ruum_core::blobs::logic::{api, check_link_may_write};
-use ruum_core::blobs::signed::{CONTENT_CSP, content_url, disposition_header, tenant_of_host};
+use ruum_core::blobs::signed::{CONTENT_CSP, content_url, disposition_header};
 use ruum_core::blobs::{
     ByteRange, Content, Disposition, Hash, MAX_CHUNK_BYTES, MAX_PUT_CONTENT_BYTES, NewUpload,
     chunking_for,
@@ -489,32 +489,56 @@ pub async fn get_content_url(
     Ok(axum::Json(content_url_for(&state, &ctx, node, q).await?))
 }
 
+/// The host of `<host>` or `<host>:<port>` in lower case; `None` for anything else.
+fn host_name(host_port: &str) -> Option<String> {
+    let host = match host_port.split_once(':') {
+        None => host_port,
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return None,
+    };
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
+    (!host.is_empty() && host.bytes().all(valid)).then(|| host.to_ascii_lowercase())
+}
+
+/// The host of the content base URL (`RUUM_CONTENT_URL`), read as
+/// [`content_url`] reads it: the scheme may be absent.
+fn content_base_host(base: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    host_name(base.split_once("://").map_or(base, |(_, host)| host))
+}
+
+/// The host that a request asks for: `Host`, or the `:authority` of HTTP/2 (in the URI). `None`
+/// without one, and when there are several that differ or one that is not a host name.
+fn request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let mut hosts = headers
+        .get_all(header::HOST)
+        .iter()
+        .map(|v| v.to_str().ok().and_then(host_name))
+        .chain(uri.authority().map(|a| host_name(a.as_str())));
+    let first = hosts.next()??;
+    hosts
+        .all(|h| h.as_deref() == Some(first.as_str()))
+        .then_some(first)
+}
+
 /// The content domain: `GET /c/{token}` on `<tenant>.content.ruumapps.net` (not in the API
-/// contract). The signed token is the only credential; cookies are never read. A host whose
-/// first label is another tenant answers `404`, and so does the API origin, so the bytes never
-/// come from the platform's own origin.
+/// contract). The signed token is the only credential; cookies are never read. Only the exact
+/// content host of the token's tenant is accepted; every other host answers `404`.
 pub async fn serve_content_domain(
     State(state): State<AppState>,
     method: Method,
+    uri: Uri,
     headers: HeaderMap,
     token: Result<Path<String>, PathRejection>,
 ) -> ApiResult<Response> {
     let token = path(token)?;
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
-    let api_host = state
-        .config
-        .public_url
-        .split("://")
-        .nth(1)
-        .unwrap_or_default()
-        .split(['/', ':'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if host.as_deref() == Some(api_host.as_str()) {
+    // Another host is refused before the content is opened.
+    let base = content_base_host(&state.config.content_url);
+    let host = request_host(&headers, &uri);
+    let (Some(base), Some(host)) = (base, host) else {
+        return Err(Error::not_found("content").into());
+    };
+    if !host.ends_with(&format!(".{base}")) {
         return Err(Error::not_found("content").into());
     }
     let t = &state.services.transfers;
@@ -528,11 +552,7 @@ pub async fn serve_content_domain(
         }
         Some(spec) => t.open_granted(&token, Some(byte_range(spec, 0)?)).await?,
     };
-    if host
-        .as_deref()
-        .and_then(tenant_of_host)
-        .is_some_and(|tenant| tenant != claims.tenant)
-    {
+    if host != format!("{}.{base}", claims.tenant) {
         return Err(Error::not_found("content").into());
     }
     let mut res = content_response(&method, &headers, content, claims.disposition);
@@ -863,6 +883,73 @@ pub(crate) mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let res = call("ruum.localhost".into(), None).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Numeric port on the exact tenant content host is accepted.
+        let res = call(format!("{}.content.ruumapps.localhost:443", w.tenant), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // HTTP/2 `:authority` without `Host` works for the exact tenant content host and
+        // refuses every other authority or missing host.
+        let h2_ok = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!(
+                    "https://{}.content.ruumapps.localhost/c/{token}",
+                    w.tenant
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h2_ok.status(), StatusCode::OK);
+
+        let h2_api = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("https://ruum.localhost/c/{token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h2_api.status(), StatusCode::NOT_FOUND);
+
+        let missing_host = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/c/{token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_host.status(), StatusCode::NOT_FOUND);
+
+        // Trailing dots, bare content host, wrong parent domain, extra labels, and mismatched
+        // Host vs `:authority` are all refused.
+        for bad_host in [
+            "ruum.localhost.".to_string(),
+            format!("{}.content.ruumapps.localhost.", w.tenant),
+            "content.ruumapps.localhost".to_string(),
+            format!("{}.ruum.localhost", w.tenant),
+            format!("extra.{}.content.ruumapps.localhost", w.tenant),
+        ] {
+            let res = call(bad_host.clone(), None).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{bad_host}");
+        }
+
+        let mismatched = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("https://ruum.localhost/c/{token}"))
+                    .header("host", format!("{}.content.ruumapps.localhost", w.tenant))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatched.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

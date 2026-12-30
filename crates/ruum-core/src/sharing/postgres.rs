@@ -30,6 +30,7 @@ pub struct PgSharingStore {
     pool: PgPool,
     authz: Arc<dyn Authz>,
     nodes: Arc<dyn NodeStore>,
+    freshness: Arc<dyn authz::Freshness>,
 }
 
 impl std::fmt::Debug for PgSharingStore {
@@ -436,7 +437,19 @@ async fn queue_share_mail(
 
 impl PgSharingStore {
     pub fn new(pool: PgPool, authz: Arc<dyn Authz>, nodes: Arc<dyn NodeStore>) -> Self {
-        Self { pool, authz, nodes }
+        let freshness = Arc::new(outbox::PgFreshness::new(pool.clone()));
+        Self {
+            pool,
+            authz,
+            nodes,
+            freshness,
+        }
+    }
+
+    /// Replaces the freshness source used to load per-tenant consistency floors.
+    pub fn with_freshness(mut self, freshness: Arc<dyn authz::Freshness>) -> Self {
+        self.freshness = freshness;
+        self
     }
 
     async fn after_commit(&self, tenant: TenantId, ids: &[i64]) {
@@ -1041,9 +1054,10 @@ impl SharingStore for PgSharingStore {
             return Err(Error::not_found("share link"));
         }
         if let Some(phc) = &phc {
-            rules::check_link_password(&token_hash, phc, password)?;
+            rules::check_link_password(&token_hash, phc, password).await?;
         }
         let ctx = rules::link_context(tenant, &link);
+        authz::load_request_floor(&*self.freshness, tenant).await?;
         let node = self.nodes.get(&ctx, link.node_id).await?;
         Ok((tenant, node, link))
     }
@@ -1124,11 +1138,29 @@ impl SharingStore for PgSharingStore {
         let more = rows.len() > limit;
         let mut items = Vec::new();
         let mut last = None;
+        let mut loaded_floors: std::collections::HashMap<
+            TenantId,
+            Option<authz::ConsistencyToken>,
+        > = std::collections::HashMap::new();
         for r in rows.into_iter().take(limit) {
             let (tenant, node, role, at, kind, by, obo) = r;
             last = Some((at, NodeId(node)));
+            let tid = TenantId(tenant);
+            if authz::in_request() {
+                let tok = match loaded_floors.get(&tid) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let fetched = self.freshness.tenant_token(tid).await?;
+                        loaded_floors.insert(tid, fetched.clone());
+                        fetched
+                    }
+                };
+                if let Some(tok) = tok {
+                    authz::raise_request_floor(&tok);
+                }
+            }
             let tctx = Context {
-                tenant: TenantId(tenant),
+                tenant: tid,
                 ..ctx.clone()
             };
             if !authz::in_scope_subtree(&*self.nodes, &tctx, NodeId(node)).await? {

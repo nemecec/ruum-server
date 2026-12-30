@@ -22,8 +22,9 @@
 //!   macOS) writes the content as a new version of the destination, so it keeps its node ID,
 //!   versions, grants and tags; MOVE then trashes the source.
 //! - PUT bodies are spooled to a temporary file (in `RUUM_DAV_SPOOL_DIR`, else the system
-//!   temporary folder) and limited to the plan's `max_file_bytes` while they are written; a
-//!   known size over that limit or over the free storage is refused before the body is read.
+//!   temporary folder) and limited while written by the plan's `max_file_bytes`, the tenant's
+//!   remaining storage quota, and the per-tenant and global spool budgets ([`SpoolLimits`]); a
+//!   known size over those limits is refused before the body is read.
 //! - The root `/` is the tenant root folder. Guests and agents scoped to a subtree cannot
 //!   see it (`403`); they mount the folder they can see by its URL, for example
 //!   `/Projects/Garden/`.
@@ -57,6 +58,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use auth::REALM;
+pub use file::{
+    DEFAULT_MAX_GLOBAL_SPOOL_BYTES, DEFAULT_MAX_TENANT_CONCURRENT_PUTS,
+    DEFAULT_MAX_TENANT_SPOOL_BYTES, SpoolLimits,
+};
 pub use fs::{Creds, RuumFs};
 
 /// The environment variable of the spool folder of PUT bodies.
@@ -67,6 +72,8 @@ pub const SPOOL_DIR_ENV: &str = "RUUM_DAV_SPOOL_DIR";
 pub struct Options {
     /// Where PUT bodies are spooled before they are stored. `None`: the system temporary folder.
     pub spool_dir: Option<PathBuf>,
+    /// Limits on concurrent and total in-flight spool bytes.
+    pub spool_limits: SpoolLimits,
 }
 
 impl Options {
@@ -76,6 +83,7 @@ impl Options {
             spool_dir: std::env::var_os(SPOOL_DIR_ENV)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            spool_limits: SpoolLimits::default(),
         }
     }
 }
@@ -84,6 +92,7 @@ struct DavState {
     services: Services,
     dav: DavHandler<Creds>,
     spool_dir: Option<PathBuf>,
+    spool: Arc<file::SpoolBudget>,
 }
 
 /// The WebDAV router, for the listener of the WebDAV host, with the options from the
@@ -98,10 +107,12 @@ pub fn router_with(services: Services, options: Options) -> Router {
     // Partial updates and dead properties are not supported (see the module comment).
     methods.remove(DavMethod::Patch);
     methods.remove(DavMethod::PropPatch);
+    let spool = Arc::new(file::SpoolBudget::new(options.spool_limits));
     let dav = DavHandler::<Creds>::builder()
         .filesystem(Box::new(RuumFs {
             s: services.clone(),
             spool_dir: options.spool_dir.clone(),
+            spool: Arc::clone(&spool),
         }))
         .locksystem(FakeLs::new())
         .methods(methods)
@@ -111,6 +122,7 @@ pub fn router_with(services: Services, options: Options) -> Router {
         services,
         dav,
         spool_dir: options.spool_dir,
+        spool,
     });
     Router::new()
         .route("/", any(handle))
@@ -178,10 +190,12 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
     match req.method().as_str() {
         "DELETE" | "MOVE" | "COPY" => {
             let spool_dir = st.spool_dir.clone();
+            let spool = Arc::clone(&st.spool);
             ops::handle(
                 &st.services,
                 &ctx,
                 spool_dir,
+                spool,
                 req.method(),
                 req.uri(),
                 req.headers(),

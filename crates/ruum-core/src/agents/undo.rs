@@ -35,7 +35,7 @@ use crate::nodes::{MoveRequest, OnConflict, RestoreRequest};
 use crate::services::Services;
 use crate::sharing::Grantee;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -175,6 +175,29 @@ pub async fn undo(
     entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
     entries.truncate(MAX_UNDO_ENTRIES);
 
+    // Check current view access on every referenced node so unreadable nodes are skipped as
+    // `permission_denied` without consulting later edits by other actors.
+    let mut unique_nodes: Vec<NodeId> = entries.iter().filter_map(|e| e.node_id).collect();
+    unique_nodes.sort_unstable();
+    unique_nodes.dedup();
+    let visible_nodes: HashSet<NodeId> = if unique_nodes.is_empty() {
+        HashSet::new()
+    } else {
+        let objects: Vec<crate::authz::ObjectRef> = unique_nodes
+            .iter()
+            .copied()
+            .map(crate::authz::ObjectRef::node)
+            .collect();
+        let sees =
+            crate::authz::own_view_bulk(s.authz.as_ref(), &crate::authz::subject_of(ctx), &objects)
+                .await?;
+        unique_nodes
+            .into_iter()
+            .zip(sees)
+            .filter_map(|(id, ok)| ok.then_some(id))
+            .collect()
+    };
+
     // For `changed_later`: the entries of other actors per node, oldest first (`all` is in
     // `seq` order).
     let mut others: HashMap<NodeId, Vec<(i64, Actor)>> = HashMap::new();
@@ -200,7 +223,12 @@ pub async fn undo(
         change: None,
     };
     for e in entries {
-        let blocked_by = first_later(e.node_id, e.seq);
+        let can_view = e.node_id.is_none_or(|n| visible_nodes.contains(&n));
+        let blocked_by = if can_view {
+            first_later(e.node_id, e.seq)
+        } else {
+            None
+        };
         let item = |reason: Option<UndoSkipReason>| UndoItem {
             seq: e.seq,
             node_id: e.node_id,
@@ -216,6 +244,12 @@ pub async fn undo(
             report
                 .skipped
                 .push(item(Some(UndoSkipReason::Irreversible)));
+            continue;
+        }
+        if !can_view {
+            report
+                .skipped
+                .push(item(Some(UndoSkipReason::PermissionDenied)));
             continue;
         }
         if blocked_by.is_some() {
@@ -1126,5 +1160,137 @@ mod tests {
             .await
             .unwrap();
         assert!(invert(&s, &mc, &created).await.unwrap().is_some());
+    }
+
+    /// Undo checks current view access on each entry's node before reporting `changed_later`,
+    /// so entries on nodes the caller can no longer view are skipped as `permission_denied`
+    /// with no `changed_by` actor.
+    #[tokio::test]
+    async fn undo_skips_unreadable_nodes_as_permission_denied() {
+        use super::super::{AgentScope, NewAgent};
+        use crate::tenants::MemberRole;
+
+        let (s, owner, _) = personal().await;
+        let owner_user = owner.actor.effective_user().unwrap();
+        let team = s
+            .tenants
+            .create_team(&Actor::user(owner_user), "Undo Visibility".into())
+            .await
+            .unwrap();
+        let oc = Context {
+            tenant: team.id,
+            ..owner.clone()
+        };
+        let guest_login = crate::identity::VerifiedLogin {
+            issuer: "https://idp.ruum.test".into(),
+            subject: format!("undo-guest-{}", Uuid::now_v7()),
+            email: Some(format!("undo-guest-{}@example.test", Uuid::now_v7())),
+            email_verified: true,
+            name: Some("Guest".into()),
+            id_token: None,
+        };
+        let guest = s.identity.upsert_from_login(&guest_login).await.unwrap();
+        let (_, token) = s
+            .tenants
+            .invite(&oc, guest.email.clone(), MemberRole::Guest, None)
+            .await
+            .unwrap();
+        s.tenants
+            .accept_invitation(&Actor::user(guest.id), &token)
+            .await
+            .unwrap();
+        let gc = Context {
+            tenant: team.id,
+            actor: Actor::user(guest.id),
+            scope: None,
+            idempotency_key: None,
+        };
+
+        let shared = s
+            .nodes
+            .create(&oc, new_node(team.root_node_id, "Shared", NodeKind::Folder))
+            .await
+            .unwrap()
+            .value;
+        let grant = s
+            .sharing
+            .add_grant(&oc, shared.id, Grantee::User { id: guest.id }, Role::Edit)
+            .await
+            .unwrap()
+            .value;
+        let file = s
+            .nodes
+            .create(&oc, new_node(shared.id, "plan.txt", NodeKind::File))
+            .await
+            .unwrap()
+            .value;
+
+        let agent = s
+            .agents
+            .register(
+                &gc,
+                NewAgent {
+                    name: "Guest Helper".into(),
+                    description: None,
+                    scope: AgentScope {
+                        subtree: Some(shared.id),
+                        max_role: Role::Edit,
+                        expires_at: None,
+                        budget: Default::default(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let ac = Context {
+            tenant: team.id,
+            actor: Actor {
+                actor: crate::actor::PrincipalRef {
+                    kind: crate::actor::PrincipalKind::Agent,
+                    id: agent.id.into(),
+                },
+                on_behalf_of: Some(guest.id),
+            },
+            scope: Some(agent.scope.as_scope()),
+            idempotency_key: None,
+        };
+
+        let since = crate::now() - time::Duration::seconds(1);
+        s.nodes
+            .rename(&ac, file.id, "plan-v2.txt".into(), Oc::Fail, None)
+            .await
+            .unwrap();
+
+        // Revoke the guest's access and then modify the node as the owner.
+        s.sharing
+            .remove_grant(&oc, shared.id, grant.id)
+            .await
+            .unwrap();
+        s.nodes
+            .rename(&oc, file.id, "plan-v3.txt".into(), Oc::Fail, None)
+            .await
+            .unwrap();
+
+        for dry_run in [true, false] {
+            let report = undo(
+                &s,
+                &gc,
+                agent.id,
+                UndoRequest {
+                    since: Some(since),
+                    until: None,
+                    seqs: None,
+                    dry_run,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(report.reverted.is_empty(), "{report:?}");
+            assert_eq!(report.skipped.len(), 1, "{report:?}");
+            let skipped = &report.skipped[0];
+            assert_eq!(skipped.node_id, Some(file.id));
+            assert_eq!(skipped.reason, Some(UndoSkipReason::PermissionDenied));
+            assert_eq!(skipped.changed_by, None);
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! files. Links and typed nodes are not shown in step 1.
 
 use crate::error::fs_error;
-use crate::file::{Reader, UploadLimits, WriteOpts, Writer, upload_limits};
+use crate::file::{Reader, SpoolBudget, UploadLimits, WriteOpts, Writer, upload_limits};
 use dav_server::davpath::DavPath;
 use dav_server::fs::{
     DavDirEntry, DavFile, DavMetaData, FsError, FsFuture, FsResult, FsStream, GuardedFileSystem,
@@ -17,9 +17,11 @@ use ruum_core::actor::Context;
 use ruum_core::authz::{self, Permission};
 use ruum_core::blobs::{Hash, NewUpload, SMALL_CHUNKING, UploadTarget};
 use ruum_core::error::ErrorCode;
+use ruum_core::ids::TenantId;
 use ruum_core::nodes::{ChildOrder, NewNode, Node, NodeKind, OnConflict};
 use ruum_core::paging::PageRequest;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The credentials of one request: the context of the signed-in principal in its tenant.
@@ -34,6 +36,8 @@ pub struct RuumFs {
     pub(crate) s: Services,
     /// Where PUT bodies are spooled (`None`: the system temporary folder).
     pub(crate) spool_dir: Option<PathBuf>,
+    /// Shared budget for in-flight spooled writes.
+    pub(crate) spool: Arc<SpoolBudget>,
 }
 
 /// The decoded path on the WebDAV host as a string. `/` is the tenant root.
@@ -199,12 +203,21 @@ impl RuumFs {
         }
     }
 
-    fn write_opts(&self, expected: Option<u64>, limits: &UploadLimits) -> WriteOpts {
-        WriteOpts {
+    fn write_opts(
+        &self,
+        tenant: TenantId,
+        expected: Option<u64>,
+        old_size: u64,
+        limits: &UploadLimits,
+    ) -> FsResult<WriteOpts> {
+        let guard = self.spool.acquire(tenant, expected)?;
+        Ok(WriteOpts {
             expected,
-            max: limits.max_file,
+            max_file: limits.max_file,
+            max_quota: limits.quota_cap(old_size),
             spool_dir: self.spool_dir.clone(),
-        }
+            spool_guard: Some(guard),
+        })
     }
 
     async fn open_write(
@@ -241,11 +254,12 @@ impl RuumFs {
                 )
                 .await
                 .map_err(|e| fs_error(&e))?;
+                let old_size = node.size_bytes.max(0) as u64;
                 let limits = upload_limits(&self.s, ctx).await;
                 if let Some(size) = options.size {
-                    limits.check(size, node.size_bytes.max(0) as u64)?;
+                    limits.check(size, old_size)?;
                 }
-                let opts = self.write_opts(options.size, &limits);
+                let opts = self.write_opts(ctx.tenant, options.size, old_size, &limits)?;
                 Writer::existing(self.s.clone(), ctx.clone(), node, opts)
             }
             None if !options.create => return Err(FsError::NotFound),
@@ -269,7 +283,7 @@ impl RuumFs {
                 if let Some(size) = options.size {
                     limits.check(size, 0)?;
                 }
-                let opts = self.write_opts(options.size, &limits);
+                let opts = self.write_opts(ctx.tenant, options.size, 0, &limits)?;
                 Writer::new_file(self.s.clone(), ctx.clone(), parent, name, opts)
             }
         };

@@ -362,8 +362,8 @@ pub async fn resolve_share_link(
     }
     let expires_in = (exp - now.unix_timestamp()).max(1);
     let claims = AccessClaims {
-        iss: state.config.public_url.clone(),
-        aud: state.config.public_url.clone(),
+        iss: state.services.tokens.issuer().to_string(),
+        aud: state.services.tokens.audience().to_string(),
         typ: TokenType::ShareLink,
         sub: link.id.0,
         tid: Some(tenant),
@@ -591,6 +591,81 @@ mod tests {
         .await;
         assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
         assert!(opened.body["access_token"].is_string());
+    }
+
+    /// Share-link access tokens take `iss` and `aud` from the token issuer, so a trailing slash
+    /// in `ApiConfig::public_url` still produces a bearer token accepted by authenticated routes.
+    #[tokio::test]
+    async fn share_link_token_works_when_public_url_has_trailing_slash() {
+        use crate::routes::auth::tests::{call, sign_in};
+        use axum::http::Method;
+        use ruum_core::identity::memory::MemoryOidcClient;
+        use ruum_core::identity::tokens::JwtTokenIssuer;
+        use std::sync::Arc;
+
+        let mut s = ruum_core::Services::in_memory();
+        let oidc = Arc::new(MemoryOidcClient::default());
+        s.oidc = oidc.clone();
+        s.tokens = Arc::new(JwtTokenIssuer::generate(
+            "https://ruum.localhost/",
+            "https://ruum.localhost/",
+        ));
+        let cfg = crate::ApiConfig {
+            public_url: "https://ruum.localhost/".into(),
+            ..crate::ApiConfig::default()
+        };
+        let app = crate::router(AppState::new(s, cfg));
+        let (session, csrf) = sign_in(&app, &oidc, "slash@example.test").await;
+        let cookie = format!("ruum_session={session}; ruum_csrf={csrf}");
+        let tenants = call(
+            &app,
+            Method::GET,
+            "/v1/tenants",
+            &[("cookie", cookie.as_str())],
+            None,
+        )
+        .await;
+        let tenant = &tenants.body["items"][0]["tenant"];
+        let tid = tenant["id"].as_str().unwrap().to_string();
+        let root = tenant["root_node_id"].as_str().unwrap().to_string();
+        let made = call(
+            &app,
+            Method::POST,
+            &format!("/v1/nodes/{root}/share-links"),
+            &[
+                ("cookie", cookie.as_str()),
+                ("ruum-csrf", csrf.as_str()),
+                ("ruum-tenant", tid.as_str()),
+            ],
+            Some(json!({ "role": "view" })),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let token = made.body["share_link"]["token"].as_str().unwrap();
+
+        let resolved = call(
+            &app,
+            Method::POST,
+            "/v1/share-links/resolve",
+            &[],
+            Some(json!({ "token": token })),
+        )
+        .await;
+        assert_eq!(resolved.status, StatusCode::OK, "{}", resolved.body);
+        let bearer = format!("Bearer {}", resolved.body["access_token"].as_str().unwrap());
+
+        let node = call(
+            &app,
+            Method::GET,
+            &format!("/v1/nodes/{root}"),
+            &[
+                ("authorization", bearer.as_str()),
+                ("ruum-tenant", tid.as_str()),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(node.status, StatusCode::OK, "{}", node.body);
     }
 
     /// Email grants that bind (decision 0003-2) over HTTP, on the in-memory services: a share

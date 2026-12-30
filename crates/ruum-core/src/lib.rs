@@ -8,6 +8,7 @@
 //! The common types (IDs, actors, errors, paging) live at the top level of this crate.
 
 pub mod actor;
+pub mod address;
 pub mod admin;
 pub mod db_pool;
 pub mod error;
@@ -41,6 +42,7 @@ pub mod templates;
 pub mod tenants;
 pub mod usage;
 pub mod versions;
+pub mod windows;
 
 pub use actor::{Actor, Context, PrincipalKind, PrincipalRef};
 pub use error::{ApiError, Error, ErrorCode, Result};

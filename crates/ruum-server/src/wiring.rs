@@ -92,11 +92,10 @@ pub async fn services_with(
         ));
         services.search = Arc::new(PgSearch::new(pool.clone(), services.authz.clone(), nodes));
         services.audit = Arc::new(PgAuditLog::new(pool.clone()));
-        services.sharing = Arc::new(PgSharingStore::new(
-            pool.clone(),
-            services.authz.clone(),
-            services.nodes.clone(),
-        ));
+        services.sharing = Arc::new(
+            PgSharingStore::new(pool.clone(), services.authz.clone(), services.nodes.clone())
+                .with_freshness(services.freshness.clone()),
+        );
         // The content store writes the `nodes` rows of files in its own transactions, so it
         // comes after the Postgres node store. It starts the maintenance job (upload expiry,
         // version retention, chunk garbage collection).

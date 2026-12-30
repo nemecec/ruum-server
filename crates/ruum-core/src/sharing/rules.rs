@@ -257,54 +257,94 @@ pub fn link_context(tenant: crate::ids::TenantId, link: &ShareLink) -> Context {
 pub const LINK_PASSWORD_FAILURES: u32 = 10;
 /// The window of [`LINK_PASSWORD_FAILURES`].
 pub const LINK_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most password checks of links at once, in this process: each takes 19 MiB and one thread.
+pub const LINK_PASSWORD_CHECKS: usize = 8;
+/// How long a password check waits for its turn before the answer is `429 rate_limited`.
+pub const LINK_PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most links with a count of wrong passwords. A full table lets the oldest count go.
+pub const LINK_PASSWORD_LINKS: usize = 10_000;
 
-/// Wrong password attempts per link token hash, in this process: `(window start, failures)`.
-/// A limit per client IP belongs to the API (the core does not see the IP).
-type FailuresByLink = std::collections::HashMap<Vec<u8>, (std::time::Instant, u32)>;
+static LINK_PASSWORD_TURNS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(LINK_PASSWORD_CHECKS);
+
+/// Wrong password attempts per link token hash, in this process. A limit per client IP belongs to
+/// the API (the core does not see the IP).
+type FailuresByLink = crate::windows::WindowCounts<Vec<u8>>;
 static LINK_PASSWORD_FAILURES_BY_LINK: std::sync::LazyLock<std::sync::Mutex<FailuresByLink>> =
-    std::sync::LazyLock::new(Default::default);
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(FailuresByLink::new(
+            LINK_PASSWORD_WINDOW,
+            LINK_PASSWORD_LINKS,
+        ))
+    });
+
+fn link_password_failures() -> std::sync::MutexGuard<'static, FailuresByLink> {
+    LINK_PASSWORD_FAILURES_BY_LINK
+        .lock()
+        .expect("link password limiter")
+}
+
+/// `rate_limited` when the link has [`LINK_PASSWORD_FAILURES`] in the current window.
+fn link_password_open(failures: &mut FailuresByLink, token_hash: &Vec<u8>) -> Result<()> {
+    match failures.get(token_hash, std::time::Instant::now()) {
+        Some((n, _)) if n >= LINK_PASSWORD_FAILURES => Err(Error::Api(
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many wrong passwords for this share link",
+            )
+            .with_hint("wait a minute and try again"),
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Checks the password of a password-protected link (`phc`). A link that had
 /// [`LINK_PASSWORD_FAILURES`] wrong passwords in the current window gets `rate_limited` before
 /// the Argon2 verify, so nobody can brute-force the password or burn CPU with it. Only wrong
 /// passwords count; wrong attempts by others can block a link for at most one window at a time.
-pub fn check_link_password(token_hash: &[u8], phc: &str, password: Option<&str>) -> Result<()> {
-    let now = std::time::Instant::now();
-    {
-        let m = LINK_PASSWORD_FAILURES_BY_LINK
-            .lock()
-            .expect("link password limiter");
-        if let Some((start, n)) = m.get(token_hash)
-            && now.duration_since(*start) < LINK_PASSWORD_WINDOW
-            && *n >= LINK_PASSWORD_FAILURES
-        {
-            return Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::RateLimited,
-                    "too many wrong passwords for this share link",
-                )
-                .with_hint("wait a minute and try again"),
-            ));
-        }
-    }
-    if password.is_some_and(|p| verify_password(phc, p)) {
-        return Ok(());
-    }
-    let mut m = LINK_PASSWORD_FAILURES_BY_LINK
-        .lock()
-        .expect("link password limiter");
-    if m.len() > 10_000 {
-        m.retain(|_, (start, _)| now.duration_since(*start) < LINK_PASSWORD_WINDOW);
-    }
-    let e = m.entry(token_hash.to_vec()).or_insert((now, 0));
-    if now.duration_since(e.0) >= LINK_PASSWORD_WINDOW {
-        *e = (now, 0);
-    }
+/// The verify runs on the blocking pool, [`LINK_PASSWORD_CHECKS`] at once.
+pub async fn check_link_password(
+    token_hash: &[u8],
+    phc: &str,
+    password: Option<&str>,
+) -> Result<()> {
+    let link = token_hash.to_vec();
+    link_password_open(&mut link_password_failures(), &link)?;
     // A missing password costs no Argon2 run and does not count.
-    if password.is_some() {
-        e.1 += 1;
+    let Some(password) = password else {
+        return Err(wrong_password());
+    };
+    let Ok(Ok(turn)) =
+        tokio::time::timeout(LINK_PASSWORD_WAIT, LINK_PASSWORD_TURNS.acquire()).await
+    else {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many password checks of share links at the moment",
+            )
+            .with_hint("try again in a few seconds"),
+        ));
+    };
+    // The attempt counts before its verify, and a right password takes it back: attempts at the
+    // same time cannot pass the limit together.
+    {
+        let mut failures = link_password_failures();
+        link_password_open(&mut failures, &link)?;
+        failures.add(&link, std::time::Instant::now());
     }
-    Err(wrong_password())
+    let (phc, password) = (phc.to_owned(), password.to_owned());
+    // The turn and the count belong to the verify: it goes on when the request ends early.
+    let right = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let right = verify_password(&phc, &password);
+        if right {
+            link_password_failures().take_back(&link);
+        }
+        right
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("link password check: {e}")))?;
+    if right { Ok(()) } else { Err(wrong_password()) }
 }
 
 /// The wrong-password answer of `resolveShareLink`.
@@ -524,5 +564,49 @@ mod tests {
         assert!(e("nope").is_err());
         assert!(e("a@b").is_err());
         assert!(e("a b@c.ee").is_err());
+    }
+
+    #[tokio::test]
+    async fn check_link_password_verifies_and_rate_limits() {
+        let phc = hash_password("correct horse").unwrap();
+        let token_hash = hash_token(&new_link_token());
+        // Missing password returns unauthenticated without recording a failure.
+        let err = check_link_password(&token_hash, &phc, None)
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+        // Correct password succeeds.
+        check_link_password(&token_hash, &phc, Some("correct horse"))
+            .await
+            .unwrap();
+        // Wrong passwords up to the limit return unauthenticated; the next is rate-limited.
+        for _ in 0..LINK_PASSWORD_FAILURES {
+            let err = check_link_password(&token_hash, &phc, Some("wrong horse"))
+                .await
+                .unwrap_err()
+                .to_api();
+            assert_eq!(err.code, ErrorCode::Unauthenticated);
+        }
+        let err = check_link_password(&token_hash, &phc, Some("correct horse"))
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(err.code, ErrorCode::RateLimited);
+    }
+
+    /// Attempts at the same time do not pass the limit of a link together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_link_passwords_at_once_stay_within_the_limit() {
+        let phc = hash_password("correct horse").unwrap();
+        let token_hash = hash_token(&new_link_token());
+        let tries = (0..LINK_PASSWORD_FAILURES * 3)
+            .map(|_| check_link_password(&token_hash, &phc, Some("wrong horse")));
+        let verified = futures::future::join_all(tries)
+            .await
+            .into_iter()
+            .filter(|r| r.as_ref().unwrap_err().to_api().code == ErrorCode::Unauthenticated)
+            .count();
+        assert!(verified <= LINK_PASSWORD_FAILURES as usize, "{verified}");
     }
 }

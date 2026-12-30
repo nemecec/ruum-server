@@ -772,3 +772,34 @@ async fn an_agent_with_max_role_view_cannot_write() {
         "{r}"
     );
 }
+
+#[tokio::test]
+async fn share_link_tokens_are_refused_on_mcp() {
+    let w = world().await;
+    let tokens = &w.state.services.tokens;
+    let now = ruum_core::now().unix_timestamp();
+    let link_id = ruum_core::ShareLinkId::new();
+    let claims = AccessClaims {
+        iss: tokens.issuer().to_string(),
+        aud: tokens.audience().to_string(),
+        typ: TokenType::ShareLink,
+        sub: link_id.0,
+        tid: Some(w.tenant),
+        obo: None,
+        agent: None,
+        share_link: Some(link_id),
+        scope: Some(ruum_core::authz::Scope {
+            subtree: Some(ruum_core::NodeId::new()),
+            max_role: Role::View,
+            expires_at: None,
+        }),
+        iat: now,
+        exp: now + 300,
+        jti: uuid::Uuid::now_v7(),
+    };
+    let share_token = tokens.issue(&claims).expect("issue share link token");
+    let (status, headers, body) = rpc(&w.app, Some(&share_token), &[], init()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(body["error"]["code"], "unauthenticated");
+}

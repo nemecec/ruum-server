@@ -1064,6 +1064,22 @@ impl OAuthServer for PgOAuthServer {
             );
         }
         let tenant = consent.tenant_id.expect("checked");
+        // Check tenant membership first so callers outside the tenant receive `tenant not found`
+        // before any client or scope subtree lookup.
+        {
+            let mut tx = self.area.tenant(tenant, Some(user)).await?;
+            let member: bool = sqlx::query_scalar(
+                "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
+            )
+            .bind(tenant)
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if !member {
+                return Err(Error::not_found("tenant"));
+            }
+        }
         // The client must still exist.
         self.get_client(&req.client_id).await?;
         let ctx = consent_context(who, tenant);
@@ -1073,16 +1089,6 @@ impl OAuthServer for PgOAuthServer {
             self.area.check_scope_root(&ctx, root).await?;
         }
         let mut tx = self.area.tenant(tenant, Some(user)).await?;
-        let member: bool = sqlx::query_scalar(
-            "select exists (select 1 from memberships where tenant_id = $1 and user_id = $2)",
-        )
-        .bind(tenant)
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !member {
-            return Err(Error::not_found("tenant"));
-        }
         let (agent, mut outbox) = match (consent.agent_id, consent.new_agent) {
             (Some(id), _) => {
                 // The limit lock, then the membership and the agent again: a removal of this
