@@ -43,6 +43,12 @@
 //! pseudonym key into the `app-secrets` row gets an unwrap error, not a known sealing key. No
 //! engine, export or log gets it. The tenant export (design section 14) must carry it too when
 //! the pipeline is built, or the moved tenant's app secrets are entered again.
+//!
+//! # The app events key (card R-6b1)
+//!
+//! A random key of its own again, purpose `app-events`, for the content of events between apps
+//! ([`TenantKeys::app_event_keys`]). Two keys are derived from it: one seals the content, one makes
+//! the keyed hashes of idempotency keys and of content. Stored and bound like the app secrets key.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -67,6 +73,8 @@ use crate::journal::postgres::begin_tenant;
 pub const PURPOSE_PSEUDONYM: &str = "pseudonym";
 /// `tenant_keys.purpose` of the key that seals app secrets (card W-4; migration 0022).
 pub const PURPOSE_APP_SECRETS: &str = "app-secrets";
+/// `tenant_keys.purpose` of the key for the content of app events (card R-6b1; migration 0102).
+pub const PURPOSE_APP_EVENTS: &str = "app-events";
 /// `tenant_keys.key_version`. The key is never rotated in step 2 (decision 0004-16).
 pub const KEY_VERSION: i32 = 1;
 /// The OpenBao transit key that wraps the tenant keys (migration 0004, design section 4).
@@ -689,6 +697,40 @@ pub struct ExportedKey {
     pub wrapped: WrappedKey,
 }
 
+/// The two keys of a tenant's app events, derived from the key of the purpose `app-events`. No
+/// `Debug`; the bytes are overwritten on drop.
+pub(crate) struct AppEventKeys {
+    sealing: PseudonymKey,
+    hashing: PseudonymKey,
+}
+
+impl AppEventKeys {
+    fn of(root: &PseudonymKey) -> Self {
+        let derive =
+            |label: &[u8]| PseudonymKey::from_bytes(super::hmac_sha256(root.as_bytes(), label));
+        Self {
+            sealing: derive(b"app-events:v1:seal"),
+            hashing: derive(b"app-events:v1:hash"),
+        }
+    }
+
+    /// The AES-256-GCM key of the content.
+    pub(crate) fn sealing(&self) -> &[u8; 32] {
+        self.sealing.as_bytes()
+    }
+
+    /// A keyed hash of `parts` for one use (`label`). Each part goes in with its length, so no two
+    /// lists of parts give the same message.
+    pub(crate) fn hash(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
+        let mut msg = Vec::new();
+        for part in std::iter::once(&label.as_bytes()).chain(parts) {
+            msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            msg.extend_from_slice(part);
+        }
+        super::hmac_sha256(self.hashing.as_bytes(), &msg)
+    }
+}
+
 /// The tenant keys of one cell: the store and the KEK.
 #[derive(Clone)]
 pub struct TenantKeys {
@@ -770,6 +812,13 @@ impl TenantKeys {
     ) -> Result<PseudonymKey> {
         let root = self.key_for(tenant, PURPOSE_APP_SECRETS).await?;
         Ok(PseudonymKey::from_bytes(root.derive_for_app_secrets(app)))
+    }
+
+    /// The keys of the tenant's app events (card R-6b1). Makes the key on first use. Only
+    /// `apps::events` calls it.
+    pub(crate) async fn app_event_keys(&self, tenant: TenantId) -> Result<AppEventKeys> {
+        let root = self.key_for(tenant, PURPOSE_APP_EVENTS).await?;
+        Ok(AppEventKeys::of(&root))
     }
 
     /// The pseudonym key of a database as the engine's handle (decision 0004-30): the key of
@@ -1155,6 +1204,36 @@ mod tests {
         );
     }
 
+    /// The key of app events is a random key of its own, and its wrap binds the purpose.
+    async fn app_events_key_is_its_own_random_key(h: &dyn Harness) {
+        let t = h.tenant().await;
+        let wrapper = kek(15);
+        let keys = TenantKeys::new(h.store(), wrapper.clone());
+        let secrets = keys.key_for(t, PURPOSE_APP_SECRETS).await.unwrap();
+        let events = keys.app_event_keys(t).await.unwrap();
+        let root = keys.key_for(t, PURPOSE_APP_EVENTS).await.unwrap();
+        for other in [&secrets, &keys.tenant_key(t).await.unwrap()] {
+            assert_ne!(&root, other);
+            assert_ne!(events.sealing(), AppEventKeys::of(other).sealing());
+        }
+        assert_ne!(events.sealing(), events.hashing.as_bytes());
+        // Stable, per label, per split of the parts, per tenant.
+        let again = keys.app_event_keys(t).await.unwrap();
+        assert_eq!(events.sealing(), again.sealing());
+        let hash = events.hash("key", &[b"ab", b"c"]);
+        assert_eq!(hash, again.hash("key", &[b"ab", b"c"]));
+        assert_ne!(hash, events.hash("content", &[b"ab", b"c"]));
+        assert_ne!(hash, events.hash("key", &[b"a", b"bc"]));
+        let foreign = keys.app_event_keys(h.tenant().await).await.unwrap();
+        assert_ne!(events.sealing(), foreign.sealing());
+        assert_ne!(hash, foreign.hash("key", &[b"ab", b"c"]));
+        let row = h.store().get_for(t, PURPOSE_APP_SECRETS).await.unwrap();
+        let unwrapped = wrapper
+            .unwrap_for(t, PURPOSE_APP_EVENTS, &row.unwrap().wrapped)
+            .await;
+        assert!(unwrapped.is_err(), "the app secrets key opens as another");
+    }
+
     async fn export_and_import_keep_the_pseudonyms(h: &dyn Harness) {
         let t = h.tenant().await;
         let source_kek = kek(5);
@@ -1224,6 +1303,7 @@ mod tests {
         tenants_are_isolated(h).await;
         export_and_import_keep_the_pseudonyms(h).await;
         app_secrets_key_is_its_own_random_key(h).await;
+        app_events_key_is_its_own_random_key(h).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

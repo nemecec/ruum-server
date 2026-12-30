@@ -403,6 +403,11 @@ async fn main() -> anyhow::Result<()> {
         ));
         // The end of old records: audit, journal and query log (card ERASE-1).
         tokio::spawn(ruum_core::retention::run(pool.clone(), config.retention));
+        // The clean-up of events between apps, and the people to erase from them (card R-6b1).
+        let events = ruum_core::apps::events::postgres::PgEventStore::new(pool.clone());
+        tokio::spawn(ruum_core::apps::events::upkeep::run(std::sync::Arc::new(
+            events,
+        )));
         // The mail outbox worker: share and invitation emails (decision 0003-3).
         let settings = ruum_core::identity::setup::IdentitySettings::from_env(&config.public_url)?;
         let mailer = ruum_core::identity::setup::mailer(&settings)?;
