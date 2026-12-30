@@ -30,7 +30,7 @@ built** (run 44: point 4, without the events; run 45: points 5 to 7): each point
    bus can come later. Look at it again when one of these holds for a week: the first try of an event
    starts more than 5 s after it was accepted at the 99th percentile while places are free; event writes are
    more than 30 % of the platform database's writes; or the rate is more than half of the limit that R-6g measured.
-   *Today:* the contract is there (cards R-6a1 and R-6a2), no event is accepted or delivered
+   *Today:* the contract (cards R-6a1 and R-6a2) and the store (card R-6b1) are there, no event is accepted or delivered
    (`publishAppEvent` answers `501`). NATS is out of the code of staging and of
    the laptop stack (card OPS-10, run 44). The first platform step with it removes the workload; the volume
    goes by hand, after a proof that it holds no streams (backlog O-90).

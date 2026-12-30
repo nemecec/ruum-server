@@ -2368,13 +2368,14 @@ The checklist for the day on which customer databases go on. Nobody has done it 
 in `deploy/staging/README.md`, "Turning it on". Do the steps in this order; when a check fails, stop and go back
 as the step says.
 
-**Before: what the owner confirms.** Ask all four in one message.
+**Before: what the owner confirms.** Ask all five in one message.
 
 | Question | What it is |
 |---|---|
 | P-283 | After a migration only the bound apps and the people with rights may call or read what was open to everybody in the database. |
 | P-287 | A renamed secret column stays secret until a person confirms its class. |
 | P-293 | Databases of the team's own test apps may go on on staging (question 38; the volume was approved on 2026-12-23). |
+| P-298 | An agent's change that can start code of a database with a secret column is refused, not asked (decision 0004-41, question 49). |
 | DS-3 | The owner makes a backup key and a bucket for the data cluster only. Without them its backups go to the bucket of the platform, with the key of the platform. Best before step 3, at the latest before customers outside the team. |
 
 **Before: what must be true.** Check each one on the day, not from memory.
@@ -2384,7 +2385,12 @@ as the step says.
       it by the label `space.ruum.data-cluster` of both images (`pooler-2`) and refuses an older one. So two releases
       with `DATA_CLUSTER=off` come first (DBR-6: a server of an older release does not know which version of an
       app holds a role).
-- [ ] Every pod of ruum-server runs the live release: `kubectl -n ruum get pods -o wide` shows one image and no old pod.
+- [ ] The record of the releases is whole: `kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.server}{"\n"}{.data.previous}{"\n"}'`
+      prints two lines, an image by digest and a commit. When one is empty, stop (T-639).
+- [ ] Every pod of ruum-server runs the live release. First `kubectl -n ruum rollout status deployment/ruum-server` must end
+      with "successfully rolled out". Then this prints the image of each pod; each is the image above, Running and ready, none is
+      terminating, and there are as many as the Deployment asks for:
+      `kubectl -n ruum get pods -l app=ruum-server -o custom-columns='POD:.metadata.name,IMAGE:.spec.containers[?(@.name=="server")].image,PHASE:.status.phase,READY:.status.conditions[?(@.type=="Ready")].status,TERMINATING:.metadata.deletionTimestamp'`
 - [ ] No database has a restore point from before migration 0086 (T-555). On a cluster that was never on there is none.
 - [ ] The data cluster holds nothing of an older release. On a new cluster this is true. If one of an older release is
       used again, first list the databases `d_...` that no row of `databases` names, and decide about each one.
@@ -3146,8 +3152,8 @@ ID:          R-6
 Goal:        Event delivery to subscribers (design 9.10): at least once, retries, dead letters,
              replay (rows in Postgres, decision 0011-4), and Ruum's own node events for a binding's
              scope. Split into cards R-6a1 to R-6g:
-             docs/design-proposals/2026-12-22-app-events.md. Built: R-6a1 (the contract) and
-             R-6a2 (the texts); no event is accepted or delivered yet.
+             docs/design-proposals/2026-12-22-app-events.md. Built: R-6a1 (the contract),
+             R-6a2 (the texts) and R-6b1 (the store); no event is accepted or delivered yet.
 May change:  crates/ruum-runtime-api/src/events.rs.
 Done when:   a subscriber gets every event at least once; a failing path goes to the dead-letter
              queue after the retries; replay works; an app receives only events of its bindings.
@@ -4118,6 +4124,15 @@ Choices of run 52 (SMALL-49, OPS-13, LR-3; provisional, `docs/digests/2027-01-05
 - **LR-3**: "Open connections and a removed right" above has the limits. A call of an app for a person goes on after the person signs out (P-294); while the core is silent, open connections go on for 7 to 10 s (P-295).
 
 Milestones after run 52: unchanged from run 51.
+
+Choices of run 53 (SMALL-50, EVTB1, DB-GATE-2; provisional, `docs/digests/2027-01-06-run53.md`):
+
+- **Migrations 0101 and 0102**: 0101 dates the role changes that servers from before migration 0095 wrote; within a day after such a change an older invitation does not raise the member's role (P-299). 0102 makes the seven tables of events between apps.
+- **EVTB1**: the store of events is there and nothing publishes or delivers (P-297). The server runs only its clean-up, the erasure of people and the purge of an app.
+- **DB-GATE-2**: while a database has a secret column, an agent's change that can start code of the database is refused (decision 0004-41, P-298). `BOUND_VERSION` and `REVIEW_RULES` of a publish are 5, and the approval of an agent's statement or migration names its rules too (`review_rules` 1).
+  The order for the switch is in "Switching the data cluster on". **Two releases with this card and `DATA_CLUSTER=off` come first.**
+
+Milestones after run 53: as after run 51; of R-6 the contract and the store are built (R-6a1, R-6a2, R-6b1).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
