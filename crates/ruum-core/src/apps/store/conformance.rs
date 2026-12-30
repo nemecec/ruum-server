@@ -4497,6 +4497,210 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     a_rebuilt_version_still_counts_once(h).await;
     sweep_leases_prevent_duplicate_runs_and_allow_takeover(h).await;
     purge_tombstones_stay_in_their_tenant_and_clear(h).await;
+    retired_sandbox_slots_follow_their_rules(h).await;
+}
+
+/// Card LR-4 (backlog I613-12): `retired_sandbox_slots` returns slots across tenants that name
+/// an instance and whose deployment no longer serves and is not running a start check, in
+/// `(tenant_id, deployment_id, environment)` key order with keyset pagination, skipping serving
+/// deployments, active previews (pending/running/ready), and slots without an instance.
+pub(crate) async fn retired_sandbox_slots_follow_their_rules(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let (ca, cb) = (ctx(a, ua), ctx(b, ub));
+    let na = h.app_node(a, ua).await;
+    let nb = h.app_node(b, ub).await;
+    s.insert_app(&ca, app(na, &unique("ret-slot-a")))
+        .await
+        .unwrap()
+        .unwrap();
+    s.insert_app(&cb, app(nb, &unique("ret-slot-b")))
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let publish = |expected: Option<Uuid>, rollback: Option<RollbackDetails>| Release {
+        kind: if rollback.is_some() {
+            ReleaseKind::Rollback
+        } else {
+            ReleaseKind::Publish
+        },
+        expected_live: expected,
+        restored_from: None,
+        rollback_of: None,
+        approval_id: None,
+        migrations_applied: 0,
+        rollback,
+    };
+    // Live chain: r1 (superseded) -> r2 (rolled_back) -> r3 (live, serving).
+    let r1 = s
+        .release(
+            &ca,
+            deployment(na, Environment::Live, DeploymentState::Live),
+            publish(None, None),
+        )
+        .await
+        .unwrap()
+        .deployment;
+    let r2 = s
+        .release(
+            &ca,
+            deployment(na, Environment::Live, DeploymentState::Live),
+            publish(Some(r1.id), None),
+        )
+        .await
+        .unwrap()
+        .deployment;
+    let r3 = s
+        .release(
+            &ca,
+            deployment(na, Environment::Live, DeploymentState::Live),
+            publish(
+                Some(r2.id),
+                Some(RollbackDetails {
+                    reason: RollbackReason::ErrorRate,
+                    error_rate_before: Some(0.0),
+                    error_rate_after: Some(0.5),
+                    claim: None,
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .deployment;
+    // Superseded live with no instance_id (cleared): must NOT appear.
+    let r_empty = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Live, DeploymentState::Superseded),
+        )
+        .await
+        .unwrap();
+    // Previews: ready (serving), running (start check), pending, expired-by-time, expired-state,
+    // superseded, failed, and a retired preview in tenant B.
+    let mut p_ready = deployment(na, Environment::Preview, DeploymentState::Ready);
+    p_ready.expires_at = Some(now + time::Duration::hours(1));
+    let p_ready = s.insert_deployment(&ca, p_ready).await.unwrap();
+    let mut p_running = deployment(na, Environment::Preview, DeploymentState::Running);
+    p_running.expires_at = Some(now + time::Duration::hours(1));
+    let p_running = s.insert_deployment(&ca, p_running).await.unwrap();
+    let mut p_pending = deployment(na, Environment::Preview, DeploymentState::Pending);
+    p_pending.expires_at = Some(now + time::Duration::hours(1));
+    let p_pending = s.insert_deployment(&ca, p_pending).await.unwrap();
+    let mut p_past = deployment(na, Environment::Preview, DeploymentState::Ready);
+    p_past.expires_at = Some(now - time::Duration::minutes(1));
+    let p_past = s.insert_deployment(&ca, p_past).await.unwrap();
+    let p_expired = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Expired),
+        )
+        .await
+        .unwrap();
+    let p_superseded = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Superseded),
+        )
+        .await
+        .unwrap();
+    let p_failed = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Failed),
+        )
+        .await
+        .unwrap();
+    let pb_retired = s
+        .insert_deployment(
+            &cb,
+            deployment(nb, Environment::Preview, DeploymentState::Superseded),
+        )
+        .await
+        .unwrap();
+
+    let mut want = Vec::new();
+    for (t, dep, env, retired) in [
+        (a, r1.id, Environment::Live, true),
+        (a, r2.id, Environment::Live, true),
+        (a, r3.id, Environment::Live, false),
+        (a, p_ready.id, Environment::Preview, false),
+        (a, p_running.id, Environment::Preview, false),
+        (a, p_pending.id, Environment::Preview, false),
+        (a, p_past.id, Environment::Preview, true),
+        (a, p_expired.id, Environment::Preview, true),
+        (a, p_superseded.id, Environment::Preview, true),
+        (a, p_failed.id, Environment::Preview, true),
+        (b, pb_retired.id, Environment::Preview, true),
+    ] {
+        let inst = Uuid::now_v7();
+        s.put_sandbox_instance(t, dep, env, inst, None)
+            .await
+            .unwrap();
+        if retired {
+            want.push((t, dep, env, inst));
+        }
+    }
+    // A cleared slot (instance_id is null) and a pending-only slot must not appear.
+    let cleared_inst = Uuid::now_v7();
+    s.put_sandbox_instance(a, r_empty.id, Environment::Live, cleared_inst, None)
+        .await
+        .unwrap();
+    assert!(
+        s.clear_sandbox_instance(a, r_empty.id, Environment::Live, cleared_inst)
+            .await
+            .unwrap()
+    );
+    want.sort_by_key(|(t, d, e, _)| (*t, *d, *e));
+
+    assert!(s.retired_sandbox_slots(None, now, 0).await.unwrap().is_empty());
+
+    // Walk across pages of size 2 and filter to our two tenants.
+    let mut got = Vec::new();
+    let mut after = None;
+    loop {
+        let page = s.retired_sandbox_slots(after, now, 2).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map(RetiredSandboxSlot::key);
+        for row in page {
+            if row.tenant_id == a || row.tenant_id == b {
+                got.push((
+                    row.tenant_id,
+                    row.deployment_id,
+                    row.environment,
+                    row.instance_id,
+                ));
+            }
+        }
+    }
+    assert_eq!(got, want);
+
+    // Clearing a retired slot removes it from subsequent queries.
+    let (ct, cd, ce, ci) = want.remove(0);
+    assert!(s.clear_sandbox_instance(ct, cd, ce, ci).await.unwrap());
+    let mut got_after = Vec::new();
+    let mut after = None;
+    loop {
+        let page = s.retired_sandbox_slots(after, now, 10).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map(RetiredSandboxSlot::key);
+        for row in page {
+            if row.tenant_id == a || row.tenant_id == b {
+                got_after.push((
+                    row.tenant_id,
+                    row.deployment_id,
+                    row.environment,
+                    row.instance_id,
+                ));
+            }
+        }
+    }
+    assert_eq!(got_after, want);
 }
 
 /// Card IMAGE-LIFE (decision 0011-2, backlogs T-304, W2S-4, T-303, T-311): both
@@ -7173,6 +7377,147 @@ pub(crate) mod tests {
             .unwrap();
         tx.rollback().await.unwrap();
         lines.join("\n")
+    }
+
+    /// [`generic_plan`] in a system transaction (for platform-wide sweeps).
+    async fn generic_system_plan(
+        pool: &sqlx::PgPool,
+        sql: &str,
+        types: &str,
+        params: &str,
+    ) -> String {
+        let mut tx = pg_system(pool).await;
+        for setting in [
+            "set local plan_cache_mode = force_generic_plan",
+            "set local enable_seqscan = off",
+            "set local enable_bitmapscan = off",
+        ] {
+            sqlx::query(setting).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "prepare retired_page ({types}) as {sql}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let lines: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "explain (analyze, costs off, timing off, summary off) execute retired_page ({params})"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::raw_sql("deallocate retired_page")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        lines.join("\n")
+    }
+
+    /// Card LR-4 (Done when row 6): one keyset page of `retired_sandbox_slots` scans the partial
+    /// index `sandbox_slots_instance_idx` (migration 0120) also in a generic plan, with the
+    /// cursor as an index bound, skipping historical slots whose `instance_id` is null and rows
+    /// before the cursor.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_retired_sandbox_slots_uses_its_partial_index(pool: sqlx::PgPool) {
+        use crate::apps::store::postgres::retired_sandbox_slots_sql;
+        use time::format_description::well_known::Rfc3339;
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("retired-plan")))
+            .await
+            .unwrap()
+            .unwrap();
+        // Historical cleared slots (instance_id is null): absent from sandbox_slots_instance_idx.
+        for _ in 0..120 {
+            let d = deployment(n, Environment::Preview, DeploymentState::Superseded);
+            let row = store.insert_deployment(&c, d).await.unwrap();
+            let inst = Uuid::now_v7();
+            store
+                .put_sandbox_instance(t, row.id, Environment::Preview, inst, None)
+                .await
+                .unwrap();
+            store
+                .clear_sandbox_instance(t, row.id, Environment::Preview, inst)
+                .await
+                .unwrap();
+        }
+        let mut active = Vec::new();
+        for _ in 0..40 {
+            let d = deployment(n, Environment::Preview, DeploymentState::Superseded);
+            let row = store.insert_deployment(&c, d).await.unwrap();
+            let inst = Uuid::now_v7();
+            store
+                .put_sandbox_instance(t, row.id, Environment::Preview, inst, None)
+                .await
+                .unwrap();
+            active.push((t, row.id, Environment::Preview));
+        }
+        active.sort();
+        sqlx::query("analyze sandbox_slots")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = crate::now();
+        let cursor = active[29];
+        assert_eq!(
+            store
+                .retired_sandbox_slots(Some(cursor), now, 5)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.key())
+                .collect::<Vec<_>>(),
+            active[30..35]
+        );
+        assert_eq!(
+            store
+                .retired_sandbox_slots(None, now, 5)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.key())
+                .collect::<Vec<_>>(),
+            active[..5]
+        );
+
+        let now_str = now.format(&Rfc3339).unwrap();
+        let late = generic_system_plan(
+            &pool,
+            retired_sandbox_slots_sql(true),
+            "uuid, uuid, text, timestamptz, bigint",
+            &format!(
+                "'{}', '{}', '{}', '{now_str}', 5",
+                cursor.0.0,
+                cursor.1,
+                cursor.2.as_str()
+            ),
+        )
+        .await;
+        assert!(late.contains("sandbox_slots_instance_idx"), "{late}");
+        assert!(!late.contains("Seq Scan on sandbox_slots"), "{late}");
+        assert!(
+            late.lines()
+                .any(|l| l.contains("Index Cond:") && l.contains("$1")),
+            "the cursor is not an index bound:\n{late}"
+        );
+        assert!(
+            !late.contains("Rows Removed by Filter"),
+            "null slots or rows before the cursor were read and filtered out:\n{late}"
+        );
+        let first = generic_system_plan(
+            &pool,
+            retired_sandbox_slots_sql(false),
+            "timestamptz, bigint",
+            &format!("'{now_str}', 5"),
+        )
+        .await;
+        assert!(first.contains("sandbox_slots_instance_idx"), "{first}");
+        assert!(!first.contains("Seq Scan on sandbox_slots"), "{first}");
+        assert!(!first.contains("Rows Removed by Filter"), "{first}");
     }
 
     /// A late page of the purge of a big app is a range scan from the cursor, also in the

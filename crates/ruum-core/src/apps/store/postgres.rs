@@ -1016,6 +1016,52 @@ pub(crate) fn open_previews_sql_of(columns: &str, after: bool) -> String {
     )
 }
 
+/// The statement of one keyset page of [`AppStore::retired_sandbox_slots`] (card LR-4):
+/// with `after`, `$1` tenant, `$2` deployment, `$3` environment (`text`), `$4` now, `$5` limit;
+/// without `after`, `$1` now, `$2` limit.
+///
+/// The partial-index predicate `s.instance_id is not null` matches `sandbox_slots_instance_idx`
+/// (migration 0120) word for word, and the cursor has its own statement so Postgres uses
+/// `(tenant_id, deployment_id, environment) > ...` as an index bound also in a generic plan.
+pub(crate) fn retired_sandbox_slots_sql(after: bool) -> &'static str {
+    if after {
+        "select s.tenant_id, d.app_node_id, s.deployment_id, \
+         s.environment::text as environment, s.instance_id, \
+         case when s.active_until > now() \
+          then (extract(epoch from s.active_until) * 1000000)::bigint end as activity \
+         from sandbox_slots s \
+         join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
+         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+         where s.instance_id is not null \
+         and (s.tenant_id, s.deployment_id, s.environment) > ($1, $2, $3::text::app_environment) \
+         and not ( \
+          (s.environment = 'live' and d.environment = 'live' and d.state = 'live' \
+           and a.live_deployment_id = d.id) \
+          or (s.environment = 'preview' and d.environment = 'preview' \
+           and d.state in ('pending', 'running', 'ready') \
+           and (d.expires_at is null or d.expires_at > $4)) \
+         ) \
+         order by s.tenant_id, s.deployment_id, s.environment limit $5"
+    } else {
+        "select s.tenant_id, d.app_node_id, s.deployment_id, \
+         s.environment::text as environment, s.instance_id, \
+         case when s.active_until > now() \
+          then (extract(epoch from s.active_until) * 1000000)::bigint end as activity \
+         from sandbox_slots s \
+         join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
+         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+         where s.instance_id is not null \
+         and not ( \
+          (s.environment = 'live' and d.environment = 'live' and d.state = 'live' \
+           and a.live_deployment_id = d.id) \
+          or (s.environment = 'preview' and d.environment = 'preview' \
+           and d.state in ('pending', 'running', 'ready') \
+           and (d.expires_at is null or d.expires_at > $1)) \
+         ) \
+         order by s.tenant_id, s.deployment_id, s.environment limit $2"
+    }
+}
+
 /// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
 /// settings back ([`AppStore::set_approval`]).
 async fn approval_in(
@@ -2232,6 +2278,51 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn retired_sandbox_slots(
+        &self,
+        after: Option<(TenantId, Uuid, Environment)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RetiredSandboxSlot>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut tx = begin_system(&self.pool).await?;
+        sqlx::query("set local statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
+        let rows = match after {
+            Some((tenant, deployment, env)) => sqlx::query(retired_sandbox_slots_sql(true))
+                .bind(tenant)
+                .bind(deployment)
+                .bind(env.as_str())
+                .bind(now)
+                .bind(i64::from(limit))
+                .fetch_all(&mut *tx)
+                .await?,
+            None => sqlx::query(retired_sandbox_slots_sql(false))
+                .bind(now)
+                .bind(i64::from(limit))
+                .fetch_all(&mut *tx)
+                .await?,
+        };
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                let env: String = r.try_get("environment")?;
+                Ok(RetiredSandboxSlot {
+                    tenant_id: r.try_get("tenant_id")?,
+                    app_node_id: r.try_get("app_node_id")?,
+                    deployment_id: r.try_get("deployment_id")?,
+                    environment: Environment::parse(&env)
+                        .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
+                    instance_id: r.try_get("instance_id")?,
+                    activity: r.try_get("activity")?,
+                })
+            })
+            .collect()
     }
 
     async fn admit_sandbox_restart(

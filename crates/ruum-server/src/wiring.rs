@@ -586,9 +586,11 @@ pub fn install_apps(
                 limits.sandboxes,
                 idle,
             ));
-        // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1).
+        // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1; card LR-4).
         tokio::spawn(directory.clone().run_sweeper(SANDBOX_SWEEP_EVERY));
-        services.sandboxes = Some(Arc::new(directory));
+        let directory = Arc::new(directory);
+        services.apps.set_sandbox_release_notice(directory.clone());
+        services.sandboxes = Some(directory);
     }
     tokio::spawn(services.apps.clone().run_sweeper(PREVIEW_SWEEP_EVERY));
     Ok(())

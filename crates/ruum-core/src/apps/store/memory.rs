@@ -84,6 +84,8 @@ pub(crate) struct Faults {
     pub(crate) renewals: std::sync::atomic::AtomicBool,
     /// Another server holds every live switch while this is set.
     pub(crate) switch_taken: std::sync::atomic::AtomicBool,
+    /// Every app read and retired-slot sweep read fails while this is set (card LR-4 tests).
+    pub(crate) sandbox_reads: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1088,6 +1090,14 @@ impl AppStore for MemoryAppStore {
     }
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {
+        #[cfg(test)]
+        if self
+            .faults
+            .sandbox_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the store failed (test)".into()));
+        }
         Ok(self.st().apps.get(&(tenant, node)).cloned())
     }
 
@@ -1607,6 +1617,67 @@ impl AppStore for MemoryAppStore {
                 _ => false,
             },
         )
+    }
+
+    async fn retired_sandbox_slots(
+        &self,
+        after: Option<(TenantId, Uuid, Environment)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RetiredSandboxSlot>> {
+        #[cfg(test)]
+        if self
+            .faults
+            .sandbox_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the store failed (test)".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let instant = std::time::Instant::now();
+        let st = self.st();
+        let mut out: Vec<RetiredSandboxSlot> = st
+            .sandbox_slots
+            .iter()
+            .filter_map(|((tenant, deployment, env), slot)| {
+                let instance_id = slot.instance?;
+                if !after.is_none_or(|cur| (*tenant, *deployment, *env) > cur) {
+                    return None;
+                }
+                let dep = st.deployments.get(&(*tenant, *deployment))?;
+                let app = st.apps.get(&(*tenant, dep.app_node_id))?;
+                let active = match (*env, dep.environment) {
+                    (Environment::Live, Environment::Live) => {
+                        dep.state == DeploymentState::Live && app.live_deployment_id == Some(dep.id)
+                    }
+                    (Environment::Preview, Environment::Preview) => {
+                        matches!(
+                            dep.state,
+                            DeploymentState::Pending
+                                | DeploymentState::Running
+                                | DeploymentState::Ready
+                        ) && dep.expires_at.is_none_or(|t| t > now)
+                    }
+                    _ => false,
+                };
+                if active {
+                    return None;
+                }
+                Some(RetiredSandboxSlot {
+                    tenant_id: *tenant,
+                    app_node_id: dep.app_node_id,
+                    deployment_id: *deployment,
+                    environment: *env,
+                    instance_id,
+                    activity: slot.view(instant).activity,
+                })
+            })
+            .collect();
+        out.sort_by_key(RetiredSandboxSlot::key);
+        out.truncate(limit as usize);
+        Ok(out)
     }
 
     async fn admit_sandbox_restart(

@@ -133,7 +133,9 @@ pub struct NewApp {
 }
 
 /// `AppEnvironment`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Environment {
     Live,
@@ -280,6 +282,28 @@ pub struct LiveJobs {
     pub tenant_id: TenantId,
     pub app_id: NodeId,
     pub deployment_id: Uuid,
+}
+
+/// A shared sandbox slot that names an instance and whose deployment no longer serves (card
+/// LR-4, backlog I613-12): read across tenants in key order by [`AppStore::retired_sandbox_slots`]
+/// so another server replica stops instances left behind by a stopped process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetiredSandboxSlot {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub environment: Environment,
+    pub instance_id: Uuid,
+    /// The version of `active_until` when the slot still counts as running (card LIM-1), so the
+    /// sweep can mark an ended or scaled-to-zero instance idle.
+    pub activity: Option<i64>,
+}
+
+impl RetiredSandboxSlot {
+    /// The keyset cursor position of this slot (`(tenant_id, deployment_id, environment)`).
+    pub fn key(&self) -> (TenantId, Uuid, Environment) {
+        (self.tenant_id, self.deployment_id, self.environment)
+    }
 }
 
 /// A new deployment. A `live` one with state `live` is a release: the store writes a version of
@@ -1859,6 +1883,17 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         instance: Uuid,
     ) -> Result<bool>;
+
+    /// Shared sandbox slots across tenants that name an instance (`instance_id is not null`) and
+    /// whose deployment no longer serves and is not running a start check (card LR-4, backlog
+    /// I613-12), in `(tenant_id, deployment_id, environment)` order after `after` (`None`: from
+    /// the first), at most `limit`. A platform job (the sandbox sweep), not a tenant call.
+    async fn retired_sandbox_slots(
+        &self,
+        after: Option<(TenantId, Uuid, Environment)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RetiredSandboxSlot>>;
 
     /// Whether the slot's instance `ended`, which ended by itself, may be replaced now (card
     /// SANDBOX-2, RUNTIME-2; `crash`: the app caused the end). True records the restart by

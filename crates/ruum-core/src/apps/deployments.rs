@@ -137,6 +137,18 @@ use uuid::Uuid;
 
 pub use stages::{STAGE_NAMES, StageError};
 
+/// Notified after a live release commits and its live bindings and secret schedules have been
+/// updated (card LR-4): starts the new deployment's sandbox when the replaced one is running and
+/// stops the replaced instance once the new one is healthy or the release drain ends.
+pub trait SandboxReleaseNotice: Send + Sync {
+    fn released(
+        &self,
+        old_deployment: Uuid,
+        new_deployment: DeploymentRow,
+        automatic_rollback: bool,
+    );
+}
+
 /// Called when the live deployment of an app changes (a publish or a rollback; the seam 2 of
 /// `panel/step3-wave2.md`). Card B-2 implements it (the active flags of app roles) and
 /// registers it with [`super::AppService::add_live_hook`].
@@ -1660,6 +1672,7 @@ impl AppService {
             self.check_release_plan(ctx.tenant, app, &planned, a)
                 .await?;
         }
+        let automatic_rollback = auto.is_some();
         let before = match app.live_deployment_id {
             Some(live) => self
                 .deps
@@ -2047,6 +2060,11 @@ impl AppService {
                 {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the access of app.yaml could not be applied at the first publish");
+                }
+                if let Some(old) = app.live_deployment_id
+                    && let Some(notice) = self.sandbox_release_notice()
+                {
+                    notice.released(old, r.deployment.clone(), automatic_rollback);
                 }
                 self.notify_changed();
                 Ok(r)

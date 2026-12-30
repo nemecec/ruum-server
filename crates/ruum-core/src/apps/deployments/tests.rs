@@ -4676,3 +4676,71 @@ async fn old_stuck_previews_end_only_when_the_operator_says_so() {
         assert_eq!((state, index.is_some()), (want, kept));
     }
 }
+
+/// Card LR-4: publishing over an existing live deployment and rolling back manually both notify
+/// the sandbox release notice with `(old_deployment, new_deployment, false)`; the first publish
+/// (no previous live deployment) does not.
+#[tokio::test]
+async fn publish_and_rollback_notify_sandbox_release_notice() {
+    struct Recorder(Mutex<Vec<(Uuid, Uuid, bool)>>);
+    impl SandboxReleaseNotice for Recorder {
+        fn released(
+            &self,
+            old_deployment: Uuid,
+            new_deployment: DeploymentRow,
+            automatic_rollback: bool,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((old_deployment, new_deployment.id, automatic_rollback));
+        }
+    }
+    let w = world().await;
+    let seen = Arc::new(Recorder(Mutex::new(Vec::new())));
+    w.s.apps.set_sandbox_release_notice(seen.clone());
+    let app = w.app("Handoff").await;
+    let site1 = w
+        .folder(
+            "site1",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let p1 = w.preview(app, site1, None).await;
+    let Published::Live(live1) = w.publish(&w.m(), app, p1.id).await.unwrap() else {
+        panic!("a person's publish is live");
+    };
+    assert!(
+        seen.0.lock().unwrap().is_empty(),
+        "first publish has no old live deployment"
+    );
+
+    let site2 = w
+        .folder(
+            "site2",
+            &[
+                ("app.yaml", MANIFEST),
+                ("index.html", b"<!doctype html><p>v2</p>"),
+            ],
+        )
+        .await;
+    let p2 = w.preview(app, site2, None).await;
+    let Published::Live(live2) = w.publish(&w.m(), app, p2.id).await.unwrap() else {
+        panic!("a person's publish is live");
+    };
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        vec![(live1.id, live2.id, false)]
+    );
+
+    let Published::Live(rolled) = w.publish(&w.m(), app, live1.id).await.unwrap() else {
+        panic!("a person's rollback is live");
+    };
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        vec![
+            (live1.id, live2.id, false),
+            (live2.id, rolled.id, false),
+        ]
+    );
+}
