@@ -875,6 +875,36 @@ async fn new_database(w: &World) {
         watch(w, plain_bad).await.state,
         RollbackWatchState::RolledBack
     );
+
+    // Two bindings that swapped their databases: the target ran on both, but not under these
+    // names. With the names that it had, it goes live again.
+    let two = |db: NodeId, aux: NodeId| {
+        format!(
+            "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n  \
+             aux:\n    node: \"node:{aux}\"\n    role: edit\n"
+        )
+    };
+    for (name, swap) in [("Swapped", true), ("Kept", false)] {
+        let app = w.app(w.data, name).await;
+        publish(w, app, PLAIN, &[]).await;
+        let good = publish(w, app, &two(old, new), &[]).await;
+        pass(w, good).await;
+        let next = if swap { two(new, old) } else { two(old, new) };
+        let bad = publish(w, app, &next, &[]).await;
+        errors(w, app, bad, 5).await;
+        tick(w).await;
+        let row = watch(w, bad).await;
+        if swap {
+            assert_eq!(row.state, RollbackWatchState::MigrationBlocked);
+            assert_eq!(
+                row.reason.as_deref(),
+                Some(migrations::ROLLBACK_HISTORY_UNPROVEN)
+            );
+            assert_eq!(live(w, app).await, bad);
+        } else {
+            assert_eq!(row.state, RollbackWatchState::RolledBack);
+        }
+    }
 }
 
 #[tokio::test]

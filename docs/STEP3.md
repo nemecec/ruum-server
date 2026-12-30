@@ -1192,6 +1192,7 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   that is not one of the release's own blocks the rollback, and the issue says that Ruum cannot tell
   which came first. A database that the app got after the release was live, and that the release
   would now get under the name of its binding, blocks too: the release never ran on it.
+  Two bindings that swapped their databases block as well.
 - **A pod that Kubernetes removed is no crash (card W-3p)**: a delete, a drain, an eviction or a preemption
   reads as `Killed` with any exit code. Out of memory stays a crash of the app, and so does an end
   before the delete.

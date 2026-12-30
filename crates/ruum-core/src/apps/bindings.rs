@@ -1286,13 +1286,14 @@ impl AppService {
         Ok(found.into_iter().collect())
     }
 
-    /// Whether `app` was bound to `target` while the release of `to` was live. The rows of a
-    /// release are written after it, under its live switch, so before the next one.
+    /// Whether `app` had exactly the binding `planned` (its name too: two bindings can swap their
+    /// databases) while the release of `to` was live. The rows of a release are written after it,
+    /// under its live switch, so before the next one.
     pub(super) async fn was_bound_live(
         &self,
         tenant: TenantId,
         app: NodeId,
-        target: NodeId,
+        planned: &Resolved,
         to: &super::rollback::RollbackTarget,
     ) -> Result<bool> {
         let rows = self
@@ -1303,14 +1304,15 @@ impl AppService {
                 &BindingQuery {
                     app: Some(app),
                     principal: Some(app.0),
-                    target: Some(target),
+                    target: Some(planned.target),
                     limit: ROWS_PER_QUERY,
                     ..Default::default()
                 },
             )
             .await?;
         Ok(rows.iter().any(|b| {
-            b.created_at < to.ended
+            planned.same_as(b)
+                && b.created_at < to.ended
                 && b.revoked_at
                     .is_none_or(|at| to.deployment.published_at.is_some_and(|from| at > from))
         }))
