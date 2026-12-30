@@ -286,6 +286,16 @@ impl World {
         dir
     }
 
+    async fn watch_of(&self, id: Uuid) -> RollbackWatch {
+        self.s
+            .apps
+            .store()
+            .get_rollback_watch(self.team.id, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     async fn prove(&self, id: Uuid) {
         let store = self.s.apps.store();
         let watch = store
@@ -1073,6 +1083,77 @@ async fn a_replaced_crash_cannot_release() {
             .unwrap();
         assert_eq!(round.still_watching, 1);
         assert_eq!(w.live_id(app).await, Some(v2.id));
+
+        // At the end of the window the replacement runs: the crash was counted once and is no
+        // problem any more, so the release is proven and no issue opens. Else one visitor's
+        // crash after each publish leaves the app without a proven release.
+        let watch = w.watch_of(v2.id).await;
+        assert_eq!(watch.crash_count, i32::from(crash));
+        assert_eq!(
+            evaluate_watch(
+                &w.s,
+                &watch,
+                &AutoRollbackConfig::default(),
+                watch.watch_until
+            )
+            .await
+            .unwrap(),
+            WatchOutcome::Passed
+        );
+        let watch = w.watch_of(v2.id).await;
+        assert_eq!(watch.state, RollbackWatchState::Passed);
+        assert_eq!(watch.reason.as_deref(), Some(PASSED_CLEAN));
+        assert_eq!(watch.crash_count, i32::from(crash));
+        assert!(watch.issue_plan.is_none());
+        assert!(watch.issue_node_id.is_none());
+    }
+}
+
+/// The driver forgets an ended instance after a while, and then the sweep clears the slot too.
+/// An app that nobody opened since its crash is still down at the end of the window.
+#[tokio::test]
+async fn a_crash_that_the_driver_forgot_still_counts_at_the_end() {
+    for cleared in [false, true] {
+        let w = world().await;
+        let app = w.app("forgotten-crash").await;
+        let v1 = w.proven_node(app).await;
+        let v2 = w
+            .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+            .await;
+        let store = w.s.apps.store();
+        // An ID that the driver does not know, counted by an earlier tick.
+        let gone = Uuid::now_v7();
+        store
+            .put_sandbox_instance(w.team.id, v2.id, Environment::Live, gone, None)
+            .await
+            .unwrap();
+        let mut watch = w.watch_of(v2.id).await;
+        count_crash(&w.s, &mut watch, gone).await.unwrap();
+        if cleared {
+            assert!(
+                store
+                    .clear_sandbox_instance(w.team.id, v2.id, Environment::Live, gone)
+                    .await
+                    .unwrap()
+            );
+        }
+        let watch = w.watch_of(v2.id).await;
+        assert_eq!(watch.crash_count, 1);
+        assert!(matches!(
+            evaluate_watch(
+                &w.s,
+                &watch,
+                &AutoRollbackConfig::default(),
+                watch.watch_until
+            )
+            .await
+            .unwrap(),
+            WatchOutcome::RollbackBlocked { .. }
+        ));
+        let watch = w.watch_of(v2.id).await;
+        assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+        assert_eq!(watch.reason.as_deref(), Some("failed_check"));
+        assert_eq!(w.live_id(app).await, Some(v2.id));
     }
 }
 
@@ -1134,6 +1215,20 @@ async fn live_health_and_stops_cannot_release() {
         .await
         .unwrap();
     assert_eq!(round.still_watching, 1);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    // Still unhealthy at the end of the window: it stays live and is not proven.
+    let watch = w.watch_of(v2.id).await;
+    evaluate_watch(
+        &w.s,
+        &watch,
+        &AutoRollbackConfig::default(),
+        watch.watch_until,
+    )
+    .await
+    .unwrap();
+    let watch = w.watch_of(v2.id).await;
+    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+    assert_eq!(watch.reason.as_deref(), Some("failed_check"));
     assert_eq!(w.live_id(app).await, Some(v2.id));
 
     // Verify a stopped live sandbox does NOT roll back.
