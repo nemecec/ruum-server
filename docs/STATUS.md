@@ -900,7 +900,7 @@ No new secret or setting of the server. `ruum-dbengine` names `url` as a direct 
 - **SMALL-50**: older role changes follow the audit with a day of margin; Escape closes one dialog; the build server's guard counts the volumes of a run.
 - **EVTB1**: the store of events between apps (R-6b1), with caps, sealed content, clean-up and erasure. Nothing publishes or delivers.
 - **DB-GATE-2**: an agent's change starts no code of a database beside a secret column; a dialog shows the class that a column has now; a password that ended ends its sessions; `BOUND_VERSION` 5; the checklist for the switch. `DATA_CLUSTER` stays off.
-- **Integration**: Kimi began the re-check of the tip and reached its monthly limit; Codex (GPT-6.2 Astra) went on. **It has not approved formally**: round 4 found no code defect in `16ef3908` and asked for two corrections of the digest, which are made; round 5, on the documents only, did not run (usage limit). See the digest.
+- **Integration**: Kimi began the re-check of the tip and reached its monthly limit; Codex (GPT-6.2 Astra) went on. Its round 4 found no code defect in `16ef3908`; after its usage limit Claude Fable did the last round: **APPROVE**. See the digest.
 
 Step 3 status after run 53 (`docs/STEP3.md` milestones): as after run 52; of R-6 the store is built too.
 
