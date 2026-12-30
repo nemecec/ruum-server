@@ -1136,7 +1136,8 @@ and the old one goes on with the calls that it has.
 - An app that sleeps stays asleep.
 - **The second line is the sweep of each server (every 30 s).** It reads the slots of retired deployments
   from the store, 100 at a time, also those of a server process that is gone. The old instance then stops
-  within about 100 s. With more than 100 such slots it takes one sweep for each 100. The third line is
+  within about 100 s. With more than 100 such slots it takes one sweep for each 100. A start
+  whose process ended has a lease of 90 s, and ends at the sweep after it. The third line is
   the idle time of the app.
 - **While servers of the release before LR-4 still run**, their sweep stops an old instance that they know
   0 to 30 s after a release, as before. A long answer or an upload can then break off, and the person tries again.
