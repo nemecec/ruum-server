@@ -1307,11 +1307,6 @@ impl DatabaseStore for MemoryDatabaseStore {
             });
         Ok(migrations::SchemaHistory {
             release_seq: seq_of(app, &[EventType::AppDeployed], "deployment_id", target),
-            created_at: self
-                .nodes
-                .peek(node)
-                .filter(|n| n.tenant_id == tenant)
-                .map(|n| n.created_at),
             changes: runs.chain(restores).collect(),
         })
     }
@@ -2232,12 +2227,6 @@ impl DatabaseStore for PgDatabaseStore {
         .bind(target.to_string())
         .fetch_one(&mut *tx)
         .await?;
-        let created_at =
-            sqlx::query_scalar("select created_at from nodes where tenant_id = $1 and id = $2")
-                .bind(tenant)
-                .bind(node)
-                .fetch_optional(&mut *tx)
-                .await?;
         let rows: Vec<(Option<String>, OffsetDateTime, Option<i64>)> = sqlx::query_as(
             "with entries as materialized ( \
                  select seq, type, data from journal \
@@ -2273,7 +2262,6 @@ impl DatabaseStore for PgDatabaseStore {
         tx.commit().await?;
         Ok(migrations::SchemaHistory {
             release_seq,
-            created_at,
             changes: rows
                 .into_iter()
                 .map(|(name, at, seq)| migrations::SchemaChange { name, at, seq })

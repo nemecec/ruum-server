@@ -1660,15 +1660,29 @@ impl AppService {
         let mut rollback_databases: Vec<NodeId> = Vec::new();
         if auto.is_some() {
             let live = live.as_ref().ok_or_else(store::live_changed)?;
-            let target = super::rollback::proven_target(&*self.deps.store, live).await?;
-            if target.as_ref().is_none_or(|t| t.deployment.id != dep.id) {
-                return Err(Error::api(
-                    ErrorCode::Conflict,
-                    "the rollback target is no longer proven",
-                ));
-            }
-            if target.is_some_and(|t| t.crossed_migration) {
+            let target = super::rollback::proven_target(&*self.deps.store, live)
+                .await?
+                .filter(|t| t.deployment.id == dep.id)
+                .ok_or_else(|| {
+                    Error::api(
+                        ErrorCode::Conflict,
+                        "the rollback target is no longer proven",
+                    )
+                })?;
+            if target.crossed_migration {
                 return Err(crate::databases::migrations::rollback_schema_changed());
+            }
+            // The target gets the databases that the app holds now under the names of its
+            // bindings. One that it did not have while it was live proves nothing: it can be a
+            // copy, which does not tell what happened to its source (Kimi reviews of W-3d).
+            for b in &planned {
+                if b.kind == super::bindings::ResolvedKind::Database
+                    && !self
+                        .was_bound_live(ctx.tenant, app.node_id, b.target, &target)
+                        .await?
+                {
+                    return Err(crate::databases::migrations::rollback_history_unproven());
+                }
             }
             rollback_databases = self.live_databases(ctx.tenant, app.node_id).await?;
         }
@@ -1946,11 +1960,6 @@ impl AppService {
                 let migration_locks = if rollback_databases.is_empty() {
                     Default::default()
                 } else {
-                    let uses: Vec<NodeId> = planned
-                        .iter()
-                        .filter(|b| b.kind == super::bindings::ResolvedKind::Database)
-                        .map(|b| b.target)
-                        .collect();
                     let db = self.db().ok_or_else(|| {
                         Error::api(ErrorCode::Unavailable, "database bindings unavailable")
                     })?;
@@ -1965,7 +1974,6 @@ impl AppService {
                                 Error::Internal(format!("release {} has no time", dep.id))
                             })?,
                             runs: &dep.migrations,
-                            uses: &uses,
                         },
                     )
                     .await?

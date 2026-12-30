@@ -1286,6 +1286,36 @@ impl AppService {
         Ok(found.into_iter().collect())
     }
 
+    /// Whether `app` was bound to `target` while the release of `to` was live. The rows of a
+    /// release are written after it, under its live switch, so before the next one.
+    pub(super) async fn was_bound_live(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        target: NodeId,
+        to: &super::rollback::RollbackTarget,
+    ) -> Result<bool> {
+        let rows = self
+            .deps()
+            .store
+            .list_bindings(
+                tenant,
+                &BindingQuery {
+                    app: Some(app),
+                    principal: Some(app.0),
+                    target: Some(target),
+                    limit: ROWS_PER_QUERY,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(rows.iter().any(|b| {
+            b.created_at < to.ended
+                && b.revoked_at
+                    .is_none_or(|at| to.deployment.published_at.is_some_and(|from| at > from))
+        }))
+    }
+
     /// The bindings of a publish: the check with the publisher for the live principal, on the
     /// targets that `dep` recorded (the others resolve from the manifest). The caller refuses
     /// database and API bindings ([`refuse_not_ready`]) where they would go live.
@@ -1337,7 +1367,8 @@ impl AppService {
     /// purpose: the binding name is the app's interface, the target can move between releases
     /// (a person rebinds `db` to another database), and the rollback restores the previous
     /// code, never older data access. It grants nothing new: every kept binding is a subset of
-    /// what the app holds at the moment of the rollback (review of round 2, finding 8).
+    /// what the app holds at the moment of the rollback (review of round 2, finding 8). Since card
+    /// W-3d a database that moved stops the automatic rollback ([`Self::was_bound_live`]).
     pub(super) async fn check_auto_rollback_bindings(
         &self,
         app_ctx: &Context,
