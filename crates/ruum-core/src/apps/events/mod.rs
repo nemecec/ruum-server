@@ -215,7 +215,8 @@ pub enum Published {
     RateLimited(Duration),
     /// The key was used in the last 24 hours with another topic or content.
     KeyReused,
-    /// The tenant's storage is full of events that wait or failed for good, and of idempotency keys.
+    /// The tenant's storage is full of events that wait or failed for good, and of idempotency keys:
+    /// all settled events together do not free enough for this event.
     StorageFull,
     /// The event is not stored. This call removed old settled events, up to its limit, but there are
     /// more, and the event needs more room: try again at once.
@@ -369,7 +370,7 @@ pub trait EventStore: Send + Sync {
     /// active subscription that matches its topic and scope, in one transaction. One call removes
     /// about [`BATCH`] rows for room. When the cap fell far below what is stored (a smaller plan),
     /// that is not enough: then the event is accepted when it takes no more than the call freed, so
-    /// each publish brings the storage nearer to its cap.
+    /// the storage comes down, or at least does not grow.
     async fn publish(&self, event: &NewEvent, limits: &EventLimits) -> Result<Published>;
 
     /// Leases due deliveries, at most one of each subscription (all tenants, in turns). Leases that
@@ -419,16 +420,16 @@ enum Room {
 }
 
 /// The settled events that a publish chose free `freed` bytes. It must free `need` bytes to end below
-/// the cap, and adds `cost`. `more`: it stopped at its limit, and other settled events are left.
+/// the cap, and adds `cost`: when `need` is more than that, the storage is above the cap already, and
+/// it is enough that it does not grow. `more`: the search stopped at its limit, and other settled
+/// events are left.
 fn room(need: i64, cost: i64, freed: i64, more: bool) -> Room {
-    if freed >= need {
+    if freed >= need.min(cost) {
         Room::Store
-    } else if !more {
-        Room::Full
-    } else if freed >= cost {
-        Room::Store
-    } else {
+    } else if more {
         Room::MakeMore
+    } else {
+        Room::Full
     }
 }
 

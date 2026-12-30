@@ -1000,6 +1000,36 @@ async fn a_fallen_cap(h: &Pair) {
     assert_eq!(h.seen(t).await, seen);
 }
 
+/// The cap falls below what waits: an event still takes the place of a settled one of its size.
+async fn a_fallen_cap_below_what_waits(h: &Pair) {
+    let (t, u) = h.tenant().await;
+    let [shop, one] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[one], TOPIC).await;
+    let of = |bytes: usize| NewEvent {
+        content: vec![3; bytes],
+        ..event(t, shop)
+    };
+    let cost = 10_000 + 2 * ROW_BYTES;
+    let l = EventLimits {
+        tenant_bytes: cost,
+        ..limits()
+    };
+    for _ in 0..3 {
+        subscribers(h.a.publish(&of(10_000), &limits()).await.unwrap());
+    }
+    h.once(Outcome::Delivered).await;
+    subscribers(h.a.publish(&of(10_000), &l).await.unwrap());
+    let seen = h.seen(t).await;
+    assert_eq!((seen.events, seen.stored), (3, 3 * cost));
+    assert_eq!(seen.count(DeliveryState::Waiting), 3);
+    // A larger one would add to a storage that is above its cap.
+    h.once(Outcome::Delivered).await;
+    let seen = h.seen(t).await;
+    let p = h.a.publish(&of(10_001), &l).await.unwrap();
+    assert_eq!(p, Published::StorageFull);
+    assert_eq!(h.seen(t).await, seen, "a refused event changes nothing");
+}
+
 /// Old events that free little each make room for a large one in steps, and no step is lost.
 async fn room_in_steps(h: &Pair) {
     let (t, shop, first) = many_settled(h, 100, true).await;
@@ -1081,6 +1111,7 @@ suite!(
     purge,
     erasure,
     a_fallen_cap,
+    a_fallen_cap_below_what_waits,
     room_in_steps,
     a_refused_event_keeps_an_old_key
 );
