@@ -13,9 +13,10 @@
 -- accept them. Nobody's role changes here.
 --
 -- A server that writes `role_lowered_at` holds the limit lock for a change and for an invitation, so
--- its times are exact and cover all that was before. Its entries have `waiting_invitations_ended`,
--- always. So this skips a member whose last change to a lower role has that field. A server of the
--- release before does not write it, also not during a rolling update.
+-- its times are exact. Its entries have `waiting_invitations_ended`, always, and this skips them. A
+-- server of the release before does not write that field, also not during a rolling update. When a
+-- member has a change of each in one day, nobody can tell which was last: a request that began first
+-- can wait for the lock and end last. Then the day of the older server's change holds.
 --
 -- Only an invitation that still works matters, and only the changes since the first of them. So a
 -- tenant without one reads no audit, and the others read their own, by the indexes on actor and time
@@ -54,8 +55,9 @@ with works as materialized (
     join audit a on a.tenant_id = t.tenant_id
     where a.at >= t.made - interval '1 day'
       and a.action = 'member.role_changed'
+      and not a.data ? 'waiting_invitations_ended'
 ), last_change as (
-    -- The last one of each member covers all that an earlier one covers; an exact one needs nothing.
+    -- The last one of each member covers all that an earlier one covers.
     select c.tenant_id, c.target_id::uuid as user_id, max(c.at) as at
     from changes c
     where (c.data->>'new_role')::member_role < (c.data->>'old_role')::member_role
@@ -63,7 +65,6 @@ with works as materialized (
            and (c.data->>'new_content_role')::grant_role
                < (c.data->>'old_content_role')::grant_role)
     group by c.tenant_id, c.target_id
-    having max(c.at) > coalesce(max(c.at) filter (where c.data ? 'waiting_invitations_ended'), '-infinity')
 ), in_order as (
     -- For each change, the newest date of the invitations that were made before it.
     select o.tenant_id, o.user_id, o.at,

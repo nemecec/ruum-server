@@ -895,7 +895,11 @@ until_file "$TMP/vol.rc2"
 is "$(cat "$TMP/vol.rc2")" 125 "a run whose own volumes grow over the limit is stopped"
 has "$(cat "$TMP/vol.err2")" "its Docker volumes grew by 4 MiB to 9 MiB (BUILDBOX_MAX_VOLUME_MB=2)" "... and run.sh says why"
 # A volume that the run made itself, whatever its name.
-volume made $((9 * mb)) - "ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+made="ruum.buildbox.run=$(cat "$BOXHOME/w/.${K}v1.run")"
+volume made $((9 * mb)) "$made,ruum.buildbox.name=${K}other" "$made"
+looks 4; sleep 1
+[[ ! -e "$TMP/vol.rc1" ]] && ok "a volume that the run made and another key uses stops nobody" || bad "a run was stopped for a volume that another key uses"
+volume alone $((9 * mb)) "$made" "$made"
 until_file "$TMP/vol.rc1"
 is "$(cat "$TMP/vol.rc1")" 125 "... also for a volume that the run made"
 touch "$BOXHOME/volumes-end"; wait "${volruns[@]}"

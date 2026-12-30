@@ -278,8 +278,8 @@ def docker_get(path, **query):
 
 def volume_sizes(name, run):
     """Bytes of each Docker volume that is this run's own, and of each other one. Its own are those
-    with the label of the run, and the unnamed ones that only containers with the label of the run or
-    of its name use (its databases). A volume that another container uses too, or one with a name and
+    with the label of the run, and the unnamed ones of the containers with the label of the run or of
+    its name (its databases). A volume that another container uses too, or one with a name and
     without that label, can grow by somebody else's work, so it never counts."""
     own, others = set(), set()
     for container in docker_get("/containers/json", all=1):
@@ -290,7 +290,9 @@ def volume_sizes(name, run):
     for volume in docker_get("/system/df", type="volume").get("Volumes") or []:
         labels = volume.get("Labels") or {}
         unnamed = "com.docker.volume.anonymous" in labels
-        ours = labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in own - others)
+        ours = volume["Name"] not in others and (
+            labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in own)
+        )
         size = (volume.get("UsageData") or {}).get("Size", -1)
         if size >= 0:
             (mine if ours else rest)[volume["Name"]] = size

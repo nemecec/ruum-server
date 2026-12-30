@@ -4285,7 +4285,8 @@ mod email_grants {
 
     /// Backlog T-619: for the role changes of a server without `role_lowered_at`, an open invitation
     /// counts as new only when its audit entry is more than a day later. The changes of this release
-    /// keep their exact time, nobody loses a role, and a second run changes nothing.
+    /// keep their exact time, unless an older server changed the same member that day. Nobody loses
+    /// a role, and a second run changes nothing.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_the_migration_gives_older_role_changes_a_day(pool: sqlx::PgPool) {
         const BEFORE: &str = include_str!("../../../../migrations/0096_role_lowered_times.sql");
@@ -4372,9 +4373,9 @@ mod email_grants {
                 assert_eq!(first[&who].is_some(), needed, "{invitations:?}");
                 assert!(first[&who] >= before[&who]);
             }
-            for who in [current, both] {
-                assert_eq!(first[&who], before[&who]);
-            }
+            assert_eq!(first[&current], before[&current]);
+            // The audit cannot tell which of its two changes was the last one.
+            assert!(first[&both] > before[&both]);
             assert_eq!(first[&raised], None);
             apply_migration(&pool, MIGRATION).await;
             assert_eq!(lowered_times(&pool, tid).await, first);
@@ -4405,8 +4406,12 @@ mod email_grants {
                     );
                 }
             }
-            for (who, token) in &exact {
-                let accepted = a.tenants.accept_invitation(&Actor::user(*who), token).await;
+            let (_, again) = invite(format!("again-{both}@example.test")).await;
+            assert_eq!(exact[1].0, both);
+            let refused = a.tenants.accept_invitation(&Actor::user(both), &exact[1].1);
+            assert_eq!(code(refused.await), ErrorCode::NotFound);
+            for (who, token) in [(current, &exact[0].1), (both, &again)] {
+                let accepted = a.tenants.accept_invitation(&Actor::user(who), token).await;
                 assert_eq!(accepted.unwrap().role, Admin);
             }
         }
