@@ -424,7 +424,7 @@ pub trait IdentityStore: Send + Sync {
     /// Finds the user of a login, or makes a new user with a personal tenant. A login whose
     /// identity is unknown links to an existing user only when its email is verified and that
     /// user holds the address now (their account is verified and an identity of theirs still has
-    /// the address as verified at its provider, as in [`holds_address`]); otherwise it makes a
+    /// the address as verified at its provider, as in `holds_address!`); otherwise it makes a
     /// new user. An address that a verified user row already holds is kept on the new user, but
     /// not as verified.
     ///
