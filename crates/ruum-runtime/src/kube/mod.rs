@@ -2104,17 +2104,6 @@ impl Inner {
                 .unwrap_or_default()
                 .to_owned()
         };
-        if exit.reason == ExitReason::Completed
-            && matches!(rec.kind, KindRec::Service { .. })
-            && pod.is_some_and(|p| {
-                p.pointer("/metadata/deletionTimestamp")
-                    .is_some_and(|t| !t.is_null())
-                    && !ended_before_its_delete(p)
-            })
-        {
-            tracing::warn!(target: "ruum::runtime", instance = %rec.instance.0, run = rec.run, "a sandbox pod ended because it is being deleted");
-            return ExitStatus::of(ExitReason::Killed);
-        }
         let pod_uid = pod.map(uid).unwrap_or_default();
         let app_ran = self
             .unsealed(rec, &uid(cm))
@@ -2148,7 +2137,9 @@ impl Inner {
             }
             let pod_n = pod_name(id, rec.run);
             let pod = self.api.get(Kind::Pod, &pod_n).await?;
-            let view = pod.as_ref().map(pod::view);
+            let view = pod
+                .as_ref()
+                .map(|p| pod::view_for_run(p, matches!(rec.kind, KindRec::Service { .. })));
             if !matches!(view, Some(PodView::Running { .. })) {
                 self.keep_addr(id, None);
             }

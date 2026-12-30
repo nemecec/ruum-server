@@ -1660,15 +1660,54 @@ impl AppService {
             self.check_release_plan(ctx.tenant, app, &planned, a)
                 .await?;
         }
-        let before = match app.live_deployment_id {
-            Some(live) => self
-                .deps
-                .store
-                .get_deployment(ctx.tenant, app.node_id, live)
-                .await?
-                .and_then(|d| d.manifest),
+        let live = match current.live_deployment_id {
+            Some(id) => {
+                self.deps
+                    .store
+                    .get_deployment(ctx.tenant, app.node_id, id)
+                    .await?
+            }
             None => None,
         };
+        // Capture database targets while the current live principal still holds its grants.
+        let mut rollback_databases = Vec::new();
+        if auto.is_some() {
+            let live = live.as_ref().ok_or_else(store::live_changed)?;
+            let target = super::rollback::proven_target(&*self.deps.store, live).await?;
+            if target.as_ref().is_none_or(|t| t.deployment.id != dep.id) {
+                return Err(Error::api(
+                    ErrorCode::Conflict,
+                    "the rollback target is no longer proven",
+                ));
+            }
+            if target.is_some_and(|t| t.crossed_migration) {
+                return Err(crate::databases::migrations::rollback_schema_changed());
+            }
+            let manifest = live
+                .manifest
+                .as_ref()
+                .ok_or_else(|| Error::Internal("missing live manifest".into()))?;
+            if !self
+                .live_bindings_complete(ctx.tenant, app.node_id, manifest)
+                .await?
+            {
+                return Err(Error::api(
+                    ErrorCode::Unavailable,
+                    "live bindings are being synchronized",
+                ));
+            }
+            let bindings = self
+                .check_auto_rollback_bindings(ctx, app.node_id, manifest)
+                .await?;
+            rollback_databases = bindings
+                .into_iter()
+                .filter(|b| b.kind == super::bindings::ResolvedKind::Database)
+                .map(|b| b.target)
+                .collect();
+            rollback_databases.sort_unstable();
+            rollback_databases.dedup();
+        }
+        let before = live.and_then(|d| d.manifest);
         let id = Uuid::now_v7();
         // Every write of this release to the live side needs its record (card PUBLISH-2).
         let run = store::RunFence::of_release(id);
@@ -1936,26 +1975,40 @@ impl AppService {
                     )
                     .await?;
                 }
+                // Check the database history after the hooks, while the app still has its live
+                // grants. Keep the migration locks through the release transaction.
+                let migration_locks = if rollback_databases.is_empty() {
+                    Default::default()
+                } else {
+                    let db = self.db().ok_or_else(|| {
+                        Error::api(ErrorCode::Unavailable, "database bindings unavailable")
+                    })?;
+                    crate::databases::migrations::guard_rollback(
+                        &*db.databases.deps().store,
+                        ctx.tenant,
+                        &rollback_databases,
+                        app.node_id,
+                        dep.id,
+                    )
+                    .await?
+                };
                 // The live grants that this release drops end before it commits (Kimi run 13
-                // B-1, finding 1): a failure here stops the release, so no committed release
-                // leaves a dropped grant active.
+                // B-1, finding 1).
                 self.revoke_unplanned_live(ctx, app.node_id, &planned, run)
                     .await?;
-                Ok::<_, Error>(live_migs)
+                if let Some(digest) = &image_digest {
+                    self.check_image_present(ctx.tenant, app.node_id, digest)
+                        .await?;
+                }
+                Ok::<_, Error>((live_migs, migration_locks))
             };
-            let live_migs = match release_limit {
+            debug_assert!(release_limit.is_none() || planned_migrations.is_empty());
+            let (live_migs, migration_locks) = match release_limit {
                 Some(limit) => tokio::time::timeout(limit, prepared)
                     .await
                     .unwrap_or_else(|_| Err(super::rollback::release_took_too_long())),
                 None => prepared.await,
             }?;
-            // Card REG-CAP (Kimi review, finding 1): the image is still in the registry when
-            // the release commits; a publish that took longer than the sweep's grace time
-            // could have lost it.
-            if let Some(digest) = &image_digest {
-                self.check_image_present(ctx.tenant, app.node_id, digest)
-                    .await?;
-            }
             let now = crate::now();
             let d = NewDeployment {
                 image_digest: image_digest.clone(),
@@ -1982,7 +2035,7 @@ impl AppService {
             };
             self.deps
                 .store
-                .release_of_run(
+                .release_with_locks(
                     ctx,
                     d,
                     Release {
@@ -1995,6 +2048,7 @@ impl AppService {
                         rollback: auto,
                     },
                     Some(run),
+                    migration_locks,
                 )
                 .await
         }

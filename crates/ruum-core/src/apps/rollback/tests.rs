@@ -154,7 +154,11 @@ fn login(name: &str) -> VerifiedLogin {
 }
 
 async fn world() -> World {
-    let (mut s, handles) = Services::in_memory_with_handles();
+    let (s, handles) = Services::in_memory_with_handles();
+    world_on(s, AppParts::memory(Some(handles.journal))).await
+}
+
+async fn world_on(mut s: Services, mut parts: AppParts) -> World {
     let registry = MemoryRegistry::new();
     let runtime_usage = Arc::new(MemoryUsage::new());
     let driver = Arc::new(MemoryDriver::new(registry.clone(), runtime_usage.clone()));
@@ -164,7 +168,6 @@ async fn world() -> World {
         stop_gate: std::sync::Mutex::new(None),
         last_started: std::sync::Mutex::new(None),
     });
-    let mut parts = AppParts::memory(Some(handles.journal.clone()));
     parts.runtime = flaky.clone();
     crate::apps::install(&mut s, parts).unwrap();
     s.apps.set_node22(node22::Node22 {
@@ -281,6 +284,45 @@ impl World {
                 .unwrap();
         }
         dir
+    }
+
+    async fn prove(&self, id: Uuid) {
+        let store = self.s.apps.store();
+        let watch = store
+            .get_rollback_watch(self.team.id, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evaluate_watch(
+                &self.s,
+                &watch,
+                &AutoRollbackConfig::default(),
+                watch.watch_until
+            )
+            .await
+            .unwrap(),
+            WatchOutcome::Passed
+        );
+    }
+
+    async fn proven_static(&self, app: NodeId, tag: &str, html: &str) -> AppDeployment {
+        self.publish_static(app, &format!("{tag}-first"), "<p>initial</p>")
+            .await;
+        let release = self.publish_static(app, tag, html).await;
+        self.prove(release.id).await;
+        release
+    }
+
+    async fn proven_node(&self, app: NodeId) -> DeploymentRow {
+        let first = self
+            .release_node22_live(app, None, "first", 0, json!([]))
+            .await;
+        let release = self
+            .release_node22_live(app, Some(first.id), "v1", 0, json!([]))
+            .await;
+        self.prove(release.id).await;
+        release
     }
 
     async fn publish_static(&self, app: NodeId, tag: &str, html: &str) -> AppDeployment {
@@ -474,6 +516,7 @@ impl World {
 /// `requests` requests (all of them failing when `failing`).
 fn totals(visitors: u64, error_visitors: u64, requests: u64, failing: u64) -> GatewayMetricTotals {
     GatewayMetricTotals {
+        min_upstream_error_visitors: error_visitors.min(failing),
         requests,
         gateway_5xx: 0,
         upstream_5xx: failing,
@@ -563,7 +606,7 @@ async fn first_publish_has_no_rollback_watch() {
 async fn burst_of_5xx_rolls_back_writes_app_actor_event_and_opens_issue() {
     let w = world().await;
     let app = w.app("shop").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     // Baseline on v1 while it is live: 100 visitors, no errors.
     let now = crate::now();
     assert_eq!(
@@ -656,7 +699,7 @@ async fn a_usage_cap_stops_an_automatic_rollback() {
     use crate::usage::{Charged, Meter, UsageEvent, UsageParts, UsageService};
     let mut w = world().await;
     let app = w.app("shop").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let before = crate::now() - time::Duration::minutes(5);
     w.record(app, v1.id, before, 400, 0, 100, 0).await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
@@ -803,10 +846,25 @@ async fn disabled_setting_and_window_expiry_are_honored() {
 }
 
 #[tokio::test]
-async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
-    let w = world().await;
+async fn one_live_crash_keeps_the_watch_active() {
+    check_one_live_crash(&world().await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_live_crash_keeps_the_postgres_watch_active(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        let s = crate::nodes::copy_limits_tests::pg_services(pool.clone());
+        check_one_live_crash(&world_on(s, AppParts::postgres(pool)).await).await;
+    })
+    .await;
+}
+
+async fn check_one_live_crash(w: &World) {
     let app = w.app("crashing-node").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let v2 = w
         .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
         .await;
@@ -857,48 +915,29 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
         .await
         .unwrap();
-    assert_eq!(round.rolled_back, 1);
-
-    // Rolled back to v1 with `failed_check` and actor "the app".
-    let new_live = w.live_id(app).await.unwrap();
-    assert_ne!(new_live, v2.id);
-    let replaced =
-        w.s.apps
-            .store()
-            .get_deployment(w.team.id, app, v2.id)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(replaced.state, DeploymentState::RolledBack);
-
-    let entries = w.rolled_back_entries(app).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].data["reason"], "failed_check");
-    assert_eq!(entries[0].actor.actor.kind, PrincipalKind::App);
-    assert_eq!(entries[0].actor.actor.id, PrincipalId(app.0));
-
-    let watch =
+    assert_eq!((round.rolled_back, round.still_watching), (0, 1));
+    assert_eq!(
         w.s.apps
             .store()
             .get_rollback_watch(w.team.id, v2.id)
             .await
             .unwrap()
-            .unwrap();
-    let issue_id = watch.issue_node_id.expect("crash issue opened");
-    let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
-    assert!(issue.content.title.contains("crashed"));
-    assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
+            .unwrap()
+            .crash_count,
+        1
+    );
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    assert!(w.rolled_back_entries(app).await.is_empty());
 }
 
 /// Card SANDBOX-2: a crashed instance is replaced at the next request, long before the watcher
-/// looks. The slot then names a healthy instance, and the crash still rolls the release back;
-/// an instance that the platform ended does not.
+/// looks. The watch can still count the exit. Neither kind of exit triggers a release.
 #[tokio::test]
-async fn a_crash_that_was_replaced_still_rolls_back() {
+async fn a_replaced_crash_cannot_release() {
     for crash in [true, false] {
         let w = world().await;
         let app = w.app("replaced-crash").await;
-        let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+        let v1 = w.proven_node(app).await;
         let v2 = w
             .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
             .await;
@@ -963,16 +1002,16 @@ async fn a_crash_that_was_replaced_still_rolls_back() {
         let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
             .await
             .unwrap();
-        assert_eq!(round.rolled_back, usize::from(crash), "crash: {crash}");
-        assert_eq!(w.live_id(app).await == Some(v2.id), !crash);
+        assert_eq!(round.still_watching, 1);
+        assert_eq!(w.live_id(app).await, Some(v2.id));
     }
 }
 
 #[tokio::test]
-async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not() {
+async fn live_health_and_stops_cannot_release() {
     let w = world().await;
     let app = w.app("unhealthy-node").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let v2 = w
         .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
         .await;
@@ -1025,10 +1064,8 @@ async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not(
     let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
         .await
         .unwrap();
-    assert_eq!(round.rolled_back, 1);
-    let entries = w.rolled_back_entries(app).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].data["reason"], "failed_check");
+    assert_eq!(round.still_watching, 1);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
 
     // Verify a stopped live sandbox does NOT roll back.
     let app2 = w.app("stopped-node").await;
@@ -1083,7 +1120,7 @@ async fn sandbox_failed_health_checks_roll_back_while_healthy_or_stopped_do_not(
 async fn deployment_with_migrations_does_not_auto_roll_back_and_opens_issue() {
     let w = world().await;
     let app = w.app("migrated").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let db_id = Uuid::now_v7();
     let v2 = w
         .release_node22_live(
@@ -1178,12 +1215,12 @@ async fn one_visitors_burst_never_rolls_back() {
 }
 
 /// Review finding 2: the platform's own stop of a live instance (here the run timeout,
-/// `Exited(TimedOut)`) is not a crash of the app and never rolls back; the app's own exit does.
+/// `Exited(TimedOut)`) does not increase the watch's crash count.
 #[tokio::test]
 async fn platform_stops_never_count_as_crashes() {
     let w = world().await;
     let app = w.app("stopped-by-platform").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let v2 = w
         .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
         .await;
@@ -1328,7 +1365,7 @@ async fn failed_tries_back_off_and_then_give_up_with_an_issue() {
 async fn turning_the_setting_off_before_the_release_wins() {
     let w = world().await;
     let app = w.app("opt-out-race").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
     // The watcher read the app while the setting was on.
     let app_row =
@@ -1395,7 +1432,7 @@ async fn turning_the_setting_off_before_the_release_wins() {
 async fn people_counted_by_several_gateways_count_once() {
     let w = world().await;
     let app = w.app("replicas").await;
-    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let _v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
     for _ in 0..3 {
         // `record` sends each slot from a new gateway process.
@@ -1464,7 +1501,7 @@ async fn counts_received_after_the_window_never_roll_back() {
 async fn a_sandbox_watch_never_passes_without_a_runtime_reading() {
     let w = world().await;
     let app = w.app("unreadable").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let v2 = w
         .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
         .await;
@@ -1690,7 +1727,7 @@ async fn a_later_try_opens_the_issue_the_first_try_planned() {
 async fn a_tick_whose_claim_ran_out_never_rolls_back() {
     let w = world().await;
     let app = w.app("stalled").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -1758,7 +1795,7 @@ async fn a_tick_whose_claim_ran_out_never_rolls_back() {
 async fn the_release_refuses_a_tick_whose_claim_ran_out() {
     let w = world().await;
     let app = w.app("late-release").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
     let store = w.s.apps.store();
     let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
@@ -1847,15 +1884,14 @@ async fn the_release_refuses_a_tick_whose_claim_ran_out() {
     assert!(w.rolled_back_entries(app).await.is_empty());
 }
 
-/// Kimi round 5: the holder of the claim (and a watch no tick claimed, with no claim) rolls
-/// back through the same release check.
+/// Kimi round 5: only a tick with a claim can hand it to the release.
 #[tokio::test]
 async fn the_release_takes_the_holder_of_the_claim() {
     let w = world().await;
     for (name, claimed) in [("holder", true), ("unclaimed", false)] {
         let app = w.app(name).await;
         let v1 = w
-            .publish_static(app, &format!("{name}-v1"), "<h1>v1</h1>")
+            .proven_static(app, &format!("{name}-v1"), "<h1>v1</h1>")
             .await;
         let v2 = w
             .publish_static(app, &format!("{name}-v2"), "<h1>v2</h1>")
@@ -1903,8 +1939,15 @@ async fn the_release_takes_the_holder_of_the_claim() {
                     }),
                     0,
                 )
-                .await
-                .unwrap();
+                .await;
+        if !claimed {
+            assert_eq!(
+                released.unwrap_err().to_api().hint.as_deref(),
+                Some(store::AUTO_ROLLBACK_CLAIM_LOST)
+            );
+            continue;
+        }
+        let released = released.unwrap();
         assert_eq!(w.live_id(app).await, Some(released.deployment.id));
         assert_eq!(
             store
@@ -1962,7 +2005,7 @@ impl crate::apps::deployments::LiveReleaseHook for ReleaseGate {
 async fn no_tick_takes_a_watch_while_its_automatic_release_runs() {
     let w = world().await;
     let app = w.app("held").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
     let store = w.s.apps.store();
     let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
@@ -2065,7 +2108,7 @@ async fn no_tick_takes_a_watch_while_its_automatic_release_runs() {
 async fn a_failed_automatic_release_hands_the_claim_back() {
     let w = world().await;
     let app = w.app("handed-back").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
     let store = w.s.apps.store();
     let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
@@ -2157,7 +2200,7 @@ async fn a_failed_automatic_release_hands_the_claim_back() {
 async fn a_tick_that_stops_waiting_never_stops_its_release_half_way() {
     let w = world().await;
     let app = w.app("impatient").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -2243,7 +2286,7 @@ impl crate::apps::deployments::LiveReleaseHook for FailingGate {
 async fn a_release_that_fails_after_the_tick_stopped_waiting_is_counted() {
     let w = world().await;
     let app = w.app("slow-failure").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -2395,7 +2438,7 @@ impl crate::apps::deployments::LiveReleaseHook for EndlessHook {
 async fn a_release_that_never_ends_stops_at_its_time_limit() {
     let w = world().await;
     let app = w.app("endless").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -2497,7 +2540,7 @@ impl crate::apps::deployments::LiveReleaseHook for PanickingHook {
 async fn a_release_that_panics_is_not_started_for_ever() {
     let w = world().await;
     let app = w.app("panicking").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -2581,7 +2624,7 @@ async fn a_release_that_panics_is_not_started_for_ever() {
 async fn a_late_trigger_after_failed_evaluations_still_rolls_back() {
     let w = world().await;
     let app = w.app("recovered").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;
@@ -2641,7 +2684,14 @@ async fn a_long_release_keeps_its_hold_while_it_runs() {
             .hand_over_rollback_watch(
                 w.team.id,
                 v2.id,
-                None,
+                store
+                    .claim_rollback_watches(now, now + WATCH_LEASE, 10, 10)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|w| w.deployment_id == v2.id)
+                    .unwrap()
+                    .claim_token,
                 Some(hold),
                 now + time::Duration::seconds(1)
             )
@@ -2738,7 +2788,14 @@ async fn the_renewal_of_a_hold_stops_after_the_time_limit() {
             .hand_over_rollback_watch(
                 w.team.id,
                 v2.id,
-                None,
+                store
+                    .claim_rollback_watches(now, now + WATCH_LEASE, 10, 10)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|w| w.deployment_id == v2.id)
+                    .unwrap()
+                    .claim_token,
                 Some(hold),
                 now + time::Duration::seconds(1)
             )
@@ -2783,7 +2840,7 @@ async fn the_renewal_of_a_hold_stops_after_the_time_limit() {
 async fn a_release_cut_off_during_the_static_start_still_stops_its_instance() {
     let w = world().await;
     let app = w.app("static-start").await;
-    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v1 = w.proven_static(app, "v1", "<h1>v1</h1>").await;
     let now = crate::now();
     w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
         .await;

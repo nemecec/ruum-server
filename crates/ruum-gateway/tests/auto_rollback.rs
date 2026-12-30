@@ -369,12 +369,13 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
             .await
             .unwrap();
     }
+    let first = Uuid::now_v7();
     services
         .apps
         .store()
         .release(
             &owner_ctx,
-            make_dep(v1_id, "v1"),
+            make_dep(first, "seed"),
             Release {
                 kind: ReleaseKind::Publish,
                 expected_live: None,
@@ -387,6 +388,41 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
         )
         .await
         .unwrap();
+    services
+        .apps
+        .store()
+        .release(
+            &owner_ctx,
+            make_dep(v1_id, "v1"),
+            Release {
+                kind: ReleaseKind::Publish,
+                expected_live: Some(first),
+                restored_from: None,
+                rollback_of: None,
+                approval_id: None,
+                migrations_applied: 0,
+                rollback: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        services
+            .apps
+            .store()
+            .resolve_rollback_watch(
+                team.id,
+                v1_id,
+                None,
+                RollbackWatchState::Passed,
+                ruum_core::now(),
+                None,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+    );
     services
         .apps
         .store()
@@ -637,7 +673,7 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
     assert_eq!(round.rolled_back, 0);
 
     // 2. Crashed sandbox -> gateway 502: counts as `gateway_5xx` for five admitted people
-    //    and rolls back.
+    //    who all met the same crashed instance.
     sc.sandboxes.set(UpstreamAnswer::Crashed);
     for i in 0..5 {
         let member = format!("member-{i}");
@@ -655,30 +691,11 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
     assert_eq!(t.upstream_5xx, 0);
     assert_eq!(t.visitors_with_errors(), 5);
 
-    // The 502s fire the rollback. The scene's images are not in a registry, so the start of
-    // v1 before the switch (the check of a person's rollback too) refuses it: the rollback is
-    // blocked and reported, never half done.
+    // Several visitors can all meet the same crashed instance.
     let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
         .await
         .unwrap();
-    assert_eq!(round.rollback_blocked, 1, "{round:?}");
-    let watch = sc
-        .services
-        .apps
-        .store()
-        .get_rollback_watch(sc.tenant, sc.v2_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
-    assert!(
-        watch
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.contains("did not start")),
-        "{:?}",
-        watch.reason
-    );
+    assert_eq!((round.still_watching, round.rollback_blocked), (1, 0));
     let app = sc
         .services
         .apps

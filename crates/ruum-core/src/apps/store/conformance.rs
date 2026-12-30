@@ -3701,6 +3701,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     assert_eq!(
         after,
         GatewayMetricTotals {
+            min_upstream_error_visitors: 4,
             requests: 20,
             gateway_5xx: 2,
             upstream_5xx: 4,
@@ -6024,6 +6025,11 @@ pub(crate) async fn a_release_holds_the_claim_under_its_own_token(h: &dyn Harnes
     let watched = watched_publish(h, a, ua).await;
     let now = crate::now();
     let lease = time::Duration::minutes(6);
+    assert!(
+        !s.hand_over_rollback_watch(a, watched, None, Some(Uuid::now_v7()), now + lease)
+            .await
+            .unwrap()
+    );
     let tick = s
         .claim_rollback_watches(now, now + lease, 10, 10_000)
         .await

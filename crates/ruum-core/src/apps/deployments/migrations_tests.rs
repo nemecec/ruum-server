@@ -4080,3 +4080,5 @@ async fn failed_later_restore_blocks_earlier_batch_as_later_restore_not_done() {
     assert_eq!(rollback[1]["outcome"], "kept");
     assert_eq!(rollback[1]["reason"], "later_restore_not_done");
 }
+
+mod automatic_rollback;

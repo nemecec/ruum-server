@@ -496,6 +496,34 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         wait: std::time::Duration,
     ) -> Result<migrations::MigrationLock>;
 
+    /// Locks all distinct targets (in node order) through the automatic live switch.
+    async fn lock_rollback_databases(
+        &self,
+        tenant: TenantId,
+        nodes: &[NodeId],
+    ) -> Result<migrations::RollbackLocks> {
+        let mut guards = Vec::new();
+        for &node in nodes {
+            guards.push(
+                self.lock_migrations(tenant, node, migrations::SWEEP_LOCK_WAIT)
+                    .await?,
+            );
+        }
+        Ok(migrations::RollbackLocks {
+            guards,
+            transaction: None,
+        })
+    }
+
+    /// The caller holds the migration lock. Includes changes made outside a publish.
+    async fn rollback_schema_changed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        app: NodeId,
+        target: uuid::Uuid,
+    ) -> Result<bool>;
+
     /// Writes a `database_restore_points` row of the database (no label; `reason` of
     /// `restore_point_reason`; the actor and `on_behalf_of` of `ctx`). Returns its ID.
     async fn insert_restore_point(
@@ -1218,6 +1246,63 @@ impl DatabaseStore for MemoryDatabaseStore {
         wait: std::time::Duration,
     ) -> Result<migrations::MigrationLock> {
         self.migration_locks.lock(tenant, node, wait).await
+    }
+
+    async fn rollback_schema_changed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        app: NodeId,
+        target: uuid::Uuid,
+    ) -> Result<bool> {
+        let entries = self.journal.entries(tenant);
+        let release = entries
+            .iter()
+            .find(|e| {
+                e.node_id == Some(app)
+                    && e.event == EventType::AppDeployed
+                    && e.data["deployment_id"] == serde_json::json!(target)
+            })
+            .map(|e| e.seq);
+        // The row is dated at the start of the run. Its outcome and journal entry commit
+        // together. Sequence numbers also order writes made by different server clocks.
+        let mut migrations_before = std::collections::HashSet::<uuid::Uuid>::new();
+        let mut restores_before = std::collections::HashSet::<uuid::Uuid>::new();
+        for entry in entries
+            .iter()
+            .filter(|e| e.node_id == Some(node) && release.is_some_and(|seq| e.seq < seq))
+        {
+            let (ids, key) = match entry.event {
+                EventType::DatabaseMigrationApplied | EventType::DatabaseMigrationFailed => {
+                    (&mut migrations_before, "migration_id")
+                }
+                EventType::DatabaseRestored | EventType::DatabaseRestoreFailed => {
+                    (&mut restores_before, "restore_id")
+                }
+                _ => continue,
+            };
+            if let Some(id) = entry.data[key]
+                .as_str()
+                .and_then(|s| s.parse::<uuid::Uuid>().ok())
+            {
+                ids.insert(id);
+            }
+        }
+        let inner = self.lock();
+        Ok(inner.migrations.iter().any(|m| {
+            m.tenant_id == tenant
+                && m.node_id == node
+                && (m.status == migrations::MigrationStatus::Applied
+                    || (m.status == migrations::MigrationStatus::Failed
+                        && m.error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with(migrations::OUTCOME_UNKNOWN))))
+                && !migrations_before.contains(&m.id)
+        }) || inner
+            .restores
+            .iter()
+            .filter_map(|(job, outcome)| job.schema_barrier(tenant, node, *outcome))
+            .any(|id| !restores_before.contains(&id)))
     }
 
     async fn record_migration(
@@ -2098,6 +2183,68 @@ impl DatabaseStore for PgDatabaseStore {
         wait: std::time::Duration,
     ) -> Result<migrations::MigrationLock> {
         migrations::store::pg_lock(self.lock_pool(), tenant, node, wait).await
+    }
+
+    async fn lock_rollback_databases(
+        &self,
+        tenant: TenantId,
+        nodes: &[NodeId],
+    ) -> Result<migrations::RollbackLocks> {
+        Ok(migrations::RollbackLocks {
+            guards: Vec::new(),
+            transaction: Some(
+                migrations::store::pg_locks(
+                    self.lock_pool(),
+                    tenant,
+                    nodes,
+                    migrations::SWEEP_LOCK_WAIT,
+                )
+                .await?,
+            ),
+        })
+    }
+
+    async fn rollback_schema_changed(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        app: NodeId,
+        target: uuid::Uuid,
+    ) -> Result<bool> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        let changed = sqlx::query_scalar(
+            "with release as (
+                select seq from journal where tenant_id=$1 and node_id=$3 and type='app.deployed'
+                  and data->>'deployment_id'=$4
+             ), earlier as (
+                select j.type, j.data from journal j, release
+                where j.tenant_id=$1 and j.node_id=$2 and j.seq < release.seq
+             )
+             select exists (
+                select 1 from database_migrations m where m.tenant_id=$1 and m.node_id=$2
+                  and (m.status='applied' or (m.status='failed' and starts_with(m.error,$5)))
+                  and not exists (select 1 from earlier e
+                    where e.type in ('database.migration_applied','database.migration_failed')
+                      and e.data->>'migration_id'=m.id::text)
+             ) or exists (
+                select 1 from database_restores r where r.tenant_id=$1 and r.node_id=$2 and r.in_place
+                  and r.finished_at is not null and not exists (select 1 from earlier e
+                    where e.type in ('database.restored','database.restore_failed')
+                      and e.data->>'restore_id'=r.id::text)
+                  and (r.state <> 'ready' or not exists (
+                    select 1 from journal j where j.tenant_id=$1 and j.node_id=$2
+                      and j.type='database.restore_started' and j.data->>'restore_id'=r.id::text
+                      and j.data->>'trigger'='publish_failed')))",
+        )
+        .bind(tenant)
+        .bind(node)
+        .bind(app)
+        .bind(target.to_string())
+        .bind(migrations::OUTCOME_UNKNOWN)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     async fn record_migration(

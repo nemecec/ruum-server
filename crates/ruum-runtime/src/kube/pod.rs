@@ -891,11 +891,18 @@ pub(crate) enum PodView {
 }
 
 pub(crate) fn view(pod: &Value) -> PodView {
+    view_for_run(pod, true)
+}
+
+/// Services can crash. A job's exit code is its result, including during deletion.
+pub(super) fn view_for_run(pod: &Value, service: bool) -> PodView {
     let phase = pod
         .pointer("/status/phase")
         .and_then(Value::as_str)
         .unwrap_or("Pending");
-    if pod.pointer("/status/reason").and_then(Value::as_str) == Some("DeadlineExceeded") {
+    let deadline =
+        pod.pointer("/status/reason").and_then(Value::as_str) == Some("DeadlineExceeded");
+    if !service && deadline {
         return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
     }
     let cs = pod
@@ -905,22 +912,46 @@ pub(crate) fn view(pod: &Value) -> PodView {
             a.iter()
                 .find(|c| c.get("name").and_then(Value::as_str) == Some(CONTAINER))
         });
+    let deleting = pod
+        .pointer("/metadata/deletionTimestamp")
+        .and_then(Value::as_str)
+        .is_some();
+    let removed = service
+        && ((deleting && !super::ended_before_its_delete(pod))
+            || pod.pointer("/status/reason").and_then(Value::as_str) == Some("Evicted")
+            || pod
+                .pointer("/status/conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|c| c["type"] == "DisruptionTarget" && c["status"] == "True")
+                }));
     if let Some(t) = cs.and_then(|c| c.pointer("/state/terminated")) {
         let reason = t.get("reason").and_then(Value::as_str).unwrap_or_default();
         if reason == "OOMKilled" {
             return PodView::Ended(ExitStatus::of(ExitReason::OutOfMemory));
+        }
+        if removed {
+            return PodView::Ended(ExitStatus::of(ExitReason::Killed));
+        }
+        if deadline {
+            return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
         }
         return match t.get("exitCode").and_then(Value::as_i64) {
             Some(code) => PodView::Ended(ExitStatus::completed(code as i32)),
             None => PodView::Ended(ExitStatus::of(ExitReason::Killed)),
         };
     }
+    if deadline {
+        return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
+    }
     match phase {
-        "Succeeded" => return PodView::Ended(ExitStatus::completed(0)),
-        "Failed" => return PodView::Ended(ExitStatus::of(ExitReason::Killed)),
+        "Succeeded" if !removed => return PodView::Ended(ExitStatus::completed(0)),
+        "Succeeded" | "Failed" => return PodView::Ended(ExitStatus::of(ExitReason::Killed)),
         _ => {}
     }
-    if pod.pointer("/metadata/deletionTimestamp").is_some() {
+    if deleting {
         return PodView::Terminating;
     }
     if let Some(r) = cs.and_then(|c| c.pointer("/state/running")) {
@@ -955,6 +986,43 @@ pub(crate) fn view(pod: &Value) -> PodView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_marks_take_precedence_over_container_exit_codes() {
+        for code in [0, 1, 42, 137, 143] {
+            let base = json!({"status":{"containerStatuses":[{"name":CONTAINER,
+                "state":{"terminated":{"exitCode":code}}}]}});
+            assert_eq!(view(&base), PodView::Ended(ExitStatus::completed(code)));
+            let mut deleting = base.clone();
+            deleting["metadata"]["deletionTimestamp"] = json!("2026-12-01T00:00:00Z");
+            let mut evicted = base.clone();
+            evicted["status"]["reason"] = json!("Evicted");
+            let mut disrupted = base;
+            disrupted["status"]["conditions"] =
+                json!([{"type":"DisruptionTarget","status":"False"}]);
+            assert_eq!(
+                view(&disrupted),
+                PodView::Ended(ExitStatus::completed(code))
+            );
+            disrupted["status"]["conditions"][0]["status"] = json!("True");
+            for mut pod in [deleting, evicted, disrupted] {
+                assert_eq!(
+                    view_for_run(&pod, false),
+                    PodView::Ended(ExitStatus::completed(code))
+                );
+                assert_eq!(
+                    view(&pod),
+                    PodView::Ended(ExitStatus::of(ExitReason::Killed))
+                );
+                pod["status"]["containerStatuses"][0]["state"]["terminated"]["reason"] =
+                    json!("OOMKilled");
+                assert_eq!(
+                    view(&pod),
+                    PodView::Ended(ExitStatus::of(ExitReason::OutOfMemory))
+                );
+            }
+        }
+    }
 
     #[test]
     fn quantities_parse_as_the_api_server_writes_them() {

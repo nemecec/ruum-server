@@ -1853,6 +1853,43 @@ impl AppStore for PgAppStore {
         row.as_ref().map(deployment_row).transpose()
     }
 
+    async fn previous_release(&self, dep: &DeploymentRow) -> Result<Option<Uuid>> {
+        let mut tx = begin_tenant(&self.pool, dep.tenant_id).await?;
+        let previous: Option<Option<Uuid>> = sqlx::query_scalar(
+            "select (data->>'previous_deployment_id')::uuid from journal
+             where tenant_id=$1 and node_id=$2 and type='app.deployed'
+               and data->>'deployment_id'=$3 order by seq desc limit 1",
+        )
+        .bind(dep.tenant_id)
+        .bind(dep.app_node_id)
+        .bind(dep.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(previous.flatten())
+    }
+
+    async fn next_release_time(&self, dep: &DeploymentRow) -> Result<Option<OffsetDateTime>> {
+        let mut tx = begin_tenant(&self.pool, dep.tenant_id).await?;
+        let at = sqlx::query_scalar(
+            "select coalesce(
+            (select published_at from app_rollback_watches where tenant_id=$1
+             and app_node_id=$2 and previous_deployment_id=$3 limit 1),
+            (select d.published_at from journal j join app_deployments d
+             on d.tenant_id=j.tenant_id and d.app_node_id=j.node_id
+             and d.id=(j.data->>'deployment_id')::uuid
+             where j.tenant_id=$1 and j.node_id=$2 and j.type='app.deployed'
+             and j.data->>'previous_deployment_id'=$3::uuid::text limit 1))",
+        )
+        .bind(dep.tenant_id)
+        .bind(dep.app_node_id)
+        .bind(dep.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
     async fn list_deployments(
         &self,
         tenant: TenantId,
@@ -2715,12 +2752,13 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
-    async fn release_of_run(
+    async fn release_with_locks(
         &self,
         ctx: &Context,
         d: NewDeployment,
         r: Release,
         fence: Option<RunFence>,
+        locks: crate::databases::migrations::RollbackLocks,
     ) -> Result<Released> {
         if !d.is_release() {
             return Err(Error::Internal(
@@ -2728,7 +2766,10 @@ impl AppStore for PgAppStore {
             ));
         }
         let tenant = ctx.tenant;
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let mut tx = match locks.transaction {
+            Some(held) => held,
+            None => begin_tenant(&self.pool, tenant).await?,
+        };
         let locked: Option<(Option<Uuid>, Value)> = sqlx::query_as(
             "select live_deployment_id, settings from apps \
              where tenant_id = $1 and node_id = $2 for update",
@@ -4448,6 +4489,7 @@ impl AppStore for PgAppStore {
                  coalesce(sum(gateway_5xx), 0)::bigint as gateway_5xx, \
                  coalesce(sum(upstream_5xx), 0)::bigint as upstream_5xx, \
                  coalesce(max(sources), 0)::bigint as sources, \
+                 coalesce(max(least(upstream_5xx, greatest(0, error_sources::numeric - gateway_5xx + anonymous_error::int))), 0)::bigint as min_upstream_error_visitors, \
                  coalesce(max(error_sources), 0)::bigint as error_sources, \
                  coalesce(bool_or(anonymous), false) as anonymous, \
                  coalesce(bool_or(anonymous_error), false) as anonymous_error \
@@ -4465,6 +4507,7 @@ impl AppStore for PgAppStore {
         tx.commit().await?;
         let n = |name: &str| -> Result<u64> { Ok(row.try_get::<i64, _>(name)?.max(0) as u64) };
         Ok(GatewayMetricTotals {
+            min_upstream_error_visitors: n("min_upstream_error_visitors")?,
             requests: n("requests")?,
             gateway_5xx: n("gateway_5xx")?,
             upstream_5xx: n("upstream_5xx")?,
@@ -4695,7 +4738,7 @@ impl AppStore for PgAppStore {
             "update app_rollback_watches \
              set claim_token = $4, claimed_until = $5 \
              where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
-               and claim_token is not distinct from $3",
+               and claim_token = $3",
         )
         .bind(tenant)
         .bind(deployment)
@@ -4767,6 +4810,26 @@ impl AppStore for PgAppStore {
         rolled_back_to_id: Option<Uuid>,
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // A setting change can commit after the tick read it. Order a pass with that change
+        // using the same app row lock, before taking the watch row as a release does.
+        let reason = if state == RollbackWatchState::Passed {
+            let settings: Option<Value> = sqlx::query_scalar(
+                "select a.settings from apps a join app_rollback_watches w
+                 on w.tenant_id=a.tenant_id and w.app_node_id=a.node_id
+                 where a.tenant_id=$1 and w.deployment_id=$2 for share of a",
+            )
+            .bind(tenant)
+            .bind(deployment)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if settings.is_some_and(|s| AppSettings::from_stored(&s).auto_rollback.enabled) {
+                reason
+            } else {
+                Some("setting_off")
+            }
+        } else {
+            reason
+        };
         let res = sqlx::query(
             "update app_rollback_watches \
              set state = $3, resolved_at = $4, reason = $5, issue_node_id = $6, \

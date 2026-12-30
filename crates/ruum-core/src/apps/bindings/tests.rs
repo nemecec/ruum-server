@@ -2405,8 +2405,26 @@ impl crate::apps::deployments::LiveReleaseHook for ReleaseGate {
 async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_live_grants() {
     let w = world().await;
     let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let first = w.ready(&w.m(), app, "runtime: static\n", w.projects).await;
+    w.publish(&w.m(), app, first).await;
     let v1 = w.ready(&w.m(), app, "runtime: static\n", w.projects).await;
     let v1 = w.publish(&w.m(), app, v1).await;
+    let store = w.s.apps.store();
+    assert!(
+        store
+            .resolve_rollback_watch(
+                w.team.id,
+                v1,
+                None,
+                crate::apps::store::RollbackWatchState::Passed,
+                crate::now(),
+                None,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+    );
     let v2 = w
         .ready(&w.m(), app, &binding("../Docs", "view"), w.projects)
         .await;
@@ -2421,6 +2439,15 @@ async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_li
         .await
         .unwrap()
         .unwrap();
+    let now = crate::now();
+    let claim = store
+        .claim_rollback_watches(now, now + crate::apps::rollback::WATCH_LEASE, 10, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.deployment_id == v2)
+        .unwrap()
+        .claim_token;
     let gate = ReleaseGate::armed();
     w.s.apps.add_live_hook(gate.clone());
     let release = {
@@ -2440,7 +2467,7 @@ async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_li
                         reason: crate::apps::store::RollbackReason::ErrorRate,
                         error_rate_before: Some(0.0),
                         error_rate_after: Some(0.5),
-                        claim: None,
+                        claim,
                     }),
                     0,
                 )
