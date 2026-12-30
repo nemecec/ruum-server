@@ -4309,6 +4309,7 @@ mod email_grants {
             let regained = joined(&a, &oc, "regained").await;
             let raised = joined(&a, &oc, "raised").await;
             let current = joined(&a, &oc, "current").await;
+            let both = joined(&a, &oc, "both").await;
             let change = async |who, roles: &[MemberRole]| {
                 for role in roles {
                     let done = a.tenants.update_member(&oc, who, *role, None).await;
@@ -4332,25 +4333,34 @@ mod email_grants {
             for who in [prior, regained, raised] {
                 as_an_older_server(&pool, tid, who, "72 hours").await;
             }
+            change(both, &[Admin, Member]).await;
+            as_an_older_server(&pool, tid, both, "20 hours").await;
             apply_migration(&pool, BEFORE).await;
             // After that migration: an older server during the rolling update, and one of now, whose
-            // change is followed by an invitation a minute later.
+            // change is followed by an invitation a minute later. `both` had a change of each.
             change(rollout, &[Admin, Member]).await;
             as_an_older_server(&pool, tid, rollout, "72 hours").await;
-            change(current, &[Admin, Member]).await;
-            let (after, after_token) = invite("after-current@example.test".into()).await;
-            invited_ago(&pool, after.id.into(), "119 minutes").await;
-            let mut tx = system(&pool).await;
-            for q in [
-                "update memberships set role_lowered_at = now() - interval '2 hours' \
-                 where tenant_id = $1 and user_id::text = $2",
-                "update audit set at = now() - interval '2 hours' \
-                 where tenant_id = $1 and target_id = $2 and action = 'member.role_changed'",
-            ] {
-                let q = sqlx::query(q).bind(tid).bind(current.to_string());
-                assert!(q.execute(&mut *tx).await.unwrap().rows_affected() > 0);
+            let mut exact = Vec::new();
+            for who in [current, both] {
+                change(who, &[Admin, Member]).await;
+                let mut tx = system(&pool).await;
+                for q in [
+                    "update memberships set role_lowered_at = now() - interval '2 hours' \
+                     where tenant_id = $1 and user_id::text = $2",
+                    "update audit set at = now() - interval '2 hours' \
+                     where tenant_id = $1 and target_id = $2 and action = 'member.role_changed' \
+                     and data ? 'waiting_invitations_ended'",
+                ] {
+                    let q = sqlx::query(q).bind(tid).bind(who.to_string());
+                    assert!(q.execute(&mut *tx).await.unwrap().rows_affected() > 0);
+                }
+                tx.commit().await.unwrap();
             }
-            tx.commit().await.unwrap();
+            for who in [current, both] {
+                let (after, token) = invite(format!("after-{who}@example.test")).await;
+                invited_ago(&pool, after.id.into(), "119 minutes").await;
+                exact.push((who, token));
+            }
             let before = lowered_times(&pool, tid).await;
             assert!(before[&rollout].is_none());
 
@@ -4362,7 +4372,9 @@ mod email_grants {
                 assert_eq!(first[&who].is_some(), needed, "{invitations:?}");
                 assert!(first[&who] >= before[&who]);
             }
-            assert_eq!(first[&current], before[&current]);
+            for who in [current, both] {
+                assert_eq!(first[&who], before[&who]);
+            }
             assert_eq!(first[&raised], None);
             apply_migration(&pool, MIGRATION).await;
             assert_eq!(lowered_times(&pool, tid).await, first);
@@ -4393,9 +4405,10 @@ mod email_grants {
                     );
                 }
             }
-            let me = Actor::user(current);
-            let accepted = a.tenants.accept_invitation(&me, &after_token).await;
-            assert_eq!(accepted.unwrap().role, Admin);
+            for (who, token) in &exact {
+                let accepted = a.tenants.accept_invitation(&Actor::user(*who), token).await;
+                assert_eq!(accepted.unwrap().role, Admin);
+            }
         }
     }
 

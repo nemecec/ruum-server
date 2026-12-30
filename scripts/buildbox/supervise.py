@@ -276,25 +276,27 @@ def docker_get(path, **query):
         api.close()
 
 
-def volume_bytes(name, run):
-    """Bytes in the Docker volumes that are this run's own: those with the label of the run, and the
-    unnamed ones of the containers with the label of the run or of its name (its databases). A
-    volume with a name and without that label can be anybody's, so it never counts."""
-    label = f"ruum.buildbox.run={run}"
-    mounted = set()
-    for owner in (label, *([f"ruum.buildbox.name={name}"] if name else [])):
-        for container in docker_get("/containers/json", all=1, filters=json.dumps({"label": [owner]})):
-            mounted.update(m.get("Name") for m in container.get("Mounts") or [] if m.get("Type") == "volume")
-    total = 0
+def volume_sizes(name, run):
+    """Bytes of each Docker volume that is this run's own, and of each other one. Its own are those
+    with the label of the run, and the unnamed ones that only containers with the label of the run or
+    of its name use (its databases). A volume that another container uses too, or one with a name and
+    without that label, can grow by somebody else's work, so it never counts."""
+    own, others = set(), set()
+    for container in docker_get("/containers/json", all=1):
+        labels = container.get("Labels") or {}
+        ours = labels.get("ruum.buildbox.run") == run or (name and labels.get("ruum.buildbox.name") == name)
+        (own if ours else others).update(m.get("Name") for m in container.get("Mounts") or [] if m.get("Type") == "volume")
+    mine, rest = {}, {}
     for volume in docker_get("/system/df", type="volume").get("Volumes") or []:
         labels = volume.get("Labels") or {}
         unnamed = "com.docker.volume.anonymous" in labels
-        if labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in mounted):
-            size = (volume.get("UsageData") or {}).get("Size", -1)
-            if size < 0:  # counted as 0 it would look like growth when it is known again
-                raise ValueError(f"Docker does not know the size of {volume['Name']}")
-            total += size
-    return total
+        ours = labels.get("ruum.buildbox.run") == run or (unnamed and volume["Name"] in own - others)
+        size = (volume.get("UsageData") or {}).get("Size", -1)
+        if size >= 0:
+            (mine if ours else rest)[volume["Name"]] = size
+        elif ours:  # counted as 0 it would look like growth when it is known again
+            raise ValueError(f"Docker does not know the size of {volume['Name']}")
+    return mine, rest
 
 
 class Volumes:
@@ -311,13 +313,14 @@ class Volumes:
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
-        first = None
+        before = None  # the size of each volume before this run wrote to it; a new one is not there
         while True:
             looked, began = time.time(), time.monotonic()
             try:
-                total = volume_bytes(self.name, self.run)
-                first = total if first is None else first
-                self.grown, self.total, self.looked = max(total - first, 0), total, looked
+                mine, rest = volume_sizes(self.name, self.run)
+                before = {**(mine if before is None else before), **rest}
+                self.grown = sum(max(size - before.get(name, 0), 0) for name, size in mine.items())
+                self.total, self.looked = sum(mine.values()), looked
             except Exception as e:  # the guard fails, not the run
                 if not self.said:
                     say(f"the volumes of this run are not measured: {e}")

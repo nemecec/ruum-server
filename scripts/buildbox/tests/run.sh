@@ -823,7 +823,7 @@ is "$(compilers env CARGO_BUILD_JOBS=2)" 2 "... or what the command sets"
 
 echo "== run.sh: the Docker volumes (backlog O-105)"
 # The two answers of Docker's API that the leader reads. Files of $FAKE/volumes: one per volume, with
-# its size, the label of its container, and its own label.
+# its size, the label of each container that uses it, and its own label.
 mkdir -p "$FAKE/volumes"
 cat >"$TMP/dockerd.py" <<'PY'
 import http.server, json, os, socketserver, sys, urllib.parse
@@ -835,8 +835,8 @@ class Docker(http.server.BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(url.query))
         volumes = {n: open(f"{folder}/{n}").read().split() for n in os.listdir(folder) if not n.endswith(".new")}
         if url.path == "/containers/json":
-            want = json.loads(query["filters"])["label"][0]
-            answer = [{"Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n}]} for n, v in volumes.items() if v[1] == want]
+            answer = [{"Labels": dict([c.split("=")]) if c != "-" else None, "Mounts": [{"Type": "bind"}, {"Type": "volume", "Name": n}]}
+                      for n, v in volumes.items() for c in v[1].split(",")]
         elif url.path == "/system/df" and query == {"type": "volume"}:
             answer = {"Volumes": [
                 {"Name": n, "Labels": {v[2].partition("=")[0]: v[2].partition("=")[2]} if v[2] != "-" else None,
@@ -874,6 +874,7 @@ volume first $((5 * mb)) "ruum.buildbox.name=${K}v1" "$anon"
 volume second $((5 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
 volume shared $((5 * mb)) "ruum.buildbox.name=${K}v1" - # a volume with a name, which others use too
 volume nobody $((5 * mb)) - "$anon"                     # of no known key
+volume borrowed $((5 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon" # of two keys
 BOXENV=(BUILDBOX_MAX_VOLUME_MB=2 BUILDBOX_DISK_POLL=0.2 BUILDBOX_LIMIT_KILL_GRACE=1)
 for n in 1 2; do
   (rc=0; box "${K}v$n" "$TMP/tree" -- bash -c 'touch started; until [[ -e "$HOME/volumes-end" ]]; do sleep 0.1; done' >/dev/null 2>"$TMP/vol.err$n" || rc=$?; echo "$rc" >"$TMP/vol.rc$n") &
@@ -883,7 +884,10 @@ for n in 1 2; do until_file "$BOXHOME/w/${K}v$n/started" || bad "control: run $n
 looks 6 || bad "control: the leaders do not ask Docker"
 volume shared $((50 * mb)) "ruum.buildbox.name=${K}v1" -
 volume nobody $((50 * mb)) - "$anon"
+volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1,ruum.buildbox.name=${K}other" "$anon"
 volume second $((6 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
+looks 8
+volume borrowed $((50 * mb)) "ruum.buildbox.name=${K}v1" "$anon" # the other key is gone: what it wrote does not count
 looks 8; sleep 1
 [[ ! -e "$TMP/vol.rc1" && ! -e "$TMP/vol.rc2" ]] && ok "volumes of others, and growth under the limit, stop nobody" || bad "a run was stopped for a volume that is not its own"
 volume second $((9 * mb)) "ruum.buildbox.name=${K}v2" "$anon"
