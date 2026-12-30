@@ -99,22 +99,32 @@ impl Pair {
         apps
     }
 
-    /// Lets `by` go by for all rows.
+    /// Lets `by` go by for all rows. It runs beside the store in `postgres_all_at_once_never_deadlocks`,
+    /// so it takes its locks in the order of the store (the docs of `apps::events`).
     async fn age(&self, by: Duration) {
         if let Some(m) = &self.memory {
             m.age(by);
         }
         let Some(pool) = &self.pool else { return };
         let mut tx = system(pool).await;
+        sqlx::query("select 1 from app_event_usage order by tenant_id for no key update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let rates =
+            "select 1 from app_event_rates order by tenant_id, app_node_id for no key update";
+        sqlx::query(rates).execute(&mut *tx).await.unwrap();
+        let rows = "select 1 from app_event_subscriptions order by tenant_id, id for no key update";
+        sqlx::query(rows).execute(&mut *tx).await.unwrap();
         for sql in [
+            "update app_event_usage set window_at = window_at - $1",
+            "update app_event_rates set window_at = window_at - $1",
             "update app_event_subscriptions set active_since = active_since - $1, \
                     ended_at = ended_at - $1, paused_until = paused_until - $1",
-            "update app_events set published_at = published_at - $1",
             "update app_event_deliveries set next_try = next_try - $1, last_try = last_try - $1, \
                     lease_until = lease_until - $1, queued_at = queued_at - $1, \
                     finished_at = finished_at - $1",
-            "update app_event_usage set window_at = window_at - $1",
-            "update app_event_rates set window_at = window_at - $1",
+            "update app_events set published_at = published_at - $1",
             "update app_event_erased_people set erased_at = erased_at - $1",
         ] {
             sqlx::query(sql)
