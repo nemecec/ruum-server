@@ -1136,7 +1136,7 @@ wakes an old instance. A rollback to that release has the same problem, and its 
 one of the two roles. So this goes live before the first app with a database does, and no rollback goes
 behind it after that.
 
-**Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
+**Automatic rollback as built (W-3c, run 31; W-3d, run 54)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
 it; first publishes and rollbacks are never watched, so rollbacks cannot ping-pong. A watcher in
 `ruum-server` (`apps/rollback.rs`, every 15 s, one claim per watch across replicas with a claim
@@ -1176,9 +1176,10 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   apart). A release that is down at the end of its window stays live as `rollback_blocked` with the
   reason `failed_check`, and an issue says so. Down means: at the last reading its live instance crashed
   or is unhealthy, or nothing runs since a crash. A crash whose instance was replaced is only counted, and
-  the release passes as `clean`; otherwise one visitor could keep every release unproven. The cost: a
-  release that crashes now and then, but runs at the last reading, counts as proven. The start check that can prove "it does not start" is
-  not built yet (cards W-3f1 and W-3f2, backlog T-457).
+  the release passes as `clean`; otherwise one crash anywhere in the window would keep the release unproven.
+  A crash shortly before the end can still do that, on the safe side: live, unproven, with an issue. The
+  cost: a release that crashes now and then, but runs at the last reading, counts as proven. The start check
+  that can prove "it does not start" is not built yet (cards W-3f1 and W-3f2, backlog T-457).
 - **The target is the newest proven release** before the live one that was live in the 24 hours before the
   publish, not simply the one before. A release is proven when its watch passed with the setting on
   (`reason` = `clean`), or when it has no watch (a first publish or a rollback) and was live for 24 hours.
@@ -3687,7 +3688,8 @@ Choices of run 31 (W-3c, V-1b; provisional, `docs/digests/2026-12-15-run31.md`):
   release does not read them. V-1b needs no migration.
 - **W-3c**: the `5xx` rule counts visitors, not requests (W3C-D1); the accepted limits of W3C-D2
   (anonymous-only public apps roll back only on crashes and failed checks, five colluding admitted
-  people can force a rollback, one crash or one failed check rolls back); an automatic release
+  people can force a rollback, one crash or one failed check rolls back; card W-3d changed this in
+  run 54: no crash and no failed check rolls back); an automatic release
   has 15 minutes up to its final write and none starts more than 30 minutes after a watch ends
   (P-210); a settings change of `auto_rollback` waits up to 30 s for the live switch, then `409`.
   The integration wrote the contract text (W3C-1). See "Automatic rollback as built (W-3c, run

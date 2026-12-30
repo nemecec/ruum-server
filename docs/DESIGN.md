@@ -1035,9 +1035,11 @@ everything else; logs can hold personal data, so reading them needs `edit` on th
    owner. It never publishes, removes duplicates and is rate-limited, so it cannot loop.
 
 **The platform protects live apps without any agent:** if the error rate rises clearly after a
-publish, Ruum rolls back to the previous version and then tells the session. One visitor's crash must not
-cause this (decision 0011-3). Not built yet: today one crash of the new version, or one failed health
-check, in the 15 minutes after a publish is enough (`docs/STEP3.md`, "Automatic rollback as built").
+publish, Ruum goes back to the newest version that is proven to work, never across a change of a
+database, and then tells the session. One visitor's crash does not cause this (decision 0011-3): a crash or
+a failed health check never takes an app back. A version that is down at the end of its 15 minutes stays
+live, and an issue says so (`docs/STEP3.md`, "Automatic rollback as built"; card W-3d). A check that proves
+"it does not start" comes later (cards W-3f1 and W-3f2).
 
 **Telemetry privacy, like database columns.** Logs, metric labels and trace attributes use the
 same three data classes as columns (section 8.5), with one difference for secrets:
