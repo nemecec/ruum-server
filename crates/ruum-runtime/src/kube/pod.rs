@@ -894,15 +894,14 @@ pub(crate) fn view(pod: &Value) -> PodView {
     view_for_run(pod, true)
 }
 
-/// Services can crash. A job's exit code is its result, including during deletion.
+/// What the pod shows. An exit of a `service` whose pod Kubernetes removed is the platform's
+/// (`Killed`); a job keeps its exit: its code is its result.
 pub(super) fn view_for_run(pod: &Value, service: bool) -> PodView {
     let phase = pod
         .pointer("/status/phase")
         .and_then(Value::as_str)
         .unwrap_or("Pending");
-    let deadline =
-        pod.pointer("/status/reason").and_then(Value::as_str) == Some("DeadlineExceeded");
-    if !service && deadline {
+    if pod.pointer("/status/reason").and_then(Value::as_str) == Some("DeadlineExceeded") {
         return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
     }
     let cs = pod
@@ -916,6 +915,9 @@ pub(super) fn view_for_run(pod: &Value, service: bool) -> PodView {
         .pointer("/metadata/deletionTimestamp")
         .and_then(Value::as_str)
         .is_some();
+    // Kubernetes took the pod away (a delete, a node drain, an eviction, a preemption): the app
+    // ends on that with a code of its own, so no code is a crash (card W-3p). An end before the
+    // delete stays the app's own, and so does running out of memory.
     let removed = service
         && ((deleting && !super::ended_before_its_delete(pod))
             || pod.pointer("/status/reason").and_then(Value::as_str) == Some("Evicted")
@@ -935,16 +937,10 @@ pub(super) fn view_for_run(pod: &Value, service: bool) -> PodView {
         if removed {
             return PodView::Ended(ExitStatus::of(ExitReason::Killed));
         }
-        if deadline {
-            return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
-        }
         return match t.get("exitCode").and_then(Value::as_i64) {
             Some(code) => PodView::Ended(ExitStatus::completed(code as i32)),
             None => PodView::Ended(ExitStatus::of(ExitReason::Killed)),
         };
-    }
-    if deadline {
-        return PodView::Ended(ExitStatus::of(ExitReason::TimedOut));
     }
     match phase {
         "Succeeded" if !removed => return PodView::Ended(ExitStatus::completed(0)),

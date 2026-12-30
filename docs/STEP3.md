@@ -1122,11 +1122,11 @@ at a remembered address (after its second try, or at once when it has a body) is
 core still names that address or answers `crashed` or `not_running`. An address from the core that
 is malformed is not counted, and neither is a failure that the core gives no answer about. The `5xx` rule needs at least 5 visitors with a server error,
 a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
-of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
-crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the
-new release, or a release after the previous deployment, applied migrations, the watcher never
-switches back: it marks the watch `migration_blocked` and opens an issue. Otherwise it publishes
-the previous deployment under the app's live switch as the app (actor `{kind: app}`), writes
+of a window are the largest count of one gateway's slot, so replicas do not lower the floor. A crash
+or an `Unhealthy` reading releases nothing (see "Where it goes back to" below). When a migration
+was applied after the target went live, the watcher never switches back: it marks the watch
+`migration_blocked` and opens an issue. Otherwise it publishes the target under the app's live
+switch as the app (actor `{kind: app}`), writes
 `app.rolled_back`, stops the broken instance and opens an issue. The release runs as a task of its
 own that renews its hold every 5 minutes, has a time limit of 15 minutes up to its final write
 (`AUTO_RELEASE_TIMEOUT`) and records its own failure; failed tries back off, and no automatic
@@ -1135,9 +1135,34 @@ then given up as `rollback_blocked` with an issue). A change of `auto_rollback` 
 `updateAppSettings` waits for a running publish or rollback (the live switch) and answers `409
 conflict` with `retry_after` after 30 seconds. Accepted limits and numbers: backlog W3C-D1,
 W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the core pool").
-**Decided on 2026-12-22, not built yet** (decision 0011-3): one visitor's crash may not take an app back.
-The rule above (one crash or one `Unhealthy` reading) is what runs today, until the cards of
-`docs/design-proposals/2026-12-22-automatic-rollback.md` replace it (backlog T-457).
+
+**Where it goes back to, and on what evidence (card W-3d, decision 0011-3)**:
+
+- **One visitor's crash never takes an app back.** Only visitors who got a `5xx` *of the app itself*
+  count. The gateway reports how many visitors got any error and how many errors were its own (`502`,
+  `504`), so each error of the gateway takes one visitor off the count. The count is a lower bound:
+  many gateway errors next to errors of the app can keep a bad release live (card W-3e counts the two
+  apart). A release that is down at the end of its window stays live as `rollback_blocked` with the
+  reason `failed_check`, and an issue says so. The start check that can prove "it does not start" is
+  not built yet (cards W-3f1 and W-3f2, backlog T-457).
+- **The target is the newest proven release** before the live one that was live in the 24 hours before the
+  publish, not simply the one before. A release is proven when its watch passed with the setting on
+  (`reason` = `clean`), or when it has no watch (a first publish or a rollback) and was live for 24 hours
+  or copies a proven release. The issue names the releases that are skipped. Without a target the watch
+  ends `rollback_blocked` (`no_proven_release`). A server of the release before writes no reason, so its
+  passes prove nothing: after the update an app needs one more good publish.
+- **Every change of the schema counts**, also a migration that somebody ran directly, one with an unknown
+  outcome, and an in-place restore. Ruum reads them under the migration locks of all databases that the
+  app is bound to now, and holds the locks until the switch is written. A lock that is busy for 2 seconds
+  is a failed try. The order of the locks is in the module docs of `apps/rollback.rs`.
+- **The order of changes comes from the journal**, which is kept for 90 days (`ruum_core::retention`). A
+  migration that the journal gave up is older than a release that it still has. When it gave up the
+  release too, the times decide: more than a day before the release is older. A migration within that day
+  that is not one of the release's own blocks the rollback, and the issue says that Ruum cannot tell
+  which came first.
+- **A pod that Kubernetes removed is no crash (card W-3p)**: a delete, a drain, an eviction or a preemption
+  reads as `Killed` with any exit code. Out of memory stays a crash of the app, and so does an end
+  before the delete.
 
 **The actor of platform actions** (review R14): the automatic rollback, monitoring issues, preview
 expiry, scheduled rotation and the regression check have the app as actor (`{kind: app, id: <app

@@ -1269,6 +1269,23 @@ impl AppService {
             .collect())
     }
 
+    /// The databases that `app` is bound to live now, sorted, each one once.
+    pub(crate) async fn live_databases(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Vec<NodeId>> {
+        let mut found = std::collections::BTreeSet::new();
+        for b in self.active_live_rows(tenant, app).await? {
+            if let Some(db) = self.db()
+                && db.is_database_row(&b).await?
+            {
+                found.insert(b.target_node_id);
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
     /// The bindings of a publish: the check with the publisher for the live principal, on the
     /// targets that `dep` recorded (the others resolve from the manifest). The caller refuses
     /// database and API bindings ([`refuse_not_ready`]) where they would go live.

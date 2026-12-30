@@ -217,7 +217,7 @@ async fn proof_and_baseline(w: &World) {
     assert!(
         issue(w, &blocked)
             .await
-            .contains("No eligible earlier release")
+            .contains("Ruum goes back only to a version that is known to work")
     );
     assert_eq!(live(w, app).await, unproven);
 
@@ -263,6 +263,263 @@ async fn proof_and_baseline(w: &World) {
         deployment(live(w, app).await).await.published_from,
         Some(restored)
     );
+}
+
+/// A server of the release before writes no reason, also with the setting off. Such a pass
+/// proves nothing, however long the release was live.
+async fn old_pass(w: &World) {
+    let app = w.app(w.data, "Old pass").await;
+    publish(w, app, PLAIN, &[]).await;
+    let old = publish(w, app, PLAIN, &[]).await;
+    assert!(
+        w.s.apps
+            .store()
+            .resolve_rollback_watch(
+                w.team.id,
+                old,
+                None,
+                RollbackWatchState::Passed,
+                crate::now(),
+                None,
+                None,
+                None
+            )
+            .await
+            .unwrap()
+    );
+    let bad = publish(w, app, PLAIN, &[]).await;
+    errors(w, app, bad, 5).await;
+    tick(w).await;
+    assert_eq!(
+        watch(w, bad).await.reason.as_deref(),
+        Some("no_proven_release")
+    );
+    assert_eq!(live(w, app).await, bad);
+    assert!(
+        w.s.apps
+            .live_databases(w.team.id, app)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Two rollbacks of two apps on the same two databases, a publish of one of them and a direct
+/// migration at the same time: every one ends, and nothing is released across the migration.
+async fn parallel(w: &World) {
+    let (one, two) = (
+        w.database(w.data, "Shared one").await,
+        w.database(w.data, "Shared two").await,
+    );
+    let bound = |a: NodeId, b: NodeId| {
+        format!(
+            "runtime: static\nbindings:\n  a:\n    node: \"node:{a}\"\n    role: edit\n  \
+             b:\n    node: \"node:{b}\"\n    role: edit\n"
+        )
+    };
+    let mut apps = Vec::new();
+    for (name, manifest) in [("Left", bound(one, two)), ("Right", bound(two, one))] {
+        let app = w.app(w.data, name).await;
+        publish(w, app, PLAIN, &[]).await;
+        let good = publish(w, app, &manifest, &[]).await;
+        pass(w, good).await;
+        let bad = publish(w, app, &manifest, &[]).await;
+        errors(w, app, bad, 5).await;
+        assert_eq!(
+            w.s.apps.live_databases(w.team.id, app).await.unwrap().len(),
+            2
+        );
+        apps.push((app, manifest, good, bad));
+    }
+    let (left, manifest, _, left_bad) = &apps[0];
+    let fix = w.run(&w.a(), *left, manifest, &[], None).await;
+    assert_eq!(fix.state, DeploymentState::Ready, "{:?}", fix.stages);
+    let owner = w.a();
+    let (_, _, published, migrated) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(
+            tick(w),
+            tick(w),
+            w.s.apps.publish_deployment(
+                &owner,
+                *left,
+                fix.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            ),
+            w.s.databases.apply_migration(
+                &owner,
+                two,
+                ApplyMigration {
+                    name: "0001_plants".into(),
+                    up: PLANTS.into(),
+                    approval_id: None,
+                    data_classes: None,
+                    dry_run: None,
+                },
+                "https://ruum.test",
+            ),
+        )
+    })
+    .await
+    .expect("no lock waits for another one for ever");
+    migrated.unwrap();
+    // The person's publish is live, or it lost against the rollback with a clear conflict.
+    let row = watch(w, *left_bad).await;
+    let mut fixed = None;
+    match published {
+        Ok(Published::Live(d)) => {
+            assert_eq!(live(w, *left).await, d.id);
+            fixed = Some(d.id);
+        }
+        Ok(Published::ApprovalRequired(body)) => panic!("unexpected approval {body}"),
+        Err(e) => {
+            assert_eq!(e.to_api().code, crate::error::ErrorCode::Conflict);
+            assert_eq!(row.state, RollbackWatchState::RolledBack);
+        }
+    }
+    // Each rollback committed as a whole, was refused by the migration, or tries again.
+    for (app, _, good, bad) in &apps {
+        let row = watch(w, *bad).await;
+        let now = live(w, *app).await;
+        match row.state {
+            RollbackWatchState::RolledBack => {
+                let released =
+                    w.s.apps
+                        .store()
+                        .get_deployment(w.team.id, *app, row.rolled_back_to_id.unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(released.published_from, Some(*good));
+            }
+            // The person's publish can come after Ruum decided to leave the release live.
+            RollbackWatchState::MigrationBlocked => {
+                assert!(now == *bad || Some(now) == fixed)
+            }
+            RollbackWatchState::Watching => assert_eq!(now, *bad),
+            RollbackWatchState::Superseded => assert_ne!(now, *bad),
+            other => panic!("{other:?}: {:?}", row.reason),
+        }
+    }
+    // No lock stayed behind.
+    for db in [one, two] {
+        w.s.databases
+            .deps()
+            .store
+            .lock_migrations(w.team.id, db, migrations::LOCK_WAIT)
+            .await
+            .unwrap()
+            .release()
+            .await;
+    }
+}
+
+/// The journal is kept for 90 days. A migration that it gave up is older than a release that it
+/// still has; for a release that it gave up too, the times decide, and a migration within a day
+/// of the release proves nothing.
+async fn forgotten_history(w: &World, pool: &sqlx::PgPool) {
+    let days = time::Duration::days;
+    let exec = async |sql: &'static str, id: Uuid, at: time::OffsetDateTime| {
+        let mut tx = crate::journal::postgres::begin_tenant(pool, w.team.id)
+            .await
+            .unwrap();
+        let n = sqlx::query(sql)
+            .bind(w.team.id)
+            .bind(id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected();
+        tx.commit().await.unwrap();
+        assert!(n > 0, "{sql}");
+    };
+    // (the migration before the target's publish, the target's publish before now, the end)
+    for (name, ran, target_age, end) in [
+        (
+            "Old migration",
+            days(100),
+            None,
+            RollbackWatchState::RolledBack,
+        ),
+        (
+            "Old target",
+            days(2),
+            Some(days(100)),
+            RollbackWatchState::RolledBack,
+        ),
+        (
+            "Unknown order",
+            time::Duration::hours(1),
+            Some(days(100)),
+            RollbackWatchState::MigrationBlocked,
+        ),
+    ] {
+        let app = w.app(w.data, name).await;
+        let db = w.database(w.data, &format!("{name} data")).await;
+        let bound =
+            format!("runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n");
+        w.s.databases
+            .apply_migration(
+                &w.a(),
+                db,
+                ApplyMigration {
+                    name: "0001_plants".into(),
+                    up: PLANTS.into(),
+                    approval_id: None,
+                    data_classes: None,
+                    dry_run: None,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+        publish(w, app, PLAIN, &[]).await;
+        let good = publish(w, app, &bound, &[]).await;
+        pass(w, good).await;
+        let published = crate::now() - target_age.unwrap_or_default();
+        exec(
+            "delete from journal where tenant_id = $1 and node_id = $2 \
+             and type = 'database.migration_applied' and at < $3",
+            db.0,
+            crate::now() + days(1),
+        )
+        .await;
+        exec(
+            "update database_migrations set at = $3 where tenant_id = $1 and node_id = $2",
+            db.0,
+            published - ran,
+        )
+        .await;
+        if target_age.is_some() {
+            exec(
+                "update app_deployments set published_at = $3 where tenant_id = $1 and id = $2",
+                good,
+                published,
+            )
+            .await;
+            exec(
+                "delete from journal where tenant_id = $1 and type = 'app.deployed' \
+                 and data->>'deployment_id' = $2::text and at < $3",
+                good,
+                crate::now() + days(1),
+            )
+            .await;
+        }
+        let bad = publish(w, app, &bound, &[]).await;
+        errors(w, app, bad, 5).await;
+        tick(w).await;
+        let row = watch(w, bad).await;
+        assert_eq!(row.state, end, "{name}: {:?}", row.reason);
+        if end == RollbackWatchState::MigrationBlocked {
+            assert_eq!(live(w, app).await, bad);
+            assert!(
+                issue(w, &row)
+                    .await
+                    .contains("cannot tell which of the two")
+            );
+        }
+    }
 }
 
 async fn crossed_publish(w: &World) {
@@ -565,6 +822,7 @@ async fn age_limits(w: &World) {
 
 async fn run_cases(w: &World) {
     proof_and_baseline(w).await;
+    old_pass(w).await;
     crossed_publish(w).await;
     direct_barrier(w, false).await;
     direct_barrier(w, true).await;
@@ -577,16 +835,103 @@ async fn rollback_safety_memory() {
     run_cases(&world_on(memory(), true).await).await;
 }
 
+#[tokio::test]
+async fn parallel_rollbacks_memory() {
+    parallel(&world_on(memory(), true).await).await;
+}
+
+/// The world of [`run_cases`] on Postgres.
+async fn pg_world(pool: sqlx::PgPool) -> World {
+    let s = crate::nodes::copy_limits_tests::pg_services(pool.clone());
+    let mut w = world_on((s, crate::apps::AppParts::postgres(pool.clone())), true).await;
+    crate::issues::install(&mut w.s, crate::issues::IssueParts::postgres(pool)).unwrap();
+    w
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn rollback_safety_postgres(
     _opts: sqlx::postgres::PgPoolOptions,
     connect: sqlx::postgres::PgConnectOptions,
 ) {
     crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
-        let s = crate::nodes::copy_limits_tests::pg_services(pool.clone());
-        let mut w = world_on((s, crate::apps::AppParts::postgres(pool.clone())), true).await;
-        crate::issues::install(&mut w.s, crate::issues::IssueParts::postgres(pool)).unwrap();
-        run_cases(&w).await;
+        run_cases(&pg_world(pool).await).await;
     })
     .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn parallel_rollbacks_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        parallel(&pg_world(pool).await).await;
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn forgotten_history_postgres(
+    _opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(connect, |pool| async move {
+        forgotten_history(&pg_world(pool.clone()).await, &pool).await;
+    })
+    .await;
+}
+
+/// Every order of a change and the target's release, with and without their journal entries.
+#[test]
+fn the_history_decides_only_on_proof() {
+    use migrations::{RollbackPoint, SchemaChange, SchemaHistory, SchemaSince, schema_since};
+    let published_at = crate::now();
+    let node = NodeId(Uuid::now_v7());
+    let runs = json!([
+        { "database_id": node, "name": "own", "status": "applied" },
+        { "database_id": node, "name": "planned", "status": "pending" },
+        { "database_id": Uuid::now_v7(), "name": "elsewhere", "status": "applied" },
+    ]);
+    let point = RollbackPoint {
+        app: NodeId(Uuid::now_v7()),
+        deployment: Uuid::now_v7(),
+        published_at,
+        runs: &runs,
+    };
+    let hour = time::Duration::hours(1);
+    use SchemaSince::{Changed, Unchanged, Unproven};
+    for (name, before, seq, release_seq, want) in [
+        // The journal decides, whatever the clocks say.
+        ("x", -hour, Some(1), Some(2), Unchanged),
+        ("own", hour * 48, Some(3), Some(2), Changed),
+        // It gave up the release and still has the change.
+        ("own", hour * 48, Some(3), None, Changed),
+        // It has no entry of the change.
+        ("x", hour * 25, None, Some(2), Unchanged),
+        ("x", hour * 25, None, None, Unchanged),
+        ("x", hour * 24, None, None, Unproven),
+        ("x", hour, None, Some(2), Unproven),
+        ("own", hour, None, None, Unchanged),
+        ("planned", hour, None, None, Unproven),
+        ("elsewhere", hour, None, None, Unproven),
+        ("own", -hour, None, None, Changed),
+    ] {
+        let history = SchemaHistory {
+            release_seq,
+            changes: vec![SchemaChange {
+                name: Some(name.into()),
+                at: published_at - before,
+                seq,
+            }],
+        };
+        assert_eq!(
+            schema_since(&history, node, point),
+            want,
+            "{name} {before} {seq:?} {release_seq:?}"
+        );
+    }
+    assert_eq!(
+        schema_since(&SchemaHistory::default(), node, point),
+        Unchanged
+    );
 }

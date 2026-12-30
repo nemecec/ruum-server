@@ -569,6 +569,44 @@ fn error_rate_threshold_rules() {
     assert!(evaluate_error_rate(noisy_base, totals(50, 10, 200, 40), 3.0, &cfg).is_some());
 }
 
+/// Decision 0011-3: only visitors with an error of the app itself count, never more of them than
+/// there are. The totals say only how many errors of each kind and how many visitors with any.
+#[test]
+fn gateway_errors_never_stand_for_errors_of_the_app() {
+    let cfg = AutoRollbackConfig::default();
+    let zero = GatewayMetricTotals::default();
+    let fires = |t: GatewayMetricTotals| evaluate_error_rate(zero, t, 3.0, &cfg).is_some();
+    let mixed = |visitors: u64, app: u64, gateway: u64| GatewayMetricTotals {
+        gateway_5xx: gateway,
+        upstream_5xx: app,
+        min_upstream_error_visitors: visitors.saturating_sub(gateway).min(app),
+        ..totals(20, visitors, 100, 0)
+    };
+    // Five people met the instance that one of them crashed.
+    assert!(!fires(mixed(5, 0, 5)));
+    // One person made 1,000 errors of the app, four others met the crashed instance.
+    assert!(!fires(mixed(5, 1_000, 4)));
+    // One person made all errors, also as many as one likes at the gateway.
+    assert!(!fires(mixed(1, 1_000, 0)));
+    assert!(!fires(mixed(1, 1_000, 1_000)));
+    // Five people got errors of the app, also when a sixth met a gateway error.
+    assert!(fires(mixed(5, 5, 0)));
+    assert!(fires(mixed(6, 6, 1)));
+    assert!(!fires(mixed(4, 4, 0)));
+}
+
+/// Card W-3d, rollout: a plan that the release before stored still reads.
+#[test]
+fn an_issue_plan_of_the_release_before_still_reads() {
+    let plan: IssuePlan = serde_json::from_value(json!({
+        "kind": "rolled_back", "what": "high 5xx error rate after publish", "signal": "s",
+        "restored_from": Uuid::nil(),
+    }))
+    .unwrap();
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.restored_from, Some(Uuid::nil()));
+}
+
 #[test]
 fn only_exits_the_app_caused_are_crashes() {
     // Review finding 2: the platform's stops never count.
@@ -928,6 +966,37 @@ async fn check_one_live_crash(w: &World) {
     );
     assert_eq!(w.live_id(app).await, Some(v2.id));
     assert!(w.rolled_back_entries(app).await.is_empty());
+
+    // Still down at the end of the window: it stays live, it is not proven, and an issue says why.
+    let store = w.s.apps.store();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let end = watch.watch_until;
+    assert!(matches!(
+        evaluate_watch(&w.s, &watch, &AutoRollbackConfig::default(), end)
+            .await
+            .unwrap(),
+        WatchOutcome::RollbackBlocked { .. }
+    ));
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+    assert_eq!(watch.reason.as_deref(), Some("failed_check"));
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    let issue = watch.issue_plan.expect("the plan of the issue");
+    assert_eq!(issue["kind"], "left_live");
+    assert!(
+        issue["reason"]
+            .as_str()
+            .unwrap()
+            .contains("one visitor alone")
+    );
 }
 
 /// Card SANDBOX-2: a crashed instance is replaced at the next request, long before the watcher
@@ -2907,7 +2976,7 @@ async fn a_trash_between_decision_and_release_ends_an_automatic_rollback() {
     for (name, restore) in [("trash-then-restore", true), ("trash-stays-trashed", false)] {
         let app = w.app(name).await;
         let v1 = w
-            .publish_static(app, &format!("{name}-1"), "<h1>v1</h1>")
+            .proven_static(app, &format!("{name}-1"), "<h1>v1</h1>")
             .await;
         let now = crate::now();
         w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)

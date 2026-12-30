@@ -416,7 +416,7 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
                 None,
                 RollbackWatchState::Passed,
                 ruum_core::now(),
-                None,
+                Some(ruum_core::apps::rollback::PASSED_CLEAN),
                 None,
                 None
             )

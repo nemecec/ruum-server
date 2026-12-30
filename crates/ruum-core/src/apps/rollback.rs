@@ -7,10 +7,89 @@
 //! publishes (no previous live version) and rollbacks (manual or automatic) never create a watch,
 //! so automatic rollbacks cannot ping-pong.
 //!
-//! A release requires gateway evidence from multiple visitors. Runtime exits and health
-//! observations alone cannot authorize a switch (decision 0011-3). The baseline belongs
-//! to the replaced deployment. The target is the newest usable, proven release. The
-//! automatic release rechecks the target and the database history under the live switch.
+//! Only **server-side signals** count:
+//! - Gateway `5xx` errors, counted per **visitor** (`app_gateway_metrics`, populated only by
+//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a person the
+//!   workspace itself admitted (the core's `admitted`: `use` on the app other than through the
+//!   `user:*` grant of a `signed_in` publication) or a partner key the app issued. All other
+//!   visitors together are one visitor: an anonymous visitor has no credential the gateway can
+//!   trust, and a signed-in outsider (of a public app or of a `signed_in` publication) holds
+//!   just any account. The rule fires when at least [`DEFAULT_MIN_ERROR_VISITORS`] visitors got
+//!   a server error in the 15 minutes after the publish, and the share of visitors with an
+//!   error is above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times
+//!   the share of the hour before (previous deployment). So one visitor can neither force a
+//!   rollback (a burst of failing or slow requests is one visitor) nor block one (a flood of
+//!   good requests is one visitor). A request with a body never counts a gateway timeout or
+//!   broken answer (a slow upload is the visitor's doing). `4xx` responses (including from the
+//!   app's own handler), gateway capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`,
+//!   `Unavailable`), and browser events (`/.ruum/v1/telemetry`) never count.
+//!   - The visitors of a window are the largest count of one gateway's slot
+//!     ([`GatewayMetricTotals`]), so a person who reaches several gateway replicas counts once.
+//!   - A slot of the window takes no report that the core receives after the window ends, so
+//!     a request after the window never counts. The last few seconds of the window (the
+//!     gateway sends every 5 s) may not count either.
+//!   - Only errors that **the app itself answered** count (decision 0011-3): one visitor who
+//!     crashes the instance gives a `502` page to everybody who comes next. A report does not say
+//!     which visitors got which kind of error, so each gateway error takes one visitor off the
+//!     count ([`GatewayMetricTotals::min_upstream_error_visitors`]). The result is never higher
+//!     than the real number of visitors with an error of the app.
+//! - Sandbox crashes and failed health checks are read too, but they never release anything
+//!   (decision 0011-3): one visitor can cause them. A release that is down at the last reading
+//!   of its window stays live, and an issue says so.
+//! - Sandbox crashes observed directly from [`crate::runtime::RuntimeDriver::status`]: only
+//!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
+//!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
+//!   the run timeout) never count.
+//! - Failed health checks (`Health::Unhealthy`, which the driver sets after `failure_threshold`
+//!   consecutive failed HTTP health probes).
+//! - A sandbox watch never passes without a runtime reading at or after the end of the window:
+//!   the runtime is read at every evaluation until the watch is resolved, and a failed read is
+//!   tried again with a back-off until the watcher gives up with an issue. The runtime gives no
+//!   exit time, so a crash that the last reading shows counts even when it happened just after
+//!   the window (only when that reading came late).
+//!
+//! Accepted limits (for the person and the digest):
+//! - A public app whose visitors are all anonymous or signed-in outsiders never reaches the
+//!   floor of five visitors, and an app that only crashes is never taken back (cards W-3f1 and
+//!   W-3f2 add a start check that no visitor can reach).
+//! - Many gateway errors next to errors of the app can hide the latter, so Ruum does nothing
+//!   although it could (card W-3e lets the gateway count the two apart).
+//! - Five colluding admitted people, or five partner keys, agents or calling apps, can force a
+//!   rollback (one person with `manage` can make five partner keys, but can also roll back by
+//!   hand). Gateway replicas do not lower this number.
+//! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
+//!   its first 100 visitors and up to 20 visitors with a server error past that
+//!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
+//!   error can then come out larger than it is (it still needs five real error visitors and
+//!   more than `error_rate_factor` times the share of the hour before).
+//! - Issue retries go tenant by tenant, fewest tries first: a tenant's lost issue waits at most
+//!   until the rows of other tenants with fewer or as many tries have had one more try.
+//! - In every case the only impact is that an older, proven version goes live again and an issue
+//!   is opened.
+//!
+//! **The target** (card W-3d) is the newest live release before this one that is *proven*
+//! ([`proven`]) and stopped being live at most 24 hours before the publish; it is not simply
+//! "what was live before", which can be broken too. Without one, Ruum opens an issue.
+//!
+//! When the rule fires:
+//! - If a migration or an in-place restore changed the schema of a database of the app after
+//!   the target went live (a publish's migration, or one that somebody ran directly), or Ruum
+//!   cannot prove that none did, automatic rollback **never** switches back: it marks the watch
+//!   `migration_blocked` and opens an issue with actor `the app` explaining what happened.
+//! - Otherwise it publishes the target the way a person's rollback does
+//!   ([`super::AppService::go_live_as`]) with actor `the app` (`{kind: app, id: <app node>}`,
+//!   `on_behalf_of: null`), marks the replaced deployment `rolled_back`, writes
+//!   `app.rolled_back` (`error_rate`), stops the broken sandbox instance, and opens an issue with
+//!   actor `the app`.
+//!
+//! **Locks of the release**, always in this order: the app's live switch (as every publish and
+//! rollback); the migration locks of the app's databases, in node order, all or none, for at
+//! most 2 seconds, on the transaction that commits the switch; the row of the app; the row of
+//! the watch. Under them the target and the history of the databases are read again. A publish
+//! takes the live switch first too. A direct migration and a restore take one migration lock and
+//! never wait for the live switch while they hold it. The purge of an app takes the rows only.
+//! Every wait has a limit, so the worst case of a clash is a failed try, which comes again. An
+//! app without databases takes no migration lock.
 
 use super::store::{
     self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
@@ -640,8 +719,25 @@ struct Release {
     seen: i64,
 }
 
-/// A watch is authoritative even when a release lasted a full day. A release without
-/// a watch can inherit proof only from a strictly older live release of this app.
+/// The reason of a watch that passed with the setting on and without a hint of a problem: only
+/// this one proves a release. A server of the release before writes no reason, also when the
+/// setting was off, so such a pass proves nothing (card W-3d, rollout).
+pub const PASSED_CLEAN: &str = "clean";
+/// The app was down at the last reading of its window. Only a hint, so the release stays live.
+const FAILED_CHECK: &str = "failed_check";
+const NO_PROVEN_RELEASE: &str = "no_proven_release";
+/// Why Ruum did not go back, for people.
+const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that no database \
+     migration ran since the older version went live. It keeps the exact order of changes for 90 \
+     days, the older version is older than that, and a migration ran within a day of its publish. \
+     So Ruum cannot tell which of the two came first.";
+const LEFT_LIVE_TEXT: &str = "Ruum left it live: one visitor alone can make an app stop or \
+     fail its health check, so that is no reason to take a version back.";
+
+/// Whether the live release `candidate`, which stopped being live at `ended`, is known to work:
+/// its watch passed as [`PASSED_CLEAN`]; or it has no watch (a first publish or a rollback) and
+/// was live for 24 hours, or copies an older live release that is proven. A watch always
+/// decides, however long the release was live after it.
 async fn proven(
     store: &dyn store::AppStore,
     candidate: &DeploymentRow,
@@ -651,7 +747,9 @@ async fn proven(
     let mut end = Some(ended);
     loop {
         if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
-            return Ok(w.state == RollbackWatchState::Passed && w.reason.is_none());
+            return Ok(
+                w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
+            );
         }
         let replaced_at = match end {
             Some(at) => Some(at),
@@ -682,12 +780,17 @@ async fn proven(
     }
 }
 
+/// Where an automatic rollback goes back to.
 pub(super) struct RollbackTarget {
     pub(super) deployment: DeploymentRow,
+    /// The releases between the live one and the target, newest first: none is proven.
     skipped: Vec<Uuid>,
+    /// A release after the target changed the schema of a database.
     pub(super) crossed_migration: bool,
 }
 
+/// The newest proven release before `live` ([`proven`]); `None` when there is none that stopped
+/// being live at most 24 hours before `live` was published.
 pub(super) async fn proven_target(
     store: &dyn store::AppStore,
     live: &DeploymentRow,
@@ -830,13 +933,18 @@ async fn decide(
 
     let Some(trigger) = trigger else {
         if now >= watch.watch_until {
+            if let Some(hint) = runtime_signal {
+                return blocked(services, watch, hint, Block::LeftLive, None, now)
+                    .await
+                    .map(Decision::Outcome);
+            }
             return outcome(
                 resolve(
                     &**store,
                     watch,
                     RollbackWatchState::Passed,
                     now,
-                    runtime_signal.map(|_| "failed_check"),
+                    Some(PASSED_CLEAN),
                 )
                 .await,
             );
@@ -872,7 +980,7 @@ async fn decide(
             services,
             watch,
             trigger,
-            Block::Other("no_proven_release"),
+            Block::Other(NO_PROVEN_RELEASE),
             None,
             now,
         )
@@ -1029,6 +1137,12 @@ impl Release {
             {
                 Block::Migration(&[])
             }
+            Error::Api(a)
+                if a.hint.as_deref()
+                    == Some(crate::databases::migrations::ROLLBACK_HISTORY_UNPROVEN) =>
+            {
+                Block::Unproven
+            }
             Error::Api(a) => {
                 message = format!("{}: {}", a.code.as_str(), a.message);
                 Block::Other(&message)
@@ -1047,11 +1161,21 @@ impl Release {
     }
 }
 
+/// Why Ruum leaves a release live although a signal came.
 enum Block<'a> {
+    /// The rollback would cross a migration or an in-place restore.
     Migration(&'a [Value]),
+    /// Ruum cannot prove that it would not.
+    Unproven,
+    /// Only a crash or a failed health check.
+    LeftLive,
     Other(&'a str),
 }
 
+/// Ends the watch without a rollback and opens its issue. The plan of the issue is stored while
+/// the watch still watches, so a later try at the issue tells the same story (Kimi round 3,
+/// finding 4). The watch is resolved before the issue is opened: a release since the first read
+/// superseded it in its own transaction, and then no issue is opened (Kimi finding 10).
 async fn blocked(
     services: &Services,
     watch: &RollbackWatch,
@@ -1068,6 +1192,17 @@ async fn blocked(
                 migrations_applied: watch.migrations_applied,
             },
             "migration",
+        ),
+        // The state of a crossed migration, so a later rollback does not go behind it either.
+        Block::Unproven => (
+            RollbackWatchState::MigrationBlocked,
+            IssueKind::HistoryUnproven,
+            crate::databases::migrations::ROLLBACK_HISTORY_UNPROVEN,
+        ),
+        Block::LeftLive => (
+            RollbackWatchState::RollbackBlocked,
+            IssueKind::LeftLive,
+            FAILED_CHECK,
         ),
         Block::Other(reason) => (
             RollbackWatchState::RollbackBlocked,
@@ -1223,6 +1358,10 @@ enum IssueKind<'a> {
         crossed: &'a [Value],
         migrations_applied: i32,
     },
+    /// Ruum cannot prove that no migration ran after the target went live.
+    HistoryUnproven,
+    /// The app was down, but only visitors' errors take a release back.
+    LeftLive,
     RollbackBlocked {
         reason: &'a str,
     },
@@ -1237,7 +1376,9 @@ enum IssueKind<'a> {
 /// It holds IDs, counts, migration names and the signal summary: never visitor input.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct IssuePlan {
-    /// `rolled_back`, `migration_blocked`, `rollback_blocked` or `gave_up`.
+    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`
+    /// or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
+    /// kind it does not know.
     kind: String,
     /// What happened, for the title.
     what: String,
@@ -1299,6 +1440,14 @@ impl IssuePlan {
                     .iter()
                     .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_owned))
                     .collect();
+            }
+            IssueKind::HistoryUnproven => {
+                plan.kind = "history_unproven".into();
+                plan.reason = Some(HISTORY_UNPROVEN_TEXT.into());
+            }
+            IssueKind::LeftLive => {
+                plan.kind = "left_live".into();
+                plan.reason = Some(LEFT_LIVE_TEXT.into());
             }
             IssueKind::RollbackBlocked { reason } => {
                 plan.kind = "rollback_blocked".into();
@@ -1453,8 +1602,10 @@ async fn open_rollback_issue(
     let signal_summary = plan.signal.clone();
     let what = plan.what.as_str();
     let reason = match plan.reason.as_deref() {
-        Some("no_proven_release") => {
-            "No eligible earlier release has a successful watch or enough live history."
+        Some(NO_PROVEN_RELEASE) => {
+            "Ruum goes back only to a version that is known to work: one that had no problems in \
+             the 15 minutes after its publish, or one that was live for a day without being \
+             watched. No such version was live in the 24 hours before this publish."
         }
         Some(reason) => reason,
         None => "not recorded",
@@ -1510,13 +1661,39 @@ async fn open_rollback_issue(
                  did **not** roll back automatically because the rollback crosses {mig_note}.\n\n\
                  Signal: {signal_summary}\n\n\
                  Ruum never undoes database migrations automatically. Inspect the deployment logs \
-                 and either publish a forward fix or review the target ({}) and manually roll back with `force: true` \
-                 (which keeps the current database schema).",
+                 and either publish a forward fix or review the target ({}) \
+                 and manually roll back with `force: true` (which keeps the current database schema).",
                 watch.deployment_id,
                 plan.restored_from
                     .map_or_else(|| "unrecorded".into(), |id| id.to_string()),
             );
             (title, "AutoRollbackBlocked", "critical", body)
+        }
+        "history_unproven" => {
+            let title = format!("Automatic rollback skipped (history not known): {what}");
+            let body = format!(
+                "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
+                 did **not** roll back automatically. {reason}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 If the older version ({}) works with the database as it is now, roll back \
+                 manually. Otherwise publish a fix.",
+                watch.deployment_id,
+                plan.restored_from
+                    .map_or_else(|| "unrecorded".into(), |id| id.to_string()),
+            );
+            (title, "AutoRollbackBlocked", "critical", body)
+        }
+        "left_live" => {
+            let title = format!("The new version has a problem and stays live: {what}");
+            let body = format!(
+                "Deployment `{}` had a problem at the end of the 15 minutes after its publish. \
+                 {reason}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 Open the app and read the logs of the deployment. If it does not work, roll \
+                 back or publish a fix.",
+                watch.deployment_id,
+            );
+            (title, "AutoRollbackBlocked", "high", body)
         }
         "gave_up" => {
             let title = "Automatic rollback stopped watching after publish".to_string();
