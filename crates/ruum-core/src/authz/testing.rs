@@ -159,6 +159,8 @@ pub(crate) struct TestTenants {
     pub policies: RwLock<HashMap<TenantId, TenantPolicy>>,
     /// Verified emails of users, for `is_verified_member_email`.
     pub verified_emails: RwLock<HashMap<UserId, String>>,
+    /// Users whose provider gave them another address since: the stored one is not theirs now.
+    pub moved: RwLock<std::collections::HashSet<UserId>>,
 }
 
 #[async_trait]
@@ -203,8 +205,10 @@ impl TenantStore for TestTenants {
     }
     async fn is_verified_member_email(&self, tenant: TenantId, email: &str) -> Result<bool> {
         let roles = self.roles.read().unwrap();
+        let moved = self.moved.read().unwrap();
         Ok(self.verified_emails.read().unwrap().iter().any(|(u, e)| {
             e.eq_ignore_ascii_case(email)
+                && !moved.contains(u)
                 && roles
                     .get(&(tenant, *u))
                     .is_some_and(|r| *r != MemberRole::Guest)
@@ -212,15 +216,25 @@ impl TenantStore for TestTenants {
     }
     async fn verified_person(&self, tenant: TenantId, email: &str) -> Result<Option<UserId>> {
         let roles = self.roles.read().unwrap();
+        let moved = self.moved.read().unwrap();
         Ok(self
             .verified_emails
             .read()
             .unwrap()
             .iter()
             .find(|(u, e)| {
-                e.eq_ignore_ascii_case(email.trim()) && roles.contains_key(&(tenant, **u))
+                e.eq_ignore_ascii_case(email.trim())
+                    && !moved.contains(u)
+                    && roles.contains_key(&(tenant, **u))
             })
             .map(|(u, _)| *u))
+    }
+    async fn holds_address(&self, user: UserId, email: &str) -> Result<bool> {
+        let emails = self.verified_emails.read().unwrap();
+        Ok(!self.moved.read().unwrap().contains(&user)
+            && emails
+                .get(&user)
+                .is_some_and(|e| e.eq_ignore_ascii_case(email)))
     }
     async fn principal_names(
         &self,

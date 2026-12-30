@@ -132,11 +132,11 @@ test('Ann shares a folder with Ben, who gets a mail, opens its link and sees the
   await expect(share.getByRole('status').filter({ hasText: `Removed access for ${users.ben.displayName}.` })).toBeVisible()
   await expect.poll(async () => (await api(ben, 'GET', `/v1/nodes/${folderId}`, { tenant })).status, { timeout: 15_000 }).toBe(404)
 
-  // Ben is a guest of the space now. A new share to his email goes to his account at once (by
-  // user ID, decision 0003-2 rule a): the row names him, never "Invited, not joined yet".
+  // Ben is a guest of the space now. A new share to his email goes to his account at once (the
+  // server resolves the address, decision 0003-2 rule a): the row names him, never "Invited, not joined yet".
   const form = share.getByRole('form', { name: 'Add people' })
   await form.getByLabel('Email', { exact: true }).fill(users.ben.email)
-  await expect(form).toContainText(`${users.ben.displayName} is in`)
+  await expect(form).toContainText('They sign in with this address to open it.')
   await form.getByRole('button', { name: 'Share' }).click()
   // A second mail for the same item within 10 minutes is not sent, and the dialog says so.
   await expect(

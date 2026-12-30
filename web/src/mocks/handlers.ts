@@ -1143,12 +1143,12 @@ export const handlers: HttpHandler[] = [
         if (!m) throw notFound('User')
         grantee = { type: 'user', id: m.user_id }
       }
-      // Decision 0003-2 (a): a member, admin or owner who shares with the email of a person of the
-      // space gets a grant to that user; (a') a guest always gets an email grant.
+      // Decision 0003-2 (a): a member, admin or owner who shares with the email that a person of the
+      // space holds now gets a grant to that user; (a') a guest always gets an email grant.
       const caller = db.tenants.find((x) => x.tenant.id === tenant)?.role
       if (body.grantee.type === 'email' && caller && caller !== 'guest') {
         const email = body.grantee.email.toLowerCase()
-        const m = db.members.find((x) => x.tenant_id === tenant && x.email.toLowerCase() === email)
+        const m = db.members.find((x) => x.tenant_id === tenant && x.email.toLowerCase() === email && !db.moved.has(x.user_id))
         if (m) grantee = { type: 'user', id: m.user_id, display_name: m.display_name, email: m.email }
       }
       if (body.message && body.message.length > 1000) throw new Fail(422, 'validation_failed', 'The message is too long.')
@@ -1156,11 +1156,16 @@ export const handlers: HttpHandler[] = [
       db.grants.push(grant)
       // A share email goes out with `notify` (the default), except for everyone in the space or the
       // caller's own address, and at most once per recipient and item in 10 minutes.
-      const to = grantee.type === 'email' ? grantee.email : grantee.type === 'user' ? (db.members.find((x) => x.user_id === grantee.id)?.email ?? null) : null
+      const to =
+        grantee.type === 'email'
+          ? grantee.email
+          : grantee.type === 'user' && !db.moved.has(grantee.id)
+            ? (db.members.find((x) => x.user_id === grantee.id)?.email ?? null)
+            : null
       const key = `${n.id}/${to}`
-      const notified = body.notify !== false && to !== null && to !== db.user.email && !db.mailed.has(key)
+      const notified = body.notify !== false && to !== null && (to !== db.user.email || db.moved.has(db.user.id)) && !db.mailed.has(key)
       if (notified) db.mailed.add(key)
-      return { grant, change: record('grant.added', n.id, tenant, { grant_id: grant.id, grantee, role: body.role }), notified }
+      return { grant, change: record('grant.added', n.id, tenant, { grant_id: grant.id, grantee, role: body.role }), ...(caller && caller !== 'guest' ? { notified } : {}) }
     },
     { status: 201 },
   ),

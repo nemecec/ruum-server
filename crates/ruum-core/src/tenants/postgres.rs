@@ -662,7 +662,7 @@ async fn invitations_until(
 /// The address that `user` holds now ([`holds_address`]), if any. `conn` is a transaction in a
 /// tenant, which does not see the identities of its people: it is a system transaction for this
 /// one query.
-async fn address_now(conn: &mut PgConnection, user: UserId) -> Result<Option<String>> {
+pub(crate) async fn address_now(conn: &mut PgConnection, user: UserId) -> Result<Option<String>> {
     sqlx::query("select set_config('ruum.system', 'on', true)")
         .execute(&mut *conn)
         .await?;
