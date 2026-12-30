@@ -858,7 +858,8 @@ impl JobService {
     }
 
     /// Whether a usage cap stops the live apps of the space (card I-8). The directory of the
-    /// sandboxes does not ask it, so every way to the directory asks it here first.
+    /// sandboxes does not ask it for a request, so every way to the directory asks it here first. It
+    /// asks only for the start after a release (card LR-4), which no request begins.
     fn capped(&self, tenant: TenantId) -> bool {
         self.s.usage.stops(tenant, super::store::Environment::Live)
     }

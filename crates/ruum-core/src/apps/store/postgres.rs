@@ -1018,7 +1018,7 @@ pub(crate) fn open_previews_sql_of(columns: &str, after: bool) -> String {
 
 /// The statement of one page of [`AppStore::retired_sandbox_slots`] (card LR-4): `$1` now, `$2`
 /// limit and, `after`, the cursor `$3` (tenant) and `$4` (deployment). The predicate of
-/// `sandbox_slots_instance_idx` (migration 0101) is repeated word for word, and the cursor has its
+/// `sandbox_slots_instance_idx` (migration 0103) is repeated word for word, and the cursor has its
 /// own statement, as in [`open_previews_sql`]. The environment is not in the cursor: a deployment
 /// has one, and under row security Postgres takes no comparison of an enum as an index bound.
 pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {

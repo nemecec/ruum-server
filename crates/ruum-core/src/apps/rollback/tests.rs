@@ -1013,7 +1013,7 @@ async fn check_one_live_crash(w: &World) {
 /// (`own`) or one of v1.
 async fn slot_of_v2_names(w: &World, own: bool) -> (NodeId, DeploymentRow, InstanceId) {
     let app = w.app("foreign-slot").await;
-    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v1 = w.proven_node(app).await;
     let v2 = w
         .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
         .await;

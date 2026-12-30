@@ -1136,9 +1136,12 @@ and the old one goes on with the calls that it has.
 - An app that sleeps stays asleep. In a space that its usage cap stops, no new instance starts.
 - **The second line is the sweep of each server (every 30 s).** It reads the slots of retired deployments
   from the store, 100 at a time, also those of a server process that is gone. The old instance then stops
-  within about 100 s. With more than 100 such slots it takes one sweep for each 100. A start
-  whose process ended has a lease of 90 s, and ends at the sweep after it. The third line is
-  the idle time of the app.
+  within about 100 s; after more releases in that time, within about 130 s. With more than 100 such slots it
+  takes one sweep for each 100. A start whose process ended has a lease of 90 s, and ends at the sweep
+  after it, also within about 130 s. The third line is the idle time of the app.
+- **A full workspace whose releasing server process ends in that minute** (or was a server of the release
+  before LR-4): no server hands the place over, so the sweep keeps the old instance for its 60 s, and the
+  new version finds no place until then. The app is down for 60 to 90 s; before, it was 0 to 30 s.
 - **While servers of the release before LR-4 still run**, their sweep stops an old instance that they know
   0 to 30 s after a release, as before. A long answer or an upload can then break off, and the person tries again.
 - On a node with room for one instance of the app it is down for about 15 s and its start. Before, it was

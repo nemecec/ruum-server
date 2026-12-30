@@ -7390,7 +7390,7 @@ pub(crate) mod tests {
         lines.join("\n")
     }
 
-    /// Card LR-4: a page of the retired slots reads the partial index of migration 0101 from the
+    /// Card LR-4: a page of the retired slots reads the partial index of migration 0103 from the
     /// cursor on, also in a generic plan: no slot without an instance and none before the cursor.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_retired_sandbox_slots_uses_its_partial_index(pool: sqlx::PgPool) {
@@ -7486,12 +7486,12 @@ pub(crate) mod tests {
         assert!(!first.contains("Rows Removed by Filter"), "{first}");
     }
 
-    /// Card LR-4: migration 0101 after a build that was interrupted. The broken index stops the next
+    /// Card LR-4: migration 0103 after a build that was interrupted. The broken index stops the next
     /// run, and after the repair that the file names the same file makes a valid one.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_the_index_of_slots_survives_an_interrupted_build(pool: sqlx::PgPool) {
         const MIGRATION: &str =
-            include_str!("../../../../../migrations/0101_sandbox_slots_instance_idx.sql");
+            include_str!("../../../../../migrations/0103_sandbox_slots_instance_idx.sql");
         let repair = "drop index concurrently sandbox_slots_instance_idx";
         let valid = async || {
             sqlx::query_scalar::<_, bool>(
