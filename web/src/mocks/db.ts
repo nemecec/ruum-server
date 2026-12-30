@@ -539,6 +539,8 @@ function seed() {
     invitationPreviews,
     /** Share emails sent, by `<node>/<email>` (one per recipient and item in 10 minutes, decision 0003-3). */
     mailed: new Set<string>(),
+    /** People whose address in the list is not theirs any more (by user ID). */
+    moved: new Set<string>(),
     shared,
     agents,
     agentKeys,

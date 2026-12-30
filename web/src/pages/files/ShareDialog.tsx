@@ -89,12 +89,16 @@ function granteeDetail(g: Schemas['ShownGrantee'], names: Names, grantId: string
   return null
 }
 
-/** The people of a space (members and guests), by user ID and by email. */
-type SpacePeople = { byId: Map<string, Schemas['Member']>; byEmail: Map<string, Schemas['Member']> }
+/**
+ * The people of a space (members and guests) by user ID, and the addresses the list shows for them.
+ * An address in the list can belong to somebody else by now: the server decides who holds it.
+ * `complete` is false when the space has more people than the dialog loads.
+ */
+type SpacePeople = { byId: Map<string, Schemas['Member']>; emails: Set<string>; complete: boolean }
 
 async function loadSpacePeople(tenantId: string): Promise<SpacePeople> {
   const byId = new Map<string, Schemas['Member']>()
-  const byEmail = new Map<string, Schemas['Member']>()
+  const emails = new Set<string>()
   let cursor: string | undefined
   for (let i = 0; i < 20; i++) {
     const page = await unwrap(
@@ -102,20 +106,19 @@ async function loadSpacePeople(tenantId: string): Promise<SpacePeople> {
     )
     for (const m of page.items) {
       byId.set(m.user_id, m)
-      if (m.email) byEmail.set(m.email.toLowerCase(), m) // i18n-ignore: an email address as a key
+      if (m.email) emails.add(m.email.toLowerCase()) // i18n-ignore: an email address as a key
     }
-    if (!page.next_cursor) break
+    if (!page.next_cursor) return { byId, emails, complete: true }
     cursor = page.next_cursor
   }
-  return { byId, byEmail }
+  return { byId, emails, complete: false }
 }
 
 /**
- * Who an email is, for the add form: the caller, a person of the space (a share to them goes to
- * their account by user ID, so it reaches them at once), a person outside it, or `unknown` when
- * the caller may not list the space's people.
+ * What the add form says about a typed address: the caller's own, one that nobody of the space has,
+ * or `unknown`. It never names a person: the server resolves the address (decision 0003-2).
  */
-export type EmailMatch = { kind: 'me' } | { kind: 'person'; member: Schemas['Member'] } | { kind: 'outside' } | { kind: 'unknown' }
+type EmailMatch = 'me' | 'outside' | 'unknown'
 
 /**
  * The access a person of a team space has everywhere in it through the team root: owners and admins
@@ -181,11 +184,9 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
     // i18n-ignore: email addresses compared without case
     const e = email.trim().toLowerCase()
     // i18n-ignore: email addresses compared without case
-    if (e === me.user.email.toLowerCase()) return { kind: 'me' }
+    if (e === me.user.email.toLowerCase()) return 'me'
     const known = people.data
-    if (!known) return { kind: 'unknown' }
-    const member = known.byEmail.get(e)
-    return member ? { kind: 'person', member } : { kind: 'outside' }
+    return !known?.complete || known.emails.has(e) ? 'unknown' : 'outside'
   }
   // Owners and admins of a team space manage everything in it through the team root; members have
   // their content role there (decision 0003-1). A share or a sharing rule can't give them less, so
@@ -267,6 +268,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
             itemName={node.name}
             itemKind={itemKindOf([node])}
             match={match}
+            people={people.data?.complete ? [...people.data.byId.values()].filter((m) => m.user_id !== me.user.id) : []}
             allowGuests={policy.allow_guests}
             guestCaller={myTenantRole === 'guest'}
             isAdmin={isAdmin}
@@ -283,9 +285,10 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
             onAdd={async (target, role, notify, message) => {
               setError(undefined)
               setNotice(null)
-              // A person of the space gets the share by user ID: it reaches their account at once
-              // (decision 0002-1). Anyone else gets an email grant; it binds when they sign in with
-              // that address (decision 0003-2). Ruum emails them when "Notify people" is on (0003-3).
+              // A person chosen from the space gets the share by user ID (decision 0002-1). A typed
+              // address goes as an address: the server gives the share to the person of the space who
+              // holds it now, and otherwise it waits until somebody signs in with that address
+              // (decision 0003-2). Ruum emails them when "Notify people" is on (0003-3).
               const grantee: Schemas['Grantee'] =
                 target.kind === 'person'
                   ? { type: 'user', id: target.member.user_id }
@@ -293,28 +296,31 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                     ? { type: 'tenant_members' }
                     : { type: 'email', email: target.email }
               const body: Schemas['AddGrantRequest'] = { grantee, role, notify, ...(notify && message ? { message } : {}) }
-              const who =
-                target.kind === 'person'
-                  ? target.member.display_name || target.member.email
-                  : target.kind === 'everyone'
-                    ? t('share.everyone', { space: tenant.name })
-                    : target.email
               let res: Schemas['GrantWrite']
               try {
                 res = await unwrap(client.POST('/v1/nodes/{node_id}/grants', { params: { path: { node_id: node.id } }, body }))
-                if (target.kind === 'person') names.learn(target.member.user_id, { name: who, email: target.member.email })
-                else if (target.kind === 'email') rememberGrantEmail(res.grant.id, target.email)
               } catch (e) {
                 setError(e)
                 return false
               }
+              if (target.kind === 'email' && res.grant.grantee.type === 'email') rememberGrantEmail(res.grant.id, target.email)
               grants.reload()
-              const access = target.kind === 'person' && team ? teamAccess(target.member) : null
+              // The answer says who got the share.
+              const got = res.grant.grantee
+              const member = target.kind === 'person' ? target.member : got.type === 'user' ? people.data?.byId.get(got.id) : undefined
+              const who =
+                target.kind === 'everyone'
+                  ? t('share.everyone', { space: tenant.name })
+                  : (got.type === 'user' && got.display_name) ||
+                    member?.display_name ||
+                    (target.kind === 'person' ? target.member.email : target.email)
+              if (got.type === 'user') names.learn(got.id, { name: who, email: target.kind === 'email' ? target.email : member?.email })
+              const access = member && team ? teamAccess(member) : null
               const base =
                 access && covers(access, role)
                   ? t('share.done.role', { name: node.name, who, role: roleLabels[access], space: tenant.name })
                   : t('share.done', { name: node.name, who })
-              const mail = !notify || target.kind === 'everyone' ? '' : res.notified ? t('share.done.mailed') : t('share.done.notMailed')
+              const mail = !notify || target.kind === 'everyone' || res.notified === undefined ? '' : res.notified ? t('share.done.mailed') : t('share.done.notMailed')
               setNotice(mail ? `${base} ${mail}` : base)
               return true
             }}
@@ -388,7 +394,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                   const mine = g.grantee.type === 'user' && g.grantee.id === me.user.id
                   const member = g.grantee.type === 'user' ? people.data?.byId.get(g.grantee.id) : undefined
                   // A person outside the space can't open the item until they join it.
-                  const notInSpace = g.grantee.type === 'user' && people.data && !mine && !member
+                  const notInSpace = g.grantee.type === 'user' && people.data?.complete && !mine && !member
                   // A share no stronger than the person's access from the space changes nothing for them.
                   const memberAccess = team && member ? teamAccess(member) : null
                   const roleWins = Boolean(memberAccess && covers(memberAccess, g.role) && !mine)
@@ -613,7 +619,10 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   )
 }
 
-/** Whom the add form shares with: a person of the space (by user ID), an email, or everyone in the space. */
+/** The most people of the space that the add form offers for what is typed. */
+const CHOICES_MAX = 5
+
+/** Whom the add form shares with: a person chosen from the space (by user ID), a typed email, or everyone in the space. */
 type AddTarget = { kind: 'person'; member: Schemas['Member'] } | { kind: 'email'; email: string } | { kind: 'everyone' }
 
 /** The longest personal message of a share email (contract, `AddGrantRequest.message`). */
@@ -632,6 +641,8 @@ function AddPersonForm(props: {
   /** The kind of the item: the copy names it (et "faili {item}", card ET-KIND). */
   itemKind: ItemKind
   match: (email: string) => EmailMatch
+  /** The other people of the space, to choose from; empty when the dialog does not know all of them. */
+  people: Schemas['Member'][]
   allowGuests: boolean
   guestCaller: boolean
   isAdmin: boolean
@@ -640,16 +651,27 @@ function AddPersonForm(props: {
   const { roles, spaceName } = props
   const [email, setEmail] = useState('')
   const [everyone, setEveryone] = useState(false)
+  const [person, setPerson] = useState<Schemas['Member'] | null>(null)
   const [role, setRole] = useState<Schemas['Role']>('view')
   const [notify, setNotify] = useState(true)
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
-  const found: EmailMatch | null = !everyone && valid ? props.match(email) : null
-  const person = found?.kind === 'person' ? found.member : null
-  const outside = found?.kind === 'outside'
-  // A guest who shares sees every email as an email grant (decision 0003-2, rule a').
-  const emailGrant = !everyone && valid && !person && found?.kind !== 'me'
+  const typed = !everyone && !person
+  const found: EmailMatch | null = typed && valid ? props.match(email) : null
+  const outside = found === 'outside'
+  // Every typed address is one to sign in with, whoever holds it (decision 0003-2).
+  const emailGrant = typed && valid && found !== 'me'
+  // People of the space to choose by name. An address (also one that somebody has as a name) finds
+  // nobody here: the server resolves it. People with one name are told apart by a typed address.
+  const typedText = email.trim().toLowerCase() // i18n-ignore: data to compare, never shown
+  const nameKey = (m: Schemas['Member']) => m.display_name.trim().toLowerCase() // i18n-ignore: names compared without case
+  const choices =
+    typed && typedText.length >= 2 && !typedText.includes('@')
+      ? props.people
+          .filter((m) => nameKey(m).includes(typedText) && !nameKey(m).includes('@') && !props.people.some((x) => x !== m && nameKey(x) === nameKey(m)))
+          .slice(0, CHOICES_MAX)
+      : []
   const access = props.team && person ? teamAccess(person) : null
   const roleWins = access !== null && covers(access, role)
 
@@ -663,6 +685,7 @@ function AddPersonForm(props: {
         setEmail('')
         setMessage('')
         setEveryone(false)
+        setPerson(null)
       }
     } finally {
       setBusy(false)
@@ -675,6 +698,10 @@ function AddPersonForm(props: {
         {everyone ? (
           <Grow>
             <Text>{t('share.everyone', { space: spaceName })}</Text>
+          </Grow>
+        ) : person ? (
+          <Grow>
+            <Text>{person.display_name || person.email}</Text>
           </Grow>
         ) : (
           <Field label={t('account.email')} grow>
@@ -697,14 +724,14 @@ function AddPersonForm(props: {
             ))}
           </Select>
         </Field>
-        <Button variant="primary" type="submit" disabled={busy || found?.kind === 'me'} busy={busy}>
+        <Button variant="primary" type="submit" disabled={busy || found === 'me'} busy={busy}>
           {t('details.share')}
         </Button>
       </Row>
       <Text tone="muted" size="sm" id="add-role-meaning">
         {t('share.roleMeaning', { role: roleLabels[role], meaning: roleMeanings[role] })}
       </Text>
-      {props.team && !props.guestCaller && (
+      {props.team && !props.guestCaller && !person && (
         <Text tone="muted" size="sm">
           <Button variant="link" onClick={() => setEveryone((x) => !x)}>
             {everyone ? t('share.everyone.back') : t('share.everyone.pick', { space: spaceName })}
@@ -714,7 +741,26 @@ function AddPersonForm(props: {
       {everyone && (
         <Note role="note">{t('share.everyone.note', { space: spaceName, role: roleLabels[role] })}</Note>
       )}
-      {found?.kind === 'me' && (
+      {choices.length > 0 && (
+        <Row role="group" aria-label={t('share.add.choose', { space: spaceName, personal: props.personal ? 'yes' : 'no' })}>
+          <Text as="span" tone="muted" size="sm">
+            {t('share.add.choose', { space: spaceName, personal: props.personal ? 'yes' : 'no' })}
+          </Text>
+          {choices.map((m) => (
+            <Button key={m.user_id} variant="link" onClick={() => setPerson(m)}>
+              {m.display_name}
+            </Button>
+          ))}
+        </Row>
+      )}
+      {person && (
+        <Text tone="muted" size="sm">
+          <Button variant="link" onClick={() => setPerson(null)}>
+            {t('share.add.chooseOther')}
+          </Button>
+        </Text>
+      )}
+      {found === 'me' && (
         <Text tone="muted" size="sm">
           {t('share.ownEmail')}
         </Text>

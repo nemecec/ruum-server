@@ -9,9 +9,9 @@
 //! (`for update skip locked`, so two server processes never send one row twice):
 //!
 //! - share mail: checks that the node is live and that a grant on it still exists for the
-//!   recipient (an email grant for `lower(to_email)`, or a user grant of the user whose verified
-//!   email is `to_email`). A removed grant drops the mail; a grant that was bound to the user
-//!   before the send still sends.
+//!   recipient (an email grant for `lower(to_email)`, or a user grant of the user who holds the
+//!   address `to_email` now). A removed grant drops the mail; a grant that was bound to the user
+//!   before the send still sends. The reply address stays only while the sender holds it.
 //! - invitation mail: sends only while the invitation is pending (not accepted, revoked or
 //!   expired). It mints a new token at the send (`invitation_tokens`), so no token is ever
 //!   stored in the outbox; a failed send takes the token back.
@@ -37,7 +37,7 @@ use super::{
     ShareFields,
 };
 use crate::error::{Error, Result};
-use crate::identity::{email_is, secret};
+use crate::identity::{email_is, holds_address, secret};
 use crate::ids::TenantId;
 use crate::tenants::mail::Mailer;
 use crate::tenants::{INVITATION_PREFIX, memory::accept_url};
@@ -263,7 +263,14 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         // token back.
         let mut sp = sqlx::Connection::begin(&mut *tx).await?;
         let mail = match content {
-            Content::Share(n, fields) => fields.render(&to, public_url, tenant, n),
+            Content::Share(n, mut fields) => {
+                if let Some(reply_to) = &fields.reply_to
+                    && !holds_now(&mut sp, sender, reply_to).await?
+                {
+                    fields.reply_to = None;
+                }
+                fields.render(&to, public_url, tenant, n)
+            }
             Content::IssueReveal(fields) => fields.render(&to),
             Content::IdentityLinked(fields) => fields.render(&to, public_url),
             Content::IdentityEmailChanged(fields) => fields.render(&to, public_url),
@@ -420,7 +427,7 @@ async fn account_alive(conn: &mut PgConnection, user: Uuid) -> Result<bool> {
 }
 
 /// The node is live and a grant on it still exists for the recipient: an email grant for the
-/// address, or a user grant of the user whose verified email it is.
+/// address, or a user grant of the user who holds the address now ([`holds_address`]).
 async fn share_alive(conn: &mut PgConnection, tenant: Uuid, node: Uuid, to: &str) -> Result<bool> {
     Ok(sqlx::query_scalar(concat!(
         "select exists (select 1 from nodes n where n.tenant_id = $1 and n.id = $2 \
@@ -432,11 +439,28 @@ async fn share_alive(conn: &mut PgConnection, tenant: Uuid, node: Uuid, to: &str
              (g.grantee_kind = 'user' and g.grantee_user_id in ( \
                  select u.id from users u where ",
         email_is!("u.email", "$3"),
-        " and u.email_verified and u.deleted_at is null))))"
+        " and ",
+        holds_address!("u"),
+        " and u.deleted_at is null))))"
     ))
     .bind(tenant)
     .bind(node)
     .bind(to)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Whether `user` holds the address `email` now ([`holds_address`]).
+async fn holds_now(conn: &mut PgConnection, user: Option<Uuid>, email: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "select exists (select 1 from users u where u.id = $1 and u.deleted_at is null and ",
+        email_is!("u.email", "$2"),
+        " and ",
+        holds_address!("u"),
+        ")"
+    ))
+    .bind(user)
+    .bind(email)
     .fetch_one(conn)
     .await?)
 }

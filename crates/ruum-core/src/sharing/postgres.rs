@@ -351,8 +351,10 @@ async fn node_revision(conn: &mut PgConnection, tenant: TenantId, node: NodeId) 
 }
 
 /// Queues the share email of a new grant in the grant's transaction (decision 0003-3).
-/// Returns whether a row was queued: not for `tenant_members`, not for a user without a
-/// verified email, not to the caller themselves, not when the recipient got a mail for the
+/// The mail of a user grant goes to the address that the user holds now, and the reply address
+/// is one that the sender holds now; the worker asks both again when it sends.
+/// Returns whether a row was queued: not for `tenant_members`, not for a user who holds no
+/// address now, not to the caller themselves, not when the recipient got a mail for the
 /// node in the last 10 minutes, and not over the mail limits (50 per hour per sharing user
 /// and tenant, 500 per tenant). The grant is made in every case.
 async fn queue_share_mail(
@@ -364,32 +366,27 @@ async fn queue_share_mail(
     message: Option<&str>,
 ) -> Result<bool> {
     use crate::mailing::{self as m, ShareFields, outbox, rate};
+    use crate::tenants::postgres::address_now;
     let Some(sender) = ctx.actor.effective_user() else {
         return Ok(false);
     };
     let (to, email_grant) = match grantee {
         Grantee::Email { email } => (email.clone(), true),
-        Grantee::User { id } => {
-            let to: Option<String> = sqlx::query_scalar(
-                "select email from users where id = $1 and email_verified and deleted_at is null",
-            )
-            .bind(id.0)
-            .fetch_optional(&mut *conn)
-            .await?;
-            match to {
-                Some(to) if !to.is_empty() => (to, false),
-                _ => return Ok(false),
-            }
-        }
+        Grantee::User { id } => match address_now(&mut *conn, *id).await? {
+            Some(to) => (to, false),
+            None => return Ok(false),
+        },
         Grantee::TenantMembers => return Ok(false),
     };
-    let me: Option<(String, String, bool)> =
-        sqlx::query_as("select display_name, email, email_verified from users where id = $1")
-            .bind(sender.0)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let (sharer, sender_email, verified) = me.unwrap_or_default();
-    if to.eq_ignore_ascii_case(&sender_email) {
+    let sharer: Option<String> = sqlx::query_scalar("select display_name from users where id = $1")
+        .bind(sender.0)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let reply_to = address_now(&mut *conn, sender).await?;
+    if reply_to
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case(&to))
+    {
         return Ok(false);
     }
     if outbox::recent_share(conn, ctx.tenant, &to, node.0, m::SHARE_MAIL_REPEAT_SECONDS).await? {
@@ -412,13 +409,13 @@ async fn queue_share_mail(
             .fetch_one(&mut *conn)
             .await?;
     let fields = ShareFields {
-        sharer,
+        sharer: sharer.unwrap_or_default(),
         item,
         folder: kind == "folder",
         role,
         message: message.map(str::to_string),
         email_grant,
-        reply_to: verified.then_some(sender_email),
+        reply_to,
     };
     outbox::queue(
         conn,

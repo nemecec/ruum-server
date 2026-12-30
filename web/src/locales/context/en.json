@@ -6969,6 +6969,16 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "share.add.choose": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Before the names (buttons) of the people of the space that match what is typed; a click chooses the person. {personal} is yes in a personal space, whose name is a person's name: then say \"your personal space\".",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "share.add.chooseOther": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Button under a chosen person: go back to the email field to share with someone else.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "share.add.emailHelp": {
       "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Helper under an email: they sign in with this address to open it.",
       "tone": "neutral",

@@ -179,6 +179,8 @@ trait Backend: Send + Sync {
     async fn set_policy(&self, w: &World, policy: TenantPolicy);
     /// The share emails sent so far (Postgres: after one round of the mail worker).
     async fn deliver(&self) -> Vec<crate::tenants::mail::Mail>;
+    /// The provider of `user` gives them another address: they hold the stored one no more.
+    async fn move_address(&self, user: UserId);
 }
 
 fn code<T>(r: Result<T>) -> &'static str {
@@ -839,6 +841,9 @@ impl Backend for Memory {
     async fn deliver(&self) -> Vec<crate::tenants::mail::Mail> {
         self.mailer.sent()
     }
+    async fn move_address(&self, user: UserId) {
+        self.tenants.moved.write().unwrap().insert(user);
+    }
 }
 
 #[tokio::test]
@@ -860,6 +865,13 @@ async fn memory_share_emails_conform() {
     let w = World::new();
     w.seed().await;
     share_emails(&w, &Memory::new(&w)).await;
+}
+
+#[tokio::test]
+async fn memory_share_emails_follow_the_address_held_now() {
+    let w = World::new();
+    w.seed().await;
+    share_emails_to_held_addresses(&w, &Memory::new(&w)).await;
 }
 
 #[tokio::test]
@@ -905,6 +917,15 @@ impl Backend for Pg {
             .await
             .unwrap();
         self.mailer.sent()
+    }
+    async fn move_address(&self, user: UserId) {
+        let mut tx = system_tx(&self.pool).await;
+        sqlx::query("update identities set email = 'moved-' || email where user_id = $1")
+            .bind(user.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     }
     async fn set_policy(&self, w: &World, policy: TenantPolicy) {
         let mut tx = self.pool.begin().await.unwrap();
@@ -1362,6 +1383,74 @@ async fn share_emails(w: &World, b: &dyn Backend) {
     assert_eq!(b.deliver().await.len(), 2);
 }
 
+/// A share to an address goes to the person who holds it now, and waits as an address when nobody
+/// does. The mail of a user grant goes to an address that the person holds now, else to nobody,
+/// and the reply address is one that the sender holds now.
+async fn share_emails_to_held_addresses(w: &World, b: &dyn Backend) {
+    let s = b.store();
+    let o = w.user(w.owner);
+    let m = w.user(w.member);
+    b.move_address(w.guest_view).await;
+
+    // Chosen as a person: the grant is theirs, but no mail goes to the address of the past.
+    let r = s
+        .share(
+            &o,
+            w.plan,
+            notify(user_grantee(w.guest_view), Role::View, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.written.value.grantee, user_grantee(w.guest_view));
+    assert!(!r.notified);
+    assert_eq!(b.deliver().await.len(), 0);
+
+    // That address, typed: the grant waits for its holder, and the mail goes to the address.
+    let old = email_of(w.guest_view);
+    let r = s
+        .share(&o, w.private, notify(email(old.clone()), Role::View, None))
+        .await
+        .unwrap();
+    assert_eq!(r.written.value.grantee, email(old.clone()));
+    assert!(r.notified);
+    assert!(!w.sees(w.guest_view, w.private, "view").await);
+    let mails = b.deliver().await;
+    assert_eq!(mails.len(), 1);
+    assert_eq!(mails[0].to, old);
+    assert_eq!(
+        mails[0].reply_to.as_deref(),
+        Some(email_of(w.owner).as_str())
+    );
+
+    // A sender without an address now: no reply address. The typed address of a person who holds
+    // it is that person.
+    b.move_address(w.member).await;
+    let r = s
+        .share(
+            &m,
+            w.private,
+            notify(email(email_of(w.guest_edit)), Role::View, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.written.value.grantee, user_grantee(w.guest_edit));
+    assert!(r.notified);
+    let mails = b.deliver().await;
+    assert_eq!(mails.len(), 2);
+    assert_eq!(mails[1].to, email_of(w.guest_edit));
+    assert_eq!(mails[1].reply_to, None);
+
+    // The sender's address of the past is an address like any other.
+    let old = email_of(w.member);
+    let r = s
+        .share(&m, w.private, notify(email(old.clone()), Role::View, None))
+        .await
+        .unwrap();
+    assert_eq!(r.written.value.grantee, email(old.clone()));
+    assert!(r.notified);
+    assert_eq!(b.deliver().await[2].to, old);
+}
+
 /// The ID of the direct email grant of `to` on `node`.
 async fn email_grant_id(s: &dyn SharingStore, w: &World, node: NodeId, to: &str) -> GrantId {
     s.list_grants(&w.user(w.owner), node, PageRequest::default())
@@ -1470,6 +1559,46 @@ async fn postgres_share_emails_conform(pool: PgPool) {
     w.seed().await;
     let b = Pg::new(&pool, &w).await;
     share_emails(&w, &b).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_share_emails_follow_the_address_held_now(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    let b = Pg::new(&pool, &w).await;
+    share_emails_to_held_addresses(&w, &b).await;
+}
+
+/// An address that moves between the grant and the send: the worker asks again who holds it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_waiting_share_email_follows_the_address_held_now(pool: PgPool) {
+    use crate::mailing::outbox::{Round, run_once};
+    let w = World::new();
+    w.seed().await;
+    let b = Pg::new(&pool, &w).await;
+    let o = w.user(w.owner);
+    let mailer = MemoryMailer::default();
+    for to in [w.member, w.guest_view] {
+        let r = b
+            .store
+            .share(&o, w.plan, notify(user_grantee(to), Role::View, None))
+            .await
+            .unwrap();
+        assert!(r.notified);
+    }
+    b.move_address(w.member).await;
+    b.move_address(w.owner).await;
+    assert_eq!(
+        run_once(&pool, &mailer, URL).await.unwrap(),
+        Round {
+            sent: 1,
+            dropped: 1,
+            ..Round::default()
+        }
+    );
+    let sent = mailer.sent();
+    assert_eq!(sent[0].to, email_of(w.guest_view));
+    assert_eq!(sent[0].reply_to, None, "the sender holds it no more");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

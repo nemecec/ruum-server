@@ -169,18 +169,17 @@ pub async fn add_grant(
         message: b.message,
     };
     let added = single_write(state.services.sharing.share(&ctx, node, grant)).await?;
-    if may_see_grantee_emails(&state, &ctx, node).await? {
+    let sees_emails = may_see_grantee_emails(&state, &ctx, node).await?;
+    if sees_emails {
         crate::names::allow_grantee_emails();
     }
     let w = added.written;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "grant": to_json(&w.value)?,
-            "change": to_json(&w.change)?,
-            "notified": added.notified,
-        })),
-    ))
+    let mut answer = json!({ "grant": to_json(&w.value)?, "change": to_json(&w.change)? });
+    // Whether a person has an address for mail, or got a mail, is part of what others do not see.
+    if sees_emails {
+        answer["notified"] = added.notified.into();
+    }
+    Ok((StatusCode::CREATED, Json(answer)))
 }
 
 /// The body of `updateGrant`.
@@ -591,6 +590,54 @@ mod tests {
         .await;
         assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
         assert!(opened.body["access_token"].is_string());
+    }
+
+    /// Card SHAREADDR: the answers to a guest who shares, by ID or by address, do not say whether a
+    /// mail was queued; the answers to a member do.
+    #[tokio::test]
+    async fn a_guest_does_not_learn_whether_a_person_gets_mail() {
+        use crate::routes::auth::tests::{call, sign_in};
+        use axum::http::Method;
+        use ruum_core::identity::memory::MemoryOidcClient;
+        use std::sync::Arc;
+
+        let mut s = ruum_core::Services::in_memory();
+        let oidc = Arc::new(MemoryOidcClient::default());
+        s.oidc = oidc.clone();
+        let app = crate::router(AppState::new(s, crate::ApiConfig::default()));
+        let (sa, ca) = sign_in(&app, &oidc, "ann@example.test").await;
+        let ann = format!("ruum_session={sa}; ruum_csrf={ca}");
+        let me = call(&app, Method::GET, "/v1/me", &[("cookie", &ann)], None).await;
+        let ann_id = me.body["user"]["id"].clone();
+        let tenants = call(&app, Method::GET, "/v1/tenants", &[("cookie", &ann)], None).await;
+        let tenant = &tenants.body["items"][0]["tenant"];
+        let tid = tenant["id"].as_str().unwrap();
+        let uri = format!(
+            "/v1/nodes/{}/grants",
+            tenant["root_node_id"].as_str().unwrap()
+        );
+        let share = async |cookie: &str, csrf: &str, grantee: Value| {
+            let headers = [
+                ("cookie", cookie),
+                ("ruum-csrf", csrf),
+                ("ruum-tenant", tid),
+            ];
+            let body = json!({ "grantee": grantee, "role": "manage" });
+            let r = call(&app, Method::POST, &uri, &headers, Some(body)).await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+            r.body
+        };
+        let to_ben = json!({ "type": "email", "email": "ben@example.test" });
+        assert!(share(&ann, &ca, to_ben).await["notified"].is_boolean());
+        let (sb, cb) = sign_in(&app, &oidc, "ben@example.test").await;
+        let ben = format!("ruum_session={sb}; ruum_csrf={cb}");
+        let by_id = json!({ "type": "user", "id": ann_id });
+        let answer = share(&ben, &cb, by_id).await;
+        assert!(answer.get("notified").is_none(), "{answer}");
+        assert_eq!(answer["grant"]["grantee"]["id"], ann_id);
+        let typed = json!({ "type": "email", "email": "eve@example.test" });
+        let answer = share(&ben, &cb, typed).await;
+        assert!(answer.get("notified").is_none(), "{answer}");
     }
 
     /// Email grants that bind (decision 0003-2) over HTTP, on the in-memory services: a share

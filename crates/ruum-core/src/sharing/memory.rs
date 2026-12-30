@@ -110,6 +110,19 @@ impl MemorySharingStore {
         let _ = self.mail.set((mailer, public_url));
     }
 
+    /// The address in `name` when `user` holds it now.
+    async fn held_address(
+        &self,
+        user: UserId,
+        name: Option<&crate::tenants::PrincipalName>,
+    ) -> Result<Option<String>> {
+        let Some(email) = name.and_then(|n| n.email.clone()) else {
+            return Ok(None);
+        };
+        let held = self.tenants.holds_address(user, &email).await?;
+        Ok(held.then_some(email))
+    }
+
     /// Sends the share email of a new grant (see the Postgres store's `queue_share_mail` for
     /// the rules). Returns whether a mail was sent.
     async fn share_mail(
@@ -131,17 +144,20 @@ impl MemorySharingStore {
             .tenants
             .principal_names(ctx.tenant, &[sender.0, grantee_user(grantee)])
             .await?;
+        let me = names.get(&sender.0);
         let (to, email_grant) = match grantee {
             Grantee::Email { email } => (email.clone(), true),
-            Grantee::User { id } => match names.get(&id.0).and_then(|n| n.email.clone()) {
-                Some(to) if !to.is_empty() => (to, false),
-                _ => return Ok(false),
+            Grantee::User { id } => match self.held_address(*id, names.get(&id.0)).await? {
+                Some(to) => (to, false),
+                None => return Ok(false),
             },
             Grantee::TenantMembers => return Ok(false),
         };
-        let me = names.get(&sender.0);
-        let sender_email = me.and_then(|n| n.email.clone()).unwrap_or_default();
-        if to.eq_ignore_ascii_case(&sender_email) {
+        let reply_to = self.held_address(sender, me).await?;
+        if reply_to
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&to))
+        {
             return Ok(false);
         }
         let now = crate::now();
@@ -175,8 +191,7 @@ impl MemorySharingStore {
             role,
             message: message.map(str::to_string),
             email_grant,
-            // The in-memory names carry no verified flag; members' emails are verified there.
-            reply_to: (!sender_email.is_empty()).then_some(sender_email),
+            reply_to,
         };
         let mail = fields.render(&to, public_url, ctx.tenant.0, node.id.0);
         if let Err(e) = mailer.send(mail).await {

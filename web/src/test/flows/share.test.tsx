@@ -90,16 +90,21 @@ describe('share dialog', () => {
     ).toBeInTheDocument()
   })
 
-  it('shares with a person of the space by user ID, so it reaches their account at once', async () => {
+  it('shares with a person chosen from the space by user ID', async () => {
     const seen = recordRequests()
     const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
     const form = within(d).getByRole('form', { name: 'Add people' })
-    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'Grace@Example.com')
-    expect(within(form).queryByRole('checkbox', { name: /invitation/ })).not.toBeInTheDocument()
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace h')
+    const choices = await within(form).findByRole('group', { name: 'People in Analytical Engines:' })
+    await user.click(within(choices).getByRole('button', { name: 'Grace Hopper' }))
+    expect(within(form).queryByRole('textbox', { name: 'Email' })).not.toBeInTheDocument()
     // Grace is a member who can edit: a share can't give her less than that, and the form says so.
     expect(within(form).getByRole('note')).toHaveTextContent(
       'Grace Hopper already has "Can edit" everywhere in Analytical Engines from their role there. A share can\'t give them less. To let them see only some folders, make them a guest under Members.',
     )
+    // The way back to the email field.
+    await user.click(within(form).getByRole('button', { name: 'Share with someone else instead' }))
+    await user.click(within(form).getByRole('button', { name: 'Grace Hopper' }))
     await user.click(within(form).getByRole('button', { name: 'Share' }))
     expect(
       await within(d).findByText(
@@ -114,6 +119,71 @@ describe('share dialog', () => {
     const row = (await within(people).findByText('Grace Hopper')).closest('li')!
     expect(row).not.toHaveTextContent('Invited, not joined yet')
     expect(row).toHaveTextContent('Has "Can edit" everywhere in Analytical Engines from their role there; this share gives them nothing more.')
+    // The form is ready for the next person.
+    expect(within(form).getByRole('textbox', { name: 'Email' })).toHaveValue('')
+  })
+
+  it('sends a typed address of a member as an address, and names the person that the server answers', async () => {
+    const seen = recordRequests()
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'Grace@Example.com')
+    // The page does not say whose address it is.
+    expect(within(form).queryByRole('button', { name: /Grace Hopper/ })).not.toBeInTheDocument()
+    expect(within(form).queryByRole('note')).not.toBeInTheDocument()
+    expect(within(form).getByText('They sign in with this address to open it.')).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Share' }))
+    expect(
+      await within(d).findByText(
+        'Shared engine-specs.txt with Grace Hopper. They already have "Can edit" in Analytical Engines from their role there. Ruum emailed them.',
+      ),
+    ).toBeInTheDocument()
+    const post = seen.find((r) => r.method === 'POST' && r.path === `/v1/nodes/${ids.teamSpecs}/grants`)
+    expect(post?.body).toEqual({ grantee: { type: 'email', email: 'Grace@Example.com' }, role: 'view', notify: true })
+    // The browser remembers only addresses that wait.
+    expect(localStorage.getItem('ruum.grantEmails') ?? '').not.toContain('Grace@Example.com')
+  })
+
+  it('offers nobody for an address, also when it is the name of a person', async () => {
+    const inTeam = (id: string) => db.members.find((m) => m.user_id === id && m.tenant_id === ids.team)!
+    inTeam(ids.grace).display_name = 'grace@example.com'
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    const field = within(form).getByRole('textbox', { name: 'Email' })
+    await user.type(field, 'babb')
+    expect(await within(form).findByRole('button', { name: 'Charles Babbage' })).toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, 'grace')
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+    await user.type(field, '@example.com')
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+  })
+
+  it('does not offer two people with one name', async () => {
+    db.members.find((m) => m.user_id === ids.charles && m.tenant_id === ids.team)!.display_name = 'Grace Hopper'
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    await within(people).findByText('2 owners and admins of Analytical Engines')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'hopper')
+    expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+  })
+
+  it('shows a share to an address that a member holds no more as one that waits', async () => {
+    db.moved.add(ids.grace)
+    const seen = recordRequests()
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace@example.com')
+    expect(within(form).queryByRole('button', { name: /Grace Hopper/ })).not.toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Share' }))
+    expect(await within(d).findByText('Shared with grace@example.com. Ruum emailed them.')).toBeInTheDocument()
+    const post = seen.find((r) => r.method === 'POST' && r.path === `/v1/nodes/${ids.teamSpecs}/grants`)
+    expect(post?.body).toEqual({ grantee: { type: 'email', email: 'grace@example.com' }, role: 'view', notify: true })
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    const row = (await within(people).findByText('grace@example.com')).closest('li')!
+    expect(row).toHaveTextContent('Invited, not joined yet')
+    expect(row).not.toHaveTextContent('Grace Hopper')
   })
 
   it('shows the access that comes from the space, by content role, and the caller\'s own (0003-1)', async () => {

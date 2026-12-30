@@ -6228,7 +6228,7 @@ export interface components {
         GrantWrite: {
             grant: components["schemas"]["Grant"];
             change: components["schemas"]["Change"];
-            /** @description Only in the answer of `addGrant`: true when a share email was queued in the same transaction as the grant. It says nothing about delivery. False without `notify`, for a grant to `tenant_members`, over the mail limits, or when the same recipient got a mail for the node in the last 10 minutes. */
+            /** @description Only in the answer of `addGrant`: true when a share email was queued in the same transaction as the grant. It says nothing about delivery. False without `notify`, for a grant to `tenant_members`, over the mail limits, or when the same recipient got a mail for the node in the last 10 minutes. Left out for a caller who may not see the email of a `GranteeUser`. */
             notified?: boolean;
         };
         UpdateNodeSharingRequest: {

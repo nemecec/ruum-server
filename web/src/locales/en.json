@@ -1398,6 +1398,8 @@
     "share.access": "Access",
     "share.accessOf": "Access of {name}",
     "share.add": "Add people",
+    "share.add.choose": "People in {personal, select, yes {your personal space} other {{space}}}:",
+    "share.add.chooseOther": "Share with someone else instead",
     "share.add.emailHelp": "They sign in with this address to open it.",
     "share.add.guestsOff": "{personal, select, yes {{email} isn't in your personal space, and guests are turned off in its sharing rules. Change the rules, or use a link.} other {{email} isn't in {space}, and guests are turned off in the sharing rules of {space}. Ask an admin, or use a link.}}",
     "share.add.inSpace": "{name} is in {space}. They find {itemKind, select, file {{item}} folder {{item}} other {{item}}} under Shared with me; Ruum sends no email for this.",
