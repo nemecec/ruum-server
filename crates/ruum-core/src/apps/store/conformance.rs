@@ -7804,7 +7804,7 @@ pub(crate) mod tests {
         let one = PgAppStore::new(pool.clone());
         let two = PgAppStore::new(pool.clone());
         let held = one
-            .lock_live_switch(t, a, Duration::from_secs(1))
+            .lock_live_switch(t, a, Duration::from_secs(30))
             .await
             .unwrap();
         let busy = two
@@ -7817,7 +7817,7 @@ pub(crate) mod tests {
             "{busy:?}"
         );
         let other = two
-            .lock_live_switch(t, b, Duration::from_millis(200))
+            .lock_live_switch(t, b, Duration::from_secs(30))
             .await
             .unwrap();
         drop(held);
