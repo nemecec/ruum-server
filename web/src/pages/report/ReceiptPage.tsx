@@ -39,6 +39,8 @@ import {
   TopBar,
   type BadgeTone,
   type StepState,
+  revealHidden,
+  shownName,
 } from '../../ui'
 import {
   decideIssueReveal,
@@ -230,8 +232,8 @@ function ReceiptView({
       onUpdated(updated)
       setDecisionNotice(
         choice === 'allow'
-          ? t('receipt.requests.afterAllow', { field })
-          : t('receipt.requests.afterRefuse', { field }),
+          ? t('receipt.requests.afterAllow', { field: shownName(field) })
+          : t('receipt.requests.afterRefuse', { field: shownName(field) }),
       )
     } catch (err) {
       if (err instanceof RuumApiError && err.status === 404) {
@@ -252,7 +254,7 @@ function ReceiptView({
   return (
     <Stack gap={5}>
       <Stack gap={1}>
-        <h1>{t('receipt.title', { title: receipt.issue_title })}</h1>
+        <h1>{t('receipt.title', { title: revealHidden(receipt.issue_title) })}</h1>
         <Text tone="muted" size="sm">
           {t('receipt.subtitle')}
         </Text>
@@ -314,14 +316,14 @@ function ReceiptView({
                     {t('receipt.requests.reasonLabel')}
                   </Text>
                   <Note tone="info">
-                    <Text size="sm">{req.reason}</Text>
+                    <Text size="sm">{revealHidden(req.reason)}</Text>
                   </Note>
                 </Stack>
                 <List aria-label={t('receipt.requests.fieldsLabel')}>
                   {req.fields.map((f) => (
                     <ListRow key={f.field}>
                       <Row justify="between" gap={2}>
-                        <Code>{f.field}</Code>
+                        <Code>{shownName(f.field)}</Code>
                         {f.state === 'pending' ? (
                           <Actions>
                             <Button
@@ -383,7 +385,7 @@ function ReceiptView({
                 <ListRow key={c.field}>
                   <Row justify="between" gap={2}>
                     <Row gap={2}>
-                      <Code>{c.field}</Code>
+                      <Code>{shownName(c.field)}</Code>
                       <Badge tone={c.choice === 'include' ? 'primary' : 'neutral'}>
                         {t('receipt.choice.label', { choice: c.choice })}
                       </Badge>
@@ -396,7 +398,7 @@ function ReceiptView({
                         busy={busyField === `self:${c.field}`}
                         onClick={() => void decide(undefined, c.field, 'allow')}
                       >
-                        {t('receipt.shared.allowField', { field: c.field })}
+                        {t('receipt.shared.allowField', { field: shownName(c.field) })}
                       </Button>
                     )}
                   </Row>

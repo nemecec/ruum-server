@@ -52,6 +52,8 @@ import {
   TextInput,
   Toolbar,
   TopBar,
+  revealHidden,
+  shownName,
 } from '../../ui'
 import {
   buildExplicitChoices,
@@ -247,7 +249,7 @@ export function ReportPage() {
               <h1>{t('report.ended.title')}</h1>
               <Text tone="muted">
                 {state.appName
-                  ? t('report.ended.textApp', { app: state.appName })
+                  ? t('report.ended.textApp', { app: shownName(state.appName) })
                   : t('report.ended.text')}
               </Text>
               <Actions align="start">
@@ -471,10 +473,10 @@ function ReportForm({
   return (
     <Stack as="form" gap={5} noValidate onSubmit={(e) => void submit(e)}>
       <Stack gap={1}>
-        <h1>{t('report.title', { app: session.app_name })}</h1>
-        <Text tone="muted">{t('report.subtitle', { app: session.app_name })}</Text>
+        <h1>{t('report.title', { app: shownName(session.app_name) })}</h1>
+        <Text tone="muted">{t('report.subtitle', { app: shownName(session.app_name) })}</Text>
         {/* Anyone can call an app "Ruum" and link here, so the page says whose app it is (backlog T-243). */}
-        {session.app_host && <Text tone="muted">{t('report.host', { host: session.app_host })}</Text>}
+        {session.app_host && <Text tone="muted">{t('report.host', { host: shownName(session.app_host) })}</Text>}
       </Stack>
 
       <Card aria-labelledby="report-step-1">
@@ -625,7 +627,7 @@ function ReportForm({
                         <Stack gap={3}>
                           {!preview.raw_copy && (
                             <Text size="sm" tone="muted">
-                              {t('report.records.notKeptReason', { app: session.app_name })}
+                              {t('report.records.notKeptReason', { app: shownName(session.app_name) })}
                             </Text>
                           )}
 
@@ -656,10 +658,10 @@ function ReportForm({
                                 <ListRow key={f.field} block>
                                   <Stack gap={2}>
                                     <Row justify="between" gap={2}>
-                                      <Code>{f.field}</Code>
+                                      <Code>{shownName(f.field)}</Code>
                                       {f.values.length > 0 ? (
                                         <Text as="span" size="sm">
-                                          {f.values.join(', ')}
+                                          {f.values.map((v) => revealHidden(v)).join(', ')}
                                         </Text>
                                       ) : (
                                         <Text as="span" size="sm" tone="muted">
@@ -667,7 +669,7 @@ function ReportForm({
                                         </Text>
                                       )}
                                     </Row>
-                                    <Fieldset plain legend={t('report.field.legend', { field: f.field })}>
+                                    <Fieldset plain legend={t('report.field.legend', { field: shownName(f.field) })}>
                                       <Row gap={3}>
                                         <Radio
                                           name={`choice-${f.field}`}
@@ -719,22 +721,22 @@ function ReportForm({
                                     {formatShortDate(rec.at)}
                                   </Text>
                                   <Badge tone={rec.level === 'error' || rec.level === 'fatal' ? 'danger' : 'neutral'}>
-                                    {rec.level}
+                                    {shownName(rec.level)}
                                   </Badge>
                                 </Row>
-                                {rec.template && <Text size="sm">{rec.template}</Text>}
+                                {rec.template && <Text size="sm">{revealHidden(rec.template)}</Text>}
                                 <Row gap={2}>
                                   {rec.personal_fields
                                     .filter((pf) => pf.field !== WILDCARD_FIELD)
                                     .map((pf) => (
-                                      <Code key={pf.field}>{pf.field}</Code>
+                                      <Code key={pf.field}>{shownName(pf.field)}</Code>
                                     ))}
                                 </Row>
                                 {rec.personal_fields
                                   .filter((pf) => pf.field !== WILDCARD_FIELD && pf.stored)
                                   .map((pf) => (
                                     <Text key={pf.field} size="sm" tone="muted">
-                                      {t('report.records.storedText', { text: pf.stored ?? '' })}
+                                      {t('report.records.storedText', { text: revealHidden(pf.stored ?? '') })}
                                     </Text>
                                   ))}
                               </ListRow>
@@ -809,7 +811,7 @@ function ReportConfirmation({ appName, receipt }: { appName: string; receipt: Ap
 
         {issueId ? (
           <>
-            <Text>{t('report.done.member', { app: appName })}</Text>
+            <Text>{t('report.done.member', { app: shownName(appName) })}</Text>
             <Actions align="start">
               <ButtonLink variant="primary" to={`/issues/${encodeURIComponent(issueId)}`}>
                 {t('report.done.openIssue')}

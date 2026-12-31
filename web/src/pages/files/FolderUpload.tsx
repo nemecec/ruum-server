@@ -5,7 +5,7 @@
 
 import { useRef, useState, type ReactNode } from 'react'
 import { formatBytes } from '../../components/format'
-import { Actions, Button, Dialog, ErrorNote, Note, ProseList, Stack, Text } from '../../ui'
+import { Actions, Button, Dialog, ErrorNote, Note, ProseList, Stack, Text, shownName } from '../../ui'
 import { checkLimits, dirKey, entryCount, entryPath, FolderTooDeep, FolderTooLarge, MAX_DEPTH, MAX_ENTRIES, type FolderEntry, type LimitCheck } from '../../upload/folder'
 import { t } from '../../i18n'
 import type { Node } from './api'
@@ -201,7 +201,7 @@ function LimitDialog(props: { check: LimitCheck; onClose: () => void; onContinue
             <ProseList size="sm">
               {check.tooLarge.slice(0, 8).map((f) => (
                 <li key={entryPath(f)}>
-                  {entryPath(f)} ({formatBytes(f.file.size)})
+                  {shownName(entryPath(f))} ({formatBytes(f.file.size)})
                 </li>
               ))}
               {n > 8 && <li>{t('conflict.more', { n: n - 8 })}</li>}

@@ -32,6 +32,8 @@ import {
   Text,
   TextInput,
   useToast,
+  revealHidden,
+  shownName,
 } from '../../ui'
 import { t } from '../../i18n'
 import {
@@ -220,7 +222,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
         ) : canSwitch ? (
           <>
             <Text>{t('apps.settings.public.text')}</Text>
-            <Text>{wantedRole ? t('apps.settings.publicRole.role', { role: wantedRole }) : t('apps.settings.publicRole.none')}</Text>
+            <Text>{wantedRole ? t('apps.settings.publicRole.role', { role: shownName(wantedRole) }) : t('apps.settings.publicRole.none')}</Text>
             <PublicPrivacy app={app} log={log} />
           </>
         ) : null}
@@ -320,7 +322,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
               <option value="">{t('apps.settings.publicRole.noRole')}</option>
               {roleInactive && publicRole && (
                 <option value={publicRole} disabled>
-                  {t('apps.settings.publicRole.inactiveOption', { role: publicRole })}
+                  {t('apps.settings.publicRole.inactiveOption', { role: shownName(publicRole) })}
                 </option>
               )}
               {activeRoles.map((r) => (
@@ -333,9 +335,9 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
         )}
         <Text size="sm" tone={roleInactive ? 'warning' : 'muted'}>
           {roleInactive && publicRole
-            ? t('apps.settings.publicRole.inactive', { role: publicRole })
+            ? t('apps.settings.publicRole.inactive', { role: shownName(publicRole) })
             : effectivePublicRole
-              ? t('apps.settings.publicRole.role', { role: effectivePublicRole })
+              ? t('apps.settings.publicRole.role', { role: shownName(effectivePublicRole) })
               : t('apps.settings.publicRole.none')}
         </Text>
         {notApproved ? (
@@ -360,7 +362,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
             <Stack gap={3}>
               <Text>
                 {effectivePublicRole
-                  ? t('apps.settings.public.textWithRole', { role: effectivePublicRole })
+                  ? t('apps.settings.public.textWithRole', { role: shownName(effectivePublicRole) })
                   : t('apps.settings.public.textNoRole')}
               </Text>
               <PublicPrivacy app={app} log={log} />
@@ -379,16 +381,16 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
   )
 }
 
-/** The grantee of an app role in words. */
+/** The grantee of an app role in words, as shown (hidden characters are marked). */
 function granteeName(g: RoleGrant, space: string): string {
   switch (g.grantee.type) {
     case 'user':
-      return g.grantee.display_name || g.grantee.email || t('apps.roles.someone')
+      return shownName(g.grantee.display_name || g.grantee.email || t('apps.roles.someone'))
     case 'email':
       // The server leaves the address out for a caller who may not see it.
-      return g.grantee.email || t('apps.roles.someone')
+      return shownName(g.grantee.email || t('apps.roles.someone'))
     case 'tenant_members':
-      return t('apps.roles.everyone', { space })
+      return t('apps.roles.everyone', { space: shownName(space) })
   }
 }
 
@@ -403,7 +405,8 @@ function canManageRoles(app: App): boolean {
 
 /**
  * App roles (design 9.3): the roles of the live version, with their holders (every page of them).
- * Names and descriptions come from the app (untrusted text, shown as plain text); whether a role
+ * Names and descriptions come from the app (untrusted text, shown as plain text with hidden
+ * characters marked; the requests send the names as they are); whether a role
  * may give every app role is said by Ruum, not by the app's words, and a grant of that role asks
  * once more. People with `share`, and holders of that role, give and take them.
  */
@@ -426,7 +429,7 @@ function RolesCard({ app }: { app: App }) {
     setError(undefined)
     try {
       await addRoleGrant(app.node.id, r, grantee)
-      toast(t('apps.roles.given', { role: r, who: whoText }))
+      toast(t('apps.roles.given', { role: shownName(r), who: whoText }))
       setEmail('')
       roles.reload()
     } catch (err) {
@@ -440,7 +443,7 @@ function RolesCard({ app }: { app: App }) {
     e.preventDefault()
     const r = role || list[0].name
     const grantee: Schemas['Grantee'] = who === 'everyone' ? { type: 'tenant_members' } : { type: 'email', email: email.trim() }
-    const whoText = who === 'everyone' ? t('apps.roles.everyone', { space: tenant.name }) : email.trim()
+    const whoText = who === 'everyone' ? t('apps.roles.everyone', { space: shownName(tenant.name) }) : shownName(email.trim())
     // The power to give every app role comes from app.yaml: the person confirms it in Ruum's words.
     if (list.find((x) => x.name === r)?.grants_roles) setAsking({ role: r, grantee, whoText })
     else void give(r, grantee, whoText)
@@ -467,7 +470,7 @@ function RolesCard({ app }: { app: App }) {
                     return (
                       <ListRow key={r.name} block>
                         <Row gap={2}>
-                          <Code>{r.name}</Code>
+                          <Code>{shownName(r.name)}</Code>
                           {r.default && <Badge>{t('apps.roles.default')}</Badge>}
                           {r.active && app.settings.public_role === r.name && <Badge>{t('apps.roles.publicRole')}</Badge>}
                           {r.grants_roles && <Badge tone="warning">{t('apps.roles.grantsRoles')}</Badge>}
@@ -475,11 +478,11 @@ function RolesCard({ app }: { app: App }) {
                         </Row>
                         {/* The app's own text: plain text, marked as the app's. */}
                         <Text size="sm" title={t('apps.roles.fromApp')}>
-                          {r.description}
+                          {r.description && revealHidden(r.description)}
                         </Text>
                         {r.default && (
                           <Text size="sm" tone="muted">
-                            {t('apps.roles.defaultHelp', { app: app.node.name })}
+                            {t('apps.roles.defaultHelp', { app: shownName(app.node.name) })}
                           </Text>
                         )}
                         {r.grants_roles && (
@@ -488,14 +491,14 @@ function RolesCard({ app }: { app: App }) {
                           </Text>
                         )}
                         {holders.length > 0 && (
-                          <List aria-label={t('apps.roles.holders', { role: r.name })}>
+                          <List aria-label={t('apps.roles.holders', { role: shownName(r.name) })}>
                             {holders.map((g) => (
                               <ListRow key={g.id}>
                                 <Text as="span">{granteeName(g, tenant.name)}</Text>
                                 {canShare && (
                                   <Button
                                     size="sm"
-                                    aria-label={t('apps.roles.remove.named', { role: r.name, who: granteeName(g, tenant.name) })}
+                                    aria-label={t('apps.roles.remove.named', { role: shownName(r.name), who: granteeName(g, tenant.name) })}
                                     onClick={async () => {
                                       setError(undefined)
                                       try {
@@ -508,11 +511,12 @@ function RolesCard({ app }: { app: App }) {
                                           back.type === 'email' && !back.email
                                             ? undefined
                                             : async () => {
-                                                await addRoleGrant(app.node.id, r.name, back as Schemas['Grantee'])
+                                                // The space of the app: the person can be in another one by now.
+                                                await addRoleGrant(app.node.id, r.name, back as Schemas['Grantee'], app.node.tenant_id)
                                                 roles.reload()
-                                                return t('apps.roles.given', { role: r.name, who: whoText })
+                                                return t('apps.roles.given', { role: shownName(r.name), who: whoText })
                                               }
-                                        toast(t('apps.roles.removed', { role: r.name, who: whoText }), undo && { undo })
+                                        toast(t('apps.roles.removed', { role: shownName(r.name), who: whoText }), undo && { undo })
                                         roles.reload()
                                       } catch (err) {
                                         setError(err)
@@ -540,7 +544,7 @@ function RolesCard({ app }: { app: App }) {
                       <Select value={role || active[0].name} onChange={(e) => setRole(e.target.value)} width="auto">
                         {active.map((r) => (
                           <option key={r.name} value={r.name}>
-                            {r.grants_roles ? t('apps.roles.option.grantsRoles', { role: r.name }) : r.name}
+                            {r.grants_roles ? t('apps.roles.option.grantsRoles', { role: shownName(r.name) }) : shownName(r.name)}
                           </option>
                         ))}
                       </Select>
@@ -551,7 +555,7 @@ function RolesCard({ app }: { app: App }) {
                         name="who"
                         checked={who === 'everyone'}
                         onChange={() => setWho('everyone')}
-                        label={t('apps.roles.everyone', { space: tenant.name })}
+                        label={t('apps.roles.everyone', { space: shownName(tenant.name) })}
                       />
                     </Fieldset>
                     {who === 'email' && (
@@ -574,11 +578,11 @@ function RolesCard({ app }: { app: App }) {
       </Stack>
       {asking && (
         <ConfirmDialog
-          title={t('apps.roles.grantsRoles.title', { role: asking.role })}
+          title={t('apps.roles.grantsRoles.title', { role: shownName(asking.role) })}
           message={
             asking.grantee.type === 'tenant_members'
-              ? t('apps.roles.grantsRoles.everyone', { role: asking.role, space: tenant.name })
-              : t('apps.roles.grantsRoles.person', { role: asking.role, who: asking.whoText })
+              ? t('apps.roles.grantsRoles.everyone', { role: shownName(asking.role), space: shownName(tenant.name) })
+              : t('apps.roles.grantsRoles.person', { role: shownName(asking.role), who: asking.whoText })
           }
           confirmLabel={t('apps.roles.giveButton')}
           danger={asking.grantee.type === 'tenant_members'}

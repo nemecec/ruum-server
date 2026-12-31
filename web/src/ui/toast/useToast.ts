@@ -6,7 +6,11 @@ export type ToastKind = 'success' | 'info' | 'warning' | 'error'
 export type ToastOptions = {
   /** `success` when not given. A warning or an error stays until it is closed. */
   kind?: ToastKind
-  /** Undoes what the toast reports. The toast shows "Undo" and then what the undo did. */
+  /**
+   * Undoes what the toast reports. The toast shows "Undo" and then what the undo did, or that it
+   * could not. The toast outlives a change of space: the calls name the space of the action (the
+   * `Ruum-Tenant` header), never the space of the page.
+   */
   undo?: () => Promise<string | void>
   /** One more action, for example "Invite people". */
   action?: { label: string; run: () => void }

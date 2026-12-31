@@ -48,6 +48,7 @@ import {
   Tr,
   useToast,
   VisuallyHidden,
+  shownName,
 } from '../../ui'
 import { t } from '../../i18n'
 import { PlanDialog } from './PlanDialog'
@@ -101,7 +102,7 @@ function ownerLine(s: AdminTenant): string | null {
   if (!owners) return null
   const first = owners[0]
   if (!first) return t('platform.owners.none')
-  const owner = first.email ?? t('platform.owner.unverified', { name: first.display_name })
+  const owner = first.email ? shownName(first.email) : t('platform.owner.unverified', { name: shownName(first.display_name) })
   return t('platform.owners', { owner, more: Math.max(0, (s.owner_count ?? owners.length) - 1) })
 }
 
@@ -116,7 +117,7 @@ function CopyId({ space }: { space: AdminTenant }) {
     <IconButton
       icon="copy"
       size="sm"
-      label={t('platform.id.copy', { space: space.name })}
+      label={t('platform.id.copy', { space: shownName(space.name) })}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(space.id)
@@ -176,7 +177,7 @@ function Spaces() {
                   <Tr key={s.id}>
                     {/* The row header is named by the name and the kind line only, not by the phone's second line. */}
                     <Th scope="row" aria-labelledby={`space-${s.id} space-kind-${s.id}`}>
-                      <span id={`space-${s.id}`}>{s.name}</span>
+                      <span id={`space-${s.id}`}>{shownName(s.name)}</span>
                       {/* The kind apart from the name (a personal space has its owner's plain name, P-152), then the owner. */}
                       <Text as="span" block tone="muted" size="sm" id={`space-kind-${s.id}`}>
                         {[kindLabel(s), ownerLine(s)].filter(Boolean).join(' · ')}
@@ -198,7 +199,7 @@ function Spaces() {
                           <OnOff on={s.app_approval.custom_domains} />
                         </Row>
                         <CopyId space={s} />
-                        <Button size="sm" aria-label={t('platform.change.label', { space: s.name })} onClick={() => setEditing(s)}>
+                        <Button size="sm" aria-label={t('platform.change.label', { space: shownName(s.name) })} onClick={() => setEditing(s)}>
                           {t('platform.change')}
                         </Button>
                       </NarrowLine>
@@ -206,7 +207,7 @@ function Spaces() {
                         <Text as="span" size="sm">
                           {t('limits.plan.name', { plan: s.plan })}
                         </Text>
-                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: s.name })} onClick={() => setPlanOf(s)}>
+                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
                           {t('platform.plan.change')}
                         </Button>
                       </NarrowLine>
@@ -233,7 +234,7 @@ function Spaces() {
                     <Td hideNarrow>
                       <Row gap={1} nowrap>
                         <Text as="span">{t('limits.plan.name', { plan: s.plan })}</Text>
-                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: s.name })} onClick={() => setPlanOf(s)}>
+                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
                           {t('platform.plan.change')}
                         </Button>
                       </Row>
@@ -246,7 +247,7 @@ function Spaces() {
                       <OnOff on={s.app_approval.custom_domains} />
                     </Td>
                     <Td hideNarrow>
-                      <Button aria-label={t('platform.change.label', { space: s.name })} onClick={() => setEditing(s)}>
+                      <Button aria-label={t('platform.change.label', { space: shownName(s.name) })} onClick={() => setEditing(s)}>
                         {t('platform.change')}
                       </Button>
                     </Td>
@@ -307,7 +308,7 @@ function ApprovalDialog({ space, onClose, onSaved }: { space: AdminTenant; onClo
           },
         }),
       )
-      toast(t('platform.saved', { space: space.name }))
+      toast(t('platform.saved', { space: shownName(space.name) }))
       onSaved()
     } catch (err) {
       setError(err)
@@ -316,7 +317,7 @@ function ApprovalDialog({ space, onClose, onSaved }: { space: AdminTenant; onClo
   }
 
   return (
-    <Dialog title={t('platform.dialog.title', { space: space.name })} open onClose={() => !busy && onClose()}>
+    <Dialog title={t('platform.dialog.title', { space: shownName(space.name) })} open onClose={() => !busy && onClose()}>
       <Stack as="form" gap={4} onSubmit={save}>
         <Stack gap={1}>
           <Checkbox label={t('platform.publicApps')} checked={publicApps} onChange={(e) => setPublicApps(e.target.checked)} />

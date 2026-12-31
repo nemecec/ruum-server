@@ -681,7 +681,7 @@ export function PublishDialog(props: {
       back && live
         ? {
             undo: async () => {
-              await publish(app.node.id, live.id, false)
+              await publish(app.node.id, live.id, false, undefined, app.node.tenant_id)
               props.onDone(null)
               return t('apps.back.undone', { n: liveNumber ?? 1 })
             },

@@ -13,7 +13,7 @@ import { RuumApiError, unwrap } from '../../api/client'
 import { adminClient, type AdminSchemas, type AdminTenant } from '../../api/admin'
 import { loginUrl } from '../../app/auth'
 import { formatBytes, formatDay, formatNumber } from '../../components/format'
-import { Actions, Button, ButtonAnchor, Dialog, ErrorNote, Field, Note, ProseList, Select, Stack, Text, TextInput, useToast } from '../../ui'
+import { Actions, Button, ButtonAnchor, Dialog, ErrorNote, Field, Note, ProseList, Select, Stack, Text, TextInput, useToast, shownName } from '../../ui'
 import { t } from '../../i18n'
 
 type Plan = AdminTenant['plan']
@@ -91,7 +91,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
           body: { plan, reason: reason.trim(), ...(confirming ? { confirmation: lower.confirmation } : {}) },
         }),
       )
-      toast(t('platform.plan.saved', { space: space.name, plan: planName(plan) }))
+      toast(t('platform.plan.saved', { space: shownName(space.name), plan: planName(plan) }))
       onSaved()
     } catch (err) {
       const refused = lowerOf(err)
@@ -106,7 +106,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
   }
 
   return (
-    <Dialog title={t('platform.plan.title', { space: space.name })} open onClose={() => !busy && onClose()}>
+    <Dialog title={t('platform.plan.title', { space: shownName(space.name) })} open onClose={() => !busy && onClose()}>
       <Stack as="form" gap={4} onSubmit={save}>
         <Text tone="muted" size="sm">
           {t('platform.plan.intro', { plan: planName(space.plan) })}
@@ -154,7 +154,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
         {over ? (
           <Note role="alert" tone="danger">
             <Stack gap={2}>
-              <span>{t('platform.plan.over', { space: space.name, plan: planName(plan) })}</span>
+              <span>{t('platform.plan.over', { space: shownName(space.name), plan: planName(plan) })}</span>
               <ProseList size="sm">
                 {over.map((o) => (
                   <li key={o.limit}>

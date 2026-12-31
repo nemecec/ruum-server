@@ -4,7 +4,8 @@ import { client, onUnauthenticated, RuumApiError, unwrap, type Schemas } from '.
 import { useApi } from '../api/useApi'
 import { ErrorNote, Loading, Page } from '../ui'
 import { UploadsProvider } from '../pages/files/uploads'
-import { signInPath } from './auth'
+import { forgetInvitationToken, INVITATION_PATH, signInPath } from './auth'
+import { clearSession } from './clearSession'
 import { SessionContext } from './useSession'
 import { t, useLocale } from '../i18n'
 
@@ -23,14 +24,27 @@ export function RequireSession({ children }: { children: ReactNode }) {
   // A 401 on a later call (an expired session) also goes to sign-in, with the page to come back
   // to. The first load answers 401 for /v1/me and /v1/tenants at once: the second answer must not
   // send the browser on from /signin, which would drop `return_to`.
+  // Only a session that had loaded leaves something to clear: before that, an invitation token of
+  // the address may already wait for the sign-in.
+  const loaded = useRef(false)
+  useEffect(() => {
+    if (state.data) loaded.current = true
+  }, [state.data])
   useEffect(
     () =>
       onUnauthenticated(() => {
         if (window.location.pathname.startsWith('/signin')) return
+        if (loaded.current) clearSession()
         navigate(signInPath(window.location), { replace: true })
       }),
     [navigate],
   )
+
+  // An invitation token waits only for the sign-in that leads back to its page.
+  const elsewhere = Boolean(state.data) && location.pathname !== INVITATION_PATH
+  useEffect(() => {
+    if (elsewhere) forgetInvitationToken()
+  }, [elsewhere])
 
   // The language stored with the account wins over the one of this browser (design 12.4).
   // Only a new answer of getMe decides; a change on the Account page sets both.

@@ -1,8 +1,8 @@
 import { useSearchParams } from 'react-router'
-import { loginLanguage, loginUrl, safeReturnTo, type Idp } from '../app/auth'
+import { INVITATION_PATH, keptInvitationToken, loginLanguage, loginUrl, safeReturnTo, type Idp } from '../app/auth'
 import { ButtonAnchor, Note, Page, Stack, Text } from '../ui'
 import { t, useLocale, type MessageKey } from '../i18n'
-import { invitationToken, useInvitationPreview, type PreviewState } from './invitationPreview'
+import { addressToken, useInvitationPreview, type PreviewState } from './invitationPreview'
 
 const providers: { idp: Idp; label: MessageKey }[] = [
   { idp: 'passkey', label: 'signIn.email' },
@@ -30,10 +30,12 @@ export function SignInPage() {
   const returnTo = safeReturnTo(params.get('return_to'))
   const error = params.get('error')
   const signedOut = params.has('signed_out')
-  const invited = returnTo.startsWith('/invitations/accept')
-  // The space of the invitation, before sign-in (`previewInvitation`, C-9): the token waits in
-  // session storage (the link's fragment), or is in `return_to` (`?token=` of old mails).
-  const preview = useInvitationPreview(invited ? invitationToken(new URLSearchParams(returnTo.split('?')[1] ?? ''), '') : '')
+  const invited = returnTo.startsWith(INVITATION_PATH)
+  // The space of the invitation, before sign-in (`previewInvitation`, C-9): the token is in
+  // `return_to` (`?token=` of old mails), or waits in session storage (the link's fragment).
+  const preview = useInvitationPreview(
+    invited ? addressToken({ search: returnTo.split('?')[1] ?? '', hash: '' }) || keptInvitationToken() : '',
+  )
 
   return (
     <Page narrow id="main">

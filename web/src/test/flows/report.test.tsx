@@ -253,6 +253,38 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(mockReportState().filed[0].records).toEqual(['rec-text'])
   })
 
+  it('shows hidden characters of the app\'s name and log records as marks, and sends the fields as they are', async () => {
+    db.signedIn = false
+    const st = mockReportState()
+    for (const c of st.codes.values()) c.appName = 'Gar\u202Eden'
+    st.appName = 'Gar\u202Eden'
+    st.preview = {
+      raw_copy: true,
+      records_without_personal_fields: 0,
+      records: [
+        {
+          id: 'rec-1',
+          at: '2026-12-12T10:15:00Z',
+          level: 'error',
+          template: 'Lost \u2067{email}',
+          personal_fields: [{ field: 'e\u200Bmail', value: 'helena\u202E@example.com' }],
+        },
+      ],
+    }
+    setStateCookie()
+    const { user } = renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    await user.click(await screen.findByText('Show 1 record that may hold personal details'))
+    expect(document.body.textContent).toContain('Gar⟨U+202E⟩den')
+    expect(screen.getByText('Lost ⟨U+2067⟩{email}')).toBeInTheDocument()
+    expect(screen.getAllByText('e⟨U+200B⟩mail').length).toBeGreaterThan(0)
+    expect(document.body.textContent).toContain('helena⟨U+202E⟩@example.com')
+    expect(document.body.textContent).not.toMatch(/[\u200B\u202E\u2067]/)
+    await user.type(screen.getByLabelText('What were you doing, and what went wrong?'), 'Lost.')
+    await user.click(screen.getByRole('button', { name: 'Send report' }))
+    expect(await screen.findByRole('heading', { name: 'Thanks, your report is in', level: 1 })).toBeInTheDocument()
+    expect(Object.keys(mockReportState().filed[0].choices)).toEqual(['e\u200Bmail'])
+  })
+
   it('never shows a preview field named "*" (the wildcard of the choices)', async () => {
     db.signedIn = false
     const st = mockReportState()
@@ -405,6 +437,26 @@ describe('receipt page (/r#token) and reveal requests (X-2, card U-4b)', () => {
       token: demoReceiptToken,
       fields: [{ field: 'email', choice: 'allow' }],
     })
+  })
+
+  it('shows hidden characters of the title, the reason and the fields as marks', async () => {
+    db.signedIn = false
+    server.use(
+      http.post('*/v1/issue-receipts/resolve', () =>
+        HttpResponse.json({
+          issue_title: 'Plant\u202E notes',
+          status: 'open',
+          choices: [{ field: 'na\u200Bme', choice: 'remove' }],
+          reveal_requests: [{ id: issueIds.revealReq, reason: 'We \u2066ask', fields: [{ field: 'e\u200Bmail', state: 'pending' }], requested_at: '2026-12-12T10:15:00Z' }],
+          raw_copy_until: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      ),
+    )
+    renderApp(`/r#${demoReceiptToken}`)
+    expect(await screen.findByRole('heading', { name: 'Your report: Plant⟨U+202E⟩ notes', level: 1 })).toBeInTheDocument()
+    expect(screen.getByText('We ⟨U+2066⟩ask')).toBeInTheDocument()
+    expect(screen.getAllByText('e⟨U+200B⟩mail').length).toBeGreaterThan(0)
+    expect(document.body.textContent).not.toMatch(/[\u200B\u202E\u2066]/)
   })
 
   it('drops a late answer for the previous token when another receipt link opens in the same tab', async () => {

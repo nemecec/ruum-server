@@ -27,18 +27,19 @@ let access: Promise<AdminAccess> | null = null
 
 export function platformAccess(): Promise<AdminAccess> {
   if (!access) {
-    access = adminClient.GET('/v1/platform/access').then(({ data, response }) => {
+    const asked = adminClient.GET('/v1/platform/access').then(({ data, response }) => {
       if (!response.ok || !data) throw new Error(`HTTP ${response.status}`)
       return data
     })
-    access.catch(() => {
-      access = null
+    access = asked
+    asked.catch(() => {
+      if (access === asked) access = null
     })
   }
   return access
 }
 
-/** Forgets the cached answer (tests, sign-out). */
+/** Forgets the cached answer (`clearSession`, tests). */
 export function resetPlatformAccess(): void {
   access = null
 }

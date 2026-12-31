@@ -20,6 +20,7 @@ import {
   Tag,
   TagList,
   Toolbar,
+  shownName,
   useToast,
   type MenuItem,
 } from '../../ui'
@@ -89,7 +90,7 @@ export function NodeDetails(props: {
     <Stack as="section" gap={4} aria-labelledby="details-title">
       <Toolbar>
         <h2 id="details-title" ref={heading} tabIndex={-1}>
-          {node.name}
+          {shownName(node.name)}
         </h2>
         {props.onClose && <IconButton icon="close" label={t('details.close')} onClick={props.onClose} />}
       </Toolbar>
@@ -120,12 +121,12 @@ export function NodeDetails(props: {
         )}
         {node.kind === 'file' && <Button onClick={() => previewNode(node).catch(setError)}>{t('details.preview')}</Button>}
         <Button onClick={() => setDialog('share')}>{t('details.share')}</Button>
-        {more.length > 0 && <Menu label={t('details.more')} context={t('details.more.of', { name: node.name })} items={more} align="end" />}
+        {more.length > 0 && <Menu label={t('details.more')} context={t('details.more.of', { name: shownName(node.name) })} items={more} align="end" />}
       </Actions>
       {node.kind === 'file' && canEdit && (
         <FileInput
           ref={versionInput}
-          label={t('details.uploadVersion.label', { name: node.name })}
+          label={t('details.uploadVersion.label', { name: shownName(node.name) })}
           onChange={(e) => {
             const file = e.target.files?.[0]
             e.target.value = ''
@@ -138,7 +139,7 @@ export function NodeDetails(props: {
       {dialog === 'rename' && (
         <NameDialog
           open
-          title={t('details.rename.title', { name: node.name })}
+          title={t('details.rename.title', { name: shownName(node.name) })}
           label={t('common.name')}
           initial={node.name}
           selectBase={node.kind === 'file'}
@@ -146,7 +147,7 @@ export function NodeDetails(props: {
           onClose={() => setDialog(null)}
           onSubmit={async (name) => {
             await unwrap(client.POST('/v1/nodes/{node_id}/rename', { params: { path: { node_id: node.id } }, body: { name } }))
-            toast(t('details.renamed', { name }))
+            toast(t('details.renamed', { name: shownName(name) }))
             props.onChanged()
           }}
         />
@@ -174,7 +175,7 @@ function NodeTags({ node, canEdit }: { node: Node; canEdit: boolean }) {
       }
       await unwrap(client.PUT('/v1/nodes/{node_id}/tags/{tag_id}', { params: { path: { node_id: node.id, tag_id: tagId } } }))
       const name = tagName ?? allTags.data?.items.find((tag) => tag.id === tagId)?.name
-      if (name) toast(t('tags.added', { name }))
+      if (name) toast(t('tags.added', { name: shownName(name) }))
       nodeTags.reload()
     } catch (e) {
       setError(e)
@@ -202,7 +203,7 @@ function NodeTags({ node, canEdit }: { node: Node; canEdit: boolean }) {
           <TagList>
             {items.length === 0 && <ListEmpty>{t('tags.none')}</ListEmpty>}
             {items.map((tag) => (
-              <Tag key={tag.id} name={tag.name} color={tag.color} onRemove={canEdit ? () => detach(tag.id) : undefined} />
+              <Tag key={tag.id} name={shownName(tag.name)} color={tag.color} onRemove={canEdit ? () => detach(tag.id) : undefined} />
             ))}
           </TagList>
         )}
@@ -215,7 +216,7 @@ function NodeTags({ node, canEdit }: { node: Node; canEdit: boolean }) {
               .filter((tag) => !nodeTags.data?.items.some((x) => x.id === tag.id))
               .map((tag) => (
                 <option key={tag.id} value={tag.id}>
-                  {tag.name}
+                  {shownName(tag.name)}
                 </option>
               ))}
             <option value="__new">{t('tags.newOption')}</option>

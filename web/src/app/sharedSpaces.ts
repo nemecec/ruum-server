@@ -6,6 +6,8 @@ import { client, unwrap, type Schemas } from '../api/client'
  * person's list of spaces. Kept for the session, so the shell can name such a space.
  */
 const names = new Map<string, string>()
+/** Counts the sessions of this page load: an answer to a call of an earlier one is dropped. */
+let session = 0
 
 /** Keeps the space names of shared items. */
 export function rememberSpaceNames(items: readonly Schemas['SharedItem'][]): void {
@@ -21,12 +23,15 @@ export function knownSpaceName(tenantId: string): string | undefined {
 export async function findSpaceName(tenantId: string): Promise<string | undefined> {
   const known = knownSpaceName(tenantId)
   if (known) return known
+  const asked = session
   const page = await unwrap(client.GET('/v1/shared-with-me', { params: { query: { limit: 100 } } }))
+  if (asked !== session) return undefined
   rememberSpaceNames(page.items)
   return knownSpaceName(tenantId)
 }
 
-/** For tests: forgets the names. */
+/** Forgets the names (`clearSession`, tests). */
 export function forgetSpaceNames(): void {
   names.clear()
+  session++
 }

@@ -238,16 +238,22 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
 /** The class a person chose for one column that a publish makes or changes. */
 export type PublishClass = NonNullable<Schemas['PublishAppDeploymentRequest']['classes']>[number]
 
+/** The header of a call in one space, or nothing: then the client takes the space of the page. */
+function inSpace(tenantId?: string): { header?: { 'Ruum-Tenant': string } } {
+  return tenantId ? { header: { 'Ruum-Tenant': tenantId } } : {}
+}
+
 /**
  * Makes a deployment live: Publish for a ready preview, Go back for an older version. `force` goes
  * back across a table change (the tables stay as they are). `classes`: who may see the columns that
  * the version makes or changes; when one is missing, the server answers `409` with the hint
- * `classes_needed` and the columns, and nothing changes.
+ * `classes_needed` and the columns, and nothing changes. `tenantId`: the space of the app, when the
+ * page can be in another one by now (an Undo).
  */
-export async function publish(appId: string, deploymentId: string, force = false, classes?: PublishClass[]) {
+export async function publish(appId: string, deploymentId: string, force = false, classes?: PublishClass[], tenantId?: string) {
   const res = await unwrap(
     client.POST('/v1/apps/{node_id}/deployments/{deployment_id}/publish', {
-      params: { path: { node_id: appId, deployment_id: deploymentId } },
+      params: { path: { node_id: appId, deployment_id: deploymentId }, ...inSpace(tenantId) },
       body: classes ? { force, classes } : { force },
     }),
   )
@@ -308,9 +314,10 @@ export function databaseOfBranch(tenantId: string, branchId: string): Promise<st
  * Gives an app role. A person gets a mail, as in the share dialog (notify on); a grant to everyone
  * in the space sends none.
  */
-export function addRoleGrant(appId: string, role: string, grantee: Schemas['Grantee']) {
+/** `tenantId`: the space of the app, when the page can be in another one by now (an Undo). */
+export function addRoleGrant(appId: string, role: string, grantee: Schemas['Grantee'], tenantId?: string) {
   const notify = grantee.type !== 'tenant_members'
-  return unwrap(client.POST('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId } }, body: { role, grantee, notify } }))
+  return unwrap(client.POST('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId }, ...inSpace(tenantId) }, body: { role, grantee, notify } }))
 }
 
 export function removeRoleGrant(appId: string, grantId: string) {

@@ -8,6 +8,7 @@ import { useSession } from '../../app/useSession'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { formatDay, memberRoleInline, roleInline, roleLabels, roleMeanings } from '../../components/format'
 import type { Node } from './api'
+import { grantEmails, rememberGrantEmail } from './grantEmails'
 import {
   Button,
   Checkbox,
@@ -44,37 +45,16 @@ function grantableRoles(mine: Schemas['Role'] | null | undefined): Schemas['Role
   return roles.filter((_, i) => i <= top)
 }
 
-// The emails of email grants that this browser added. After the person signs in, the grant
-// becomes a grant to their user, and `listGrants` gives no name or email for it (contract need
-// C-7); the email the owner typed is then the best name the UI has. A per-viewer convenience.
-const GRANT_EMAILS = 'ruum.grantEmails'
-
-function grantEmails(): Record<string, string> {
-  try {
-    return JSON.parse(localStorage.getItem(GRANT_EMAILS) ?? '{}') as Record<string, string>
-  } catch {
-    return {}
-  }
-}
-
-function rememberGrantEmail(grantId: string, email: string) {
-  try {
-    localStorage.setItem(GRANT_EMAILS, JSON.stringify({ ...grantEmails(), [grantId]: email }))
-  } catch {
-    // Storage can be off; the row then says "A person outside this space".
-  }
-}
-
-/** The name of a grantee, never an ID. Hidden characters in a person's name show as markers. */
+/** The name of a grantee, never an ID, as it is shown: hidden characters are marked. `spaceName` is marked already. */
 function granteeName(g: Schemas['ShownGrantee'], names: Names, spaceName: string, grantId?: string): string {
   switch (g.type) {
     case 'user': {
       const name = g.display_name ?? names.person(g.id)?.name
-      return (name && shownName(name)) || g.email || (grantId && grantEmails()[grantId]) || t('share.outsider')
+      return shownName(name || g.email || (grantId && grantEmails()[grantId]) || t('share.outsider'))
     }
     case 'email':
       // The server leaves the address out for a caller who may not see it.
-      return g.email ?? (grantId ? grantEmails()[grantId] : undefined) ?? t('share.outsider')
+      return shownName(g.email ?? (grantId ? grantEmails()[grantId] : undefined) ?? t('share.outsider'))
     case 'tenant_members':
       return t('share.everyone', { space: spaceName })
   }
@@ -86,7 +66,7 @@ function granteeDetail(g: Schemas['ShownGrantee'], names: Names, grantId: string
   if (g.type === 'user') {
     const email = g.email ?? names.person(g.id)?.email ?? grantEmails()[grantId]
     const name = g.display_name ?? names.person(g.id)?.name
-    return name && email ? email : null
+    return name && email ? shownName(email) : null
   }
   return null
 }
@@ -189,6 +169,9 @@ function teamRows(people: Schemas['Member'][]): TeamRow[] {
 export function ShareDialog(props: { node: Node; open: boolean; onClose: () => void; onChanged: () => void }) {
   const { node } = props
   const { tenant, role: myTenantRole, isAdmin } = useTenant()
+  // Names as they are shown. The requests send IDs, never these.
+  const spaceName = shownName(tenant.name)
+  const itemName = shownName(node.name)
   const { me } = useSession()
   const names = useNames()
   const actorText = useActorText()
@@ -235,7 +218,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
     for (const id of fromIds) {
       try {
         const n = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: id } } }))
-        out[id] = n.parent_id ? n.name : t('shell.nav.files')
+        out[id] = n.parent_id ? shownName(n.name) : t('shell.nav.files')
       } catch {
         // A folder the person cannot see: the row says "from a folder above".
       }
@@ -271,7 +254,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   // Share links never give manage, and never more than the caller has.
   const linkGrantable = linkRoles.filter((r) => grantable.includes(r))
   const owner = names.person(node.owner_id)
-  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, tenant.name, g.id)
+  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, g.id)
 
   async function run(action: () => Promise<unknown>, done: string, reload: () => void): Promise<boolean> {
     setError(undefined)
@@ -287,18 +270,18 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   }
 
   return (
-    <Dialog title={t('share.title', { name: node.name })} open={props.open} onClose={props.onClose} size="md">
+    <Dialog title={t('share.title', { name: itemName })} open={props.open} onClose={props.onClose} size="md">
       <Stack>
         <ErrorNote error={error} context={{ share: true, space: tenant.name }} />
         <Notice text={notice} />
         {canShare ? (
           <AddPersonForm
             roles={grantable}
-            spaceName={tenant.name}
+            spaceName={spaceName}
             personal={tenant.kind === 'personal'}
             team={team}
             membersCanShare={policy.members_can_share}
-            itemName={node.name}
+            itemName={itemName}
             itemKind={itemKindOf([node])}
             match={match}
             people={people.data?.complete ? [...people.data.byId.values()] : []}
@@ -344,13 +327,13 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
               const member = target.kind === 'person' ? target.member : got.type === 'user' ? people.data?.byId.get(got.id) : undefined
               const name = (got.type === 'user' && got.display_name) || member?.display_name
               const address = target.kind === 'email' ? target.email : (member?.email ?? '')
-              const who = target.kind === 'everyone' ? t('share.everyone', { space: tenant.name }) : name ? shownName(name) : address
+              const who = target.kind === 'everyone' ? t('share.everyone', { space: spaceName }) : shownName(name || address)
               if (got.type === 'user') names.learn(got.id, { name: name || address, email: target.kind === 'email' ? target.email : member?.email })
               const access = member && team ? teamAccess(member) : null
               const base =
                 access && covers(access, role)
-                  ? t('share.done.role', { name: node.name, who, role: roleLabels[access], space: tenant.name })
-                  : t('share.done', { name: node.name, who })
+                  ? t('share.done.role', { name: itemName, who, role: roleLabels[access], space: spaceName })
+                  : t('share.done', { name: itemName, who })
               const mail = !notify || target.kind === 'everyone' || res.notified === undefined ? '' : res.notified ? t('share.done.mailed') : t('share.done.notMailed')
               setNotice(mail ? `${base} ${mail}` : base)
               return true
@@ -370,7 +353,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                     {owner?.name ? shownName(owner.name) : t('share.theOwner')}
                     {owner?.email && (
                       <Text as="span" tone="muted" size="sm" block>
-                        {owner.email}
+                        {shownName(owner.email)}
                       </Text>
                     )}
                   </Grow>
@@ -383,14 +366,14 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                     <ListRow key={r.access}>
                       <Grow>
                         {all.length === 1
-                          ? t('share.roleRow', { space: tenant.name })
-                          : t('share.roleRow.access', { space: tenant.name, admins: r.admins, members: r.members, both: r.admins && r.members ? 'yes' : 'no' })}
+                          ? t('share.roleRow', { space: spaceName })
+                          : t('share.roleRow.access', { space: spaceName, admins: r.admins, members: r.members, both: r.admins && r.members ? 'yes' : 'no' })}
                         {all.length === 1 && (
                           <Text as="span" tone="muted" size="sm" block>
                             {t('share.roleRow.detail', {
                               hasCount: rows ? 'yes' : 'no',
                               n: rows?.[0] ? rows[0].admins + rows[0].members : 0,
-                              space: tenant.name,
+                              space: spaceName,
                               share: policy.members_can_share ? 'yes' : 'no',
                             })}
                           </Text>
@@ -406,7 +389,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                     <Grow>
                       {t('share.yourAccess')}
                       <Text as="span" tone="muted" size="sm" block>
-                        {t('share.yourAccess.detail', { space: tenant.name, role: memberRoleInline[myTenantRole] })}
+                        {t('share.yourAccess.detail', { space: spaceName, role: memberRoleInline[myTenantRole] })}
                       </Text>
                     </Grow>
                     <Text as="span" tone="muted">
@@ -447,7 +430,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                         )}
                         {roleWins && (
                           <Text as="span" size="sm" block>
-                            {t('share.roleWins.access', { role: roleLabels[memberAccess!], space: tenant.name })}
+                            {t('share.roleWins.access', { role: roleLabels[memberAccess!], space: spaceName })}
                           </Text>
                         )}
                         {notInSpace && (
@@ -605,7 +588,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
               {tr('share.rule.help', {
                 role: roleLabels.edit,
                 team: team ? 'yes' : 'no',
-                space: tenant.name,
+                space: spaceName,
                 b: (chunks) => <strong>{chunks}</strong>,
               })}
             </Text>
@@ -705,7 +688,7 @@ function AddPersonForm(props: {
       : []
   // Two names can still look alike (letters of another script), so a guest is marked as one: the
   // role comes from the space, not from the person.
-  const choiceName = (m: Schemas['Member']) => (m.role === 'guest' ? t('share.add.guest', { name: m.display_name }) : m.display_name)
+  const choiceName = (m: Schemas['Member']) => (m.role === 'guest' ? t('share.add.guest', { name: shownName(m.display_name) }) : shownName(m.display_name))
   const access = props.team && person ? teamAccess(person) : null
   const roleWins = access !== null && covers(access, role)
 
@@ -803,7 +786,7 @@ function AddPersonForm(props: {
         (roleWins ? (
           <Note tone="warning" role="note">
             {tr('share.add.roleWins.access', {
-              name: person.display_name,
+              name: shownName(person.display_name),
               access: roleLabels[access!],
               space: spaceName,
               admin: props.isAdmin ? 'yes' : 'no',
@@ -812,7 +795,7 @@ function AddPersonForm(props: {
           </Note>
         ) : (
           <Text tone="muted" size="sm">
-            {t('share.add.inSpace', { name: person.display_name, space: spaceName, item: props.itemName, itemKind: props.itemKind })}
+            {t('share.add.inSpace', { name: shownName(person.display_name), space: spaceName, item: props.itemName, itemKind: props.itemKind })}
           </Text>
         ))}
       {emailGrant && (
@@ -824,7 +807,7 @@ function AddPersonForm(props: {
         (props.allowGuests ? (
           <Text tone="muted" size="sm">
             {t('share.add.outside', {
-              email: email.trim(),
+              email: shownName(email.trim()),
               item: props.itemName,
               itemKind: props.itemKind,
               space: spaceName,
@@ -833,7 +816,7 @@ function AddPersonForm(props: {
           </Text>
         ) : (
           <Note tone="warning" role="note">
-            {t('share.add.guestsOff', { email: email.trim(), space: spaceName, personal: props.personal ? 'yes' : 'no' })}
+            {t('share.add.guestsOff', { email: shownName(email.trim()), space: spaceName, personal: props.personal ? 'yes' : 'no' })}
           </Note>
         ))}
       {!everyone && (

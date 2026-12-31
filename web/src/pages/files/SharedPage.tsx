@@ -22,6 +22,7 @@ import {
   THead,
   Tr,
   VisuallyHidden,
+  shownName,
 } from '../../ui'
 import { downloadNode, listSharedWithMe, sharedItemPath } from './api'
 import { t } from '../../i18n'
@@ -61,7 +62,7 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
   const [error, setError] = useState<unknown>()
   // Every item names its space (C-10, decision 0003-6), also a space the person is only a guest of.
   const spaceName = (item: Schemas['SharedItem']) =>
-    item.tenant_name || (tenants.find((m) => m.tenant.id === item.node.tenant_id)?.tenant.name ?? t('shell.sharedSpace'))
+    shownName(item.tenant_name || (tenants.find((m) => m.tenant.id === item.node.tenant_id)?.tenant.name ?? t('shell.sharedSpace')))
   return (
     <>
       <ErrorNote error={error} />
@@ -106,7 +107,7 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
                     }
                   >
                     <Link to={node.kind === 'typed' && node.type === 'database' ? `/t/${node.tenant_id}/databases/${node.id}` : sharedItemPath(node)}>
-                      {node.name}
+                      {shownName(node.name)}
                     </Link>
                   </NameCell>
                 </Th>
@@ -120,7 +121,7 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
                   {node.kind === 'file' && (
                     <Button
                       size="sm"
-                      aria-label={t('common.download.named', { name: node.name })}
+                      aria-label={t('common.download.named', { name: shownName(node.name) })}
                       onClick={() => {
                         setError(undefined)
                         downloadNode(node).catch(setError)
