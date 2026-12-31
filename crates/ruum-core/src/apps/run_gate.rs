@@ -109,6 +109,13 @@ impl RunGate {
     }
 }
 
+/// Whether the trash and the state of an app let it run, whatever the usage caps say: for the stores,
+/// which do not know the caps ([`super::limits::AlwaysOnPlaces`]). A cap stops the whole space, so it
+/// gives the place of an app to no other one.
+pub(crate) fn may_run(standing: &AppStanding) -> bool {
+    verdict(standing, || false).is_ok()
+}
+
 fn verdict(standing: &AppStanding, capped: impl FnOnce() -> bool) -> Verdict {
     if standing.trashed {
         return Err(Refusal::Trashed);

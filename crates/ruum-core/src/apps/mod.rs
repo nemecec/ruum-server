@@ -738,6 +738,8 @@ pub struct AppService {
     jobs_enabled: std::sync::atomic::AtomicBool,
     /// The server takes manifests with `topics` (card EVT-A); no server sets it yet.
     events_enabled: std::sync::atomic::AtomicBool,
+    /// A keeper runs in this server, so it takes manifests with `resources.min_instances: 1` (card LR-5b).
+    always_on: std::sync::atomic::AtomicBool,
     /// The DNS resolver used by the custom-domain verifier (card W-5).
     domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
@@ -874,6 +876,7 @@ impl AppService {
             delete_legacy_static,
             jobs_enabled: std::sync::atomic::AtomicBool::new(false),
             events_enabled: std::sync::atomic::AtomicBool::new(false),
+            always_on: std::sync::atomic::AtomicBool::new(false),
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
             )),
@@ -994,6 +997,21 @@ impl AppService {
     /// an older one publishes topics that no person saw (`deployments::fail_closed`).
     pub fn set_events_enabled(&self, enabled: bool) {
         self.events_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this server keeps always-on apps running (card LR-5b).
+    pub fn always_on_enabled(&self) -> bool {
+        self.always_on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes manifests that ask to be always on, and turns their limit and their kept place on in the
+    /// store ([`store::AppStore::set_always_on`]). Only for a server that runs a [`keeper::Keeper`].
+    pub fn set_always_on(self: &Arc<Self>, enabled: bool) {
+        self.deps
+            .store
+            .set_always_on(enabled.then(|| self.always_on_plans()));
+        self.always_on
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1991,13 +2009,14 @@ impl AppService {
         let typed = d.typed.get(ctx.tenant, node.id).await?;
         let edit = node.my_role.is_some_and(|r| r >= Role::Edit);
         let live = match row.as_ref().and_then(|r| r.live_deployment_id) {
-            Some(live) => d
-                .store
-                .get_deployment(ctx.tenant, node.id, live)
-                .await?
-                .map(|r| deployment_view(&r, &urls, edit)),
+            Some(live) => d.store.get_deployment(ctx.tenant, node.id, live).await?,
             None => None,
         };
+        let always_on = live
+            .as_ref()
+            .filter(|l| keeper::asks_always_on(l.manifest.as_ref()))
+            .map(|l| l.id);
+        let live = live.map(|r| deployment_view(&r, &urls, edit));
         let previews = if edit && row.is_some() {
             // The newest 100 ready previews: other states and expired ones are filtered in the
             // query, so they never push a ready preview out of the page (card SEC-2).
@@ -2020,7 +2039,18 @@ impl AppService {
         } else {
             Vec::new()
         };
-        let status = app_status(&node, row.as_ref(), typed.as_ref(), live.is_some());
+        let mut status = app_status(&node, row.as_ref(), typed.as_ref(), live.is_some());
+        if let Some(deployment) = always_on.filter(|_| status.state == ProviderState::Ready) {
+            let standing = d
+                .store
+                .always_on_standing(ctx.tenant, node.id, deployment, d.config.limits.sandboxes)
+                .await?;
+            if let Some((state, reason, message)) = always_on_status(standing) {
+                status.state = state;
+                status.reason = Some(reason.into());
+                status.message = Some(message.into());
+            }
+        }
         let my_permissions = match node.my_role {
             Some(r) => {
                 let can_share = node.my_can_share.unwrap_or(false);
@@ -2172,6 +2202,61 @@ fn app_status(
     }
 }
 
+/// Why the live version of an always-on app does not run now (card LR-5b): the state, the reason and
+/// the text of its status. `None`: it runs. It never names another app, because the reader may not see
+/// that one. The waits that only one server process knows (a start that failed, an instance that stays
+/// unhealthy) read as "starts soon".
+fn always_on_status(
+    standing: Option<limits::AlwaysOnStanding>,
+) -> Option<(ProviderState, &'static str, &'static str)> {
+    use ProviderState::{Degraded, Ready};
+    const WAITING: &str = "always_on_waiting";
+    let Some(s) = standing else {
+        return Some((
+            Ready,
+            WAITING,
+            "This server keeps no app always on now. The app sleeps when nobody uses it.",
+        ));
+    };
+    if !s.allowed {
+        return Some((
+            Ready,
+            WAITING,
+            "The plan of this space has no always-on apps. The app sleeps when nobody uses it.",
+        ));
+    }
+    if !s.kept {
+        return Some((
+            Ready,
+            WAITING,
+            "Another app of this space is always on, and the space has no more places for that. This app sleeps when nobody uses it.",
+        ));
+    }
+    if s.up {
+        return None;
+    }
+    let crashes = s.last_restart.filter(|(crashes, _)| *crashes > 0);
+    if crashes.is_some()
+        && store::RestartPolicy::default()
+            .step(crashes, true)
+            .is_none()
+    {
+        return Some((
+            Degraded,
+            "always_on_backoff",
+            "The app crashed again and again. It starts again after a wait of up to 5 minutes.",
+        ));
+    }
+    if s.full {
+        return Some((
+            Degraded,
+            WAITING,
+            "Other apps and previews of this space run in every place. The app starts when one of them sleeps.",
+        ));
+    }
+    Some((Ready, WAITING, "The app is not running. It starts soon."))
+}
+
 /// The `AppDeployment` answer. Without `edit`, stage messages, stage error details and the
 /// check result are left out (they can quote log lines), and so are the names of tables and routines
 /// that a migration closed to `PUBLIC`: who may open an app may have no role on its database.
@@ -2231,5 +2316,77 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         created_at: r.created_at,
         published_at: r.published_at,
         reclaimed_at: r.artifacts_reclaimed_at,
+    }
+}
+
+#[cfg(test)]
+mod always_on_tests {
+    use super::*;
+
+    /// The status of an always-on app that does not run says why (card LR-5b).
+    #[test]
+    fn the_status_gives_the_reason() {
+        use ProviderState::{Degraded, Ready};
+        let s = |secs| std::time::Duration::from_secs(secs);
+        let up = limits::AlwaysOnStanding {
+            allowed: true,
+            kept: true,
+            up: true,
+            full: false,
+            last_restart: Some((3, s(1))),
+        };
+        let down = limits::AlwaysOnStanding { up: false, ..up };
+        let quiet = limits::AlwaysOnStanding {
+            last_restart: None,
+            ..down
+        };
+        for (standing, want) in [
+            (None, Some((Ready, "always_on_waiting", "server"))),
+            (Some(up), None),
+            (Some(down), Some((Degraded, "always_on_backoff", "crashed"))),
+            // Its wait is over, or the platform ended it: that is no crash.
+            (
+                Some(limits::AlwaysOnStanding {
+                    last_restart: Some((3, s(200))),
+                    ..down
+                }),
+                Some((Ready, "always_on_waiting", "soon")),
+            ),
+            (
+                Some(limits::AlwaysOnStanding {
+                    last_restart: Some((0, s(1))),
+                    ..down
+                }),
+                Some((Ready, "always_on_waiting", "soon")),
+            ),
+            (
+                Some(limits::AlwaysOnStanding {
+                    full: true,
+                    ..quiet
+                }),
+                Some((Degraded, "always_on_waiting", "every place")),
+            ),
+            (Some(quiet), Some((Ready, "always_on_waiting", "soon"))),
+            (
+                Some(limits::AlwaysOnStanding { kept: false, ..up }),
+                Some((Ready, "always_on_waiting", "Another app")),
+            ),
+            (
+                Some(limits::AlwaysOnStanding {
+                    kept: false,
+                    allowed: false,
+                    ..up
+                }),
+                Some((Ready, "always_on_waiting", "plan")),
+            ),
+        ] {
+            let got = always_on_status(standing);
+            let same = match (got, want) {
+                (None, None) => true,
+                (Some(g), Some(w)) => (g.0, g.1) == (w.0, w.1) && g.2.contains(w.2),
+                _ => false,
+            };
+            assert!(same, "{standing:?}: {got:?}, not {want:?}");
+        }
     }
 }

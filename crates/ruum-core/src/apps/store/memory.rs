@@ -88,6 +88,8 @@ pub(crate) struct Faults {
     pub(crate) sandbox_reads: std::sync::atomic::AtomicBool,
     /// Every app is in the trash while this is set (for a store without a tree).
     pub(crate) trashed: std::sync::atomic::AtomicBool,
+    /// These apps are in the trash (for a store without a tree).
+    pub(crate) in_trash: Mutex<Vec<NodeId>>,
     /// How many reads of an app, a deployment and a standing came (the cost of a request).
     pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
@@ -240,14 +242,23 @@ impl Inner {
     }
 
     /// The count of a sandbox admission (card LIM-1): the tenant's limit, its other slots that
-    /// run, and whether the slot `key` runs already.
+    /// run, and whether the slot `key` runs already. Each of the `kept` always-on apps counts as one
+    /// (as in the Postgres store).
     fn sandbox_count(
         &self,
         key: (TenantId, Uuid, Environment),
         default_limit: u32,
         now: std::time::Instant,
+        kept: &[NodeId],
     ) -> (u32, usize, bool) {
         let (tenant, deployment, environment) = key;
+        // The kept app whose live slot this is.
+        let place = |d: Uuid, e: Environment| {
+            let app = self.deployments.get(&(tenant, d))?.app_node_id;
+            (e == Environment::Live && kept.contains(&app)).then_some(app)
+        };
+        let own_place = place(deployment, environment);
+        let places = kept.iter().filter(|k| own_place != Some(**k)).count();
         let limit = self
             .limits
             .get(&tenant)
@@ -257,9 +268,13 @@ impl Inner {
             .sandbox_slots
             .iter()
             .filter(|((t, d, e), slot)| {
-                *t == tenant && (*d, *e) != (deployment, environment) && slot.running(now)
+                *t == tenant
+                    && (*d, *e) != (deployment, environment)
+                    && slot.running(now)
+                    && place(*d, *e).is_none()
             })
-            .count();
+            .count()
+            + places;
         let own = self.sandbox_slots.get(&key).is_some_and(|s| s.running(now));
         (limit, others, own)
     }
@@ -509,6 +524,11 @@ pub struct MemoryAppStore {
     /// Closes the project publications of a tenant whose public-apps approval is withdrawn
     /// ([`AppStore::set_publication_cleanup`], T-199).
     publications: Mutex<Option<Arc<dyn crate::publication::PublicationCleanup>>>,
+    /// The places of always-on apps are on, and which plans allow them ([`AppStore::set_always_on`]).
+    always_on: Mutex<Option<crate::apps::keeper::PlanAllows>>,
+    /// Held over the count of the always-on apps and the write of a release that adds one, as the lock
+    /// of the workspace in Postgres.
+    always_on_releases: tokio::sync::Mutex<()>,
 }
 
 impl MemoryAppStore {
@@ -540,7 +560,18 @@ impl MemoryAppStore {
             faults: Faults::default(),
             address_ops: tokio::sync::Mutex::new(()),
             publications: Mutex::new(None),
+            always_on: Mutex::new(None),
+            always_on_releases: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// The apps that are kept always on: the plan and the trees are read before the lock of the store.
+    async fn kept(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
+        Ok(self
+            .always_on_places(tenant)
+            .await?
+            .map(|p| p.kept())
+            .unwrap_or_default())
     }
 
     /// Makes the next `n` calls of [`AppStore::revoke_bindings`] with `reason` fail with an
@@ -1252,6 +1283,73 @@ impl AppStore for MemoryAppStore {
         Ok(out)
     }
 
+    fn set_always_on(&self, plans: Option<crate::apps::keeper::PlanAllows>) {
+        *self.always_on.lock().expect("always-on switch") = plans;
+    }
+
+    async fn always_on_places(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Option<crate::apps::limits::AlwaysOnPlaces>> {
+        let plans = self.always_on.lock().expect("always-on switch").clone();
+        let Some(plans) = plans else {
+            return Ok(None);
+        };
+        let mut apps: Vec<NodeId> = {
+            let st = self.st();
+            st.apps
+                .values()
+                .filter(|a| a.tenant_id == tenant)
+                .filter_map(|a| st.deployments.get(&(tenant, a.live_deployment_id?)))
+                .filter(|d| {
+                    d.environment == Environment::Live
+                        && d.state == DeploymentState::Live
+                        && crate::apps::keeper::asks_always_on(d.manifest.as_ref())
+                })
+                .map(|d| d.app_node_id)
+                .collect()
+        };
+        apps.sort();
+        let mut places = crate::apps::limits::AlwaysOnPlaces {
+            allowed: plans(tenant).await?,
+            apps: Vec::new(),
+        };
+        for app in apps {
+            let standing = self.standing(tenant, app).await?;
+            places
+                .apps
+                .push((app, crate::apps::run_gate::may_run(&standing)));
+        }
+        Ok(Some(places))
+    }
+
+    async fn always_on_standing(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        default_limit: u32,
+    ) -> Result<Option<crate::apps::limits::AlwaysOnStanding>> {
+        let Some(places) = self.always_on_places(tenant).await? else {
+            return Ok(None);
+        };
+        let now = std::time::Instant::now();
+        let key = (tenant, deployment, Environment::Live);
+        let st = self.st();
+        // As if it were kept: the others are what runs next to its place.
+        let (limit, others, up) = st.sandbox_count(key, default_limit, now, &[app]);
+        Ok(Some(crate::apps::limits::AlwaysOnStanding {
+            allowed: places.allowed,
+            kept: places.kept().contains(&app),
+            up,
+            full: others >= limit as usize,
+            last_restart: st
+                .sandbox_restarts
+                .get(&key)
+                .map(|r| (r.count, now.duration_since(r.at))),
+        }))
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,
@@ -1610,6 +1708,7 @@ impl AppStore for MemoryAppStore {
         default_limit: u32,
         active_for: std::time::Duration,
     ) -> Result<SlotClaimed> {
+        let kept = self.kept(tenant).await?;
         let now = std::time::Instant::now();
         let mut st = self.st();
         if !st.deployments.contains_key(&(tenant, deployment)) {
@@ -1621,7 +1720,7 @@ impl AppStore for MemoryAppStore {
         {
             return Ok(SlotClaimed::Lost(slot.view(now)));
         }
-        let (limit, others, own) = st.sandbox_count(key, default_limit, now);
+        let (limit, others, own) = st.sandbox_count(key, default_limit, now, &kept);
         if !own && others >= limit as usize {
             return Ok(SlotClaimed::Full { limit });
         }
@@ -1781,7 +1880,8 @@ impl AppStore for MemoryAppStore {
             if self.faults.sandbox_reads.load(SeqCst) {
                 return Err(Error::Internal("the store failed (test)".into()));
             }
-            if self.faults.trashed.load(SeqCst) {
+            let one = self.faults.in_trash.lock().unwrap().contains(&app);
+            if one || self.faults.trashed.load(SeqCst) {
                 return Ok(AppStanding {
                     trashed: true,
                     state: None,
@@ -1912,13 +2012,14 @@ impl AppStore for MemoryAppStore {
         default_limit: u32,
         active_for: std::time::Duration,
     ) -> Result<Admission> {
+        let kept = self.kept(tenant).await?;
         let now = std::time::Instant::now();
         let mut st = self.st();
         if !st.deployments.contains_key(&(tenant, deployment)) {
             return Err(Error::not_found("deployment"));
         }
         let (limit, others, own) =
-            st.sandbox_count((tenant, deployment, environment), default_limit, now);
+            st.sandbox_count((tenant, deployment, environment), default_limit, now, &kept);
         // A slot that counts already takes no new place (also over a lowered limit).
         if !own && others >= limit as usize {
             return Ok(Admission::Full { limit });
@@ -1942,10 +2043,11 @@ impl AppStore for MemoryAppStore {
         default_limit: u32,
         active_for: std::time::Duration,
     ) -> Result<Option<Admission>> {
+        let kept = self.kept(tenant).await?;
         let now = std::time::Instant::now();
         let key = (tenant, deployment, environment);
         let mut st = self.st();
-        let (limit, others, own) = st.sandbox_count(key, default_limit, now);
+        let (limit, others, own) = st.sandbox_count(key, default_limit, now, &kept);
         let Some(slot) = st
             .sandbox_slots
             .get_mut(&key)
@@ -2166,8 +2268,19 @@ impl AppStore for MemoryAppStore {
                 "release() of a deployment that is not live".into(),
             ));
         }
-        let mut st = self.st();
         let tenant = ctx.tenant;
+        // The limit of always-on apps (card LR-5b), counted before the store's lock.
+        let mut counted = None;
+        let mut admitted = Ok(());
+        if crate::apps::keeper::asks_always_on(d.manifest.as_ref()) {
+            counted = Some(self.always_on_releases.lock().await);
+            if let Some(places) = self.always_on_places(tenant).await? {
+                let automatic = r.rollback.is_some_and(|rb| rb.reason.is_automatic());
+                admitted = places.admit_release(d.app_node_id, r.kind, automatic);
+            }
+        }
+        let _counted = counted;
+        let mut st = self.st();
         st.holds(tenant, fence)?;
         let app_row = st
             .apps
@@ -2195,6 +2308,7 @@ impl AppStore for MemoryAppStore {
                 return Err(auto_rollback_claim_lost());
             }
         }
+        admitted?;
         let previous = live.map(|p| {
             let v = st.deployments.get(&(tenant, p)).and_then(|x| x.version_id);
             (p, v)

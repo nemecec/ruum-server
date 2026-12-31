@@ -143,6 +143,19 @@ fn set(stages: &mut Value, name: &str, state: &str, err: Option<&StageError>) {
     }
 }
 
+/// What the author of an always-on app reads at its preview (card LR-5b).
+pub(crate) const PREVIEW_SLEEPS: &str =
+    "A preview sleeps when nobody uses it. The app is always on after you publish it.";
+
+/// Writes `text` on the stage `name`, which goes on or ended well.
+fn note(stages: &mut Value, name: &str, text: &str) {
+    for s in stages.as_array_mut().into_iter().flatten() {
+        if s["name"] == name {
+            s["message"] = json!(text);
+        }
+    }
+}
+
 /// After a failed stage: every stage that has not finished (`pending`, `waiting`, `running`)
 /// is `skipped`; a stage that is `done` stays `done` (review of W-2d, 2). The order of the
 /// list is not the order of the run (a node22 app runs `bindings` and `migrations` before
@@ -963,6 +976,9 @@ impl AppService {
         }
         .map_err(|e| Box::new((e, None)))?;
         set(&mut run.stages, "start", "done", None);
+        if crate::apps::keeper::asks_always_on(Some(&run.manifest)) {
+            note(&mut run.stages, "start", PREVIEW_SLEEPS);
+        }
         // check: the result of the start (the browser check is card O-4).
         set(&mut run.stages, "check", "running", None);
         set(&mut run.stages, "check", "done", None);

@@ -1742,6 +1742,30 @@ pub trait AppStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<AlwaysOn>>;
 
+    /// Turns the places of always-on apps on, or off with `None` (the default): the limit at a
+    /// release and the kept place of [`super::limits::AlwaysOnPlaces`]. Only where a keeper runs (card
+    /// LR-5b). `plans` says whether the plan of a workspace allows it, for a store that does not hold the
+    /// tenants; the Postgres store reads the plan in the transaction of its count.
+    fn set_always_on(&self, plans: Option<super::keeper::PlanAllows>);
+
+    /// The always-on apps of a workspace now, without its lock: for a refusal before a release changes
+    /// anything ([`Self::release_with_locks`] asks again under the lock). `None` while
+    /// [`Self::set_always_on`] is off.
+    async fn always_on_places(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Option<super::limits::AlwaysOnPlaces>>;
+
+    /// What the store knows of the live deployment `deployment` of the always-on app `app`, for its
+    /// status. `None` while [`Self::set_always_on`] is off.
+    async fn always_on_standing(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        default_limit: u32,
+    ) -> Result<Option<super::limits::AlwaysOnStanding>>;
+
     /// Stores new settings and writes `app.settings_changed` (with `data`) in the same unit,
     /// only when the stored settings are still `expected` (a compare-and-swap under a row lock).
     /// `Ok(None)` when they changed since the caller read them: nothing is written, and the
@@ -1988,7 +2012,8 @@ pub trait AppStore: Send + Sync {
     /// holds a live lease). Under the limit (the tenant's own, else `default_limit`), this slot
     /// counts as running until `active_for` from now (the row is made when it has none) and the
     /// answer is [`Admission::Admitted`]; at the limit nothing changes. The store's clock
-    /// decides. The deployment must exist in the tenant.
+    /// decides. The deployment must exist in the tenant. A kept always-on app counts as one place, also
+    /// while it is down ([`super::limits`]).
     async fn admit_sandbox(
         &self,
         tenant: TenantId,
@@ -2108,7 +2133,9 @@ pub trait AppStore: Send + Sync {
             .await
     }
 
-    /// The release transaction also owns the rollback's migration locks.
+    /// The release transaction also owns the rollback's migration locks. A release whose manifest asks
+    /// to be always on is counted under the lock of the workspace
+    /// ([`super::limits::AlwaysOnPlaces::admit_release`], card LR-5b).
     async fn release_with_locks(
         &self,
         ctx: &Context,

@@ -38,7 +38,8 @@
 //! W-4: `EnvVar::secret` each and the previous values, delivered and redacted by the driver;
 //! no route), the memory of `resources.memory_mb` (default the smaller of 256 MB and
 //! the plan's), CPU in proportion (a quarter core per 256 MB) and the disk of the settings,
-//! scale to zero after [`Node22Settings::idle_timeout`] (always-on instances are refused).
+//! scale to zero after [`Node22Settings::idle_timeout`], also an always-on app: the keeper
+//! ([`crate::apps::keeper`]) keeps it awake.
 //!
 //! Fail closed: parts of a node22 manifest whose cards are not built refuse the deployment
 //! before the answer (`409 runtime_not_ready` with the pointer): `static` (the gateway does not
@@ -48,11 +49,13 @@
 //! accepted by card B-3a — and `egress.allow` (also an empty list) while the runtime driver does
 //! not narrow the egress proxy to it (`RuntimeDriver::narrows_egress`: the app would get more
 //! than it asked for; card EGRESS-1) and
-//! `resources.min_instances` above zero (an always-on instance would outlive a retired deployment
-//! until a stop reaches it).
+//! `resources.min_instances` above zero while the server keeps no app always on
+//! ([`AppService::always_on_enabled`], card LR-5b), and above one always. `max_instances` above one is
+//! accepted, and the platform runs one instance.
 
 use super::super::AppService;
 use super::super::keeper::min_instances_above_zero;
+use super::super::manifest::whole_number;
 use super::super::plan::AppPlanLimits;
 use super::super::store::DeploymentRow;
 use super::{StageError, not_ready};
@@ -147,8 +150,9 @@ pub fn is_server(m: &Value) -> bool {
 }
 
 /// The parts of a node22 manifest whose cards are not built yet (see the module docs), and an
-/// `egress.allow` list on a server whose driver does not keep an app to it.
-pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
+/// `egress.allow` list on a server whose driver does not keep an app to it. `always_on`: the server
+/// keeps always-on apps running.
+pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool, always_on: bool) -> Result<()> {
     let present = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
@@ -198,24 +202,31 @@ pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
             "/egress/allow",
         ));
     }
-    // Always on: an instance that never scales to zero would outlive its deployment until a
-    // stop reaches it (Kimi I6-13, 1); the sandbox directory's sweep and the idle timeout bound
-    // a retired instance only when it scales to zero.
-    if min_instances_above_zero(m) {
-        return Err(not_ready(
-            "always-on instances (resources.min_instances)",
-            "runtime_not_ready",
-            "/resources/min_instances",
-        ));
-    }
-    Ok(())
+    // Always on: without a keeper the app would sleep, against what its manifest says. One instance is
+    // all that the keeper runs.
+    let more_than_one = m
+        .pointer("/resources/min_instances")
+        .and_then(Value::as_f64)
+        .is_some_and(|n| n > 1.0);
+    let what = if !always_on && min_instances_above_zero(m) {
+        "always-on instances (resources.min_instances)"
+    } else if more_than_one {
+        "more than one always-on instance (resources.min_instances above 1)"
+    } else {
+        return Ok(());
+    };
+    Err(not_ready(
+        what,
+        "runtime_not_ready",
+        "/resources/min_instances",
+    ))
 }
 
 /// The memory of an instance in MB: `resources.memory_mb`, else the smaller of
 /// [`DEFAULT_MEMORY_MB`] and the plan's (the validation already capped the manifest's value).
 pub fn memory_mb(m: &Value, plan: &AppPlanLimits) -> u32 {
     m.pointer("/resources/memory_mb")
-        .and_then(Value::as_u64)
+        .and_then(whole_number)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(DEFAULT_MEMORY_MB.min(plan.memory_mb))
         .min(plan.memory_mb)
@@ -235,7 +246,7 @@ pub fn instance_limits(m: &Value, plan: &AppPlanLimits, settings: &Node22Setting
 /// The health check's timeout of a manifest (`health.timeout_seconds`, default 30 s).
 pub fn health_timeout(m: &Value) -> Duration {
     m.pointer("/health/timeout_seconds")
-        .and_then(Value::as_u64)
+        .and_then(whole_number)
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_HEALTH_TIMEOUT)
 }
@@ -331,7 +342,7 @@ pub fn workload_spec(
         kind: WorkloadKind::Service(ServiceSpec {
             port: PORT,
             health: Some(health_check(manifest, settings)),
-            // Always scales to zero (always-on is refused before the answer).
+            // Also for an always-on app: when nobody keeps its instance, it ends.
             idle_timeout: Some(settings.idle_timeout),
         }),
         image: ImageRef::Oci(digest),
