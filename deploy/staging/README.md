@@ -1300,6 +1300,10 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   --tenant <uuid> --app <uuid> --host <node22-smoke host> --body ruum-node22-smoke` (it deletes
   the smoke app's live image and waits until the app serves again; `docs/STEP3.md` "Lost app
   images come back").
+- **Always-on apps** (cards LR-5a and LR-5b; `RUUM_APPS_ALWAYS_ON`, off): the check before the setting goes
+  on in production is `ops/always-on-check.sh`. A person starts it. Without options it only looks. With
+  `--move <node>` it moves one test app away from its node. Its head says how to test a lost server
+  without harm to the live data (`docs/STEP3.md` "Always-on apps").
 - **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
   `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
   `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to

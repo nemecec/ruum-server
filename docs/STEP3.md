@@ -1189,32 +1189,77 @@ The two start checks of the pipeline (of a preview, and before a release) follow
 - The cost: a warm request through the gateway makes three small reads, as before. A token renewal makes three
   instead of two, once in five minutes for each instance.
 
-**Always-on apps (card LR-5a; off by default, the numbers are provisional).** `RUUM_APPS_ALWAYS_ON=on`
-starts the keeper (`ruum_core::apps::keeper`) in a server process. It keeps one instance of an app running
-without a visitor when `resources.min_instances` of its live version is above 0. A publish still refuses that
-number until card LR-5b, so today no app is kept.
+**Always-on apps (cards LR-5a and LR-5b; off by default, the numbers are provisional).** An author writes
+`resources.min_instances: 1` in `app.yaml`, and one instance of the live version runs also without a visitor.
+`RUUM_APPS_ALWAYS_ON=on` turns it on: the keeper (`ruum_core::apps::keeper`) runs in each server process, and
+only then a manifest may ask for it. The setting stays off until the staging check below has passed.
+
+What an author sees:
+
+- **With the setting off** (today) a `node22` app with `min_instances` above 0 does not deploy: `409 conflict`,
+  hint `runtime_not_ready`, pointer `/resources/min_instances`. That is the answer from before the card. The app
+  would sleep, against what its manifest says, so it is not taken in silence. Everything that deployed
+  before still deploys: `min_instances: 0`, `max_instances` above 1, and a static site, for which the number
+  means nothing.
+- **With the setting on**, `min_instances: 1` deploys on the Team plan. The other plans get `422` as before. `2`
+  or more is refused (`409 conflict`, hint `runtime_not_ready`). `max_instances` above 1 deploys, but the platform
+  runs one instance. `1.0` counts as `1`, and `memory_mb` and `health.timeout_seconds` read `256.0` as `256`.
+- **A preview** sleeps like every other one. Its stage `start` says so.
+- **One always-on app per space.** The publish of a second one is `403 plan_limit_reached`
+  (`details.limit: always_on_apps`), before anything changes, also for an agent, before a person is asked. The
+  answer does not name the other app. An app whose live version asks for it already can always publish its
+  next version.
+- **The status of the app** says why it does not run: `always_on_waiting` (another app has the place, the plan or
+  the server does not allow it, every place of the space is taken, or it starts soon) or `always_on_backoff` (it
+  crashes again and again). The state is `degraded` when the app should run and cannot, else `ready`.
+  A wait that only one server process knows (a start that failed, an unhealthy instance) reads as "starts soon".
+
+The rules:
 
 - The keeper of each server looks every 30 s. It touches a running instance every 3 minutes. It starts one
   that sleeps or ended, also after a publish and after a restart of the server.
 - **The instance keeps its idle timer.** So when the keeper is off, or the version is no longer live, the
   instance sleeps after its idle time.
 - **Who is kept:** the plan allows it (Team), and only the oldest always-on app of the space that may run now
-  by the rule above. An app in the trash or over a cap takes no place. This is asked again before each start, so
-  a restore, a rollback or a smaller plan does not go around it. Previews are never kept.
-- The servers share the slot of a request's start, so two of them make one instance. A process does at most 5
-  starts at a time.
+  by the rule above. An app in the trash or over a cap takes no place. This is asked again before each start.
+  Previews are never kept.
+- **The limit** (`apps::limits::AlwaysOnPlaces`) is counted under the lock of the space, in the transaction of
+  the release. So of two publishes at the same time one gets the `403`. A rollback of a person counts like a
+  publish. An automatic rollback always goes through, because a working version matters more. A restore from
+  the trash and a smaller plan are not refused: every admission of an instance asks again who is kept, under
+  the same lock. So after a restore the older app has the place again, and the other one sleeps.
+- **The kept place.** The kept app has one of the sandbox places of the space for itself, also while it is down.
+  No preview and no other app gets that place. The old and the new version of the app count as one. A publish
+  needs no free place: in a full space the app goes live and starts when another one sleeps. A space
+  with a limit of one runs nothing but its always-on app.
+- The servers share the slot of a request's start, so two of them make one instance. A process begins at most 5
+  starts at a time. A start keeps its turn for 10 s, then it goes on without one, so slow apps of one space
+  do not hold up the others.
 - **Waits:** a crash loop waits as for requests (10 s, 30 s, 2 min, then 5 min). A start that fails waits the
-  same times in its process. An instance that is unhealthy for 5 minutes is replaced, with the same waits.
+  same times in its process. An instance that is unhealthy for 5 minutes (at most half the idle time) is
+  replaced, with the same waits.
 - When the store or the runtime does not answer, nothing changes in that round.
 - **A lost node:** its pod counts as running until Kubernetes deletes it (about 5 minutes) and one minute more.
   Then the app starts elsewhere. When many nodes do not answer, Kubernetes deletes later. Then the replacement
   after 5 unhealthy minutes can come first, and the old process can still write until it is cut off or ends.
-  Card LR-5b tests this on staging before the setting goes on.
-- **Limits, for card LR-5b:** the waits after a failed start or an unhealthy instance are kept per process and per
-  version, so a publish or a restart of the server begins them again. A replacement whose start also fails counts
-  twice. A start that does not get healthy holds one of the 5 turns for up to 65 s, so many such apps delay the
-  starts of the others. In a workspace with more than 100 always-on apps the later ones are not kept.
+- **When the setting goes off again**, always-on versions stay live and sleep like the others. A rollback to one
+  works. A new publish with `min_instances` above 0 is refused.
+- **Limits:** the waits after a failed start or an unhealthy instance are kept per process and per version, so a
+  publish or a restart of the server begins them again. A replacement whose start also fails counts twice. In a
+  workspace with more than 100 always-on apps the later ones are not kept. Two publishes that both pass the
+  early check are decided at the commit: the migrations of the one that loses have run then.
 - **The cost:** the log line `an always-on app started` names each start and wake. A summary comes every hour.
+- **Staging check, before the setting goes on in production.** A person starts it:
+  `deploy/staging/tool.sh bash deploy/staging/ops/always-on-check.sh --app <uuid> --host <host>`. It only looks.
+  With `--move <node>` it takes the app away from its node and waits until it is back on another one. It lists
+  what moves and what stays, and it stops at a node with a database until the person says to go on. The
+  head of the script says how to test a lost server without harm to the live data. The setting must be on in every
+  server, because the limit and the kept place hold only in a server that has it.
+
+For the owner (provisional):
+
+- The limit: 1 always-on app per space, on the Team plan only (`limits::ALWAYS_ON_APPS`).
+- The price: an always-on app runs all 730 hours of a month and has no price of its own yet.
 
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the

@@ -98,6 +98,8 @@
 #   gateway's warning in any pod's log, rotated and unreadable logs, changed pods, no value printed, with a fake kubectl, curl and openssl (tests/report-edge.sh);
 # - (card APP-HEAL) ops/image-heal-check.sh: a lost app image comes back, with a fake kubectl and
 #   curl (tests/image-heal.sh);
+# - (card LR-5b) ops/always-on-check.sh: the look changes nothing, a node with a database is not touched
+#   without a word of the person, the node always goes back into scheduling (tests/always-on.sh);
 # - (backlog T-327, card REPORT-5) the connection budget of the platform cluster in README.md
 #   against the charts and the code (tests/connection-budget.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
@@ -3457,6 +3459,7 @@ bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 # fake kubectl and curl (tests/image-heal.sh).
 echo "== image heal check (card APP-HEAL)"
 bash "$HERE/image-heal.sh" || bad "image-heal: tests/image-heal.sh failed (above)"
+bash "$HERE/always-on.sh" || bad "always-on: tests/always-on.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
 bash "$HERE/jobs-check.sh" || bad "jobs-check: tests/jobs-check.sh failed (above)"
 # Card OPS-12: a test app without a place in its space, a first call that fails, which apps the checks
