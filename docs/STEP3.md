@@ -1208,7 +1208,10 @@ turn away a login, a session or a partner key: the visitor comes to the page tha
   order of the hooks of one item does not change.
 - **The alarm.** Each server counts once a minute what waits. A delete hook that waits longer than an hour, or
   a hook that was tried 10 times or more, writes an error line. `deploy/staging/ops/error-log-check.sh` fails at
-  one such line, whatever its threshold.
+  one such line, whatever its threshold. `release.sh` runs this check after the deploy, so a hook that waits
+  since before the release ends the release as failed, although the new version is live; a rollback does not
+  repair it. The check reads the logs of the running pods: it passes again when the hook is done and the server
+  pods have started again. The digest of run 56 has the query that finds such a hook before a release.
 
 **Limits of the reveal requests (card PROVSAFE; provisional).** One open request per field: the next one for this
 field waits for the reporter's answer (`409 conflict`, hint `field_already_asked`). A person makes at most 50 in
