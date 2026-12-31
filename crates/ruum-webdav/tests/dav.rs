@@ -717,11 +717,40 @@ async fn a_save_during_a_put_stays_in_the_history() {
 }
 
 /// The transfers of a test: before the first `open_content` the same user saves the file again
-/// (`save`), and before the first `create_upload` another file (`at_upload`).
+/// (`save`), before the first `create_upload` another file (`at_upload`), and before the first
+/// `complete_upload_checked` too (`at_commit`). With a `gate`, that last call waits.
 struct SaveBeforeOpen {
     inner: std::sync::Arc<dyn Transfers>,
     save: std::sync::Mutex<Option<&'static [u8]>>,
     at_upload: std::sync::Mutex<Option<(NodeId, &'static [u8])>>,
+    at_commit: std::sync::Mutex<Option<(NodeId, &'static [u8])>>,
+    gate: Option<std::sync::Arc<Gate>>,
+}
+
+impl SaveBeforeOpen {
+    fn new(inner: &std::sync::Arc<dyn Transfers>) -> Self {
+        SaveBeforeOpen {
+            inner: inner.clone(),
+            save: Default::default(),
+            at_upload: Default::default(),
+            at_commit: Default::default(),
+            gate: None,
+        }
+    }
+    /// Another save of the same user. It may fail: the file can be in the trash by now.
+    async fn save_other(&self, ctx: &Context, save: Option<(NodeId, &'static [u8])>) {
+        if let Some((node, data)) = save {
+            let data = bytes::Bytes::from_static(data);
+            let _ = self.inner.put_content(ctx, node, data, None, None).await;
+        }
+    }
+}
+
+/// Holds a commit until the test lets it go.
+#[derive(Default)]
+struct Gate {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -743,11 +772,7 @@ impl Transfers for SaveBeforeOpen {
     }
     async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
         let save = self.at_upload.lock().unwrap().take();
-        if let Some((node, data)) = save {
-            // It may fail: the file can be in the trash by now.
-            let data = bytes::Bytes::from_static(data);
-            let _ = self.inner.put_content(ctx, node, data, None, None).await;
-        }
+        self.save_other(ctx, save).await;
         self.inner.create_upload(ctx, req).await
     }
     async fn get_upload(&self, ctx: &Context, id: UploadId) -> Result<Upload> {
@@ -769,6 +794,12 @@ impl Transfers for SaveBeforeOpen {
         seen: Option<i64>,
         if_revision: Option<i64>,
     ) -> Result<Written<(Node, Version)>> {
+        if let Some(gate) = &self.gate {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+        }
+        let save = self.at_commit.lock().unwrap().take();
+        self.save_other(ctx, save).await;
         self.inner
             .complete_upload_checked(ctx, id, seen, if_revision)
             .await
@@ -827,9 +858,8 @@ async fn a_get_never_mixes_two_saves() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         let mut services = t.h.services.clone();
         services.transfers = std::sync::Arc::new(SaveBeforeOpen {
-            inner: services.transfers.clone(),
             save: std::sync::Mutex::new(Some(later)),
-            at_upload: std::sync::Mutex::new(None),
+            ..SaveBeforeOpen::new(&services.transfers)
         });
         let app = ruum_webdav::router(services);
         let Auth::Basic(user, password) = &auth else {
@@ -2107,9 +2137,8 @@ async fn a_conditional_move_changes_nothing_when_the_source_changed() {
         let mut services = t.h.services.clone();
         let saved = if save_source { source.id } else { target.id };
         services.transfers = std::sync::Arc::new(SaveBeforeOpen {
-            inner: services.transfers.clone(),
-            save: std::sync::Mutex::new(None),
-            at_upload: std::sync::Mutex::new(Some((saved, b"meanwhile"))),
+            at_commit: std::sync::Mutex::new(Some((saved, b"meanwhile"))),
+            ..SaveBeforeOpen::new(&services.transfers)
         });
         let app = ruum_webdav::router(services);
         let condition = if save_source {
@@ -2135,9 +2164,8 @@ async fn a_conditional_move_changes_nothing_when_the_source_changed() {
     let target = t.h.tree.child(a.projects, "both.txt").unwrap();
     let mut services = t.h.services.clone();
     services.transfers = std::sync::Arc::new(SaveBeforeOpen {
-        inner: services.transfers.clone(),
-        save: std::sync::Mutex::new(None),
-        at_upload: std::sync::Mutex::new(Some((target.id, b"meanwhile"))),
+        at_commit: std::sync::Mutex::new(Some((target.id, b"meanwhile"))),
+        ..SaveBeforeOpen::new(&services.transfers)
     });
     let headers = [
         ("destination", "/Projects/both.txt"),
@@ -2162,6 +2190,101 @@ async fn a_conditional_move_changes_nothing_when_the_source_changed() {
     assert_eq!(kept.body, b"meanwhile");
     let kept = get(&t.app, "/Projects/both.tmp", &auth).await;
     assert_eq!(kept.body, b"new");
+}
+
+/// A MOVE whose source changes while its content is stored changes nothing, with a condition and
+/// without one.
+#[tokio::test]
+async fn a_move_of_a_source_that_changes_meanwhile_is_refused() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, conditional) in [("with", true), ("without", false)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let mut services = t.h.services.clone();
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            at_upload: std::sync::Mutex::new(Some((source.id, b"meanwhile"))),
+            ..SaveBeforeOpen::new(&services.transfers)
+        });
+        let tag = new.header("etag");
+        let mut headers = vec![("destination", dst.as_str())];
+        if conditional {
+            headers.push(("if-match", &tag));
+        }
+        let app = ruum_webdav::router(services);
+        let r = send(&app, "MOVE", &src, &auth, &headers, Body::empty()).await;
+        assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{case}");
+        assert_eq!(get(&t.app, &dst, &auth).await.body, b"old", "{case}");
+        assert_eq!(get(&t.app, &src, &auth).await.body, b"meanwhile", "{case}");
+    }
+}
+
+/// Rule: a MOVE whose request ends early (a timeout of the server, a client that goes away) while the
+/// source is in the trash still goes on to its end: the save is made, or the source comes back.
+#[tokio::test]
+async fn a_move_that_loses_its_request_never_leaves_the_source_in_the_trash_alone() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, fails) in [("saved", false), ("refused", true)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        let old = put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let target = t.h.tree.child(a.projects, &format!("{case}.txt")).unwrap();
+        let gate = std::sync::Arc::new(Gate::default());
+        let mut services = t.h.services.clone();
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            at_commit: std::sync::Mutex::new(fails.then_some((target.id, b"meanwhile"))),
+            gate: Some(gate.clone()),
+            ..SaveBeforeOpen::new(&services.transfers)
+        });
+        let app = ruum_webdav::router(services);
+        let (path, to, user) = (src.clone(), dst.clone(), auth.clone());
+        let (source_tag, target_tag) = (new.header("etag"), old.header("etag"));
+        let request = tokio::spawn(async move {
+            let both = format!("<{to}> ([{target_tag}])");
+            let headers = [
+                ("destination", to.as_str()),
+                ("if-match", &source_tag),
+                ("if", &both),
+            ];
+            send(&app, "MOVE", &path, &user, &headers, Body::empty()).await
+        });
+        gate.reached.notified().await;
+        assert!(t.h.tree.node(source.id).unwrap().trashed_at.is_some());
+        request.abort();
+        assert!(request.await.is_err_and(|e| e.is_cancelled()));
+        gate.open.notify_one();
+
+        let done = async || {
+            let trashed = t.h.tree.node(source.id).unwrap().trashed_at.is_some();
+            let content = get(&t.app, &dst, &auth).await.body;
+            match fails {
+                false => trashed && content == b"new",
+                true => !trashed && content == b"meanwhile",
+            }
+        };
+        let wait = async {
+            while !done().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the MOVE stopped halfway"));
+    }
 }
 
 /// Requests as common clients send them go on working: lock tokens in `If` (Finder, Windows,

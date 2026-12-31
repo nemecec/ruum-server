@@ -14,7 +14,7 @@ use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::blobs::{ByteRange, ChunkRef, ChunkingParams, Hash, NewUpload, UploadTarget};
 use ruum_core::error::ErrorCode;
-use ruum_core::ids::TenantId;
+use ruum_core::ids::{TenantId, UploadId};
 use ruum_core::nodes::{Node, OnConflict};
 use ruum_core::tenants::Plan;
 use ruum_core::tenants::limits::{plan_limits, tenant_limits};
@@ -419,6 +419,8 @@ pub(crate) struct Writer {
     hold: Hold,
     spool: Option<tokio::fs::File>,
     written: u64,
+    /// The upload whose chunks are all stored ([`Writer::prepare`]).
+    prepared: Option<UploadId>,
     done: Option<Node>,
     started: SystemTime,
 }
@@ -492,6 +494,7 @@ impl Writer {
             hold: opts.hold,
             spool: None,
             written: 0,
+            prepared: None,
             done: None,
             started: SystemTime::now(),
         }
@@ -581,8 +584,15 @@ impl Writer {
         Ok(())
     }
 
-    pub(crate) async fn commit(&mut self) -> FsResult<()> {
-        if self.done.is_some() {
+    async fn commit(&mut self) -> FsResult<()> {
+        self.prepare().await?;
+        self.finish().await
+    }
+
+    /// The long part of a save: cuts and hashes the spooled content and stores the missing chunks.
+    /// No node changes. [`Writer::finish`] or [`Writer::discard`] comes next.
+    pub(crate) async fn prepare(&mut self) -> FsResult<()> {
+        if self.done.is_some() || self.prepared.is_some() {
             return Ok(());
         }
         if self.expected.is_some_and(|n| n != self.written) {
@@ -646,33 +656,59 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            // `dav-server` compares the conditions of the request before the body is read. The
-            // revision that they need is compared again here, in the step that makes the version
-            // (`Hold`). Without a condition, a save that came meanwhile must stay in the history,
-            // so this one does not join it (card FILES-SAFE, FILES-5). The revision changes with
-            // every save, also a joined one.
-            let seen = match &self.target {
-                Target::Existing(n) => Some(n.revision),
-                Target::New { .. } => None,
-            };
-            t.complete_upload_checked(&self.ctx, upload.id, seen, self.hold.revision)
-                .await
-                .map_err(|e| self.commit_error(&e))
+            Ok(())
         }
         .await;
         // The temporary spool file has been closed; release the spool budget now.
         self.spool_guard = None;
+        self.prepared = Some(upload.id);
+        if result.is_err() {
+            self.discard().await;
+        }
+        result
+    }
+
+    /// The short part of a save: makes the version of the prepared upload.
+    pub(crate) async fn finish(&mut self) -> FsResult<()> {
+        if self.done.is_some() {
+            return Ok(());
+        }
+        let Some(upload) = self.prepared else {
+            return Err(FsError::GeneralFailure);
+        };
+        // `dav-server` compares the conditions of the request before the body is read. The
+        // revision that they need is compared again here, in the step that makes the version
+        // (`Hold`). Without a condition, a save that came meanwhile must stay in the history,
+        // so this one does not join it (card FILES-SAFE, FILES-5). The revision changes with
+        // every save, also a joined one.
+        let seen = match &self.target {
+            Target::Existing(n) => Some(n.revision),
+            Target::New { .. } => None,
+        };
+        let t = &self.s.transfers;
+        let result = t
+            .complete_upload_checked(&self.ctx, upload, seen, self.hold.revision)
+            .await
+            .map_err(|e| self.commit_error(&e));
         match result {
             Ok(w) => {
+                self.prepared = None;
                 self.done = Some(w.value.0);
                 Ok(())
             }
             Err(e) => {
-                if let Err(abort) = t.abort_upload(&self.ctx, upload.id).await {
-                    tracing::warn!(error = %abort, "webdav: cannot abort an upload");
-                }
+                self.discard().await;
                 Err(e)
             }
+        }
+    }
+
+    /// Gives up a prepared upload.
+    pub(crate) async fn discard(&mut self) {
+        if let Some(upload) = self.prepared.take()
+            && let Err(abort) = self.s.transfers.abort_upload(&self.ctx, upload).await
+        {
+            tracing::warn!(error = %abort, "webdav: cannot abort an upload");
         }
     }
 }
