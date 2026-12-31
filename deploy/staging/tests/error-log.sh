@@ -96,10 +96,10 @@ alarms="$(sed -n '/^ALARMS=(/,/^)/ s/^  "\(.*\)"$/\1/p' "$CHECK")"
 while read -r a; do
   grep -qF "\"$a\"" "$DELIVERIES" && ok "error-log: the code writes: $a" || bad "error-log: the code does not write the alarm: $a"
   line="2026-12-01T08:01:00Z ERROR ruum::providers: $a oldest=\"s3cr3t\""
-  out="$(RUUM_STAGING_ERRORS_TEMPLATES=<(printf '%s\n' "$a") bash "$CHECK" --summarize ruum-server <<<"$line")"
+  printf '%s\n' "$a" "the database went away" >"$TMP/templates"
+  out="$(RUUM_STAGING_ERRORS_TEMPLATES="$TMP/templates" bash "$CHECK" --summarize ruum-server <<<"$line")"
   has "$out" "ALARM $a" "an alarm is named: $a"
   lacks "$out" s3cr3t
-  printf '%s\n' "$a" "the database went away" >"$TMP/templates"
   fake "$GW" "echo '$line'"
   out="$(RUUM_STAGING_ERRORS_TEMPLATES="$TMP/templates" RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
   [[ $rc == 1 && "$out" == *"FAIL: an alarm since the last deploy"* ]] && ok "error-log: one alarm line fails the check: $a" || bad "error-log: alarm ($rc): $out"
