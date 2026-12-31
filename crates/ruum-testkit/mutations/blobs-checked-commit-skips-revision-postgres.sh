@@ -2,5 +2,5 @@
 DESCRIPTION="the Postgres commit does not compare the node revision"
 FILE="crates/ruum-core/src/blobs/postgres.rs"
 PERL='s/if if_revision\.is_some_and\(\|r\| r != n\.revision\) \{/if if_revision.is_some_and(|r| r != n.revision) \&\& false {/'
-TESTS="-p ruum-core --lib blobs::conformance::postgres_content_store_conforms -- --exact"
+TESTS="-p ruum-core --lib blobs::conformance::postgres_preconditions_stop_lost_updates -- --exact"
 PLACEHOLDER=0
