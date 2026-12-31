@@ -1934,6 +1934,35 @@ async fn large_operations_have_a_limit(w: &World, b: &dyn Backend) {
     }
     let last = turns.take(&g, 3).unwrap();
     assert!(last.is_some());
+    drop(last);
+
+    // Work of several steps asks for its place first, with the right that its operation needs.
+    let hidden = mk(b, &m, folder(w.root, "LargeHidden")).await;
+    for work in [LargeWork::Move, LargeWork::Copy] {
+        assert_eq!(code(s.admit(&g, hidden.id, work).await), "404", "{work:?}");
+        let running = turns.take(&m, 3).unwrap();
+        assert_eq!(code(s.admit(&m, many.id, work).await), "429", "{work:?}");
+        assert!(!s.admit(&m, targets[0], work).await.unwrap().is_large());
+        drop(running);
+    }
+    // The one place is enough for a copy and a move, one after another, and is held until the end.
+    let held = s.admit(&m, many.id, LargeWork::Copy).await.unwrap();
+    assert!(held.is_large());
+    s.copy_admitted(&m, many.id, cp(to.id), Some(&held))
+        .await
+        .unwrap();
+    s.move_admitted(&m, many.id, mv(from.id, None), Some(&held))
+        .await
+        .unwrap();
+    assert_eq!(code(s.copy(&m, many.id, cp(to.id)).await), "429");
+    drop(held);
+    // A move is admitted for a node in the trash too: an undo restores it first.
+    s.trash(&m, many.id, None).await.unwrap();
+    let held = s.admit(&m, many.id, LargeWork::Move).await.unwrap();
+    assert!(held.is_large());
+    drop(held);
+    assert_eq!(code(s.admit(&m, many.id, LargeWork::Copy).await), "404");
+    s.restore(&m, many.id, rs(None)).await.unwrap();
     turns.set_from(large::LARGE_FROM);
 }
 

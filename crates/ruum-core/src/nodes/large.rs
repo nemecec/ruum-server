@@ -12,7 +12,13 @@
 //! - Over the limit the answer is `429 rate_limited` with `Retry-After`, at once: nothing waits, and
 //!   nothing is changed.
 //! - The turn is taken after the checks of the caller's rights on the node and on the new parent,
-//!   and is held until the operation ends, also when its request is dropped.
+//!   and is held until the operation ends. When the request is dropped in the middle, the operation
+//!   ends there, and so does its turn.
+//! - Work of several steps that changes something before its move or copy (an overwrite over WebDAV,
+//!   the undo of an agent's changes) asks for the place first ([`Admission`], from
+//!   [`super::NodeStore::admit`]) and holds it over all steps, so the limit refuses it before its
+//!   first change. Only work that was small when it asked, and that others made large meanwhile,
+//!   takes its turn at the step, as if it had not asked.
 //!
 //! The counts are in the memory of each server, as the other limits of the API
 //! (`ruum-api/src/limits.rs`, [`crate::issues::limits`]): with `n` servers up to `n` times as many run.
@@ -60,6 +66,49 @@ pub struct LargeTurn {
     space: TenantId,
 }
 
+/// The place of work of several steps, for one person in one space. Its holder does the steps one
+/// after another. It holds a turn when the work was large at the time of the question; then no step
+/// needs one of its own.
+#[derive(Debug)]
+#[must_use = "the place is given back when this is dropped"]
+pub struct Admission {
+    caller: Uuid,
+    space: TenantId,
+    turn: Option<LargeTurn>,
+    grows: bool,
+}
+
+impl Admission {
+    /// An admission without a turn: for small work, and for stores without the limit.
+    pub fn small(ctx: &Context) -> Self {
+        Self {
+            caller: caller_of(ctx),
+            space: ctx.tenant,
+            turn: None,
+            grows: false,
+        }
+    }
+
+    /// For work whose own steps can make a later step large (an undo that brings links back into a
+    /// folder before it moves the folder): such a step is counted while it runs, and never refused.
+    pub fn may_grow(mut self) -> Self {
+        self.grows = true;
+        self
+    }
+
+    /// Whether it holds a turn.
+    pub fn is_large(&self) -> bool {
+        self.turn.is_some()
+    }
+}
+
+/// The person of the context, also for an agent that acts for the person.
+fn caller_of(ctx: &Context) -> Uuid {
+    ctx.actor
+        .effective_user()
+        .map_or(ctx.actor.actor.id.0, |u| u.0)
+}
+
 impl Default for LargeTurns {
     fn default() -> Self {
         Self {
@@ -78,13 +127,10 @@ impl LargeTurns {
     /// The turn of an operation with `items` items: `None` for a small one, `429` when the caller
     /// or the space has no place left.
     pub fn take(&self, ctx: &Context, items: usize) -> Result<Option<LargeTurn>> {
-        if items <= self.from.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.is_large(items) {
             return Ok(None);
         }
-        let caller = ctx
-            .actor
-            .effective_user()
-            .map_or(ctx.actor.actor.id.0, |u| u.0);
+        let caller = caller_of(ctx);
         let space = ctx.tenant;
         let mut r = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if r.callers
@@ -96,13 +142,56 @@ impl LargeTurns {
         if r.spaces.get(&space).is_some_and(|n| *n >= LARGE_PER_SPACE) {
             return Err(busy("other people in this space already run"));
         }
+        Ok(Some(self.enter(&mut r, caller, space)))
+    }
+
+    /// The place of work of several steps whose largest step has `items` items, or `429` as
+    /// [`Self::take`].
+    pub fn admit(&self, ctx: &Context, items: usize) -> Result<Admission> {
+        Ok(Admission {
+            turn: self.take(ctx, items)?,
+            ..Admission::small(ctx)
+        })
+    }
+
+    /// The turn of one operation, which can be a step of admitted work. When the work holds a turn,
+    /// the step takes no second one. Else it is [`Self::take`], but for [`Admission::may_grow`].
+    pub fn take_in(
+        &self,
+        ctx: &Context,
+        held: Option<&Admission>,
+        items: usize,
+    ) -> Result<Option<LargeTurn>> {
+        let Some(held) = held else {
+            return self.take(ctx, items);
+        };
+        if (held.caller, held.space) != (caller_of(ctx), ctx.tenant) {
+            return Err(Error::Internal(
+                "nodes: the admission of another caller or space".into(),
+            ));
+        }
+        if held.is_large() || !self.is_large(items) {
+            return Ok(None);
+        }
+        if !held.grows {
+            return self.take(ctx, items);
+        }
+        let mut r = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some(self.enter(&mut r, held.caller, held.space)))
+    }
+
+    fn is_large(&self, items: usize) -> bool {
+        items > self.from.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn enter(&self, r: &mut Running, caller: Uuid, space: TenantId) -> LargeTurn {
         *r.callers.entry(caller).or_default() += 1;
         *r.spaces.entry(space).or_default() += 1;
-        Ok(Some(LargeTurn {
+        LargeTurn {
             running: self.running.clone(),
             caller,
             space,
-        }))
+        }
     }
 }
 
@@ -130,7 +219,7 @@ fn busy(who: &str) -> Error {
             ErrorCode::RateLimited,
             format!("{who} a large move, restore or copy"),
         )
-        .with_hint("nothing was changed; wait until it ends, then try again")
+        .with_hint("wait until it ends, then try again")
         .with_retry_after(RETRY_AFTER),
     )
 }
@@ -194,6 +283,56 @@ mod tests {
         let third = turns.take(&person(a, three), large).unwrap();
         assert!(third.is_some());
         drop((second, third));
+        let r = turns.running.lock().unwrap();
+        assert!(r.callers.is_empty() && r.spaces.is_empty());
+    }
+
+    #[test]
+    fn a_step_of_admitted_work_takes_no_second_turn() {
+        let turns = LargeTurns::default();
+        let (a, b) = (TenantId::new(), TenantId::new());
+        let me = person(a, UserId::new());
+        let large = LARGE_FROM + 1;
+        let refused = |ctx: &Context| matches!(turns.take(ctx, large), Err(Error::Api(_)));
+
+        // Large work holds one turn; its steps take no second one.
+        let held = turns.admit(&me, large).unwrap();
+        assert!(held.is_large());
+        assert!(turns.take_in(&me, Some(&held), large).unwrap().is_none());
+        assert!(refused(&me));
+        assert!(turns.admit(&me, large).is_err());
+        // The admission is for its caller and its space only.
+        for other in [
+            person(a, UserId::new()),
+            Context {
+                tenant: b,
+                ..me.clone()
+            },
+        ] {
+            let got = turns.take_in(&other, Some(&held), large);
+            assert!(matches!(got, Err(Error::Internal(_))));
+        }
+        drop(held);
+
+        // Work that was small when it was admitted: a step that is large now needs a turn, and is
+        // only counted when the work itself can make it large.
+        let held = turns.admit(&me, LARGE_FROM).unwrap();
+        assert!(!held.is_large());
+        let other = turns.take(&me, large).unwrap();
+        assert!(
+            turns
+                .take_in(&me, Some(&held), LARGE_FROM)
+                .unwrap()
+                .is_none()
+        );
+        assert!(turns.take_in(&me, Some(&held), large).is_err());
+        let held = held.may_grow();
+        let step = turns.take_in(&me, Some(&held), large).unwrap();
+        assert!(step.is_some());
+        drop(other);
+        assert!(refused(&me));
+        drop((step, held));
+        assert!(!refused(&me));
         let r = turns.running.lock().unwrap();
         assert!(r.callers.is_empty() && r.spaces.is_empty());
     }

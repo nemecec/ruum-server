@@ -889,6 +889,100 @@ async fn a_failed_overwrite_restores_the_old_destination() {
     assert_eq!(trashed_count(&t, a.id), trashed_before);
 }
 
+/// An overwrite by a large MOVE or COPY that has no place is refused before the old destination is
+/// touched: it keeps its revision and its publication.
+#[tokio::test]
+async fn a_large_overwrite_without_a_place_changes_nothing() {
+    use ruum_core::nodes::{LinkKind, LinkSpec, NewNode, NodeKind, OnConflict};
+    use ruum_core::publication::{Audience, ItemKind, PublicationItem, UpdatePublicationRequest};
+    let t = setup().await;
+    let a = &t.w.a;
+    let s = &t.h.services;
+    let auth = member_basic(a);
+    let user = |who| Context {
+        tenant: a.id,
+        actor: Actor::user(a.user_id(who)),
+        scope: None,
+        idempotency_key: None,
+    };
+    let (member, owner) = (user(Who::Member), user(Who::Owner));
+    let approval = ruum_core::apps::store::ApprovalChange {
+        public_apps: Some(true),
+        custom_domains: None,
+        by: "admin@ruum.test".into(),
+    };
+    s.apps.set_tenant_approval(a.id, approval).await.unwrap();
+    let node = |parent_id, name: String, kind, link| NewNode {
+        parent_id,
+        name,
+        kind,
+        node_type: None,
+        link,
+        on_conflict: OnConflict::Fail,
+    };
+    let make = async |n: NewNode| s.nodes.create(&member, n).await.unwrap().value.id;
+    let targets = make(node(a.projects, "Targets".into(), NodeKind::Folder, None)).await;
+    let from = make(node(a.projects, "From".into(), NodeKind::Folder, None)).await;
+    let many = make(node(from, "Many".into(), NodeKind::Folder, None)).await;
+    for i in 0..3 {
+        let target = make(node(targets, format!("t{i}"), NodeKind::File, None)).await;
+        let link = LinkSpec {
+            target,
+            kind: LinkKind::Member,
+        };
+        make(node(many, format!("l{i}"), NodeKind::Link, Some(link))).await;
+    }
+    let turns = t.h.tree.large_turns();
+    turns.set_from(2);
+    for method in ["COPY", "MOVE"] {
+        // A published folder with an app is at the destination.
+        let name = format!("Site {method}");
+        let old = make(node(a.projects, name.clone(), NodeKind::Folder, None)).await;
+        let app = ruum_core::apps::CreateApp {
+            reuse_retired_address: false,
+            parent_id: old,
+            name: format!("shop {method}").to_lowercase(),
+            settings: None,
+            on_conflict: OnConflict::Fail,
+        };
+        let app = s.apps.create(&owner, app).await.unwrap().value.node.id;
+        let publish = UpdatePublicationRequest {
+            audience: Audience::Public,
+            items: vec![PublicationItem {
+                node_id: app,
+                kind: ItemKind::App,
+                public_schema: None,
+            }],
+        };
+        s.publications
+            .update(&owner, old, publish, None)
+            .await
+            .unwrap();
+        let published = s.publications.get(&owner, old).await.unwrap();
+        assert_eq!(published.0.items.len(), 1);
+        let to = format!("/Projects/Site%20{method}");
+
+        let running = turns.take(&member, 3).unwrap();
+        assert!(running.is_some());
+        let entries = t.h.journal.entries(a.id).len();
+        let r = mv(&t.app, method, "/Projects/From/Many", &to, &auth).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{method}");
+        assert!(!r.header("retry-after").is_empty());
+        assert_eq!(t.h.journal.entries(a.id).len(), entries, "{method}");
+        assert_eq!(t.h.tree.child(a.projects, &name).unwrap().id, old);
+        assert_eq!(s.publications.get(&owner, old).await.unwrap(), published);
+
+        // With a free place the overwrite takes one, not two, and gives it back.
+        drop(running);
+        let r = mv(&t.app, method, "/Projects/From/Many", &to, &auth).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{method}");
+        assert!(t.h.tree.node(old).unwrap().trashed_at.is_some());
+        let new = t.h.tree.child(a.projects, &name).unwrap().id;
+        assert_eq!(new == many, method == "MOVE");
+        assert!(turns.take(&member, 3).unwrap().is_some());
+    }
+}
+
 fn trashed_count(t: &T, tenant: ruum_core::ids::TenantId) -> usize {
     t.h.journal
         .entries(tenant)

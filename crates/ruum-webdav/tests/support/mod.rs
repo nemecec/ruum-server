@@ -25,6 +25,11 @@ impl Tree {
         self.nodes.peek(id)
     }
 
+    /// The limit of large moves and copies.
+    pub fn large_turns(&self) -> &ruum_core::nodes::large::LargeTurns {
+        self.nodes.large_turns()
+    }
+
     /// The versions of a node, oldest first.
     pub fn versions_of(&self, id: NodeId) -> Vec<Version> {
         self.content.versions_of(id)

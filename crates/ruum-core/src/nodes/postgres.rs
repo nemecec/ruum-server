@@ -37,7 +37,7 @@
 //! (`lower(name)`); a race on a name ends in `name_taken`. The trigger
 //! `nodes_link_target_check` refuses a link target of another tenant.
 
-use super::large::LargeTurns;
+use super::large::{Admission, LargeTurns};
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::actor::{Actor, PrincipalKind, PrincipalRef};
@@ -1279,6 +1279,40 @@ impl PgNodeStore {
     }
 }
 
+impl PgNodeStore {
+    /// The nodes that a copy of `id` makes, parents before children, or why it cannot be copied.
+    async fn sources_of_copy(&self, ctx: &Context, id: NodeId) -> Result<Vec<Node>> {
+        let mut sources = Vec::new();
+        {
+            let mut tx = self.conn(ctx).await?;
+            let all = subtree(&mut tx, ctx.tenant, id, true).await?;
+            let links: Vec<NodeId> = all.iter().filter_map(|r| r.node.link_target).collect();
+            let there = existing(&mut tx, ctx.tenant, &links).await?;
+            // Broken links (the target was purged) are not copied.
+            sources.extend(
+                all.into_iter()
+                    .map(|r| r.node)
+                    .filter(|n| n.link_target.is_none_or(|t| there.contains(&t))),
+            );
+            tx.commit().await?;
+        }
+        // A copy does not descend into a typed node (its branches stay, decision 0004-18).
+        let sources = typed::copy_sources(sources);
+        if sources.first().is_none_or(|n| n.id != id) {
+            return Err(rules::invalid(
+                "the link target is gone; a broken link is not copied",
+            ));
+        }
+        if sources.len() > rules::MAX_COPY_NODES {
+            return Err(rules::invalid(format!(
+                "a copy makes at most {} nodes",
+                rules::MAX_COPY_NODES
+            )));
+        }
+        Ok(sources)
+    }
+}
+
 #[async_trait]
 impl NodeStore for PgNodeStore {
     fn set_typed_hooks(&self, hooks: Arc<dyn TypedHooks>) {
@@ -1642,6 +1676,16 @@ impl NodeStore for PgNodeStore {
         id: NodeId,
         req: MoveRequest,
     ) -> Result<Written<Node>> {
+        self.move_admitted(ctx, id, req, None).await
+    }
+
+    async fn move_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: MoveRequest,
+        held: Option<&Admission>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let row = self.live(ctx, id).await?;
         self.require(ctx, id, Role::Manage).await?;
@@ -1672,7 +1716,7 @@ impl NodeStore for PgNodeStore {
             let targets =
                 subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
             c.commit().await?;
-            let turn = self.large.take(ctx, targets.len())?;
+            let turn = self.large.take_in(ctx, held, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
             (targets, turn)
@@ -1803,7 +1847,37 @@ impl NodeStore for PgNodeStore {
         })
     }
 
+    async fn admit(&self, ctx: &Context, id: NodeId, work: LargeWork) -> Result<Admission> {
+        let items = match work {
+            LargeWork::Move => {
+                self.row(ctx, id).await?;
+                self.require(ctx, id, Role::Manage).await?;
+                let mut c = self.conn(ctx).await?;
+                let targets =
+                    subtree_member_targets(&mut c, ctx.tenant, id, self.max_move_links()).await?;
+                c.commit().await?;
+                targets.len()
+            }
+            LargeWork::Copy => {
+                self.live(ctx, id).await?;
+                self.require(ctx, id, Role::View).await?;
+                self.sources_of_copy(ctx, id).await?.len()
+            }
+        };
+        self.large.admit(ctx, items)
+    }
+
     async fn copy(&self, ctx: &Context, id: NodeId, req: CopyRequest) -> Result<Written<Node>> {
+        self.copy_admitted(ctx, id, req, None).await
+    }
+
+    async fn copy_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&Admission>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
         self.live(ctx, id).await?;
@@ -1816,34 +1890,8 @@ impl NodeStore for PgNodeStore {
                 "a folder cannot be copied into itself or its own subtree",
             ));
         }
-        let mut sources = Vec::new();
-        {
-            let mut tx = self.conn(ctx).await?;
-            let all = subtree(&mut tx, ctx.tenant, id, true).await?;
-            let links: Vec<NodeId> = all.iter().filter_map(|r| r.node.link_target).collect();
-            let there = existing(&mut tx, ctx.tenant, &links).await?;
-            // Broken links (the target was purged) are not copied.
-            sources.extend(
-                all.into_iter()
-                    .map(|r| r.node)
-                    .filter(|n| n.link_target.is_none_or(|t| there.contains(&t))),
-            );
-            tx.commit().await?;
-        }
-        // A copy does not descend into a typed node (its branches stay, decision 0004-18).
-        let sources = typed::copy_sources(sources);
-        if sources.first().is_none_or(|n| n.id != id) {
-            return Err(rules::invalid(
-                "the link target is gone; a broken link is not copied",
-            ));
-        }
-        if sources.len() > rules::MAX_COPY_NODES {
-            return Err(rules::invalid(format!(
-                "a copy makes at most {} nodes",
-                rules::MAX_COPY_NODES
-            )));
-        }
-        let _large = self.large.take(ctx, sources.len())?;
+        let sources = self.sources_of_copy(ctx, id).await?;
+        let _large = self.large.take_in(ctx, held, sources.len())?;
         // Typed nodes (card P-3): each copy is a new typed node of the same provider, with the
         // data that the caller may have (decision 0004-7), after the rules for a new typed node.
         let mut copies: HashMap<NodeId, (String, DataCopy)> = HashMap::new();

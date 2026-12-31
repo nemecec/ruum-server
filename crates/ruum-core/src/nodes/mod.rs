@@ -395,6 +395,15 @@ pub trait TypedHooks: Send + Sync {
     }
 }
 
+/// What [`NodeStore::admit`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeWork {
+    /// A move to another folder.
+    Move,
+    /// A copy.
+    Copy,
+}
+
 /// The node tree. Every method filters by `ctx.tenant` and checks permissions through
 /// [`crate::authz::Authz`].
 #[async_trait]
@@ -509,6 +518,37 @@ pub trait NodeStore: Send + Sync {
     async fn move_node(&self, ctx: &Context, id: NodeId, req: MoveRequest)
     -> Result<Written<Node>>;
     async fn copy(&self, ctx: &Context, id: NodeId, req: CopyRequest) -> Result<Written<Node>>;
+    /// Asks for the place of a move of `id` to another folder, or of a copy of it ([`large`]),
+    /// before work of several steps changes anything: `429` when a large one has no place now.
+    /// Needs the right on `id` that the operation needs (a move also of a node in the trash: the
+    /// work may restore it first). The holder keeps the answer until the work ends, and gives it to
+    /// [`Self::move_admitted`] or [`Self::copy_admitted`]. A store without the limit admits all.
+    async fn admit(&self, ctx: &Context, id: NodeId, work: LargeWork) -> Result<large::Admission> {
+        let _ = (id, work);
+        Ok(large::Admission::small(ctx))
+    }
+    /// [`Self::move_node`]; with `held` as a step of admitted work ([`large::Admission`]).
+    async fn move_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: MoveRequest,
+        held: Option<&large::Admission>,
+    ) -> Result<Written<Node>> {
+        let _ = held;
+        self.move_node(ctx, id, req).await
+    }
+    /// [`Self::copy`]; with `held` as a step of admitted work ([`large::Admission`]).
+    async fn copy_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&large::Admission>,
+    ) -> Result<Written<Node>> {
+        let _ = held;
+        self.copy(ctx, id, req).await
+    }
     /// Moves a node (and its subtree) to the trash. `if_revision` is the `If-Match` revision.
     async fn trash(
         &self,

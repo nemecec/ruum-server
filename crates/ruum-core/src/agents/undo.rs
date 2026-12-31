@@ -13,6 +13,10 @@
 //!   conflicts with the current state (for example the old name is taken);
 //! - `permission_denied`: the caller may not do the inverse.
 //!
+//! An undo with a large move ([`crate::nodes::large`]) takes one place before its first change and
+//! holds it to the end. Without a free place it waits a short time ([`PLACE_WAIT`]) and then fails
+//! with `429 rate_limited`, with nothing changed; the limit is never a skip reason.
+//!
 //! # How an area adds the inverse of a new event type
 //!
 //! 1. Add the event type to `crate::journal::EventType` and its schema to `contracts/events/`
@@ -31,11 +35,12 @@ use crate::authz::Role;
 use crate::error::{Error, ErrorCode, Result};
 use crate::ids::{GrantId, NodeId, ShareLinkId, TagId, VersionId};
 use crate::journal::{ChangeInfo, EventType, Journal, JournalEntry};
-use crate::nodes::{MoveRequest, OnConflict, RestoreRequest};
+use crate::nodes::large::Admission;
+use crate::nodes::{LargeWork, MoveRequest, OnConflict, RestoreRequest};
 use crate::services::Services;
 use crate::sharing::Grantee;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -43,6 +48,11 @@ use uuid::Uuid;
 const READ_PAGE: u32 = 1000;
 /// The most entries one undo request handles.
 pub const MAX_UNDO_ENTRIES: usize = 1000;
+
+/// How long an undo waits for the place of its large moves.
+const PLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long it waits between two tries.
+const PLACE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Entries whose `at` is up to this much older than `since` are read too, as a margin for the
 /// clocks of the servers that wrote them (`seq` order and `at` order can differ a little).
@@ -125,6 +135,83 @@ pub async fn entries_of(
     Ok(v)
 }
 
+/// The entries of `agent` that `req` asks for, newest first.
+fn picked<'a>(all: &'a [JournalEntry], agent: AgentId, req: &UndoRequest) -> Vec<&'a JournalEntry> {
+    let mut entries: Vec<&JournalEntry> = all
+        .iter()
+        .filter(|e| e.actor.actor.id.0 == agent.0)
+        .filter(|e| match &req.seqs {
+            Some(seqs) => seqs.contains(&e.seq),
+            None => req.since.is_none_or(|s| e.at >= s) && req.until.is_none_or(|u| e.at <= u),
+        })
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
+    entries.truncate(MAX_UNDO_ENTRIES);
+    entries
+}
+
+/// The entries of other actors per node, oldest first, for `changed_later`.
+struct Others(HashMap<NodeId, Vec<(i64, Actor)>>);
+
+impl Others {
+    fn new(all: &[JournalEntry], agent: AgentId) -> Self {
+        let mut others: HashMap<NodeId, Vec<(i64, Actor)>> = HashMap::new();
+        for e in all {
+            if let Some(n) = e.node_id
+                && e.actor.actor.id.0 != agent.0
+            {
+                others.entry(n).or_default().push((e.seq, e.actor));
+            }
+        }
+        others.values_mut().for_each(|v| v.sort_by_key(|x| x.0));
+        Self(others)
+    }
+
+    /// The first change of the node of `e` by another actor after `e` (C-11).
+    fn first_after(&self, e: &JournalEntry) -> Option<Actor> {
+        let v = self.0.get(&e.node_id?)?;
+        let i = v.partition_point(|x| x.0 <= e.seq);
+        v.get(i).map(|x| x.1)
+    }
+}
+
+/// The place for the moves that undo `entries`, before anything is changed: one for all, because
+/// they run one after another. `429 rate_limited` when there is none within [`PLACE_WAIT`]. Also
+/// says whether it waited.
+async fn place_for<'a>(
+    s: &Services,
+    ctx: &Context,
+    entries: impl Iterator<Item = &'a JournalEntry>,
+) -> Result<(Admission, bool)> {
+    let until = tokio::time::Instant::now() + PLACE_WAIT;
+    let mut waited = false;
+    let mut seen = HashSet::new();
+    for e in entries.filter(|e| e.event == EventType::NodeMoved) {
+        let same_folder = e.data["old_parent_id"] == e.data["new_parent_id"];
+        let Some(node) = e.node_id.filter(|n| !same_folder && seen.insert(*n)) else {
+            continue;
+        };
+        loop {
+            match s.nodes.admit(ctx, node, LargeWork::Move).await {
+                Ok(held) if held.is_large() => return Ok((held, waited)),
+                Ok(_) => break,
+                Err(Error::Api(a)) if a.code == ErrorCode::RateLimited => {
+                    if tokio::time::Instant::now() + PLACE_POLL > until {
+                        return Err(Error::Api(a));
+                    }
+                    waited = true;
+                    tokio::time::sleep(PLACE_POLL).await;
+                }
+                // The inverse of this entry fails too, and the report says why.
+                Err(Error::Api(_)) => break,
+                Err(other) => return Err(other),
+            }
+        }
+    }
+    // The undo itself can bring links back into a folder that it moves later.
+    Ok((Admission::small(ctx).may_grow(), waited))
+}
+
 /// Undoes what an agent did (`undoAgent`). Users only; the owner of the agent or a tenant admin.
 pub async fn undo(
     s: &Services,
@@ -163,36 +250,23 @@ pub async fn undo(
         (None, Some(since)) => after_for_time(s.journal.as_ref(), ctx, since).await?,
         (None, None) => None,
     };
-    let all = read_all(s.journal.as_ref(), ctx, after).await?;
-    let mut entries: Vec<&JournalEntry> = all
-        .iter()
-        .filter(|e| e.actor.actor.id.0 == agent.id.0)
-        .filter(|e| match &req.seqs {
-            Some(seqs) => seqs.contains(&e.seq),
-            None => req.since.is_none_or(|s| e.at >= s) && req.until.is_none_or(|u| e.at <= u),
-        })
-        .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.seq));
-    entries.truncate(MAX_UNDO_ENTRIES);
-
-    // For `changed_later`: the entries of other actors per node, oldest first (`all` is in
-    // `seq` order).
-    let mut others: HashMap<NodeId, Vec<(i64, Actor)>> = HashMap::new();
-    for e in &all {
-        if let Some(n) = e.node_id
-            && e.actor.actor.id.0 != agent.id.0
-        {
-            others.entry(n).or_default().push((e.seq, e.actor));
+    let mut all = read_all(s.journal.as_ref(), ctx, after).await?;
+    let held = if req.dry_run {
+        Admission::small(ctx)
+    } else {
+        let others = Others::new(&all, agent.id);
+        let open = picked(&all, agent.id, &req)
+            .into_iter()
+            .filter(|e| others.first_after(e).is_none());
+        let (held, waited) = place_for(s, ctx, open).await?;
+        if waited {
+            // Others can have changed the same items meanwhile.
+            all = read_all(s.journal.as_ref(), ctx, after).await?;
         }
-    }
-    others.values_mut().for_each(|v| v.sort_by_key(|x| x.0));
-    // The first change of the node by another actor after `seq` (C-11).
-    let first_later = |node: Option<NodeId>, seq: i64| -> Option<Actor> {
-        let v = others.get(&node?)?;
-        let i = v.partition_point(|x| x.0 <= seq);
-        v.get(i).map(|x| x.1)
+        held
     };
-
+    let entries = picked(&all, agent.id, &req);
+    let others = Others::new(&all, agent.id);
     let mut report = UndoReport {
         dry_run: req.dry_run,
         reverted: Vec::new(),
@@ -200,7 +274,7 @@ pub async fn undo(
         change: None,
     };
     for e in entries {
-        let blocked_by = first_later(e.node_id, e.seq);
+        let blocked_by = others.first_after(e);
         let item = |reason: Option<UndoSkipReason>| UndoItem {
             seq: e.seq,
             node_id: e.node_id,
@@ -228,7 +302,7 @@ pub async fn undo(
             report.reverted.push(item(None));
             continue;
         }
-        match invert(s, ctx, e).await {
+        match invert_held(s, ctx, e, Some(&held)).await {
             Ok(Some(change)) => {
                 report.change = Some(change);
                 report.reverted.push(item(None));
@@ -315,6 +389,16 @@ async fn grantee_of(s: &Services, ctx: &Context, data: &Value) -> Result<Option<
 /// Applies the inverse of one entry as the caller in `ctx`. `Ok(None)` when the entry has no
 /// inverse after all (for example the first version of a file).
 pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Option<ChangeInfo>> {
+    invert_held(s, ctx, e, None).await
+}
+
+/// [`invert`] as a step of an undo that holds a place for its moves.
+async fn invert_held(
+    s: &Services,
+    ctx: &Context,
+    e: &JournalEntry,
+    held: Option<&Admission>,
+) -> Result<Option<ChangeInfo>> {
     use EventType::*;
     let node = || {
         e.node_id
@@ -337,7 +421,7 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         }
         NodeMoved => {
             s.nodes
-                .move_node(
+                .move_admitted(
                     ctx,
                     node()?,
                     MoveRequest {
@@ -346,6 +430,7 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
                         on_conflict: OnConflict::Fail,
                         if_revision: None,
                     },
+                    held,
                 )
                 .await?
                 .change
@@ -1126,5 +1211,196 @@ mod tests {
             .await
             .unwrap();
         assert!(invert(&s, &mc, &created).await.unwrap().is_some());
+    }
+
+    /// An undo with a large move: a user, an agent of the user, a folder of three member links
+    /// that the agent moved from `root` to `to` and then renamed.
+    struct LargeMove {
+        s: Services,
+        h: crate::services::MemoryHandles,
+        ctx: Context,
+        agent: Context,
+        id: AgentId,
+        root: NodeId,
+        to: NodeId,
+        many: NodeId,
+        links: Vec<NodeId>,
+        since: OffsetDateTime,
+    }
+
+    impl LargeMove {
+        async fn new() -> Self {
+            let (s, h) = Services::in_memory_with_handles();
+            let login = crate::identity::VerifiedLogin {
+                issuer: "https://idp.ruum.test".into(),
+                subject: format!("undo-{}", Uuid::now_v7()),
+                email: Some(format!("undo-{}@example.test", Uuid::now_v7())),
+                email_verified: true,
+                name: Some("Undo".into()),
+                id_token: None,
+            };
+            let user = s.identity.upsert_from_login(&login).await.unwrap();
+            let (tenant, _) = s.tenants.list_for_user(user.id).await.unwrap().remove(0);
+            let ctx = Context {
+                tenant: tenant.id,
+                actor: Actor::user(user.id),
+                scope: None,
+                idempotency_key: None,
+            };
+            let agent = s
+                .agents
+                .register(
+                    &ctx,
+                    super::super::NewAgent {
+                        name: "mover".into(),
+                        description: None,
+                        scope: super::super::AgentScope {
+                            subtree: None,
+                            max_role: Role::Manage,
+                            expires_at: None,
+                            budget: Default::default(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let actx = Context {
+                actor: Actor {
+                    actor: crate::actor::PrincipalRef {
+                        kind: crate::actor::PrincipalKind::Agent,
+                        id: agent.id.into(),
+                    },
+                    on_behalf_of: Some(user.id),
+                },
+                scope: Some(agent.scope.as_scope()),
+                ..ctx.clone()
+            };
+            let root = tenant.root_node_id;
+            let mut made = Vec::new();
+            for name in ["To", "Many", "Targets"] {
+                let n = s.nodes.create(&ctx, new_node(root, name, NodeKind::Folder));
+                made.push(n.await.unwrap().value.id);
+            }
+            let (to, many) = (made[0], made[1]);
+            let mut links = Vec::new();
+            for i in 0..3 {
+                let file = new_node(made[2], &format!("t{i}"), NodeKind::File);
+                let target = s.nodes.create(&ctx, file).await.unwrap().value.id;
+                let link = NewNode {
+                    link: Some(crate::nodes::LinkSpec {
+                        target,
+                        kind: crate::nodes::LinkKind::Member,
+                    }),
+                    ..new_node(many, &format!("l{i}"), NodeKind::Link)
+                };
+                links.push(s.nodes.create(&ctx, link).await.unwrap().value.id);
+            }
+            h.nodes.large_turns().set_from(2);
+            let w = Self {
+                since: crate::now(),
+                id: agent.id,
+                agent: actx,
+                s,
+                h,
+                ctx,
+                root,
+                to,
+                many,
+                links,
+            };
+            w.agent_moves(many, to).await;
+            w
+        }
+
+        async fn agent_moves(&self, id: NodeId, parent_id: NodeId) {
+            let req = MoveRequest {
+                parent_id,
+                name: None,
+                on_conflict: Oc::Fail,
+                if_revision: None,
+            };
+            self.s.nodes.move_node(&self.agent, id, req).await.unwrap();
+        }
+
+        async fn undo(&self) -> Result<UndoReport> {
+            let req = UndoRequest {
+                since: Some(self.since),
+                until: None,
+                seqs: None,
+                dry_run: false,
+            };
+            undo(&self.s, &self.ctx, self.id, req).await
+        }
+
+        async fn parent(&self, id: NodeId) -> Option<NodeId> {
+            self.s.nodes.get(&self.ctx, id).await.unwrap().parent_id
+        }
+    }
+
+    /// Without a place for its large move an undo is refused as a whole, before its first change;
+    /// one that gets the place while it waits goes on.
+    #[tokio::test(start_paused = true)]
+    async fn an_undo_waits_for_the_place_of_a_large_move() {
+        let w = LargeMove::new().await;
+        w.s.nodes
+            .rename(&w.agent, w.many, "Renamed".into(), Oc::Fail, None)
+            .await
+            .unwrap();
+        let turns = w.h.nodes.large_turns();
+        let running = turns.take(&w.agent, 3).unwrap();
+        let before = w.s.journal.latest_seq(&w.ctx).await.unwrap();
+        let Err(Error::Api(e)) = w.undo().await else {
+            panic!("the undo is not refused");
+        };
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert!(e.retry_after.is_some_and(|secs| secs > 0));
+        assert_eq!(w.s.journal.latest_seq(&w.ctx).await.unwrap(), before);
+        assert_eq!(w.parent(w.many).await, Some(w.to));
+
+        let ends = async {
+            tokio::time::sleep(PLACE_WAIT / 2).await;
+            drop(running);
+        };
+        let (report, ()) = tokio::join!(w.undo(), ends);
+        let report = report.unwrap();
+        assert_eq!((report.reverted.len(), report.skipped.len()), (2, 0));
+        assert_eq!(w.parent(w.many).await, Some(w.root));
+        assert_eq!(w.s.nodes.get(&w.ctx, w.many).await.unwrap().name, "Many");
+        // The place is free again.
+        assert!(turns.take(&w.ctx, 3).unwrap().is_some());
+    }
+
+    /// What others change while an undo waits is seen: their change stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_the_wait_of_an_undo_stays() {
+        let w = LargeMove::new().await;
+        let running = w.h.nodes.large_turns().take(&w.ctx, 3).unwrap();
+        let ends = async {
+            tokio::time::sleep(PLACE_WAIT / 2).await;
+            w.s.nodes
+                .rename(&w.ctx, w.many, "Mine".into(), Oc::Fail, None)
+                .await
+                .unwrap();
+            drop(running);
+        };
+        let (report, ()) = tokio::join!(w.undo(), ends);
+        let report = report.unwrap();
+        assert!(report.reverted.is_empty(), "{report:?}");
+        assert_eq!(report.skipped[0].reason, Some(UndoSkipReason::ChangedLater));
+        assert_eq!(report.skipped[0].changed_by, Some(w.ctx.actor));
+        assert_eq!(w.parent(w.many).await, Some(w.to));
+    }
+
+    /// An undo of small moves needs no place, also when it brings back what makes the last one
+    /// large.
+    #[tokio::test(start_paused = true)]
+    async fn an_undo_that_makes_its_own_move_large_goes_on() {
+        let w = LargeMove::new().await;
+        w.agent_moves(w.links[0], w.root).await;
+        let _running = w.h.nodes.large_turns().take(&w.ctx, 3).unwrap();
+        let report = w.undo().await.unwrap();
+        assert_eq!((report.reverted.len(), report.skipped.len()), (2, 0));
+        assert_eq!(w.parent(w.links[0]).await, Some(w.many));
+        assert_eq!(w.parent(w.many).await, Some(w.root));
     }
 }

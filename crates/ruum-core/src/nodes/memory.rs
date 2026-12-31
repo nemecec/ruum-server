@@ -16,7 +16,7 @@
 //! deliveries into the [`MemoryTypedNodeStore`] set with [`MemoryNodeStore::set_typed`], under
 //! the write lock of the change, so a delivery exists exactly when its journal entry does.
 
-use super::large::LargeTurns;
+use super::large::{Admission, LargeTurns};
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
 use crate::authz::{self, Authz, ObjectRef, Permission, RelationshipUpdate, tuples};
@@ -981,6 +981,36 @@ impl MemoryNodeStore {
     }
 }
 
+impl MemoryNodeStore {
+    /// The nodes that a copy of `id` makes, parents before children, or why it cannot be copied.
+    fn sources_of_copy(&self, ctx: &Context, id: NodeId) -> Result<Vec<Node>> {
+        let sources: Vec<Node> = {
+            let st = self.st();
+            // Broken links (the target was purged) are not copied; a copy does not descend
+            // into a typed node (its branches stay behind, decision 0004-18).
+            typed::copy_sources(
+                st.subtree(ctx.tenant, id, true)
+                    .iter()
+                    .filter_map(|n| st.rows.get(n).map(|r| r.node.clone()))
+                    .filter(|n| n.link_target.is_none_or(|t| st.row(ctx.tenant, t).is_ok()))
+                    .collect(),
+            )
+        };
+        if sources.first().is_none_or(|n| n.id != id) {
+            return Err(rules::invalid(
+                "the link target is gone; a broken link is not copied",
+            ));
+        }
+        if sources.len() > rules::MAX_COPY_NODES {
+            return Err(rules::invalid(format!(
+                "a copy makes at most {} nodes",
+                rules::MAX_COPY_NODES
+            )));
+        }
+        Ok(sources)
+    }
+}
+
 #[async_trait]
 impl NodeStore for MemoryNodeStore {
     fn set_typed_hooks(&self, hooks: Arc<dyn TypedHooks>) {
@@ -1275,6 +1305,16 @@ impl NodeStore for MemoryNodeStore {
         id: NodeId,
         req: MoveRequest,
     ) -> Result<Written<Node>> {
+        self.move_admitted(ctx, id, req, None).await
+    }
+
+    async fn move_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: MoveRequest,
+        held: Option<&Admission>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let row = self.live(ctx.tenant, id)?;
         self.require(ctx, id, Role::Manage).await?;
@@ -1308,7 +1348,7 @@ impl NodeStore for MemoryNodeStore {
             let targets =
                 self.st()
                     .subtree_member_targets(ctx.tenant, id, self.max_move_links())?;
-            let turn = self.large.take(ctx, targets.len())?;
+            let turn = self.large.take_in(ctx, held, targets.len())?;
             let list: Vec<NodeId> = targets.iter().copied().collect();
             rules::require_share_targets(&*self.authz, self, ctx, &list).await?;
             (targets, turn)
@@ -1417,7 +1457,35 @@ impl NodeStore for MemoryNodeStore {
         })
     }
 
+    async fn admit(&self, ctx: &Context, id: NodeId, work: LargeWork) -> Result<Admission> {
+        let items = match work {
+            LargeWork::Move => {
+                self.row(ctx.tenant, id)?;
+                self.require(ctx, id, Role::Manage).await?;
+                self.st()
+                    .subtree_member_targets(ctx.tenant, id, self.max_move_links())?
+                    .len()
+            }
+            LargeWork::Copy => {
+                self.live(ctx.tenant, id)?;
+                self.require(ctx, id, Role::View).await?;
+                self.sources_of_copy(ctx, id)?.len()
+            }
+        };
+        self.large.admit(ctx, items)
+    }
+
     async fn copy(&self, ctx: &Context, id: NodeId, req: CopyRequest) -> Result<Written<Node>> {
+        self.copy_admitted(ctx, id, req, None).await
+    }
+
+    async fn copy_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&Admission>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
         self.live(ctx.tenant, id)?;
@@ -1425,35 +1493,18 @@ impl NodeStore for MemoryNodeStore {
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx.tenant, req.parent_id)?;
         typed::check_parent(&dest.node, "the new parent is not a folder")?;
-        let sources: Vec<Node> = {
-            let st = self.st();
-            if req.parent_id == id || st.ancestors(ctx.tenant, req.parent_id)?.contains(&id) {
-                return Err(rules::invalid(
-                    "a folder cannot be copied into itself or its own subtree",
-                ));
-            }
-            // Broken links (the target was purged) are not copied; a copy does not descend
-            // into a typed node (its branches stay behind, decision 0004-18).
-            typed::copy_sources(
-                st.subtree(ctx.tenant, id, true)
-                    .iter()
-                    .filter_map(|n| st.rows.get(n).map(|r| r.node.clone()))
-                    .filter(|n| n.link_target.is_none_or(|t| st.row(ctx.tenant, t).is_ok()))
-                    .collect(),
-            )
-        };
-        if sources.first().is_none_or(|n| n.id != id) {
+        if req.parent_id == id
+            || self
+                .st()
+                .ancestors(ctx.tenant, req.parent_id)?
+                .contains(&id)
+        {
             return Err(rules::invalid(
-                "the link target is gone; a broken link is not copied",
+                "a folder cannot be copied into itself or its own subtree",
             ));
         }
-        if sources.len() > rules::MAX_COPY_NODES {
-            return Err(rules::invalid(format!(
-                "a copy makes at most {} nodes",
-                rules::MAX_COPY_NODES
-            )));
-        }
-        let _large = self.large.take(ctx, sources.len())?;
+        let sources = self.sources_of_copy(ctx, id)?;
+        let _large = self.large.take_in(ctx, held, sources.len())?;
         let content = self.content.get().cloned();
         if content.is_none()
             && sources
