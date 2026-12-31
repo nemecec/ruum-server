@@ -5702,6 +5702,15 @@ pub(crate) async fn release_starts_are_records_of_their_tenant(h: &dyn Harness) 
     let soon = crate::now() + time::Duration::seconds(1);
     assert!(!s.release_start_open(a, n, failed, soon).await.unwrap());
     assert_eq!(strays(soon).await, [(a, n, failed, true)]);
+    // Its instance can still come, so a purge waits for the lease of a start after that.
+    assert_eq!(runs(a, n).await, [(failed, Environment::Live, true)]);
+    let past = Uuid::now_v7();
+    let lease = crate::apps::sandboxes::SLOT_LEASE;
+    s.open_release_start(a, n, past, crate::now() - lease)
+        .await
+        .unwrap();
+    assert!(runs(a, n).await.contains(&(past, Environment::Live, false)));
+    s.end_release_start(a, past).await.unwrap();
     // It stays at the tenant's next start too. One that no sweep ended for long goes; others stay.
     let long = RELEASE_START_KEPT + time::Duration::seconds(1);
     let stale = Uuid::now_v7();

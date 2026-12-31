@@ -2359,7 +2359,8 @@ impl AppStore for PgAppStore {
                and (d.id = a.live_deployment_id or (d.environment = 'preview' \
                 and d.state in ('pending', 'running', 'ready'))))) \
              union all \
-             select r.deployment_id, 'live', null, null, true, r.expires_at > now() \
+             select r.deployment_id, 'live', null, null, true, \
+             r.expires_at + make_interval(secs => $3) > now() \
              from app_release_starts r where r.tenant_id = $1 and r.app_node_id = $2 \
              and not exists (select 1 from app_deployments d \
               where d.tenant_id = r.tenant_id and d.id = r.deployment_id) \
@@ -2367,6 +2368,7 @@ impl AppStore for PgAppStore {
         )
         .bind(tenant)
         .bind(app)
+        .bind(crate::apps::sandboxes::SLOT_LEASE.as_secs_f64())
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
