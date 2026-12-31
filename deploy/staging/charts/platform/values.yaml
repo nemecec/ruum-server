@@ -27,6 +27,10 @@ spicedb:
   resources:
     requests: { cpu: 50m, memory: 128Mi }
     limits: { memory: 256Mi }
+  # The Job that brings the datastore to the schema of the image.
+  migrateResources:
+    requests: { cpu: 10m, memory: 64Mi }
+    limits: { memory: 256Mi }
 
 mailpit:
   image: axllent/mailpit:v1.32.0
@@ -48,6 +52,9 @@ blobCopy:
 
 # The private subnet of the nodes and the load balancer (tofu/cluster).
 nodeSubnet: 10.20.1.0/24
+# The private address of the load balancer (tofu/cluster, lb_ip): users' connections and its health
+# checks come to the edge from this one address (ops/edge-source-check.sh reads it on the nodes).
+loadBalancerIP: 10.20.1.5
 
 # The deploy controller (backlog O-34): ghcr.io/nemecec/ruum-deploy-controller@sha256:<digest>.
 # k8s/apply.sh sets it from the commit that secrets-push.sh passes, after the provenance check.

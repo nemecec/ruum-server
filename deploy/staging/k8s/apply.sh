@@ -124,7 +124,8 @@ done
 # No platform step while a deploy runs (review of O-34, change 3): the step replaces the
 # controller pod, and a deploy cut in the middle of helm upgrade leaves the release
 # pending-upgrade and the deploy lock held. The Lease can only be written by the controller; a
-# Running request counts while it is younger than one deploy can last (the deployer can create
+# Running request counts while it is younger than one deploy can last (5 minutes of waiting and the time that
+# the controller's pod has to stop, tests/platform-safe.sh compares them; the deployer can create
 # a request that looks Running, so an old one does not block the step forever).
 running_deploy() {
   local now lease until
@@ -139,7 +140,7 @@ running_deploy() {
   k -n ruum-deploy get configmaps -l ruum.space/release-request=true -o json 2>/dev/null |
     jq -r --argjson now "$now" '.items[]
       | select(.metadata.annotations["ruum.space/phase"] == "Running")
-      | select((.metadata.creationTimestamp | fromdateiso8601) > $now - 3900)
+      | select((.metadata.creationTimestamp | fromdateiso8601) > $now - 4620)
       | "the release request \(.metadata.name) is Running"' 2>/dev/null | head -1 | grep . && return 0
   return 1
 }

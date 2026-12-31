@@ -495,7 +495,12 @@ spec:
           podSelector:
             matchLabels: { app: ruum-runtime-api }
 ---
-# The edge: from the load balancer over the private network (proxy protocol from 10.20.1.5).
+{{- if not (regexMatch "^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$" (toString .Values.loadBalancerIP)) }}
+{{- fail "loadBalancerIP must be the one private IPv4 address of the load balancer (tofu/cluster, lb_ip)" }}
+{{- end }}
+# The edge: only from the load balancer's own private address, no other host of the node subnet.
+# The Services of the edge keep the source address (externalTrafficPolicy Local, charts/ruum). The
+# kubelet's probes need no rule: a node always reaches its own pods.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -507,7 +512,7 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - ipBlock: { cidr: {{ .Values.nodeSubnet }} }
+        - ipBlock: { cidr: {{ .Values.loadBalancerIP }}/32 }
       ports:
         - { protocol: TCP, port: 8080 }
         - { protocol: TCP, port: 8443 }

@@ -3403,6 +3403,13 @@ if [[ $have_docker == 1 ]]; then
       -c "revoke all on function ruum_gateway_trace_claim(uuid[], bytea[], bytea[], bigint[], integer, integer) from public" >/dev/null
     expect 0 "the gateway grants apply with the trace claim (migration 0073)" ggrants
     expect 0 "ruum_gateway executes ruum_gateway_trace_claim" pq -d ruum -c "set role ruum_gateway" -c "select ruum_gateway_trace_claim('{}', '{}', '{}', '{}', 1, 1)"
+    # Card CTRLSAFE: every other schema is closed to the role.
+    pq -d ruum -c "create schema other" -c "create function other.f() returns int language sql security definer as \$\$ select 1 \$\$" >/dev/null
+    expect 0 "the gateway grants apply next to a schema that ruum_gateway cannot use" ggrants
+    expect 1 "ruum_gateway reaches nothing in it" pq -d ruum -c "set role ruum_gateway" -c "select other.f()"
+    pq -d ruum -c "grant usage on schema other to public" >/dev/null
+    expect 3 "the gateway grants fail when ruum_gateway may use another schema" ggrants
+    pq -d ruum -c "drop schema other cascade" >/dev/null 2>&1
     pq -d postgres -c "grant ruum_app to ruum_gateway" >/dev/null
     expect 3 "the gateway grants fail when ruum_gateway is a member of ruum_app" ggrants
     docker rm -f -v "$pgc" >/dev/null 2>&1 # -v: its data is an anonymous volume (card OPS-10)
@@ -3444,6 +3451,20 @@ nats_left="$(grep -rilE 'nats/nats|NATS_(CHART|RUUM|URL)|nats-auth|nats\.nats' "
 nr="$(grep -nF 'bash "$STG/ops/nats-remove.sh" workload' "$STG/k8s/apply.sh" | cut -d: -f1)" nh="$(grep -nE '^helmfile ' "$STG/k8s/apply.sh" | head -1 | cut -d: -f1)"
 [[ -n "$nr" && -n "$nh" && "$nr" -lt "$nh" ]] && ! grep -v '^ *#' "$STG/k8s/apply.sh" | grep -q 'nats-remove.sh" volume' &&
   ok "apply.sh removes the NATS workload before the platform chart, and never its volume" || bad "apply.sh: the NATS workload does not go before the first helmfile call, or its volume goes too"
+# Card CTRLSAFE: who reaches the edge, the SpiceDB migration Job, where the registry goes, the time
+# that the deploy controller needs to stop (tests/platform-safe.sh).
+echo "== platform rules (card CTRLSAFE)"
+safe=""
+if declare -F dcp >/dev/null; then
+  safe="$TMP/platform-safe"; mkdir -p "$safe"; cp "$TMP/ruum.yaml" "$safe/ruum.yaml"
+  for r in "platform" "again" "digest --set spicedb.image=authzed/spicedb:v1.56.2@sha256:$(printf '%064d' 7)" "changed --set spicedb.migrateResources.limits.memory=300Mi"; do
+    # shellcheck disable=SC2086 # the words of $r are arguments
+    set -- $r; f="$1"; shift
+    expect 0 "render charts/platform ($f)" dcp "$@"; cp "$TMP/out" "$safe/$f.yaml"
+  done
+  for v in 10.20.1.0/24 10.20.1.256 ""; do expect 1 "charts/platform refuses '$v' as the load balancer's address" dcp --set-string "loadBalancerIP=$v"; done
+fi
+bash "$HERE/platform-safe.sh" ${safe:+"$safe"} || bad "platform-safe: tests/platform-safe.sh failed (above)"
 # Card SBX-1: the first-sandbox checks (ops/first-sandbox-check.sh, README "Turning the Kubernetes
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"

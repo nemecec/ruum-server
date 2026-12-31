@@ -51,8 +51,9 @@ acme:
 # `deploy/staging/tool.sh --port 8080 kubectl -n auth port-forward --address 0.0.0.0 svc/zitadel 8080`).
 adminSources: []
 
-# The load balancer's private subnet: the only source allowed to send proxy protocol headers.
-proxyProtocolFrom: 10.20.1.0/24
+# The load balancer's private address (tofu/cluster, lb_ip): the only source whose proxy protocol
+# header says who the client is. charts/platform lets only this address reach the edge.
+proxyProtocolFrom: 10.20.1.5/32
 
 server:
   # Only ops/deploy-chart.sh sets it, for the steps that run a runtime API from before card RT-SEC:
