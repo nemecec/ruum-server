@@ -326,16 +326,16 @@ impl Instances {
             .lock()
             .expect("targets")
             .get(&st.identity.deployment)?;
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        std_listener.set_nonblocking(true).ok()?;
-        let port = std_listener.local_addr().ok()?.port();
+        // Bound from the start: nobody else on this machine gets the port meanwhile. Nothing listens
+        // on it before the delay is over, so until then a connection is refused.
+        let socket = tokio::net::TcpSocket::new_v4().ok()?;
+        socket.bind(([127, 0, 0, 1], 0).into()).ok()?;
+        let port = socket.local_addr().ok()?.port();
         let delay = *self.listen_delay.lock().expect("listen delay");
-        // With a listen delay the port is closed (nothing listens) until the app is up.
-        let early = if delay.is_zero() {
-            Some(tokio::net::TcpListener::from_std(std_listener).ok()?)
+        let (early, late) = if delay.is_zero() {
+            (Some(socket.listen(1024).ok()?), None)
         } else {
-            drop(std_listener);
-            None
+            (None, Some(socket))
         };
         let me = self.clone();
         let id = st.id;
@@ -345,15 +345,16 @@ impl Instances {
             .expect("ports")
             .insert(id, (port, Vec::new()));
         let accept = tokio::spawn(async move {
-            let listener = match early {
-                Some(l) => l,
-                None => {
+            let listener = match (early, late) {
+                (Some(l), _) => l,
+                (None, Some(socket)) => {
                     tokio::time::sleep(delay).await;
-                    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    match socket.listen(1024) {
                         Ok(l) => l,
                         Err(_) => return,
                     }
                 }
+                (None, None) => return,
             };
             while let Ok((mut inbound, _)) = listener.accept().await {
                 let t = tokio::spawn(async move {
