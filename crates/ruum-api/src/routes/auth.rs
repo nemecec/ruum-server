@@ -17,8 +17,9 @@ use axum::routing::{delete, get, patch, post};
 use ruum_core::audit::events;
 use ruum_core::identity::page_language::PageLanguage;
 use ruum_core::identity::{
-    CSRF_COOKIE, LOGIN_COOKIE, LOGIN_COOKIE_PREFIX, LOGIN_SECONDS, LoginStart, SESSION_COOKIE,
-    SESSION_DAYS, secret,
+    CSRF_COOKIE, LINK_FLOW_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_PREFIX, LOGIN_SECONDS,
+    LinkIdentityOutcome, LoginStart, NewIdentityLinkFlow, SESSION_COOKIE, SESSION_DAYS,
+    fresh_sign_in_required, is_fresh_sign_in, secret,
 };
 use ruum_core::{ApiError, AppPasswordId, Error, ErrorCode, PrincipalKind};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,11 @@ const LOGIN_COOKIE_MAX: usize = 4000;
 /// nobody in after that; it only tells the page of the late callback where the person was going
 /// ([`read_login_flow`], backlog T-562). Provisional, not measured.
 const LOGIN_KEEP_SECONDS: i64 = 4 * 3600;
+/// How long the browser keeps a link flow cookie: a little longer than the flow, for the page of a late
+/// callback. The browser does not send these cookies to `startIdentityLink` (their path is
+/// [`LOGIN_COOKIE_PATH`]), so that route cannot clear old ones as the login route does. A short life and
+/// the limit of link starts per person keep them few.
+const LINK_KEEP_SECONDS: i64 = LINK_FLOW_SECONDS + 300;
 /// The path of the sign-in state cookies.
 const LOGIN_COOKIE_PATH: &str = "/v1/auth";
 
@@ -52,6 +58,11 @@ pub fn router() -> Router<AppState> {
         .route("/v1/me", get(get_me))
         .route("/v1/me/preferences", patch(update_my_preferences))
         .route("/v1/me/identities", get(list_my_identities))
+        .route("/v1/me/identities/link", post(start_identity_link))
+        .route(
+            "/v1/me/identities/{identity_id}",
+            delete(remove_my_identity),
+        )
         .route("/v1/me/sessions", get(list_my_sessions))
         .route("/v1/me/sessions/{session_id}", delete(end_session))
         .route(
@@ -111,7 +122,46 @@ fn valid_return_to(r: &str) -> bool {
             && !r.chars().any(|c| c.is_control()))
 }
 
-/// The sealed content of a sign-in flow cookie: the start of the login and when it began.
+/// Extra fields on [`LoginFlow`] when the OIDC flow is linking an extra identity to an already
+/// signed-in account (card A-34). Absent for ordinary sign-in flows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct LinkTarget {
+    pub user_id: ruum_core::UserId,
+    pub session_id: Uuid,
+    /// The provider that the person picked, for the page of a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idp: Option<Idp>,
+}
+
+/// The `idp` values of the contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Idp {
+    Google,
+    Microsoft,
+    Passkey,
+}
+
+impl Idp {
+    fn parse(idp: &str) -> Option<Idp> {
+        match idp {
+            "google" => Some(Idp::Google),
+            "microsoft" => Some(Idp::Microsoft),
+            "passkey" => Some(Idp::Passkey),
+            _ => None,
+        }
+    }
+}
+
+/// The purpose of the seal of a sign-in flow.
+const SIGN_IN_PURPOSE: &str = "login";
+/// The purpose of the seal of a link flow. The two flows share the callback and the form of the
+/// cookie name, but never the seal: a server of the previous release cannot open a link flow, so it
+/// refuses the callback and signs nobody in with the new identity.
+const LINK_PURPOSE: &str = "identity_link";
+
+/// The sealed content of a sign-in (or identity-link) flow cookie: the start of the login and
+/// when it began.
 #[derive(Serialize, Deserialize)]
 struct LoginFlow {
     #[serde(flatten)]
@@ -122,15 +172,23 @@ struct LoginFlow {
     /// The language that the sign-in was started with, for the page of a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<PageLanguage>,
+    /// Present only when this flow is linking an extra identity to an existing signed-in session
+    /// (card A-34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<LinkTarget>,
 }
 
-/// Seals a sign-in flow for its cookie. `None` when the cookie would be longer than
+/// Seals a flow for its cookie, a link flow with a purpose of its own. `None` when the cookie would be longer than
 /// [`LOGIN_COOKIE_MAX`]: only a very long `return_to` makes it so.
 fn seal_login_flow(state: &AppState, name: &str, flow: &LoginFlow) -> ApiResult<Option<String>> {
+    let (purpose, seconds) = match flow.link {
+        Some(_) => (LINK_PURPOSE, LINK_FLOW_SECONDS),
+        None => (SIGN_IN_PURPOSE, LOGIN_SECONDS),
+    };
     let sealed = state.services.tokens.seal(
-        "login",
+        purpose,
         &serde_json::to_value(flow).map_err(|e| Error::Internal(e.to_string()))?,
-        LOGIN_SECONDS,
+        seconds,
     )?;
     Ok((name.len() + 1 + sealed.len() <= LOGIN_COOKIE_MAX).then_some(sealed))
 }
@@ -150,6 +208,7 @@ pub(crate) fn sign_in_can_return_to(state: &AppState, return_to: &str) -> ApiRes
         },
         issued_ms: i64::MAX,
         language: Some(PageLanguage::Et),
+        link: None,
     };
     Ok(seal_login_flow(state, &login_cookie_name(&random), &flow)?.is_some())
 }
@@ -185,22 +244,31 @@ fn request_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Opens a sealed sign-in flow. `None` when the seal is not valid or has expired.
+/// Opens a sealed flow. `None` when the seal is not valid or has expired.
 fn open_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
-    state
-        .services
-        .tokens
-        .open("login", sealed)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
+    unseal_flow(state, sealed, 0)
 }
 
 /// The same for a flow that may have ended: only for the way back and to count the cookies. Never sign
 /// somebody in with it.
 fn read_login_flow(state: &AppState, sealed: &str) -> Option<LoginFlow> {
-    let late = LOGIN_KEEP_SECONDS - LOGIN_SECONDS;
-    let flow = state.services.tokens.open_late("login", sealed, late);
-    flow.ok().and_then(|v| serde_json::from_value(v).ok())
+    unseal_flow(state, sealed, LOGIN_KEEP_SECONDS - LOGIN_SECONDS)
+}
+
+/// The purpose of the seal says what a flow does: a sign-in flow never carries a link target, and a
+/// link flow always does.
+fn unseal_flow(state: &AppState, sealed: &str, late: i64) -> Option<LoginFlow> {
+    let open = |purpose: &str| -> Option<LoginFlow> {
+        let value = state
+            .services
+            .tokens
+            .open_late(purpose, sealed, late)
+            .ok()?;
+        serde_json::from_value(value).ok()
+    };
+    open(SIGN_IN_PURPOSE)
+        .filter(|flow| flow.link.is_none())
+        .or_else(|| open(LINK_PURPOSE).filter(|flow| flow.link.is_some()))
 }
 
 /// The `Set-Cookie` values that clear sign-in cookies before a new flow starts: the legacy
@@ -533,6 +601,7 @@ async fn start_platform_login(
         issued_ms: i64::try_from(ruum_core::now().unix_timestamp_nanos() / 1_000_000)
             .unwrap_or(i64::MAX),
         language,
+        link: None,
     };
     let name = login_cookie_name(&flow.start.state);
     let Some(sealed) = seal_login_flow(state, &name, &flow)? else {
@@ -604,6 +673,19 @@ impl<E: Into<HttpError>> From<E> for CallbackError {
     }
 }
 
+/// Appends `key=val` to a relative path while preserving any existing query string or fragment.
+fn append_query_param(path: &str, key: &str, val: &str) -> String {
+    let (base, frag) = match path.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (path, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    match frag {
+        Some(f) => format!("{base}{sep}{key}={val}#{f}"),
+        None => format!("{base}{sep}{key}={val}"),
+    }
+}
+
 /// The page of a failed callback. The flow of this callback, when the browser still has it, says
 /// where to go after the next sign-in and in which language.
 async fn callback_page(
@@ -613,18 +695,28 @@ async fn callback_page(
     flow: Option<LoginFlow>,
 ) -> Response {
     let answer = failed.error.into_response();
-    let problem = match failed.problem {
-        Problem::Expired => match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
-            Some(secret)
-                if ruum_core::identity::auth::authenticate_session(&state.services, &secret)
+    let is_link = flow.as_ref().is_some_and(|f| f.link.is_some());
+    let problem = match (failed.problem, is_link) {
+        (Problem::Expired, true) => Problem::LinkExpired,
+        (Problem::Cancelled, true) => Problem::LinkCancelled,
+        (Problem::Failed, true) => Problem::LinkFailed,
+        (Problem::NotInvited, true) => Problem::LinkNotInvited,
+        (Problem::Expired, false) => {
+            match cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
+                Some(secret)
+                    if ruum_core::identity::auth::authenticate_session(
+                        &state.services,
+                        &secret,
+                    )
                     .await
                     .is_ok() =>
-            {
-                Problem::SignedInAlready
+                {
+                    Problem::SignedInAlready
+                }
+                _ => Problem::Expired,
             }
-            _ => Problem::Expired,
-        },
-        other => other,
+        }
+        (other, _) => other,
     };
     let asked = flow.as_ref().and_then(|f| f.language);
     let return_to = flow.map(|f| f.start.return_to);
@@ -686,6 +778,31 @@ pub async fn login_callback(
     res
 }
 
+/// The allow-list of a closed server (staging, review 1 B-5): an address that is not on it gets no
+/// user, no personal tenant and no session. An identity that could not sign in is not linked either
+/// (card A-34): the person could take it for a way in and remove the one that works.
+fn check_invited(
+    state: &AppState,
+    login: &ruum_core::identity::VerifiedLogin,
+) -> Result<(), CallbackError> {
+    match &state.config.signup {
+        Some(list) if !list.allows(login.email.as_deref(), login.email_verified) => {
+            Err(login_refused(
+                "email_not_allowed",
+                Problem::NotInvited,
+                HttpError(Error::Api(
+                    ApiError::new(
+                        ErrorCode::Unauthenticated,
+                        "this server is open only to invited addresses, and yours is not one of them",
+                    )
+                    .with_hint("ask the operator to add your address to the allow-list"),
+                )),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The callback without the clearing of the flow cookie. `flow_cookie` is the name of the state
 /// cookie of the flow that the `state` parameter names.
 async fn finish_callback(
@@ -724,18 +841,17 @@ async fn finish_callback(
                 ),
             )
         })?;
-    let start: LoginStart = open_login_flow(state, &sealed)
-        .map(|flow| flow.start)
-        .ok_or_else(|| {
-            login_refused(
-                "state_invalid",
-                Problem::Expired,
-                bad_request(
-                    "the sign-in state is not valid or has expired",
-                    "start the sign-in again at /v1/auth/login",
-                ),
-            )
-        })?;
+    let flow = open_login_flow(state, &sealed).ok_or_else(|| {
+        login_refused(
+            "state_invalid",
+            Problem::Expired,
+            bad_request(
+                "the sign-in state is not valid or has expired",
+                "start the sign-in again at /v1/auth/login",
+            ),
+        )
+    })?;
+    let start = flow.start;
     let state_param = q.state.unwrap_or_default();
     if !secret::constant_time_eq(state_param.as_bytes(), start.state.as_bytes()) {
         return Err(login_refused(
@@ -754,6 +870,9 @@ async fn finish_callback(
             bad_request("the code is missing", "start the sign-in again"),
         )
     })?;
+    if let Some(target) = flow.link {
+        return finish_link_callback(state, headers, start, &code, target).await;
+    }
     let login = state
         .services
         .oidc
@@ -763,24 +882,8 @@ async fn finish_callback(
             let (reason, problem) = code_failure(&e);
             login_refused(reason, problem, HttpError(e))
         })?;
-    // The allow-list of a closed server (staging, review 1 B-5): an address that is not on it
-    // gets no user, no personal tenant and no session. The check runs before the upsert, so
-    // nothing is written for a refused address.
-    if let Some(list) = &state.config.signup
-        && !list.allows(login.email.as_deref(), login.email_verified)
-    {
-        return Err(login_refused(
-            "email_not_allowed",
-            Problem::NotInvited,
-            HttpError(Error::Api(
-                ApiError::new(
-                    ErrorCode::Unauthenticated,
-                    "this server is open only to invited addresses, and yours is not one of them",
-                )
-                .with_hint("ask the operator to add your address to the allow-list"),
-            )),
-        ));
-    }
+    // The check runs before the upsert, so nothing is written for a refused address.
+    check_invited(state, &login)?;
     let user = state.services.identity.upsert_from_login(&login).await?;
     let user_agent = headers
         .get(USER_AGENT)
@@ -793,6 +896,25 @@ async fn finish_callback(
         .identity
         .create_session_signed_in(user.id, user_agent, &login.issuer, &login.subject)
         .await?;
+    // The person can remove this identity while the sign-in runs. The removal ends the sessions
+    // that it finds; one that started without the identity ends here (card A-34).
+    let identity = state.services.identity.session_identity(session.id).await?;
+    if identity.is_none() {
+        // Not found: the removal ended it.
+        let _ = state
+            .services
+            .identity
+            .end_session(user.id, session.id)
+            .await;
+        return Err(login_refused(
+            "identity_removed",
+            Problem::Expired,
+            HttpError(ruum_core::identity::unauthenticated(
+                "this way to sign in was removed",
+                "sign in again",
+            )),
+        ));
+    }
     if let Err(e) = events::sign_in(
         state.services.audit.as_ref(),
         user.home_tenant_id,
@@ -840,6 +962,129 @@ async fn finish_callback(
         ],
     )?;
     Ok(done)
+}
+
+/// Completes the link-mode branch of `GET /v1/auth/callback` (card A-34, design 4.2.1).
+///
+/// Protects against:
+/// 1. A link started by somebody else: requires a live `ruum_session` cookie belonging to the
+///    exact `(user_id, session_id)` sealed in the flow cookie and stored in `identity_link_flows`.
+/// 2. A session that ended meanwhile: checked via `authenticate_session`, checked when spending
+///    the server-side flow, and re-checked `for share` inside `link_identity`.
+/// 3. Callback replay across replicas or concurrent requests: `consume_identity_link_flow` spends
+///    the flow row atomically before the OIDC code is exchanged.
+/// 4. Taking another account's identity or trusting an unverified email: enforced inside
+///    `link_identity`.
+/// 5. An identity that this server would not let in: the allow-list, as for a sign-in.
+async fn finish_link_callback(
+    state: &AppState,
+    headers: &HeaderMap,
+    start: LoginStart,
+    code: &str,
+    target: LinkTarget,
+) -> Result<Response, CallbackError> {
+    let session_secret = cookie(headers, SESSION_COOKIE)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            login_refused(
+                "link_session_ended",
+                Problem::LinkSessionEnded,
+                HttpError(ruum_core::identity::unauthenticated(
+                    "your session has ended",
+                    "sign in again and try from your account page",
+                )),
+            )
+        })?;
+    let who = ruum_core::identity::auth::authenticate_session(&state.services, &session_secret)
+        .await
+        .map_err(|e| {
+            login_refused(
+                "link_session_ended",
+                Problem::LinkSessionEnded,
+                HttpError(e),
+            )
+        })?;
+    if who.user() != Some(target.user_id) || who.session_id != Some(target.session_id) {
+        return Err(login_refused(
+            "link_session_mismatch",
+            Problem::LinkExpired,
+            HttpError(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "this link request belongs to another session",
+                )
+                .with_hint("start again from your account page"),
+            )),
+        ));
+    }
+    let spent = state
+        .services
+        .identity
+        .consume_identity_link_flow(target.user_id, target.session_id, &start.state)
+        .await
+        .map_err(|e| CallbackError {
+            problem: Problem::LinkFailed,
+            error: HttpError(e),
+        })?;
+    if !spent {
+        return Err(login_refused(
+            "link_flow_used",
+            Problem::LinkExpired,
+            bad_request(
+                "this link request has expired or was already used",
+                "start again from your account page",
+            ),
+        ));
+    }
+    let login = state
+        .services
+        .oidc
+        .finish_login(code, &start)
+        .await
+        .map_err(|e| {
+            let (reason, problem) = code_failure(&e);
+            let problem = match problem {
+                Problem::Expired => Problem::LinkExpired,
+                _ => Problem::LinkFailed,
+            };
+            login_refused(reason, problem, HttpError(e))
+        })?;
+    check_invited(state, &login)?;
+    let outcome = state
+        .services
+        .identity
+        .link_identity(target.user_id, target.session_id, &login, &current_client())
+        .await
+        .map_err(|e| {
+            let api = e.to_api();
+            match api.code {
+                ErrorCode::Conflict => login_refused(
+                    "link_already_taken",
+                    Problem::LinkAlreadyTaken(target.idp),
+                    HttpError(e),
+                ),
+                ErrorCode::Unauthenticated => login_refused(
+                    "link_session_ended",
+                    Problem::LinkSessionEnded,
+                    HttpError(e),
+                ),
+                _ => CallbackError {
+                    problem: Problem::LinkFailed,
+                    error: HttpError(e),
+                },
+            }
+        })?;
+    let status_param = match outcome {
+        LinkIdentityOutcome::Linked(_) => "added",
+        LinkIdentityOutcome::AlreadyMine(_) => "already_linked",
+    };
+    let return_to = if valid_return_to(&start.return_to) {
+        start.return_to
+    } else {
+        "/account".into()
+    };
+    let destination = append_query_param(&return_to, "linked", status_param);
+    Ok(redirect(&destination, &[])?)
 }
 
 /// Sign out. `POST /v1/auth/logout` (operationId `logout`).
@@ -1012,8 +1257,188 @@ pub async fn list_my_identities(
     Principal(who): Principal,
 ) -> ApiResult<Json<Value>> {
     let user = require_user(&who)?;
-    let items = state.services.identity.identities_of(user).await?;
+    let identities = state.services.identity.identities_of(user).await?;
+    // Two identities can have the same address: this tells the person which one is in use here.
+    let current = match who.session_id {
+        Some(session) => {
+            let found = state.services.identity.session_identity(session).await?;
+            Some(found.map(|(identity, _)| identity.id))
+        }
+        None => None,
+    };
+    let items = identities
+        .into_iter()
+        .map(|identity| ListedIdentity {
+            current_session: current.map(|c| c == Some(identity.id)),
+            identity,
+        })
+        .collect::<Vec<_>>();
     Ok(Json(json!({ "items": items })))
+}
+
+/// An identity in the answer of `listMyIdentities`.
+#[derive(Serialize)]
+struct ListedIdentity {
+    #[serde(flatten)]
+    identity: ruum_core::identity::Identity,
+    /// Whether the web session that asks began with this identity. Absent without a web session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_session: Option<bool>,
+}
+
+/// Requires a person's interactive web session (not an agent, share link, bearer token, or app
+/// password) for changing sign-in methods (card A-34).
+fn require_web_session_user(
+    who: &ruum_core::identity::Authenticated,
+) -> ApiResult<(ruum_core::UserId, Uuid)> {
+    let user = require_user(who)?;
+    if who.bound_tenant.is_some() || who.scope.is_some() {
+        return Err(HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::PermissionDenied,
+                "sign in with the web interface to change your ways to sign in",
+            )
+            .with_hint("web_session_required"),
+        )));
+    }
+    let session = who.session_id.ok_or_else(|| {
+        HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::PermissionDenied,
+                "sign in with the web interface to change your ways to sign in",
+            )
+            .with_hint("web_session_required"),
+        ))
+    })?;
+    Ok((user, session))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StartIdentityLinkRequest {
+    #[serde(default)]
+    idp: Option<String>,
+    #[serde(default)]
+    return_to: Option<String>,
+    #[serde(default)]
+    ui_locales: Option<String>,
+}
+
+/// Start linking an extra sign-in identity to the signed-in user's account.
+/// `POST /v1/me/identities/link` (operationId `startIdentityLink`).
+///
+/// Requires a live web session created within [`ruum_core::identity::LINK_SIGN_IN_MINUTES`]
+/// (10 minutes, design 4.2.1). Sets the flow cookie bound to this user and session and returns
+/// `{ "authorize_url": "..." }` with `Cache-Control: no-store`.
+pub async fn start_identity_link(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    JsonBody(body): JsonBody<StartIdentityLinkRequest>,
+) -> ApiResult<Response> {
+    let (user, session_id) = require_web_session_user(&who)?;
+    let back_to = body.return_to.unwrap_or_else(|| "/account".into());
+    if !valid_return_to(&back_to) {
+        return Err(bad_request(
+            "return_to must be a relative path of the web UI",
+            "use a path such as /account",
+        ));
+    }
+    let idp = body.idp.as_deref().map(Idp::parse);
+    if idp == Some(None) {
+        return Err(bad_request(
+            "idp must be google, microsoft or passkey",
+            "leave idp out to choose at the identity provider",
+        ));
+    }
+    let language = login_language(body.ui_locales.as_deref())?;
+    let created_at = state
+        .services
+        .identity
+        .session_created_at(user, session_id)
+        .await?
+        .ok_or_else(|| {
+            HttpError(ruum_core::identity::unauthenticated(
+                "your session has ended",
+                "sign in again",
+            ))
+        })?;
+    if !is_fresh_sign_in(created_at, ruum_core::now()) {
+        return Err(HttpError(fresh_sign_in_required()));
+    }
+    let mut start = state
+        .services
+        .oidc
+        .start_link(Some(back_to), body.idp, language)
+        .await?;
+    let authorize_url = std::mem::take(&mut start.authorize_url);
+    let state_value = start.state.clone();
+    let flow = LoginFlow {
+        start,
+        issued_ms: i64::try_from(ruum_core::now().unix_timestamp_nanos() / 1_000_000)
+            .unwrap_or(i64::MAX),
+        language,
+        link: Some(LinkTarget {
+            user_id: user,
+            session_id,
+            idp: idp.flatten(),
+        }),
+    };
+    let name = login_cookie_name(&flow.start.state);
+    let Some(sealed) = seal_login_flow(&state, &name, &flow)? else {
+        return Err(bad_request(
+            "the address to return to after adding a sign-in method is too long",
+            "use a shorter return_to such as /account",
+        ));
+    };
+    state
+        .services
+        .identity
+        .create_identity_link_flow(NewIdentityLinkFlow {
+            user,
+            session: session_id,
+            state: state_value,
+            ttl_seconds: LINK_FLOW_SECONDS,
+        })
+        .await?;
+    let cookie = set_cookie(
+        &state,
+        &name,
+        &sealed,
+        LOGIN_COOKIE_PATH,
+        LINK_KEEP_SECONDS,
+        true,
+    );
+    let mut res = Json(json!({ "authorize_url": authorize_url })).into_response();
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().append(SET_COOKIE, v);
+    }
+    Ok(res)
+}
+
+/// Remove a linked identity from the signed-in user's account.
+/// `DELETE /v1/me/identities/{identity_id}` (operationId `removeMyIdentity`).
+///
+/// Requires a fresh web session (within 10 minutes) and at least one other linked identity
+/// remaining.
+pub async fn remove_my_identity(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    Path(identity_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let (user, session_id) = require_web_session_user(&who)?;
+    let id: Uuid = identity_id
+        .parse()
+        .map_err(|_| HttpError(Error::not_found("identity")))?;
+    state
+        .services
+        .identity
+        .remove_identity(user, session_id, id, &current_client())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Web sessions of the signed-in user. `GET /v1/me/sessions` (operationId `listMySessions`).
@@ -1124,14 +1549,19 @@ pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt;
-    use ruum_core::Services;
     use ruum_core::agents::memory::MemoryAgentStore;
     use ruum_core::agents::oauth::MemoryOAuthServer;
-    use ruum_core::identity::VerifiedLogin;
+    use ruum_core::audit::events::ClientInfo;
+    use ruum_core::error::Result as CoreResult;
     use ruum_core::identity::memory::{
         MemoryArea, MemoryDeps, MemoryIdentityStore, MemoryOidcClient,
     };
+    use ruum_core::identity::{
+        AppPassword, Authenticated, Identity, IdentityStore, Session, User, UserPreferences,
+        VerifiedLogin,
+    };
     use ruum_core::tenants::memory::MemoryTenantStore;
+    use ruum_core::{Context, Services, UserId};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -2776,5 +3206,925 @@ pub(crate) mod tests {
         let failed = call(&app, Method::GET, &uri, &cookie, None).await;
         assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!failed.headers.contains_key("location"));
+    }
+
+    /// Test app with audit log and mailer wired into the in-memory identity store, for card A-34.
+    fn app_with_audit_and_mail() -> (
+        axum::Router,
+        Arc<MemoryOidcClient>,
+        AppState,
+        Arc<ruum_core::tenants::mail::MemoryMailer>,
+    ) {
+        let mut s = Services::in_memory();
+        let oidc = Arc::new(MemoryOidcClient::default());
+        let mailer = Arc::new(ruum_core::tenants::mail::MemoryMailer::default());
+        let area = Arc::new(MemoryArea::new(MemoryDeps {
+            tokens: s.tokens.clone(),
+            audit: Some(s.audit.clone()),
+            mailer: mailer.clone(),
+            ..MemoryDeps::default()
+        }));
+        s.identity = Arc::new(MemoryIdentityStore::new(area.clone()));
+        s.tenants = Arc::new(MemoryTenantStore::new(area.clone()));
+        s.agents = Arc::new(MemoryAgentStore::new(area.clone()));
+        s.oauth = Arc::new(MemoryOAuthServer::new(area));
+        s.oidc = oidc.clone();
+        let state = AppState::new(s, crate::ApiConfig::default());
+        (router(state.clone()), oidc, state, mailer)
+    }
+
+    /// Helper: starts a link flow for a signed-in user and returns `(state, flow_cookie, res)`.
+    async fn start_link(
+        app: &axum::Router,
+        cookie: &str,
+        csrf: &str,
+        body: Value,
+    ) -> (String, String, Res) {
+        let res = call(
+            app,
+            Method::POST,
+            "/v1/me/identities/link",
+            &[("cookie", cookie), ("ruum-csrf", csrf)],
+            Some(body),
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::OK, "{:?}", res.body);
+        assert_eq!(res.headers["cache-control"], "no-store");
+        let auth_url = res.body["authorize_url"].as_str().unwrap();
+        let st = url::Url::parse(auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let fc = login_cookie(&res);
+        (st, fc, res)
+    }
+
+    /// Card A-34: end-to-end link flow adds a second identity, writes audit + email notice,
+    /// keeps the existing session, and handles re-linking the same identity cleanly.
+    #[tokio::test]
+    async fn identity_link_end_to_end_adds_identity_audits_mails_and_handles_relink() {
+        let (app, oidc, state, mailer) = app_with_audit_and_mail();
+        let (cookie, csrf, _user, home) = signed_in(&app, &oidc, "alice-link@example.test").await;
+
+        let (st, fc, start_res) = start_link(
+            &app,
+            &cookie,
+            &csrf,
+            json!({ "idp": "google", "return_to": "/account", "ui_locales": "et" }),
+        )
+        .await;
+        let auth_url = start_res.body["authorize_url"].as_str().unwrap();
+        assert!(auth_url.contains("idp_hint=google"), "{auth_url}");
+        assert!(auth_url.contains("ui_locales=et"), "{auth_url}");
+
+        let extra_login = VerifiedLogin {
+            issuer: MemoryOidcClient::ISSUER.into(),
+            subject: "sub-alice-google".into(),
+            email: Some("alice.google@example.test".into()),
+            email_verified: true,
+            name: Some("Alice".into()),
+            id_token: None,
+        };
+        oidc.add_login("link-code-1", extra_login.clone());
+        let cb_cookies = format!("{cookie}; {fc}");
+        let cb = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=link-code-1&state={st}"),
+            &[("cookie", &cb_cookies)],
+            None,
+        )
+        .await;
+        assert_eq!(cb.status, StatusCode::FOUND, "{:?}", cb.body);
+        assert_eq!(cb.headers["location"], "/account?linked=added");
+        assert_eq!(cookie_value(&cb, "ruum_session"), "");
+        assert_eq!(cleared(&cb), vec![super::login_cookie_name(&st)]);
+
+        let ids = call(
+            &app,
+            Method::GET,
+            "/v1/me/identities",
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(ids.status, StatusCode::OK);
+        assert_eq!(ids.body["items"].as_array().unwrap().len(), 2);
+
+        let audit_rows = audit_of(&state, home).await;
+        let linked_audit: Vec<_> = audit_rows
+            .iter()
+            .filter(|e| e["action"] == "auth.identity_linked")
+            .collect();
+        assert_eq!(linked_audit.len(), 1);
+        assert_eq!(linked_audit[0]["data"]["by"], "explicit_link");
+
+        let sent = mailer.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "alice-link@example.test");
+        assert!(
+            sent[0].body.contains("account settings"),
+            "{}",
+            sent[0].body
+        );
+
+        // Linking the same identity again is a no-op with `linked=already_linked`.
+        let (st2, fc2, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("link-code-2", extra_login);
+        let cb2 = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=link-code-2&state={st2}"),
+            &[("cookie", &format!("{cookie}; {fc2}"))],
+            None,
+        )
+        .await;
+        assert_eq!(cb2.status, StatusCode::FOUND);
+        assert_eq!(cb2.headers["location"], "/account?linked=already_linked");
+        assert_eq!(mailer.sent().len(), 1);
+    }
+
+    /// Card A-34: CSRF is required on POST/DELETE, and bearer tokens cannot change sign-in methods.
+    #[tokio::test]
+    async fn identity_link_and_remove_require_web_session_and_csrf() {
+        let (app, oidc, state, _) = app_with_audit_and_mail();
+        let (cookie, _csrf, user, _) = signed_in(&app, &oidc, "csrf-link@example.test").await;
+        let id = state.services.identity.identities_of(user).await.unwrap()[0].id;
+
+        // Missing Ruum-Csrf header is refused.
+        let r = call(
+            &app,
+            Method::POST,
+            "/v1/me/identities/link",
+            &[("cookie", &cookie)],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let r = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{id}"),
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+        // A user bearer token (not a web session) is refused.
+        let token =
+            ruum_core::identity::issue_user_token(state.services.tokens.as_ref(), user, 300)
+                .unwrap();
+        let bearer = format!("Bearer {token}");
+        let r = call(
+            &app,
+            Method::POST,
+            "/v1/me/identities/link",
+            &[("authorization", &bearer)],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body["error"]["hint"], "web_session_required");
+        let r = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{id}"),
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body["error"]["hint"], "web_session_required");
+    }
+
+    /// Card A-34 security checks: attacker-started link (cross-session), callback replay, and
+    /// session ended meanwhile.
+    #[tokio::test]
+    async fn identity_link_blocks_other_session_replay_and_ended_session() {
+        let (app, oidc, state, _) = app_with_audit_and_mail();
+        let (alice_cookie, alice_csrf, alice, _) =
+            signed_in(&app, &oidc, "alice-sec@example.test").await;
+        let (bob_cookie, _bob_csrf, bob, _) = signed_in(&app, &oidc, "bob-sec@example.test").await;
+        let (alice_s2, _) = sign_in(&app, &oidc, "alice-sec@example.test").await;
+
+        // 1. Link started by Alice cannot be completed in Bob's session or another session of Alice.
+        let (st, fc, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
+        oidc.add_login(
+            "hijack-code",
+            VerifiedLogin {
+                issuer: MemoryOidcClient::ISSUER.into(),
+                subject: "sub-hijack".into(),
+                email: Some("hijack@example.test".into()),
+                email_verified: true,
+                name: None,
+                id_token: None,
+            },
+        );
+        let bob_try = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=hijack-code&state={st}"),
+            &[("cookie", &format!("{bob_cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(bob_try.status, StatusCode::FORBIDDEN);
+        let other_sess_try = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=hijack-code&state={st}"),
+            &[("cookie", &format!("ruum_session={alice_s2}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(other_sess_try.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(bob)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Alice finishes once, then replays the exact callback (even if OIDC accepts code again).
+        let ok = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=hijack-code&state={st}"),
+            &[("cookie", &format!("{alice_cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::FOUND);
+        oidc.add_login(
+            "hijack-code",
+            VerifiedLogin {
+                issuer: MemoryOidcClient::ISSUER.into(),
+                subject: "sub-replayed".into(),
+                email: Some("replayed@example.test".into()),
+                email_verified: true,
+                name: None,
+                id_token: None,
+            },
+        );
+        let replay = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=hijack-code&state={st}"),
+            &[("cookie", &format!("{alice_cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(replay.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 3. Session ended meanwhile: Alice starts a link, logs out, then callback arrives.
+        let (st_end, fc_end, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
+        let out = call(
+            &app,
+            Method::POST,
+            "/v1/auth/logout",
+            &[("cookie", &alice_cookie), ("ruum-csrf", &alice_csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(out.status, StatusCode::OK);
+        oidc.add_login(
+            "ended-code",
+            VerifiedLogin {
+                issuer: MemoryOidcClient::ISSUER.into(),
+                subject: "sub-after-logout".into(),
+                email: Some("late@example.test".into()),
+                email_verified: true,
+                name: None,
+                id_token: None,
+            },
+        );
+        let after_logout = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=ended-code&state={st_end}"),
+            &[("cookie", &format!("{alice_cookie}; {fc_end}"))],
+            None,
+        )
+        .await;
+        assert_eq!(after_logout.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// Card A-34: an identity of another account is never moved and never discloses whose it is;
+    /// an unverified email stays unverified and never alters the user's email; cancelling a link
+    /// in a browser renders the Estonian link-cancelled page.
+    #[tokio::test]
+    async fn identity_link_never_steals_keeps_unverified_and_renders_browser_errors() {
+        let (app, oidc, state, _) = app_with_audit_and_mail();
+        let (alice_cookie, alice_csrf, alice, _) =
+            signed_in(&app, &oidc, "alice-own@example.test").await;
+        let (_, _, bob, _) = signed_in(&app, &oidc, "bob-secret@example.test").await;
+        let bob_ident = state.services.identity.identities_of(bob).await.unwrap()[0].clone();
+
+        // 1. Linking Bob's identity -> 409 without leaking Bob's info.
+        let google = json!({ "idp": "google" });
+        let (st, fc, _) = start_link(&app, &alice_cookie, &alice_csrf, google).await;
+        oidc.add_login(
+            "bob-code",
+            VerifiedLogin {
+                issuer: bob_ident.issuer.clone(),
+                subject: bob_ident.subject.clone(),
+                email: bob_ident.email.clone(),
+                email_verified: true,
+                name: Some("Bob".into()),
+                id_token: None,
+            },
+        );
+        let res = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=bob-code&state={st}"),
+            &[("cookie", &format!("{alice_cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::CONFLICT);
+        assert_eq!(res.body["error"]["hint"], "identity_already_linked");
+        let text = res.body.to_string();
+        assert!(!text.contains("bob-secret@example.test"), "{text}");
+        assert!(!text.contains(&bob.to_string()), "{text}");
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(bob)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .services
+                .identity
+                .identities_of(alice)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Unverified email stays `email_verified: false` and never alters Alice's email.
+        let (st2, fc2, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
+        oidc.add_login(
+            "unverified-code",
+            VerifiedLogin {
+                issuer: MemoryOidcClient::ISSUER.into(),
+                subject: "sub-ms-unverified".into(),
+                email: Some("bob-secret@example.test".into()),
+                email_verified: false,
+                name: None,
+                id_token: None,
+            },
+        );
+        let res2 = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=unverified-code&state={st2}"),
+            &[("cookie", &format!("{alice_cookie}; {fc2}"))],
+            None,
+        )
+        .await;
+        assert_eq!(res2.status, StatusCode::FOUND);
+        assert_eq!(res2.headers["location"], "/account?linked=added");
+        let ids = state.services.identity.identities_of(alice).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        let added = ids
+            .iter()
+            .find(|i| i.subject == "sub-ms-unverified")
+            .unwrap();
+        assert!(!added.email_verified);
+        assert_eq!(
+            state.services.identity.get_user(alice).await.unwrap().email,
+            "alice-own@example.test"
+        );
+
+        // 3. Browser cancel in Estonian renders LinkCancelled with Back to account.
+        let (st3, fc3, _) = start_link(
+            &app,
+            &alice_cookie,
+            &alice_csrf,
+            json!({ "return_to": "/account", "ui_locales": "et" }),
+        )
+        .await;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/auth/callback?error=access_denied&state={st3}"))
+            .header("cookie", format!("{alice_cookie}; {fc3}"))
+            .header("sec-fetch-mode", "navigate")
+            .body(Body::empty())
+            .unwrap();
+        let cancel_res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::UNAUTHORIZED);
+        let html = String::from_utf8(
+            cancel_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            html.contains("Sisselogimisviisi lisamine katkestati"),
+            "{html}"
+        );
+        assert!(html.contains("href=\"/account\">Tagasi kontole"), "{html}");
+    }
+
+    fn verified(subject: &str, email: &str) -> VerifiedLogin {
+        VerifiedLogin {
+            issuer: MemoryOidcClient::ISSUER.into(),
+            subject: subject.into(),
+            email: Some(email.into()),
+            email_verified: true,
+            name: None,
+            id_token: None,
+        }
+    }
+
+    /// Card A-34: a link flow and a sign-in flow share the callback and the form of the cookie, but
+    /// one never becomes the other. A server of the previous release opens only the purpose
+    /// `login`, so it cannot sign somebody in with a link flow.
+    #[tokio::test]
+    async fn a_link_flow_and_a_sign_in_flow_never_change_places() {
+        let (app, oidc, state) = app();
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, "places@example.test").await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        let (name, sealed) = fc.split_once('=').unwrap();
+        assert!(state.services.tokens.open("login", sealed).is_err());
+        let content = state
+            .services
+            .tokens
+            .open(super::LINK_PURPOSE, sealed)
+            .unwrap();
+        // The same content under the seal of a sign-in, and a sign-in under the seal of a link.
+        let mut without = content.clone();
+        without.as_object_mut().unwrap().remove("link").unwrap();
+        for (purpose, content) in [
+            (super::SIGN_IN_PURPOSE, &content),
+            (super::LINK_PURPOSE, &without),
+        ] {
+            oidc.add_login("swap", verified("sub-swap", "swap@example.test"));
+            let sealed = state.services.tokens.seal(purpose, content, 600).unwrap();
+            let res = call(
+                &app,
+                Method::GET,
+                &format!("/v1/auth/callback?code=swap&state={st}"),
+                &[("cookie", &format!("{cookie}; {name}={sealed}"))],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{purpose}");
+            assert_eq!(cookie_value(&res, "ruum_session"), "");
+        }
+        let identity = &state.services.identity;
+        assert_eq!(identity.identities_of(user).await.unwrap().len(), 1);
+        // The link itself still works: nobody spent it.
+        let res = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=swap&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(res.headers["location"], "/account?linked=added");
+        // An address outside Ruum is no way back.
+        for out in ["https://evil.test/", "//evil.test", "/\\evil.test"] {
+            let res = call(
+                &app,
+                Method::POST,
+                "/v1/me/identities/link",
+                &[("cookie", &cookie), ("ruum-csrf", &csrf)],
+                Some(json!({ "return_to": out })),
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{out}");
+        }
+    }
+
+    /// Card A-34: a closed server links no identity that it would not sign in. The person could
+    /// take it for a way in and remove the one that works.
+    #[tokio::test]
+    async fn a_closed_server_links_only_invited_addresses() {
+        let (_, oidc, open) = app();
+        let list =
+            crate::signup::EmailAllowList::from_settings(Some("in@example.test"), None).unwrap();
+        let state = AppState::new(
+            open.services.clone(),
+            crate::ApiConfig {
+                signup: Some(Arc::new(list)),
+                ..crate::ApiConfig::default()
+            },
+        );
+        let app = router(state.clone());
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, "in@example.test").await;
+        for (email, status, count) in [
+            ("out@example.test", StatusCode::UNAUTHORIZED, 1),
+            ("in@example.test", StatusCode::FOUND, 2),
+        ] {
+            let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+            oidc.add_login("closed", verified("sub-closed", email));
+            let res = call(
+                &app,
+                Method::GET,
+                &format!("/v1/auth/callback?code=closed&state={st}"),
+                &[("cookie", &format!("{cookie}; {fc}"))],
+                None,
+            )
+            .await;
+            assert_eq!(res.status, status, "{email}");
+            let ids = state.services.identity.identities_of(user).await.unwrap();
+            assert_eq!(ids.len(), count, "{email}");
+        }
+    }
+
+    /// Card A-34: after a person removes a way to sign in, its other sessions are over, and a
+    /// sign-in with it opens a new, empty account.
+    #[tokio::test]
+    async fn a_removed_way_signs_in_to_a_new_account() {
+        let (app, oidc, state) = app();
+        let email = "stolen@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (stolen, _, same, _) = signed_in(&app, &oidc, email).await;
+        assert_eq!(same, user);
+        // The second way has the same verified address.
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("keep", verified("sub-keep", email));
+        call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=keep&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        let ids = state.services.identity.identities_of(user).await.unwrap();
+        let first = ids.iter().find(|i| i.subject == email).unwrap().id;
+        let del = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{first}"),
+            &[("cookie", &cookie), ("ruum-csrf", &csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(del.status, StatusCode::NO_CONTENT, "{:?}", del.body);
+        let me = async |cookie: &str| {
+            call(&app, Method::GET, "/v1/me", &[("cookie", cookie)], None)
+                .await
+                .status
+        };
+        assert_eq!(me(&cookie).await, StatusCode::OK);
+        assert_eq!(me(&stolen).await, StatusCode::UNAUTHORIZED);
+
+        let (_, _, other, _) = signed_in(&app, &oidc, email).await;
+        assert_ne!(other, user);
+        let ids = state.services.identity.identities_of(user).await.unwrap();
+        assert_eq!(ids.len(), 1);
+    }
+
+    /// Card A-34: DELETE /v1/me/identities/{identity_id} refuses removing the last identity,
+    /// refuses another user's identity with 404, and audits + emails on removal.
+    #[tokio::test]
+    async fn remove_identity_http_enforces_last_identity_and_notifies() {
+        let (app, oidc, state, mailer) = app_with_audit_and_mail();
+        let (alice_cookie, alice_csrf, alice, home) =
+            signed_in(&app, &oidc, "alice-del@example.test").await;
+        let (_, _, bob, _) = signed_in(&app, &oidc, "bob-del@example.test").await;
+        let first_id = state.services.identity.identities_of(alice).await.unwrap()[0].id;
+        let bob_id = state.services.identity.identities_of(bob).await.unwrap()[0].id;
+
+        // Refused when only 1 remains.
+        let r = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{first_id}"),
+            &[("cookie", &alice_cookie), ("ruum-csrf", &alice_csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.body["error"]["hint"], "last_identity");
+
+        // Another user's identity -> 404.
+        let r = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{bob_id}"),
+            &[("cookie", &alice_cookie), ("ruum-csrf", &alice_csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+        // Link a second identity, then remove the first.
+        let (st, fc, _) = start_link(&app, &alice_cookie, &alice_csrf, json!({})).await;
+        oidc.add_login(
+            "del-second",
+            VerifiedLogin {
+                issuer: MemoryOidcClient::ISSUER.into(),
+                subject: "sub-del-second".into(),
+                email: Some("alice-second@example.test".into()),
+                email_verified: true,
+                name: None,
+                id_token: None,
+            },
+        );
+        let cb = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=del-second&state={st}"),
+            &[("cookie", &format!("{alice_cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(cb.status, StatusCode::FOUND);
+
+        let del = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{first_id}"),
+            &[("cookie", &alice_cookie), ("ruum-csrf", &alice_csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(del.status, StatusCode::NO_CONTENT);
+        let remaining = state.services.identity.identities_of(alice).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].subject, "sub-del-second");
+
+        // Cannot remove the remaining one.
+        let last = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/me/identities/{}", remaining[0].id),
+            &[("cookie", &alice_cookie), ("ruum-csrf", &alice_csrf)],
+            None,
+        )
+        .await;
+        assert_eq!(last.status, StatusCode::CONFLICT);
+        assert_eq!(last.body["error"]["hint"], "last_identity");
+
+        let audit_rows = audit_of(&state, home).await;
+        assert!(
+            audit_rows
+                .iter()
+                .any(|e| e["action"] == "auth.identity_removed")
+        );
+        assert!(
+            mailer
+                .sent()
+                .iter()
+                .any(|m| m.subject == "A way to sign in was removed from your Ruum account")
+        );
+    }
+
+    /// Card A-34: two identities with one address are a normal state. The list says with which one
+    /// the asking session began, and says nothing about it to a caller without a web session.
+    #[tokio::test]
+    async fn the_list_names_the_identity_of_this_session() {
+        let (app, oidc, state) = app();
+        let email = "twins@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("twin", verified("sub-twin", email));
+        let linked = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=twin&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(linked.status, StatusCode::FOUND, "{:?}", linked.body);
+        let list = async |header: (&str, &str)| {
+            let res = call(&app, Method::GET, "/v1/me/identities", &[header], None).await;
+            assert_eq!(res.status, StatusCode::OK);
+            let items = res.body["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 2);
+            assert!(items.iter().all(|i| i["email"] == email));
+            items
+        };
+        for i in list(("cookie", &cookie)).await {
+            assert_eq!(i["current_session"], i["subject"] == email, "{i}");
+        }
+        let token =
+            ruum_core::identity::issue_user_token(state.services.tokens.as_ref(), user, 300)
+                .unwrap();
+        for i in list(("authorization", &format!("Bearer {token}"))).await {
+            assert!(i.get("current_session").is_none(), "{i}");
+        }
+    }
+
+    /// Card A-34: the browser does not send the flow cookies to the link route, so nothing there can
+    /// clear old ones. They end soon after the flow.
+    #[tokio::test]
+    async fn a_link_flow_cookie_ends_soon_after_the_flow() {
+        let (app, oidc, _) = app();
+        let (cookie, csrf, _, _) = signed_in(&app, &oidc, "short@example.test").await;
+        let (_, fc, res) = start_link(&app, &cookie, &csrf, json!({})).await;
+        let set = res
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|c| c.to_str().ok())
+            .find(|c| c.starts_with(&fc))
+            .unwrap();
+        assert!(set.contains("Max-Age=900"), "{set}");
+        assert!(set.contains("Path=/v1/auth"), "{set}");
+    }
+
+    /// An identity store in which the person removes `identity` with the session `by` after a sign-in
+    /// found the account and before the sign-in writes its session.
+    struct RemovesBeforeSession {
+        inner: Arc<dyn IdentityStore>,
+        by: uuid::Uuid,
+        identity: uuid::Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl IdentityStore for RemovesBeforeSession {
+        async fn upsert_from_login(&self, login: &VerifiedLogin) -> CoreResult<User> {
+            self.inner.upsert_from_login(login).await
+        }
+        async fn create_session_signed_in(
+            &self,
+            user: UserId,
+            user_agent: Option<String>,
+            issuer: &str,
+            subject: &str,
+        ) -> CoreResult<(Session, String)> {
+            self.inner
+                .remove_identity(user, self.by, self.identity, &ClientInfo::default())
+                .await?;
+            self.inner
+                .create_session_signed_in(user, user_agent, issuer, subject)
+                .await
+        }
+        async fn session_identity(
+            &self,
+            session: uuid::Uuid,
+        ) -> CoreResult<Option<(Identity, time::OffsetDateTime)>> {
+            self.inner.session_identity(session).await
+        }
+        async fn get_user(&self, id: UserId) -> CoreResult<User> {
+            self.inner.get_user(id).await
+        }
+        async fn find_verified_email(&self, email: &str) -> CoreResult<Option<User>> {
+            self.inner.find_verified_email(email).await
+        }
+        async fn identities_of(&self, user: UserId) -> CoreResult<Vec<Identity>> {
+            self.inner.identities_of(user).await
+        }
+        async fn preferences_of(&self, user: UserId) -> CoreResult<UserPreferences> {
+            self.inner.preferences_of(user).await
+        }
+        async fn set_locale(
+            &self,
+            user: UserId,
+            locale: Option<String>,
+        ) -> CoreResult<UserPreferences> {
+            self.inner.set_locale(user, locale).await
+        }
+        async fn create_session(
+            &self,
+            user: UserId,
+            user_agent: Option<String>,
+        ) -> CoreResult<(Session, String)> {
+            self.inner.create_session(user, user_agent).await
+        }
+        async fn session_by_secret(&self, secret: &str) -> CoreResult<Session> {
+            self.inner.session_by_secret(secret).await
+        }
+        async fn sessions_of(&self, user: UserId) -> CoreResult<Vec<Session>> {
+            self.inner.sessions_of(user).await
+        }
+        async fn end_session(&self, user: UserId, id: uuid::Uuid) -> CoreResult<()> {
+            self.inner.end_session(user, id).await
+        }
+        async fn list_app_passwords(&self, ctx: &Context) -> CoreResult<Vec<AppPassword>> {
+            self.inner.list_app_passwords(ctx).await
+        }
+        async fn create_app_password(
+            &self,
+            ctx: &Context,
+            name: String,
+            expires_at: Option<time::OffsetDateTime>,
+        ) -> CoreResult<(AppPassword, String)> {
+            self.inner.create_app_password(ctx, name, expires_at).await
+        }
+        async fn revoke_app_password(
+            &self,
+            ctx: &Context,
+            id: ruum_core::AppPasswordId,
+        ) -> CoreResult<()> {
+            self.inner.revoke_app_password(ctx, id).await
+        }
+        async fn authenticate_app_password_from(
+            &self,
+            email: &str,
+            secret: &str,
+            client: &ClientInfo,
+        ) -> CoreResult<Authenticated> {
+            self.inner
+                .authenticate_app_password_from(email, secret, client)
+                .await
+        }
+    }
+
+    /// Card A-34: a removal that ends between the account lookup of a sign-in and its session finds
+    /// no session to end. The sign-in ends its own one, and the browser gets no cookie.
+    #[tokio::test]
+    async fn a_sign_in_with_an_identity_removed_meanwhile_leaves_no_session() {
+        let (app, oidc, state) = app();
+        let email = "between@example.test";
+        let (cookie, csrf, user, _) = signed_in(&app, &oidc, email).await;
+        let (st, fc, _) = start_link(&app, &cookie, &csrf, json!({})).await;
+        oidc.add_login("stays", verified("sub-stays", email));
+        let linked = call(
+            &app,
+            Method::GET,
+            &format!("/v1/auth/callback?code=stays&state={st}"),
+            &[("cookie", &format!("{cookie}; {fc}"))],
+            None,
+        )
+        .await;
+        assert_eq!(linked.status, StatusCode::FOUND, "{:?}", linked.body);
+        let store = state.services.identity.clone();
+        let ids = store.identities_of(user).await.unwrap();
+        let by = store.sessions_of(user).await.unwrap()[0].id;
+
+        let mut services = state.services.clone();
+        services.identity = Arc::new(RemovesBeforeSession {
+            inner: store.clone(),
+            by,
+            identity: ids.iter().find(|i| i.subject == email).unwrap().id,
+        });
+        let racing = router(AppState::new(services, crate::ApiConfig::default()));
+        let start = call(&racing, Method::GET, "/v1/auth/login", &[], None).await;
+        let location = url::Url::parse(start.headers["location"].to_str().unwrap()).unwrap();
+        let (_, st) = location.query_pairs().find(|(k, _)| k == "state").unwrap();
+        oidc.add_login("raced", verified(email, email));
+        let res = call(
+            &racing,
+            Method::GET,
+            &format!("/v1/auth/callback?code=raced&state={st}"),
+            &[("cookie", &login_cookie(&start))],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{:?}", res.body);
+        assert_eq!(cookie_value(&res, "ruum_session"), "");
+        // The removal did happen, and only the session that asked for it lives.
+        let left = store.identities_of(user).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].subject, "sub-stays");
+        let live: Vec<_> = store.sessions_of(user).await.unwrap();
+        assert_eq!(live.iter().map(|s| s.id).collect::<Vec<_>>(), [by]);
     }
 }

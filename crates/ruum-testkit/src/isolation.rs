@@ -247,6 +247,35 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
             ],
         ),
         "endSession" => addressed_case(NotFound, Some(("listMySessions", Who::Member))),
+        "startIdentityLink" => plain(
+            "starts a link flow for the caller's own fresh web session; leaks nothing of tenant A",
+            vec![
+                Probe::new("B's member", Who::Member, std_req(op, b), NoLeak)
+                    .unchanged(Who::Member, std_req("listMyIdentities", a)),
+                Probe::new("B's owner (bearer)", o, std_req(op, b), Denied)
+                    .unchanged(Who::Member, std_req("listMyIdentities", a)),
+            ],
+        ),
+        "removeMyIdentity" => plain(
+            "B's member (with a fresh web session) gets 404 for A's identity; A's identities do \
+             not change",
+            vec![
+                Probe::new(
+                    "B's member, A's identity",
+                    Who::Member,
+                    std_req(op, a),
+                    NotFound,
+                )
+                .unchanged(Who::Member, std_req("listMyIdentities", a)),
+                Probe::new(
+                    "B's owner (bearer), A's identity",
+                    o,
+                    std_req(op, a),
+                    Denied,
+                )
+                .unchanged(Who::Member, std_req("listMyIdentities", a)),
+            ],
+        ),
         "listAppPasswords" => plain(
             "the caller's app passwords in its own tenant",
             own_tenant(op, w, None),

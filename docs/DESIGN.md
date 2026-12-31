@@ -342,13 +342,29 @@ gets two separate accounts, and a share to the work address never reaches the Gm
   Microsoft, a passkey, later Apple and the employer's SSO). Ruum starts a sign-in with that
   provider in "link" mode; when it comes back, the new identity joins the current account.
 - Linking needs a fresh sign-in to the current account (within the last 10 minutes), so a stolen
-  session alone cannot add an attacker's identity.
+  session alone cannot add an attacker's identity. The sign-in must be fresh when the link starts;
+  the person then has 10 minutes at the provider.
 - An identity that already belongs to another account is not moved; the person is told which
   provider it is and nothing changes.
 - The provider's email, if verified by a trusted provider, is added as a verified address; an
   unverified provider email is added as `pending` (the person can verify it with a code).
-- Removing a sign-in method: allowed while at least one other remains. Adding and removing are
-  audit events, and Ruum emails the primary address.
+  Until an account can have several addresses, a link changes neither the account's address nor
+  its rights: what waits for the new address keeps waiting.
+- A closed server adds only a sign-in method that it would let in.
+- Removing a sign-in method: allowed while at least one other remains that works. Ruum cannot see
+  that a provider is switched off, so the other one counts only when a sign-in of the last 10
+  minutes proves it: the session that asks began with it, or it was added in that time.
+- Removing a sign-in method signs out every other device that signed in with it, and every device
+  for which Ruum does not know the method. The device that removes it stays signed in. App
+  passwords and agents keep their access; the person is told to check them.
+- Two sign-in methods can have the same address. The list then shows when each was added, and it
+  always shows which one the person's own device signed in with.
+- A removed sign-in method does not come back by itself: a later sign-in with it gets a new, empty
+  account, also when the address is the same. The person can add it again before that.
+- An account that removes the method with its address does not hold the address any more: shares
+  and invitations to the address do not reach it. The person is told all this before the removal.
+- Adding and removing are audit events, and Ruum emails the addresses that the account had before
+  the change.
 - This replaces Zitadel's "External User Not Found" page with Link and Register: a sign-in from an
   unknown identity creates the account automatically (Zitadel's auto-creation), and joining
   accounts happens only through this signed-in action. The rule above stays: never link by an

@@ -80,6 +80,11 @@ pub const LOGIN_COOKIE_PREFIX: &str = "ruum_login_";
 /// identity provider, and only with the PKCE verifier and the nonce of this cookie. The cookie
 /// alone signs nobody in, and the callback clears it in the browser at the first use.
 pub const LOGIN_SECONDS: i64 = 1200;
+/// How long an identity link flow stays valid (card A-34): 10 minutes.
+pub const LINK_FLOW_SECONDS: i64 = 600;
+/// Adding or removing a sign-in method requires a web session created within this many minutes
+/// (design 4.2.1, card A-34).
+pub const LINK_SIGN_IN_MINUTES: i64 = 10;
 /// How long a web session lives without use.
 pub const SESSION_DAYS: i64 = 30;
 /// How long a web session lives at most, counted from its sign-in, however often it is used (card
@@ -169,6 +174,25 @@ pub fn check_locale(locale: Option<&str>) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// What linking an identity to a signed-in user did (card A-34).
+#[derive(Clone, Debug)]
+pub enum LinkIdentityOutcome {
+    /// A new identity row was added to the user's account.
+    Linked(Identity),
+    /// This identity already belonged to the same user; nothing changed.
+    AlreadyMine(Identity),
+}
+
+/// A server-side record of an in-flight identity link, bound to the session that started it
+/// (card A-34).
+#[derive(Clone, Debug)]
+pub struct NewIdentityLinkFlow {
+    pub user: UserId,
+    pub session: Uuid,
+    pub state: String,
+    pub ttl_seconds: i64,
 }
 
 /// One linked identity of a user at an identity provider.
@@ -277,6 +301,16 @@ pub trait OidcClient: Send + Sync {
         idp_hint: Option<String>,
         language: Option<page_language::PageLanguage>,
     ) -> Result<LoginStart>;
+    /// Like [`OidcClient::start_login`], for a person who adds a way to sign in (card A-34): the
+    /// provider lets the person choose an account, also when it knows one from an earlier sign-in.
+    async fn start_link(
+        &self,
+        return_to: Option<String>,
+        idp_hint: Option<String>,
+        language: Option<page_language::PageLanguage>,
+    ) -> Result<LoginStart> {
+        self.start_login(return_to, idp_hint, language).await
+    }
     /// Exchanges the code and verifies the ID token (signature, issuer, audience, nonce).
     async fn finish_login(&self, code: &str, start: &LoginStart) -> Result<VerifiedLogin>;
     /// The end-session URL at the identity provider.
@@ -473,6 +507,72 @@ pub trait IdentityStore: Send + Sync {
         let _ = session;
         Ok(None)
     }
+    /// When the live web session `session` of `user` was created, or `None` when it does not
+    /// exist, ended, expired, or belongs to another user. Used to require a recent sign-in
+    /// ([`LINK_SIGN_IN_MINUTES`]) before linking or removing an identity (card A-34).
+    async fn session_created_at(
+        &self,
+        user: UserId,
+        session: Uuid,
+    ) -> Result<Option<OffsetDateTime>> {
+        let _ = (user, session);
+        Ok(None)
+    }
+    /// Records an in-flight identity link flow for `flow.user` and `flow.session` (card A-34).
+    /// Enforces the per-user rate limit, checks that the session is live and created within
+    /// [`LINK_SIGN_IN_MINUTES`], and stores only the SHA-256 of `flow.state`.
+    async fn create_identity_link_flow(&self, flow: NewIdentityLinkFlow) -> Result<()> {
+        let _ = flow;
+        Err(Error::Internal(
+            "this identity store has no identity link flows".into(),
+        ))
+    }
+    /// Atomically spends a pending identity link flow for `user`, `session`, and `state`.
+    /// Returns `Ok(true)` once, only before expiry and while the session lives; any replay,
+    /// wrong session, ended session, or unknown state returns `Ok(false)`.
+    async fn consume_identity_link_flow(
+        &self,
+        user: UserId,
+        session: Uuid,
+        state: &str,
+    ) -> Result<bool> {
+        let _ = (user, session, state);
+        Ok(false)
+    }
+    /// Links the verified OIDC identity `login` to `user`, requiring that `session` still lives
+    /// in the same transaction (card A-34). Never moves an identity owned by another account
+    /// (`409 conflict`, hint [`IDENTITY_TAKEN_HINT`]) and never changes `users.email` or
+    /// `users.email_verified`. Writes `auth.identity_linked` and queues an email notice.
+    async fn link_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        login: &VerifiedLogin,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<LinkIdentityOutcome> {
+        let _ = (user, session, login, client);
+        Err(Error::Internal(
+            "this identity store does not support linking identities".into(),
+        ))
+    }
+    /// Removes `identity_id` from `user`, requiring a live `session` created within
+    /// [`LINK_SIGN_IN_MINUTES`] and another identity that works ([`works_now`]), including under
+    /// concurrent requests (card A-34). Enforces the per-user rate limit, ends every other session
+    /// that began with this identity or with an unknown one, writes `auth.identity_removed`, and
+    /// queues an email notice. A later sign-in with the removed identity never links to `user` by
+    /// its verified address; [`IdentityStore::link_identity`] can add it again.
+    async fn remove_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        identity_id: Uuid,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<()> {
+        let _ = (user, session, identity_id, client);
+        Err(Error::Internal(
+            "this identity store does not support removing identities".into(),
+        ))
+    }
     /// Finds a live session by the secret from the cookie, and marks it as seen.
     async fn session_by_secret(&self, secret: &str) -> Result<Session>;
     /// The live sessions of a user, newest first.
@@ -574,10 +674,84 @@ pub trait IdentityStore: Send + Sync {
     ) -> Result<Authenticated>;
 }
 
-/// The audit action of an identity linked to an existing account by its verified address.
+/// The audit action of an identity linked to an existing account (by verified email or explicit
+/// link).
 pub const IDENTITY_LINKED: &str = "auth.identity_linked";
+/// The audit action of a linked identity removed from an account (card A-34).
+pub const IDENTITY_REMOVED: &str = "auth.identity_removed";
 /// The audit action of a known identity whose address changed at the identity provider.
 pub const IDENTITY_EMAIL_CHANGED: &str = "auth.identity_email_changed";
+
+/// Error hint when changing sign-in methods requires a sign-in within [`LINK_SIGN_IN_MINUTES`].
+pub const FRESH_SIGN_IN_HINT: &str = "fresh_sign_in_required";
+/// Error hint when removing an identity would leave the account with none.
+pub const LAST_IDENTITY_HINT: &str = "last_identity";
+/// Error hint when nothing shows that another identity of the account still works.
+pub const OTHER_SIGN_IN_HINT: &str = "other_sign_in_required";
+/// Error hint when linking an identity that already belongs to another account.
+pub const IDENTITY_TAKEN_HINT: &str = "identity_already_linked";
+
+/// `403 permission_denied`, hint `fresh_sign_in_required` (card A-34, design 4.2.1).
+pub fn fresh_sign_in_required() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::PermissionDenied,
+            "sign in again before changing your ways to sign in",
+        )
+        .with_hint(FRESH_SIGN_IN_HINT),
+    )
+}
+
+/// `409 conflict`, hint `last_identity` (card A-34).
+pub fn last_identity_error() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::Conflict,
+            "cannot remove your last way to sign in",
+        )
+        .with_hint(LAST_IDENTITY_HINT),
+    )
+}
+
+/// `403 permission_denied`, hint `other_sign_in_required` (card A-34).
+pub fn other_sign_in_required() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::PermissionDenied,
+            "sign in with another of your ways to sign in before you remove this one",
+        )
+        .with_hint(OTHER_SIGN_IN_HINT),
+    )
+}
+
+/// `409 conflict`, hint `identity_already_linked` (card A-34). Never reveals whose account it
+/// belongs to.
+pub fn identity_belongs_to_another_account() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            ErrorCode::Conflict,
+            "this way to sign in is already linked to another account",
+        )
+        .with_hint(IDENTITY_TAKEN_HINT),
+    )
+}
+
+/// Whether a session created at `created_at` is fresh enough to add or remove a sign-in method.
+pub fn is_fresh_sign_in(created_at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    now - created_at <= time::Duration::minutes(LINK_SIGN_IN_MINUTES)
+}
+
+/// Whether the last [`LINK_SIGN_IN_MINUTES`] showed that a person can sign in with `identity`: the
+/// session that asks (a fresh one, [`is_fresh_sign_in`]) began with it, or it was linked in that
+/// time, which takes a sign-in too. An identity whose provider was switched off is still in the
+/// account, and Ruum cannot see that. So only a recent sign-in counts as a way that remains.
+pub(crate) fn works_now(
+    identity: &Identity,
+    session_identity: Option<Uuid>,
+    now: OffsetDateTime,
+) -> bool {
+    session_identity == Some(identity.id) || is_fresh_sign_in(identity.linked_at, now)
+}
 
 /// Where the notice of a new link or of a changed address goes: the account's verified address and
 /// the verified address of each identity that the account had before it, each once. After an address moved to

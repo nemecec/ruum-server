@@ -31,6 +31,13 @@ export function formatDate(iso: string | null | undefined): string {
   return currentIntl().formatDate(new Date(iso), { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
+/** "5 Nov 2026, 14:00:09": with seconds, to tell apart two things of the same minute. */
+export function formatExactDate(iso: string): string {
+  return currentIntl().formatDate(new Date(iso), {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+  })
+}
+
 /** "5 Nov 2026": a date without the time. */
 export function formatDay(iso: string | Date): string {
   return currentIntl().formatDate(new Date(iso), { year: 'numeric', month: 'short', day: 'numeric' })

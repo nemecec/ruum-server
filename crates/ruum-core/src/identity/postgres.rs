@@ -379,10 +379,73 @@ impl PgIdentityStore {
         .bind(identity.map(|i| i.0))
         .bind(identity.map(|i| i.1))
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(|e| {
+            let err: Error = e.into();
+            // The person removed the identity while this sign-in ran (card A-34).
+            if db_code(&err).as_deref() == Some("23503") {
+                return unauthenticated("this way to sign in was removed", "sign in again");
+            }
+            err
+        })?;
         tx.commit().await?;
         Ok((session_from(&r)?, secret_value))
     }
+
+    /// Counts one identity-change call in its own committed transaction (as `addGrant`, decision
+    /// 0003-2), so refused calls and probes count against the per-user limit too.
+    async fn count_identity_change(
+        &self,
+        user: UserId,
+        key: &str,
+        limit: i64,
+        window_seconds: i64,
+    ) -> Result<()> {
+        let mut tx = self.area.system().await?;
+        let Some(home) = sqlx::query_scalar::<_, TenantId>(
+            "select tenant_id from users where id = $1 and deleted_at is null",
+        )
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.commit().await?;
+            return Err(Error::not_found("user"));
+        };
+        let count = crate::mailing::rate::hit(&mut tx, home, key, window_seconds).await?;
+        tx.commit().await?;
+        if count > limit {
+            return Err(crate::mailing::identity_change_rate_limited());
+        }
+        Ok(())
+    }
+}
+
+/// Locks the user row and then the live session of an identity change, in this order in every
+/// change: two changes of one user follow each other, and the second one sees a session that the
+/// first one ended. Returns the user, and when and with which identity the session began.
+async fn lock_identity_change(
+    conn: &mut PgConnection,
+    user: UserId,
+    session: Uuid,
+) -> Result<(User, OffsetDateTime, Option<Uuid>)> {
+    let row = sqlx::query(crate::sql!(
+        "select {USER_COLS} from users where id = $1 and deleted_at is null for no key update"
+    ))
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| Error::not_found("user"))?;
+    let (created_at, identity) = sqlx::query_as(crate::sql!(
+        "select s.created_at, s.identity_id from sessions s where s.id = $1 and s.user_id = $2 \
+         and {SESSION_LIVES} for share of s"
+    ))
+    .bind(session)
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| unauthenticated("your session has ended", "sign in again"))?;
+    Ok((user_from(&row)?, created_at, identity))
 }
 
 /// The linked identities of a user, oldest first, in the caller's transaction.
@@ -567,7 +630,18 @@ impl PgIdentityStore {
                     .bind(u.id)
                     .fetch_one(&mut *tx)
                     .await?;
-                    held.then_some(u)
+                    // The person removed this identity: it does not come back by itself (card
+                    // A-34).
+                    let removed: bool = sqlx::query_scalar(
+                        "select exists (select 1 from removed_identities where user_id = $1 \
+                         and issuer = $2 and subject_hash = $3)",
+                    )
+                    .bind(u.id)
+                    .bind(&login.issuer)
+                    .bind(&secret::sha256(&login.subject)[..])
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    (held && !removed).then_some(u)
                 }
                 None => None,
             }
@@ -602,6 +676,7 @@ impl PgIdentityStore {
                             fields: crate::mailing::IdentityLinkedFields {
                                 account_email: u.email.clone(),
                                 linked_at: crate::now(),
+                                explicit: false,
                             },
                         },
                     )
@@ -803,6 +878,313 @@ impl IdentityStore for PgIdentityStore {
             ))
         })
         .transpose()
+    }
+
+    async fn session_created_at(
+        &self,
+        user: UserId,
+        session: Uuid,
+    ) -> Result<Option<OffsetDateTime>> {
+        let mut tx = self.area.system().await?;
+        let created_at: Option<OffsetDateTime> = sqlx::query_scalar(crate::sql!(
+            "select s.created_at from sessions s where s.id = $1 and s.user_id = $2 \
+             and {SESSION_LIVES}"
+        ))
+        .bind(session)
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(created_at)
+    }
+
+    async fn create_identity_link_flow(&self, flow: NewIdentityLinkFlow) -> Result<()> {
+        self.count_identity_change(
+            flow.user,
+            &crate::mailing::identity_link_user_key(flow.user.0),
+            crate::mailing::IDENTITY_LINK_PER_USER,
+            crate::mailing::IDENTITY_CHANGE_WINDOW_SECONDS,
+        )
+        .await?;
+        let mut tx = self.area.system().await?;
+        let row: Option<(TenantId, OffsetDateTime)> = sqlx::query_as(crate::sql!(
+            "select u.tenant_id, s.created_at from sessions s \
+             join users u on u.id = s.user_id \
+             where s.id = $1 and s.user_id = $2 and u.deleted_at is null and {SESSION_LIVES}"
+        ))
+        .bind(flow.session)
+        .bind(flow.user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((home, created_at)) = row else {
+            tx.commit().await?;
+            return Err(unauthenticated("your session has ended", "sign in again"));
+        };
+        if !is_fresh_sign_in(created_at, crate::now()) {
+            tx.commit().await?;
+            return Err(fresh_sign_in_required());
+        }
+        sqlx::query("delete from identity_link_flows where user_id = $1 and expires_at < now()")
+            .bind(flow.user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into identity_link_flows (state_hash, tenant_id, user_id, session_id, \
+             expires_at) values ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+        )
+        .bind(&secret::sha256(&flow.state)[..])
+        .bind(home)
+        .bind(flow.user)
+        .bind(flow.session)
+        .bind(flow.ttl_seconds as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn consume_identity_link_flow(
+        &self,
+        user: UserId,
+        session: Uuid,
+        state: &str,
+    ) -> Result<bool> {
+        let mut tx = self.area.system().await?;
+        let spent = sqlx::query(crate::sql!(
+            "update identity_link_flows f set used_at = now() \
+             where f.state_hash = $1 and f.user_id = $2 and f.session_id = $3 \
+               and f.used_at is null and f.expires_at > now() \
+               and exists (select 1 from sessions s \
+                   where s.id = f.session_id and s.user_id = f.user_id and {SESSION_LIVES})"
+        ))
+        .bind(&secret::sha256(state)[..])
+        .bind(user)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(spent)
+    }
+
+    async fn link_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        login: &VerifiedLogin,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<LinkIdentityOutcome> {
+        let login = &checked_login(login);
+        let now = crate::now();
+        let mut tx = self.area.system().await?;
+        // The session that started the link still lives, also next to a sign-out.
+        let (user_row, _, _) = lock_identity_change(&mut tx, user, session).await?;
+        if let Some(existing) = sqlx::query(
+            "select id, user_id, issuer, subject, email, email_verified, linked_at \
+             from identities where issuer = $1 and subject = $2",
+        )
+        .bind(&login.issuer)
+        .bind(&login.subject)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing = Identity {
+                id: existing.try_get("id")?,
+                user_id: existing.try_get("user_id")?,
+                issuer: existing.try_get("issuer")?,
+                subject: existing.try_get("subject")?,
+                email: existing.try_get("email")?,
+                email_verified: existing.try_get("email_verified")?,
+                linked_at: existing.try_get("linked_at")?,
+            };
+            tx.commit().await?;
+            if existing.user_id == user {
+                return Ok(LinkIdentityOutcome::AlreadyMine(existing));
+            }
+            return Err(identity_belongs_to_another_account());
+        }
+        let before = identities_in(&mut tx, user).await?;
+        let id = Uuid::now_v7();
+        let inserted = sqlx::query(
+            "insert into identities (id, tenant_id, user_id, issuer, subject, email, \
+             email_verified, linked_at) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(user_row.home_tenant_id)
+        .bind(user)
+        .bind(&login.issuer)
+        .bind(&login.subject)
+        .bind(&login.email)
+        .bind(login.email_verified)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = inserted {
+            let err: Error = e.into();
+            // A first sign-in with it made another account meanwhile.
+            if db_code(&err).as_deref() == Some("23505") {
+                return Err(identity_belongs_to_another_account());
+            }
+            return Err(err);
+        }
+        sqlx::query(
+            "delete from removed_identities where user_id = $1 and issuer = $2 \
+             and subject_hash = $3",
+        )
+        .bind(user)
+        .bind(&login.issuer)
+        .bind(&secret::sha256(&login.subject)[..])
+        .execute(&mut *tx)
+        .await?;
+        let audit_ctx = Context {
+            tenant: user_row.home_tenant_id,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        let entry = crate::audit::NewAuditEntry::new(IDENTITY_LINKED)
+            .target("identity", id)
+            .client(client.ip.clone(), client.user_agent.clone())
+            .data(serde_json::json!({
+                "issuer": login.issuer,
+                "by": "explicit_link",
+                "email_verified": login.email_verified,
+            }));
+        crate::audit::postgres::record_in(&mut tx, &audit_ctx, entry).await?;
+        // Only the addresses from before the link: whoever adds an identity cannot hide it.
+        let recipients = notice_addresses(&user_row, &before);
+        for to in &recipients {
+            crate::mailing::outbox::queue(
+                &mut tx,
+                user_row.home_tenant_id,
+                to,
+                Some(user.0),
+                &crate::mailing::outbox::Queued::IdentityLinked {
+                    fields: crate::mailing::IdentityLinkedFields {
+                        account_email: user_row.email.clone(),
+                        linked_at: now,
+                        explicit: true,
+                    },
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        if !recipients.is_empty() {
+            crate::mailing::outbox::wake();
+        }
+        Ok(LinkIdentityOutcome::Linked(Identity {
+            id,
+            user_id: user,
+            issuer: login.issuer.clone(),
+            subject: login.subject.clone(),
+            email: login.email.clone(),
+            email_verified: login.email_verified,
+            linked_at: now,
+        }))
+    }
+
+    async fn remove_identity(
+        &self,
+        user: UserId,
+        session: Uuid,
+        identity_id: Uuid,
+        client: &crate::audit::events::ClientInfo,
+    ) -> Result<()> {
+        self.count_identity_change(
+            user,
+            &crate::mailing::identity_remove_user_key(user.0),
+            crate::mailing::IDENTITY_REMOVE_PER_USER,
+            crate::mailing::IDENTITY_CHANGE_WINDOW_SECONDS,
+        )
+        .await?;
+        let now = crate::now();
+        let mut tx = self.area.system().await?;
+        let (user_row, created_at, session_identity) =
+            lock_identity_change(&mut tx, user, session).await?;
+        if !is_fresh_sign_in(created_at, now) {
+            return Err(fresh_sign_in_required());
+        }
+        let before = identities_in(&mut tx, user).await?;
+        let Some(removed) = before.iter().find(|i| i.id == identity_id) else {
+            return Err(Error::not_found("identity"));
+        };
+        if before.len() <= 1 {
+            return Err(last_identity_error());
+        }
+        let others = || before.iter().filter(|i| i.id != identity_id);
+        if !others().any(|i| works_now(i, session_identity, now)) {
+            return Err(other_sign_in_required());
+        }
+        // A sign-in with this identity holds a key lock on its row while it writes its session. So
+        // after this lock, the next statement sees that session, or the sign-in finds no identity.
+        sqlx::query("select 1 from identities where id = $1 for update")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await?;
+        // A session without an identity can be one that began with it: the previous release and an
+        // earlier removal leave none.
+        let ended: Vec<Uuid> = sqlx::query_scalar(
+            "update sessions set ended_at = now() where user_id = $1 and id <> $2 \
+             and ended_at is null and (identity_id = $3 or identity_id is null) returning id",
+        )
+        .bind(user)
+        .bind(session)
+        .bind(identity_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &ended {
+            crate::gateway_invalidations::postgres::record_sign_out(&mut tx, *id).await?;
+        }
+        // The session that asks goes on, without an identity (`on delete set null`).
+        sqlx::query("delete from identities where id = $1 and user_id = $2")
+            .bind(identity_id)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "insert into removed_identities (tenant_id, user_id, issuer, subject_hash) \
+             values ($1, $2, $3, $4) on conflict do nothing",
+        )
+        .bind(user_row.home_tenant_id)
+        .bind(user)
+        .bind(&removed.issuer)
+        .bind(&secret::sha256(&removed.subject)[..])
+        .execute(&mut *tx)
+        .await?;
+        let audit_ctx = Context {
+            tenant: user_row.home_tenant_id,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        let entry = crate::audit::NewAuditEntry::new(IDENTITY_REMOVED)
+            .target("identity", identity_id)
+            .client(client.ip.clone(), client.user_agent.clone())
+            .data(serde_json::json!({
+                "issuer": removed.issuer,
+                "sessions_ended": ended.len(),
+            }));
+        crate::audit::postgres::record_in(&mut tx, &audit_ctx, entry).await?;
+        let recipients = notice_addresses(&user_row, &before);
+        for to in &recipients {
+            crate::mailing::outbox::queue(
+                &mut tx,
+                user_row.home_tenant_id,
+                to,
+                Some(user.0),
+                &crate::mailing::outbox::Queued::IdentityRemoved {
+                    fields: crate::mailing::IdentityRemovedFields { removed_at: now },
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        if !recipients.is_empty() {
+            crate::mailing::outbox::wake();
+        }
+        Ok(())
     }
 
     async fn session_by_secret(&self, secret_value: &str) -> Result<Session> {

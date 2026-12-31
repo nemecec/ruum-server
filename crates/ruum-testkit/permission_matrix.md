@@ -26,6 +26,8 @@ members with a lower content role (decision 0003-1): that role on the whole team
 | `getMe` | 401 | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | 403 | every signed-in principal, agents too |
 | `updateMyPreferences` | 401 | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | 403 | 403 | 403 | 403 | users only; the caller's own preferences (agents and share links: 403 user_required) |
 | `listMyIdentities` | 401 | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | 403 | 403 | 403 | 403 | users only (agents and share links: 403 user_required) |
+| `startIdentityLink` | 401 | 403 | 403 | ok | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | users with a fresh web session only (member has the web session; bearer tokens get 403 web_session_required; agents and share links get 403 user_required) |
+| `removeMyIdentity` | 401 | 403 | 403 | ok | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | users with a fresh web session only, and only the owner of the identity (member has the web session and the identity; bearer tokens get 403 web_session_required; agents and share links get 403 user_required) |
 | `listMySessions` | 401 | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | 403 | 403 | 403 | 403 | users only (agents and share links: 403 user_required) |
 | `endSession` | 401 | 404 | 404 | ok | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 403 | 403 | 403 | 403 | users only; only the user of the session (member), others do not see it |
 | `listAppPasswords` | 401 | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | ok | 403 | 403 | 403 | 403 | users only; the caller's own app passwords in the tenant (members and guests) |

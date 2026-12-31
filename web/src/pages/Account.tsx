@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { client, unwrap } from '../api/client'
-import { useApi } from '../api/useApi'
+import { useSearchParams } from 'react-router'
+import { client, RuumApiError, unwrap, type Schemas } from '../api/client'
+import { useApi, type ApiState } from '../api/useApi'
+import { loginLanguage, loginUrl, type Idp } from '../app/auth'
+import { browser } from '../app/browser'
 import { useSession } from '../app/useSession'
 import { StartTeamDialog } from '../app/Shell'
 import { useTenant } from '../app/tenant'
-import { formatDate, formatDay } from '../components/format'
+import { formatDate, formatDay, formatExactDate } from '../components/format'
 import {
   Actions,
   Badge,
   Button,
+  ButtonAnchor,
   Card,
   Code,
   ConfirmButton,
@@ -22,6 +26,7 @@ import {
   ListRow,
   ListRowMain,
   Loaded,
+  Note,
   Notice,
   PageBody,
   Row,
@@ -37,12 +42,52 @@ import { LANGUAGES, PSEUDO_LOCALE, t, useLocale, type MessageKey } from '../i18n
 
 const providerNames: Record<string, MessageKey> = { google: 'account.provider.google', microsoft: 'account.provider.microsoft', passkey: 'account.provider.passkey' }
 
+const addProviders: { idp: Idp; label: MessageKey }[] = [
+  { idp: 'passkey', label: 'account.identities.add.passkey' },
+  { idp: 'google', label: 'account.identities.add.google' },
+  { idp: 'microsoft', label: 'account.identities.add.microsoft' },
+]
+
+/** The provider when the server names one, else the address: the issuer is one URL for all of them. */
+function identityLabel(i: Schemas['Identity']): string {
+  const known = providerNames[i.provider ?? '']
+  return known ? t(known) : (i.provider ?? i.email ?? i.issuer)
+}
+
+/** Two addresses are one when only the case of A to Z differs (`same_email` of the server). */
+function sameAddress(a: string, b: string): boolean {
+  const lower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase()) // i18n-ignore
+  return lower(a) === lower(b)
+}
+
+/** Whether another method in the list has the same label: two methods can have one address. */
+function sharesLabel(identity: Schemas['Identity'], items: Schemas['Identity'][]): boolean {
+  const label = identityLabel(identity)
+  return items.some((i) => i.id !== identity.id && sameAddress(identityLabel(i), label))
+}
+
+/** The account's address, when `identity` is the only way to sign in that still proves it. */
+function addressLostWith(identity: Schemas['Identity'], items: Schemas['Identity'][], account: string): string | null {
+  const proves = (i: Schemas['Identity']) => Boolean(i.email && i.email_verified && sameAddress(i.email, account))
+  return proves(identity) && !items.some((i) => i.id !== identity.id && proves(i)) ? account : null
+}
+
 /** The account page: profile, sign-in methods, sessions, app passwords and new team tenants. */
 export function AccountPage() {
   const { me } = useSession()
+  const [searchParams, setSearchParams] = useSearchParams()
   const identities = useApi(() => unwrap(client.GET('/v1/me/identities')), [])
   const sessions = useApi(() => unwrap(client.GET('/v1/me/sessions')), [])
   const [notice, setNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    const linked = searchParams.get('linked')
+    if (linked !== 'added' && linked !== 'already_linked') return
+    setNotice(t(linked === 'added' ? 'account.identity.added' : 'account.identity.alreadyLinked'))
+    const next = new URLSearchParams(searchParams)
+    next.delete('linked')
+    setSearchParams(next, { replace: true })
+  }, [searchParams, setSearchParams])
 
   return (
     <PageBody>
@@ -66,34 +111,14 @@ export function AccountPage() {
 
       <LanguageCard />
 
-      <Card aria-labelledby="identities-title">
-        <h2 id="identities-title">{t('account.identities')}</h2>
-        <Loaded state={identities}>
-          {({ items }) => (
-            <List>
-              {items.map((i) => (
-                <ListRow key={i.id}>
-                  <ListRowMain>
-                    {providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : (i.provider ?? i.issuer)}
-                    {i.email && (
-                      <Text as="span" tone="muted">
-                        {' '}
-                        {t('account.identity.email', { email: i.email })}
-                      </Text>
-                    )}
-                  </ListRowMain>
-                  <Text as="span" tone="muted" size="sm">
-                    {t('account.identity.linked', { when: formatDay(i.linked_at) })}
-                  </Text>
-                </ListRow>
-              ))}
-            </List>
-          )}
-        </Loaded>
-        <Text tone="muted" size="sm">
-          {t('account.identities.note')}
-        </Text>
-      </Card>
+      <IdentitiesCard
+        identities={identities}
+        account={me.user.email}
+        onRemoved={() => {
+          setNotice(t('account.identity.removed'))
+          sessions.reload()
+        }}
+      />
 
       <Card aria-labelledby="sessions-title">
         <h2 id="sessions-title">{t('account.sessions')}</h2>
@@ -134,6 +159,231 @@ export function AccountPage() {
       <AppPasswords />
       <NewTeam />
     </PageBody>
+  )
+}
+
+function FreshSignInNote() {
+  const { language, preference } = useLocale()
+  const href = loginUrl('/account', undefined, loginLanguage(language, preference))
+  return (
+    <Note
+      role="alert"
+      tone="warning"
+      action={<ButtonAnchor href={href}>{t('account.identities.signInAgain.button')}</ButtonAnchor>}
+    >
+      {t('account.identities.signInAgain')}
+    </Note>
+  )
+}
+
+function IdentitiesCard({
+  identities,
+  account,
+  onRemoved,
+}: {
+  identities: ApiState<{ items: Schemas['Identity'][] }>
+  account: string
+  onRemoved: () => void
+}) {
+  const [adding, setAdding] = useState(false)
+  const [removing, setRemoving] = useState<{ identity: Schemas['Identity']; name: string; lost: string | null } | null>(null)
+
+  return (
+    <Card aria-labelledby="identities-title">
+      <Toolbar>
+        <h2 id="identities-title">{t('account.identities')}</h2>
+        <Button onClick={() => setAdding(true)}>{t('account.identities.add')}</Button>
+      </Toolbar>
+      <Loaded state={identities}>
+        {({ items }) => (
+          <>
+            <List>
+              {items.map((i) => {
+                const label = identityLabel(i)
+                const shared = sharesLabel(i, items)
+                const when = shared ? formatExactDate(i.linked_at) : formatDay(i.linked_at)
+                const name = shared ? t('account.identity.nameLinked', { name: label, when }) : label
+                return (
+                  <ListRow key={i.id}>
+                    <ListRowMain>
+                      {label}
+                      {i.email && i.email !== label && (
+                        <Text as="span" tone="muted">
+                          {' '}
+                          {t('account.identity.email', { email: i.email })}
+                        </Text>
+                      )}
+                      {i.email && !i.email_verified && (
+                        <>
+                          {' '}
+                          <Badge tone="warning">{t('account.notVerified')}</Badge>
+                        </>
+                      )}
+                      {i.current_session && (
+                        <Text tone="muted" size="sm">
+                          {t('account.identity.current')}
+                        </Text>
+                      )}
+                    </ListRowMain>
+                    <Row gap={3} align="center">
+                      <Text as="span" tone="muted" size="sm">
+                        {t('account.identity.linked', { when })}
+                      </Text>
+                      {items.length > 1 && (
+                        <Button
+                          size="sm"
+                          aria-label={t('account.identity.remove.named', { name })}
+                          onClick={() => setRemoving({ identity: i, name, lost: addressLostWith(i, items, account) })}
+                        >
+                          {t('account.identity.remove')}
+                        </Button>
+                      )}
+                    </Row>
+                  </ListRow>
+                )
+              })}
+            </List>
+            <Text tone="muted" size="sm">
+              {items.length <= 1 ? t('account.identities.keepOne') : t('account.identities.note')}
+            </Text>
+          </>
+        )}
+      </Loaded>
+      {adding && <AddIdentityDialog onClose={() => setAdding(false)} />}
+      {removing && (
+        <RemoveIdentityDialog
+          identity={removing.identity}
+          name={removing.name}
+          lost={removing.lost}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            setRemoving(null)
+            onRemoved()
+            identities.reload()
+          }}
+        />
+      )}
+    </Card>
+  )
+}
+
+function AddIdentityDialog({ onClose }: { onClose: () => void }) {
+  const { language, preference } = useLocale()
+  const [busy, setBusy] = useState<Idp | null>(null)
+  const [error, setError] = useState<unknown>()
+
+  async function start(idp: Idp) {
+    setBusy(idp)
+    setError(undefined)
+    try {
+      const lang = loginLanguage(language, preference)
+      const res = await unwrap(
+        client.POST('/v1/me/identities/link', {
+          body: {
+            idp,
+            return_to: '/account',
+            ...(lang ? { ui_locales: lang } : {}),
+          },
+        }),
+      )
+      browser.assign(res.authorize_url)
+    } catch (err) {
+      setError(err)
+      setBusy(null)
+    }
+  }
+
+  return (
+    <Dialog title={t('account.identities.add.title')} open onClose={() => !busy && onClose()} closeDisabled={busy !== null}>
+      <Stack gap={4}>
+        <Text tone="muted">{t('account.identities.add.intro')}</Text>
+        <Stack gap={2}>
+          {addProviders.map((p, i) => (
+            <Button
+              key={p.idp}
+              wide
+              variant={i === 0 ? 'primary' : 'secondary'}
+              busy={busy === p.idp}
+              disabled={busy !== null}
+              onClick={() => start(p.idp)}
+            >
+              {t(p.label)}
+            </Button>
+          ))}
+        </Stack>
+        {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (
+          <FreshSignInNote />
+        ) : (
+          <ErrorNote error={error} />
+        )}
+        <Actions>
+          <Button disabled={busy !== null} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
+  )
+}
+
+function RemoveIdentityDialog({
+  identity,
+  name,
+  lost,
+  onClose,
+  onRemoved,
+}: {
+  identity: Schemas['Identity']
+  /** The name of the method, different from the name of every other one in the list. */
+  name: string
+  /** The address that the account stops holding, if any. */
+  lost: string | null
+  onClose: () => void
+  onRemoved: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+
+  async function remove() {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await unwrap(client.DELETE('/v1/me/identities/{identity_id}', { params: { path: { identity_id: identity.id } } }))
+      onRemoved()
+    } catch (err) {
+      setError(err)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title={t('account.identity.remove.title')} open onClose={() => !busy && onClose()} closeDisabled={busy}>
+      <Stack gap={4}>
+        <Text>{t('account.identity.remove.message', { name })}</Text>
+        {identity.current_session && <Text>{t('account.identity.current')}</Text>}
+        <Text>{t('account.identity.remove.sessions')}</Text>
+        <Text>{t('account.identity.remove.access')}</Text>
+        <Text>{t('account.identity.remove.later')}</Text>
+        {lost && <Text>{t('account.identity.remove.address', { email: lost })}</Text>}
+        {error instanceof RuumApiError && error.hint === 'fresh_sign_in_required' ? (
+          <FreshSignInNote />
+        ) : error instanceof RuumApiError && error.hint === 'last_identity' ? (
+          <ErrorNote error={error} text={t('account.identity.remove.last')} />
+        ) : error instanceof RuumApiError && error.hint === 'other_sign_in_required' ? (
+          <ErrorNote error={error} text={t('account.identity.remove.otherFirst')} />
+        ) : (
+          <ErrorNote error={error} />
+        )}
+        <Actions>
+          <Button disabled={busy} onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant="danger" busy={busy} disabled={busy} onClick={remove}>
+            {t('account.identity.remove.confirm')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
   )
 }
 

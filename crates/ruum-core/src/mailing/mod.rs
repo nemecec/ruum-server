@@ -104,13 +104,17 @@ impl IssueRevealFields {
     }
 }
 
-/// The fields of the notice that an identity was linked to an account (card MAIL-1, AUTH-1).
+/// The fields of the notice that an identity was linked to an account (card MAIL-1, AUTH-1, A-34).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLinkedFields {
     /// The verified address that the account and the new identity share.
     pub account_email: String,
     #[serde(with = "time::serde::rfc3339")]
     pub linked_at: OffsetDateTime,
+    /// True when the user explicitly linked the identity from account settings (card A-34).
+    /// Missing in rows queued by an earlier release (`false`).
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 impl IdentityLinkedFields {
@@ -120,7 +124,25 @@ impl IdentityLinkedFields {
             account_email: &self.account_email,
             linked_at: self.linked_at,
             account_url: &format!("{}/account", public_url.trim_end_matches('/')),
+            explicit: self.explicit,
         })
+    }
+}
+
+/// The fields of the notice that a sign-in identity was removed from an account (card A-34).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityRemovedFields {
+    #[serde(with = "time::serde::rfc3339")]
+    pub removed_at: OffsetDateTime,
+}
+
+impl IdentityRemovedFields {
+    pub fn render(&self, to: &str, public_url: &str) -> Mail {
+        mail::identity_removed_mail(
+            to,
+            self.removed_at,
+            &format!("{}/account", public_url.trim_end_matches('/')),
+        )
     }
 }
 
@@ -157,6 +179,12 @@ pub const SHARE_MAIL_PER_TENANT: i64 = 500;
 pub const SHARE_MAIL_WINDOW_SECONDS: i64 = 3600;
 /// At most one share mail per recipient and node in this time.
 pub const SHARE_MAIL_REPEAT_SECONDS: i64 = 600;
+/// Identity link starts per user per window (card A-34).
+pub const IDENTITY_LINK_PER_USER: i64 = 10;
+/// Identity removals per user per window (card A-34).
+pub const IDENTITY_REMOVE_PER_USER: i64 = 10;
+/// The window of the identity link and removal limits: 10 minutes.
+pub const IDENTITY_CHANGE_WINDOW_SECONDS: i64 = 600;
 
 /// The counter keys.
 pub fn add_grant_user_key(user: uuid::Uuid) -> String {
@@ -167,6 +195,12 @@ pub fn share_mail_user_key(user: uuid::Uuid) -> String {
     format!("share_mail:user:{user}")
 }
 pub const SHARE_MAIL_TENANT_KEY: &str = "share_mail:tenant";
+pub fn identity_link_user_key(user: uuid::Uuid) -> String {
+    format!("identity_link:user:{user}")
+}
+pub fn identity_remove_user_key(user: uuid::Uuid) -> String {
+    format!("identity_remove:user:{user}")
+}
 
 /// The answer of a refused `addGrant` over the limit.
 pub fn add_grant_rate_limited() -> crate::error::Error {
@@ -179,5 +213,16 @@ pub fn add_grant_rate_limited() -> crate::error::Error {
             "at most {ADD_GRANT_PER_USER} addGrant calls per person and {ADD_GRANT_PER_TENANT} per \
              space in 10 minutes; wait and try again"
         )),
+    )
+}
+
+/// The answer of a refused identity link or removal over the per-user limit (card A-34).
+pub fn identity_change_rate_limited() -> crate::error::Error {
+    crate::error::Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::RateLimited,
+            "too many sign-in method changes in a short time",
+        )
+        .with_hint("wait a few minutes and try again"),
     )
 }
