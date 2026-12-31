@@ -327,6 +327,7 @@ Journeys J7 to J14 (`databases/journeys.md`), screens S1 to S10 (`databases/scre
 | Suggestion | Suggested class: *class*. *reason* / No suggestion. Personal until you choose. |
 | Rule reasons | the name looks like an email column / a phone column / a name column / an address column / a password or token column / a notes column |
 | Lowered warning | Agents will see the real values of *phone*. / Agents will see stand-ins for *token* instead of hiding it. |
+| Lowered warning, log fields | People and agents with log access will see the real values of *phone*. / Ruum will record stand-ins for *token*. People and agents with log access will see them. |
 | Reset by rename | Renamed from *mail* on *6 Nov*. Choose again. |
 | Sample values | Show 3 example values / Ruum doesn't keep these values. |
 | Buttons | Review *3* columns / Confirm *3* columns / Confirm 1 column |

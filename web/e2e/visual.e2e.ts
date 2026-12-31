@@ -181,6 +181,20 @@ const screens: Screen[] = [
   { name: 'app', open: go(`${team}/apps/${gardenApp}`) },
   { name: 'app-preview', open: go(`${team}/apps/${gardenApp}/versions/${gardenPreview}`) },
   { name: 'app-settings', open: go(`${team}/apps/${gardenApp}/settings`) },
+  {
+    // The card "Log fields" is below the first screen of the settings: the picture starts at it,
+    // with the choice of one field open (backlog T-600).
+    name: 'app-log-fields',
+    open: async (page, w) => {
+      await page.goto(`${team}/apps/${gardenApp}/settings`)
+      await settle(page)
+      const card = page.getByRole('region', { name: w.exact('Log fields') })
+      await card.getByRole('button', { name: w.prefix('Change ') }).first().click()
+      await expect(card.getByRole('radio')).toHaveCount(3)
+      await page.mouse.move(0, 0) // no button under the pointer in the picture
+      await card.evaluate((e) => e.scrollIntoView({ block: 'start' }))
+    },
+  },
   // Issues (card U-4a).
   { name: 'issues', open: go(`${team}/apps/${gardenApp}/issues`) },
   { name: 'issue', open: go(`${team}/issues/${gardenError}`) },

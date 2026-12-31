@@ -7,7 +7,7 @@ import { usePagedApi } from '../../api/usePagedApi'
 import { t } from '../../i18n'
 import { Badge, Button, Card, Code, ErrorNote, List, ListEmpty, ListRow, Loaded, LoadMore, Note, Row, shownName, Stack, Text, UntrustedNote, useToast } from '../../ui'
 import { confirmTelemetryFields, listTelemetryFields, type App, type TelemetryField } from './api'
-import { confirmable, firstChoice, TelemetryFieldChoice } from './TelemetryFieldChoice'
+import { confirmable, firstChoice, suggestionCounts, TelemetryFieldChoice } from './TelemetryFieldChoice'
 
 export function LogFieldsCard({ app }: { app: App }) {
   const fields = usePagedApi<TelemetryField>((cursor) => listTelemetryFields(app.node.id, { cursor }), [app.node.id])
@@ -55,6 +55,7 @@ function LogFieldRow({ appId, canManage, field }: { appId: string; canManage: bo
   const omitted = f.kind === 'metric_label' && (!f.confirmed || f.class !== 'normal')
   // A label with a name of the platform's deny-list: nobody can confirm it, so nothing waits.
   const never = classes.length === 0
+  const status = !f.confirmed ? 'apps.fields.unconfirmed' : suggestionCounts(f) ? 'apps.fields.suggestionCounts' : 'apps.fields.confirmed'
   const choosing = canManage && !never && (changing || !f.confirmed)
 
   function change() {
@@ -92,7 +93,7 @@ function LogFieldRow({ appId, canManage, field }: { appId: string; canManage: bo
           <Row gap={2}>
             <Code>{name}</Code>
             <Text size="sm">{t('apps.fields.kind', { kind: f.kind })}</Text>
-            {!never && <Badge>{t(f.confirmed ? 'apps.fields.confirmed' : 'apps.fields.unconfirmed')}</Badge>}
+            {!never && <Badge>{t(status)}</Badge>}
           </Row>
           <Text size="sm">{never ? t('apps.approvals.telemetryLabelNever') : t('apps.fields.visibility', { cls: omitted ? 'omitted' : f.class })}</Text>
           {choosing && (

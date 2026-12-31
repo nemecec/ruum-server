@@ -11,14 +11,16 @@ import { columnKey, columnLabel, DATA_CLASSES, type PlannedColumn } from './clas
 import { shownName, sqlName } from './helpers'
 
 /**
- * One row of the review list. `subject` names the column or field in the warning; `reason` is the
- * suggester's own words (untrusted), shown as plain text after the suggestion line.
+ * One row of the review list. `warnings` says who sees what in the class: people see log fields too,
+ * so a column and a log field have their own texts. `reason` is the suggester's own words
+ * (untrusted), shown as plain text after the suggestion line.
  */
 export function ClassChoice(props: {
   legend: string
   name: string
   detail?: string
-  subject: string
+  /** `normal`: the real values show. `personal`: stand-ins show, and Secret would show nothing. */
+  warnings: { normal: string; personal: string }
   suggested: DataClass | null
   reason?: string | null
   /** A person confirmed the class before: then no line says what holds until somebody chooses. */
@@ -61,9 +63,9 @@ export function ClassChoice(props: {
           {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
         </Text>
       )}
-      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: props.subject })}</Note>}
+      {value === 'normal' && <Note tone="warning">{props.warnings.normal}</Note>}
       {value === 'personal' && (suggested === 'secret' || props.current === 'secret') && (
-        <Note tone="warning">{t('database.column.warnPersonal', { column: props.subject })}</Note>
+        <Note tone="warning">{props.warnings.personal}</Note>
       )}
     </Fieldset>
   )
@@ -79,12 +81,13 @@ export function ColumnChoice(props: {
   scope?: string
 }) {
   const { c } = props
+  const column = sqlName(c.column)
   return (
     <ClassChoice
       legend={columnLabel(c)}
       name={props.scope ? `class-${props.scope}-${columnKey(c)}` : `class-${columnKey(c)}`}
       detail={`${c.type ? `${shownName(c.type)} · ` : ''}${t('database.column.change', { change: c.change })}`}
-      subject={sqlName(c.column)}
+      warnings={{ normal: t('database.column.warnNormal', { column }), personal: t('database.column.warnPersonal', { column }) }}
       suggested={c.suggested_class}
       confirmed={!!c.current_class}
       current={c.current_class ?? undefined}

@@ -56,7 +56,7 @@ export function statusTone(status: IssueStatus): BadgeTone {
 
 /** The localised status word ("Open", "In progress", "Closed", "Back again"). */
 export function statusLabel(status: IssueStatus): string {
-  return t('issues.status', { status })
+  return t('issues.status', { status: shownName(status) })
 }
 
 /** The localised kind word ("Bug", "Feature request", "Question", "Error", "Issue"). */
@@ -350,15 +350,15 @@ export function fieldLabel(key: string, def?: TemplateFieldDef): string {
   return known ? t(known) : shownName(key)
 }
 
-/** Display label for known enum field values (`severity`, `environment`), else the raw text. */
-export function fieldOptionLabel(fieldKey: string, value: string): string {
+/** Ruum's own label of a known enum field value (`severity`, `environment`), else null: then the caller shows the value, marked. */
+export function fieldOptionLabel(fieldKey: string, value: string): string | null {
   if (fieldKey === 'severity' && (value === 'low' || value === 'medium' || value === 'high' || value === 'critical')) {
     return t('issues.severity', { level: value })
   }
   if (fieldKey === 'environment' && (value === 'live' || value === 'preview')) {
     return t('issues.environment', { env: value })
   }
-  return value
+  return null
 }
 
 // ------------------------------------------------------------------ board grouping & filtering

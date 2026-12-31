@@ -110,7 +110,11 @@ S1. **A share to a person of the space goes to their account.** The share dialog
    offers the people whose name has the typed text, and names the person after the share, from
    the answer. A person's name comes from the person, so the dialog marks a guest as "(guest)",
    and does not offer a person whose name reads like another name in the space, has characters that
-   do not show, or is an address: for them the sharer types the address.
+   do not show, or is an address: for them the sharer types the address. A person whose name has
+   letters of more than one alphabet in a word is marked "(mixed alphabets)", a guest "(guest, mixed
+   alphabets)". The dialog reads the
+   people again when the list is older than a minute or an address is not found; the names to choose
+   from stay in their places, and a name that is no choice any more is refused at the click.
 
 S2. **The dialog shows access that comes from the space role, and says when a share can't limit
    it.** In a team space, owners, admins and members manage everything through the team root
@@ -130,7 +134,8 @@ S3. **The share dialog says only what Ruum does.** The disabled "Send an email" 
    new here. With the invitation they make a free Ruum account, then they can open *item*." The
    words "space" and "guest" are not used for that person. "Use a link instead" moves the focus
    to the link form, the way that needs no account. For a person of the space the form says Ruum
-   sends no email and they find it under Shared with me. The invitation's message leads with the
+   sends no email and they find it under Shared with me (*changed by card WEBSMALL:* it says what
+   "Notify people" does). The invitation's message leads with the
    item: `I shared "<item>" with you. Accept this invitation and make a free Ruum account to open
    it.` The email itself still starts with the space (server template, see C-13).
 

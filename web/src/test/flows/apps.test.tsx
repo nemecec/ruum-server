@@ -683,11 +683,36 @@ describe('apps (card UI-APPS)', () => {
     const card = await screen.findByRole('region', { name: 'Log fields' })
     await user.click(await within(card).findByRole('button', { name: 'Change note' }))
     expect(within(card).getByRole('radio', { name: 'Secret' })).toBeChecked()
-    expect(within(card).queryByText(/^Agents will see/)).toBeNull()
+    expect(within(card).queryByText(/will see/)).toBeNull()
     await user.click(within(card).getByRole('radio', { name: 'Personal' }))
-    expect(within(card).getByText('Agents will see stand-ins for note instead of hiding it.')).toBeInTheDocument()
+    expect(within(card).getByText('Ruum will record stand-ins for note. People and agents with log access will see them.')).toBeInTheDocument()
     // Nothing is suggested here, so nothing comes from the app's files.
     expect(within(card).queryByText(/Ruum didn't check them/)).toBeNull()
+  })
+
+  it('does not say "Confirmed" while a stricter suggestion may be the class that counts (T-596)', async () => {
+    const s = appState(appIds.app)
+    const example = { ...s.telemetryFields[0], confirmed: true, suggestion_reason: null }
+    s.telemetryFields = [
+      { ...example, field: 'stricter', class: 'personal', suggested_class: 'personal' },
+      { ...example, field: 'looser', class: 'personal', suggested_class: 'normal' },
+      { ...example, field: 'plain', class: 'personal', suggested_class: null },
+      { ...example, field: 'password', class: 'secret', suggested_class: 'secret' },
+      { ...example, field: 'label', kind: 'metric_label', class: 'secret', suggested_class: 'secret' },
+    ]
+    const { user } = renderApp(`${app}/settings`)
+    const card = await screen.findByRole('region', { name: 'Log fields' })
+    const row = (name: string) => within(card).getByText(name, { selector: 'code' }).closest('li')!
+    await within(card).findByText('stricter')
+    for (const name of ['stricter', 'label']) {
+      expect(within(row(name)).getByText('As suggested')).toBeInTheDocument()
+      expect(within(row(name)).queryByText('Confirmed')).toBeNull()
+    }
+    for (const name of ['looser', 'plain', 'password']) expect(within(row(name)).getByText('Confirmed')).toBeInTheDocument()
+    // A new confirmation clears the suggestion.
+    await user.click(within(card).getByRole('button', { name: 'Change stricter' }))
+    await user.click(within(card).getByRole('button', { name: 'Confirm stricter' }))
+    expect(await within(row('stricter')).findByText('Confirmed')).toBeInTheDocument()
   })
 
   it("marks suggested classes and reasons as text of the app's files that Ruum did not check", async () => {

@@ -205,7 +205,7 @@ function Spaces() {
                       </NarrowLine>
                       <NarrowLine>
                         <Text as="span" size="sm">
-                          {t('limits.plan.name', { plan: s.plan })}
+                          {t('limits.plan.name', { plan: shownName(s.plan) })}
                         </Text>
                         <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
                           {t('platform.plan.change')}
@@ -233,7 +233,7 @@ function Spaces() {
                     </Td>
                     <Td hideNarrow>
                       <Row gap={1} nowrap>
-                        <Text as="span">{t('limits.plan.name', { plan: s.plan })}</Text>
+                        <Text as="span">{t('limits.plan.name', { plan: shownName(s.plan) })}</Text>
                         <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
                           {t('platform.plan.change')}
                         </Button>

@@ -175,7 +175,7 @@ function DomainRow({ domain, canRemove, onRemove }: { domain: AppDomain; canRemo
       <Row justify="between">
         <Row gap={2}>
           <Code>{host}</Code>
-          <Badge tone={stateTone[domain.state]}>{t('apps.domains.state', { state: domain.state })}</Badge>
+          <Badge tone={stateTone[domain.state]}>{t('apps.domains.state', { state: shownName(domain.state) })}</Badge>
         </Row>
         {canRemove && (
           <ConfirmButton
