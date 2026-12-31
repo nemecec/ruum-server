@@ -1030,11 +1030,12 @@ mod tests {
             lease_secs: None,
         };
         policy.register("a", &reg).unwrap();
+        let log = Arc::new(MemoryLog::default());
         let state = Arc::new(ProxyState {
             policy: Arc::new(OpenPolicy(policy)),
             resolver: Arc::new(Stuck::default()),
             usage: Arc::new(Usage::new()),
-            log: Arc::new(MemoryLog::default()),
+            log: log.clone(),
             connect_timeout: Duration::from_secs(5),
             head_timeout: Duration::from_secs(5),
             unknown: ProxyState::unknown_slots(),
@@ -1070,6 +1071,11 @@ mod tests {
         assert!(
             took >= Duration::from_millis(800) && took < Duration::from_secs(3),
             "{took:?}"
+        );
+        let lines = log.lines();
+        assert!(
+            lines.len() == 1 && lines[0].contains("status=200 bytes_up=4 bytes_down=4"),
+            "the tunnel has its log line: {lines:?}"
         );
         assert!(!state.usage.is_collected());
         let r = state.usage.drain();
