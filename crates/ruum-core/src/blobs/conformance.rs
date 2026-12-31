@@ -2487,6 +2487,11 @@ async fn a_file_commit_waits_for_the_limit_lock(pool: PgPool) {
     t.complete_upload(&owner, later).await.unwrap();
 }
 
+/// The tests that hold a lock and watch who waits for it run one at a time. Each needs several
+/// connections at once, and all tests of the process share 20: four of them together can wait for
+/// each other's until the pool gives up.
+static ONE_LOCK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Waits until another connection in the test database is blocked on a Postgres row lock.
 async fn wait_for_lock(pool: &PgPool) {
     wait_for_locks(pool, 1).await;
@@ -2608,6 +2613,7 @@ async fn postgres_trashed_reads_do_not_hold_tx_across_authz(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_lock_order_nodes_before_uploads(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -2717,6 +2723,7 @@ async fn postgres_lock_order_nodes_before_uploads(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_lock_order_nodes_before_versions(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let editor = h.user_with(Role::Edit, h.docs()).await;
@@ -2868,6 +2875,7 @@ async fn postgres_lock_order_nodes_before_versions(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_lock_order_uploads_before_versions(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -2925,6 +2933,7 @@ async fn postgres_lock_order_uploads_before_versions(pool: PgPool) {
 /// status (`aborted` or `expired`) rather than hardcoding `completed`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_complete_upload_reports_true_status_and_expiry(pool: PgPool) {
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -3012,6 +3021,7 @@ async fn upload_row(h: &PgHarness, id: UploadId) -> (String, bool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_an_abort_keeps_a_completion_that_commits_first(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -3054,6 +3064,7 @@ async fn postgres_an_abort_keeps_a_completion_that_commits_first(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_the_expiry_keeps_a_completion_that_commits_first(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -3093,6 +3104,7 @@ async fn postgres_the_expiry_keeps_a_completion_that_commits_first(pool: PgPool)
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_lock_order_nodes_before_chunks(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let t = h.transfers();
@@ -3206,6 +3218,7 @@ async fn postgres_maintenance_reads_no_usage(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_maintenance_holds_one_node_at_a_time(pool: PgPool) {
     use std::time::Duration;
+    let _one = ONE_LOCK_TEST.lock().await;
     let h = PgHarness::new(pool.clone()).await;
     let owner = h.owner();
     let editor = h.user_with(Role::Edit, h.docs()).await;
@@ -3280,6 +3293,7 @@ async fn postgres_maintenance_holds_one_node_at_a_time(pool: PgPool) {
 /// before the uploads and the versions of the file.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_a_purge_locks_nodes_in_order_before_uploads_and_versions(pool: PgPool) {
+    let _one = ONE_LOCK_TEST.lock().await;
     use crate::nodes::{MoveRequest, NewNode};
     use std::time::Duration;
     let h = PgHarness::new(pool.clone()).await;
