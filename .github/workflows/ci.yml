@@ -1,5 +1,8 @@
 # The CI gates of docs/DESIGN.md, section 18.5. Nothing merges red.
 # Every job is a required check on main (set it in the branch protection rules).
+# A pull request, also from a fork, runs with a token that only reads and gets no secret (never
+# `pull_request_target`). It saves no cache: the caches of a repository share one size limit, so a
+# pull request that saves its own pushes out the ones that main uses (card CISAFE).
 name: ci
 
 on:
@@ -7,8 +10,10 @@ on:
   # Every branch: agents push their work branches so the full suites run here in parallel.
   push:
 
+# A new push of a branch stops the run before it. Not on main: images.yml publishes only a commit
+# whose own run on main is green, so every commit there keeps its run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # Card TEST-6 (backlog T-262): every mutation pattern matches its file exactly once, so a
       # card sees a drifted pattern here and not first in the nightly. Reads files only (seconds).
       - name: Mutation patterns match once (card TEST-6)
@@ -34,6 +41,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -54,6 +63,8 @@ jobs:
       DATABASE_URL: postgres://ruum:ruum@localhost:5432/ruum
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -62,6 +73,8 @@ jobs:
           # tests/common supervisor_bin); the target stays for a plain musl build.
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: sqlx-cli
@@ -118,7 +131,10 @@ jobs:
       - name: PostgreSQL 17 client
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          curl -fsSL -o "$RUNNER_TEMP/pgdg.asc" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          # apt trusts this key as root, so it must be the known one.
+          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $RUNNER_TEMP/pgdg.asc" | sha256sum -c -
+          sudo install -m 0644 "$RUNNER_TEMP/pgdg.asc" /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends postgresql-client-17
@@ -188,10 +204,14 @@ jobs:
       RUUM_REQUIRE_IMPLEMENTED: ${{ vars.RUUM_REQUIRE_IMPLEMENTED || '1' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Card B-1: --test apps_bindings (the binding cases of tests/common/apps_bindings.rs).
       # Card O-2: --test apps_telemetry (the telemetry cases of tests/common/apps_telemetry.rs).
       # Card W-3b (backlog W3B-2): --test apps_approvals (the cases of tests/common/apps_approvals.rs).
@@ -259,6 +279,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
@@ -270,6 +292,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -291,14 +314,24 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          mkdir -p /tmp/oasdiff
-          if ! git show "origin/$BASE_REF:contracts/openapi.yaml" > /tmp/oasdiff/base.yaml 2>/dev/null; then
-            echo "The base branch has no contracts/openapi.yaml; nothing to compare."
-            exit 0
-          fi
-          cp contracts/openapi.yaml /tmp/oasdiff/head.yaml
-          docker run --rm -v /tmp/oasdiff:/w:ro -w /w tufin/oasdiff:v1.11.4 \
-            breaking base.yaml head.yaml --fail-on ERR
+          set -euo pipefail
+          # The whole folder: the contracts refer to one another. git archive fails when the base
+          # branch cannot be read, and then this step fails too.
+          mkdir -p /tmp/oasdiff/base /tmp/oasdiff/head
+          git archive "origin/$BASE_REF" contracts > /tmp/oasdiff/base.tar
+          tar -xf /tmp/oasdiff/base.tar -C /tmp/oasdiff/base
+          cp -R contracts /tmp/oasdiff/head/
+          bad=0
+          for f in openapi.yaml admin/openapi.yaml apps/runtime.openapi.yaml; do
+            if [ ! -f "/tmp/oasdiff/base/contracts/$f" ]; then
+              echo "::notice::contracts/$f is new: nothing to compare"
+              continue
+            fi
+            echo "== contracts/$f"
+            docker run --rm -v /tmp/oasdiff:/w:ro -w /w tufin/oasdiff:v1.11.4 \
+              breaking "base/contracts/$f" "head/contracts/$f" --fail-on ERR || bad=1
+          done
+          exit "$bad"
 
   web:
     name: web build and generated client
@@ -308,10 +341,12 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ github.event_name != 'pull_request' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       # The API client is generated from contracts/openapi.yaml and must be committed up to date.
@@ -325,6 +360,8 @@ jobs:
           }
       - run: npm run lint
       - run: npm run build
+      # Card CISAFE: every test of the web app (about two minutes; this job waits for no other).
+      - run: npm test
       # Card WEBTEXT: the flow tests with every English server sentence replaced: the web app reads codes only.
       - run: npm run test:reworded
       # Card O-5: the Node SDK (@ruum/app, @ruum/log, @ruum/eslint-plugin) and its tests.
@@ -332,35 +369,24 @@ jobs:
         working-directory: sdk/node
         run: npm ci && npm test
 
-  e2e:
-    name: end-to-end against the Compose stack
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Placeholder until the e2e suite exists (design 12.2). The laptop stack
-      # (deploy/dev/docker-compose.yml, scripts/dev.sh) exists; the suite goes in tests/e2e.
-      - name: End-to-end tests
-        run: |
-          if [ -d tests/e2e ]; then
-            echo "::error::tests/e2e exists: replace this placeholder with 'scripts/dev.sh up', seed and the e2e suite."
-            exit 1
-          fi
-          echo "::notice::No e2e suite yet; the end-to-end gate is a placeholder."
-
   e2e-browser:
     name: browser end-to-end (Playwright, Chromium)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ github.event_name != 'pull_request' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
       # The laptop stack: Postgres, Garage, Zitadel, SpiceDB, Mailpit, ... (deploy/dev), with the
       # mock OIDC provider that web/e2e/sso.e2e.ts signs in through. CI has no Google or Microsoft
@@ -406,6 +432,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # Pinned and checksummed tools (deploy/staging/versions.env); nothing cloud is touched and no
       # secret is used: check-plan, price, the secret lists, helm lint/template, caddy adapt,
       # tofu fmt and validate, talosctl validate of the rendered machine configs

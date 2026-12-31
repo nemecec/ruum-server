@@ -1,29 +1,30 @@
 # Container images of Ruum (deploy/staging, plan 6.1, review 1 B-4 and S-7).
 #
-# - publish: only after a green `ci` run of a PUSH to main IN THIS REPOSITORY. A workflow_run
-#   also fires for pull requests (from forks too, whose head branch can be called `main`), so
-#   every condition below is required. The job checks out the exact commit that ci tested and
-#   never runs code from a pull request. It pushes ghcr.io/nemecec/ruum-server, ruum-edge,
+# - check: whether a commit may be published. Only after a green `ci` run of a PUSH to main IN THIS
+#   REPOSITORY. A workflow_run also fires for pull requests (from forks too, whose head branch can be
+#   called `main`), so every condition below is required.
+#   By hand (workflow_dispatch, on main only, with the full SHA of a main commit): for when GitHub does
+#   not fire the workflow_run, as on 2026-12-02 after a re-run of ci. The job then checks that the
+#   commit is on main and has a green ci run of a push to main. It is the only job that may read runs.
+# - build: builds every image and scans it, and pushes nothing: its token only reads the repository
+#   (card CISAFE). The same job runs for a branch, for a pull request and before a publish, so what a
+#   branch proves is what main does. For a publish it hands the scanned image on as an artifact.
+#   Card OPS-7: on every push of a branch named integ*, rel*, ops* or s3* (the branches that
+#   release.sh moves main to) it builds every image whatever the branch changed, and release.sh waits
+#   for these builds, by the name "build <image> (no push)", before main moves (run 27's main passed ci,
+#   but two images did not compile). The job `scope` decides; a push of another branch builds only when
+#   the branch changes a file of the list in `scope`.
+# - publish: only when every image was built and scanned clean. It runs no code of the repository and
+#   checks nothing out. It pushes the scanned bytes to ghcr.io/nemecec/ruum-server, ruum-edge,
 #   ruum-deploy-controller (backlog O-34), ruum-gateway and ruum-egress (card I-6: the app
-#   runtime; ops/deploy-chart.sh resolves them from the tag <full sha>) and ruum-supervisor (the
+#   runtime; ops/deploy-chart.sh resolves them from the tag <full sha>), ruum-supervisor (the
 #   sandbox supervisor, backlog I620-1: the init container of every Kubernetes sandbox; resolved
 #   the same way for runtime.supervisorImage) and ruum-postgres-data (Postgres of the data cluster, card
-#   DATA-STG; versions.env names its digest by hand) with the tags <full sha> and main, scans the pushed
-#   digest, and only then adds the provenance attestation that deploy.sh, the deploy controller
-#   and ops/deploy-chart.sh verify before a deploy (and k8s/apply.sh before it installs the
-#   controller).
-# - publish by hand (workflow_dispatch, on main only, with the full SHA of a main commit): for when
-#   GitHub does not fire the workflow_run, as on 2026-12-02 after a re-run of ci. The job first
-#   checks that the commit is on main and has a green ci run of a push to main, then does the same
-#   steps as above. A CI change outside a card (decision 0008-3): the trigger, its input and
-#   `actions: read` for that check, nothing else.
-# - build-check: on branches and pull requests that change the images, build without pushing,
-#   with a read-only token. Card OPS-7: on every push of a branch named integ*, rel*, ops* or s3*
-#   (the branches that release.sh moves main to) it builds every image whatever the branch
-#   changed, and release.sh waits for these builds before main moves (run 27's main passed ci,
-#   but two images did not compile). The job `scope` decides; a push of another branch builds
-#   only when the branch changes a file of the list in `scope` (the paths filter that the push
-#   trigger had before).
+#   DATA-STG; versions.env names its digest by hand) with the tag <full sha>, adds the provenance
+#   attestation that deploy.sh, the deploy controller and ops/deploy-chart.sh verify before a deploy
+#   (and k8s/apply.sh before it installs the controller), and moves the tag main last, only while the
+#   commit is still the newest of main.
+# deploy/staging/tests/workflows.sh checks these rules and runs the scripts of the publish job.
 name: images
 
 on:
@@ -41,7 +42,8 @@ on:
   push:
     branches-ignore: [main]
   pull_request:
-    paths: [deploy/images/**, .github/workflows/images.yml, .dockerignore,
+    # The same files as the list in the job `scope`.
+    paths: [deploy/images/**, .github/workflows/images.yml, .dockerignore, web/package-lock.json, Cargo.lock,
       deploy/staging/charts/ruum/**, deploy/staging/ops/**, deploy/staging/setup.sh, deploy/staging/versions.env,
       crates/ruum-runtime/supervisor/**]
 
@@ -51,8 +53,12 @@ concurrency:
   group: images-${{ github.event.workflow_run.head_sha || inputs.sha || github.ref }}
   cancel-in-progress: false
 
+env:
+  # The commit to build: the one that ci tested, the one given by hand, or the pushed one.
+  SHA: ${{ github.event.workflow_run.head_sha || inputs.sha || github.sha }}
+
 jobs:
-  # Card OPS-7: whether build-check runs. A pull request: always (its trigger has the paths
+  # Card OPS-7: whether a push or a pull request builds. A pull request: always (its trigger has the paths
   # filter). A push of a branch named integ*, rel*, ops* or s3*: always. A push of another
   # branch: when it changes a file of the list below compared with main (the merge base), as the
   # push trigger's paths filter did before. The branch name is read from the environment, never
@@ -98,10 +104,40 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "build the images: $build ($why)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  build-check:
+  check:
+    name: check the commit to publish
+    if: >-
+      github.repository == 'nemecec/ruum-server' && (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # By hand: the commit must be on main and have a green ci run of a push to main, as with
+      # the workflow_run above. The input is read from the environment, never put into the script.
+      - name: Check the dispatched commit (on main, green ci of a push)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit SHA"; exit 1; }
+          status=$(gh api "repos/$REPO/compare/$SHA...main" --jq .status)
+          [[ "$status" == identical || "$status" == ahead ]] || { echo "::error::$SHA is not on main (compare: $status)"; exit 1; }
+          green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&status=success" --jq .total_count)
+          [[ "$green" -gt 0 ]] || { echo "::error::no green ci run of a push to main for $SHA"; exit 1; }
+
+  build:
     name: build ${{ matrix.image }} (no push)
-    needs: scope
-    if: needs.scope.outputs.build == 'true'
+    needs: [scope, check]
+    # One of the two is always skipped, and a skipped job would skip this one without !cancelled().
+    if: ${{ !cancelled() && (needs.scope.outputs.build == 'true' || needs.check.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -122,8 +158,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.SHA }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Into a file, not to a registry. The file holds the image with its SBOM and provenance, under the
+      # digest that it is published with.
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -131,14 +170,33 @@ jobs:
           file: ${{ matrix.file }}
           platforms: linux/amd64
           push: false
-          load: true
-          tags: local/${{ matrix.image }}:check
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.SHA }}
+          sbom: true
+          provenance: mode=max
+          # No cache-from and no cache-to (card OPS-9, OPS-2): the GitHub cache of main can be written
+          # by every job of ci.yml, so a layer from it could be somebody else's binary, and the publish
+          # job signs what is built here. tests/ops9.sh refuses a cache in this file.
+          no-cache: true
+      # In two steps, because skopeo of the runner speaks an old version of Docker's API.
+      - name: Load the image out of that file
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          skopeo --override-os linux --override-arch amd64 copy -q \
+            "oci-archive:$RUNNER_TEMP/image.tar" "docker-archive:$RUNNER_TEMP/check.tar:local/$IMAGE:check"
+          docker load -q -i "$RUNNER_TEMP/check.tar"
+          rm "$RUNNER_TEMP/check.tar"
       # Card DS-4: the pg_dump of the image exports a database (Postgres 17 in a container).
       - name: Export a database with the image's pg_dump
         if: matrix.image == 'ruum-server'
         run: |
           deploy/images/ruum-server-pg-dump-test.sh local/ruum-server:check
           docker image inspect -f 'size: {{.Size}} bytes' local/ruum-server:check
+      # Before anything leaves this runner: what is on ghcr.io is public at once, under any tag.
       - name: Scan the image (vulnerabilities and secrets in the layers)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -147,26 +205,29 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      - name: Keep the scanned image for the publish job
+        if: needs.check.result == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.image }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          # The layers are compressed already. A run that starts again replaces its own file.
+          compression-level: 0
+          overwrite: true
+          retention-days: 3
 
   publish:
     name: publish ${{ matrix.image }}
-    if: >-
-      github.repository == 'nemecec/ruum-server' && (
-        (github.event_name == 'workflow_run' &&
-         github.event.workflow_run.conclusion == 'success' &&
-         github.event.workflow_run.event == 'push' &&
-         github.event.workflow_run.head_branch == 'main' &&
-         github.event.workflow_run.head_repository.full_name == github.repository) ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
+    # No right to read the repository or its runs: this job has no use for them.
     permissions:
-      contents: read
       packages: write
       # Only for the provenance attestation (actions/attest-build-provenance), which deploy.sh checks.
       id-token: write
       attestations: write
-      # Only for the check of a dispatched commit (its ci runs).
-      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -182,55 +243,34 @@ jobs:
           # Postgres of the data cluster (card DATA-STG): the CloudNativePG image with PostGIS.
           - { image: ruum-postgres-data, file: deploy/images/ruum-postgres-data.Dockerfile }
     env:
-      SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
       IMAGE: ghcr.io/nemecec/${{ matrix.image }}
     steps:
-      # By hand: the commit must be on main and have a green ci run of a push to main, as with
-      # the workflow_run above. The input is read from the environment, never put into the script.
-      - name: Check the dispatched commit (on main, green ci of a push)
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit SHA"; exit 1; }
-          status=$(gh api "repos/$REPO/compare/$SHA...main" --jq .status)
-          [[ "$status" == identical || "$status" == ahead ]] || { echo "::error::$SHA is not on main (compare: $status)"; exit 1; }
-          green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&status=success" --jq .total_count)
-          [[ "$green" -gt 0 ]] || { echo "::error::no green ci run of a push to main for $SHA"; exit 1; }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ env.SHA }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+          name: image-${{ matrix.image }}
+          path: ${{ runner.temp }}/image
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push
+      # The bytes that were scanned, all of them (--all: the SBOM and the provenance too), under the same
+      # digest. Only the tag of the commit; the tag main moves at the end.
+      - name: Push the scanned image
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ${{ matrix.file }}
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ env.SHA }}
-            ${{ env.IMAGE }}:main
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ env.SHA }}
-          sbom: true
-          provenance: mode=max
-          # No cache-from and no cache-to (card OPS-9, OPS-2): the GitHub cache of main can be written
-          # by every job of ci.yml, so a layer from it could be somebody else's binary, and this job
-          # signs what it builds. tests/run.sh refuses a cache in this file.
-          no-cache: true
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/image/image.tar"
+          digest="$(tar -xOf "$archive" index.json | jq -er '.manifests | select(length == 1) | .[0].digest')" ||
+            { echo "::error::the artifact does not hold exactly one image"; exit 1; }
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected digest: $digest"; exit 1; }
+          skopeo copy -q --all --preserve-digests --retry-times 3 --digestfile "$RUNNER_TEMP/pushed" \
+            "oci-archive:$archive" "docker://$IMAGE:$SHA"
+          pushed="$(cat "$RUNNER_TEMP/pushed")"
+          [[ "$pushed" == "$digest" ]] || { echo "::error::pushed $pushed, but $digest was scanned"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       # Card INFRA-48: ghcr.io answered MANIFEST_UNKNOWN seconds after a push (2026-12-25). A few short
-      # tries; a digest that never comes fails the job. The registry's error is printed only then. The
-      # scan below runs once and is as strict as before.
+      # tries; a digest that never comes fails the job. The registry's error is printed only then.
       - name: Wait for the pushed digest on ghcr.io
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
@@ -252,22 +292,27 @@ jobs:
           echo "$out" >&2
           echo "::error::$ref did not become readable on ghcr.io after 6 tries"
           exit 1
-      # Code review F-10: scan the pushed digest itself, so the scanned image and the deployed
-      # image are the same. The attestation comes only after a clean scan, and deploy.sh and
-      # ops/deploy-chart.sh refuse a digest without it.
-      - name: Scan the pushed digest (vulnerabilities and secrets in the layers)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
-          scanners: vuln,secret
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+      # Code review F-10: only an image that was scanned clean gets here, and deploy.sh and
+      # ops/deploy-chart.sh refuse a digest without this attestation.
       - name: Provenance attestation (deploy.sh verifies it)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-      - name: Digest
-        run: echo "${IMAGE}@${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+      # A commit that is not the newest of main any more (an older one published by hand, a slow run) keeps
+      # its own tag only. An unreadable main fails the job.
+      - name: Move the tag main
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          newest="$(git ls-remote "https://github.com/$REPO" refs/heads/main | cut -f1)"
+          [[ "$newest" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot read which commit main is at"; exit 1; }
+          if [[ "$newest" == "$SHA" ]]; then
+            skopeo copy -q --all --preserve-digests --retry-times 3 "docker://$IMAGE@$DIGEST" "docker://$IMAGE:main"
+          else
+            echo "::notice::main is at $newest: the tag main stays where it is"
+          fi
+          echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"

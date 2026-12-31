@@ -1,5 +1,5 @@
-# Nightly checks of docs/DESIGN.md, section 18.5: mutation checks and the full end-to-end suite on
-# staging. The restore test of the backups needs the cluster's admin access, which GitHub does not
+# Nightly checks of docs/DESIGN.md, section 18.5: the mutation checks. The end-to-end suite on staging
+# does not exist yet, and no job here says that it ran (card CISAFE). The restore test of the backups needs the cluster's admin access, which GitHub does not
 # have: it runs from the Mac (deploy/staging/ops/restore-test.sh), and status.sh shows its last
 # passed run or NOT TESTED. A job here that only printed a line was green every night (card OPS-9).
 name: nightly
@@ -33,11 +33,18 @@ jobs:
       shards: ${{ steps.list.outputs.shards }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - id: list
         env:
           MUTATIONS: ${{ github.event.inputs.mutations }}
         run: |
-          if [ -n "$MUTATIONS" ]; then
+          read -ra names <<<"$MUTATIONS"
+          if [ "${#names[@]}" -gt 0 ]; then
+            # Names only: an option (--list) would end green without a mutation.
+            for n in "${names[@]}"; do
+              [[ "$n" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::not a name of a mutation: $n"; exit 1; }
+            done
             echo 'shards=["named"]' >> "$GITHUB_OUTPUT"
           else
             echo "shards=$(crates/ruum-testkit/scripts/mutation_check.sh --shards)" >> "$GITHUB_OUTPUT"
@@ -99,6 +106,8 @@ jobs:
       RUUM_REQUIRE_GATEWAY_ROLE: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -127,7 +136,10 @@ jobs:
       - name: PostgreSQL 17 client
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          curl -fsSL -o "$RUNNER_TEMP/pgdg.asc" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          # apt trusts this key as root, so it must be the known one.
+          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $RUNNER_TEMP/pgdg.asc" | sha256sum -c -
+          sudo install -m 0644 "$RUNNER_TEMP/pgdg.asc" /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends postgresql-client-17
@@ -162,33 +174,11 @@ jobs:
       - name: Break each security rule in a copy; the suites must fail
         env:
           MUTATION_STRICT: ${{ vars.MUTATION_STRICT || '1' }}
-          RUUM_REQUIRE_IMPLEMENTED: ${{ vars.RUUM_REQUIRE_IMPLEMENTED || '0' }}
+          # As in ci.yml: an endpoint that a mutation turns into a 501 is a failure.
+          RUUM_REQUIRE_IMPLEMENTED: ${{ vars.RUUM_REQUIRE_IMPLEMENTED || '1' }}
           MUTATIONS: ${{ github.event.inputs.mutations }}
           # "named": the mutations of the manual run, no shard.
           MUTATION_SHARD: ${{ matrix.shard != 'named' && matrix.shard || '' }}
-        # MUTATIONS is split into names on purpose (word splitting).
         run: |
-          # shellcheck disable=SC2086
-          crates/ruum-testkit/scripts/mutation_check.sh $MUTATIONS
-
-  progress:
-    name: security suites with RUUM_REQUIRE_IMPLEMENTED=1 (progress report)
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: List the operations that are not implemented yet
-        env:
-          RUUM_REQUIRE_IMPLEMENTED: "1"
-        run: cargo test -p ruum-testkit --no-fail-fast --test isolation --test permissions -- --nocapture
-
-  e2e-staging:
-    name: full end-to-end suite on staging
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Placeholder
-        run: echo "::notice::No staging environment yet (design section 13). Add the full e2e run here."
+          read -ra names <<<"$MUTATIONS"
+          crates/ruum-testkit/scripts/mutation_check.sh ${names[@]+"${names[@]}"}
