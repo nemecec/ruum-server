@@ -1514,3 +1514,148 @@ async fn the_trash_and_a_purge_stop_the_instances_of_an_app() {
     deliver().await;
     assert!(store.get_app(t, app).await.unwrap().is_none());
 }
+
+/// Card PROVSAFE: the state of an app follows its hooks from any stored generation, also one that
+/// the clock of another server wrote far ahead, and the late answer of its create changes nothing.
+#[tokio::test]
+async fn the_state_of_an_app_does_not_depend_on_a_clock() {
+    use crate::providers::ProviderState;
+    use crate::providers::deliveries::{Backoff, DeliveryWorker};
+    use crate::providers::store::status;
+    let w = world().await;
+    let app = w.app("Clocks").await;
+    let typed = w.s.typed_nodes.clone();
+    let deliver = async || {
+        DeliveryWorker::new(typed.clone(), w.s.providers.clone(), Backoff::default())
+            .run_once(100)
+            .await
+            .unwrap()
+    };
+    let row = async || typed.get(w.team.id, app).await.unwrap().unwrap();
+    deliver().await;
+    assert_eq!(row().await.state, ProviderState::Ready);
+    assert_eq!(row().await.generation, 1, "no clock");
+    let ahead = (crate::now().unix_timestamp() + 100_000_000) * 1_000_000;
+    let version = row().await.desired_version;
+    let other = status(app, ProviderState::Ready, ahead, Some(version));
+    typed.report(w.team.id, &other).await.unwrap();
+    w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+    deliver().await;
+    let now = row().await;
+    assert_eq!(
+        (now.state, now.reason.as_deref(), now.generation),
+        (ProviderState::Suspended, Some("trashed"), ahead + 1)
+    );
+    let late = status(app, ProviderState::Ready, 0, Some(version));
+    let provider = &w.s.apps.deps().provider;
+    provider.report_created(w.team.id, &late).await.unwrap();
+    assert_eq!(row().await.state, ProviderState::Suspended);
+    w.s.nodes
+        .restore(&w.m(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    deliver().await;
+    assert_eq!(row().await.state, ProviderState::Ready);
+
+    // A copy whose row was written and whose report was lost: the next delivery reports it, with
+    // what it was made from.
+    let request = crate::nodes::CopyRequest {
+        parent_id: w.team.root_node_id,
+        name: Some("Clocks copy".into()),
+        on_conflict: OnConflict::Fail,
+    };
+    let copy = w.s.nodes.copy(&w.m(), app, request).await.unwrap().value.id;
+    let new = super::store::NewApp {
+        node_id: copy,
+        slug: "clocks-copy".into(),
+        settings: Default::default(),
+    };
+    let store = w.s.apps.store();
+    store.insert_app(&w.m(), new).await.unwrap().unwrap();
+    deliver().await;
+    let copied = typed.get(w.team.id, copy).await.unwrap().unwrap();
+    assert_eq!(copied.state, ProviderState::Ready);
+    assert_eq!(copied.detail["copy_of"], serde_json::json!(app));
+}
+
+/// Card PROVSAFE: the start of a preview and the start before a release ask the whole rule: a cap
+/// and the trash refuse them, and nothing starts.
+#[tokio::test]
+async fn a_start_check_asks_the_run_gate() {
+    use super::run_gate::RunGate;
+    use super::store::{Environment as RecordEnv, memory::MemoryAppStore};
+    let (w, _registry) = image_world(roomy()).await;
+    let store = w.s.apps.store().clone();
+    let capped = |of: RecordEnv| RunGate::new(store.clone(), Arc::new(move |_, env| env == of));
+    let app = w.app("Gate").await;
+    let source = w
+        .folder(
+            "gate-source",
+            &[
+                ("app.yaml", SERVER_YAML),
+                (
+                    "server.js",
+                    b"require('http').createServer((q, s) => s.end('x')).listen(process.env.PORT)",
+                ),
+            ],
+        )
+        .await;
+    let preview = async || {
+        let req = CreateDeployment {
+            source: SourceRequest {
+                kind: "folder".into(),
+                node_id: source,
+                version_id: None,
+            },
+            label: None,
+            draft: None,
+        };
+        let d = w.s.apps.create_deployment(&w.m(), app, req).await.unwrap();
+        loop {
+            let wait = Duration::from_secs(5);
+            let d = w.s.apps.get_deployment(&w.m(), app, d.id, wait).await;
+            let d = d.unwrap();
+            if !d.state.is_moving() {
+                return d;
+            }
+        }
+    };
+    // An app in the trash: a store that says so.
+    let trashed = MemoryAppStore::new(None);
+    trashed
+        .faults
+        .trashed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let trashed = RunGate::uncapped(Arc::new(trashed));
+    for (gate, why) in [
+        (capped(RecordEnv::Preview), "over its usage limit"),
+        (trashed.clone(), "in the trash"),
+    ] {
+        w.s.apps.set_run_gate(gate);
+        let d = preview().await;
+        assert_eq!(d.state, DeploymentState::Failed);
+        let stages = serde_json::to_value(&d.stages).unwrap();
+        let start = stages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "start");
+        let start = start.unwrap();
+        assert_eq!(start["state"], "failed");
+        assert!(start["message"].as_str().unwrap().contains(why), "{start}");
+    }
+    // The cap of the live environment does not hold up a preview, and refuses its release.
+    w.s.apps.set_run_gate(capped(RecordEnv::Live));
+    let d = preview().await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    for gate in [capped(RecordEnv::Live), trashed] {
+        w.s.apps.set_run_gate(gate);
+        assert!(w.publish(&w.m(), app, d.id).await.is_err());
+        let row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+        assert_eq!(row.live_deployment_id, None);
+    }
+    w.s.apps.set_run_gate(capped(RecordEnv::Preview));
+    let Published::Live(_) = w.publish(&w.m(), app, d.id).await.unwrap() else {
+        panic!("expected live release");
+    };
+}

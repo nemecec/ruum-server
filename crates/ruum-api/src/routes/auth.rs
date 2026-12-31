@@ -406,7 +406,7 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
     let Some(app) = store.get_app(tenant, node).await? else {
         return Err(app_login_refused());
     };
-    if crate::internal::gateway::app_in_trash(state, tenant, node).await? {
+    if !crate::internal::gateway::app_admits(state, tenant, node).await? {
         return Err(app_login_refused());
     }
     let Some(dep) = store.get_deployment(tenant, node, deployment).await? else {

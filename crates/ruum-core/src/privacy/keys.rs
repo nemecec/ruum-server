@@ -763,6 +763,17 @@ impl TenantKeys {
         self.key_for(tenant, PURPOSE_PSEUDONYM).await
     }
 
+    /// The pseudonym key of the tenant when it has one; makes none.
+    pub async fn existing_tenant_key(&self, tenant: TenantId) -> Result<Option<PseudonymKey>> {
+        match self.store.get_for(tenant, PURPOSE_PSEUDONYM).await? {
+            Some(stored) => self
+                .unwrap_stored(tenant, PURPOSE_PSEUDONYM, &stored)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The key of the tenant for `purpose`, made on first use like [`Self::tenant_key`].
     async fn key_for(&self, tenant: TenantId, purpose: &str) -> Result<PseudonymKey> {
         if let Some(stored) = self.store.get_for(tenant, purpose).await? {

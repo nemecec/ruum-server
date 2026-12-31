@@ -834,6 +834,12 @@ impl AppService {
         ))
     }
 
+    /// Refuses a caller who may not deploy this app. For a route that has another reason to refuse the
+    /// call (a usage cap): only who may deploy learns that reason.
+    pub async fn require_deployer(&self, ctx: &Context, app: NodeId) -> Result<()> {
+        self.editable_app(ctx, app).await.map(|_| ())
+    }
+
     /// The app node with `edit` (agents: within their scope), and its row.
     async fn editable_app(
         &self,
@@ -2042,8 +2048,8 @@ impl AppService {
                     };
                     // The record of this start (card RT-SEC, backlog T-307): the run token
                     // source gives the start's run a token only while it is open. It ends when
-                    // the start ends, passed or not (or when this future is dropped), and
-                    // expires after RELEASE_START_WINDOW at the latest.
+                    // the start passes, and expires when it does not (or when this future is
+                    // dropped), or after RELEASE_START_WINDOW at the latest.
                     let window = time::Duration::try_from(
                         crate::apps::sandboxes::RELEASE_START_WINDOW,
                     )
@@ -2072,7 +2078,7 @@ impl AppService {
                         }
                     }
                     .await;
-                    record.end().await;
+                    record.end(started.is_ok()).await;
                     started.map_err(refused)?;
                 }
                 let live_migs = self
@@ -2516,9 +2522,10 @@ pub(crate) struct Packed {
 }
 
 /// The record of the start before a release (card RT-SEC, backlog T-307;
-/// `AppStore::open_release_start`): [`Self::end`] ends it once the start ended; a record that is
-/// dropped without it (a cancelled release) is ended by a task of its own. A record that cannot
-/// be ended expires by itself.
+/// `AppStore::open_release_start`): [`Self::end`] ends it once the start passed. The record of a start
+/// that did not pass, or that was dropped (a cancelled release), expires at once: its instance may
+/// still stop or start, and the sweep ends the record once nothing of it runs (card PROVSAFE). A
+/// record that cannot be ended expires by itself.
 struct ReleaseStartRecord {
     store: Option<Arc<dyn store::AppStore>>,
     tenant: TenantId,
@@ -2526,9 +2533,9 @@ struct ReleaseStartRecord {
 }
 
 impl ReleaseStartRecord {
-    async fn end(mut self) {
+    async fn end(mut self, passed: bool) {
         if let Some(store) = self.store.take() {
-            end_release_start(&*store, self.tenant, self.deployment).await;
+            end_release_start(&*store, self.tenant, self.deployment, passed).await;
         }
     }
 }
@@ -2540,13 +2547,23 @@ impl Drop for ReleaseStartRecord {
         };
         let (tenant, deployment) = (self.tenant, self.deployment);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { end_release_start(&*store, tenant, deployment).await });
+            rt.spawn(async move { end_release_start(&*store, tenant, deployment, false).await });
         }
     }
 }
 
-async fn end_release_start(store: &dyn store::AppStore, tenant: TenantId, deployment: Uuid) {
-    if let Err(e) = store.end_release_start(tenant, deployment).await {
+async fn end_release_start(
+    store: &dyn store::AppStore,
+    tenant: TenantId,
+    deployment: Uuid,
+    passed: bool,
+) {
+    let ended = if passed {
+        store.end_release_start(tenant, deployment).await
+    } else {
+        store.expire_release_start(tenant, deployment).await
+    };
+    if let Err(e) = ended {
         tracing::warn!(target: "ruum::apps", %tenant, %deployment, error = %e,
             "could not end the record of a release start; it expires by itself");
     }

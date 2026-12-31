@@ -709,6 +709,8 @@ pub struct AppService {
     /// The builder and the settings of node22 deployments (card I6-13), once
     /// [`AppService::set_node22`] ran; without them a node22 manifest is `runtime_not_ready`.
     node22: std::sync::RwLock<Option<Arc<deployments::node22::Node22>>>,
+    /// See [`AppService::set_run_gate`].
+    run_gate: std::sync::RwLock<Option<run_gate::RunGate>>,
     /// The registry of app images with its limits (card REG-CAP), once
     /// [`AppService::set_image_registry`] ran; without it no image quota is checked and no
     /// image is swept.
@@ -863,6 +865,7 @@ impl AppService {
             site_locks: static_gc::SiteLocks::default(),
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
+            run_gate: std::sync::RwLock::new(None),
             images: std::sync::RwLock::new(None),
             images_required: std::sync::atomic::AtomicBool::new(false),
             heals: image_heal::Heals::default(),
@@ -1047,6 +1050,23 @@ impl AppService {
     /// images this builder pushes (the server wires both from the same registry).
     pub fn set_node22(&self, node22: deployments::node22::Node22) {
         *self.node22.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(node22));
+    }
+
+    /// Sets the rule that the start of a preview and the start before a release ask
+    /// ([`run_gate::RunGate`]), with the usage caps of the server.
+    pub fn set_run_gate(&self, gate: run_gate::RunGate) {
+        *self.run_gate.write().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// The rule of [`Self::set_run_gate`]; without it, the same rule with no usage caps.
+    pub(crate) fn run_gate(&self) -> run_gate::RunGate {
+        self.run_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                run_gate::RunGate::new(self.deps.store.clone(), Arc::new(|_, _| false))
+            })
     }
 
     /// The node22 builder and settings, when node22 deployments are on.
@@ -1601,7 +1621,7 @@ impl AppService {
     }
 
     async fn store_status(&self, tenant: TenantId, status: crate::providers::ProviderStatus) {
-        if let Err(e) = self.deps.typed.report(tenant, &status).await {
+        if let Err(e) = self.deps.provider.report_created(tenant, &status).await {
             tracing::warn!(
                 %tenant,
                 node = %status.node_id,

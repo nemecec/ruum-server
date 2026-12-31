@@ -53,7 +53,8 @@
 
 use super::super::AppService;
 use super::super::plan::AppPlanLimits;
-use super::super::store::DeploymentRow;
+use super::super::run_gate::Refusal;
+use super::super::store::{self, DeploymentRow};
 use super::{StageError, not_ready};
 use crate::error::{ErrorCode, Result};
 use crate::ids::TenantId;
@@ -547,6 +548,26 @@ impl AppService {
                 "node22 deployments are off on this server",
             ));
         };
+        // The rule of the platform, asked right before the start. An error starts nothing.
+        let id = &spec.identity;
+        let env = match id.environment {
+            crate::runtime::Environment::Live => store::Environment::Live,
+            crate::runtime::Environment::Preview => store::Environment::Preview,
+        };
+        match self.run_gate().ask(id.tenant, id.app, env).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => {
+                return Err(StageError::new("start", "app_stopped", not_now(refusal)));
+            }
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "the state of an app before a node22 start");
+                return Err(StageError::new(
+                    "start",
+                    "start_failed",
+                    "the state of the app cannot be read; try again",
+                ));
+            }
+        }
         let wait = start_check_wait(manifest, &node22.settings, publish);
         start_and_check(self.deps.runtime.clone(), spec, wait, hold).await
     }
@@ -623,6 +644,15 @@ impl AppService {
         )
         .map(|spec| with_secrets(spec, secrets))
         .map_err(|reason| StageError::new("start", "start_failed", reason))
+    }
+}
+
+/// Why the gate lets no start check run, for the author of the deployment.
+fn not_now(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Trashed => "the app is in the trash",
+        Refusal::OverLimit => "the space is over its usage limit",
+        Refusal::Stopped => "the platform stopped the app",
     }
 }
 

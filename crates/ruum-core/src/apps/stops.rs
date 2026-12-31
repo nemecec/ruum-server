@@ -7,8 +7,10 @@
 //! - **The trash.** The hook stops the instances of the live deployment and of every open preview at
 //!   once. A stop that fails is not lost: the slot stays, and the sweep of every server
 //!   ([`super::sandboxes::SandboxDirectory::sweep`]) reads the slots of apps in the trash and tries
-//!   again. The hook itself fails only for what no slot names, so the platform delivers it again. A
-//!   runtime that does not answer therefore does not hold back a later restore.
+//!   again. The hook itself fails only for what neither a slot nor the record of a release start names,
+//!   and the platform delivers it again. Until that next try, the later hooks of the app wait, the one
+//!   of a restore too. The try then finds the app back and ends. The app itself does not wait: the gate
+//!   asks the node, so a restored app runs at its next visit.
 //! - **The purge** waits. It is the first hook of a purge, and the rows of the app stay until every
 //!   instance has stopped, however long the runtime does not answer: the platform delivers a purge
 //!   again until it succeeds. The rows are the note of what runs. Without them nothing would know the
@@ -16,6 +18,9 @@
 //!   Nobody sees the wait: the app is gone for everybody, and it does not run ([`super::run_gate`]).
 //! - **A start that is under way** when the app goes to the trash asks the gate again after the start,
 //!   and stops its own instance. A purge waits until such a start has ended or its lease has run out.
+//! - **The start before a release** has no deployment yet. Its record names it
+//!   ([`AppStore::open_release_start`]), so the trash, the purge and the sweep find it as they find a
+//!   slot.
 
 use super::provider::{LifecycleHook, PurgeHook};
 use super::store::{AppSandbox, AppStore};
@@ -45,9 +50,9 @@ pub struct StopHook {
 /// What a round of stops left behind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Left {
-    /// May still run, and a slot names it: the sweep tries again.
+    /// May still run, and a slot or the record of a release start names it: the sweep tries again.
     in_slot: usize,
-    /// May still run, and no slot names it.
+    /// May still run, and nothing names it.
     unnamed: usize,
     /// Another start is under way.
     starting: usize,
@@ -79,12 +84,14 @@ impl StopHook {
                     if let Ok(Err(e)) = &done {
                         tracing::warn!(target: "ruum::apps", %tenant, %app, deployment = %s.deployment_id, code = e.code(), "could not stop an app that is in the trash; it is tried again");
                     }
-                    match s.instance.or(s.pending) {
-                        Some(_) => left.in_slot = 1,
-                        None => left.unnamed = 1,
+                    if s.release_start || s.instance.or(s.pending).is_some() {
+                        left.in_slot = 1;
+                    } else {
+                        left.unnamed = 1;
                     }
                 }
-                left.starting = usize::from(s.pending.is_some() && s.lease_live);
+                left.starting =
+                    usize::from(s.lease_live && (s.release_start || s.pending.is_some()));
                 left
             })
             .buffer_unordered(AT_ONCE)

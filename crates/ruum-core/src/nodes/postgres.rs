@@ -344,6 +344,31 @@ async fn has_member_link(
     .await?)
 }
 
+/// The live node at `names` below `from`, name by name.
+async fn descend(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    from: Row0,
+    names: &[String],
+) -> Result<Row0> {
+    let sql = format!(
+        "select {COLS} from nodes n where n.tenant_id = $1 and n.parent_id = $2 \
+         and n.trashed_at is null and lower(n.name) = lower($3)"
+    );
+    let mut node = from;
+    for name in names {
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(ctx.tenant.0)
+            .bind(node.node.id.0)
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or_else(rules::node_not_found)?;
+        node = node_of(&row)?;
+    }
+    Ok(node)
+}
+
 /// Which of `ids` exist in the tenant.
 async fn existing(
     conn: &mut PgConnection,
@@ -1497,21 +1522,18 @@ impl NodeStore for PgNodeStore {
             .fetch_optional(&mut *c)
             .await?
             .ok_or_else(rules::node_not_found)?;
-        let mut node = node_of(&row)?;
-        let sql = format!(
-            "select {COLS} from nodes n where n.tenant_id = $1 and n.parent_id = $2 \
-             and n.trashed_at is null and lower(n.name) = lower($3)"
-        );
-        for name in &names {
-            let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
-                .bind(ctx.tenant.0)
-                .bind(node.node.id.0)
-                .bind(name)
-                .fetch_optional(&mut *c)
-                .await?
-                .ok_or_else(rules::node_not_found)?;
-            node = node_of(&row)?;
-        }
+        let node = descend(&mut c, ctx, node_of(&row)?, &names).await?;
+        c.commit().await?;
+        self.require(ctx, node.node.id, Role::View).await?;
+        self.out(ctx, node.node).await
+    }
+
+    async fn get_below(&self, ctx: &Context, folder: NodeId, path: &str) -> Result<Node> {
+        let names = split_path(path).map_err(|_| rules::node_not_found())?;
+        self.require(ctx, folder, Role::View).await?;
+        let from = self.live(ctx, folder).await?;
+        let mut c = self.conn(ctx).await?;
+        let node = descend(&mut c, ctx, from, &names).await?;
         c.commit().await?;
         self.require(ctx, node.node.id, Role::View).await?;
         self.out(ctx, node.node).await

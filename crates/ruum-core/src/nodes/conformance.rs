@@ -813,6 +813,19 @@ async fn names_and_tree(w: &World, b: &dyn Backend) {
         plan.id
     );
     assert_eq!(code(s.get_by_path(&m, "Docs/nope").await), "404");
+    // Card PROVSAFE: the same below a folder, by its ID.
+    let below = async |at, path| s.get_below(&m, at, path).await.map(|n| n.id);
+    assert_eq!(below(docs.id, "PLAN.TXT").await.unwrap(), plan.id);
+    assert_eq!(below(w.root, "docs/plan.txt").await.unwrap(), plan.id);
+    assert_eq!(below(docs.id, "Cafe\u{301}/").await.unwrap(), nfc.id);
+    for (at, path) in [
+        (docs.id, "nope"),
+        (docs.id, "Docs/plan.txt"),
+        (plan.id, "x"),
+        (NodeId::new(), "plan.txt"),
+    ] {
+        assert_eq!(code(below(at, path).await), "404", "{path}");
+    }
     assert_eq!(s.path_of(&m, plan.id).await.unwrap(), "/Docs/plan.txt");
     assert_eq!(
         s.ancestors(&m, plan.id).await.unwrap(),

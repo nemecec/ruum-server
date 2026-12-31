@@ -300,7 +300,6 @@ enum Origin {
     /// A template folder of the tenant and its path.
     Tenant {
         folder: Box<Node>,
-        path: String,
     },
 }
 
@@ -512,15 +511,13 @@ pub async fn instantiate(
                     "a template that is, or is inside, a .agents, session, log, memory or issue folder is not used",
                 ));
             }
-            let path = s.nodes.path_of(ctx, folder.id).await?;
-            let (m, v) = match super::read_manifest(s, ctx, &folder, Some(&path)).await? {
+            let (m, v) = match super::read_manifest(s, ctx, &folder).await? {
                 Ok(x) => x,
                 Err(p) => return Err(p.into_error()),
             };
             (
                 Origin::Tenant {
                     folder: Box::new(folder),
-                    path,
                 },
                 m,
                 v,
@@ -1051,15 +1048,6 @@ impl Runner {
     }
 
     async fn run_steps(&mut self) {
-        let project_path = match self.s.nodes.path_of(&self.ctx, self.project.id).await {
-            Ok(p) => p,
-            Err(e) => {
-                self.steps[0].state = StepState::Failed;
-                self.steps[0].message = Some(message_of(&e));
-                self.finish_failed(0).await;
-                return;
-            }
-        };
         for i in 0..self.steps.len() {
             self.steps[i].state = StepState::Running;
             self.current = i;
@@ -1068,7 +1056,7 @@ impl Runner {
             }
             let action = self.plan.actions[i].clone();
             let result = match self.still_active().await {
-                Ok(()) => self.run_action(&action, &project_path).await,
+                Ok(()) => self.run_action(&action).await,
                 Err(e) => Err(e),
             };
             match result {
@@ -1106,7 +1094,7 @@ impl Runner {
         self.save(Some(SetupState::Failed)).await;
     }
 
-    async fn run_action(&mut self, action: &Action, project_path: &str) -> Result<Option<NodeId>> {
+    async fn run_action(&mut self, action: &Action) -> Result<Option<NodeId>> {
         match action {
             Action::Copy => {
                 let types: HashMap<String, String> = self
@@ -1205,7 +1193,6 @@ impl Runner {
                     &self.s,
                     &self.ctx,
                     self.project.id,
-                    project_path,
                     path,
                     node_type.as_deref(),
                     from.as_deref(),
@@ -1270,7 +1257,7 @@ impl Runner {
                     let node = if f.on.is_empty() {
                         self.project.id
                     } else {
-                        child_at(&self.s, &self.ctx, self.project.id, project_path, &f.on)
+                        child_at(&self.s, &self.ctx, self.project.id, &f.on)
                             .await?
                             .ok_or_else(|| {
                                 step_failed(format!(
@@ -1992,25 +1979,10 @@ async fn template_now(s: &Services, ctx: &Context, id: NodeId) -> Result<Node> {
     Ok(n)
 }
 
-/// The node at `rel` in the project, or `None`.
-async fn child_at(
-    s: &Services,
-    ctx: &Context,
-    project: NodeId,
-    project_path: &str,
-    rel: &str,
-) -> Result<Option<Node>> {
-    let path = format!("{}/{}", project_path.trim_end_matches('/'), rel);
-    match s.nodes.get_by_path(ctx, &path).await {
-        Ok(n) => {
-            // The path stays inside the project (the template's paths are relative and have
-            // no `..`; checked again here).
-            if n.id == project || s.nodes.ancestors(ctx, n.id).await?.contains(&project) {
-                Ok(Some(n))
-            } else {
-                Ok(None)
-            }
-        }
+/// The node at `rel` below the folder `base` (the project or the template), or `None`.
+async fn child_at(s: &Services, ctx: &Context, base: NodeId, rel: &str) -> Result<Option<Node>> {
+    match s.nodes.get_below(ctx, base, rel).await {
+        Ok(n) => Ok(Some(n)),
         Err(Error::Api(a)) if a.code == ErrorCode::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -2021,12 +1993,11 @@ async fn ensure_folder(
     s: &Services,
     ctx: &Context,
     project: NodeId,
-    project_path: &str,
     path: &str,
     node_type: Option<&str>,
     from: Option<&str>,
 ) -> Result<(NodeId, u64)> {
-    if let Some(n) = child_at(s, ctx, project, project_path, path).await? {
+    if let Some(n) = child_at(s, ctx, project, path).await? {
         if n.kind != NodeKind::Folder {
             return Err(step_failed(format!(
                 "{path:?} is in the project and is not a folder"
@@ -2052,7 +2023,7 @@ async fn ensure_folder(
             format!("{at}/{seg}")
         };
         let last = k + 1 == segs.len();
-        if let Some(n) = child_at(s, ctx, project, project_path, &at).await? {
+        if let Some(n) = child_at(s, ctx, project, &at).await? {
             if n.kind != NodeKind::Folder {
                 return Err(step_failed(format!(
                     "{at:?} is in the project and is not a folder"
@@ -2063,7 +2034,7 @@ async fn ensure_folder(
         }
         agent_active(s, ctx).await?;
         if last && let Some(from) = from.filter(|f| *f != path) {
-            let src = child_at(s, ctx, project, project_path, from)
+            let src = child_at(s, ctx, project, from)
                 .await?
                 .filter(|n| n.kind == NodeKind::Folder)
                 .ok_or_else(|| step_failed(format!("the folder {from:?} is not in the project")))?;
@@ -2073,6 +2044,12 @@ async fn ensure_folder(
                 return Err(excluded_read(from));
             }
             refuse_excluded(s, ctx, project, &src, from).await?;
+            // The manifest check refuses it by the paths; this one goes by the folders themselves.
+            if inside(s, ctx, parent, src.id).await? {
+                return Err(step_failed(format!(
+                    "the folder {from:?} cannot be copied into itself"
+                )));
+            }
             agent_active(s, ctx).await?;
             let copied = s
                 .nodes
@@ -2180,8 +2157,8 @@ async fn read_template_file(
             }
             Ok(b)
         }
-        Origin::Tenant { folder, path } => {
-            let node = child_at(s, ctx, folder.id, path, &rel)
+        Origin::Tenant { folder } => {
+            let node = child_at(s, ctx, folder.id, &rel)
                 .await?
                 .filter(|n| n.kind == NodeKind::File)
                 .ok_or_else(|| step_failed(format!("{rel:?} is not in the template")))?;
@@ -2268,8 +2245,8 @@ async fn list_sql(s: &Services, ctx: &Context, origin: &Origin, dir: &str) -> Re
                 }
             }
         }
-        Origin::Tenant { folder, path } => {
-            let d = child_at(s, ctx, folder.id, path, &dir)
+        Origin::Tenant { folder } => {
+            let d = child_at(s, ctx, folder.id, &dir)
                 .await?
                 .filter(|n| n.kind == NodeKind::Folder)
                 .ok_or_else(|| step_failed(format!("{dir:?} is not a folder of the template")))?;

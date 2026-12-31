@@ -23,13 +23,15 @@ use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, PrincipalId, TenantId, UserId, VersionId};
 use crate::paging::PageRequest;
-use crate::providers::store::TypedNodeStore;
+use crate::providers::store::{
+    TypedNodeStore, applied, generation_after, report_first, report_next, settled, status,
+};
 use crate::providers::{
     ActorPair, ApplyManifestRequest, CreateTypedNodeRequest, DeliveryId, ExportRequest,
     HookDelivery, HookKind, HookResult, PlatformApi, Problem, Provider, ProviderDescriptor,
     ProviderPrincipalKind, ProviderState, ProviderStatus, ProviderVersionPage, Reply,
-    RestoreRequest, StatusReport, TypeDescriptor, TypeRoles, ValidateRequest, ValidationResult,
-    conflict, node_not_found,
+    RestoreRequest, TypeDescriptor, TypeRoles, ValidateRequest, ValidationResult, conflict,
+    node_not_found,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -81,49 +83,61 @@ impl IssueProvider {
         }
     }
 
-    fn status(
+    /// Reports a state of the node with the desired version, one generation after the stored one
+    /// ([`report_next`]).
+    async fn report(
         &self,
+        tenant: TenantId,
         node: NodeId,
         state: ProviderState,
         reason: Option<&str>,
-        observed: Option<VersionId>,
-    ) -> ProviderStatus {
-        let now = crate::now();
-        ProviderStatus {
-            node_id: node,
-            state,
-            generation: (now.unix_timestamp_nanos() / 1_000) as i64,
-            observed_version_id: observed,
-            reason: reason.map(str::to_string),
-            message: None,
-            detail: None,
-            export: None,
-            at: now,
-        }
+    ) -> Result<()> {
+        report_next(&*self.typed, &*self.platform, tenant, node, &|row| {
+            let mut s = status(node, state, 0, Some(row.desired_version));
+            s.reason = reason.map(str::to_string);
+            Some(s)
+        })
+        .await
+        .map(|_| ())
     }
 
-    async fn report(&self, tenant: TenantId, status: ProviderStatus) -> Result<()> {
-        match self
-            .platform
-            .report_status(StatusReport {
-                status,
-                tenant_id: tenant,
-                delivery_id: None,
-            })
+    /// Stores the answer of a create ([`report_first`]).
+    pub(super) async fn report_created(
+        &self,
+        tenant: TenantId,
+        status: &ProviderStatus,
+    ) -> Result<()> {
+        report_first(&*self.typed, &*self.platform, tenant, status)
             .await
-        {
-            // An older generation than the stored one: a newer report won.
-            Err(Error::Api(e)) if e.code == crate::error::ErrorCode::Conflict => Ok(()),
-            other => other,
-        }
+            .map(|_| ())
     }
 
-    async fn desired(&self, tenant: TenantId, node: NodeId) -> Result<Option<VersionId>> {
-        Ok(self
-            .typed
-            .get(tenant, node)
-            .await?
-            .map(|r| r.desired_version))
+    /// Reports that the issue is ready with the content of `version`, which the caller wrote. Not
+    /// when a newer version came since (its writer reports it), and not over the state of an issue in
+    /// the trash (the restore reports it).
+    pub(super) async fn report_version(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        version: VersionId,
+    ) -> Result<()> {
+        report_next(&*self.typed, &*self.platform, tenant, node, &|row| {
+            (row.desired_version == version && !settled(row))
+                .then(|| status(node, ProviderState::Ready, 0, Some(version)))
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// The node is ready with `version`, one generation after the stored status.
+    async fn ready(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        version: VersionId,
+    ) -> Result<Reply<ProviderStatus>> {
+        let row = self.typed.get(tenant, node).await?;
+        Ok(Reply::Done(applied(node, version, row.as_ref())))
     }
 
     /// The row of a new issue and its `issue.created`, once.
@@ -203,12 +217,13 @@ impl IssueProvider {
             let row = self.new_row(tenant, target, &content, now).await?;
             self.store.insert_row(&row).await?;
         }
-        let observed = self.desired(tenant, target).await?;
-        self.report(
-            tenant,
-            self.status(target, ProviderState::Ready, None, observed),
-        )
+        // Not over a state that a hook of the copy gave it.
+        report_next(&*self.typed, &*self.platform, tenant, target, &|row| {
+            (!settled(row))
+                .then(|| status(target, ProviderState::Ready, 0, Some(row.desired_version)))
+        })
         .await
+        .map(|_| ())
     }
 
     /// A new row from the content (a create, also one the reconciler sends again, or a copy),
@@ -298,12 +313,7 @@ impl Provider for IssueProvider {
         req: CreateTypedNodeRequest,
     ) -> Result<Reply<ProviderStatus>> {
         self.created(req.tenant_id, req.node_id, req.by).await?;
-        Ok(Reply::Done(self.status(
-            req.node_id,
-            ProviderState::Ready,
-            None,
-            Some(req.version_id),
-        )))
+        self.ready(req.tenant_id, req.node_id, req.version_id).await
     }
 
     async fn apply_manifest(
@@ -312,12 +322,7 @@ impl Provider for IssueProvider {
         node: NodeId,
         req: ApplyManifestRequest,
     ) -> Result<Reply<ProviderStatus>> {
-        Ok(Reply::Done(self.status(
-            node,
-            ProviderState::Ready,
-            None,
-            Some(req.version_id),
-        )))
+        self.ready(req.tenant_id, node, req.version_id).await
     }
 
     async fn get_typed_node_status(
@@ -346,7 +351,12 @@ impl Provider for IssueProvider {
         } else if row.state == ProviderState::Provisioning && row.observed_version.is_none() {
             // The row exists but its first status was never stored (the store failed after the
             // create): the issue is ready with the desired version.
-            return Ok(self.status(node, ProviderState::Ready, None, Some(row.desired_version)));
+            return Ok(status(
+                node,
+                ProviderState::Ready,
+                generation_after(Some(&row)),
+                Some(row.desired_version),
+            ));
         }
         Ok(ProviderStatus {
             node_id: node,
@@ -373,12 +383,8 @@ impl Provider for IssueProvider {
                 if let Some(node) = hook.node_id
                     && self.store.get(tenant, node).await?.is_some()
                 {
-                    let observed = self.desired(tenant, node).await?;
-                    self.report(
-                        tenant,
-                        self.status(node, ProviderState::Suspended, Some("trashed"), observed),
-                    )
-                    .await?;
+                    self.report(tenant, node, ProviderState::Suspended, Some("trashed"))
+                        .await?;
                 }
             }
             HookKind::Restored => {
@@ -388,12 +394,8 @@ impl Provider for IssueProvider {
                 if self.store.get(tenant, node).await?.is_none() {
                     return Err(node_not_found(node));
                 }
-                let observed = self.desired(tenant, node).await?;
-                self.report(
-                    tenant,
-                    self.status(node, ProviderState::Ready, None, observed),
-                )
-                .await?;
+                self.report(tenant, node, ProviderState::Ready, None)
+                    .await?;
             }
             HookKind::Purged => {
                 if let Some(node) = hook.node_id {

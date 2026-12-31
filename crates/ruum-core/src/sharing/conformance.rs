@@ -2646,3 +2646,60 @@ async fn postgres_revoke_share_link_locks_node_before_link(pool: PgPool) {
         .unwrap()
         .unwrap();
 }
+
+/// Card PROVSAFE: a share mail that never went out does not hold back the next one, and neither does a
+/// mail of another kind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_only_a_sent_share_mail_holds_back_the_next(pool: PgPool) {
+    use crate::mailing::outbox::recent_share;
+    let w = World::new();
+    w.seed().await;
+    let _b = Pg::new(&pool, &w).await;
+    let mut tx = system_tx(&pool).await;
+    for (i, (kind, set, recent)) in [
+        ("share", "sent_at = now()", true),
+        ("share", "sent_at = now() - interval '9 minutes'", true),
+        ("share", "sent_at = now() - interval '11 minutes'", false),
+        ("share", "attempts = 0", true),
+        ("share", "created_at = now() - interval '9 minutes'", true),
+        ("share", "created_at = now() - interval '11 minutes'", false),
+        ("share", "dropped_at = now()", false),
+        ("share", "given_up_at = now()", false),
+        ("issue_reveal", "sent_at = now()", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let to = format!("r{i}@example.test");
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "insert into mail_outbox (tenant_id, id, kind, to_email, node_id) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(w.a)
+        .bind(id)
+        .bind(kind)
+        .bind(&to)
+        .bind(w.plan)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update mail_outbox set {set} where tenant_id = $1 and id = $2"
+        )))
+        .bind(w.a)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let found = recent_share(&mut tx, w.a, &to.to_uppercase(), w.plan.0, 600).await;
+        assert_eq!(found.unwrap(), recent, "{kind} {set}");
+        let elsewhere = recent_share(&mut tx, w.a, &to, uuid::Uuid::now_v7(), 600).await;
+        assert!(!elsewhere.unwrap());
+        assert!(
+            !recent_share(&mut tx, w.b, &to, w.plan.0, 600)
+                .await
+                .unwrap()
+        );
+    }
+}
