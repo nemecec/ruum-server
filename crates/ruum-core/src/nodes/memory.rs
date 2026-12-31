@@ -445,6 +445,15 @@ impl MemoryNodeStore {
         self.state.lock().expect("nodes lock")
     }
 
+    /// Sets the name of a node directly, bypassing `validate_name` (tests of nodes stored before a
+    /// newer name rule).
+    #[cfg(test)]
+    pub(super) fn set_raw_name(&self, id: NodeId, name: String) {
+        if let Some(r) = self.st().rows.get_mut(&id) {
+            r.node.name = name;
+        }
+    }
+
     /// Sets the times of a root of the trash and of what went with it (for tests of the purge).
     #[cfg(test)]
     pub(super) fn set_trash_times(
@@ -1256,9 +1265,10 @@ impl NodeStore for MemoryNodeStore {
         on_conflict: OnConflict,
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
-        let name = validate_name(&name)?;
-        self.live(ctx.tenant, id)?;
+        let name = normalize_segment(&name)?;
+        let current = self.live(ctx.tenant, id)?.node.name;
         self.require(ctx, id, Role::Edit).await?;
+        let name = validate_name_of(&name, Some(&current))?;
         let _w = self.writes.lock().await;
         let done = {
             let mut st = self.st();
@@ -1315,9 +1325,12 @@ impl NodeStore for MemoryNodeStore {
         req: MoveRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
-        let wanted = req.name.as_deref().map(validate_name).transpose()?;
+        let wanted = req.name.as_deref().map(normalize_segment).transpose()?;
         let row = self.live(ctx.tenant, id)?;
         self.require(ctx, id, Role::Manage).await?;
+        let wanted = wanted
+            .map(|n| validate_name_of(&n, Some(&row.node.name)))
+            .transpose()?;
         let Some(old_parent) = row.node.parent_id else {
             return Err(rules::invalid("the root folder cannot be moved"));
         };
@@ -1486,10 +1499,13 @@ impl NodeStore for MemoryNodeStore {
         req: CopyRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
-        let wanted = req.name.as_deref().map(validate_name).transpose()?;
+        let wanted = req.name.as_deref().map(normalize_segment).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        self.live(ctx.tenant, id)?;
+        let current = self.live(ctx.tenant, id)?.node.name;
         self.require(ctx, id, Role::View).await?;
+        let wanted = wanted
+            .map(|n| validate_name_of(&n, Some(&current)))
+            .transpose()?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx.tenant, req.parent_id)?;
         typed::check_parent(&dest.node, "the new parent is not a folder")?;

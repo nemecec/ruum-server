@@ -602,7 +602,7 @@ fn preflight(scan: &Scan) -> Result<()> {
                 invalid(
                     "/source_id",
                     format!(
-                        "the name {:?} cannot be a path of a template (no \\ or control characters)",
+                        "the name {:?} cannot be a path of a template (no \\, no control characters, no characters that change the text direction)",
                         e.src.name
                     ),
                 )

@@ -113,6 +113,18 @@ trait Harness: Send + Sync {
     fn nodes(&self) -> Arc<dyn NodeStore>;
     /// Makes [`Harness::nodes`] know a node of another harness of the same kind.
     fn know(&self, node: &Node);
+    /// The blob store under the content store.
+    fn blobs(&self) -> Arc<dyn BlobStore>;
+    /// The authz engine under the content store.
+    fn authz(&self) -> Arc<MemoryAuthz>;
+    /// Seeds a file whose head version has `chunks` directly (bypassing `check_new_upload`), for
+    /// testing that files stored before a newer upload rule stay readable, copyable, and restorable.
+    async fn seed_legacy_file(
+        &self,
+        name: &str,
+        chunks: Vec<(Hash, Bytes)>,
+        chunking: &str,
+    ) -> (NodeId, VersionId);
 }
 
 fn code<T: std::fmt::Debug>(r: crate::Result<T>) -> ErrorCode {
@@ -799,6 +811,90 @@ async fn a_sweep_spares_reused_chunks(h: &dyn Harness, gate: &GatedBlobs) {
     assert_eq!(gate.has_chunks(tenant, &[hash]).await.unwrap(), [false]);
 }
 
+/// A blob store that runs a piece of work inside its first `get_chunk`.
+struct WorkOnRead {
+    inner: Arc<dyn BlobStore>,
+    work: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+impl WorkOnRead {
+    fn new(inner: Arc<dyn BlobStore>) -> Self {
+        Self {
+            inner,
+            work: Default::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl BlobStore for WorkOnRead {
+    async fn put_chunk(&self, t: TenantId, h: Hash, data: Bytes) -> crate::Result<()> {
+        self.inner.put_chunk(t, h, data).await
+    }
+    async fn get_chunk(&self, t: TenantId, h: Hash) -> crate::Result<Bytes> {
+        let work = self.work.lock().unwrap().take();
+        if let Some(work) = work {
+            work.await;
+        }
+        self.inner.get_chunk(t, h).await
+    }
+    async fn has_chunks(&self, t: TenantId, hashes: &[Hash]) -> crate::Result<Vec<bool>> {
+        self.inner.has_chunks(t, hashes).await
+    }
+    async fn delete_chunk(&self, t: TenantId, h: Hash) -> crate::Result<()> {
+        self.inner.delete_chunk(t, h).await
+    }
+}
+
+/// Card FILESAFE2: a completion checks `edit` again after it read the chunks. An editor whose
+/// grant ends during that read adds no file and no version.
+async fn access_that_ends_during_a_completion_counts(h: &dyn Harness, blobs: &WorkOnRead) {
+    let t = h.transfers();
+    let target = new_file(h.docs(), "kept.txt", OnConflict::Fail);
+    let (file, _) = upload(&*t, &h.owner(), target, b"first").await.unwrap();
+    let onto = UploadTarget::NewVersion {
+        node_id: file.id,
+        base_version: None,
+        coalesce: false,
+    };
+    for (target, data) in [
+        (
+            new_file(h.docs(), "late.txt", OnConflict::Fail),
+            &b"late file"[..],
+        ),
+        (onto, &b"late version"[..]),
+    ] {
+        let editor = h.user_with(Role::Edit, h.docs()).await;
+        let req = request(target, data);
+        let up = t.create_upload(&editor, req.clone()).await.unwrap();
+        t.put_chunk(
+            &editor,
+            up.id,
+            req.chunks[0].hash,
+            Bytes::copy_from_slice(data),
+        )
+        .await
+        .unwrap();
+        let grant = RelationshipUpdate::Delete(crate::authz::Relationship {
+            object: crate::authz::ObjectRef::node(h.docs()),
+            relation: Role::Edit.relation().to_string(),
+            subject: crate::authz::SubjectRef::user(editor.actor.effective_user().unwrap()),
+        });
+        let authz = h.authz();
+        *blobs.work.lock().unwrap() = Some(Box::pin(async move {
+            authz.write(vec![grant]).await.unwrap();
+        }));
+        let before = (h.head_of(file.id).await, h.events().await);
+        let refused = code(t.complete_upload(&editor, up.id).await);
+        assert!(blobs.work.lock().unwrap().is_none(), "the chunks were read");
+        assert!(
+            matches!(refused, ErrorCode::NotFound | ErrorCode::PermissionDenied),
+            "{refused:?}"
+        );
+        assert_eq!((h.head_of(file.id).await, h.events().await), before);
+    }
+}
+
 /// The stores of two tenants behind one diff service, with saves at chosen moments.
 struct Between {
     sides: [Side; 2],
@@ -1240,6 +1336,60 @@ impl Harness for MemoryHarness {
     fn know(&self, node: &Node) {
         self.0.nodes.insert(node.clone());
     }
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.0.blobs.clone()
+    }
+    fn authz(&self) -> Arc<MemoryAuthz> {
+        self.0.authz.clone()
+    }
+    async fn seed_legacy_file(
+        &self,
+        name: &str,
+        chunks: Vec<(Hash, Bytes)>,
+        chunking: &str,
+    ) -> (NodeId, VersionId) {
+        let w = &self.0;
+        let ctx = w.owner_ctx();
+        let mut refs = Vec::with_capacity(chunks.len());
+        let mut full = Vec::new();
+        for (h, bytes) in chunks {
+            w.blobs.put_chunk(w.tenant, h, bytes.clone()).await.unwrap();
+            refs.push(super::ChunkRef {
+                hash: h,
+                size: bytes.len() as u32,
+            });
+            full.extend_from_slice(&bytes);
+        }
+        let manifest = super::Manifest {
+            format: super::ManifestFormat::ChunksV1,
+            chunking: chunking.into(),
+            chunks: refs,
+            size: full.len() as u64,
+            content_hash: Hash::of(&full),
+        };
+        let mut n = super::testing::node(
+            w.tenant,
+            NodeId::new(),
+            Some(w.docs),
+            name,
+            NodeKind::File,
+            w.owner,
+        );
+        let vid = w
+            .store
+            .seed_legacy_version(&ctx, n.id, manifest, Some("text/plain".into()));
+        n.head_version = Some(vid);
+        n.size_bytes = full.len() as i64;
+        w.authz
+            .write(vec![RelationshipUpdate::Touch(tuples::node_parent(
+                n.id, w.docs,
+            ))])
+            .await
+            .unwrap();
+        let id = n.id;
+        w.nodes.insert(n);
+        (id, vid)
+    }
 }
 
 #[tokio::test]
@@ -1255,6 +1405,103 @@ async fn memory_preconditions_stop_lost_updates() {
 #[tokio::test]
 async fn memory_upload_names_are_normalized() {
     upload_names_are_normalized(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_legacy_chunk_files_stay_usable() {
+    legacy_chunk_files_stay_usable(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_client_size_mismatch_keeps_chunks_and_repairs_damaged() {
+    client_size_mismatch_keeps_chunks_and_repairs_damaged(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_label_and_content_type_validation() {
+    label_and_content_type_validation(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_revoked_editor_cannot_put_chunk_or_verify() {
+    revoked_editor_cannot_put_chunk_or_verify(&MemoryHarness(World::new().await)).await;
+}
+
+#[tokio::test]
+async fn memory_concurrent_complete_upload_commits_once() {
+    struct GateGet {
+        inner: Arc<MemoryBlobStore>,
+        entered: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl BlobStore for GateGet {
+        async fn put_chunk(&self, t: TenantId, h: Hash, data: Bytes) -> crate::Result<()> {
+            self.inner.put_chunk(t, h, data).await
+        }
+        async fn get_chunk(&self, t: TenantId, h: Hash) -> crate::Result<Bytes> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
+            self.inner.get_chunk(t, h).await
+        }
+        async fn has_chunks(&self, t: TenantId, hashes: &[Hash]) -> crate::Result<Vec<bool>> {
+            self.inner.has_chunks(t, hashes).await
+        }
+        async fn delete_chunk(&self, t: TenantId, h: Hash) -> crate::Result<()> {
+            self.inner.delete_chunk(t, h).await
+        }
+    }
+
+    let mut gate = None;
+    let w = World::with_blob_store(|blobs| {
+        gate.insert(Arc::new(GateGet {
+            inner: blobs,
+            entered: Default::default(),
+            go: Default::default(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }))
+        .clone()
+    })
+    .await;
+    let gate = gate.unwrap();
+    let owner = w.owner_ctx();
+    let req = request(new_file(w.docs, "once.txt", OnConflict::Rename), b"hello");
+    let up = w.store.create_upload(&owner, req.clone()).await.unwrap();
+    w.store
+        .put_chunk(
+            &owner,
+            up.id,
+            req.chunks[0].hash,
+            Bytes::from_static(b"hello"),
+        )
+        .await
+        .unwrap();
+
+    let (store1, owner1) = (w.store.clone(), owner.clone());
+    let first = tokio::spawn(async move { store1.complete_upload(&owner1, up.id).await });
+    gate.entered.notified().await;
+
+    // A second concurrent completion of the same upload is refused with 409 Conflict.
+    assert_eq!(
+        code(w.store.complete_upload(&owner, up.id).await),
+        ErrorCode::Conflict
+    );
+
+    gate.go.notify_one();
+    first.await.unwrap().unwrap();
+    let count = w
+        .nodes
+        .nodes
+        .read()
+        .unwrap()
+        .values()
+        .filter(|n| n.parent_id == Some(w.docs))
+        .count();
+    assert_eq!(count, 1, "only one file was created");
 }
 
 #[tokio::test]
@@ -1274,6 +1521,14 @@ async fn memory_a_sweep_spares_reused_chunks() {
     let world =
         World::with_blob_store(|blobs| gate.insert(Arc::new(GatedBlobs::new(blobs))).clone()).await;
     a_sweep_spares_reused_chunks(&MemoryHarness(world), &gate.unwrap()).await;
+}
+
+#[tokio::test]
+async fn memory_access_that_ends_during_a_completion_counts() {
+    let mut blobs = None;
+    let world =
+        World::with_blob_store(|b| blobs.insert(Arc::new(WorkOnRead::new(b))).clone()).await;
+    access_that_ends_during_a_completion_counts(&MemoryHarness(world), &blobs.unwrap()).await;
 }
 
 /// A node store over the `nodes` table, for the Postgres suite (the nodes area builds the real
@@ -1418,6 +1673,7 @@ struct PgHarness {
     owner: UserId,
     docs: NodeId,
     authz: Arc<MemoryAuthz>,
+    blobs: Arc<dyn BlobStore>,
     nodes: Arc<PgNodes>,
     store: Arc<PgContentStore>,
 }
@@ -1518,7 +1774,7 @@ impl PgHarness {
             store_pool.clone(),
             authz.clone(),
             nodes.clone(),
-            blobs,
+            blobs.clone(),
             ContentSigner::random(),
         ));
         Self {
@@ -1528,6 +1784,7 @@ impl PgHarness {
             owner,
             docs,
             authz,
+            blobs,
             nodes,
             store,
         }
@@ -1675,6 +1932,311 @@ impl Harness for PgHarness {
         self.nodes.clone()
     }
     fn know(&self, _: &Node) {} // Both harnesses use the tables of one database.
+    fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+    fn authz(&self) -> Arc<MemoryAuthz> {
+        self.authz.clone()
+    }
+    async fn seed_legacy_file(
+        &self,
+        name: &str,
+        chunks: Vec<(Hash, Bytes)>,
+        chunking: &str,
+    ) -> (NodeId, VersionId) {
+        let mut refs = Vec::with_capacity(chunks.len());
+        let mut full = Vec::new();
+        for (h, bytes) in &chunks {
+            self.blobs
+                .put_chunk(self.tenant, *h, bytes.clone())
+                .await
+                .unwrap();
+            refs.push(super::ChunkRef {
+                hash: *h,
+                size: bytes.len() as u32,
+            });
+            full.extend_from_slice(bytes);
+        }
+        let manifest = super::Manifest {
+            format: super::ManifestFormat::ChunksV1,
+            chunking: chunking.into(),
+            chunks: refs.clone(),
+            size: full.len() as u64,
+            content_hash: Hash::of(&full),
+        };
+        let node_id = NodeId::new();
+        let version_id = VersionId::new();
+        let now = crate::now();
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query(
+            "insert into nodes (id, tenant_id, parent_id, name, kind, type, owner_id, \
+             size_bytes, created_kind, created_by, updated_kind, updated_by) \
+             values ($1, $2, $3, $4, 'file', 'text/plain', $5, $6, 'user', $5, 'user', $5)",
+        )
+        .bind(node_id.0)
+        .bind(self.tenant.0)
+        .bind(self.docs.0)
+        .bind(name)
+        .bind(self.owner.0)
+        .bind(full.len() as i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+             content_hash, content_type, actor_kind, actor, created_at, updated_at) \
+             values ($1, $2, $3, $4, 'chunks_v1', $5, $6, 'text/plain', 'user', $7, $8, $8)",
+        )
+        .bind(version_id.0)
+        .bind(self.tenant.0)
+        .bind(node_id.0)
+        .bind(manifest.encode())
+        .bind(full.len() as i64)
+        .bind(manifest.content_hash.0.to_vec())
+        .bind(self.owner.0)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("update nodes set head_version = $3 where tenant_id = $1 and id = $2")
+            .bind(self.tenant.0)
+            .bind(node_id.0)
+            .bind(version_id.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        crate::blobs::postgres::record_chunks(&mut tx, self.tenant, &refs)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        self.authz
+            .write(vec![RelationshipUpdate::Touch(tuples::node_parent(
+                node_id, self.docs,
+            ))])
+            .await
+            .unwrap();
+        (node_id, version_id)
+    }
+}
+
+/// Files stored before the non-final chunk minimum rule stay readable, copyable, and restorable,
+/// while new uploads with non-final chunks below `min_size` are refused.
+async fn legacy_chunk_files_stay_usable(h: &dyn Harness) {
+    let t = h.transfers();
+    let vs = h.versions();
+    let owner = h.owner();
+    let p1 = Bytes::from_static(b"a");
+    let p2 = Bytes::from_static(b"b");
+    let h1 = Hash::of(&p1);
+    let h2 = Hash::of(&p2);
+
+    // New upload with two 1-byte chunks under SMALL_CHUNKING is refused.
+    let rejected = NewUpload {
+        target: new_file(h.docs(), "rejected.txt", OnConflict::Fail),
+        content_type: Some("text/plain".into()),
+        chunking: super::SMALL_CHUNKING.id.to_string(),
+        size: 2,
+        content_hash: Hash::of(b"ab"),
+        chunks: vec![
+            super::ChunkRef { hash: h1, size: 1 },
+            super::ChunkRef { hash: h2, size: 1 },
+        ],
+    };
+    assert_eq!(
+        code(t.create_upload(&owner, rejected).await),
+        ErrorCode::ValidationFailed
+    );
+
+    // Existing file with those same two 1-byte chunks stays readable, copyable, and restorable.
+    let (node, v1) = h
+        .seed_legacy_file(
+            "legacy.txt",
+            vec![(h1, p1), (h2, p2)],
+            super::SMALL_CHUNKING.id.as_ref(),
+        )
+        .await;
+    assert_eq!(read_all(&*t, &owner, node, None).await, b"ab");
+
+    let (copy, cv) = h.copy_head(node).await;
+    assert!(cv.is_some());
+    assert_eq!(read_all(&*t, &owner, copy, None).await, b"ab");
+
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let v2 = t
+        .put_content(&editor, node, Bytes::from_static(b"newer"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    assert_ne!(v2.id, v1);
+    assert_eq!(read_all(&*t, &owner, node, None).await, b"newer");
+
+    let restored = vs.restore(&owner, node, v1).await.unwrap().value;
+    assert_eq!(restored.restored_from, Some(v1));
+    assert_eq!(read_all(&*t, &owner, node, None).await, b"ab");
+}
+
+/// A wrong client-declared chunk size on an intact chunk returns 422 without deleting the `chunks`
+/// row, while a genuinely damaged chunk is detected (`send_again: true`) and repaired when sent
+/// again.
+async fn client_size_mismatch_keeps_chunks_and_repairs_damaged(h: &dyn Harness) {
+    let t = h.transfers();
+    let owner = h.owner();
+    let data = b"hello";
+    let hash = Hash::of(data);
+    upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "good.txt", OnConflict::Fail),
+        data,
+    )
+    .await
+    .unwrap();
+
+    // A second upload referencing `hash` with a wrong size fails 422 (`send_again == false`)
+    // and leaves the `chunks` row intact.
+    let wrong_req = NewUpload {
+        target: new_file(h.docs(), "wrong.txt", OnConflict::Fail),
+        content_type: Some("text/plain".into()),
+        chunking: super::SMALL_CHUNKING.id.to_string(),
+        size: 6,
+        content_hash: Hash::of(b"hello!"),
+        chunks: vec![super::ChunkRef { hash, size: 6 }],
+    };
+    let up = t.create_upload(&owner, wrong_req).await.unwrap();
+    assert!(up.missing.is_empty());
+    let err = t.complete_upload(&owner, up.id).await.unwrap_err().to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert!(!err.send_again);
+
+    // The `chunks` row was not deleted: a valid upload still sees `missing: []`.
+    let valid_req = request(new_file(h.docs(), "again.txt", OnConflict::Fail), data);
+    let up2 = t.create_upload(&owner, valid_req).await.unwrap();
+    assert!(up2.missing.is_empty());
+
+    // Now corrupt the stored chunk object: `complete_upload` detects it (`send_again == true`),
+    // reports it missing on `get_upload`, and re-sending the valid chunk repairs and completes.
+    h.blobs()
+        .put_chunk(owner.tenant, hash, Bytes::from_static(b"jello"))
+        .await
+        .unwrap();
+    let err = t
+        .complete_upload(&owner, up2.id)
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.code, ErrorCode::HashMismatch);
+    assert!(err.send_again);
+    let after = t.get_upload(&owner, up2.id).await.unwrap();
+    assert_eq!(after.missing, vec![hash]);
+    t.put_chunk(&owner, up2.id, hash, Bytes::from_static(data))
+        .await
+        .unwrap();
+    let (node, _) = t.complete_upload(&owner, up2.id).await.unwrap().value;
+    assert_eq!(read_all(&*t, &owner, node.id, None).await, data);
+}
+
+/// Label NUL/length and `content_type` validation return 422 on both stores.
+async fn label_and_content_type_validation(h: &dyn Harness) {
+    let t = h.transfers();
+    let vs = h.versions();
+    let owner = h.owner();
+    let (node, v1) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "meta.txt", OnConflict::Fail),
+        b"hi",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            vs.set_label(&owner, node.id, v1.id, Some("v1\0bad".into()))
+                .await
+        ),
+        ErrorCode::ValidationFailed
+    );
+    for bad_ct in ["text/plain\0", "text/plain\r\nx", &"a".repeat(256)] {
+        let mut req = request(new_file(h.docs(), "ct.txt", OnConflict::Fail), b"hi");
+        req.content_type = Some(bad_ct.into());
+        assert_eq!(
+            code(t.create_upload(&owner, req).await),
+            ErrorCode::ValidationFailed,
+            "{bad_ct:?}"
+        );
+        assert_eq!(
+            code(
+                t.put_content(
+                    &owner,
+                    node.id,
+                    Bytes::from_static(b"hi"),
+                    Some(bad_ct.into()),
+                    None,
+                )
+                .await
+            ),
+            ErrorCode::ValidationFailed,
+            "{bad_ct:?}"
+        );
+    }
+}
+
+/// After write access is revoked, `put_chunk` and `complete_upload` fail before writing or
+/// reading chunk data in the blob store.
+async fn revoked_editor_cannot_put_chunk_or_verify(h: &dyn Harness) {
+    let t = h.transfers();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let editor_user = editor.actor.effective_user().unwrap();
+
+    // Upload 1: revoke before `put_chunk`; chunk must not be stored in the blob store.
+    let data1 = b"revoked chunk data";
+    let req1 = request(new_file(h.docs(), "rev1.txt", OnConflict::Fail), data1);
+    let up1 = t.create_upload(&editor, req1.clone()).await.unwrap();
+
+    // Upload 2: leave its chunk missing, then revoke before `complete_upload`: permission check
+    // must run before `verify_content` (so it returns 404/403, never `chunk_missing`).
+    let data2 = b"never uploaded chunk";
+    let req2 = request(new_file(h.docs(), "rev2.txt", OnConflict::Fail), data2);
+    let up2 = t.create_upload(&editor, req2.clone()).await.unwrap();
+
+    h.authz()
+        .write(vec![RelationshipUpdate::Delete(
+            crate::authz::Relationship {
+                object: crate::authz::ObjectRef::node(h.docs()),
+                relation: Role::Edit.relation().to_string(),
+                subject: crate::authz::SubjectRef::user(editor_user),
+            },
+        )])
+        .await
+        .unwrap();
+
+    let err1 = code(
+        t.put_chunk(
+            &editor,
+            up1.id,
+            req1.chunks[0].hash,
+            Bytes::from_static(data1),
+        )
+        .await,
+    );
+    assert!(matches!(
+        err1,
+        ErrorCode::NotFound | ErrorCode::PermissionDenied
+    ));
+    assert_eq!(
+        h.blobs()
+            .has_chunks(editor.tenant, &[req1.chunks[0].hash])
+            .await
+            .unwrap(),
+        vec![false],
+        "revoked editor must not store chunks"
+    );
+
+    let err2 = code(t.complete_upload(&editor, up2.id).await);
+    assert!(
+        matches!(err2, ErrorCode::NotFound | ErrorCode::PermissionDenied),
+        "expected permission failure before verify_content, got {err2:?}"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1699,6 +2261,26 @@ async fn postgres_preconditions_stop_lost_updates(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_upload_names_are_normalized(pool: PgPool) {
     upload_names_are_normalized(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_legacy_chunk_files_stay_usable(pool: PgPool) {
+    legacy_chunk_files_stay_usable(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_client_size_mismatch_keeps_chunks_and_repairs_damaged(pool: PgPool) {
+    client_size_mismatch_keeps_chunks_and_repairs_damaged(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_label_and_content_type_validation(pool: PgPool) {
+    label_and_content_type_validation(&PgHarness::new(pool).await).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_revoked_editor_cannot_put_chunk_or_verify(pool: PgPool) {
+    revoked_editor_cannot_put_chunk_or_verify(&PgHarness::new(pool).await).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1903,4 +2485,893 @@ async fn a_file_commit_waits_for_the_limit_lock(pool: PgPool) {
         .unwrap();
     back.commit().await.unwrap();
     t.complete_upload(&owner, later).await.unwrap();
+}
+
+/// Waits until another connection in the test database is blocked on a Postgres row lock.
+async fn wait_for_lock(pool: &PgPool) {
+    wait_for_locks(pool, 1).await;
+}
+
+/// Waits until `n` connections in the test database are blocked on a Postgres lock.
+async fn wait_for_locks(pool: &PgPool, n: i64) {
+    let waits = "select count(*) from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock'";
+    let start = std::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(waits)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        < n
+    {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Trashed-file reads commit their read transaction before calling `require_trashed_read`, so
+/// a subtree-scoped agent never needs two database connections at once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_trashed_reads_do_not_hold_tx_across_authz(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let (node, v1) = upload(
+        &*h.transfers(),
+        &owner,
+        new_file(h.docs(), "trashed.txt", OnConflict::Fail),
+        b"inside trash",
+    )
+    .await
+    .unwrap();
+    h.trash(node.id).await;
+
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let nodes = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+        one.clone(),
+        h.authz.clone(),
+    ));
+    let store = PgContentStore::new(
+        one.clone(),
+        h.authz.clone(),
+        nodes,
+        h.blobs.clone(),
+        ContentSigner::random(),
+    );
+    let scoped = |max_role: Role| Context {
+        tenant: h.tenant,
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::Agent,
+                id: crate::ids::PrincipalId::new(),
+            },
+            on_behalf_of: Some(h.owner),
+        },
+        scope: Some(crate::authz::Scope {
+            subtree: Some(h.docs()),
+            max_role,
+            expires_at: None,
+        }),
+        idempotency_key: None,
+    };
+
+    let mgr = scoped(Role::Manage);
+    assert_eq!(read_all(&store, &mgr, node.id, None).await, b"inside trash");
+    store
+        .content_grant(&mgr, node.id, None, super::Disposition::Attachment)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .list(&mgr, node.id, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(store.get(&mgr, node.id, v1.id).await.unwrap().id, v1.id);
+
+    let ed = scoped(Role::Edit);
+    assert_eq!(
+        code(store.open_content(&ed, node.id, None, None).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(
+            store
+                .content_grant(&ed, node.id, None, super::Disposition::Attachment)
+                .await
+        ),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(store.list(&ed, node.id, PageRequest::default()).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(store.get(&ed, node.id, v1.id).await),
+        ErrorCode::NotFound
+    );
+    one.close().await;
+}
+
+/// Lock order pair 1 (`nodes` -> `uploads`): `complete_upload` waits on `nodes` before locking
+/// `uploads` (both `NewVersion` and `NewFile`), and a concurrently deleted upload answers `404`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_lock_order_nodes_before_uploads(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let (file, _) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "order.txt", OnConflict::Fail),
+        b"v1",
+    )
+    .await
+    .unwrap();
+
+    // NewVersion: Connection 1 holds `nodes(file)` -> Connection 2 (`complete_upload`) blocks on
+    // `nodes(file)` before locking `uploads(u1)`, so Connection 1 can lock `uploads(u1)` NOWAIT.
+    let req1 = request(
+        UploadTarget::NewVersion {
+            node_id: file.id,
+            base_version: None,
+            coalesce: false,
+        },
+        b"v2",
+    );
+    let u1 = t.create_upload(&owner, req1.clone()).await.unwrap();
+    t.put_chunk(
+        &owner,
+        u1.id,
+        req1.chunks[0].hash,
+        Bytes::from_static(b"v2"),
+    )
+    .await
+    .unwrap();
+
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(file.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (t1, o1) = (t.clone(), owner.clone());
+    let task1 = tokio::spawn(async move { t1.complete_upload(&o1, u1.id).await });
+    wait_for_lock(&pool).await;
+    sqlx::query("select id from uploads where tenant_id = $1 and id = $2 for update nowait")
+        .bind(h.tenant.0)
+        .bind(u1.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .expect("complete_upload waits on nodes before locking uploads");
+    // Deleting the upload under the node lock (as purge does) yields 404, not 500.
+    sqlx::query("delete from uploads where tenant_id = $1 and id = $2")
+        .bind(h.tenant.0)
+        .bind(u1.id.0)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    hold.commit().await.unwrap();
+    let res1 = tokio::time::timeout(Duration::from_secs(10), task1)
+        .await
+        .expect("task1 ends")
+        .unwrap();
+    assert_eq!(code(res1), ErrorCode::NotFound);
+
+    // NewFile: Connection 1 holds `nodes(parent)` -> Connection 2 (`complete_upload`) blocks on
+    // `nodes(parent)` before locking `uploads(u2)`.
+    let req2 = request(new_file(h.docs(), "order-new.txt", OnConflict::Fail), b"nf");
+    let u2 = t.create_upload(&owner, req2.clone()).await.unwrap();
+    t.put_chunk(
+        &owner,
+        u2.id,
+        req2.chunks[0].hash,
+        Bytes::from_static(b"nf"),
+    )
+    .await
+    .unwrap();
+
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(h.docs().0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (t2, o2) = (t.clone(), owner.clone());
+    let task2 = tokio::spawn(async move { t2.complete_upload(&o2, u2.id).await });
+    wait_for_lock(&pool).await;
+    sqlx::query("select id from uploads where tenant_id = $1 and id = $2 for update nowait")
+        .bind(h.tenant.0)
+        .bind(u2.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .expect("NewFile complete_upload waits on parent node before locking uploads");
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task2)
+        .await
+        .expect("task2 ends")
+        .unwrap()
+        .unwrap();
+}
+
+/// Lock order pair 2 (`nodes` -> `versions`): `maintain`, `set_label`, and `restore` all lock
+/// `nodes` before `versions`, so holding `nodes` leaves `versions` unlocked and concurrent
+/// `restore` + `maintain` never deadlock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_lock_order_nodes_before_versions(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let t = h.transfers();
+    let (file, v1) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "nv.txt", OnConflict::Fail),
+        b"one",
+    )
+    .await
+    .unwrap();
+    let v2 = t
+        .put_content(&editor, file.id, Bytes::from_static(b"two"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let _v3 = t
+        .put_content(&owner, file.id, Bytes::from_static(b"three"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    sqlx::query(
+        "update versions set created_at = now() - interval '400 days' \
+         where tenant_id = $1 and id = any($2)",
+    )
+    .bind(h.tenant.0)
+    .bind(vec![v1.id.0, v2.id.0])
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    // `maintain` waits on `nodes(file)` before locking `versions`.
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(file.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (store, tenant) = (h.store.clone(), h.tenant);
+    let m_task = tokio::spawn(async move {
+        store
+            .maintain(tenant, crate::blobs::gc::DEFAULT_GRACE)
+            .await
+    });
+    wait_for_lock(&pool).await;
+    let locked_versions: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "select id from versions where tenant_id = $1 and node_id = $2 \
+         order by id for update nowait",
+    )
+    .bind(h.tenant.0)
+    .bind(file.id.0)
+    .fetch_all(&mut *hold)
+    .await
+    .expect("maintain waits on nodes before locking versions");
+    assert_eq!(locked_versions.len(), 3);
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), m_task)
+        .await
+        .expect("maintain ends")
+        .unwrap()
+        .unwrap();
+    let remaining = h
+        .versions()
+        .list(&owner, file.id, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(remaining.len(), 1);
+
+    // `set_label` also waits on `nodes(file)` before locking `versions`.
+    let head_id = remaining[0].id;
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(file.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (vs, o) = (h.versions(), owner.clone());
+    let l_task = tokio::spawn(async move {
+        vs.set_label(&o, file.id, head_id, Some("Keep".into()))
+            .await
+    });
+    wait_for_lock(&pool).await;
+    sqlx::query("select id from versions where tenant_id = $1 and id = $2 for update nowait")
+        .bind(h.tenant.0)
+        .bind(head_id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .expect("set_label waits on nodes before locking versions");
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), l_task)
+        .await
+        .expect("set_label ends")
+        .unwrap()
+        .unwrap();
+
+    // Concurrent `restore(file, vb)` and `maintain` on prunable `va < vb` never deadlock.
+    let va = t
+        .put_content(&editor, file.id, Bytes::from_static(b"va"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let vb = t
+        .put_content(&owner, file.id, Bytes::from_static(b"vb"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    let _vc = t
+        .put_content(&editor, file.id, Bytes::from_static(b"vc"), None, None)
+        .await
+        .unwrap()
+        .value
+        .1;
+    sqlx::query(
+        "update versions set created_at = now() - interval '400 days' \
+         where tenant_id = $1 and id = any($2)",
+    )
+    .bind(h.tenant.0)
+    .bind(vec![va.id.0, vb.id.0])
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let versions = h.versions();
+    let (r_res, m_res) = tokio::join!(
+        versions.restore(&owner, file.id, vb.id),
+        h.store.maintain(h.tenant, crate::blobs::gc::DEFAULT_GRACE),
+    );
+    m_res.expect("maintain does not deadlock");
+    match r_res {
+        Ok(_) => {}
+        Err(Error::Api(e)) if e.code == ErrorCode::NotFound => {}
+        other => panic!("unexpected restore result under concurrent maintain: {other:?}"),
+    }
+}
+
+/// Lock order pair 3 (`uploads` -> `versions`): while Connection 1 holds `uploads`, Connection 2
+/// (`complete_upload`) waits on `uploads` before locking any `versions` row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_lock_order_uploads_before_versions(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let (file, _) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "uv.txt", OnConflict::Fail),
+        b"v1",
+    )
+    .await
+    .unwrap();
+    let req = request(
+        UploadTarget::NewVersion {
+            node_id: file.id,
+            base_version: None,
+            coalesce: false,
+        },
+        b"v2",
+    );
+    let u = t.create_upload(&owner, req.clone()).await.unwrap();
+    t.put_chunk(&owner, u.id, req.chunks[0].hash, Bytes::from_static(b"v2"))
+        .await
+        .unwrap();
+
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from uploads where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(u.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (t1, o1) = (t.clone(), owner.clone());
+    let task = tokio::spawn(async move { t1.complete_upload(&o1, u.id).await });
+    wait_for_lock(&pool).await;
+    sqlx::query(
+        "select id from versions where tenant_id = $1 and node_id = $2 \
+         order by id for update nowait",
+    )
+    .bind(h.tenant.0)
+    .bind(file.id.0)
+    .fetch_all(&mut *hold)
+    .await
+    .expect("complete_upload waits on uploads before locking versions");
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("complete_upload ends")
+        .unwrap()
+        .unwrap();
+}
+
+/// `complete_upload` checks `status` and `expires_at` under `FOR UPDATE` and reports the real
+/// status (`aborted` or `expired`) rather than hardcoding `completed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_complete_upload_reports_true_status_and_expiry(pool: PgPool) {
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+
+    // Expired while open: status is reported as `expired`.
+    let req = request(new_file(h.docs(), "exp.txt", OnConflict::Fail), b"exp");
+    let up = t.create_upload(&owner, req.clone()).await.unwrap();
+    t.put_chunk(
+        &owner,
+        up.id,
+        req.chunks[0].hash,
+        Bytes::from_static(b"exp"),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "update uploads set expires_at = now() - interval '1 minute' \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(h.tenant.0)
+    .bind(up.id.0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let err = t.complete_upload(&owner, up.id).await.unwrap_err().to_api();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("expired"), "{err:?}");
+
+    // Aborted concurrently while `complete_upload` waits on the upload row: reported as `aborted`.
+    let req2 = request(new_file(h.docs(), "ab.txt", OnConflict::Fail), b"ab");
+    let up2 = t.create_upload(&owner, req2.clone()).await.unwrap();
+    t.put_chunk(
+        &owner,
+        up2.id,
+        req2.chunks[0].hash,
+        Bytes::from_static(b"ab"),
+    )
+    .await
+    .unwrap();
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from uploads where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(up2.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (t2, o2) = (t.clone(), owner.clone());
+    let task = tokio::spawn(async move { t2.complete_upload(&o2, up2.id).await });
+    wait_for_lock(&pool).await;
+    sqlx::query("update uploads set status = 'aborted' where tenant_id = $1 and id = $2")
+        .bind(h.tenant.0)
+        .bind(up2.id.0)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    hold.commit().await.unwrap();
+    let err2 = task.await.unwrap().unwrap_err().to_api();
+    assert_eq!(err2.code, ErrorCode::Conflict);
+    assert!(err2.message.contains("aborted"), "{err2:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_access_that_ends_during_a_completion_counts(pool: PgPool) {
+    let blobs = Arc::new(WorkOnRead::new(Arc::new(MemoryBlobStore::default())));
+    let h = PgHarness::with_blobs(pool, blobs.clone()).await;
+    access_that_ends_during_a_completion_counts(&h, &blobs).await;
+}
+
+/// The stored status of an upload, and whether it names its version.
+async fn upload_row(h: &PgHarness, id: UploadId) -> (String, bool) {
+    sqlx::query_as(
+        "select status::text, result_version is not null from uploads \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(h.tenant.0)
+    .bind(id.0)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap()
+}
+
+/// Card FILESAFE2: an abort that waits for a completion in flight leaves the upload `completed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_abort_keeps_a_completion_that_commits_first(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let req = request(new_file(h.docs(), "won.txt", OnConflict::Fail), b"won");
+    let up = t.create_upload(&owner, req.clone()).await.unwrap();
+    t.put_chunk(
+        &owner,
+        up.id,
+        req.chunks[0].hash,
+        Bytes::from_static(b"won"),
+    )
+    .await
+    .unwrap();
+
+    // The completion stops at the insert of its version, with the upload row locked.
+    let mut hold = h.pool.begin().await.unwrap();
+    sqlx::query("lock table versions in share mode")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (t1, o1) = (t.clone(), owner.clone());
+    let done = tokio::spawn(async move { t1.complete_upload(&o1, up.id).await });
+    wait_for_locks(&h.pool, 1).await;
+    let (t2, o2) = (t.clone(), owner.clone());
+    let abort = tokio::spawn(async move { t2.abort_upload(&o2, up.id).await });
+    wait_for_locks(&h.pool, 2).await;
+    hold.commit().await.unwrap();
+    let both = async { (done.await.unwrap(), abort.await.unwrap()) };
+    let (done, abort) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the completion and the abort end");
+    let (file, version) = done.unwrap().value;
+    abort.unwrap();
+    assert_eq!(upload_row(&h, up.id).await, ("completed".into(), true));
+    assert_eq!(h.head_of(file.id).await.0, Some(version.id));
+}
+
+/// Card FILESAFE2: a read that finds an open upload past its time, and waits while a completion
+/// commits, leaves the upload `completed`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_the_expiry_keeps_a_completion_that_commits_first(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let req = request(new_file(h.docs(), "time.txt", OnConflict::Fail), b"time");
+    let up = t.create_upload(&owner, req).await.unwrap();
+    sqlx::query(
+        "update uploads set expires_at = now() - interval '1 minute' \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(h.tenant.0)
+    .bind(up.id.0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // The end of a completion that locked the row before the upload ran out of time.
+    let mut hold = h.pool.begin().await.unwrap();
+    sqlx::query("update uploads set status = 'completed' where tenant_id = $1 and id = $2")
+        .bind(h.tenant.0)
+        .bind(up.id.0)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let (t1, o1) = (t.clone(), owner.clone());
+    let read = tokio::spawn(async move { t1.get_upload(&o1, up.id).await });
+    wait_for_lock(&h.pool).await;
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the read ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(upload_row(&h, up.id).await.0, "completed");
+}
+
+/// Lock order pair 4 (`nodes` -> `chunks`): `create_upload` waits for the node of its target before
+/// it marks any chunk record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_lock_order_nodes_before_chunks(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let target = new_file(h.docs(), "nc.txt", OnConflict::Fail);
+    let (file, _) = upload(&*t, &owner, target, b"same").await.unwrap();
+    let onto = UploadTarget::NewVersion {
+        node_id: file.id,
+        base_version: None,
+        coalesce: false,
+    };
+    for (node, target) in [
+        (file.id, onto),
+        (h.docs(), new_file(h.docs(), "nc-new.txt", OnConflict::Fail)),
+    ] {
+        let req = request(target, b"same");
+        let hash = req.chunks[0].hash;
+        let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+            .await
+            .unwrap();
+        sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+            .bind(h.tenant.0)
+            .bind(node.0)
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+        let (t1, o1) = (t.clone(), owner.clone());
+        let task = tokio::spawn(async move { t1.create_upload(&o1, req).await });
+        wait_for_lock(&h.pool).await;
+        sqlx::query("select 1 from chunks where tenant_id = $1 and hash = $2 for update nowait")
+            .bind(h.tenant.0)
+            .bind(hash.0.to_vec())
+            .fetch_one(&mut *hold)
+            .await
+            .expect("create_upload waits on nodes before it marks chunks");
+        hold.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("create_upload ends")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// Maintenance reads the retention of the plan for each file without the usage of the tenant: it
+/// works while the sizes of the nodes are too large to add up, so that the usage query fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_maintenance_reads_no_usage(pool: PgPool) {
+    let h = PgHarness::new(pool).await;
+    let owner = h.owner();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let t = h.transfers();
+    let target = new_file(h.docs(), "kept.txt", OnConflict::Fail);
+    let (file, old) = upload(&*t, &owner, target, b"old").await.unwrap();
+    t.put_content(&editor, file.id, Bytes::from_static(b"new"), None, None)
+        .await
+        .unwrap();
+    let versions = async || {
+        let store = h.versions();
+        let page = store.list(&owner, file.id, PageRequest::default()).await;
+        page.unwrap().items.len()
+    };
+    sqlx::query("update nodes set size_bytes = $2 where tenant_id = $1 and kind = 'folder'")
+        .bind(h.tenant.0)
+        .bind(i64::MAX)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let probe = Bytes::from_static(b"probe");
+    let usage = t.put_content(&owner, file.id, probe, None, None).await;
+    assert!(usage.is_err(), "the usage query fails: {usage:?}");
+    let maintain = async || {
+        h.store
+            .maintain(h.tenant, crate::blobs::gc::DEFAULT_GRACE)
+            .await
+            .expect("maintenance does not read the usage");
+    };
+    // 100 days: the personal plan (180 days) keeps the version, a smaller plan (30 days) does not.
+    sqlx::query(
+        "update versions set created_at = now() - interval '100 days' \
+         where tenant_id = $1 and id = $2",
+    )
+    .bind(h.tenant.0)
+    .bind(old.id.0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    maintain().await;
+    assert_eq!(versions().await, 2, "the plan keeps the version");
+    // A grace period after a smaller plan keeps it too.
+    sqlx::query(
+        "update tenants set plan = 'free', version_grace_until = now() + interval '1 day', \
+         version_grace_days = 180, version_grace_count = 100 where id = $1",
+    )
+    .bind(h.tenant.0)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    maintain().await;
+    assert_eq!(versions().await, 2, "the grace period keeps the version");
+    sqlx::query("update tenants set version_grace_until = now() - interval '1 day' where id = $1")
+        .bind(h.tenant.0)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    maintain().await;
+    assert_eq!(versions().await, 1, "the smaller plan thins it");
+}
+
+/// Maintenance holds the row of one node at a time: while it waits for a file, the files before it
+/// are free.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_maintenance_holds_one_node_at_a_time(pool: PgPool) {
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let editor = h.user_with(Role::Edit, h.docs()).await;
+    let t = h.transfers();
+    let mut files = Vec::new();
+    for name in ["one.txt", "two.txt"] {
+        let (f, v) = upload(
+            &*t,
+            &owner,
+            new_file(h.docs(), name, OnConflict::Fail),
+            b"old",
+        )
+        .await
+        .unwrap();
+        t.put_content(&editor, f.id, Bytes::from_static(b"new"), None, None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update versions set created_at = now() - interval '400 days' \
+             where tenant_id = $1 and id = $2",
+        )
+        .bind(h.tenant.0)
+        .bind(v.id.0)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        files.push(f.id);
+    }
+    files.sort_by_key(|f| f.0);
+
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    let lock = "select id from nodes where tenant_id = $1 and id = $2 for update nowait";
+    sqlx::query(lock)
+        .bind(h.tenant.0)
+        .bind(files[1].0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (store, tenant) = (h.store.clone(), h.tenant);
+    let task = tokio::spawn(async move {
+        store
+            .maintain(tenant, crate::blobs::gc::DEFAULT_GRACE)
+            .await
+    });
+    wait_for_lock(&pool).await;
+    sqlx::query(lock)
+        .bind(h.tenant.0)
+        .bind(files[0].0)
+        .fetch_one(&mut *hold)
+        .await
+        .expect("maintenance holds no node while it waits for another");
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("maintain ends")
+        .unwrap()
+        .unwrap();
+    for f in files {
+        let left = h
+            .versions()
+            .list(&owner, f, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(left.len(), 1);
+    }
+}
+
+/// A purge locks its nodes in `id` order, also a folder that is newer than the file in it, and
+/// before the uploads and the versions of the file.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_purge_locks_nodes_in_order_before_uploads_and_versions(pool: PgPool) {
+    use crate::nodes::{MoveRequest, NewNode};
+    use std::time::Duration;
+    let h = PgHarness::new(pool.clone()).await;
+    let owner = h.owner();
+    let t = h.transfers();
+    let nodes = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+        pool.clone(),
+        h.authz.clone(),
+    ));
+    let (file, version) = upload(
+        &*t,
+        &owner,
+        new_file(h.docs(), "older.txt", OnConflict::Fail),
+        b"v1",
+    )
+    .await
+    .unwrap();
+    let folder = nodes
+        .create(
+            &owner,
+            NewNode {
+                parent_id: h.docs(),
+                name: "Newer".into(),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert!(file.id.0 < folder.id.0);
+    nodes
+        .move_node(
+            &owner,
+            file.id,
+            MoveRequest {
+                parent_id: folder.id,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let up = t
+        .create_upload(
+            &owner,
+            request(
+                UploadTarget::NewVersion {
+                    node_id: file.id,
+                    base_version: None,
+                    coalesce: false,
+                },
+                b"v2",
+            ),
+        )
+        .await
+        .unwrap();
+    nodes.trash(&owner, folder.id, None).await.unwrap();
+
+    let mut hold = crate::journal::postgres::begin_tenant(&pool, h.tenant)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(h.tenant.0)
+        .bind(file.id.0)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let (n1, o1, root) = (nodes.clone(), owner.clone(), folder.id);
+    let task = tokio::spawn(async move { n1.purge(&o1, root).await });
+    wait_for_lock(&pool).await;
+    for (table, id) in [
+        ("nodes", folder.id.0),
+        ("uploads", up.id.0),
+        ("versions", version.id.0),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select id from {table} where tenant_id = $1 and id = $2 for update nowait"
+        )))
+        .bind(h.tenant.0)
+        .bind(id)
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap_or_else(|e| panic!("the purge waits for the first node with {table} locked: {e}"));
+    }
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the purge ends")
+        .unwrap()
+        .unwrap();
 }

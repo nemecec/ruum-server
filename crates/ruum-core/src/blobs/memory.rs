@@ -47,8 +47,7 @@ impl BlobStore for MemoryBlobStore {
         self.chunks
             .lock()
             .expect("blob lock")
-            .entry((tenant, hash))
-            .or_insert(data);
+            .insert((tenant, hash), data);
         Ok(())
     }
     async fn get_chunk(&self, tenant: TenantId, hash: Hash) -> Result<Bytes> {
@@ -105,6 +104,12 @@ struct ChunkMeta {
 #[derive(Default)]
 struct State {
     uploads: HashMap<UploadId, Upload>,
+    /// Uploads whose completion is in flight: the row lock of the Postgres store, so two
+    /// concurrent completions of one upload never both commit.
+    completing: HashSet<UploadId>,
+    /// Chunks whose stored bytes were found damaged and that were not sent again yet: the record
+    /// that the Postgres store removes, so they are `missing` until they come again.
+    damaged: HashSet<(TenantId, Hash)>,
     versions: HashMap<VersionId, Stored>,
     /// The versions of each node, oldest first. The last one is the head.
     by_node: HashMap<NodeId, Vec<VersionId>>,
@@ -159,6 +164,18 @@ pub type MemoryTransfers = MemoryContentStore;
 /// One `(node, version)` content write and its journal entry.
 type ContentWritten = Written<(Node, Version)>;
 
+/// Releases an upload's in-flight completion slot when `complete_upload_since` returns or cancels.
+struct CompletingGuard<'a> {
+    store: &'a MemoryContentStore,
+    id: UploadId,
+}
+
+impl Drop for CompletingGuard<'_> {
+    fn drop(&mut self) {
+        self.store.lock().completing.remove(&self.id);
+    }
+}
+
 /// The head that a write must find ([`MemoryContentStore::commit`]), and its error when it does not.
 pub(super) struct Expected {
     pub version: VersionId,
@@ -194,12 +211,12 @@ impl MemoryContentStore {
         }
     }
 
-    /// The storage quota again just before a commit, under the tenant's limit lock (card
-    /// PLAN-2, as the Postgres store's commit): the caller keeps the returned hold until the
-    /// commit is done. A tenant store without the lock (test fakes) gives no hold.
-    /// `replaces` is the file whose head the new content replaces (`None` for a new file):
-    /// its size is read under the lock, with the usage (Kimi review of PLAN-2, round 2).
-    async fn recheck_storage(
+    /// The plan limits (`max_file_bytes` and `storage_bytes`) again just before a commit, under
+    /// the tenant's limit lock (card PLAN-2, as the Postgres store's commit): the caller keeps the
+    /// returned hold until the commit is done. A tenant store without the lock (test fakes) gives
+    /// no hold. `replaces` is the file whose head the new content replaces (`None` for a new
+    /// file): its size is read under the lock, with the usage (Kimi review of PLAN-2, round 2).
+    async fn recheck_limits(
         &self,
         tenant: TenantId,
         replaces: Option<NodeId>,
@@ -217,8 +234,24 @@ impl MemoryContentStore {
                 .map_or(0, |h| h.version.size_bytes);
             (st.used_bytes(tenant), old)
         };
-        logic::check_storage(&limits, used, old_size, new_size)?;
+        logic::check_limits(&limits, used, old_size, new_size)?;
         Ok(hold)
+    }
+
+    /// Checks that the caller still holds `edit` on the live target of an upload.
+    async fn check_upload_target(&self, ctx: &Context, target: &UploadTarget) -> Result<()> {
+        match target {
+            UploadTarget::NewVersion { node_id, .. } => {
+                self.file(ctx, *node_id, Role::Edit).await?;
+            }
+            UploadTarget::NewFile { parent_id, .. } => {
+                let p = self.node(ctx, *parent_id, Role::Edit).await?;
+                if p.kind != NodeKind::Folder || p.trashed_at.is_some() {
+                    return Err(logic::not_a_folder_for(p.kind));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn policy(&self, tenant: TenantId) -> VersionPolicy {
@@ -614,15 +647,46 @@ impl MemoryContentStore {
         Ok(u.clone())
     }
 
+    /// Claims an open upload of the caller for completion, rejecting concurrent completions of the
+    /// same upload with `409 conflict`.
+    fn claim_upload(&self, ctx: &Context, id: UploadId) -> Result<(Upload, CompletingGuard<'_>)> {
+        let u = {
+            let mut st = self.lock();
+            let u = st
+                .uploads
+                .get_mut(&id)
+                .filter(|u| u.tenant_id == ctx.tenant && u.created_by == ctx.actor)
+                .ok_or_else(logic::upload_not_found)?;
+            if u.status == UploadStatus::Open && u.expires_at <= crate::now() {
+                u.status = UploadStatus::Expired;
+            }
+            if u.status != UploadStatus::Open {
+                return Err(logic::upload_not_open(u.status));
+            }
+            let u = u.clone();
+            if !st.completing.insert(id) {
+                return Err(logic::api(
+                    ErrorCode::Conflict,
+                    "the upload is already being completed",
+                    "wait for the in-flight completion to finish",
+                ));
+            }
+            u
+        };
+        Ok((u, CompletingGuard { store: self, id }))
+    }
+
     async fn with_missing(&self, mut u: Upload) -> Result<Upload> {
         let hashes = logic::distinct(&u.chunks);
         let have = self.deps.blobs.has_chunks(u.tenant_id, &hashes).await?;
+        let st = self.lock();
         u.missing = hashes
             .into_iter()
             .zip(have)
-            .filter(|(_, h)| !h)
+            .filter(|(h, has_blob)| !has_blob || st.damaged.contains(&(u.tenant_id, *h)))
             .map(|(h, _)| h)
             .collect();
+        drop(st);
         Ok(u)
     }
 
@@ -656,10 +720,52 @@ impl MemoryContentStore {
         }
     }
 
+    /// Seeds a version manifest directly without running `check_new_upload` (for tests of files
+    /// stored before a newer upload rule).
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_version(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        manifest: Manifest,
+        content_type: Option<String>,
+    ) -> VersionId {
+        let now = crate::now();
+        let v = Version {
+            id: VersionId::new(),
+            tenant_id: ctx.tenant,
+            node_id: node,
+            size_bytes: manifest.size as i64,
+            content_hash: manifest.content_hash,
+            content_type,
+            restored_from: None,
+            label: None,
+            actor: ctx.actor,
+            created_at: now,
+        };
+        let chunks = manifest.chunks.clone();
+        let id = v.id;
+        {
+            let mut st = self.lock();
+            st.versions.insert(
+                id,
+                Stored {
+                    version: v,
+                    manifest,
+                    updated_at: now,
+                },
+            );
+            st.by_node.entry(node).or_default().push(id);
+        }
+        self.record_chunks(ctx.tenant, &chunks);
+        id
+    }
+
     fn record_chunks(&self, tenant: TenantId, chunks: &[ChunkRef]) {
         let now = crate::now();
         let mut st = self.lock();
         for c in chunks {
+            st.damaged.remove(&(tenant, c.hash));
             st.chunks
                 .entry((tenant, c.hash))
                 .and_modify(|m| m.last_marked_at = now)
@@ -758,6 +864,7 @@ impl Transfers for MemoryContentStore {
         if u.status != UploadStatus::Open {
             return Err(logic::upload_not_open(u.status));
         }
+        self.check_upload_target(ctx, &u.target).await?;
         logic::check_chunk(&u.chunks, hash, &data)?;
         let size = data.len() as u32;
         self.deps.blobs.put_chunk(ctx.tenant, hash, data).await?;
@@ -772,10 +879,9 @@ impl Transfers for MemoryContentStore {
         seen: Option<i64>,
     ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
-        let u = self.own_upload(ctx, id)?;
-        if u.status != UploadStatus::Open {
-            return Err(logic::upload_not_open(u.status));
-        }
+        let (u, _completing) = self.claim_upload(ctx, id)?;
+        // Check write access before reading stored chunks from the blob store.
+        self.check_upload_target(ctx, &u.target).await?;
         let manifest = Manifest {
             format: ManifestFormat::ChunksV1,
             chunking: u.chunking.id.to_string(),
@@ -786,9 +892,12 @@ impl Transfers for MemoryContentStore {
         if let Err((e, gone)) =
             logic::verify_content(&*self.deps.blobs, ctx.tenant, &manifest).await
         {
-            let mut st = self.lock();
-            for h in gone {
-                st.chunks.remove(&(ctx.tenant, h));
+            if !gone.is_empty() {
+                let mut st = self.lock();
+                for h in gone {
+                    st.chunks.remove(&(ctx.tenant, h));
+                    st.damaged.insert((ctx.tenant, h));
+                }
             }
             return Err(e);
         }
@@ -796,7 +905,20 @@ impl Transfers for MemoryContentStore {
             UploadTarget::NewVersion { node_id, .. } => Some(*node_id),
             UploadTarget::NewFile { .. } => None,
         };
-        let _limits = self.recheck_storage(ctx.tenant, replaces, u.size).await?;
+        let _limits = self.recheck_limits(ctx.tenant, replaces, u.size).await?;
+        {
+            let mut st = self.lock();
+            let current = st
+                .uploads
+                .get_mut(&id)
+                .ok_or_else(logic::upload_not_found)?;
+            if current.status == UploadStatus::Open && current.expires_at <= crate::now() {
+                current.status = UploadStatus::Expired;
+            }
+            if current.status != UploadStatus::Open {
+                return Err(logic::upload_not_open(current.status));
+            }
+        }
         let written = match &u.target {
             UploadTarget::NewVersion {
                 node_id,
@@ -904,6 +1026,7 @@ impl Transfers for MemoryContentStore {
         coalesce: bool,
     ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
+        logic::check_content_type(content_type.as_deref())?;
         let n = self.file(ctx, node, Role::Edit).await?;
         if data.len() > MAX_PUT_CONTENT_BYTES {
             return Err(logic::payload_too_large(MAX_PUT_CONTENT_BYTES as i64));
@@ -929,7 +1052,7 @@ impl Transfers for MemoryContentStore {
         logic::store_missing(&*self.deps.blobs, ctx.tenant, &data, &manifest).await?;
         self.record_chunks(ctx.tenant, &manifest.chunks);
         let _limits = self
-            .recheck_storage(ctx.tenant, Some(node), data.len() as u64)
+            .recheck_limits(ctx.tenant, Some(node), data.len() as u64)
             .await?;
         self.commit(
             ctx,

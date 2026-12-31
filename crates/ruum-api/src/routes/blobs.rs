@@ -16,7 +16,9 @@ use axum::routing::{get, post, put};
 use futures::StreamExt;
 use ruum_core::actor::Context;
 use ruum_core::blobs::logic::{api, check_link_may_write};
-use ruum_core::blobs::signed::{CONTENT_CSP, content_url, disposition_header};
+use ruum_core::blobs::signed::{
+    CONTENT_CSP, content_url, disposition_header, passive_content_type,
+};
 use ruum_core::blobs::{
     ByteRange, Content, Disposition, Hash, MAX_CHUNK_BYTES, MAX_PUT_CONTENT_BYTES, NewUpload,
     chunking_for,
@@ -267,12 +269,15 @@ fn set(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
 }
 
 /// Renders a content response: `200` or `206` with the content headers, or `304` when
-/// `If-None-Match` matches. `HEAD` gets the headers without the body.
+/// `If-None-Match` matches. `HEAD` gets the headers without the body. On the platform origin
+/// (`passive = true`), non-passive MIME types are sent as `application/octet-stream`
+/// (`blobs::signed::passive_content_type`).
 fn content_response(
     method: &Method,
     req_headers: &HeaderMap,
     c: Content,
     disposition: Disposition,
+    passive: bool,
 ) -> Response {
     let tag = etag(&c.content_hash);
     let mut h = HeaderMap::new();
@@ -289,7 +294,16 @@ fn content_response(
     if none_match(req_headers, &tag) {
         return (StatusCode::NOT_MODIFIED, h).into_response();
     }
-    set(&mut h, header::CONTENT_TYPE, &c.content_type);
+    let ct = if passive {
+        passive_content_type(&c.content_type)
+    } else {
+        c.content_type.as_str()
+    };
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(ct)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
     set(
         &mut h,
         header::CONTENT_DISPOSITION,
@@ -348,6 +362,7 @@ pub async fn download(
         headers,
         c,
         Disposition::Attachment,
+        true,
     ))
 }
 
@@ -555,7 +570,7 @@ pub async fn serve_content_domain(
     if host != format!("{}.{base}", claims.tenant) {
         return Err(Error::not_found("content").into());
     }
-    let mut res = content_response(&method, &headers, content, claims.disposition);
+    let mut res = content_response(&method, &headers, content, claims.disposition, false);
     let h = res.headers_mut();
     set(h, header::REFERRER_POLICY, "no-referrer");
     set(h, header::CACHE_CONTROL, "private, max-age=300");
@@ -985,5 +1000,85 @@ pub(crate) mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn download_content_uses_passive_content_type_on_platform_origin() {
+        let w = World::new().await;
+        let st = state(&w);
+        let ctx = w.owner_ctx();
+        let (html_node, _) = file(&w, "page.html", b"<h1>hi</h1>").await;
+        w.store
+            .put_content(
+                &ctx,
+                html_node,
+                Bytes::from_static(b"<h1>hi</h1>"),
+                Some("text/html".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let (js_node, _) = file(&w, "app.js", b"console.log(1)").await;
+        w.store
+            .put_content(
+                &ctx,
+                js_node,
+                Bytes::from_static(b"console.log(1)"),
+                Some("application/javascript".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let (txt_node, _) = file(&w, "note.txt", b"plain").await;
+
+        let res = download(&st, &ctx, &Method::GET, &HeaderMap::new(), html_node, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+
+        let res = download(&st, &ctx, &Method::GET, &HeaderMap::new(), js_node, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+
+        let res = download(&st, &ctx, &Method::GET, &HeaderMap::new(), txt_node, None)
+            .await
+            .unwrap();
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/plain");
+
+        // On the isolated tenant content host, the original type is kept inside CSP sandbox.
+        let grant = content_url_for(
+            &st,
+            &ctx,
+            html_node,
+            ContentUrlQuery {
+                version: None,
+                disposition: Disposition::Inline,
+            },
+        )
+        .await
+        .unwrap();
+        let url = grant["url"].as_str().unwrap();
+        let token = url.rsplit('/').next().unwrap();
+        let app = Router::new()
+            .route("/c/{token}", get(serve_content_domain))
+            .with_state(st);
+        let res = app
+            .oneshot(
+                axum::http::Request::get(format!("/c/{token}"))
+                    .header("host", format!("{}.content.ruumapps.localhost", w.tenant))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html");
     }
 }

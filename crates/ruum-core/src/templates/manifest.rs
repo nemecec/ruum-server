@@ -175,6 +175,9 @@ pub fn check_relative(pointer: &str, path: &str) -> Result<(), Problem> {
     if path.chars().any(char::is_control) {
         return bad("has a control character");
     }
+    if path.chars().any(crate::text::is_bidi_control) {
+        return bad("has a bidirectional text-direction control character");
+    }
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
         return bad("names no file or folder");
@@ -416,6 +419,10 @@ mod tests {
             "a//b",
             "a\\b",
             "a\u{0}b",
+            "a\u{202A}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
         ] {
             assert!(check_relative("/p", bad).is_err(), "{bad:?}");
         }

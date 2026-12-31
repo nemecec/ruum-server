@@ -3473,8 +3473,8 @@ the product direction, P-28, P-29) and `docs/digests/2026-11-09-evening.md`.
 - **Cookie names.** The session and CSRF cookies keep their names (`ruum_session`,
   `ruum_csrf`); the `__Host-` prefix is a later hardening, because the rename breaks the
   contract (decision 0002-3). The CSRF value is bound to the session. The REST download
-  (`downloadContent`) keeps the stored type under its CSP sandbox; only WebDAV maps active types
-  to `application/octet-stream`.
+  (`downloadContent`) has a CSP sandbox and, as WebDAV does, sends active types as
+  `application/octet-stream` (FILESAFE2, run 56).
 - **Caddy on a running stack.** The new `dav.ruum.localhost` block needs the Caddy container to
   be recreated (it reads the Caddyfile at start; `RUUM_DAV_UPSTREAM` is new in compose).
 - **Signed content URLs and the trash.** A content URL made before the file went to the trash

@@ -34,6 +34,9 @@ async function check(data: Uint8Array, sizes: typeof small, expected: { content:
     offset += c.size
   }
   expect(offset).toBe(data.length)
+  // The server takes a chunk below the minimum only at the end of the file.
+  for (const c of result.chunks.slice(0, -1)) expect(c.size).toBeGreaterThanOrEqual(sizes.min_size)
+  for (const c of result.chunks) expect(c.size).toBeLessThanOrEqual(sizes.max_size)
 }
 
 describe('chunking like the server', () => {

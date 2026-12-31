@@ -11,9 +11,31 @@
 //! Chunks are stored in the blob store before the transaction; the `chunks` rows say which
 //! chunks the tenant has (`missing`) and drive garbage collection ([`super::gc`]).
 //!
-//! Permission checks use [`authz::require`] before the transaction. Node responses come from
-//! the node store ([`NodeStore::get`]) after the commit, so they carry the fields of the nodes
-//! area (`my_role`, ...).
+//! Permission checks use [`authz::require`] before the transaction (or after committing a read
+//! transaction). Node responses come from the node store ([`NodeStore::get`]) after the commit, so
+//! they carry the fields of the nodes area (`my_role`, ...).
+//!
+//! # Lock order
+//!
+//! Every transaction in the blobs and versions area (and `nodes::postgres::purge_root_as`) takes
+//! row locks in one order, and takes every row lock before appending to the journal (whose tenant
+//! sequence counter is held until commit):
+//!
+//! 1. Tenant limit lock (`tenants::hold::lock_for_storage`, when taken).
+//! 2. `nodes` (in `id` order when locking more than one row; `for update` for the file, or
+//!    `for share` for a parent folder).
+//! 3. `uploads` (in `id` order when locking more than one row; `for update`).
+//! 4. `versions` (in `id` order when locking more than one row; `for update` or `for key share`).
+//! 5. `chunks` (in `hash` order when locking more than one row). A transaction that also writes
+//!    a version or a journal entry does not lock them: chunks are marked and recorded in
+//!    transactions of their own.
+//! 6. Journal counter (`journal::postgres::append`).
+//!
+//! Maintenance ([`PgContentStore::maintain`]) expires uploads in its own transaction and prunes
+//! each file in its own transaction, which locks the row of that one node before `prune`. No two
+//! of these transactions of one tenant run at the same moment (`pg_try_advisory_xact_lock`): a
+//! server that finds the lock taken ends its pass for the tenant. The lock is free between two
+//! transactions and during the garbage collection, which locks each chunk record itself.
 
 use super::gc::GcReport;
 use super::logic::{self, check_link_may_write, version_not_found};
@@ -178,23 +200,17 @@ fn upload_of(row: &PgRow) -> Result<Upload> {
     })
 }
 
-async fn node_row(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    id: NodeId,
-    lock: bool,
-) -> Result<NodeRow> {
-    let sql = format!(
-        "select id, name, kind, type, head_version, size_bytes, trashed_at is not null as trashed, \
-         revision, owner_id from nodes where tenant_id = $1 and id = $2{}",
-        if lock { " for update" } else { "" }
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(tenant.0)
-        .bind(id.0)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| Error::not_found("node"))?;
+fn upload_status_of(status: &str, expires_at: OffsetDateTime, now: OffsetDateTime) -> UploadStatus {
+    match status {
+        "open" if expires_at <= now => UploadStatus::Expired,
+        "open" => UploadStatus::Open,
+        "completed" => UploadStatus::Completed,
+        "aborted" => UploadStatus::Aborted,
+        _ => UploadStatus::Expired,
+    }
+}
+
+fn parse_node_row(row: &PgRow) -> Result<NodeRow> {
     Ok(NodeRow {
         id: NodeId(row.try_get("id")?),
         name: row.try_get("name")?,
@@ -208,6 +224,38 @@ async fn node_row(
         owner_id: row.try_get("owner_id")?,
         revision: row.try_get("revision")?,
     })
+}
+
+async fn node_row_with(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: NodeId,
+    lock_clause: &str,
+) -> Result<NodeRow> {
+    let sql = format!(
+        "select id, name, kind, type, head_version, size_bytes, trashed_at is not null as trashed, \
+         revision, owner_id from nodes where tenant_id = $1 and id = $2{lock_clause}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(tenant.0)
+        .bind(id.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| Error::not_found("node"))?;
+    parse_node_row(&row)
+}
+
+async fn node_row(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: NodeId,
+    lock: bool,
+) -> Result<NodeRow> {
+    node_row_with(conn, tenant, id, if lock { " for update" } else { "" }).await
+}
+
+async fn node_row_share(conn: &mut PgConnection, tenant: TenantId, id: NodeId) -> Result<NodeRow> {
+    node_row_with(conn, tenant, id, " for share").await
 }
 
 /// The file `id` of the tenant: live for writes; reads of a trashed file also pass
@@ -280,20 +328,25 @@ async fn limits_and_usage(conn: &mut PgConnection, tenant: TenantId) -> Result<(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| Error::not_found("tenant"))?;
-    let plan: Plan = row.try_get("plan")?;
     let members: i64 = row.try_get("members")?;
+    Ok((
+        limits_of(&row, members.max(1) as u32)?,
+        row.try_get("used")?,
+    ))
+}
+
+/// The limits from the plan and grace columns of a `tenants` row, for `members` members.
+fn limits_of(row: &PgRow, members: u32) -> Result<Limits> {
+    let plan: Plan = row.try_get("plan")?;
     let grace = crate::tenants::VersionGrace::from_columns(
         row.try_get("version_grace_until")?,
         row.try_get("version_grace_days")?,
         row.try_get("version_grace_count")?,
     );
-    Ok((
-        crate::tenants::VersionGrace::widen(
-            grace.as_ref(),
-            tenant_limits(plan, members.max(1) as u32),
-            crate::now(),
-        ),
-        row.try_get("used")?,
+    Ok(crate::tenants::VersionGrace::widen(
+        grace.as_ref(),
+        tenant_limits(plan, members),
+        crate::now(),
     ))
 }
 
@@ -615,6 +668,9 @@ impl PgContentStore {
                 logic::version_created_data(&version, previous, merge),
             ),
         };
+        // Lock order (module docs): prune locks `versions` before `journal::postgres::append`
+        // takes the tenant's journal counter.
+        Self::prune(conn, ctx.tenant, n.id, Some(version.id), policy, now).await?;
         let e = journal::postgres::append(
             conn,
             ctx,
@@ -626,7 +682,6 @@ impl PgContentStore {
             },
         )
         .await?;
-        Self::prune(conn, ctx.tenant, n.id, Some(version.id), policy, now).await?;
         Ok((version, change_of(&e)))
     }
 
@@ -779,6 +834,21 @@ impl PgContentStore {
         Ok((VersionPolicy::from_limits(&limits), limits, used))
     }
 
+    /// The version policy of the tenant's plan, from the `tenants` row alone. Maintenance reads it
+    /// for each file, so it counts no members and sums no sizes: the version limits of a plan do
+    /// not depend on them.
+    async fn retention_policy(conn: &mut PgConnection, tenant: TenantId) -> Result<VersionPolicy> {
+        let row = sqlx::query(
+            "select plan, version_grace_until, version_grace_days, version_grace_count \
+             from tenants where id = $1",
+        )
+        .bind(tenant.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| Error::not_found("tenant"))?;
+        Ok(VersionPolicy::from_limits(&limits_of(&row, 1)?))
+    }
+
     /// Inserts the `nodes` row of a new file (with ` (n)` for `rename`), its relationships
     /// through the outbox and its `node.created` entry. Returns the row and the outbox row.
     async fn insert_file(
@@ -909,11 +979,14 @@ impl PgContentStore {
         .ok_or_else(logic::upload_not_found)?;
         let mut u = upload_of(&row)?;
         if u.status == UploadStatus::Open && u.expires_at <= crate::now() {
-            sqlx::query("update uploads set status = 'expired' where tenant_id = $1 and id = $2")
-                .bind(ctx.tenant.0)
-                .bind(id.0)
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                "update uploads set status = 'expired' where tenant_id = $1 and id = $2 \
+                 and status = 'open'",
+            )
+            .bind(ctx.tenant.0)
+            .bind(id.0)
+            .execute(&mut *conn)
+            .await?;
             u.status = UploadStatus::Expired;
         }
         Ok(u)
@@ -943,32 +1016,110 @@ impl PgContentStore {
         self.nodes.get(ctx, id).await
     }
 
-    /// Expires old uploads, applies retention to every file of the tenant, and collects
-    /// garbage. For a maintenance job (`run_maintenance`).
+    async fn try_maintain_lock(conn: &mut PgConnection, tenant: TenantId) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "select pg_try_advisory_xact_lock(hashtextextended('ruum.blobs.maintain:' || $1::text, 0))",
+        )
+        .bind(tenant.0)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    async fn list_version_rows(
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        node: NodeId,
+        filter: &VersionFilter,
+        after: Option<(OffsetDateTime, VersionId)>,
+        limit: i64,
+    ) -> Result<Vec<PgRow>> {
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {VERSION_COLUMNS} from versions where tenant_id = $1 and node_id = $2 \
+             and ($3::principal_kind is null or actor_kind = $3) \
+             and ($4::boolean is null or (label is not null) = $4) \
+             and ($5::timestamptz is null or (created_at, id) < ($5, $6)) \
+             order by created_at desc, id desc limit $7"
+        )))
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(filter.actor_kind)
+        .bind(filter.labeled)
+        .bind(after.map(|(at, _)| at))
+        .bind(after.map(|(_, id)| id.0))
+        .bind(limit + 1)
+        .fetch_all(&mut *conn)
+        .await?)
+    }
+
+    /// Expires old uploads, applies retention to every file of the tenant in small batches, and
+    /// collects garbage. For a maintenance job (`run_maintenance`). Each transaction takes the
+    /// advisory lock of the tenant; when another server has it, this pass ends (module docs).
     pub async fn maintain(&self, tenant: TenantId, grace: Duration) -> Result<GcReport> {
+        const MAINTAIN_FILE_BATCH: i64 = 100;
         let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        if !Self::try_maintain_lock(&mut tx, tenant).await? {
+            tx.commit().await?;
+            return Ok(GcReport::default());
+        }
         sqlx::query(
-            "update uploads set status = 'expired' where tenant_id = $1 and status = 'open' \
-             and expires_at <= now()",
+            "update uploads u set status = 'expired' from ( \
+                 select id from uploads where tenant_id = $1 and status = 'open' \
+                 and expires_at <= now() order by id asc for update \
+             ) l where u.tenant_id = $1 and u.id = l.id",
         )
         .bind(tenant.0)
         .execute(&mut *tx)
         .await?;
-        let (policy, _, _) = Self::policy(&mut tx, tenant).await?;
-        // App releases are not thinned: a deployment row names its version, and the release
-        // history is the rollback list (card W-2s).
-        let files: Vec<Uuid> = sqlx::query_scalar(
-            "select distinct node_id from versions where tenant_id = $1 \
-             and encoding <> 'app_release_v1'",
-        )
-        .bind(tenant.0)
-        .fetch_all(&mut *tx)
-        .await?;
-        let now = crate::now();
-        for f in files {
-            Self::prune(&mut tx, tenant, NodeId(f), None, &policy, now).await?;
-        }
         tx.commit().await?;
+
+        // Files with a version besides the head, in batches of IDs. Each file has its own
+        // transaction: maintenance never holds the row of one node while it waits for another.
+        let mut after = Uuid::nil();
+        loop {
+            let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+            // App releases are not thinned: a deployment row names its version, and the release
+            // history is the rollback list (card W-2s).
+            let files: Vec<Uuid> = sqlx::query_scalar(
+                "select distinct v.node_id from versions v \
+                 join nodes n on n.tenant_id = v.tenant_id and n.id = v.node_id \
+                 where v.tenant_id = $1 and v.encoding <> 'app_release_v1' \
+                 and v.id is distinct from n.head_version and v.node_id > $2 \
+                 order by v.node_id limit $3",
+            )
+            .bind(tenant.0)
+            .bind(after)
+            .bind(MAINTAIN_FILE_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let Some(&last) = files.last() else {
+                break;
+            };
+            after = last;
+            for f in files {
+                let mut tx = journal::postgres::begin_tenant(&self.pool, tenant).await?;
+                if !Self::try_maintain_lock(&mut tx, tenant).await? {
+                    tx.commit().await?;
+                    return Ok(GcReport::default());
+                }
+                // Lock order (module docs): the node before its versions.
+                let head: Option<Option<Uuid>> = sqlx::query_scalar(
+                    "select head_version from nodes where tenant_id = $1 and id = $2 \
+                     for no key update",
+                )
+                .bind(tenant.0)
+                .bind(f)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(head) = head {
+                    // For each file, so a plan change counts from the next file on.
+                    let policy = Self::retention_policy(&mut tx, tenant).await?;
+                    let head = head.map(VersionId);
+                    Self::prune(&mut tx, tenant, NodeId(f), head, &policy, crate::now()).await?;
+                }
+                tx.commit().await?;
+            }
+        }
         self.collect_garbage(tenant, grace).await
     }
 
@@ -1096,28 +1247,42 @@ impl PgContentStore {
     ) {
         tokio::time::sleep(first).await;
         loop {
-            match self.tenants().await {
-                Ok(tenants) => {
-                    for t in tenants {
-                        if let Err(e) = self.maintain(t, grace).await {
-                            tracing::warn!(tenant = %t, error = %e, "content maintenance failed");
+            let mut after = Uuid::nil();
+            loop {
+                match self.tenants_after(after).await {
+                    Ok(tenants) => {
+                        let Some(&last) = tenants.last() else {
+                            break;
+                        };
+                        after = last.0;
+                        for t in tenants {
+                            if let Err(e) = self.maintain(t, grace).await {
+                                tracing::warn!(tenant = %t, error = %e, "content maintenance failed");
+                            }
                         }
                     }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "content maintenance: no tenant list");
+                        break;
+                    }
                 }
-                Err(e) => tracing::warn!(error = %e, "content maintenance: no tenant list"),
             }
             tokio::time::sleep(every).await;
         }
     }
 
-    async fn tenants(&self) -> Result<Vec<TenantId>> {
+    async fn tenants_after(&self, after: Uuid) -> Result<Vec<TenantId>> {
+        const TENANT_PAGE: i64 = 500;
         let mut tx = self.pool.begin().await?;
         sqlx::query("select set_config('ruum.system', 'on', true)")
             .execute(&mut *tx)
             .await?;
-        let ids: Vec<Uuid> = sqlx::query_scalar("select id from tenants")
-            .fetch_all(&mut *tx)
-            .await?;
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("select id from tenants where id > $1 order by id limit $2")
+                .bind(after)
+                .bind(TENANT_PAGE)
+                .fetch_all(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(ids.into_iter().map(TenantId).collect())
     }
@@ -1215,7 +1380,9 @@ impl Transfers for PgContentStore {
         };
         self.require(ctx, target_node, Role::Edit).await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
-        let n = node_row(&mut tx, ctx.tenant, target_node, false).await?;
+        // Lock order (module docs): the new upload refers to the node, so the node is locked
+        // (against its deletion only) before the chunks are marked.
+        let n = node_row_with(&mut tx, ctx.tenant, target_node, " for key share").await?;
         let old_size = match &req.target {
             UploadTarget::NewVersion { .. } => {
                 check_file(&n, true)?;
@@ -1319,6 +1486,24 @@ impl Transfers for PgContentStore {
         if up.status != UploadStatus::Open {
             return Err(logic::upload_not_open(up.status));
         }
+        let target_node = match &up.target {
+            UploadTarget::NewVersion { node_id, .. } => *node_id,
+            UploadTarget::NewFile { parent_id, .. } => *parent_id,
+        };
+        self.require(ctx, target_node, Role::Edit).await?;
+        {
+            let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
+            let n = node_row(&mut tx, ctx.tenant, target_node, false).await?;
+            match &up.target {
+                UploadTarget::NewVersion { .. } => check_file(&n, true)?,
+                UploadTarget::NewFile { .. } => {
+                    if n.kind != NodeKind::Folder || n.trashed {
+                        return Err(logic::not_a_folder_for(n.kind));
+                    }
+                }
+            }
+            tx.commit().await?;
+        }
         logic::check_chunk(&up.chunks, hash, &data)?;
         let size = data.len() as u32;
         self.blobs.put_chunk(ctx.tenant, hash, data).await?;
@@ -1341,6 +1526,12 @@ impl Transfers for PgContentStore {
         if up.status != UploadStatus::Open {
             return Err(logic::upload_not_open(up.status));
         }
+        let target_node = match &up.target {
+            UploadTarget::NewVersion { node_id, .. } => *node_id,
+            UploadTarget::NewFile { parent_id, .. } => *parent_id,
+        };
+        // Check write access before reading stored chunks from the blob store.
+        self.require(ctx, target_node, Role::Edit).await?;
         let manifest = Manifest {
             format: ManifestFormat::ChunksV1,
             chunking: up.chunking.id.to_string(),
@@ -1351,63 +1542,75 @@ impl Transfers for PgContentStore {
         if let Err((e, gone)) = logic::verify_content(&*self.blobs, ctx.tenant, &manifest).await {
             if !gone.is_empty() {
                 let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
-                sqlx::query("delete from chunks where tenant_id = $1 and hash = any($2)")
-                    .bind(ctx.tenant.0)
-                    .bind(hashes_param(&gone))
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "delete from chunks c using ( \
+                         select hash from chunks where tenant_id = $1 and hash = any($2) \
+                         order by hash for update \
+                     ) l where c.tenant_id = $1 and c.hash = l.hash",
+                )
+                .bind(ctx.tenant.0)
+                .bind(hashes_param(&gone))
+                .execute(&mut *tx)
+                .await?;
                 tx.commit().await?;
             }
             return Err(e);
         }
-        let target_node = match &up.target {
-            UploadTarget::NewVersion { node_id, .. } => *node_id,
-            UploadTarget::NewFile { parent_id, .. } => *parent_id,
-        };
+        // Again: the read of a large upload takes a while, and the access may end meanwhile.
         self.require(ctx, target_node, Role::Edit).await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
-        // The limit lock first (shared): the quota is checked again below, and a plan change
+        // Lock order (module docs): limit lock -> `nodes` -> `uploads` -> `versions` -> journal.
+        // The limit lock first (shared): the limits are checked again below, and a plan change
         // waits for this commit or this commit reads its plan (card PLAN-2, T-314).
         crate::tenants::hold::lock_for_storage(&mut tx, ctx.tenant).await?;
+        let locked_target = match &up.target {
+            UploadTarget::NewVersion { node_id, .. } => {
+                node_row(&mut tx, ctx.tenant, *node_id, true).await?
+            }
+            UploadTarget::NewFile { parent_id, .. } => {
+                node_row_share(&mut tx, ctx.tenant, *parent_id).await?
+            }
+        };
         // Lock the upload row, so two completions of one upload never both make a version.
-        let status: String = sqlx::query_scalar(
-            "select status::text from uploads where tenant_id = $1 and id = $2 for update",
+        let up_row: Option<(String, OffsetDateTime)> = sqlx::query_as(
+            "select status::text, expires_at from uploads where tenant_id = $1 and id = $2 \
+             for update",
         )
         .bind(ctx.tenant.0)
         .bind(id.0)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if status != "open" {
-            return Err(logic::upload_not_open(UploadStatus::Completed));
+        let Some((status, expires_at)) = up_row else {
+            return Err(logic::upload_not_found());
+        };
+        let status = upload_status_of(&status, expires_at, crate::now());
+        if status != UploadStatus::Open {
+            return Err(logic::upload_not_open(status));
         }
         let (policy, limits, used) = Self::policy(&mut tx, ctx.tenant).await?;
         let mut outbox = None;
         let n = match &up.target {
-            UploadTarget::NewVersion {
-                node_id,
-                base_version,
-                ..
-            } => {
-                let n = node_row(&mut tx, ctx.tenant, *node_id, true).await?;
-                check_file(&n, true)?;
-                if base_version.is_some() && *base_version != n.head_version {
+            UploadTarget::NewVersion { base_version, .. } => {
+                check_file(&locked_target, true)?;
+                if base_version.is_some() && *base_version != locked_target.head_version {
                     return Err(logic::version_mismatch());
                 }
-                n
+                // Check file size and storage limits again under the limit lock: the check of
+                // `create_upload` ran before the bytes came, maybe under another plan.
+                logic::check_limits(&limits, used, locked_target.size_bytes, manifest.size)?;
+                locked_target
             }
             UploadTarget::NewFile {
-                parent_id,
-                name,
-                on_conflict,
+                name, on_conflict, ..
             } => {
-                let p = node_row(&mut tx, ctx.tenant, *parent_id, false).await?;
-                if p.kind != NodeKind::Folder || p.trashed {
-                    return Err(logic::not_a_folder_for(p.kind));
+                if locked_target.kind != NodeKind::Folder || locked_target.trashed {
+                    return Err(logic::not_a_folder_for(locked_target.kind));
                 }
+                logic::check_limits(&limits, used, 0, manifest.size)?;
                 let (n, o) = Self::insert_file(
                     &mut tx,
                     ctx,
-                    &p,
+                    &locked_target,
                     name,
                     *on_conflict,
                     up.content_type.as_deref(),
@@ -1417,9 +1620,6 @@ impl Transfers for PgContentStore {
                 n
             }
         };
-        // The quota again, under the limit lock: the check of `create_upload` ran before the
-        // bytes came, maybe under another plan.
-        logic::check_storage(&limits, used, n.size_bytes, manifest.size)?;
         let (version, change) = Self::commit_version(
             &mut tx,
             ctx,
@@ -1467,11 +1667,15 @@ impl Transfers for PgContentStore {
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let up = self.own_upload(&mut tx, ctx, id).await?;
         if up.status == UploadStatus::Open {
-            sqlx::query("update uploads set status = 'aborted' where tenant_id = $1 and id = $2")
-                .bind(ctx.tenant.0)
-                .bind(id.0)
-                .execute(&mut *tx)
-                .await?;
+            // A completion that commits meanwhile wins.
+            sqlx::query(
+                "update uploads set status = 'aborted' where tenant_id = $1 and id = $2 \
+                 and status = 'open'",
+            )
+            .bind(ctx.tenant.0)
+            .bind(id.0)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1488,9 +1692,14 @@ impl Transfers for PgContentStore {
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, false).await?;
         check_file(&n, false)?;
-        self.require_trashed_read(ctx, &n).await?;
-        let v = version_or_head(&mut tx, ctx.tenant, &n, version).await?;
+        let v = match version_or_head(&mut tx, ctx.tenant, &n, version).await {
+            Ok(v) => Ok(v),
+            Err(e @ Error::Api(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
         tx.commit().await?;
+        self.require_trashed_read(ctx, &n).await?;
+        let v = v?;
         let range = logic::resolve_range(range, v.manifest.size)?;
         Ok(self.content(ctx.tenant, n.name, v, range))
     }
@@ -1505,6 +1714,7 @@ impl Transfers for PgContentStore {
         coalesce: bool,
     ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
+        logic::check_content_type(content_type.as_deref())?;
         self.require(ctx, node, Role::Edit).await?;
         if data.len() > MAX_PUT_CONTENT_BYTES {
             return Err(logic::payload_too_large(MAX_PUT_CONTENT_BYTES as i64));
@@ -1533,7 +1743,7 @@ impl Transfers for PgContentStore {
             .store_content(ctx.tenant, &data, content_type.as_deref())
             .await?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
-        // The limit lock first (shared), then the quota again (card PLAN-2, T-314).
+        // The limit lock first (shared), then the limits again (card PLAN-2, T-314).
         crate::tenants::hold::lock_for_storage(&mut tx, ctx.tenant).await?;
         let (policy, limits, used) = Self::policy(&mut tx, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, true).await?;
@@ -1541,7 +1751,7 @@ impl Transfers for PgContentStore {
         if if_version.is_some() && if_version != n.head_version {
             return Err(logic::precondition_failed());
         }
-        logic::check_storage(&limits, used, n.size_bytes, data.len() as u64)?;
+        logic::check_limits(&limits, used, n.size_bytes, data.len() as u64)?;
         let (version, change) = Self::commit_version(
             &mut tx,
             ctx,
@@ -1573,9 +1783,14 @@ impl Transfers for PgContentStore {
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, false).await?;
         check_file(&n, false)?;
-        self.require_trashed_read(ctx, &n).await?;
-        let v = version_or_head(&mut tx, ctx.tenant, &n, version).await?;
+        let v = match version_or_head(&mut tx, ctx.tenant, &n, version).await {
+            Ok(v) => Ok(v),
+            Err(e @ Error::Api(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
         tx.commit().await?;
+        self.require_trashed_read(ctx, &n).await?;
+        let v = v?;
         let claims = ContentSigner::claims(
             ctx.tenant,
             node,
@@ -1621,24 +1836,24 @@ impl VersionStore for PgContentStore {
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, false).await?;
         check_file(&n, false)?;
-        self.require_trashed_read(ctx, &n).await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {VERSION_COLUMNS} from versions where tenant_id = $1 and node_id = $2 \
-             and ($3::principal_kind is null or actor_kind = $3) \
-             and ($4::boolean is null or (label is not null) = $4) \
-             and ($5::timestamptz is null or (created_at, id) < ($5, $6)) \
-             order by created_at desc, id desc limit $7"
-        )))
-        .bind(ctx.tenant.0)
-        .bind(node.0)
-        .bind(filter.actor_kind)
-        .bind(filter.labeled)
-        .bind(after.map(|(at, _)| at))
-        .bind(after.map(|(_, id)| id.0))
-        .bind(limit + 1)
-        .fetch_all(&mut *tx)
-        .await?;
+        let rows = if n.trashed {
+            None
+        } else {
+            Some(Self::list_version_rows(&mut tx, ctx.tenant, node, &filter, after, limit).await?)
+        };
         tx.commit().await?;
+        self.require_trashed_read(ctx, &n).await?;
+        let rows = match rows {
+            Some(rows) => rows,
+            None => {
+                let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
+                let rows =
+                    Self::list_version_rows(&mut tx, ctx.tenant, node, &filter, after, limit)
+                        .await?;
+                tx.commit().await?;
+                rows
+            }
+        };
         let mut items = rows
             .iter()
             .map(|r| version_of(r).map(|v| v.version))
@@ -1657,10 +1872,14 @@ impl VersionStore for PgContentStore {
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
         let n = node_row(&mut tx, ctx.tenant, node, false).await?;
         check_file(&n, false)?;
-        self.require_trashed_read(ctx, &n).await?;
-        let v = version_row(&mut tx, ctx.tenant, node, version, false).await?;
+        let v = match version_row(&mut tx, ctx.tenant, node, version, false).await {
+            Ok(v) => Ok(v),
+            Err(e @ Error::Api(_)) => Err(e),
+            Err(e) => return Err(e),
+        };
         tx.commit().await?;
-        Ok(v.version)
+        self.require_trashed_read(ctx, &n).await?;
+        Ok(v?.version)
     }
 
     async fn restore(
@@ -1704,7 +1923,8 @@ impl VersionStore for PgContentStore {
         self.require(ctx, node, Role::Edit).await?;
         let label = logic::check_label(label)?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
-        let n = node_row(&mut tx, ctx.tenant, node, false).await?;
+        // Lock order (module docs): `nodes` before `versions` before journal.
+        let n = node_row(&mut tx, ctx.tenant, node, true).await?;
         check_file(&n, true)?;
         let old = version_row(&mut tx, ctx.tenant, node, version, true).await?;
         if old.version.label == label {
