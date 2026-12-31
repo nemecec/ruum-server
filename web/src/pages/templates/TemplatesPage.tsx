@@ -232,7 +232,7 @@ function TemplateGroup({
                 <Stack gap={3}>
                   <Row justify="between">
                     <h3>{tplName}</h3>
-                    <Badge>{shownName(shownTemplateVersion(tpl.version))}</Badge>
+                    <Badge>{shownTemplateVersion(tpl.version)}</Badge>
                   </Row>
                   <Text tone="muted" size="sm">
                     {revealHidden(tpl.description)}

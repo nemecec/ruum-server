@@ -256,8 +256,8 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
                     <Text as="span" mono size="sm" tone="muted" title={formatDate(record.at)}>
                       {formatLogTime(record.at)}
                     </Text>
-                    <Badge tone={levelTone[record.level]}>{t('apps.logs.level.badge', { level: record.level })}</Badge>
-                    <Badge>{t('apps.logs.origin.badge', { origin: record.origin })}</Badge>
+                    <Badge tone={levelTone[record.level]}>{t('apps.logs.level.badge', { level: shownName(record.level) })}</Badge>
+                    <Badge>{t('apps.logs.origin.badge', { origin: shownName(record.origin) })}</Badge>
                     {record.route && <Code>{shownName(record.route)}</Code>}
                   </Row>
                   <Button size="sm" variant="quiet" onClick={() => setSelected(selected === record ? null : record)}>
@@ -309,7 +309,7 @@ function TelemetryValueView({ value }: { value: LogRecord['fields'][string] }) {
   if (value === null || value === undefined) return <Text as="span" tone="muted">—</Text>
   if (typeof value === 'object' && '$ruum' in value) {
     if (value.$ruum === 'hidden') {
-      return <Chip kind="hidden">{t('apps.logs.hiddenField', { cls: value.class })}</Chip>
+      return <Chip kind="hidden">{t('apps.logs.hiddenField', { cls: shownName(value.class) })}</Chip>
     }
     if (value.$ruum === 'pseudonym') {
       return <Chip kind="standin">{shownName(value.id)}</Chip>
@@ -345,8 +345,8 @@ function LogRecordPanel({
         <Text mono>{revealHidden(record.message)}</Text>
         <Facts>
           <Fact label={t('apps.logs.record.time')}>{formatShortDate(record.at)}</Fact>
-          <Fact label={t('apps.logs.filter.level')}>{t('apps.logs.level.badge', { level: record.level })}</Fact>
-          <Fact label={t('apps.logs.filter.origin')}>{t('apps.logs.origin.badge', { origin: record.origin })}</Fact>
+          <Fact label={t('apps.logs.filter.level')}>{t('apps.logs.level.badge', { level: shownName(record.level) })}</Fact>
+          <Fact label={t('apps.logs.filter.origin')}>{t('apps.logs.origin.badge', { origin: shownName(record.origin) })}</Fact>
           {record.route && (
             <Fact label={t('apps.logs.record.route')}>
               <Code>{shownName(record.route)}</Code>
@@ -514,7 +514,7 @@ function TraceDialog({ appId, traceId, onClose }: { appId: string; traceId: stri
                           {span.opaque ? t('apps.logs.opaqueSpan', { app: shownName(span.app_name ?? span.app_id) }) : shownName(span.name)}
                         </Text>
                         <Badge tone={span.status === 'error' ? 'danger' : span.status === 'ok' ? 'success' : 'neutral'}>
-                          {t('apps.logs.spanStatus', { status: span.status })}
+                          {t('apps.logs.spanStatus', { status: shownName(span.status) })}
                         </Badge>
                       </Row>
                       <Text as="span" size="sm" tone="muted" numeric>

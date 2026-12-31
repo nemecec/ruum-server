@@ -208,7 +208,7 @@ export function canDeployAgain(d: Deployment): boolean {
 
 /** A new preview from the same source as an older deployment (the same folder or archive file, its head version). */
 export function deployAgain(appId: string, from: Deployment, label?: string) {
-  if (!canDeployAgain(from) || !from.source.node_id) throw new Error(`unknown source kind ${from.source.kind}`)
+  if (!canDeployAgain(from) || !from.source.node_id) throw new Error('unknown source kind')
   const kind = from.source.kind as 'file' | 'folder'
   return unwrap(
     client.POST('/v1/apps/{node_id}/deployments', {

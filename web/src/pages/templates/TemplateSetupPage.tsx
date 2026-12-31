@@ -94,7 +94,8 @@ export function TemplateSetupPage() {
   const live = useLiveSetup(setupId, initial)
   const setup = live.setup
 
-  const projectName = shownName(passed?.projectName ?? setup?.steps.find((s) => s.kind === 'folder')?.name ?? t('templates.setup.defaultProject'))
+  const givenName = passed?.projectName ?? setup?.steps.find((s) => s.kind === 'folder')?.name
+  const projectName = givenName === undefined ? t('templates.setup.defaultProject') : shownName(givenName)
   const templateLabel = shownName(passed?.templateName ?? setup?.template_id ?? '')
 
   if (!setup && live.error) {
@@ -138,13 +139,13 @@ export function TemplateSetupPage() {
           <Row gap={3}>
             <h1>{heading}</h1>
             <span role="status">
-              <Badge tone={stateTone[setup.state]}>{t('templates.setup.state', { state: setup.state })}</Badge>
+              <Badge tone={stateTone[setup.state]}>{t('templates.setup.state', { state: shownName(setup.state) })}</Badge>
             </span>
           </Row>
         </Toolbar>
 
         <Text tone="muted" size="sm">
-          {t('templates.setup.subtitle', { template: templateLabel, version: shownName(shownTemplateVersion(setup.template_version)) })}
+          {t('templates.setup.subtitle', { template: templateLabel, version: shownTemplateVersion(setup.template_version) })}
         </Text>
 
         <ErrorNote error={live.pollError} />
@@ -158,7 +159,7 @@ export function TemplateSetupPage() {
                   key={`${step.kind}-${step.name}-${idx}`}
                   n={idx + 1}
                   state={step.state}
-                  stateLabel={t('templates.setup.stepState', { state: step.state })}
+                  stateLabel={t('templates.setup.stepState', { state: shownName(step.state) })}
                   name={stepLabel(step)}
                   current={step.state === 'running'}
                 >

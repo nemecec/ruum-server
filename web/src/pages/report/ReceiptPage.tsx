@@ -265,7 +265,7 @@ function ReceiptView({
           <Toolbar>
             <h2 id="receipt-status-heading">{t('receipt.status.heading')}</h2>
             <Badge tone={statusBadgeTone(receipt.status)}>
-              {t('receipt.status.label', { status: receipt.status })}
+              {t('receipt.status.label', { status: shownName(receipt.status) })}
             </Badge>
           </Toolbar>
 
@@ -387,7 +387,7 @@ function ReceiptView({
                     <Row gap={2}>
                       <Code>{shownName(c.field)}</Code>
                       <Badge tone={c.choice === 'include' ? 'primary' : 'neutral'}>
-                        {t('receipt.choice.label', { choice: c.choice })}
+                        {t('receipt.choice.label', { choice: shownName(c.choice) })}
                       </Badge>
                     </Row>
                     {editingChoices && rawCopyAvailable && c.choice === 'pseudonymise' && (

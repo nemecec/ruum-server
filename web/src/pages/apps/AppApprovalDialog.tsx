@@ -283,7 +283,7 @@ function ApprovalBody({
   return (
     <Stack gap={4}>
       <Row gap={2}>
-        <Badge tone={statusTone[a.status]}>{t('apps.approvals.status', { status: a.status })}</Badge>
+        <Badge tone={statusTone[a.status]}>{t('apps.approvals.status', { status: shownName(a.status) })}</Badge>
         <Text as="span" tone="muted" size="sm">
           <Actor pair={a.requested_by} />
           {' · '}

@@ -1,8 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
+import { PEOPLE_MAX_AGE_MS } from '../../pages/files/spacePeople'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -224,7 +225,7 @@ describe('share dialog', () => {
 
   it('marks a guest as one, before and after the choice', async () => {
     const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
-    // The first letter of the guest's surname is Cyrillic: the names look the same.
+    // The first letter of the guest's surname is Cyrillic: the names look the same, so both marks show.
     const guest = '0190a000-0000-7000-8000-0000000007e1'
     db.members.push({ ...grace, user_id: guest, email: 'dana@example.com', display_name: 'Grace \u041dopper', role: 'guest', content_role: null })
     const seen = recordRequests()
@@ -232,11 +233,177 @@ describe('share dialog', () => {
     const form = within(d).getByRole('form', { name: 'Add people' })
     await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace')
     expect(await within(form).findByRole('button', { name: 'Grace Hopper' })).toBeInTheDocument()
-    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (guest)' }))
-    expect(within(form).getByText('Grace \u041dopper (guest)')).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (guest, mixed alphabets)' }))
+    expect(within(form).getByText('Grace \u041dopper (guest, mixed alphabets)')).toBeInTheDocument()
+    // Also in the line under the choice.
+    expect(within(form).getByText(/^Grace \u041dopper \(guest, mixed alphabets\) is in Analytical Engines\./)).toBeInTheDocument()
     await user.click(within(form).getByRole('button', { name: 'Share' }))
     await waitFor(() => expect(seen.find((r) => r.method === 'POST' && r.path === `/v1/nodes/${ids.teamSpecs}/grants`)?.body).toMatchObject({ grantee: { type: 'user', id: guest } }))
+    // In the notice, and in the list of people with access with the control of the row (T-659).
+    expect(await within(d).findByText('Shared with Grace \u041dopper (guest, mixed alphabets). Ruum emailed them.')).toBeInTheDocument()
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    const control = await within(people).findByRole('button', { name: /Access of Grace \u041dopper \(guest, mixed alphabets\)$/ })
+    expect(control.closest('li')).toHaveTextContent(/^Grace \u041dopper \(guest, mixed alphabets\)/)
   })
+
+  it('marks the owner of the item like everybody else in the list (T-659, T-660)', async () => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    grace.role = 'guest'
+    grace.content_role = null
+    const node = db.nodes.find((n) => n.id === ids.teamSpecs)!
+    node.owner_id = ids.grace
+    const { d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    expect((await within(people).findByText('Grace Hopper (guest)')).closest('li')).toBe(within(people).getAllByRole('listitem')[0])
+  })
+
+  it('marks the owner in the line for a person who cannot share (T-660)', async () => {
+    db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!.display_name = 'Grace \u041dopper'
+    const node = db.nodes.find((n) => n.id === ids.teamSpecs)!
+    Object.assign(node, { owner_id: ids.grace, my_can_share: false })
+    const { d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    expect(await within(d).findByText("You can see who has access, but you can't share this. Ask Grace \u041dopper (mixed alphabets).")).toBeInTheDocument()
+  })
+
+  it('marks a member whose name mixes alphabets in a word, before and after the share (T-660)', async () => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    const other = '0190a000-0000-7000-8000-0000000007e1'
+    db.members.push({ ...grace, user_id: other, email: 'dana@example.com', display_name: 'Grace \u041dopper' })
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace')
+    expect(await within(form).findByRole('button', { name: 'Grace Hopper' })).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (mixed alphabets)' }))
+    await user.click(within(form).getByRole('button', { name: 'Share' }))
+    expect(await within(d).findByText(/with Grace \u041dopper \(mixed alphabets\)\./)).toBeInTheDocument()
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    expect(await within(people).findByRole('button', { name: /Access of Grace \u041dopper \(mixed alphabets\)$/ })).toBeInTheDocument()
+  })
+
+  it('says what "Notify people" does for a person of the space (T-664)', async () => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    grace.role = 'guest'
+    grace.content_role = null
+    const { user, d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const form = within(d).getByRole('form', { name: 'Add people' })
+    await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace')
+    await user.click(await within(form).findByRole('button', { name: 'Grace Hopper (guest)' }))
+    const line = 'Grace Hopper (guest) is in Analytical Engines. They find engine-specs.txt under Shared with me.'
+    expect(within(form).getByText(`${line} Ruum emails them too.`)).toBeInTheDocument()
+    await user.click(within(form).getByRole('checkbox', { name: 'Notify people' }))
+    expect(within(form).getByText(`${line} Ruum sends no email.`)).toBeInTheDocument()
+  })
+
+  describe('reads the people of the space again (T-661)', () => {
+    const joined = '0190a000-0000-7000-8000-0000000007e2'
+    const join = (over: Partial<(typeof db.members)[number]>) => {
+      const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+      db.members.push({ ...grace, user_id: joined, email: 'dana@example.com', display_name: 'Dana Scott', ...over })
+    }
+    const reads = (seen: ReturnType<typeof recordRequests>) => seen.filter((r) => r.method === 'GET' && r.path.startsWith(`/v1/tenants/${ids.team}/members`)).length
+    const open = async () => {
+      const seen = recordRequests()
+      const app = await openShare(`${team}/files`, 'engine-specs.txt')
+      const form = within(app.d).getByRole('form', { name: 'Add people' })
+      const field = within(form).getByRole('textbox', { name: 'Email' })
+      // The first list is there.
+      await within(app.d).findByText('2 owners and admins of Analytical Engines')
+      return { ...app, seen, form, field, first: reads(seen) }
+    }
+    afterEach(() => vi.restoreAllMocks())
+    const later = (ms: number) => {
+      const now = Date.now()
+      vi.spyOn(Date, 'now').mockImplementation(() => now + ms)
+    }
+
+    it('when an address is not found, once per address', async () => {
+      const { user, form, field, seen, first } = await open()
+      join({})
+      await user.type(field, 'dana@example.com')
+      expect(within(form).getByText(/^dana@example\.com isn't in Analytical Engines\./)).toBeInTheDocument()
+      await waitFor(() => expect(within(form).queryByText(/isn't in Analytical Engines/)).not.toBeInTheDocument())
+      expect(reads(seen)).toBe(first + 1)
+      await user.clear(field)
+      await user.type(field, 'nobody@example.com')
+      await waitFor(() => expect(reads(seen)).toBe(first + 2))
+      await new Promise((r) => setTimeout(r, 700))
+      expect(reads(seen)).toBe(first + 2)
+      expect(within(form).getByText(/^nobody@example\.com isn't in Analytical Engines\./)).toBeInTheDocument()
+    })
+
+    it('when it is old, and not while it is new', async () => {
+      const { user, form, field, seen, first } = await open()
+      join({})
+      await user.type(field, 'scot')
+      expect(reads(seen)).toBe(first)
+      expect(within(form).queryByRole('group')).not.toBeInTheDocument()
+      later(PEOPLE_MAX_AGE_MS)
+      await user.type(field, 't')
+      expect(await within(form).findByRole('button', { name: 'Dana Scott' })).toBeInTheDocument()
+      expect(reads(seen)).toBe(first + 1)
+    })
+
+    it('keeps the last list when a new read fails', async () => {
+      const { user, form, field, seen, first } = await open()
+      server.use(http.get('*/v1/tenants/:id/members', () => HttpResponse.json({ error: { code: 'internal', message: 'x' } }, { status: 500 })))
+      later(PEOPLE_MAX_AGE_MS)
+      await user.type(field, 'babb')
+      await waitFor(() => expect(reads(seen)).toBeGreaterThan(first))
+      await new Promise((r) => setTimeout(r, 50))
+      expect(within(form).getByRole('button', { name: 'Charles Babbage' })).toBeInTheDocument()
+      expect(reads(seen)).toBe(first + 1)
+    })
+
+    it('moves no name under the pointer, and refuses one that is no choice any more', async () => {
+      const { user, form, field } = await open()
+      // "Amber" comes first in the new list, and a second Grace Hopper joined.
+      join({ display_name: 'Grace  Hopper' })
+      const amber = { ...db.members[0], user_id: '0190a000-0000-7000-8000-0000000007e3', email: 'amber@example.com', display_name: 'Amber Grac' }
+      const people = [amber, ...db.members.filter((m) => m.tenant_id === ids.team)]
+      let answer = () => {}
+      const asked = new Promise<void>((r) => (answer = r))
+      server.use(http.get('*/v1/tenants/:id/members', () => asked.then(() => HttpResponse.json({ items: people, next_cursor: null }))))
+      const names = () => within(within(form).getByRole('group')).getAllByRole('button').map((b) => b.textContent)
+      later(PEOPLE_MAX_AGE_MS)
+      await user.type(field, 'grac')
+      expect(names()).toEqual(['Grace Hopper'])
+      answer()
+      await waitFor(() => expect(names()).toEqual(['Grace Hopper', 'Amber Grac']))
+      await user.click(within(form).getByRole('button', { name: 'Grace Hopper' }))
+      expect(within(form).getByText('The list of people changed. Choose again.')).toBeInTheDocument()
+      expect(field).toHaveFocus()
+      expect(names()).toEqual(['Amber Grac'])
+      await user.click(within(form).getByRole('button', { name: 'Amber Grac' }))
+      expect(within(form).queryByText('The list of people changed. Choose again.')).not.toBeInTheDocument()
+      expect(within(form).queryByRole('textbox', { name: 'Email' })).not.toBeInTheDocument()
+    })
+
+    it('to name a guest who joined after the first read, in the notice', async () => {
+      const { user, d, form, field } = await open()
+      join({ role: 'guest', content_role: null })
+      await user.type(field, 'dana@example.com{Enter}')
+      expect(await within(d).findByText('Shared with Dana Scott (guest). Ruum emailed them.')).toBeInTheDocument()
+      expect(form).toBeInTheDocument()
+    })
+
+    it('after a share with a new read, not with one that began before it', async () => {
+      const { user, d, field, seen, first } = await open()
+      const before = db.members.filter((m) => m.tenant_id === ids.team)
+      let answer = () => {}
+      const held = new Promise<void>((r) => (answer = r))
+      server.use(http.get('*/v1/tenants/:id/members', () => held.then(() => HttpResponse.json({ items: before, next_cursor: null })), { once: true }))
+      await user.type(field, 'dana@example.com')
+      await waitFor(() => expect(reads(seen)).toBe(first + 1))
+      join({ role: 'guest', content_role: null })
+      await user.type(field, '{Enter}')
+      expect(await within(d).findByText('Shared with Dana Scott (guest). Ruum emailed them.')).toBeInTheDocument()
+      // The late answer of the older read changes nothing.
+      answer()
+      await new Promise((r) => setTimeout(r, 50))
+      expect(within(d).getByRole('button', { name: /Access of Dana Scott \(guest\)$/ })).toBeInTheDocument()
+    })
+  })
+
 
   it('shows a share to an address that a member holds no more as one that waits', async () => {
     db.moved.add(ids.grace)

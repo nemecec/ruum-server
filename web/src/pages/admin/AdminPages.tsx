@@ -948,7 +948,7 @@ export function LimitsPage() {
         {({ plan, limits: l, usage: u }) => (
           <Card as="div">
             <p>
-              {tr('limits.plan', { plan: t('limits.plan.name', { plan }), b: (chunks) => <strong>{chunks}</strong> })}
+              {tr('limits.plan', { plan: t('limits.plan.name', { plan: shownName(plan) }), b: (chunks) => <strong>{chunks}</strong> })}
             </p>
             <UsageMeter label={t('limits.storage')} used={u.storage_bytes} limit={l.storage_bytes} format={formatBytes} />
             <UsageMeter label={t('shell.nav.agents')} used={u.agents} limit={l.agents} />
