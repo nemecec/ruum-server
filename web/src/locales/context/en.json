@@ -197,7 +197,7 @@
     "account.identity.remove.later": {
       "description": "Account page, remove sign-in method dialog. A later sign-in with the removed method does not reach this account.",
       "tone": "calm",
-      "maxLength": 100
+      "maxLength": 120
     },
     "account.identity.remove.message": {
       "description": "Account page. Body of the remove sign-in method dialog. {name} is the provider name such as Google or Passkey.",

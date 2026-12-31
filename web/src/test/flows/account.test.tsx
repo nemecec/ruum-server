@@ -72,7 +72,7 @@ describe('account page', () => {
     await user.click(await within(methods).findByRole('button', { name: 'Remove sign-in method Passkey' }))
     let d = await dialog('Remove this sign-in method?')
     expect(within(d).getByText(/^Other devices that signed in with it are signed out, and so are devices where Ruum doesn't know/)).toBeInTheDocument()
-    expect(within(d).getByText('If anyone signs in with it later, they get a new, empty account.')).toBeInTheDocument()
+    expect(within(d).getByText("It doesn't come back to this account by itself. Anyone who signs in with it later usually gets a new, empty account.")).toBeInTheDocument()
     expect(within(d).getByText(/^App passwords and agents keep their access/)).toBeInTheDocument()
     expect(within(d).queryByText(address)).not.toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Cancel' }))

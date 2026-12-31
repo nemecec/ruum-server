@@ -741,6 +741,23 @@ pub fn is_fresh_sign_in(created_at: OffsetDateTime, now: OffsetDateTime) -> bool
     now - created_at <= time::Duration::minutes(LINK_SIGN_IN_MINUTES)
 }
 
+/// Refuses a removal from an ended or an old session before the removal is counted, so such a session
+/// never uses up the tries of the person (card A-34). The store checks both again under its lock.
+async fn refuse_old_session<S: IdentityStore + ?Sized>(
+    store: &S,
+    user: UserId,
+    session: Uuid,
+) -> Result<()> {
+    let created_at = store
+        .session_created_at(user, session)
+        .await?
+        .ok_or_else(|| unauthenticated("your session has ended", "sign in again"))?;
+    if !is_fresh_sign_in(created_at, crate::now()) {
+        return Err(fresh_sign_in_required());
+    }
+    Ok(())
+}
+
 /// Whether the last [`LINK_SIGN_IN_MINUTES`] showed that a person can sign in with `identity`: the
 /// session that asks (a fresh one, [`is_fresh_sign_in`]) began with it, or it was linked in that
 /// time, which takes a sign-in too. An identity whose provider was switched off is still in the

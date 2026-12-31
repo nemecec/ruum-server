@@ -358,9 +358,10 @@ gets two separate accounts, and a share to the work address never reaches the Gm
   for which Ruum does not know the method. The device that removes it stays signed in. App
   passwords and agents keep their access; the person is told to check them.
 - Two sign-in methods can have the same address. The list then shows when each was added, and it
-  always shows which one the person's own device signed in with.
-- A removed sign-in method does not come back by itself: a later sign-in with it gets a new, empty
-  account, also when the address is the same. The person can add it again before that.
+  shows which one the person's own device signed in with, when Ruum knows it.
+- A removed sign-in method does not come back to this account by itself, also when the address is the
+  same: a later sign-in with it usually gets a new, empty account. When another account holds the
+  address then, it joins that one by the rule above. The person can add it again before that.
 - An account that removes the method with its address does not hold the address any more: shares
   and invitations to the address do not reach it. The person is told all this before the removal.
 - Adding and removing are audit events, and Ruum emails the addresses that the account had before

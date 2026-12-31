@@ -1104,6 +1104,7 @@ impl IdentityStore for MemoryIdentityStore {
         identity_id: Uuid,
         client: &crate::audit::events::ClientInfo,
     ) -> Result<()> {
+        refuse_old_session(self, user, session).await?;
         self.count_identity_change(
             user,
             &crate::mailing::identity_remove_user_key(user.0),

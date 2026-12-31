@@ -1916,6 +1916,29 @@ async fn identity_change_rate_limits_apply_per_user(a: Area) {
     );
 }
 
+/// Card A-34: refused removals of the session `old`, which is not fresh, do not count for the person:
+/// a fresh session can still remove `extra`.
+async fn an_old_session_uses_up_no_removals(a: &Area, u: &User, old: &Session, extra: &Identity) {
+    for _ in 0..=crate::mailing::IDENTITY_REMOVE_PER_USER {
+        let refused = a
+            .identity
+            .remove_identity(u.id, old.id, extra.id, &Default::default())
+            .await;
+        assert_eq!(code(refused), ErrorCode::PermissionDenied);
+    }
+    let first = a.identity.identities_of(u.id).await.unwrap().remove(0);
+    assert_ne!(first.id, extra.id);
+    let (fresh, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &first.issuer, &first.subject)
+        .await
+        .unwrap();
+    a.identity
+        .remove_identity(u.id, fresh.id, extra.id, &Default::default())
+        .await
+        .unwrap();
+}
+
 /// Links `who` to `u` on purpose, from the session `s`, and returns the identity.
 async fn link(a: &Area, u: &User, s: &Session, who: &VerifiedLogin) -> Identity {
     match a
@@ -2306,6 +2329,7 @@ async fn memory_identity_changes_need_a_fresh_sign_in() {
         .to_api();
     assert_eq!(rem_err.code, ErrorCode::PermissionDenied);
     assert_eq!(rem_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+    an_old_session_uses_up_no_removals(&a, &u, &s, &extra).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -2362,6 +2386,7 @@ async fn postgres_identity_changes_need_a_fresh_sign_in(pool: sqlx::PgPool) {
         .to_api();
     assert_eq!(rem_err.code, ErrorCode::PermissionDenied);
     assert_eq!(rem_err.hint.as_deref(), Some(FRESH_SIGN_IN_HINT));
+    an_old_session_uses_up_no_removals(&a, &u, &s, &extra).await;
 }
 
 crate::conformance!(

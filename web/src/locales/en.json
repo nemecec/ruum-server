@@ -43,7 +43,7 @@
     "account.identity.remove.address": "This account stops holding the address {email}. New shares and invitations to that address won't reach it.",
     "account.identity.remove.confirm": "Remove sign-in method",
     "account.identity.remove.last": "You need at least one way to sign in. Add another one before removing this one.",
-    "account.identity.remove.later": "If anyone signs in with it later, they get a new, empty account.",
+    "account.identity.remove.later": "It doesn't come back to this account by itself. Anyone who signs in with it later usually gets a new, empty account.",
     "account.identity.remove.message": "You won't be able to sign in to this account with {name} anymore.",
     "account.identity.remove.named": "Remove sign-in method {name}",
     "account.identity.remove.otherFirst": "First show that you keep a way in: sign out, sign in with another of your sign-in methods, then remove this one within 10 minutes.",

@@ -47,6 +47,9 @@ const LOGIN_KEEP_SECONDS: i64 = 4 * 3600;
 /// [`LOGIN_COOKIE_PATH`]), so that route cannot clear old ones as the login route does. A short life and
 /// the limit of link starts per person keep them few.
 const LINK_KEEP_SECONDS: i64 = LINK_FLOW_SECONDS + 300;
+/// The longest `return_to` of a link flow, in bytes: it is a page of the account, and it goes into
+/// a cookie that each start leaves for [`LINK_KEEP_SECONDS`].
+const LINK_RETURN_TO_MAX: usize = 512;
 /// The path of the sign-in state cookies.
 const LOGIN_COOKIE_PATH: &str = "/v1/auth";
 
@@ -1341,6 +1344,12 @@ pub async fn start_identity_link(
         return Err(bad_request(
             "return_to must be a relative path of the web UI",
             "use a path such as /account",
+        ));
+    }
+    if back_to.len() > LINK_RETURN_TO_MAX {
+        return Err(bad_request(
+            "the address to return to after adding a sign-in method is too long",
+            "use a shorter return_to such as /account",
         ));
     }
     let idp = body.idp.as_deref().map(Idp::parse);
@@ -3977,6 +3986,19 @@ pub(crate) mod tests {
             .unwrap();
         assert!(set.contains("Max-Age=900"), "{set}");
         assert!(set.contains("Path=/v1/auth"), "{set}");
+        // And they stay small: only a short address to return to goes into one.
+        let path = |n: usize| json!({ "return_to": format!("/{}", "a".repeat(n - 1)) });
+        start_link(&app, &cookie, &csrf, path(512)).await;
+        let long = call(
+            &app,
+            Method::POST,
+            "/v1/me/identities/link",
+            &[("cookie", &cookie), ("ruum-csrf", &csrf)],
+            Some(path(513)),
+        )
+        .await;
+        assert_eq!(long.status, StatusCode::BAD_REQUEST);
+        assert!(!long.headers.contains_key("set-cookie"));
     }
 
     /// An identity store in which the person removes `identity` with the session `by` after a sign-in

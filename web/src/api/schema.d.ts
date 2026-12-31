@@ -307,8 +307,10 @@ export interface paths {
          *     Every other session of the user that began with the removed identity ends, and so does a
          *     session for which Ruum does not know the identity. The caller's session goes on. App passwords
          *     and agents of the user, and their keys, keep their access. A later
-         *     sign-in with the removed identity never joins this account by its verified email: it gets
-         *     an account of its own. `startIdentityLink` can add it again until then.
+         *     sign-in with the removed identity never joins this account by its verified email: usually it
+         *     gets an account of its own, and when another account holds that address, it joins that one.
+         *     `startIdentityLink` can add it again until then. A call from a session that is not fresh does
+         *     not count for the rate limit of the user.
          */
         delete: operations["removeMyIdentity"];
         options?: never;
@@ -5336,7 +5338,10 @@ export interface components {
              * @enum {string}
              */
             idp?: "google" | "microsoft" | "passkey";
-            /** @description Relative path in the web UI to return to after linking. Defaults to `/account`. */
+            /**
+             * @description Relative path in the web UI to return to after linking, at most 512 bytes. Defaults to
+             *     `/account`.
+             */
             return_to?: string;
             /**
              * @description Language for the identity provider and any error page (`en` or `et`).
