@@ -56,6 +56,11 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # Half of the 20 runners of the account: a night run that took them all kept the CI of a
+      # release waiting for two hours (2026-12-31). 22 shards of under 3 hours each then take up to
+      # 9 hours; a job that waits here is not queued yet, so GitHub's 24 hours in the queue and the
+      # time limit of the job do not count.
+      max-parallel: 10
       matrix:
         shard: ${{ fromJSON(needs.mutation-shards.outputs.shards) }}
     # The Postgres mutations (ENV="RUUM_SUITE_BACKEND=postgres ...", the Postgres conformance

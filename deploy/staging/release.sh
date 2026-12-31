@@ -461,7 +461,7 @@ wait_run() {
       fi
       die "$what: run $id ended with $conclusion; see https://github.com/$REPO/actions/runs/$id"
     fi
-    (($(now) < deadline)) || die "$what: run $id did not end within $RUN_TIMEOUT s"
+    (($(now) < deadline)) || die "$what: run $id did not end within $RUN_TIMEOUT s; it can still wait for a runner. Start release.sh again: it goes on with the same run"
     sleep "$POLL"
   done
 }
