@@ -529,7 +529,10 @@ async fn install_key_as_mask(
     Ok(())
 }
 
-/// Drops the lens views (in the caller's transaction).
+/// Drops the lens views and closes the lens schemas to the lens kinds (in the caller's
+/// transaction). The closed schema is the engine's mark that the lens is not built: every server
+/// reads it at the start of a statement (`session::begin`) and answers `NotReady`. [`build_lens`] makes
+/// the schemas again with their rights, in one transaction with the views.
 pub(crate) async fn drop_lens(
     conn: &mut PgConnection,
     roles: &[EngineRole],
@@ -537,7 +540,21 @@ pub(crate) async fn drop_lens(
     let mask = ident(role_of(roles, RoleKind::Mask));
     run(conn, "become mask", format!("set local role {mask}")).await?;
     lens::drop_views(conn).await?;
-    run(conn, "leave mask", "reset role".to_string()).await
+    run(conn, "leave mask", "reset role".to_string()).await?;
+    let r = |k| ident(role_of(roles, k));
+    run(
+        conn,
+        "close the lens schemas while views are unbuilt",
+        format!(
+            "revoke usage on schema ruum_nosecret from {read}, {write};\n\
+             revoke usage on schema ruum_masked from {masked_read}, {masked_write};\n",
+            read = r(RoleKind::Read),
+            write = r(RoleKind::Write),
+            masked_read = r(RoleKind::MaskedRead),
+            masked_write = r(RoleKind::MaskedWrite),
+        ),
+    )
+    .await
 }
 
 /// Where the key of a rebuilt `ruum_mask` comes from.

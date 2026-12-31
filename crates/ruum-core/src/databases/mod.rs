@@ -578,6 +578,10 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         page: &PageRequest,
     ) -> Result<Page<migrations::MigrationRow>>;
 
+    /// Non-blocking check whether a migration or schema change currently holds the database's
+    /// migration lock (across servers on Postgres).
+    async fn migration_lock_held(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
+
     /// The migrations of every tenant whose lens waits for a rebuild
     /// ([`migrations::LENS_PENDING`]): a system scan of IDs.
     async fn lens_pending(&self) -> Result<Vec<(TenantId, NodeId, uuid::Uuid)>>;
@@ -589,6 +593,23 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         node: NodeId,
         id: uuid::Uuid,
     ) -> Result<bool>;
+
+    /// Sets or clears the durable database-level mark that masking views wait for a rebuild. True
+    /// when that changed the mark.
+    async fn set_database_lens_pending(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        pending: bool,
+    ) -> Result<bool>;
+
+    /// Whether the database has unbuilt masking views (`databases.lens_pending` or a legacy
+    /// `database_migrations` row carrying [`migrations::LENS_PENDING`]).
+    async fn has_lens_pending(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
+
+    /// Every database across all tenants whose durable `lens_pending` mark is set (a system scan
+    /// of IDs for the lens sweeper).
+    async fn database_lens_pending(&self) -> Result<Vec<(TenantId, NodeId)>>;
 
     // ----------------------------------------- durable copy/provisioning jobs (card DB-COPY)
 
@@ -784,6 +805,8 @@ struct MemDbInner {
     masked_as: HashMap<(TenantId, NodeId), Vec<classes::kept::MaskedColumn>>,
     restores: Vec<(backups::RestoreJob, Option<bool>)>,
     restore_preparing: std::collections::HashSet<(TenantId, NodeId)>,
+    /// Databases whose masking views wait for a rebuild (`databases.lens_pending`).
+    lens_pending: std::collections::HashSet<(TenantId, NodeId)>,
     /// Restore jobs that a recovery claimed (`database_restores.recovery_claimed_at`).
     restore_claims: std::collections::HashSet<uuid::Uuid>,
     /// Durable provisioning and copy jobs (`database_copy_jobs`, card DB-COPY).
@@ -1152,6 +1175,7 @@ impl DatabaseStore for MemoryDatabaseStore {
     async fn delete(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
         let mut inner = self.lock();
         inner.restore_preparing.remove(&(tenant, node));
+        inner.lens_pending.remove(&(tenant, node));
         inner.masked_as.remove(&(tenant, node));
         let MemDbInner {
             restore_points,
@@ -1350,6 +1374,10 @@ impl DatabaseStore for MemoryDatabaseStore {
         migrations::store::mem_list(self, tenant, node, page)
     }
 
+    async fn migration_lock_held(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(self.migration_locks.is_locked(tenant, node))
+    }
+
     async fn lens_pending(&self) -> Result<Vec<(TenantId, NodeId, uuid::Uuid)>> {
         Ok(migrations::store::mem_lens_pending(self))
     }
@@ -1363,6 +1391,25 @@ impl DatabaseStore for MemoryDatabaseStore {
         Ok(migrations::store::mem_clear_lens_pending(
             self, tenant, node, id,
         ))
+    }
+
+    async fn set_database_lens_pending(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        pending: bool,
+    ) -> Result<bool> {
+        Ok(migrations::store::mem_set_database_lens_pending(
+            self, tenant, node, pending,
+        ))
+    }
+
+    async fn has_lens_pending(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(migrations::store::mem_has_lens_pending(self, tenant, node))
+    }
+
+    async fn database_lens_pending(&self) -> Result<Vec<(TenantId, NodeId)>> {
+        Ok(migrations::store::mem_database_lens_pending(self))
     }
 
     async fn start_or_claim_copy_job(
@@ -2308,6 +2355,10 @@ impl DatabaseStore for PgDatabaseStore {
         migrations::store::pg_list(&self.pool, tenant, node, page).await
     }
 
+    async fn migration_lock_held(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        migrations::store::pg_lock_held(&self.pool, tenant, node).await
+    }
+
     async fn lens_pending(&self) -> Result<Vec<(TenantId, NodeId, uuid::Uuid)>> {
         migrations::store::pg_lens_pending(&self.pool).await
     }
@@ -2319,6 +2370,23 @@ impl DatabaseStore for PgDatabaseStore {
         id: uuid::Uuid,
     ) -> Result<bool> {
         migrations::store::pg_clear_lens_pending(&self.pool, tenant, node, id).await
+    }
+
+    async fn set_database_lens_pending(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        pending: bool,
+    ) -> Result<bool> {
+        migrations::store::pg_set_database_lens_pending(&self.pool, tenant, node, pending).await
+    }
+
+    async fn has_lens_pending(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        migrations::store::pg_has_lens_pending(&self.pool, tenant, node).await
+    }
+
+    async fn database_lens_pending(&self) -> Result<Vec<(TenantId, NodeId)>> {
+        migrations::store::pg_database_lens_pending(&self.pool).await
     }
 
     async fn start_or_claim_copy_job(

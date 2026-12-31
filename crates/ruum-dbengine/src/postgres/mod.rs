@@ -70,6 +70,8 @@ pub struct PostgresConfig {
     pub cluster: String,
     /// The `pg_dump` binary (`RUUM_PG_DUMP`, default `pg_dump`): a PostgreSQL 17 client.
     pub pg_dump: String,
+    /// How long an export may go without progress before it stops and releases the drain gate.
+    pub export_idle_timeout: Duration,
     /// How long a drain waits for running statements before it cancels them (decision 0004-27:
     /// 5 seconds).
     pub drain_wait: Duration,
@@ -133,6 +135,7 @@ impl PostgresConfig {
             dbhost_url: dbhost_url.into(),
             cluster: "dev".to_string(),
             pg_dump: "pg_dump".to_string(),
+            export_idle_timeout: export::DEFAULT_EXPORT_IDLE_TIMEOUT,
             drain_wait: Duration::from_secs(5),
             request_wait: Duration::from_secs(10),
             password_validity: Duration::from_secs(15 * 60),
@@ -253,16 +256,13 @@ pub(crate) struct DbState {
     pub meta: Meta,
     /// Requests and platform calls hold it shared; a drain holds it exclusively (decision
     /// 0004-27).
-    pub gate: tokio::sync::RwLock<()>,
+    pub gate: Arc<tokio::sync::RwLock<()>>,
     /// Serializes the platform calls that change the database (migrations, lens, copies,
     /// restore points, drop).
     pub ops: tokio::sync::Mutex<()>,
     /// Held exclusively while the lens views are gone (a migration); the lens kinds wait on it
     /// (decision 0004-34 f).
     pub lens: tokio::sync::RwLock<()>,
-    /// The lens views are gone and were not rebuilt (a failed catalog sync): the lens kinds
-    /// fail closed with `database_not_ready` until the next successful `sync_lens`.
-    pub lens_down: AtomicBool,
     pub dropped: AtomicBool,
     pools: crate::lock::Mutex<Pools>,
 }
@@ -272,10 +272,9 @@ impl DbState {
         DbState {
             name,
             meta,
-            gate: tokio::sync::RwLock::new(()),
+            gate: Arc::new(tokio::sync::RwLock::new(())),
             ops: tokio::sync::Mutex::new(()),
             lens: tokio::sync::RwLock::new(()),
-            lens_down: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             pools: Default::default(),
         }
@@ -302,7 +301,7 @@ impl DbState {
 /// The Postgres engine. Cheap to share (`Arc`).
 pub struct PostgresEngine {
     pub(crate) config: PostgresConfig,
-    admin: PgPool,
+    pub(crate) admin: PgPool,
     dbs: crate::lock::Mutex<HashMap<String, Arc<DbState>>>,
     hook: Option<Hook>,
     /// Held while a step changes `ruum_dbhost`'s memberships (the hand-over of a copy, the end
@@ -523,6 +522,20 @@ impl PostgresEngine {
         Ok(guard)
     }
 
+    /// Owned form of [`Self::enter`], held by a streamed export until it ends or is dropped.
+    pub(crate) async fn enter_owned(
+        &self,
+        state: &DbState,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, EngineError> {
+        let guard = tokio::time::timeout(self.config.request_wait, state.gate.clone().read_owned())
+            .await
+            .map_err(|_| EngineError::NotReady)?;
+        if state.dropped.load(Ordering::SeqCst) {
+            return Err(EngineError::NotFound);
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn pool(&self, state: &DbState, kind: RoleKind) -> Arc<RolePool> {
         state.pool(kind, None, self.config.max_connections_per_role)
     }
@@ -704,7 +717,6 @@ impl DatabaseEngine for PostgresEngine {
         let _ops = state.ops.lock().await;
         let _lens = state.lens.write().await;
         let catalog = setup::sync_and_rebuild(self, &state, sync, false).await?;
-        state.lens_down.store(false, Ordering::SeqCst);
         drop(_lens);
         drop(_ops);
         app_roles::regrant_all(self, &state).await;

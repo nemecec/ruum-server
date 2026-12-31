@@ -1863,3 +1863,351 @@ async fn without_index_order_the_rows_do_not_tell_a_hidden_value() {
         "the setting ends with its transaction"
     );
 }
+
+/// The check of a platform role's settings looks at the role itself and at the defaults of the
+/// database, not at the settings of other roles (card DBSAFE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_settings_check_ignores_other_roles_per_database_settings() {
+    let Some(engine) = engine().await else { return };
+    let a = Fixture::new(&engine).await;
+    let b = Fixture::new(&engine).await;
+    let app = engine
+        .create_app_role(a.db(), RoleKind::AppWrite, Uuid::now_v7())
+        .await
+        .expect("app role");
+    let mut admin = engine.admin().await.expect("admin");
+    for db in [a.db(), b.db()] {
+        psql(
+            &mut admin,
+            &format!(
+                "ALTER ROLE {} IN DATABASE {} SET work_mem = '8MB'",
+                lens::ident(&app.role_name),
+                lens::ident(&db.engine_name)
+            ),
+        )
+        .await
+        .expect("a setting of another role");
+    }
+    drop(admin);
+
+    // A fresh engine with cold pools opens platform roles on both databases cleanly.
+    let fresh = super::engine().await.expect("fresh engine");
+    for db in [b.db(), a.db()] {
+        for kind in [RoleKind::Read, RoleKind::MaskedRead, RoleKind::Owner] {
+            let role = RoleRef::new(db.clone(), kind).unwrap();
+            let key = if db == a.db() { &a.key } else { &b.key };
+            let out = fresh
+                .execute(&role, key, &request("SELECT 1", StatementMode::Read))
+                .await
+                .unwrap_or_else(|e| panic!("{} on {}: {e:?}", kind.as_str(), db.engine_name));
+            assert_eq!(out.rows, vec![vec![Value::Int(1)]]);
+        }
+    }
+
+    // Database-wide defaults (setrole = 0) are still caught by the settings check.
+    let mut admin = engine.admin().await.expect("admin");
+    psql(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} SET work_mem = '8MB'",
+            lens::ident(&b.db().engine_name)
+        ),
+    )
+    .await
+    .expect("set database default");
+    drop(admin);
+    let state_b = fresh.resolve(b.db()).await.unwrap();
+    fresh.pool(&state_b, RoleKind::Owner).close_all().await;
+    let owner_b = RoleRef::new(b.db().clone(), RoleKind::Owner).unwrap();
+    let err = fresh
+        .execute(&owner_b, &b.key, &request("SELECT 1", StatementMode::Read))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Internal(m) if m.contains("settings")),
+        "database default must be caught: {err:?}"
+    );
+    let mut admin = engine.admin().await.expect("admin");
+    psql(
+        &mut admin,
+        &format!(
+            "ALTER DATABASE {} RESET ALL",
+            lens::ident(&b.db().engine_name)
+        ),
+    )
+    .await
+    .expect("reset database default");
+    drop(admin);
+    fresh
+        .execute(&owner_b, &b.key, &request("SELECT 1", StatementMode::Read))
+        .await
+        .expect("recovers once database default is cleared");
+
+    // A platform role's own per-database setting is still detected and reset.
+    let mut admin = engine.admin().await.expect("admin");
+    psql(
+        &mut admin,
+        &format!(
+            "ALTER ROLE {} IN DATABASE {} SET timezone = 'Pacific/Chatham'",
+            lens::ident(&role_name(&b.created, RoleKind::Owner)),
+            lens::ident(&b.db().engine_name)
+        ),
+    )
+    .await
+    .expect("set platform role per-database setting");
+    drop(admin);
+    fresh.pool(&state_b, RoleKind::Owner).close_all().await;
+    let out = fresh
+        .execute(
+            &owner_b,
+            &b.key,
+            &request("SHOW TimeZone", StatementMode::Read),
+        )
+        .await
+        .expect("resets platform role per-database setting");
+    assert_ne!(out.rows, vec![vec![Value::Text("Pacific/Chatham".into())]]);
+}
+
+/// Temporary executable script for `RUUM_PG_DUMP` export tests, removed on drop.
+struct TempScript {
+    path: std::path::PathBuf,
+}
+
+impl TempScript {
+    fn new(name: &str, body: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("ruum_dbsafe_{name}_{}.sh", Uuid::now_v7()));
+        std::fs::write(&path, body).expect("write temp script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        Self { path }
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// An export holds the drain gate until it finishes or is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_holds_drain_gate_until_finished_or_dropped() {
+    let slow = TempScript::new("gate_slow", "#!/bin/sh\nsleep 2\nprintf -- '-- ok\\n'\n");
+    let Some(engine) = engine_with(|c| c.pg_dump = slow.path_str()).await else {
+        return;
+    };
+    let f = Fixture::new(&engine).await;
+    let state = engine.resolve(f.db()).await.unwrap();
+
+    let export = engine
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start export");
+    // Past the start of the task that reads the output.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        state.gate.try_write().is_err(),
+        "drain gate must be held while export runs"
+    );
+    let bytes = export.into_bytes().await.expect("read export");
+    assert_eq!(bytes, b"-- ok\n");
+    assert!(
+        state.gate.try_write().is_ok(),
+        "drain gate must be released after export completes"
+    );
+
+    // Dropping an unfinished export stops the child and releases the gate promptly.
+    let hang = TempScript::new("gate_drop", "#!/bin/sh\nsleep 15\n");
+    let Some(engine2) = engine_with(|c| c.pg_dump = hang.path_str()).await else {
+        return;
+    };
+    let state2 = engine2.resolve(f.db()).await.unwrap();
+    let export2 = engine2
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start export2");
+    assert!(state2.gate.try_write().is_err());
+    drop(export2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state2.gate.try_write().is_err() {
+        assert!(Instant::now() < deadline, "gate not released after drop");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `stderr` is read concurrently with a bound so large error output never
+/// deadlocks `pg_dump`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_reads_large_stderr_concurrently_without_deadlock() {
+    let ok_script = TempScript::new(
+        "stderr_ok",
+        "#!/bin/sh\nhead -c 196608 /dev/zero | tr '\\0' 'e' >&2\nprintf -- '-- ok\\n'\n",
+    );
+    let Some(engine) = engine_with(|c| c.pg_dump = ok_script.path_str()).await else {
+        return;
+    };
+    let f = Fixture::new(&engine).await;
+    let export = engine
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start export");
+    let bytes = tokio::time::timeout(Duration::from_secs(5), export.into_bytes())
+        .await
+        .expect("export must not deadlock on large stderr")
+        .expect("export ok");
+    assert_eq!(bytes, b"-- ok\n");
+
+    let fail_script = TempScript::new(
+        "stderr_fail",
+        "#!/bin/sh\nhead -c 196608 /dev/zero | tr '\\0' 'x' >&2\nexit 1\n",
+    );
+    let Some(engine2) = engine_with(|c| c.pg_dump = fail_script.path_str()).await else {
+        return;
+    };
+    let export2 = engine2
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start failing export");
+    let err = tokio::time::timeout(Duration::from_secs(5), export2.into_bytes())
+        .await
+        .expect("failing export must not deadlock on large stderr")
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Internal(_)), "{err:?}");
+}
+
+/// An export renews a changed owner password once, and never loops forever
+/// when authentication keeps failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_renews_changed_owner_password_once() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.migrate("CREATE TABLE items (id integer PRIMARY KEY, label text)")
+        .await
+        .unwrap();
+    // Warm the owner pool so it caches its current password.
+    f.run(RoleKind::Owner, StatementMode::Read, "SELECT 1", vec![])
+        .await
+        .unwrap();
+    // Change the owner's password directly; the cached password is now stale.
+    let mut admin = engine.admin().await.expect("admin");
+    psql(
+        &mut admin,
+        &format!(
+            "ALTER ROLE {} PASSWORD 'rotated_elsewhere'",
+            lens::ident(&role_name(&f.created, RoleKind::Owner))
+        ),
+    )
+    .await
+    .expect("change owner password");
+    drop(admin);
+
+    let sql = String::from_utf8(
+        engine
+            .export(f.db(), ExportFormat::Sql)
+            .await
+            .expect("start export")
+            .into_bytes()
+            .await
+            .expect("export succeeds after renewing the password once"),
+    )
+    .unwrap();
+    assert!(sql.contains("CREATE TABLE public.items"), "{sql}");
+
+    // When auth keeps failing, export retries only once (2 total attempts).
+    let counter =
+        std::env::temp_dir().join(format!("ruum_dbsafe_auth_count_{}.txt", Uuid::now_v7()));
+    let script = TempScript::new(
+        "auth_once",
+        &format!(
+            "#!/bin/sh\necho x >> '{}'\necho 'pg_dump: error: FATAL: password authentication failed' >&2\nexit 1\n",
+            counter.display()
+        ),
+    );
+    let Some(engine2) = engine_with(|c| c.pg_dump = script.path_str()).await else {
+        let _ = std::fs::remove_file(&counter);
+        return;
+    };
+    let err = engine2
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start export2")
+        .into_bytes()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Internal(_)), "{err:?}");
+    let count = std::fs::read_to_string(&counter)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let _ = std::fs::remove_file(&counter);
+    assert_eq!(count, 2, "export must retry authentication exactly once");
+}
+
+/// An unread or stalled export stops after `export_idle_timeout` without
+/// progress and releases the drain gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_releases_gate_after_idle_timeout_without_progress() {
+    let stall = TempScript::new(
+        "idle_timeout",
+        "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'a'\nsleep 30\n",
+    );
+    let Some(engine) = engine_with(|c| {
+        c.pg_dump = stall.path_str();
+        c.export_idle_timeout = Duration::from_millis(250);
+    })
+    .await
+    else {
+        return;
+    };
+    let f = Fixture::new(&engine).await;
+    let state = engine.resolve(f.db()).await.unwrap();
+
+    // Hold the Export without reading from it.
+    let export = engine
+        .export(f.db(), ExportFormat::Sql)
+        .await
+        .expect("start stalled export");
+    assert!(state.gate.try_write().is_err());
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while state.gate.try_write().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "unread export held the drain gate past its idle timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Reading later reports Timeout rather than a truncated success.
+    let err = export.into_bytes().await.unwrap_err();
+    assert!(matches!(err, EngineError::Timeout), "{err:?}");
+}
+
+/// An export whose `pg_dump` ended does not hold the gate for its reader: the rest of the output is
+/// still read whole (card DBSAFE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_releases_gate_when_pg_dump_ended_before_the_reader() {
+    // More pieces than the channel holds, and the rest waits in the pipe.
+    let script = TempScript::new(
+        "unread_end",
+        "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8; do echo \"-- $i\"; sleep 0.05; done\n",
+    );
+    let Some(engine) = engine_with(|c| c.pg_dump = script.path_str()).await else {
+        return;
+    };
+    let f = Fixture::new(&engine).await;
+    let state = engine.resolve(f.db()).await.unwrap();
+    let export = engine.export(f.db(), ExportFormat::Sql).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.gate.try_write().is_err() {
+        assert!(Instant::now() < deadline, "the gate waits for the reader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(export.into_bytes().await.unwrap().len(), 8 * 5);
+}

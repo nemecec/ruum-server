@@ -3396,3 +3396,497 @@ async fn a_run_that_goes_on_is_not_listed_as_failed() {
     db.unmark(w.team.id, node, marked).await;
     assert_eq!(listed().await, [done.value.id, intent.id]);
 }
+
+/// Fault-injecting wrapper over `MemoryEngine` (card DBSAFE).
+struct FaultEngine {
+    inner: ruum_dbengine::memory::MemoryEngine,
+    fail_apply: std::sync::Mutex<Option<fn() -> EngineError>>,
+    fail_sync_lens: std::sync::atomic::AtomicBool,
+}
+
+impl FaultEngine {
+    fn new() -> Self {
+        Self {
+            inner: ruum_dbengine::memory::MemoryEngine::new(),
+            fail_apply: std::sync::Mutex::new(None),
+            fail_sync_lens: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn set_apply_error(&self, err: Option<fn() -> EngineError>) {
+        *self.fail_apply.lock().unwrap() = err;
+    }
+
+    fn set_sync_lens_fail(&self, fail: bool) {
+        self.fail_sync_lens
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl DatabaseEngine for FaultEngine {
+    fn kind(&self) -> ruum_dbengine::EngineKind {
+        self.inner.kind()
+    }
+    fn has_lens(&self) -> bool {
+        self.inner.has_lens()
+    }
+    async fn create_database(
+        &self,
+        new: &ruum_dbengine::NewDatabase,
+        key: &ruum_dbengine::PseudonymKey,
+    ) -> std::result::Result<ruum_dbengine::CreatedDatabase, EngineError> {
+        self.inner.create_database(new, key).await
+    }
+    async fn drop_database(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.drop_database(db).await
+    }
+    fn new_database_ref(&self, tenant_id: Uuid, node_id: Uuid) -> ruum_dbengine::DatabaseRef {
+        self.inner.new_database_ref(tenant_id, node_id)
+    }
+    async fn drop_unfinished(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        with_roles: bool,
+    ) -> std::result::Result<bool, EngineError> {
+        self.inner.drop_unfinished(db, with_roles).await
+    }
+    async fn mark_in_use(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.mark_in_use(db).await
+    }
+    async fn unmarked(&self, names: &[String]) -> std::result::Result<Vec<String>, EngineError> {
+        self.inner.unmarked(names).await
+    }
+    async fn unknown_databases(
+        &self,
+        known: &[String],
+    ) -> std::result::Result<Vec<ruum_dbengine::UnknownDatabase>, EngineError> {
+        self.inner.unknown_databases(known).await
+    }
+    async fn catalog(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<ruum_dbengine::Catalog, EngineError> {
+        self.inner.catalog(db).await
+    }
+    async fn view_definitions(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        names: &[String],
+        limits: ruum_dbengine::ViewLimits,
+    ) -> std::result::Result<Vec<ruum_dbengine::ViewDefinition>, EngineError> {
+        self.inner.view_definitions(db, names, limits).await
+    }
+    async fn size_bytes(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<u64, EngineError> {
+        self.inner.size_bytes(db).await
+    }
+    async fn execute(
+        &self,
+        role: &RoleRef,
+        key: &ruum_dbengine::PseudonymKey,
+        request: &StatementRequest,
+    ) -> std::result::Result<ruum_dbengine::StatementOutcome, EngineError> {
+        self.inner.execute(role, key, request).await
+    }
+    async fn apply_migration(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        key: &ruum_dbengine::PseudonymKey,
+        request: &MigrationRequest,
+        sync: &dyn ruum_dbengine::CatalogSync,
+    ) -> std::result::Result<ruum_dbengine::MigrationOutcome, EngineError> {
+        if let Some(mk) = self.fail_apply.lock().unwrap().take() {
+            return Err(mk());
+        }
+        self.inner.apply_migration(db, key, request, sync).await
+    }
+    async fn sync_lens(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        key: &ruum_dbengine::PseudonymKey,
+        sync: &dyn ruum_dbengine::CatalogSync,
+    ) -> std::result::Result<ruum_dbengine::Catalog, EngineError> {
+        if self
+            .fail_sync_lens
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::CatalogSync("sync failed".into()));
+        }
+        self.inner.sync_lens(db, key, sync).await
+    }
+    async fn copy_database(
+        &self,
+        source: &ruum_dbengine::DatabaseRef,
+        source_key: &ruum_dbengine::PseudonymKey,
+        new: &ruum_dbengine::NewDatabase,
+        data: &ruum_dbengine::CopyData,
+        key: &ruum_dbengine::PseudonymKey,
+    ) -> std::result::Result<ruum_dbengine::CreatedDatabase, EngineError> {
+        self.inner
+            .copy_database(source, source_key, new, data, key)
+            .await
+    }
+    fn supports_restore_points(&self) -> bool {
+        self.inner.supports_restore_points()
+    }
+    async fn create_restore_point(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<RestorePointMark, EngineError> {
+        self.inner.create_restore_point(db).await
+    }
+    async fn restore_point_marks(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<Vec<RestorePointMark>, EngineError> {
+        self.inner.restore_point_marks(db).await
+    }
+    async fn drop_restore_point(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        at: &RestorePointMark,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.drop_restore_point(db, at).await
+    }
+    async fn restore_into_new(
+        &self,
+        source: &ruum_dbengine::DatabaseRef,
+        at: &RestorePointMark,
+        new: &ruum_dbengine::NewDatabase,
+        key: &ruum_dbengine::PseudonymKey,
+    ) -> std::result::Result<ruum_dbengine::CreatedDatabase, EngineError> {
+        self.inner.restore_into_new(source, at, new, key).await
+    }
+    async fn restore_in_place(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        at: &RestorePointMark,
+        key: &ruum_dbengine::PseudonymKey,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.restore_in_place(db, at, key).await
+    }
+    async fn export(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        format: ruum_dbengine::ExportFormat,
+    ) -> std::result::Result<ruum_dbengine::Export, EngineError> {
+        self.inner.export(db, format).await
+    }
+    async fn create_app_role(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        kind: RoleKind,
+        binding: Uuid,
+    ) -> std::result::Result<ruum_dbengine::AppRole, EngineError> {
+        self.inner.create_app_role(db, kind, binding).await
+    }
+    async fn app_roles(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<Vec<ruum_dbengine::AppRole>, EngineError> {
+        self.inner.app_roles(db).await
+    }
+    async fn app_credentials(
+        &self,
+        role: &RoleRef,
+        valid_for: Duration,
+    ) -> std::result::Result<ruum_dbengine::AppCredentials, EngineError> {
+        self.inner.app_credentials(role, valid_for).await
+    }
+    async fn suspend_app_role(&self, role: &RoleRef) -> std::result::Result<(), EngineError> {
+        self.inner.suspend_app_role(role).await
+    }
+    async fn resume_app_role(&self, role: &RoleRef) -> std::result::Result<(), EngineError> {
+        self.inner.resume_app_role(role).await
+    }
+    async fn suspend_app_access(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.suspend_app_access(db).await
+    }
+    async fn resume_app_access(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.resume_app_access(db).await
+    }
+    async fn drop_app_role(&self, role: &RoleRef) -> std::result::Result<(), EngineError> {
+        self.inner.drop_app_role(role).await
+    }
+}
+
+/// Every path that leaves masking views unbuilt (schema change by query,
+/// failed migration, dry-run migration, committed migration) leaves a durable `lens_pending` mark
+/// healed by `sweep_lens_rebuilds`, keeps masked reads returning `503 database_not_ready`, and
+/// schema changes by query take the same migration lock as migrations.
+#[tokio::test]
+async fn unbuilt_views_leave_durable_mark_and_heal_across_all_paths() {
+    let mut w = world().await;
+    let fault = Arc::new(FaultEngine::new());
+    let shared: Arc<dyn DatabaseEngine> = fault.clone();
+    let d = w.s.databases.deps().clone();
+    let parts = crate::databases::DatabaseParts {
+        engines: crate::databases::Engines {
+            postgres: Some(shared.clone()),
+            sqlite: Some(shared),
+        },
+        keys: w.s.tenant_keys.clone(),
+        store: w.handles.databases.clone(),
+        typed: w.handles.typed.clone(),
+        columns: d.columns.clone(),
+        masking: d.masking.clone(),
+        grants: d.grants.clone(),
+        queries: Arc::new(crate::databases::query::MemoryQueryLog::new()),
+    };
+    crate::databases::install(&mut w.s, parts).unwrap();
+    let node = database(&w, "LensPaths", sqlite()).await;
+    let a = ctx(w.team.id, w.alice);
+    let viewer = agent_of(&w, w.alice, Role::View).await;
+    let vc = agent_ctx(&viewer);
+    let mut deps = w.s.databases.deps().clone();
+    deps.queries.not_ready_wait = Duration::from_millis(200);
+    let db = Arc::new(DatabaseService::new(deps));
+    let store = db.deps().store.clone();
+    ran(db
+        .apply_migration(
+            &a,
+            node,
+            req("0001_init", "create table t (id integer)"),
+            "",
+        )
+        .await
+        .unwrap());
+
+    let query_ddl = |sql: &str| query::QueryRequest {
+        sql: sql.to_string(),
+        params: vec![],
+        mode: Some(StatementMode::Write),
+        max_rows: None,
+        timeout_ms: None,
+        approval_id: None,
+    };
+    let check_pending_and_heal = |label: &'static str| {
+        let store = store.clone();
+        let fault = fault.clone();
+        let db = db.clone();
+        let vc = vc.clone();
+        let tenant = w.team.id;
+        async move {
+            assert!(
+                store.has_lens_pending(tenant, node).await.unwrap(),
+                "{label}: durable lens_pending mark missing"
+            );
+            let row = db.deps().typed.get(tenant, node).await.unwrap().unwrap();
+            assert_eq!(row.state, ProviderState::Updating, "{label}");
+            assert_eq!(row.reason.as_deref(), Some(REASON_LENS_REBUILD), "{label}");
+            // While views are missing, masked reads answer 503 database_not_ready (never raw values).
+            let read_req = query::QueryRequest {
+                sql: "select id from t".into(),
+                params: vec![],
+                mode: Some(StatementMode::Read),
+                max_rows: None,
+                timeout_ms: None,
+                approval_id: None,
+            };
+            let (status, err_code, _) = code(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    query::query(&db, &vc, node, read_req),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(
+                (status, err_code.as_str()),
+                (503, "database_not_ready"),
+                "{label}"
+            );
+            // Healing on the sweep clears the mark and returns to Ready.
+            fault.set_sync_lens_fail(false);
+            assert_eq!(db.sweep_lens_rebuilds().await.unwrap(), 1, "{label}");
+            assert!(
+                !store.has_lens_pending(tenant, node).await.unwrap(),
+                "{label}"
+            );
+            let row = db.deps().typed.get(tenant, node).await.unwrap().unwrap();
+            assert_eq!(row.state, ProviderState::Ready, "{label}");
+        }
+    };
+
+    // 1a. Schema change by queryDatabase whose CatalogSync fails.
+    fault.set_apply_error(Some(|| EngineError::CatalogSync("sync boom".into())));
+    fault.set_sync_lens_fail(true);
+    query::query(
+        &db,
+        &a,
+        node,
+        query_ddl("alter table t add column c1 integer"),
+    )
+    .await
+    .expect("committed query DDL returns ok while marking lens_pending");
+    check_pending_and_heal("query_ddl_catalog_sync").await;
+
+    // 1b. Schema change by queryDatabase whose DDL fails AND post-failure lens rebuild fails.
+    fault.set_apply_error(Some(|| {
+        EngineError::MigrationFailed(Box::new(EngineError::Sql {
+            code: "42P01".into(),
+            message: "no such table".into(),
+            in_routine: false,
+        }))
+    }));
+    fault.set_sync_lens_fail(true);
+    assert_eq!(
+        code(
+            query::query(
+                &db,
+                &a,
+                node,
+                query_ddl("alter table nope add column x integer")
+            )
+            .await
+        )
+        .0,
+        400
+    );
+    check_pending_and_heal("query_ddl_migration_failed").await;
+
+    // 2. Failed migration whose lens rebuild fails.
+    fault.set_apply_error(Some(|| {
+        EngineError::MigrationFailed(Box::new(EngineError::Sql {
+            code: "42601".into(),
+            message: "syntax error".into(),
+            in_routine: false,
+        }))
+    }));
+    fault.set_sync_lens_fail(true);
+    assert_eq!(
+        code(
+            db.apply_migration(
+                &a,
+                node,
+                req("0002_fail", "alter table t add column f1 integer"),
+                ""
+            )
+            .await
+        )
+        .0,
+        422
+    );
+    check_pending_and_heal("failed_migration").await;
+
+    // 3. Dry-run migration whose lens rebuild fails.
+    fault.set_apply_error(Some(|| EngineError::CatalogSync("dry sync boom".into())));
+    fault.set_sync_lens_fail(true);
+    let mut dry = req("0003_dry", "alter table t add column d1 integer");
+    dry.dry_run = Some(true);
+    let done = ran(db.apply_migration(&a, node, dry, "").await.unwrap());
+    assert_eq!(done.value.status, MigrationStatus::DryRun);
+    check_pending_and_heal("dry_run_migration").await;
+
+    // 4. Committed migration whose lens rebuild fails.
+    fault.set_apply_error(Some(|| EngineError::CatalogSync("commit sync boom".into())));
+    fault.set_sync_lens_fail(true);
+    let done = ran(db
+        .apply_migration(
+            &a,
+            node,
+            req("0004_ok", "alter table t add column k1 integer"),
+            "",
+        )
+        .await
+        .unwrap());
+    assert_eq!(done.value.status, MigrationStatus::Applied);
+    check_pending_and_heal("committed_migration").await;
+
+    // 5. Schema change by queryDatabase takes the same migration lock as migrations.
+    let held = store
+        .lock_migrations(w.team.id, node, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let db2 = db.clone();
+    let a2 = a.clone();
+    let mut ddl_task = tokio::spawn(async move {
+        query::query(
+            &db2,
+            &a2,
+            node,
+            query_ddl("alter table t add column c2 integer"),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut ddl_task)
+            .await
+            .is_err(),
+        "queryDatabase schema change must wait for the migration lock"
+    );
+    held.release().await;
+    ddl_task
+        .await
+        .unwrap()
+        .expect("schema change completes once migration lock is released");
+}
+
+/// On the Postgres store (card DBSAFE): durable `databases.lens_pending` mark, legacy
+/// `database_migrations.error` fallback, tenant isolation, and non-blocking `migration_lock_held`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_store_database_lens_pending_and_lock_held(pool: sqlx::PgPool) {
+    use crate::databases::tests::{row as db_row, seed_pg_database};
+    for table in ["databases", "database_migrations"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "alter table {table} no force row level security"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let store = crate::databases::PgDatabaseStore::new(pool.clone());
+    let (a, na, _) = seed_pg_database(&pool, "postgres").await;
+    let (b, nb, _) = seed_pg_database(&pool, "postgres").await;
+    store
+        .insert(&db_row(a, na, ruum_dbengine::EngineKind::Postgres), &[])
+        .await
+        .unwrap();
+    store
+        .insert(&db_row(b, nb, ruum_dbengine::EngineKind::Postgres), &[])
+        .await
+        .unwrap();
+
+    assert!(!store.has_lens_pending(a, na).await.unwrap());
+    assert!(store.database_lens_pending().await.unwrap().is_empty());
+
+    store.set_database_lens_pending(a, na, true).await.unwrap();
+    assert!(store.has_lens_pending(a, na).await.unwrap());
+    assert!(!store.has_lens_pending(b, na).await.unwrap());
+    assert!(!store.has_lens_pending(b, nb).await.unwrap());
+    assert_eq!(store.database_lens_pending().await.unwrap(), vec![(a, na)]);
+
+    // Tenant B cannot clear Tenant A's mark.
+    assert!(!store.set_database_lens_pending(b, na, false).await.unwrap());
+    assert!(store.has_lens_pending(a, na).await.unwrap());
+
+    store.set_database_lens_pending(a, na, false).await.unwrap();
+    assert!(!store.has_lens_pending(a, na).await.unwrap());
+    assert!(store.database_lens_pending().await.unwrap().is_empty());
+
+    // Non-blocking migration lock check reflects Postgres advisory lock across sessions.
+    assert!(!store.migration_lock_held(a, na).await.unwrap());
+    let lock = store
+        .lock_migrations(a, na, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(store.migration_lock_held(a, na).await.unwrap());
+    assert!(!store.migration_lock_held(b, nb).await.unwrap());
+    lock.release().await;
+    assert!(!store.migration_lock_held(a, na).await.unwrap());
+}

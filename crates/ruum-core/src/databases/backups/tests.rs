@@ -1018,3 +1018,328 @@ async fn postgres_a_restore_point_keeps_its_facts(pool: sqlx::PgPool) {
     restore(early).await;
     assert_eq!(names(node).await.len(), 2);
 }
+
+/// A restore that ends while its database is in the trash leaves the
+/// database `suspended` (`in_trash`) with app access suspended for both `in_place` and `new_node`
+/// targets; taking the database out of the trash restores both serving state and app access
+/// (card DBSAFE).
+#[tokio::test]
+async fn restore_finishing_while_trashed_leaves_suspended_for_both_targets_and_untrash_resumes() {
+    use crate::nodes::RestoreRequest as NodeRestore;
+    use crate::providers::deliveries::{Backoff, DeliveryWorker};
+
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let deliver = || async {
+        DeliveryWorker::new(
+            w.s.typed_nodes.clone(),
+            w.s.providers.clone(),
+            Backoff::default(),
+        )
+        .run_once(100)
+        .await
+        .unwrap();
+    };
+    let (w_ref, c_ref) = (&w, &c);
+    let make_db = |name: &'static str| async move {
+        let id = s
+            .create(
+                c_ref,
+                CreateDatabase {
+                    parent_id: w_ref.folder,
+                    name: name.into(),
+                    manifest: json!({"engine":"sqlite","version":"3","plan":"shared-small"}),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+        settled(&w_ref.s, c_ref, id).await;
+        id
+    };
+
+    // 1. In-place target: trashed while restore runs; snapshot swap leaves app access unsuspended
+    // in the engine until `restore_status` finishes and re-applies trash suspension.
+    let in_place = make_db("InPlaceTrash").await;
+    let row = s.deps.store.get(c.tenant, in_place).await.unwrap().unwrap();
+    let engine = s.deps.engines.get(row.engine).unwrap().clone();
+    let app = engine
+        .create_app_role(
+            &row.database_ref(),
+            ruum_dbengine::RoleKind::AppRead,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    w.s.nodes.trash(&c, in_place, None).await.unwrap();
+    deliver().await;
+    // Simulate an in-place snapshot swap bringing back unsuspended app access.
+    engine.resume_app_access(&row.database_ref()).await.unwrap();
+    s.deps
+        .provider
+        .restore_status(c.tenant, in_place, true)
+        .await
+        .unwrap();
+
+    let typed = s.deps.typed.get(c.tenant, in_place).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Suspended);
+    assert_eq!(typed.reason.as_deref(), Some("in_trash"));
+    assert!(
+        matches!(
+            engine
+                .app_credentials(&app.role_ref().unwrap(), Duration::from_secs(60))
+                .await,
+            Err(EngineError::PermissionDenied(ref m)) if m == "app_role_suspended"
+        ),
+        "in-place restore finishing while trashed must leave app access suspended"
+    );
+
+    // Untrashing gives both serving state and app access back.
+    w.s.nodes
+        .restore(&c, in_place, NodeRestore::default())
+        .await
+        .unwrap();
+    deliver().await;
+    let typed = s.deps.typed.get(c.tenant, in_place).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Ready);
+    assert!(
+        engine
+            .app_roles(&row.database_ref())
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.suspended),
+        "untrashing must resume app access"
+    );
+
+    // Out of the trash while the restore still runs: not `ready` before the restore says so, and
+    // the access that came back with the data follows too.
+    w.s.nodes.trash(&c, in_place, None).await.unwrap();
+    deliver().await;
+    s.deps
+        .store
+        .set_preparing(c.tenant, in_place, true)
+        .await
+        .unwrap();
+    assert!(
+        s.mark_updating(c.tenant, in_place, "migration")
+            .await
+            .is_none(),
+        "a database in the trash keeps its status"
+    );
+    w.s.nodes
+        .restore(&c, in_place, NodeRestore::default())
+        .await
+        .unwrap();
+    deliver().await;
+    let typed = s.deps.typed.get(c.tenant, in_place).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Updating);
+    assert_eq!(typed.reason.as_deref(), Some("restoring"));
+    engine
+        .suspend_app_access(&row.database_ref())
+        .await
+        .unwrap();
+    s.deps
+        .store
+        .set_preparing(c.tenant, in_place, false)
+        .await
+        .unwrap();
+    s.deps
+        .provider
+        .restore_status(c.tenant, in_place, true)
+        .await
+        .unwrap();
+    let typed = s.deps.typed.get(c.tenant, in_place).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Ready);
+    let roles = engine.app_roles(&row.database_ref()).await.unwrap();
+    assert!(roles.iter().all(|r| !r.suspended));
+
+    // 2. New-node target: trashed before its database row exists (so the Trashed hook saw no row
+    // and could not suspend app access), then the restore inserts the row and finishes.
+    let new_node = make_db("NewNodeTrash").await;
+    let row2 = s.deps.store.get(c.tenant, new_node).await.unwrap().unwrap();
+    let app2 = engine
+        .create_app_role(
+            &row2.database_ref(),
+            ruum_dbengine::RoleKind::AppRead,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    // Mark node trashed without running Trashed hook against the database (mirrors trashing
+    // during new_node copy before `insert_copy`).
+    w.s.nodes.trash(&c, new_node, None).await.unwrap();
+    s.deps
+        .provider
+        .restore_status(c.tenant, new_node, true)
+        .await
+        .unwrap();
+
+    let typed = s.deps.typed.get(c.tenant, new_node).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Suspended);
+    assert_eq!(typed.reason.as_deref(), Some("in_trash"));
+    assert!(
+        matches!(
+            engine
+                .app_credentials(&app2.role_ref().unwrap(), Duration::from_secs(60))
+                .await,
+            Err(EngineError::PermissionDenied(ref m)) if m == "app_role_suspended"
+        ),
+        "new-node restore finishing while trashed must suspend app access"
+    );
+
+    w.s.nodes
+        .restore(&c, new_node, NodeRestore::default())
+        .await
+        .unwrap();
+    deliver().await;
+    let typed = s.deps.typed.get(c.tenant, new_node).await.unwrap().unwrap();
+    assert_eq!(typed.state, ProviderState::Ready);
+    assert!(
+        engine
+            .app_roles(&row2.database_ref())
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.suspended),
+        "untrashing new-node target must resume app access"
+    );
+}
+
+/// On the Postgres store: `restore_status` checks `nodes.trashed_at` in
+/// Postgres, leaves a trashed database `suspended / in_trash` with app access suspended, and
+/// `HookKind::Restored` after untrashing gives both back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_restore_status_respects_trash_and_untrash(pool: sqlx::PgPool) {
+    use crate::databases::provider::{DatabaseProvider, NoPlatformCalls, ProviderDeps};
+    use crate::databases::tests::{row as db_row, seed_pg_database};
+    use crate::providers::store::{StoreReports, TypedNodeStore};
+    use crate::providers::{DeliveryId, HookDelivery, HookKind, Provider};
+
+    let store = Arc::new(crate::databases::PgDatabaseStore::new(pool.clone()));
+    let typed = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
+        pool.clone(),
+    ));
+    let columns = Arc::new(crate::databases::classes::postgres::PgColumnStore::new(
+        pool.clone(),
+    ));
+    let engine = Arc::new(ruum_dbengine::memory::MemoryEngine::new());
+    let shared: Arc<dyn DatabaseEngine> = engine.clone();
+    let (tenant, node, _) = seed_pg_database(&pool, "postgres").await;
+    let key = ruum_dbengine::PseudonymKey::from_bytes([1u8; 32]);
+    let created = engine
+        .create_database(
+            &NewDatabase {
+                tenant_id: tenant.0,
+                node_id: node.0,
+                engine_version: "17".into(),
+                extensions: vec![],
+                engine_name: None,
+            },
+            &key,
+        )
+        .await
+        .unwrap();
+    let mut row = db_row(tenant, node, ruum_dbengine::EngineKind::Postgres);
+    row.cluster = created.database.cluster.clone();
+    row.engine_name = created.database.engine_name.clone();
+    store.insert(&row, &created.roles).await.unwrap();
+    let app = engine
+        .create_app_role(
+            &row.database_ref(),
+            ruum_dbengine::RoleKind::AppRead,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+
+    let provider = DatabaseProvider::new(ProviderDeps {
+        engines: crate::databases::Engines {
+            postgres: Some(shared.clone()),
+            sqlite: Some(shared),
+        },
+        keys: Arc::new(crate::privacy::keys::TenantKeys::new(
+            Arc::new(crate::privacy::keys::MemoryTenantKeyStore::new()),
+            Arc::new(crate::privacy::keys::LocalKekWrapper::from_bytes(
+                &[7u8; 32],
+            )),
+        )),
+        store: store.clone(),
+        typed: typed.clone(),
+        platform: Arc::new(StoreReports::new(typed.clone(), Arc::new(NoPlatformCalls))),
+        masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+        columns,
+        max_branch_source_bytes: crate::databases::DatabaseSettings::default()
+            .max_branch_source_bytes,
+    });
+
+    // Mark node trashed in Postgres, then finish restore.
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+    )
+    .bind(tenant)
+    .bind(node)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    provider.restore_status(tenant, node, true).await.unwrap();
+    let row_after = typed.get(tenant, node).await.unwrap().unwrap();
+    assert_eq!(row_after.state, ProviderState::Suspended);
+    assert_eq!(row_after.reason.as_deref(), Some("in_trash"));
+    assert!(matches!(
+        engine
+            .app_credentials(&app.role_ref().unwrap(), Duration::from_secs(60))
+            .await,
+        Err(EngineError::PermissionDenied(ref m)) if m == "app_role_suspended"
+    ));
+
+    // Untrash in Postgres and deliver HookKind::Restored: both serving state and app access return.
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update nodes set trashed_at = null, trash_root = null where tenant_id = $1 and id = $2",
+    )
+    .bind(tenant)
+    .bind(node)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    provider
+        .deliver_hook(
+            DeliveryId::new(),
+            HookDelivery {
+                hook: HookKind::Restored,
+                tenant_id: tenant,
+                node_id: Some(node),
+                seq: None,
+                target_node_id: None,
+                data: None,
+                by: Actor::user(UserId::new()).into(),
+                at: crate::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let row_resumed = typed.get(tenant, node).await.unwrap().unwrap();
+    assert_eq!(row_resumed.state, ProviderState::Ready);
+    assert!(
+        engine
+            .app_roles(&row.database_ref())
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.suspended)
+    );
+}

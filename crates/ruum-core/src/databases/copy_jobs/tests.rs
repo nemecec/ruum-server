@@ -2067,3 +2067,214 @@ async fn postgres_copy_jobs_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
     assert_eq!(still.claim_token, Some(claim_token));
     assert!(still.engine_names.is_empty());
 }
+
+/// A status check or the reconciler never turns `updating` into `ready`
+/// while masking views are unbuilt (`lens_pending`) or while a migration holds its lock, across
+/// two servers and after a restart; once a server that died no longer holds the lock, the
+/// existing sweeps end `updating` so no database stays `updating` forever (card DBSAFE).
+#[tokio::test]
+async fn reconciler_preserves_updating_during_migration_and_lens_rebuild_across_servers() {
+    let t = T::new().await;
+    let node = t.src;
+    let tenant = t.tenant();
+    let other = t.other_server();
+    let db = &t.w.s.databases;
+
+    // 1. Masking views unbuilt (`lens_pending`): neither `get_typed_node_status` nor `reconcile`
+    // on either server turns `updating / lens_rebuild` into `ready`.
+    t.store()
+        .set_database_lens_pending(tenant, node, true)
+        .await
+        .unwrap();
+    db.mark_updating(
+        tenant,
+        node,
+        crate::databases::migrations::REASON_LENS_REBUILD,
+    )
+    .await
+    .unwrap();
+    for server in [t.server(), other.clone()] {
+        let got = server.get_typed_node_status(tenant, node).await.unwrap();
+        assert_eq!(got.state, ProviderState::Updating);
+        assert_eq!(
+            got.reason.as_deref(),
+            Some(crate::databases::migrations::REASON_LENS_REBUILD)
+        );
+        t.reconcile(&server).await;
+        assert_eq!(t.state(node).await, ProviderState::Updating);
+    }
+
+    // 2. Active migration holding the migration lock: `updating / migration` stays `updating`
+    // on both servers even when `lens_pending` is false.
+    t.store()
+        .set_database_lens_pending(tenant, node, false)
+        .await
+        .unwrap();
+    let lock = t
+        .store()
+        .lock_migrations(tenant, node, MINUTE)
+        .await
+        .unwrap();
+    db.mark_updating(tenant, node, crate::databases::migrations::REASON_MIGRATION)
+        .await
+        .unwrap();
+    for server in [t.server(), other.clone()] {
+        let got = server.get_typed_node_status(tenant, node).await.unwrap();
+        assert_eq!(got.state, ProviderState::Updating);
+        assert_eq!(
+            got.reason.as_deref(),
+            Some(crate::databases::migrations::REASON_MIGRATION)
+        );
+        t.reconcile(&server).await;
+        assert_eq!(t.state(node).await, ProviderState::Updating);
+    }
+
+    // The sweep leaves the mark of a schema change that runs now to that run.
+    t.store()
+        .set_database_lens_pending(tenant, node, true)
+        .await
+        .unwrap();
+    assert_eq!(db.sweep_lens_rebuilds().await.unwrap(), 0);
+    assert!(t.store().has_lens_pending(tenant, node).await.unwrap());
+    assert_eq!(t.state(node).await, ProviderState::Updating);
+    t.store()
+        .set_database_lens_pending(tenant, node, false)
+        .await
+        .unwrap();
+
+    // 3. Server died without leaving `lens_pending` (lock released): the reconciler returns the
+    // database to `ready`.
+    lock.release().await;
+    t.reconcile(&other).await;
+    assert_eq!(t.state(node).await, ProviderState::Ready);
+
+    // 4. Server died mid-migration with `lens_pending` set (lock released): reconciler keeps
+    // `updating` until the lens sweeper rebuilds the views and returns the database to `ready`.
+    t.store()
+        .set_database_lens_pending(tenant, node, true)
+        .await
+        .unwrap();
+    db.mark_updating(tenant, node, crate::databases::migrations::REASON_MIGRATION)
+        .await
+        .unwrap();
+    t.reconcile(&other).await;
+    assert_eq!(t.state(node).await, ProviderState::Updating);
+    assert_eq!(db.sweep_lens_rebuilds().await.unwrap(), 1);
+    assert!(!t.store().has_lens_pending(tenant, node).await.unwrap());
+    assert_eq!(t.state(node).await, ProviderState::Ready);
+}
+
+/// The same on the Postgres store: a second provider sharing the Postgres store
+/// preserves `updating` while `lens_pending` is set or while the advisory migration lock is held,
+/// and ends `updating` via the reconciler once the lock is released without `lens_pending`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_reconciler_preserves_updating_and_recovers_after_crash(pool: sqlx::PgPool) {
+    use crate::providers::store::TypedNodeStore;
+    let store = Arc::new(crate::databases::PgDatabaseStore::new(pool.clone()));
+    let typed = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
+        pool.clone(),
+    ));
+    let columns = Arc::new(crate::databases::classes::postgres::PgColumnStore::new(
+        pool.clone(),
+    ));
+    let (tenant, node, ver) = seed_pg_database(&pool, "postgres").await;
+    let db_row = row(tenant, node, EngineKind::Postgres);
+    store.insert(&db_row, &[]).await.unwrap();
+
+    let mk_provider = || {
+        let deps = ProviderDeps {
+            engines: Engines::memory(),
+            keys: Arc::new(crate::privacy::keys::TenantKeys::new(
+                Arc::new(crate::privacy::keys::MemoryTenantKeyStore::new()),
+                Arc::new(crate::privacy::keys::LocalKekWrapper::from_bytes(
+                    &[7u8; 32],
+                )),
+            )),
+            store: store.clone(),
+            typed: typed.clone(),
+            platform: Arc::new(StoreReports::new(typed.clone(), Arc::new(NoPlatformCalls))),
+            masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+            columns: columns.clone(),
+            max_branch_source_bytes: DatabaseSettings::default().max_branch_source_bytes,
+        };
+        Arc::new(DatabaseProvider::new(deps))
+    };
+    let server_b = mk_provider();
+    let mut reg = ProviderRegistry::new();
+    reg.register(server_b.clone()).unwrap();
+    let reconciler = Reconciler::new(typed.clone(), Arc::new(reg)).settled(Duration::ZERO);
+
+    let report = |state: ProviderState, generation: i64, reason: Option<&str>| {
+        crate::providers::ProviderStatus {
+            node_id: node,
+            state,
+            generation,
+            observed_version_id: Some(ver),
+            reason: reason.map(str::to_string),
+            message: None,
+            detail: None,
+            export: None,
+            at: crate::now(),
+        }
+    };
+
+    // Start ready, then mark `updating / lens_rebuild` with `lens_pending = true`.
+    typed
+        .report(tenant, &report(ProviderState::Ready, 1, None))
+        .await
+        .unwrap();
+    store
+        .set_database_lens_pending(tenant, node, true)
+        .await
+        .unwrap();
+    typed
+        .report(
+            tenant,
+            &report(
+                ProviderState::Updating,
+                2,
+                Some(crate::databases::migrations::REASON_LENS_REBUILD),
+            ),
+        )
+        .await
+        .unwrap();
+    reconciler.run_once().await.unwrap();
+    assert_eq!(
+        typed.get(tenant, node).await.unwrap().unwrap().state,
+        ProviderState::Updating
+    );
+
+    // Clear `lens_pending`, hold advisory migration lock, mark `updating / migration`.
+    store
+        .set_database_lens_pending(tenant, node, false)
+        .await
+        .unwrap();
+    let lock = store.lock_migrations(tenant, node, MINUTE).await.unwrap();
+    assert!(store.migration_lock_held(tenant, node).await.unwrap());
+    typed
+        .report(
+            tenant,
+            &report(
+                ProviderState::Updating,
+                3,
+                Some(crate::databases::migrations::REASON_MIGRATION),
+            ),
+        )
+        .await
+        .unwrap();
+    reconciler.run_once().await.unwrap();
+    assert_eq!(
+        typed.get(tenant, node).await.unwrap().unwrap().state,
+        ProviderState::Updating
+    );
+
+    // Releasing the lock (server died without leaving `lens_pending`) lets reconciler end
+    // `updating` back to `ready`.
+    lock.release().await;
+    assert!(!store.migration_lock_held(tenant, node).await.unwrap());
+    reconciler.run_once().await.unwrap();
+    assert_eq!(
+        typed.get(tenant, node).await.unwrap().unwrap().state,
+        ProviderState::Ready
+    );
+}

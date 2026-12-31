@@ -37,12 +37,12 @@ import {
   useToast,
 } from '../../ui'
 import { createRestorePoint, listRestorePoints, restoreDatabase, type Database, type RestorePoint } from './api'
-import { databasePath } from './helpers'
+import { databasePath, shownName } from './helpers'
 
 const NO_POINTS = { items: [] as RestorePoint[], next_cursor: null, window: null }
 
 function restorePointTitle(rp: RestorePoint): string {
-  if (rp.label) return rp.label
+  if (rp.label) return shownName(rp.label)
   return t('database.backups.reason', { reason: rp.reason })
 }
 
@@ -193,7 +193,7 @@ function CreateRestorePointDialog({
     setError(undefined)
     try {
       await createRestorePoint(tenantId, db.node.id, trimmed)
-      toast(t('database.backups.createdToast', { label: trimmed }))
+      toast(t('database.backups.createdToast', { label: shownName(trimmed) }))
       onCreated()
     } catch (err) {
       setError(err)
@@ -205,7 +205,7 @@ function CreateRestorePointDialog({
     <Dialog title={t('database.backups.nameMoment')} open onClose={() => !busy && onClose()}>
       <Stack as="form" gap={4} onSubmit={submit}>
         <Text tone="muted" size="sm">
-          {t('database.backups.nameMomentHelp', { db: db.node.name })}
+          {t('database.backups.nameMomentHelp', { db: shownName(db.node.name) })}
         </Text>
         <Field label={t('database.backups.labelField')}>
           <TextInput
@@ -252,6 +252,7 @@ function RestoreDatabaseDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
 
+  const dbName = shownName(db.node.name)
   const canSubmit = !busy && (target === 'new_node' || confirmedInPlace)
 
   async function submit(e: FormEvent) {
@@ -266,11 +267,11 @@ function RestoreDatabaseDialog({
         ...(target === 'new_node' && name.trim() ? { name: name.trim() } : {}),
       })
       if (target === 'new_node') {
-        toast(t('database.backups.restoredNewToast', { name: res.database.node.name }))
+        toast(t('database.backups.restoredNewToast', { name: shownName(res.database.node.name) }))
         onRestored()
         navigate(databasePath(tenantId, res.database.node.id))
       } else {
-        toast(t('database.backups.restoredInPlaceToast', { db: db.node.name }))
+        toast(t('database.backups.restoredInPlaceToast', { db: dbName }))
         onRestored()
       }
     } catch (err) {
@@ -284,7 +285,7 @@ function RestoreDatabaseDialog({
   }
 
   return (
-    <Dialog title={t('database.backups.restoreTitle', { db: db.node.name })} open size="md" onClose={() => !busy && onClose()}>
+    <Dialog title={t('database.backups.restoreTitle', { db: dbName })} open size="md" onClose={() => !busy && onClose()}>
       <Stack as="form" gap={4} onSubmit={submit}>
         <Text>
           {t('database.backups.restoreSummary', {
@@ -306,7 +307,7 @@ function RestoreDatabaseDialog({
               <Indent>
                 <Stack gap={2}>
                   <Text tone="muted" size="sm">
-                    {t('database.backups.targetNewHelp', { db: db.node.name })}
+                    {t('database.backups.targetNewHelp', { db: dbName })}
                   </Text>
                   <Field label={t('database.backups.newNameLabel')} hint={t('database.backups.newNameHint')}>
                     <TextInput
@@ -314,7 +315,7 @@ function RestoreDatabaseDialog({
                       value={name}
                       disabled={busy}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder={t('database.backups.newNamePlaceholder', { db: db.node.name })}
+                      placeholder={t('database.backups.newNamePlaceholder', { db: dbName })}
                     />
                   </Field>
                 </Stack>
@@ -329,17 +330,17 @@ function RestoreDatabaseDialog({
                 setTarget('in_place')
                 setConfirmedInPlace(false)
               }}
-              label={t('database.backups.targetInPlace', { db: db.node.name })}
+              label={t('database.backups.targetInPlace', { db: dbName })}
             />
             {target === 'in_place' && (
               <Indent>
                 <Stack gap={3}>
-                  <Note tone="warning">{t('database.backups.targetInPlaceWarn', { db: db.node.name })}</Note>
+                  <Note tone="warning">{t('database.backups.targetInPlaceWarn', { db: dbName })}</Note>
                   <Checkbox
                     checked={confirmedInPlace}
                     disabled={busy}
                     onChange={(e) => setConfirmedInPlace(e.target.checked)}
-                    label={t('database.backups.confirmInPlace', { db: db.node.name })}
+                    label={t('database.backups.confirmInPlace', { db: dbName })}
                   />
                 </Stack>
               </Indent>

@@ -11,13 +11,13 @@
 //! A connection goes back to the pool only after `DISCARD ALL`, and only when its request ended
 //! its transaction cleanly; any other connection is closed (decision 0004-14).
 
-use super::PostgresEngine;
 use super::errors::{internal, sqlstate};
 use super::lens::{ident, literal};
+use super::{PostgresConfig, PostgresEngine};
 use crate::error::EngineError;
 use crate::role::RoleKind;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{Connection, PgConnection, Row};
+use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -242,9 +242,20 @@ impl RolePool {
         engine: &PostgresEngine,
         force: bool,
     ) -> Result<String, EngineError> {
+        self.password_with(&engine.config, &engine.admin, force)
+            .await
+    }
+
+    /// [`Self::password`] using cloned config and admin pool handles (for streamed exports).
+    pub async fn password_with(
+        &self,
+        config: &PostgresConfig,
+        admin_pool: &PgPool,
+        force: bool,
+    ) -> Result<String, EngineError> {
         let mut creds = self.creds.lock().await;
         let now = OffsetDateTime::now_utc();
-        let margin = engine.config.connection_lifetime + std::time::Duration::from_secs(60);
+        let margin = config.connection_lifetime + std::time::Duration::from_secs(60);
         if !force
             && let Some(c) = creds.as_ref()
             && c.valid_until - now > margin
@@ -252,7 +263,7 @@ impl RolePool {
             return Ok(c.password.clone());
         }
         let password = hex::encode(rand::random::<[u8; 24]>());
-        let valid_until = now + engine.config.password_validity;
+        let valid_until = now + config.password_validity;
         let until = valid_until
             .format(&time::macros::format_description!(
                 "[year]-[month]-[day] [hour]:[minute]:[second]+00"
@@ -267,11 +278,14 @@ impl RolePool {
              alter role {role} password {pw} valid until {until}",
             db = ident(&self.database),
             sp = search_path(self.kind),
-            temp = engine.config.temp_file_limit_kb(self.kind),
+            temp = config.temp_file_limit_kb(self.kind),
             pw = literal(&password),
             until = literal(&until),
         );
-        let mut admin = engine.admin().await?;
+        let mut admin = admin_pool
+            .acquire()
+            .await
+            .map_err(|e| internal("connect as ruum_dbhost", e))?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *admin)
             .await
@@ -283,8 +297,9 @@ impl RolePool {
         Ok(password)
     }
 
-    /// After login: the role has only the platform's settings (decision 0004-34 c). Returns
-    /// whether it does, and the backend PID.
+    /// After login: the role has only the platform's settings (decision 0004-34 c). Checks this
+    /// role's own settings and database-wide defaults (`setrole = 0`), never settings of other
+    /// roles. Returns whether it matches, and the backend PID.
     async fn check_settings(
         &self,
         engine: &PostgresEngine,
@@ -296,8 +311,9 @@ impl RolePool {
                                      pg_catalog.unnest(r.setconfig) s
                                where r.setrole = (select oid from pg_catalog.pg_roles
                                                    where rolname = current_user)
-                                  or r.setdatabase = (select oid from pg_catalog.pg_database
-                                                       where datname = pg_catalog.current_database())),
+                                  or (r.setrole = 0
+                                      and r.setdatabase = (select oid from pg_catalog.pg_database
+                                                            where datname = pg_catalog.current_database()))),
                              '{}'::text[]) as settings,
                     pg_catalog.pg_backend_pid() as pid",
         )
