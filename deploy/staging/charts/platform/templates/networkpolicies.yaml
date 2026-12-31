@@ -114,6 +114,8 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels: { kubernetes.io/metadata.name: edge }
+          podSelector:
+            matchLabels: { app: ruum-edge }
       ports:
         - { protocol: TCP, port: 8080 }
 ---

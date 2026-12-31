@@ -139,22 +139,23 @@ current() {
   done
 }
 
+# Each node by its private address: the talosctl endpoints are the admin tunnel (127.0.0.1:1500N),
+# and the endpoint's apid relays to the node over the private network (the firewall closes the
+# public Talos API to everything but the build server).
+nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}')"
+[[ -n "$nodes" ]] || die "no nodes"
+
 if [[ $check_only == 1 ]]; then
   rc=0
   while IFS='=' read -r name ip; do
     [[ -n "$name" ]] || continue
     st="$(node_state "$ip")"
     if current "$st"; then log "$name current: $st"; else log "$name NOT current: $st (want $TALOS_VERSION $TALOS_SCHEMATIC $want_ext)"; rc=1; fi
-  done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}')
+  done <<<"$nodes"
   exit "$rc"
 fi
 
 bash "$HERE/check-capacity.sh"
-# Each node by its private address: the talosctl endpoints are the admin tunnel (127.0.0.1:1500N),
-# and the endpoint's apid relays to the node over the private network (the firewall closes the
-# public Talos API to everything but the build server).
-nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}')"
-[[ -n "$nodes" ]] || die "no nodes"
 while IFS='=' read -r name ip; do
   [[ -n "$name" ]] || continue
   [[ -n "$ip" ]] || die "no internal address for $name"

@@ -81,6 +81,8 @@
 #   not counted, a failed read fails closed, with a fake kubectl (tests/one-pod.sh);
 # - (card OPS-9) a changed Secret or CA restarts what reads it, the alarm before the Postgres CA
 #   ends, the renewal of Zitadel's token, the restore test, pinned actions (tests/ops9.sh);
+# - (card CISAFE) an image is scanned before it is public, and only a job that builds nothing may publish
+#   (tests/workflows.sh); a check that could not look fails, and scripts that run twice (tests/honest-checks.sh);
 # - (card RT-DEPLOY) ops/runtime-api-check.sh: the sandbox found by the app's identity only, the
 #   copied-token check with its pipe status and log line, the binding check with forged Hosts,
 #   with a fake kubectl and curl (tests/runtime-api-check.sh);
@@ -1152,7 +1154,7 @@ FK
   grep -qF "$(sed -n 's/^NODE22_BASE=//p' "$np")" "$STG/README.md" && ok "the netpol probe pulls the base image of README node22 step 5" || bad "NODE22_BASE of netpol-probe.sh differs from the README's base image"
   # Card REG-CAP: apply.sh adds the sweep user to the registry's htpasswd (also to a Secret made
   # before the card), restarts a running registry then, and gives only the server its password.
-  grep -qF 'htpasswd -nbB -C 10 ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD"' "$STG/k8s/apply.sh" &&
+  grep -qF 'registry_user ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD"' "$STG/k8s/apply.sh" &&
     grep -qF "! grep -q '^ruum-sweep:' <<<\"\$htpasswd_now\"" "$STG/k8s/apply.sh" &&
     grep -qF 'RUUM_SECRET_READERS=(ruum-registry/ruum-registry ' "$STG/ops/secret-readers.sh" &&
     grep -qF "printf 'sweep-password=%s\\n' \"\$STG_REGISTRY_SWEEP_PASSWORD\" | secret ruum ruum-registry-sweep" "$STG/k8s/apply.sh" &&
@@ -4043,16 +4045,12 @@ grep -qF 'check runtime-api "$out" "$T_PEER" open' "$np" && grep -qF 'check edge
   grep -qF 'check sandbox "$out" "$S_PEER_POD" closed' "$np" && grep -qF 'T_PEER=ruum-server-peer-tenant.ruum.svc.cluster.local:8496' "$np" &&
   ok "the netpol probe proves that the edge, the gateway and a sandbox cannot reach the peer tenant listener, and the runtime API can" || bad "the netpol probe misses a peer tenant listener path"
 
-# Card INFRA-48: images.yml waits for the pushed digest before the scan. The step's own script runs here
-# with a fake docker, which finds the digest at try $FOUND_AT.
+# Card INFRA-48: images.yml waits for the pushed digest before it attests it. The step's own script runs here
+# with a fake docker, which finds the digest at try $FOUND_AT. The order of the steps, the scan before the
+# push and the rights of the jobs: tests/workflows.sh (card CISAFE).
 im="$ROOT/.github/workflows/images.yml"
-steps="$(sed -n '/^  publish:/,$p' "$im" | grep -E '^      - (name|uses):|^        id: push')"
-lpush="$(grep -nF 'id: push' <<<"$steps" | cut -d: -f1)"
-lwait="$(grep -nF 'name: Wait for the pushed digest on ghcr.io' <<<"$steps" | cut -d: -f1)"
-lscan="$(grep -nF 'name: Scan the pushed digest' <<<"$steps" | cut -d: -f1)"
-[[ -n "$lpush" && "$lwait" == $((lpush + 1)) && "$lscan" == $((lwait + 1)) ]] &&
-  grep -qF 'DIGEST: ${{ steps.push.outputs.digest }}' "$im" && ok "images.yml: push, wait for the digest, scan" || bad "images.yml: the wait is missing or out of order"
-[[ "$(grep -c 'exit-code: "1"' "$im")" == 2 ]] && ! grep -q 'continue-on-error' "$im" && ok "images.yml: a finding of a scan still fails the job" || bad "images.yml: a scan does not fail the job"
+bash "$HERE/workflows.sh" || bad "workflows: tests/workflows.sh failed (above)"
+bash "$HERE/honest-checks.sh" || bad "honest-checks: tests/honest-checks.sh failed (above)"
 dw="$(mktemp -d)"
 awk '/- name: Wait for the pushed digest/ {on = 1} on && /^        run: \|/ {body = 1; next} body && !/^          / {exit} body {print substr($0, 11)}' "$im" >"$dw/step.sh"
 printf '#!/usr/bin/env bash\necho "$*" >>"$DW/calls"\n[[ "$(wc -l <"$DW/calls")" -ge $FOUND_AT ]] || { echo "ERROR: not found" >&2; exit 1; }\n' >"$dw/docker"
@@ -4061,7 +4059,7 @@ chmod +x "$dw/docker" "$dw/sleep"
 digest_wait() { : >"$dw/calls"; rc=0; out="$(PATH="$dw:$PATH" DW="$dw" FOUND_AT="$1" IMAGE=ghcr.io/x/y DIGEST="$2" bash -e "$dw/step.sh" 2>&1)" || rc=$?; calls="$(wc -l <"$dw/calls" | tr -d ' ')"; }
 d="sha256:$(printf '%064d' 0)"
 digest_wait 3 "$d"
-[[ "$rc:$calls" == 0:3 && "$out" != *"not found"* ]] && grep -qxF "buildx imagetools inspect ghcr.io/x/y@$d" "$dw/calls" && ok "images.yml: a digest that comes at the third try goes on to the scan" || bad "images.yml: the wait for a late digest (exit $rc, $calls tries): $out"
+[[ "$rc:$calls" == 0:3 && "$out" != *"not found"* ]] && grep -qxF "buildx imagetools inspect ghcr.io/x/y@$d" "$dw/calls" && ok "images.yml: a digest that comes at the third try goes on to the attestation" || bad "images.yml: the wait for a late digest (exit $rc, $calls tries): $out"
 digest_wait 99 "$d"
 [[ "$rc:$calls" == 1:6 && "$out" == *"not found"*"did not become readable on ghcr.io"* ]] && ok "images.yml: a digest that never comes fails the job" || bad "images.yml: a digest that never comes (exit $rc, $calls tries): $out"
 digest_wait 1 "main"

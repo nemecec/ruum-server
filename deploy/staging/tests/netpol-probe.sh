@@ -66,7 +66,11 @@ no_room_json() {
   fi
 }
 case "$1 $2" in
-  "create namespace" | "label namespace" | "delete namespace") exit 0 ;;
+  "create namespace" | "label namespace" | "delete namespace")
+    # FAKE_NS_STUCK: the namespace of the run before stays. FAKE_NS_REFUSED: this verb fails.
+    if [[ "$1" == delete && "$*" == *--wait=true* && -n "${FAKE_NS_STUCK:-}" ]]; then echo "error: timed out waiting for the condition on namespaces/netpol-probe" >&2; exit 1; fi
+    if [[ "$1" == "${FAKE_NS_REFUSED:-}" ]]; then echo "Error from server (Forbidden): namespaces is forbidden" >&2; exit 1; fi
+    exit 0 ;;
   "delete pod") rm -f "$S/made-$3"; exit 0 ;;
   "get pods")
     case "$*" in
@@ -325,6 +329,16 @@ has "FAIL sandbox -> :8493: not checked: its address could not be read" "a targe
 has "FAIL sandbox -> None:8493: not checked: its address could not be read" "nor is a Service without an address"
 has "PASS sandbox -> 10.0.0.7:8493 closed" "an address that was read is checked"
 has "fail=0 unrun=1" "and the run says that a check could not run"
+
+echo "== netpol-probe.sh: its namespace (card CISAFE)"
+probe ns-stuck FAKE_NS_STUCK=1
+code 3 "a namespace of the run before that does not go away is a check that could not run"
+has "does not go away: error: timed out" "says why"
+[[ ! -e "$S/answered" ]] && ok "netpol-probe: nothing is probed in a namespace that ends" || bad "netpol-probe: probes in a namespace that ends"
+for v in create label; do
+  probe "ns-$v" FAKE_NS_REFUSED=$v
+  code 3 "a namespace that '$v' cannot set up is a check that could not run"
+done
 
 echo "== netpol-probe.sh: settings"
 probe octal FAKE_NO_ROOM_POD=probe NETPOL_PROBE_ROOM_WAIT=0090 NETPOL_PROBE_ROOM_PAUSE=0080

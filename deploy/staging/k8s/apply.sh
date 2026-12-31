@@ -594,6 +594,9 @@ if [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" && -n "${STG_REGISTRY_PUSH_PASSWORD:-
     die "STG_REGISTRY_PULL_PASSWORD and STG_REGISTRY_PUSH_PASSWORD must be 32 or more letters and digits"
   [[ -z "${STG_REGISTRY_SWEEP_PASSWORD:-}" || "$STG_REGISTRY_SWEEP_PASSWORD" =~ ^[A-Za-z0-9]{32,}$ ]] ||
     die "STG_REGISTRY_SWEEP_PASSWORD must be 32 or more letters and digits"
+  # registry_user NAME PASSWORD: its line of the htpasswd file. The password goes in on stdin (-i): the
+  # arguments of a process are open to every other process of the machine.
+  registry_user() { printf '%s\n' "$2" | htpasswd -niB -C 10 "$1" | head -1; }
   # bcrypt salts are random: the Secret is made once (delete it to rotate the passwords), and
   # made again when it lacks the sweep user (card REG-CAP) and its password is given.
   htpasswd_now="$(k -n ruum-registry get secret ruum-registry-auth -o jsonpath='{.data.htpasswd}' 2>/dev/null |
@@ -601,10 +604,10 @@ if [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" && -n "${STG_REGISTRY_PUSH_PASSWORD:-
   if [[ -z "$htpasswd_now" ]] ||
     { [[ -n "${STG_REGISTRY_SWEEP_PASSWORD:-}" ]] && ! grep -q '^ruum-sweep:' <<<"$htpasswd_now"; }; then
     {
-      htpasswd -nbB -C 10 ruum-pull "$STG_REGISTRY_PULL_PASSWORD" | head -1
-      htpasswd -nbB -C 10 ruum-push "$STG_REGISTRY_PUSH_PASSWORD" | head -1
+      registry_user ruum-pull "$STG_REGISTRY_PULL_PASSWORD"
+      registry_user ruum-push "$STG_REGISTRY_PUSH_PASSWORD"
       if [[ -n "${STG_REGISTRY_SWEEP_PASSWORD:-}" ]]; then
-        htpasswd -nbB -C 10 ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD" | head -1
+        registry_user ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD"
       fi
     } | k create secret generic ruum-registry-auth -n ruum-registry --from-file=htpasswd=/dev/stdin \
       --dry-run=client -o yaml | k apply -f - >/dev/null

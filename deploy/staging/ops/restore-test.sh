@@ -17,7 +17,8 @@
 # five writes its time to the ConfigMap data/restore-test, which status.sh shows.
 #
 # It changes: the row in ruum_ops.restore_marker of the live database (a schema of its own, owned by
-# postgres, one row), one WAL switch, and the temporary cluster and Job, which it deletes. About
+# postgres, one row), one WAL switch, the Lease data/pg-restore-test (one run at a time), and the
+# temporary cluster and Job. It deletes the last three, and only those of its own run. About
 # 0.8 GB of memory for a few minutes. It prints counts, no row, tenant or object name.
 #
 # The full disaster-recovery rehearsal is `up.sh --apply --restore-from <generation>` on a new
@@ -40,6 +41,24 @@ gen="$(k get cluster pg -o jsonpath='{.spec.plugins[0].parameters.serverName}')"
 image="$(k get cluster pg -o jsonpath='{.spec.imageName}')"
 live="$(k get cluster pg -o jsonpath='{.status.currentPrimary}')"
 [[ "$gen" =~ ^pg-[0-9]{12}$ && -n "$image" && "$live" =~ ^pg-[0-9]+$ ]] || die "cannot read the live cluster pg"
+run="$(openssl rand -hex 8)"
+[[ "$run" =~ ^[0-9a-f]{16}$ ]] || die "cannot name this run"
+MINE="ruum.space/restore-run=$run"
+job="restore-test-$(date -u +%Y%m%d%H%M%S)"
+cleanup() {
+  k delete cluster -l "$MINE" --wait=false >/dev/null 2>&1 || log "look for a left cluster and delete it by hand: kubectl -n data delete cluster -l $MINE"
+  kubectl -n ops delete job "$job" --wait=false --ignore-not-found >/dev/null 2>&1 || true
+  k delete lease -l "$MINE" >/dev/null 2>&1 || log "delete it by hand: kubectl -n data delete lease -l $MINE"
+}
+trap cleanup EXIT
+# One run at a time: two would share the marker and the name pg-restore. `create` fails when the object is
+# there, `apply` would take the other run's.
+k create -f - >/dev/null <<YAML || die "cannot take the Lease pg-restore-test (held since $(k get lease pg-restore-test --ignore-not-found -o 'jsonpath={.spec.acquireTime}' 2>/dev/null || true)): another run is active, or one was killed. When no run is active: kubectl -n data delete lease pg-restore-test"
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata: { name: pg-restore-test, namespace: data, labels: { ruum.space/restore-run: "$run" } }
+spec: { holderIdentity: "$run", acquireTime: "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)" }
+YAML
 left="$(k get cluster pg-restore --ignore-not-found -o name)" || die "cannot look for an older pg-restore"
 [[ -z "$left" ]] || die "a cluster pg-restore exists (another run, or one that was killed). When no run is active: kubectl -n data delete cluster pg-restore"
 
@@ -50,19 +69,14 @@ q "$live" ruum "create schema if not exists ruum_ops; create table if not exists
   die "cannot write the marker into the live database"
 bash "$HERE/check-backup.sh" --wal-only || die "the WAL with the marker was not archived"
 
-job="restore-test-$(date -u +%Y%m%d%H%M%S)"
-cleanup() {
-  k delete cluster pg-restore --wait=false --ignore-not-found >/dev/null 2>&1 || log "delete it by hand: kubectl -n data delete cluster pg-restore"
-  kubectl -n ops delete job "$job" --wait=false --ignore-not-found >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 log "restoring $gen into data/pg-restore"
-k apply -f - >/dev/null <<YAML
+k create -f - >/dev/null <<YAML || die "cannot make the temporary cluster"
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
   name: pg-restore
   namespace: data
+  labels: { ruum.space/restore-run: "$run" }
 spec:
   instances: 1
   imageName: $image

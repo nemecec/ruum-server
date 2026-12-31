@@ -292,7 +292,8 @@ that Zitadel made with the first token is not used and ends by itself.
 ### Restore test
 
 Run it monthly and before the first real user. It writes one marker row into the live database (the
-schema `ruum_ops`), and deletes its temporary cluster `data/pg-restore` at the end. Every difference and
+schema `ruum_ops`), and deletes its temporary cluster `data/pg-restore` at the end. One run at a time (the Lease
+`data/pg-restore-test`); a run deletes only what carries its own label. Every difference and
 every check that could not run is a failure. It needs at least five chunks older than two days in
 the live system. When garbage collection removes a sampled chunk during the run, the test fails too:
 run it again. It does not restore files: no script copies
@@ -358,7 +359,8 @@ the platform step installs the manifests and the deploy controller of this check
    `build <image> (no push)` must have run and passed (card OPS-7: run 27's main passed ci, but
    two images did not compile). `images.yml` builds every image on each push of a branch named
    `integ*`, `rel*`, `ops*` or `s3*`; on another branch it builds only when the branch changes a
-   file of the images, so the release of such a branch stops here.
+   file of the images, so the release of such a branch stops here. On main the same jobs build and
+   scan; then the job `publish` pushes those archives, only when every image passed.
 4. Fast-forward main to `<sha>` and push it. If main moved and cannot fast-forward, the script
    stops: rebase the branch and release again.
 5. Wait for the `ci` run of the push to main.
@@ -1900,7 +1902,7 @@ backup bucket; they cost cents and go with `destroy.sh --purge-backups`.
 | S-4 | Certificates, ACME account keys and challenge tokens in Secrets of the `edge` namespace (backlog O-26); only the edge's ServiceAccount `ruum-edge` has a Role on them; no Hetzner key in the edge. **Since backlog O-34 (decision 0008-2) the deployer cannot read a Secret through any path**: it may only create release requests (ConfigMaps in `ruum-deploy`) and read them, `ruum/ruum-release` and the state of the workloads; it creates no Pod, Job, Deployment, DaemonSet or other workload, uses no pod subresource, reads no Secret, gets no token ("The deploy controller"; `ops/rbac-check.sh` static in CI and live after every platform step). Before O-34 it could read every Secret of `ruum` and `edge` through pods it created (Kimi review of O-25, finding 1; backlog O-29 corrected). The deploy controller now holds those rights, in its own namespace, running only an image of main installed by digest. Until the move to the controller is done on live staging ("Moving live staging to the deploy controller"), the deployer kubeconfig stays on the person's Mac. |
 | S-5 | rclone crypt for the blob copy; provider-side encryption stated for CNPG; HTTPS endpoints only. |
 | S-6 | Generated secrets in `secrets.env` (`secrets-init.sh`); `--restore-from`. |
-| S-7 | Deploy by digest; provenance attestation checked; Trivy scans vulnerabilities and secrets in the layers before the push. |
+| S-7 | Deploy by digest; provenance attestation checked; Trivy scans vulnerabilities and secrets in the layers before the push. The job that publishes builds nothing and runs no code of the repository; it pushes the scanned archive, attests its digest and moves the tag `main` last. |
 | S-8 | Proxy protocol only from the LB subnet; CAA on both staging names; HSTS without preload; smoke checks for HSTS, 403 and unknown hosts. |
 | S-9 | Pod Security `restricted` on every Ruum namespace (Talos default and labels); non-root, read-only root file systems. |
 | C-1 | `stg-4` priced at EUR 7.43; `node_count` 3 or 4 only. |

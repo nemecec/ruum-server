@@ -94,7 +94,7 @@ spec:
           emptyDir: { sizeLimit: 1Mi }
           {{- end }}
         - name: token
-          secret: { secretName: ruum-egress, items: [{ key: control-token, path: control-token }] }
+          secret: { secretName: ruum-egress, items: [{ key: control-token, path: control-token }], defaultMode: 0440 }
 ---
 apiVersion: v1
 kind: Service

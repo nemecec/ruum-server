@@ -62,4 +62,5 @@ spec:
                 - { name: tmp, mountPath: /tmp }
           volumes:
             - name: tmp
-              emptyDir: {}
+              # Only rclone.conf: rclone holds the parts of an upload in memory.
+              emptyDir: { sizeLimit: 64Mi }
