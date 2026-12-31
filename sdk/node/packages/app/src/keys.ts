@@ -10,9 +10,11 @@
  *    a restart;
  * 3. an HTTPS GET of `<RUUM_ISSUER>/.well-known/app-jwks.json`, through `HTTPS_PROXY` when set.
  *
- * Only Ed25519 keys with a `kid` are kept, at most {@link MAX_KEYS}. A fetch for an unknown
- * `kid` happens at most once per `minRefreshMs`, so a flood of made-up `kid`s cannot make the app
- * fetch in a loop.
+ * Only Ed25519 keys with a `kid` are kept, at most {@link MAX_KEYS}. A URL key set refreshes on
+ * an unknown `kid` (at most once per `minRefreshMs`) and when the last good fetch is at least
+ * `maxAgeMs` old, so a key that leaves the set stops being trusted within a bounded time. If a
+ * refresh fails, the last good set stays usable for `staleGraceMs` past `maxAgeMs` while retries
+ * continue, and fails closed after that.
  */
 
 import { readFileSync } from "node:fs";
@@ -26,6 +28,13 @@ export const MAX_KEYS = 16;
 export const MAX_JWKS_BYTES = 64 * 1024;
 /** The default shortest time between two refreshes, in milliseconds. */
 export const DEFAULT_MIN_REFRESH_MS = 30_000;
+/** How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds (5 minutes). */
+export const DEFAULT_MAX_AGE_MS = 5 * 60_000;
+/**
+ * Extra time past {@link DEFAULT_MAX_AGE_MS} that a previously fetched URL key set stays usable
+ * while refreshes fail, in milliseconds (10 minutes; 15 minutes total from the last good fetch).
+ */
+export const DEFAULT_STALE_GRACE_MS = 10 * 60_000;
 /** The default shortest time between two reads of the key set file, in milliseconds. */
 export const FILE_REFRESH_MS = 5_000;
 
@@ -62,6 +71,16 @@ export interface KeySetOptions {
   url?: string | undefined;
   /** The shortest time between two refreshes, in milliseconds. Default 30 s; 5 s for a file. */
   minRefreshMs?: number;
+  /**
+   * How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds.
+   * Default 5 min. With 0 every lookup fetches.
+   */
+  maxAgeMs?: number;
+  /**
+   * Extra time past `maxAgeMs` that a previously fetched URL key set stays usable while refreshes
+   * fail, in milliseconds. Default 10 min (15 min total from the last good fetch).
+   */
+  staleGraceMs?: number;
   /** Replaces the HTTPS GET (tests). Returns the body text. */
   fetchText?: (url: string) => Promise<string>;
   /** The clock in milliseconds (tests). */
@@ -111,17 +130,33 @@ export class DevKeyError extends Error {
   }
 }
 
+function nonNegativeMs(name: string, value: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative finite number`);
+  }
+  return value;
+}
+
 /** Holds the verification keys and refreshes them, with a bound and a rate limit. */
 export class KeySet {
   private keys = new Map<string, KeyObject>();
   private lastRefreshMs = Number.NEGATIVE_INFINITY;
+  private lastSuccessMs = Number.NEGATIVE_INFINITY;
+  private lastRefreshOk = false;
   private inflight: Promise<void> | null = null;
   private readonly minRefreshMs: number;
+  private readonly maxAgeMs: number;
+  private readonly staleGraceMs: number;
   private readonly nowMs: () => number;
   private readonly allowDev: boolean;
 
   constructor(private readonly options: KeySetOptions) {
-    this.minRefreshMs = options.minRefreshMs ?? (options.file && !options.jwks ? FILE_REFRESH_MS : DEFAULT_MIN_REFRESH_MS);
+    this.minRefreshMs = nonNegativeMs(
+      "minRefreshMs",
+      options.minRefreshMs ?? (options.file && !options.jwks ? FILE_REFRESH_MS : DEFAULT_MIN_REFRESH_MS),
+    );
+    this.maxAgeMs = nonNegativeMs("maxAgeMs", options.maxAgeMs ?? DEFAULT_MAX_AGE_MS);
+    this.staleGraceMs = nonNegativeMs("staleGraceMs", options.staleGraceMs ?? DEFAULT_STALE_GRACE_MS);
     this.nowMs = options.nowMs ?? Date.now;
     this.allowDev = options.allowDevKeys === true;
     if (options.jwks) {
@@ -155,7 +190,13 @@ export class KeySet {
       ? await this.options.fetchText(url)
       : await httpsGet(url, { maxBytes: MAX_JWKS_BYTES, timeoutMs: 5000 });
     if (Buffer.byteLength(text) > MAX_JWKS_BYTES) throw new Error("the key set is too large");
-    this.keys = keysFromJwks(parseStrictJson(text), this.allowDev);
+    const parsed = parseStrictJson(text);
+    if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { keys?: unknown }).keys)) {
+      throw new Error("the key set is not a JSON Web Key Set");
+    }
+    this.keys = keysFromJwks(parsed, this.allowDev);
+    this.lastSuccessMs = this.nowMs();
+    this.lastRefreshOk = true;
   }
 
   /**
@@ -163,9 +204,8 @@ export class KeySet {
    * has no usable key changes nothing: the last good set stays.
    */
   private rereadFile(file: string): void {
-    const now = this.nowMs();
-    if (now - this.lastRefreshMs < this.minRefreshMs) return;
-    this.lastRefreshMs = now;
+    if (this.refreshedLately()) return;
+    this.lastRefreshMs = this.nowMs();
     try {
       const keys = keysFromJwks(this.readFile(file), this.allowDev);
       if (keys.size > 0) this.keys = keys;
@@ -174,16 +214,31 @@ export class KeySet {
     }
   }
 
-  /** Refreshes now unless the last refresh was less than `minRefreshMs` ago. */
+  /** Whether the last refresh was less than `minRefreshMs` ago. A clock that was set back says no. */
+  private refreshedLately(): boolean {
+    const since = this.nowMs() - this.lastRefreshMs;
+    return since >= 0 && since < this.minRefreshMs;
+  }
+
+  /** Whether the last good fetch is less than `maxAgeMs` old. A clock that was set back says no. */
+  private isFresh(): boolean {
+    const age = this.nowMs() - this.lastSuccessMs;
+    return age >= 0 && age < this.maxAgeMs;
+  }
+
+  /**
+   * Refreshes now unless the last refresh was less than `minRefreshMs` ago. A set that only got
+   * too old (its last refresh worked) does not wait: `maxAgeMs` itself limits those fetches.
+   */
   private refresh(): Promise<void> {
-    if (this.options.jwks) return Promise.resolve();
     if (this.inflight) return this.inflight;
-    const now = this.nowMs();
-    if (now - this.lastRefreshMs < this.minRefreshMs) return Promise.resolve();
-    this.lastRefreshMs = now;
+    const tooOld = this.lastRefreshOk && !this.isFresh();
+    if (!tooOld && this.refreshedLately()) return Promise.resolve();
+    this.lastRefreshMs = this.nowMs();
     this.inflight = this.load()
       .catch(() => {
-        // Keep the old keys; the caller sees an unknown kid. Never log the key set.
+        this.lastRefreshOk = false;
+        // Keep the last good set during the stale grace window. Never log the key set.
       })
       .finally(() => {
         this.inflight = null;
@@ -191,18 +246,31 @@ export class KeySet {
     return this.inflight;
   }
 
+  /** Whether the refreshes fail and the last good fetch is too old to be used any more. */
+  private isExpired(): boolean {
+    if (this.lastRefreshOk) return false;
+    const age = this.nowMs() - this.lastSuccessMs;
+    return age < 0 || age >= this.maxAgeMs + this.staleGraceMs;
+  }
+
   /**
    * The key of `kid`. A key set file is read again at most once per interval, for a known `kid`
-   * too; a key set URL is fetched at most once per interval, for an unknown `kid` only.
+   * too; a key set URL is fetched at most once per `minRefreshMs`, on an unknown `kid` or once
+   * the cached set reaches `maxAgeMs`, and fails closed past `maxAgeMs + staleGraceMs`.
    */
   async get(kid: string): Promise<KeyObject | undefined> {
-    if (this.options.file && !this.options.jwks) {
+    if (this.options.jwks) return this.keys.get(kid);
+    if (this.options.file) {
       this.rereadFile(this.options.file);
       return this.keys.get(kid);
     }
     const k = this.keys.get(kid);
-    if (k) return k;
+    if (k && this.isFresh()) return k;
     await this.refresh();
+    if (this.isExpired()) {
+      this.keys.clear();
+      return undefined;
+    }
     return this.keys.get(kid);
   }
 

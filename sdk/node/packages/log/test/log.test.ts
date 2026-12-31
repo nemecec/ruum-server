@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createLogger, HIDDEN, TOO_LONG, type Sink } from "../src/index.js";
+import { BINARY, createLogger, HIDDEN, TOO_LONG, type Sink } from "../src/index.js";
 
 function capture(): { sink: Sink; lines: () => Record<string, unknown>[]; raw: () => string } {
   let out = "";
@@ -65,19 +65,27 @@ test("denied field names are written as the hidden marker, also nested, also in 
   assert.equal((b?.["fields"] as Record<string, unknown>)["sessionId"], HIDDEN);
 });
 
-test("a denied getter is never read", () => {
+test("a denied getter is never read, also in createLogger and child", () => {
   const c = capture();
-  const log = createLogger({ sink: c.sink, now: fixed });
   let read = false;
-  const fields = Object.defineProperty({}, "token", {
-    enumerable: true,
-    get() {
-      read = true;
-      return "x";
-    },
-  });
-  log.info("t", fields);
+  const makeDenied = (name: string) =>
+    Object.defineProperty({}, name, {
+      enumerable: true,
+      get() {
+        read = true;
+        throw new Error("getter called");
+      },
+    });
+  const log = createLogger({ sink: c.sink, now: fixed, fields: makeDenied("apiKey") });
+  log.info("t", makeDenied("token"));
+  const child = log.child(makeDenied("password"));
+  child.info("c", { ok: 1 });
   assert.equal(read, false);
+  const [a, b] = c.lines();
+  assert.equal((a?.["fields"] as Record<string, unknown>)["apiKey"], HIDDEN);
+  assert.equal((a?.["fields"] as Record<string, unknown>)["token"], HIDDEN);
+  assert.equal((b?.["fields"] as Record<string, unknown>)["password"], HIDDEN);
+  assert.equal((b?.["fields"] as Record<string, unknown>)["ok"], 1);
 });
 
 test("levels follow OTel severities and the minimum level", () => {
@@ -168,4 +176,88 @@ test("a string over the limit is dropped whole, never cut, so no prefix of a sec
   const [b] = c2.lines();
   assert.equal((b?.["fields"] as Record<string, unknown>)["detail"], secret);
   assert.equal((b?.["fields"] as Record<string, unknown>)["short"], "ok");
+});
+
+test("non-string templates obey the length limit, binary templates become [binary], and unreadable templates do not throw", () => {
+  const c = capture();
+  const log = createLogger({ sink: c.sink, now: fixed });
+  log.error(new Error("S".repeat(10_000)) as unknown as string);
+  log.info(Object.create(null) as unknown as string);
+  log.info({ toString() { throw new Error("boom"); } } as unknown as string);
+  log.info(Buffer.from("raw-bytes-1") as unknown as string);
+  const raw = c.raw();
+  assert.ok(!raw.includes("SSSS"));
+  assert.ok(!raw.includes("raw-bytes-1"));
+  assert.deepEqual(
+    c.lines().map((l) => l["template"]),
+    [TOO_LONG, "[unreadable]", "[unreadable]", BINARY],
+  );
+});
+
+test("binary values become [binary] and oversized bigints or keys are bounded", () => {
+  const c = capture();
+  const log = createLogger({ sink: c.sink, now: fixed });
+  log.info("raw", {
+    buf: Buffer.from("abc"),
+    u8: new Uint8Array([1, 2, 3]),
+    ab: new ArrayBuffer(4),
+    dv: new DataView(new ArrayBuffer(4)),
+    list: [Buffer.from("xyz")],
+    big: 10n ** 9000n,
+    ["k".repeat(9000)]: 1,
+    ok: "yes",
+  });
+  log.info("non-object-fields", Buffer.from("abc") as unknown as Record<string, unknown>);
+  const raw = c.raw();
+  assert.ok(!raw.includes('"0":97'));
+  assert.ok(!raw.includes("abc"));
+  assert.ok(!raw.includes("xyz"));
+  const [a, b] = c.lines();
+  assert.deepEqual(a?.["fields"], {
+    buf: BINARY,
+    u8: BINARY,
+    ab: BINARY,
+    dv: BINARY,
+    list: [BINARY],
+    big: TOO_LONG,
+    ok: "yes",
+  });
+  assert.deepEqual(b?.["fields"], {});
+});
+
+test("fields of createLogger are read for each line, child() takes its fields when it is called", () => {
+  const c = capture();
+  let n = 0;
+  const log = createLogger({
+    sink: c.sink,
+    now: fixed,
+    fields: {
+      get line() {
+        return ++n;
+      },
+    },
+  });
+  log.info("a");
+  log.info("b");
+  const own = { step: "one" };
+  const child = log.child(own);
+  own.step = "two";
+  child.info("c");
+  child.info("d");
+  assert.deepEqual(
+    c.lines().map((l) => l["fields"]),
+    [{ line: 1 }, { line: 2 }, { line: 3, step: "one" }, { line: 3, step: "one" }],
+  );
+});
+
+test("fields of the logger do not push out the fields of the call, and a chain of children stays bounded", () => {
+  const c = capture();
+  const many = (prefix: string, count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`${prefix}${i}`, i]));
+  let log = createLogger({ sink: c.sink, now: fixed, fields: many("a", 90) });
+  log.info("x", many("b", 90));
+  log.info("y", ["first"] as unknown as Record<string, unknown>);
+  for (let i = 0; i < 10; i++) log = log.child(many(`c${i}_`, 50));
+  log.info("z");
+  const counts = c.lines().map((l) => Object.keys(l["fields"] as object).length);
+  assert.deepEqual(counts, [180, 91, 100]);
 });

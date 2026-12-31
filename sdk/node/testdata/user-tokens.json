@@ -286,6 +286,84 @@
       ],
       "live": "accept",
       "preview": "wrong_audience"
+    },
+    {
+      "name": "anonymous",
+      "gateway_signs": true,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "anonymous:visit1",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "anonymous",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-anon"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhbm9ueW1vdXM6dmlzaXQxIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiYW5vbnltb3VzIiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtYW5vbiJ9",
+        "Pqxa-h5c6kh4I-Ks6GKUklRm43UQ9FPOy-FIJqmBsLfk7inlKFuEAFhTAkvEh_iSczN7LtpiLcQVP4v1CC67DQ"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "anonymous": true
+    },
+    {
+      "name": "anonymous actor",
+      "gateway_signs": true,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "pairwise:6f2c9a81d4",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "anonymous",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-anon-actor"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiYW5vbnltb3VzIiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtYW5vbi1hY3RvciJ9",
+        "KpqlWSJjOhPKqHwHIQgc78HhpdoWdHxNfgl2ABOnkG_2UNcK9uwME6eunlan22YrWINGQqaWKyP-Fu8vulgKAQ"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "anonymous": true
+    },
+    {
+      "name": "anonymous sub",
+      "gateway_signs": true,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "anonymous:visit2",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "user",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-anon-sub"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhbm9ueW1vdXM6dmlzaXQyIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoidXNlciIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWFub24tc3ViIn0",
+        "tpwvm_WpV58aUtgwVBhus5a4bWh2VvZTtNR_Hhrr2CyeL3HejkYYIJFygp26UTxF6gOR66apWoF11Nct3DgsDQ"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "anonymous": true
     }
   ]
 }

@@ -24,7 +24,16 @@ export {
   type RuumUser,
   type VerifierConfig,
 } from "./verify.js";
-export { KeySet, keysFromJwks, type Jwks, type KeySetOptions } from "./keys.js";
+export {
+  DEFAULT_MAX_AGE_MS,
+  DEFAULT_MIN_REFRESH_MS,
+  DEFAULT_STALE_GRACE_MS,
+  FILE_REFRESH_MS,
+  KeySet,
+  keysFromJwks,
+  type Jwks,
+  type KeySetOptions,
+} from "./keys.js";
 export { ruumUser, withRuumUser, type MiddlewareOptions, type RequestWithUser } from "./middleware.js";
 export {
   DEFAULT_TOKEN_FILE,

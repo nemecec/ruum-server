@@ -52,11 +52,11 @@ export interface DevTokenInput {
     /** `live` or `preview`. Default: `preview` when the audience is a preview, else `live`. */
     env?: string;
     roles?: string[];
-    /** Default `pairwise:dev-user`. */
+    /** Default `pairwise:dev-user`, or `anonymous:<uuid>` when `actor` is `"anonymous"`. */
     sub?: string;
     /** Default `dev`. */
     tenant?: string;
-    /** Default `user`. */
+    /** Default `user`, or `anonymous` when `sub` starts with `anonymous:`. */
     actor?: string;
     nodeRoles?: Record<string, string>;
     /** Default {@link DEV_ISSUER}. */

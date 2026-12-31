@@ -490,3 +490,32 @@ test("isOwnJob reads the verified claims, not what the app changed, and refuses 
   assert.equal(isOwnJob(undefined), false);
   assert.equal(isOwnJob(null), false);
 });
+
+test("user.anonymous is true when actor is anonymous, sub starts with anonymous:, or both", async () => {
+  const v = verifier();
+  for (const [label, over] of [
+    ["both", { actor: "anonymous", sub: "anonymous:visit1", roles: [] }],
+    ["actor only", { actor: "anonymous", sub: "pairwise:visitor1", roles: [] }],
+    ["sub only", { actor: "user", sub: "anonymous:visit1", roles: [] }],
+  ] as [string, Record<string, unknown>][]) {
+    const user = await v.verify(token(claims(over)));
+    assert.equal(user.anonymous, true, label);
+  }
+  assert.equal((await v.verify(token(claims()))).anonymous, false, "signed-in user");
+});
+
+test("UserTokenVerifier refreshes a URL key set once maxAgeMs elapses", async () => {
+  let clock = NOW;
+  let current = { keys: [...jwksOf(key).keys, ...jwksOf(otherKey).keys] };
+  const v = verifier({
+    jwks: undefined,
+    now: () => clock,
+    maxAgeMs: 60_000,
+    fetchText: async () => JSON.stringify(current),
+  });
+  await accepted(v, token(claims({ iat: clock - 5, exp: clock + 55 }), key));
+  current = jwksOf(otherKey);
+  clock += 60;
+  await refused(v, token(claims({ iat: clock - 5, exp: clock + 55 }), key), "unknown_kid");
+  await accepted(v, token(claims({ iat: clock - 5, exp: clock + 55 }), otherKey));
+});

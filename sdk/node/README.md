@@ -43,6 +43,22 @@ Then in the app's `package.json`:
 
 Copy only `package.json` and `dist/src/` (the tests in `dist/test/` are not needed).
 
+### After an update of the copies
+
+An app goes on working without a change of its code. The author can see these differences:
+
+- **Anonymous visitors:** a token with `actor: anonymous` is anonymous whatever its `sub` is, so an
+  app without `allowAnonymous` answers `401`. `ruum-dev-token mint --actor anonymous` makes such a
+  visitor.
+- **Key set from the URL** (an app with `RUUM_APP_JWKS_FILE` sees no change): the app fetches it
+  again every 5 minutes, and refuses tokens after 15 minutes without a good fetch. The fetch sends
+  the credentials of `HTTPS_PROXY` to the proxy.
+- **Configuration:** a negative or not finite `minRefreshMs` is a start-up error.
+- **Logs:** a `Buffer` or a typed array is `[binary]`, and a very long template that is not a string
+  is `[too long]`. A nested object given to `child()` is copied: a later change of it is not logged.
+- **Lint:** the rule finds more forms, so `eslint` can report lines that passed before. It reports
+  every `RUUM_BINDING_*`, also one without a password: log the name of the binding instead.
+
 ## The environment
 
 The Ruum runtime sets these variables in the app's sandbox:
@@ -131,8 +147,9 @@ A request without `Ruum-User`, or with a refused token, gets `401` with
 read `X-Forwarded-User`, `Authorization` or any other header for it.
 
 A public app lets in visitors without sign-in with `ruumUser({ allowAnonymous: true })`. The
-gateway still sends a token for them (`sub: anonymous:<id>`), so the header is still required;
-`user.anonymous` is `true`. The ID is new for each request, because Ruum sets no cookie for a
+gateway still sends a token for them (`actor: anonymous`, `sub: anonymous:<id>`), so the header is
+still required; `user.anonymous` is `true` when `actor` is `"anonymous"` or `sub` starts with
+`"anonymous:"`. The ID is new for each request, because Ruum sets no cookie for a
 visit: never keep anything under it. To know such a visitor again (a basket), set a cookie of your
 own; you decide whether you must ask the visitor first.
 
@@ -186,7 +203,7 @@ never holds the token, a key or a claim value.
 | Header: strict JSON, no duplicate key | `bad_header` | |
 | `alg` is exactly `EdDSA` | `alg_not_allowed` | `none`, `HS256` (the public key used as an HMAC secret), `RS256` and a missing `alg` are refused. |
 | No `jku`, `jwk`, `x5u`, `x5c`, `crit` in the header; `typ`, if present, is `JWT`; a `kid` | `bad_header` | A token never chooses its own key. These members are never followed. |
-| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s), so a flood of made-up `kid`s cannot make the app fetch in a loop. |
+| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s); so a flood of made-up `kid`s cannot make the app fetch in a loop. A URL key set also refreshes after 5 min (`maxAgeMs`). |
 | The Ed25519 signature | `bad_signature` | Also refuses claims swapped from another token. |
 | Claims: strict JSON, no duplicate key | `duplicate_claim` | `"aud"` twice could mean one thing to `JSON.parse` (the last) and another to a different reader. The SDK refuses; it never picks one. |
 | `iss` = `RUUM_ISSUER` | `wrong_issuer` | |
@@ -218,11 +235,17 @@ more. So a new key works, and a key that left the file stops, without a restart 
 that is broken or has no usable key changes nothing: the last good set stays. A file that is
 missing or not JSON at start is a start-up error.
 
-The SDK fetches the URL again only for an unknown `kid`, at most once per 30 s. If the first fetch fails, every token is refused (`unknown_kid`) until a later refresh works:
-the SDK fails closed.
+The SDK fetches a URL key set on an unknown `kid` (at most once per 30 s, `minRefreshMs`) and
+also refreshes cached keys when the last successful fetch is 5 minutes old (`maxAgeMs`, default
+`DEFAULT_MAX_AGE_MS`), so a key that the platform no longer publishes stops being trusted within
+5 minutes. If a refresh fails, the last good key set stays usable for a 10-minute grace period past
+`maxAgeMs` (`staleGraceMs`, default `DEFAULT_STALE_GRACE_MS`; 15 minutes total from the last good
+fetch) while retries continue at most every 30 s, so a short network failure does not sign visitors
+out. Past that grace period, or if the first fetch fails, every token is refused (`unknown_kid`)
+until a later refresh succeeds: the SDK fails closed. The two times are provisional.
 
-The proxy support is made for the Ruum egress proxy: the SDK does not read `NO_PROXY` and sends no
-`Proxy-Authorization`, also when the `HTTPS_PROXY` URL holds credentials.
+The proxy support is made for the Ruum egress proxy: the SDK does not read `NO_PROXY`, and sends
+`Proxy-Authorization: Basic` when the `HTTPS_PROXY` URL holds credentials.
 
 Node 22's built-in `fetch` ignores `HTTPS_PROXY` unless the process runs with
 `NODE_USE_ENV_PROXY=1`. So the SDK does not use `fetch` for the key set: it opens an HTTP `CONNECT`
@@ -272,10 +295,15 @@ One line per call:
   `fatal` 21. The minimum level is `LOG_LEVEL` (default `info`).
 - A field whose name is on the platform deny-list (`password`, `token`, `apiKey`, `cookie`,
   `session`, ... from `crates/ruum-core/src/telemetry/denylist.rs`) is written as
-  `<hidden secret>`, at any depth. The platform's processor still decides; this is defence in depth.
-  A test checks that the SDK's list equals the platform's.
-- A string longer than 8192 characters is written as `[too long]`, never cut. The platform
-  redacts a secret only when it sees the whole value, so a cut string could carry most of a secret.
+  `<hidden secret>`, at any depth. Its value is never read, also in `createLogger` and `child()`.
+  `child()` takes the values of its fields when it is called; the fields of `createLogger` are read
+  for each line. The platform's processor still decides; this is defence in depth. A test checks
+  that the SDK's list equals the platform's.
+- A string (including a non-string template or `bigint`) longer than 8192 characters is written as
+  `[too long]` (`TOO_LONG`), never cut, so the platform redactor always sees whole values. Object
+  keys longer than 8192 characters are omitted.
+- Binary values (`Buffer`, typed arrays, `DataView`, `ArrayBuffer`, `SharedArrayBuffer`) are
+  written as `[binary]` (`BINARY`), never as decimal byte maps.
 
 ## The lint rule (`@ruum/eslint-plugin`)
 
@@ -289,16 +317,27 @@ export default [
 ```
 
 The rule reports a call of `@ruum/log` (also aliased imports, namespace imports, `createLogger`
-and `child`) or `console.*` that logs:
+and `child`, including chained calls such as `createLogger().info(...)`) or `console.*` that logs:
 
 - a field whose key is on the platform deny-list: `log.info("login", { password })`;
-- a field whose key matches a secret of the app's manifest (`secrets` in the nearest `app.yaml`):
-  `stripeKey` matches `STRIPE_KEY`;
-- `process.env`, or `process.env.<NAME>` for a manifest secret, a denied name or `RUUM_SECRET_*`.
+- a field whose key matches a secret of the app's manifest (`secrets` in the nearest `app.yaml`,
+  in block or flow style, re-read when the file changes): `stripeKey` matches `STRIPE_KEY`;
+- `process.env`, or `process.env.<NAME>` for a manifest secret, a denied name, `RUUM_SECRET_*`,
+  `RUUM_BINDING_*`, `HTTPS_PROXY` or `HTTP_PROXY`.
 
 It follows spread objects, computed keys that are string literals or plain template literals,
-template literals, `+`, `JSON.stringify(...)` and local variables. Options:
+template literals, `+`, `JSON.stringify(...)`, `Buffer.from(...)`, optional chaining (`?.`),
+TypeScript assertions (`!`, `as`, `satisfies`), local variables, destructuring from `process.env`
+(including renamed properties, defaults and `...rest`), `const { env } = process` and
+`import { env } from "node:process"`. Options:
 `{ secrets: ["EXTRA_NAME"], manifest: false }` (`manifest: false` turns off the `app.yaml` lookup).
+
+**What the rule cannot find:** static single-file analysis does not track values across modules,
+function parameters, return values, values assigned after the declaration, nested destructuring
+(`const { env: { KEY } } = process`), dynamic keys (`process.env[name]`, `{ [key]: value }`), loggers passed as arguments or wrapped by helper functions, or secret values
+logged under unrelated field names without a local `process.env` link. `manifest` parsing reads
+standard block and flow YAML under `secrets:` and does not resolve YAML anchors, a quoted
+`"secrets"` key, multi-document streams or tab indentation. `@ruum/log` and the platform log redactor cover runtime output.
 
 ## Dev mode
 
@@ -322,6 +361,10 @@ import { initDev, mintDevToken } from "@ruum/app/dev";
 initDev();
 const token = mintDevToken({ audience: process.env.RUUM_AUDIENCE, roles: ["member"] });
 ```
+
+Passing `actor: "anonymous"` without `sub` (or `--actor anonymous` in `ruum-dev-token mint`)
+defaults `sub` to `anonymous:<uuid>`; passing `sub: "anonymous:..."` without `actor` defaults
+`actor` to `"anonymous"`.
 
 - Dev mode refuses to run when `RUUM_ENV` is `live` or `NODE_ENV` is `production`.
 - Its issuer is `http://localhost` (a port is allowed) or `http://127.0.0.1`. A real deployment's

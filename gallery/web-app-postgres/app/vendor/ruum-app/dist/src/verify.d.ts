@@ -40,7 +40,7 @@ export interface RuumUser {
      * {@link VerifierConfig.allowUnknownActors}: treat such a visitor like `anonymous`.
      */
     actorKnown: boolean;
-    /** Whether this is a visitor without sign-in (`sub` starts with `anonymous:`). */
+    /** Whether this is a visitor without sign-in (`actor === "anonymous"` or `sub` starts with `anonymous:`). */
     anonymous: boolean;
     name?: string;
     email?: string;
@@ -76,6 +76,10 @@ export interface VerifierConfig {
     allowUnknownActors?: boolean;
     /** The shortest time between two key-set refreshes, in milliseconds. */
     minRefreshMs?: number;
+    /** How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds. */
+    maxAgeMs?: number;
+    /** Extra time past `maxAgeMs` that a fetched URL key set stays usable while refreshes fail, in milliseconds. */
+    staleGraceMs?: number;
     /** Replaces the HTTPS GET of the key set (tests). */
     fetchText?: (url: string) => Promise<string>;
     /** The clock in seconds (tests). */
