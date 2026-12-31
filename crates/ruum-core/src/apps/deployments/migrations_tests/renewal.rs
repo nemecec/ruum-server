@@ -85,17 +85,13 @@ fn replica(w: &World, starts: &Arc<Starts>) -> SandboxDirectory {
             Some(spec)
         })
     });
-    SandboxDirectory::new(
-        w.s.apps.store().clone(),
-        w.s.apps.deps().runtime.clone(),
-        locator,
-    )
-    .with_wait(Duration::from_secs(20))
-    .with_spec_maker(spec)
-    .with_renewal(
-        RenewalAges::for_lifetime(LIFETIME),
-        w.s.apps.holds_database_password(),
-    )
+    SandboxDirectory::new(w.s.run_gate(), w.s.apps.deps().runtime.clone(), locator)
+        .with_wait(Duration::from_secs(20))
+        .with_spec_maker(spec)
+        .with_renewal(
+            RenewalAges::for_lifetime(LIFETIME),
+            w.s.apps.holds_database_password(),
+        )
 }
 
 fn url_of(id: InstanceId) -> UpstreamAnswer {

@@ -149,6 +149,16 @@ impl Services {
         self.apps.enable_jobs();
     }
 
+    /// The rule whether an app may run now (card TRASHSTOP), with the usage caps of
+    /// [`Services::usage`] as it is set now.
+    pub fn run_gate(&self) -> crate::apps::run_gate::RunGate {
+        let usage = self.usage.clone();
+        crate::apps::run_gate::RunGate::new(
+            self.apps.store().clone(),
+            Arc::new(move |tenant, env| usage.stops(tenant, env)),
+        )
+    }
+
     /// All in-memory implementations. For unit tests and for running without Docker.
     pub fn in_memory() -> Self {
         Self::in_memory_with_handles().0

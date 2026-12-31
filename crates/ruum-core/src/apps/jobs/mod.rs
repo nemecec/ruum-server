@@ -65,6 +65,7 @@ pub mod cron;
 pub mod store;
 
 use super::manifest::job_problem;
+use super::run_gate::Refusal;
 use super::runtime_api::RuntimeApiService;
 use super::runtime_api::wire::Caller;
 use crate::Services;
@@ -780,11 +781,14 @@ impl JobService {
     }
 
     async fn trashed(&self, key: &JobKey) -> Result<bool> {
-        let ctx = super::bindings::app_ctx(key.tenant, key.app);
-        match self.s.nodes.is_trashed(&ctx, key.app).await {
-            Ok(trashed) => Ok(trashed),
-            Err(Error::Api(a)) if a.code == crate::error::ErrorCode::NotFound => Ok(true),
-            Err(e) => Err(e),
+        self.s.run_gate().in_trash(key.tenant, key.app).await
+    }
+
+    /// Why a run does not start or go on, from the one rule ([`super::run_gate`]).
+    fn why(refused: Refusal) -> NotStarted {
+        match refused {
+            Refusal::OverLimit => NotStarted::OverLimit,
+            Refusal::Trashed | Refusal::Stopped => NotStarted::Gone,
         }
     }
 
@@ -807,8 +811,9 @@ impl JobService {
             return no(NotStarted::NotClaimed);
         };
         let caller = live_caller(r.tenant_id, r.app_id, open.deployment);
-        let Some((_, dep)) = self.runtime.serving(&caller).await? else {
-            return no(NotStarted::Gone);
+        let dep = match self.runtime.serving_or_why(&caller).await? {
+            Ok((_, dep)) => dep,
+            Err(refused) => return no(Self::why(refused)),
         };
         let timeout = dep
             .manifest
@@ -828,11 +833,8 @@ impl JobService {
         let user_token = self.user_token(r).await?;
         // The wake took its time: does the deployment still serve? The Postgres store checks it
         // once more, under locks, in the transaction that starts the run.
-        if self.runtime.serving(&caller).await?.is_none() {
-            return no(NotStarted::Gone);
-        }
-        if self.capped(r.tenant_id) {
-            return no(NotStarted::OverLimit);
+        if let Err(refused) = self.runtime.serving_or_why(&caller).await? {
+            return no(Self::why(refused));
         }
         // The last step: after it the run counts as started, also when the answer gets lost.
         let lease = CONNECT_LIMIT + timeout + LEASE_MARGIN;
@@ -851,26 +853,15 @@ impl JobService {
             return no(NotStarted::NotClaimed);
         };
         let caller = live_caller(r.tenant_id, r.app_id, open.deployment);
-        if self.runtime.serving(&caller).await?.is_none() {
-            return no(NotStarted::Gone);
+        if let Err(refused) = self.runtime.serving_or_why(&caller).await? {
+            return no(Self::why(refused));
         }
         self.locate(r, open.deployment).await
     }
 
-    /// Whether a usage cap stops the live apps of the space (card I-8). The directory of the
-    /// sandboxes does not ask it for a request, so every way to the directory asks it here first. It
-    /// asks only for the start after a release (card LR-4), which no request begins.
-    fn capped(&self, tenant: TenantId) -> bool {
-        self.s.usage.stops(tenant, super::store::Environment::Live)
-    }
-
     /// The address of the deployment's running instance, whose status the directory reads and
-    /// checks now; a sleeping one is woken, but not in a space over its usage cap.
+    /// checks now; a sleeping one is woken. The caller asked whether the app may run.
     async fn locate(&self, r: &RunRef, deployment: Uuid) -> Result<AddressAnswer> {
-        if self.capped(r.tenant_id) {
-            let reason = NotStarted::OverLimit;
-            return Ok(AddressAnswer::No { reason });
-        }
         let Some(dir) = &self.s.sandboxes else {
             return Ok(AddressAnswer::Ready { upstream_url: None });
         };
@@ -928,7 +919,11 @@ impl JobService {
     /// when it is no longer open, and not in a space over its usage cap, whose sandboxes the cap
     /// stopped (the scheduler closes the request then and ends the run).
     pub async fn alive(&self, r: &RunRef) -> Result<bool> {
-        if self.capped(r.tenant_id) {
+        if self
+            .s
+            .run_gate()
+            .capped(r.tenant_id, super::store::Environment::Live)
+        {
             return Ok(false);
         }
         let (store, key) = (self.store()?, key_of_ref(r));

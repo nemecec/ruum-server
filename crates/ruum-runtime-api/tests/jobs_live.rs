@@ -289,7 +289,7 @@ async fn two_processes_start_each_due_job_once() {
         });
         let driver: Arc<dyn RuntimeDriver> = d.clone();
         s.sandboxes = Some(Arc::new(
-            SandboxDirectory::new(s.apps.store().clone(), driver, locator).with_spec_maker(spec),
+            SandboxDirectory::new(s.run_gate(), driver, locator).with_spec_maker(spec),
         ));
     });
     let w = World::over(state, Opts::default(), Some(tweak))

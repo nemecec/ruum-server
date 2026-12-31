@@ -608,7 +608,7 @@ impl World {
             Box::pin(async move { Some(spec) })
         });
         let directory = Arc::new(
-            SandboxDirectory::new(state.services.apps.store().clone(), driver.clone(), locator)
+            SandboxDirectory::new(state.services.run_gate(), driver.clone(), locator)
                 .with_spec_maker(spec),
         );
         state.services.sandboxes = Some(directory.clone());
