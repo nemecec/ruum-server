@@ -110,8 +110,9 @@ S1. **A share to a person of the space goes to their account.** The share dialog
    offers the people whose name has the typed text, and names the person after the share, from
    the answer. A person's name comes from the person, so the dialog marks a guest as "(guest)",
    and does not offer a person whose name reads like another name in the space, has characters that
-   do not show, or is an address: for them the sharer types the address. A member whose name has
-   letters of more than one alphabet in a word is marked "(mixed alphabets)". The dialog reads the
+   do not show, or is an address: for them the sharer types the address. A person whose name has
+   letters of more than one alphabet in a word is marked "(mixed alphabets)", a guest "(guest, mixed
+   alphabets)". The dialog reads the
    people again when the list is older than a minute or an address is not found; the names to choose
    from stay in their places, and a name that is no choice any more is refused at the click.
 

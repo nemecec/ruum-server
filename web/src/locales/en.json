@@ -1446,6 +1446,7 @@
     "share.add.chooseOther": "Share with someone else instead",
     "share.add.emailHelp": "They sign in with this address to open it.",
     "share.add.guest": "{name} (guest)",
+    "share.add.guestMixedAlphabets": "{name} (guest, mixed alphabets)",
     "share.add.guestsOff": "{personal, select, yes {{email} isn't in your personal space, and guests are turned off in its sharing rules. Change the rules, or use a link.} other {{email} isn't in {space}, and guests are turned off in the sharing rules of {space}. Ask an admin, or use a link.}}",
     "share.add.inSpace": "{name} is in {space}. They find {itemKind, select, file {{item}} folder {{item}} other {{item}}} under Shared with me.{notify, select, yes { Ruum emails them too.} other { Ruum sends no email.}}",
     "share.add.listChanged": "The list of people changed. Choose again.",

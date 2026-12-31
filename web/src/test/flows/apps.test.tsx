@@ -683,7 +683,7 @@ describe('apps (card UI-APPS)', () => {
     const card = await screen.findByRole('region', { name: 'Log fields' })
     await user.click(await within(card).findByRole('button', { name: 'Change note' }))
     expect(within(card).getByRole('radio', { name: 'Secret' })).toBeChecked()
-    expect(within(card).queryByText(/^Ruum will record/)).toBeNull()
+    expect(within(card).queryByText(/will see/)).toBeNull()
     await user.click(within(card).getByRole('radio', { name: 'Personal' }))
     expect(within(card).getByText('Ruum will record stand-ins for note. People and agents with log access will see them.')).toBeInTheDocument()
     // Nothing is suggested here, so nothing comes from the app's files.

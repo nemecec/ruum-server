@@ -146,7 +146,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   )
   // Who is in the space. A share with a person outside it does not let them open the item: they
   // must also join the space as a guest (docs/STATUS.md, the 404 for a grant without membership).
-  const { people, refresh: refreshPeople, refreshIfOld } = useSpacePeople(tenant.id, myTenantRole !== 'guest')
+  const { people, refresh: refreshPeople, refreshNow: readPeopleNow, refreshIfOld } = useSpacePeople(tenant.id, myTenantRole !== 'guest')
   const canInviteGuests = isAdmin && policy.allow_guests
   const team = tenant.kind === 'team'
   const match = (email: string): EmailMatch => {
@@ -206,6 +206,8 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   // Share links never give manage, and never more than the caller has.
   const linkGrantable = linkRoles.filter((r) => grantable.includes(r))
   const owner = names.person(node.owner_id)
+  // A guest can own an item of the space: the marks are the same as in the other rows.
+  const ownerName = owner?.name ? personName(owner.name, people?.byId.get(node.owner_id)?.role) : null
   const typedEmail = (g: Schemas['Grant']) => grantEmails(me.user.id)[g.id]
   const memberOf = (g: Schemas['ShownGrantee']) => (g.type === 'user' ? people?.byId.get(g.id) : undefined)
   const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, typedEmail(g), memberOf(g.grantee)?.role)
@@ -282,7 +284,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
               const got = res.grant.grantee
               let member = target.kind === 'person' ? target.member : memberOf(got)
               // The person joined after the list was read: the new list says whether they are a guest.
-              if (got.type === 'user' && !member) member = (await refreshPeople())?.byId.get(got.id)
+              if (got.type === 'user' && !member) member = (await readPeopleNow())?.byId.get(got.id)
               const name = (got.type === 'user' && got.display_name) || member?.display_name
               const address = target.kind === 'email' ? target.email : (member?.email ?? '')
               const who = target.kind === 'everyone' ? t('share.everyone', { space: spaceName }) : got.type === 'user' ? personName(name || address, member?.role) : shownName(address)
@@ -298,7 +300,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
             }}
           />
         ) : (
-          <Text tone="muted">{owner?.name ? t('share.cannot', { owner: shownName(owner.name) }) : t('share.cannot.owner')}</Text>
+          <Text tone="muted">{ownerName ? t('share.cannot', { owner: ownerName }) : t('share.cannot.owner')}</Text>
         )}
 
         <section aria-labelledby="share-people">
@@ -308,7 +310,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
               <List>
                 <ListRow>
                   <Grow>
-                    {owner?.name ? shownName(owner.name) : t('share.theOwner')}
+                    {ownerName ?? t('share.theOwner')}
                     {owner?.email && (
                       <Text as="span" tone="muted" size="sm" block>
                         {shownName(owner.email)}

@@ -405,8 +405,9 @@ phone the panel is a sheet with the dialog rules (4.12).
    whose last item is "Remove access". An inherited row has the role as text and "from folder
    *X*" as a link that opens that folder's share dialog. An email without an account says
    "Invited, not joined yet". "Everyone in *Space*" is one row with its role. A guest has the mark
-   "(guest)" after the name, and a member whose name has letters of more than one alphabet in a word
-   has "(mixed alphabets)": here, in the choice, in the line under it and in the notice.
+   "(guest)" after the name, and a person whose name has letters of more than one alphabet in a word
+   has "(mixed alphabets)" (a guest: "(guest, mixed alphabets)"): here, also in the row of the owner,
+   in the choice, in the line under it and in the notice.
 4. **Link**: the switch "Anyone with the link"; when on: role menu, "Ends on" date picker (default
    7 days, at most the space maximum), "Password (optional)", and "Copy link" (only right after
    creation, because the API returns the link only once: "Copy the link now. For safety, Ruum

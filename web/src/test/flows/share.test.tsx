@@ -225,7 +225,7 @@ describe('share dialog', () => {
 
   it('marks a guest as one, before and after the choice', async () => {
     const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
-    // The first letter of the guest's surname is Cyrillic: the names look the same.
+    // The first letter of the guest's surname is Cyrillic: the names look the same, so both marks show.
     const guest = '0190a000-0000-7000-8000-0000000007e1'
     db.members.push({ ...grace, user_id: guest, email: 'dana@example.com', display_name: 'Grace \u041dopper', role: 'guest', content_role: null })
     const seen = recordRequests()
@@ -233,17 +233,36 @@ describe('share dialog', () => {
     const form = within(d).getByRole('form', { name: 'Add people' })
     await user.type(within(form).getByRole('textbox', { name: 'Email' }), 'grace')
     expect(await within(form).findByRole('button', { name: 'Grace Hopper' })).toBeInTheDocument()
-    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (guest)' }))
-    expect(within(form).getByText('Grace \u041dopper (guest)')).toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Grace \u041dopper (guest, mixed alphabets)' }))
+    expect(within(form).getByText('Grace \u041dopper (guest, mixed alphabets)')).toBeInTheDocument()
     // Also in the line under the choice.
-    expect(within(form).getByText(/^Grace \u041dopper \(guest\) is in Analytical Engines\./)).toBeInTheDocument()
+    expect(within(form).getByText(/^Grace \u041dopper \(guest, mixed alphabets\) is in Analytical Engines\./)).toBeInTheDocument()
     await user.click(within(form).getByRole('button', { name: 'Share' }))
     await waitFor(() => expect(seen.find((r) => r.method === 'POST' && r.path === `/v1/nodes/${ids.teamSpecs}/grants`)?.body).toMatchObject({ grantee: { type: 'user', id: guest } }))
     // In the notice, and in the list of people with access with the control of the row (T-659).
-    expect(await within(d).findByText('Shared with Grace \u041dopper (guest). Ruum emailed them.')).toBeInTheDocument()
+    expect(await within(d).findByText('Shared with Grace \u041dopper (guest, mixed alphabets). Ruum emailed them.')).toBeInTheDocument()
     const people = within(d).getByRole('region', { name: 'People with access' })
-    const control = await within(people).findByRole('button', { name: /Access of Grace \u041dopper \(guest\)$/ })
-    expect(control.closest('li')).toHaveTextContent(/^Grace \u041dopper \(guest\)/)
+    const control = await within(people).findByRole('button', { name: /Access of Grace \u041dopper \(guest, mixed alphabets\)$/ })
+    expect(control.closest('li')).toHaveTextContent(/^Grace \u041dopper \(guest, mixed alphabets\)/)
+  })
+
+  it('marks the owner of the item like everybody else in the list (T-659, T-660)', async () => {
+    const grace = db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!
+    grace.role = 'guest'
+    grace.content_role = null
+    const node = db.nodes.find((n) => n.id === ids.teamSpecs)!
+    node.owner_id = ids.grace
+    const { d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    const people = within(d).getByRole('region', { name: 'People with access' })
+    expect((await within(people).findByText('Grace Hopper (guest)')).closest('li')).toBe(within(people).getAllByRole('listitem')[0])
+  })
+
+  it('marks the owner in the line for a person who cannot share (T-660)', async () => {
+    db.members.find((m) => m.user_id === ids.grace && m.tenant_id === ids.team)!.display_name = 'Grace \u041dopper'
+    const node = db.nodes.find((n) => n.id === ids.teamSpecs)!
+    Object.assign(node, { owner_id: ids.grace, my_can_share: false })
+    const { d } = await openShare(`${team}/files`, 'engine-specs.txt')
+    expect(await within(d).findByText("You can see who has access, but you can't share this. Ask Grace \u041dopper (mixed alphabets).")).toBeInTheDocument()
   })
 
   it('marks a member whose name mixes alphabets in a word, before and after the share (T-660)', async () => {
@@ -365,6 +384,23 @@ describe('share dialog', () => {
       await user.type(field, 'dana@example.com{Enter}')
       expect(await within(d).findByText('Shared with Dana Scott (guest). Ruum emailed them.')).toBeInTheDocument()
       expect(form).toBeInTheDocument()
+    })
+
+    it('after a share with a new read, not with one that began before it', async () => {
+      const { user, d, field, seen, first } = await open()
+      const before = db.members.filter((m) => m.tenant_id === ids.team)
+      let answer = () => {}
+      const held = new Promise<void>((r) => (answer = r))
+      server.use(http.get('*/v1/tenants/:id/members', () => held.then(() => HttpResponse.json({ items: before, next_cursor: null })), { once: true }))
+      await user.type(field, 'dana@example.com')
+      await waitFor(() => expect(reads(seen)).toBe(first + 1))
+      join({ role: 'guest', content_role: null })
+      await user.type(field, '{Enter}')
+      expect(await within(d).findByText('Shared with Dana Scott (guest). Ruum emailed them.')).toBeInTheDocument()
+      // The late answer of the older read changes nothing.
+      answer()
+      await new Promise((r) => setTimeout(r, 50))
+      expect(within(d).getByRole('button', { name: /Access of Dana Scott \(guest\)$/ })).toBeInTheDocument()
     })
   })
 

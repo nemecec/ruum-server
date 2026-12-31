@@ -41,14 +41,15 @@ export const PEOPLE_MAX_AGE_MS = 60_000
  * (`enabled` false), who may not list them.
  */
 export function useSpacePeople(tenantId: string, enabled: boolean) {
-  const [state, setState] = useState<{ tenantId: string; people: SpacePeople } | null>(null)
+  const [state, setState] = useState<{ tenantId: string; people: SpacePeople; no: number } | null>(null)
+  const reads = useRef(0)
   // The last read, also a failed one: so a failure is not tried again with every key.
   const last = useRef<{ tenantId: string; at: number; running: boolean; answer: Promise<SpacePeople | null> } | null>(null)
 
-  /** Reads the list again, or joins the read that runs. Null when it fails. */
-  const refresh = useCallback((): Promise<SpacePeople | null> => {
+  /** Reads the list again. Null when it fails. An answer never replaces the one of a later read. */
+  const refreshNow = useCallback((): Promise<SpacePeople | null> => {
     if (!enabled) return Promise.resolve(null)
-    if (last.current?.running && last.current.tenantId === tenantId) return last.current.answer
+    const no = ++reads.current
     const read = {
       tenantId,
       at: Date.now(),
@@ -56,7 +57,7 @@ export function useSpacePeople(tenantId: string, enabled: boolean) {
       answer: loadSpacePeople(tenantId).then(
         (people) => {
           read.running = false
-          if (last.current === read) setState({ tenantId, people })
+          setState((s) => (s && s.no > no ? s : { tenantId, people, no }))
           return people
         },
         () => {
@@ -69,13 +70,19 @@ export function useSpacePeople(tenantId: string, enabled: boolean) {
     return read.answer
   }, [tenantId, enabled])
 
+  /** As `refreshNow`, but joins a read that runs already: not for what changed after that one began. */
+  const refresh = useCallback(
+    (): Promise<SpacePeople | null> => (last.current?.running && last.current.tenantId === tenantId ? last.current.answer : refreshNow()),
+    [tenantId, refreshNow],
+  )
+
   const refreshIfOld = useCallback(() => {
     if (!last.current || Date.now() - last.current.at >= PEOPLE_MAX_AGE_MS) void refresh()
   }, [refresh])
 
   useEffect(() => void refresh(), [refresh])
 
-  return { people: enabled && state?.tenantId === tenantId ? state.people : null, refresh, refreshIfOld }
+  return { people: enabled && state?.tenantId === tenantId ? state.people : null, refresh, refreshNow, refreshIfOld }
 }
 
 /**
@@ -109,11 +116,21 @@ export function choosable(people: Member[], callerId: string): { member: Member;
   )
 }
 
-/** Letters of an alphabet, and letters that ordinary words never mix with it (East Asian names mix Latin letters in). */
+/** Letters of an alphabet, and letters that ordinary words never mix with it. For East Asian letters see `IN_LATIN`. */
 const MIXES = [
   [/\p{Script=Latin}/u, /(?![\p{Script=Latin}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
   [/\p{Script=Cyrillic}/u, /(?![\p{Script=Cyrillic}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
   [/\p{Script=Greek}/u, /(?![\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
+] as const
+
+/**
+ * East Asian names mix whole Latin words in, so their letters are allowed next to Latin ones. But some
+ * look like a Latin letter: a Latin word has none between two of its letters, and no single part of a
+ * Hangul syllable anywhere (NFKC has joined the parts that make a syllable).
+ */
+const IN_LATIN = [
+  /\p{Script=Latin}\P{Script=Latin}*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]\P{Script=Latin}*\p{Script=Latin}/u,
+  /\p{Script=Latin}.*[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]|[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF].*\p{Script=Latin}/u,
 ] as const
 
 /**
@@ -123,17 +140,19 @@ const MIXES = [
  */
 export function mixesAlphabets(name: string): boolean {
   const words = name.normalize('NFKC').split(/[^\p{L}\p{M}]+/u)
-  return words.some((w) => MIXES.some(([one, other]) => one.test(w) && other.test(w)))
+  return words.some((w) => MIXES.some(([one, other]) => one.test(w) && other.test(w)) || IN_LATIN.some((mix) => mix.test(w)))
 }
 
 /**
  * The name of a person as the share dialog shows it everywhere: hidden characters marked, and a
- * guest marked as one, because the role comes from the space and not from the person. A name of
- * somebody else that mixes alphabets says so.
+ * guest marked as one, because the role comes from the space and not from the person. A name that
+ * mixes alphabets says so, also the name of a guest: two guests must not read the same.
  */
 export function personName(name: string, role: Schemas['MemberRole'] | undefined): string {
-  if (role === 'guest') return t('share.add.guest', { name: shownName(name) })
-  return mixesAlphabets(name) ? t('share.add.mixedAlphabets', { name: shownName(name) }) : shownName(name)
+  const shown = shownName(name)
+  const mixed = mixesAlphabets(name)
+  if (role === 'guest') return mixed ? t('share.add.guestMixedAlphabets', { name: shown }) : t('share.add.guest', { name: shown })
+  return mixed ? t('share.add.mixedAlphabets', { name: shown }) : shown
 }
 
 /** The most people of the space that the add form offers for what is typed. */

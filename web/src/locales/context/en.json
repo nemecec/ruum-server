@@ -7209,6 +7209,11 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "share.add.guestMixedAlphabets": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. share.add.guest and share.add.mixedAlphabets together: the name of a guest with letters of more than one alphabet in one word, in the same places. {name} is the person's name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "share.add.guestsOff": {
       "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {email} is outside the space and guests are off. {personal} is yes in a personal space (its name is a person's name, so say \"your personal space\"; the person is its owner and can change the rules).",
       "tone": "neutral",
