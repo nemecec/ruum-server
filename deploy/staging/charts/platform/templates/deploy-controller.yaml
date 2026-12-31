@@ -169,9 +169,10 @@ spec:
       automountServiceAccountToken: true
       enableServiceLinks: false
       # A stop (the platform step, a node drain) lets a running deploy finish: the controller
-      # takes no new request after SIGTERM, and one deploy lasts at most 5 minutes of checks and
-      # 55 minutes of deploy-chart.sh (review of O-34, change 3). Without a deploy it stops at once.
-      terminationGracePeriodSeconds: 3660
+      # takes no new request after SIGTERM, and one deploy lasts at most 5 minutes of checks,
+      # 55 minutes of deploy-chart.sh, 3 minutes to stop it after that and 5 minutes to write the
+      # outcome (deploy/images/deploy-controller/main.go). Without a deploy it stops at once.
+      terminationGracePeriodSeconds: 4140
       {{- include "platform.podSecurity" . | nindent 6 }}
       containers:
         - name: controller

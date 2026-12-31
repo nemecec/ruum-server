@@ -113,6 +113,20 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # Images and the platform's Postgres share no disk when there is another node: local-path sets
+      # no limit per volume. Preferred, not required: a volume stays on the node where it was made,
+      # and a pod that must leave that node would never start. The scheduler counts this rule also
+      # when a pod of Postgres comes after the registry, so cnpg.yaml needs none (a change there
+      # restarts Postgres).
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                namespaces: [data]
+                labelSelector:
+                  matchLabels: { cnpg.io/cluster: pg }
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

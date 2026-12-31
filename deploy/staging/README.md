@@ -162,6 +162,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `deploy/staging/ops/jobs-check.sh` | The scheduled jobs of apps on the cluster (card JOBS-1): both sides on or off, a due job starts once; in `status.sh --checks`. See "Scheduled jobs on staging". |
 | `deploy/staging/ops/report-replicas-check.sh` | The report handoff across two gateway pods (card GW-SHARED): a code made on one pod is redeemed on the other, the preview works on both, a spent code and a frame are refused. Tools container with the admin kubeconfig; `RUUM_REPORT_HOST` (or `STG_SMOKE_REPORT_HOST`) is the host of a public live app; without it SKIP. Files no report. Its requests skip the edge, so they carry an `X-Forwarded-For` of the test address `192.0.2.1` (RFC 5737) themselves. Run it after a release with migration 0045. |
 | `deploy/staging/ops/report-edge-check.sh` | A report request through the edge reaches the gateway with a usable `X-Forwarded-For` (card REPORT-6, backlog T-348): for one filing without a session (401) and one handoff through the public edge the gateway answers that it took the client address from the edge (`Ruum-Report-Address: forwarded`; a full allowance, 429, is no failure), and no gateway pod has logged "a report request came from a local proxy without a usable X-Forwarded-For" since it started. Tools container with the observer kubeconfig; the same `RUUM_REPORT_HOST`; without it SKIP. A rotated log is a NOTE. In `status.sh --checks`; a warning, an unreadable log, a SKIP or no result stops the release. |
+| `tool.sh bash deploy/staging/ops/edge-source-check.sh` | Which addresses connect to the edge on every node: only the load balancer's ("Who reaches the edge"). Read-only. |
 | `deploy/staging/destroy.sh --plan` | Three lists (removed, kept on purpose, never touched) and the state compared with the labelled resources. Read-only. |
 | `deploy/staging/destroy.sh` | The same, then asks you to type `destroy ruum-staging`. |
 | `deploy/staging/destroy.sh --sweep` | When the state is lost: deletes by label `env=staging`, only the staging names (nodes, their IPs, LB, network, firewall, placement group, and the rrsets of `rrsets.json`), never the build server or the zones. |
@@ -342,6 +343,31 @@ Transactional Email: `smtp.tem.scaleway.com:587`, STARTTLS, sender `Ruum (stagin
   answer 403 to every public address (`adminSources` is empty). The person reaches the console
   through the cluster: `deploy/staging/tool.sh --port 8080 kubectl -n auth port-forward
   --address 0.0.0.0 svc/zitadel 8080`.
+
+### Who reaches the edge (card CTRLSAFE)
+
+Only the load balancer's own private address (`loadBalancerIP` of `charts/platform`, `lb_ip` of
+`tofu/cluster`) reaches the edge pods, and only its proxy protocol header says who the client is
+(`proxyProtocolFrom` of `charts/ruum`). Users' connections and the health checks both come from it. A wrong
+address closes the site. So, around the platform step that changes it:
+
+1. Before: `deploy/staging/tool.sh bash deploy/staging/ops/edge-source-check.sh`. It must pass on every
+   node. It reads the connections of each node and names every other address. If it fails, do not go on.
+2. The platform step.
+3. Three minutes later (the nodes forget ended connections after two): the same command, then
+   `deploy/staging/ops/smoke.sh`. Both must pass.
+4. The way back, when the site is closed (the admin; it opens the edge to the node subnet again, as before
+   this rule):
+
+   ```sh
+   deploy/staging/tool.sh kubectl -n edge patch networkpolicy edge-from-load-balancer --type=json \
+     -p '[{"op":"replace","path":"/spec/ingress/0/from/0/ipBlock/cidr","value":"10.20.1.0/24"}]'
+   ```
+
+   It works at once and lasts until the next platform step. So correct the address on main before that step.
+
+When only `proxyProtocolFrom` is wrong, the site stays open, but every client counts as the load balancer.
+The way back is `deploy.sh --rollback`.
 
 ## Releasing a commit (card REL-1)
 
@@ -623,10 +649,18 @@ could read every Secret there (Kimi review of O-25, finding 1). Now:
   this stays an admin decision until backlog O-37 (`schema_floor`), also when the deployer
   kubeconfig is with an agent or CI.
 - **A stop of the controller** (the platform step, a node drain): it takes no new request after
-  SIGTERM and lets a running deploy finish (`terminationGracePeriodSeconds` 3660, longer than one
-  deploy). The platform step (`k8s/apply.sh`) stops before any change while a deploy runs (the
-  deploy lock is held, or a request is `Running`); the admin can pass
-  `secrets-push.sh platform --ignore-running-deploy`.
+  SIGTERM and lets a running deploy finish (`terminationGracePeriodSeconds` 4140, longer than one
+  deploy with its stop and its outcome). The platform step (`k8s/apply.sh`) stops before any
+  change while a deploy runs (the deploy lock is held, or a request is `Running`); the admin can
+  pass `secrets-push.sh platform --ignore-running-deploy`.
+
+- **A deploy that runs out of time** (55 minutes) is stopped with all that it started: SIGTERM, three
+  minutes in which helm can go back, then SIGKILL. Only then is the request `Failed` and the next one taken.
+  When helm was killed in the middle, the next deploy says that another operation is in progress:
+  "Known gaps" has the recovery.
+- **The outcome is written again** for five minutes while the API server does not answer. A request that an
+  earlier process of the controller left `Running` is `Failed` at the next start, also when the
+  container restarted in the same pod.
 
 ### Observer (troubleshooting)
 
@@ -1901,7 +1935,7 @@ backup bucket; they cost cents and go with `destroy.sh --purge-backups`.
 | S-5 | rclone crypt for the blob copy; provider-side encryption stated for CNPG; HTTPS endpoints only. |
 | S-6 | Generated secrets in `secrets.env` (`secrets-init.sh`); `--restore-from`. |
 | S-7 | Deploy by digest; provenance attestation checked; Trivy scans vulnerabilities and secrets in the layers before the push. |
-| S-8 | Proxy protocol only from the LB subnet; CAA on both staging names; HSTS without preload; smoke checks for HSTS, 403 and unknown hosts. |
+| S-8 | Proxy protocol only from the load balancer's address; CAA on both staging names; HSTS without preload; smoke checks for HSTS, 403 and unknown hosts. |
 | S-9 | Pod Security `restricted` on every Ruum namespace (Talos default and labels); non-root, read-only root file systems. |
 | C-1 | `stg-4` priced at EUR 7.43; `node_count` 3 or 4 only. |
 | C-2 | `price.sh` refuses above EUR 50; `status.sh` and `ops/cost-report.sh` price what exists and list orphans. |

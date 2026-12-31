@@ -91,6 +91,15 @@ BEGIN
   IF has_schema_privilege('ruum_gateway', 'public', 'CREATE') OR has_database_privilege('ruum_gateway', 'ruum', 'CREATE') THEN
     RAISE EXCEPTION 'ruum_gateway may create objects in the database ruum';
   END IF;
+  -- No schema but public: without USAGE the role reaches nothing in a schema, whatever the rights
+  -- on the objects are. So the checks below need to look at public only.
+  SELECT count(*) INTO n
+  FROM pg_namespace s
+  WHERE s.nspname NOT IN ('public', 'information_schema') AND s.nspname !~ '^pg_'
+    AND has_schema_privilege('ruum_gateway', s.oid, 'USAGE, CREATE');
+  IF n > 0 THEN
+    RAISE EXCEPTION 'ruum_gateway may use % other schemas of the database ruum', n;
+  END IF;
   -- No table, view or sequence: not directly, not through PUBLIC.
   SELECT count(*) INTO n
   FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace

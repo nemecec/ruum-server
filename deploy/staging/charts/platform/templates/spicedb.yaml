@@ -1,33 +1,45 @@
+{{- define "platform.spicedbMigrateSpec" -}}
+backoffLimit: 20
+ttlSecondsAfterFinished: 86400
+template:
+  spec:
+    restartPolicy: OnFailure
+    automountServiceAccountToken: false
+    {{- include "platform.podSecurity" . | nindent 4 }}
+    containers:
+      - name: migrate
+        image: {{ .Values.spicedb.image }}
+        args: [migrate, head]
+        env:
+          - name: SPICEDB_DATASTORE_ENGINE
+            value: postgres
+          - name: SPICEDB_DATASTORE_CONN_URI
+            valueFrom: { secretKeyRef: { name: spicedb, key: datastore-uri } }
+        resources:
+          {{- toYaml .Values.spicedb.migrateResources | nindent 10 }}
+        volumeMounts:
+          - { name: pg-ca, mountPath: /pg-ca, readOnly: true }
+        {{- include "platform.restricted" . | nindent 8 }}
+    volumes:
+      - name: pg-ca
+        secret: { secretName: pg-ca, items: [{ key: ca.crt, path: ca.crt }] }
+{{- end }}
 # SpiceDB (plan 5.2): one replica, datastore Postgres database `spicedb` (TLS verified with the
 # CNPG CA). Only ruum-server reaches it (networkpolicies.yaml).
+#
+# The migration Job. The template of a Job cannot change, so its name has a hash of its whole spec:
+# a change of the image or of any other field makes a new Job, and helm removes the old one. The
+# name stays short, also with an image by digest. `migrate head` does nothing when there is nothing
+# to do. It is no helm hook: on a new cluster it must wait for Postgres and its CA, which come with and
+# after this chart, and a hook would stop the chart before them. A new SpiceDB is not ready until the
+# datastore has its schema, so the old pod serves until then.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: spicedb-migrate-{{ .Values.spicedb.image | splitList ":" | last | replace "." "-" }}
+  name: spicedb-migrate-{{ include "platform.spicedbMigrateSpec" . | sha256sum | trunc 12 }}
   namespace: authz
 spec:
-  backoffLimit: 20
-  ttlSecondsAfterFinished: 86400
-  template:
-    spec:
-      restartPolicy: OnFailure
-      automountServiceAccountToken: false
-      {{- include "platform.podSecurity" . | nindent 6 }}
-      containers:
-        - name: migrate
-          image: {{ .Values.spicedb.image }}
-          args: [migrate, head]
-          env:
-            - name: SPICEDB_DATASTORE_ENGINE
-              value: postgres
-            - name: SPICEDB_DATASTORE_CONN_URI
-              valueFrom: { secretKeyRef: { name: spicedb, key: datastore-uri } }
-          volumeMounts:
-            - { name: pg-ca, mountPath: /pg-ca, readOnly: true }
-          {{- include "platform.restricted" . | nindent 10 }}
-      volumes:
-        - name: pg-ca
-          secret: { secretName: pg-ca, items: [{ key: ca.crt, path: ca.crt }] }
+  {{- include "platform.spicedbMigrateSpec" . | nindent 2 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
