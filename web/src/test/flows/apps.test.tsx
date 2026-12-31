@@ -1349,6 +1349,18 @@ describe('server publish change summary (backlog S-107)', () => {
     expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
   })
 
+  it('does not call the server older when the preview itself is gone', async () => {
+    const { user } = renderApp(app)
+    const open = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
+    const gone = () => HttpResponse.json({ error: { code: 'not_found', message: 'deployment not found' } }, { status: 404 })
+    server.use(http.get('*/v1/apps/:id/deployments/:dep/changes', gone), http.get('*/v1/apps/:id/deployments/:dep', gone))
+    await user.click(open)
+    const d = await dialog('Publish Sortable plant list?')
+    expect(await within(d).findByText('Could not work out what this version changes. Try again.')).toBeInTheDocument()
+    expect(within(d).queryByText(/^This page is newer than the server/)).not.toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
+  })
+
   it('reloads the summary and explains when publish returns 409 summary_stale', async () => {
     const s = appState(appIds.app)
     const { user } = renderApp(app)

@@ -242,19 +242,29 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
  * What publishing (or going back to) `deploymentId` changes against the live version, worked out by
  * the server (`getAppDeploymentChanges`, backlog S-107), with the `summary_hash` for {@link publish}.
  */
-export function getDeploymentChanges(appId: string, deploymentId: string): Promise<AppPublishSummary> {
-  return unwrap(
-    client.GET('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
-      params: { path: { node_id: appId, deployment_id: deploymentId } },
-    }),
-  )
+export async function getDeploymentChanges(appId: string, deploymentId: string): Promise<AppPublishSummary> {
+  try {
+    return await unwrap(
+      client.GET('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
+        params: { path: { node_id: appId, deployment_id: deploymentId } },
+      }),
+    )
+  } catch (e) {
+    if (!(e instanceof RuumApiError) || e.status !== 404) throw e
+    // The deployment is there, so it is the address that this server does not know.
+    const found = await getDeployment(appId, deploymentId).then(
+      () => true,
+      () => false,
+    )
+    throw found ? new OlderServerError(e) : e
+  }
 }
 
-/** True when the server is older than this page and does not have `getAppDeploymentChanges` yet. */
-export function isMissingAddress(e: unknown): boolean {
-  // The hint of the server's answer for an address that it does not know (`route_not_found`); a
-  // deployment that is gone has another one.
-  return e instanceof RuumApiError && e.status === 404 && Boolean(e.hint?.startsWith('see contracts/openapi.yaml'))
+/** The server is older than this page (an update is under way): it lacks an operation of the page. */
+export class OlderServerError extends RuumApiError {
+  constructor(e: RuumApiError) {
+    super(e.status, { code: e.code, message: e.message, hint: e.hint })
+  }
 }
 
 /** The class a person chose for one column that a publish makes or changes. */

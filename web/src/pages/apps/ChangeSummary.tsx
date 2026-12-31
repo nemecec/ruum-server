@@ -8,7 +8,7 @@
 import { useId } from 'react'
 import { currentIntl, t, tr, type MessageKey } from '../../i18n'
 import { Actions, Button, Code, ErrorNote, List, ListRow, Note, shownName, Skeleton, Stack, Text, UntrustedNote, VisuallyHidden } from '../../ui'
-import { isMissingAddress, type AppHiddenChange, type AppPublishChanges, type Deployment } from './api'
+import { OlderServerError, type AppHiddenChange, type AppPublishChanges, type Deployment } from './api'
 import { changesFromServer, type Change, type ChangeSign } from './changes'
 import { SourceFolder } from './DeploymentPage'
 
@@ -173,7 +173,7 @@ export function ChangeSummary({
       <h3 id={titleId}>{t('apps.changes.title')}</h3>
       {error ? (
         <Stack gap={2}>
-          <ErrorNote error={error} text={t(isMissingAddress(error) ? 'apps.changes.serverOld' : 'apps.changes.loadFailed')} />
+          <ErrorNote error={error} text={t(error instanceof OlderServerError ? 'apps.changes.serverOld' : 'apps.changes.loadFailed')} />
           {/* The note offers a retry only for some errors; without the summary nothing can be published. */}
           {onRetry && (
             <Actions>
