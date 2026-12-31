@@ -203,7 +203,7 @@ never holds the token, a key or a claim value.
 | Header: strict JSON, no duplicate key | `bad_header` | |
 | `alg` is exactly `EdDSA` | `alg_not_allowed` | `none`, `HS256` (the public key used as an HMAC secret), `RS256` and a missing `alg` are refused. |
 | No `jku`, `jwk`, `x5u`, `x5c`, `crit` in the header; `typ`, if present, is `JWT`; a `kid` | `bad_header` | A token never chooses its own key. These members are never followed. |
-| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s); so a flood of made-up `kid`s cannot make the app fetch in a loop. A URL key set also refreshes after 5 min (`maxAgeMs`). |
+| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s); so a flood of made-up `kid`s cannot make the app fetch in a loop. A URL key set also refreshes after 5 min (`maxAgeMs`). Do not set `maxAgeMs` to 0 or close to it: each lookup then fetches, also for a made-up `kid`. |
 | The Ed25519 signature | `bad_signature` | Also refuses claims swapped from another token. |
 | Claims: strict JSON, no duplicate key | `duplicate_claim` | `"aud"` twice could mean one thing to `JSON.parse` (the last) and another to a different reader. The SDK refuses; it never picks one. |
 | `iss` = `RUUM_ISSUER` | `wrong_issuer` | |
@@ -334,7 +334,11 @@ TypeScript assertions (`!`, `as`, `satisfies`), local variables, destructuring f
 
 **What the rule cannot find:** static single-file analysis does not track values across modules,
 function parameters, return values, values assigned after the declaration, nested destructuring
-(`const { env: { KEY } } = process`), dynamic keys (`process.env[name]`, `{ [key]: value }`), loggers passed as arguments or wrapped by helper functions, or secret values
+(`const { env: { KEY } } = process`), dynamic keys (`process.env[name]`, `{ [key]: value }`), loggers passed as arguments or wrapped by helper functions, a method
+taken out of a logger (`const { info } = log`), a logger used above the line that makes it, the
+environment by another name (`globalThis.process.env`, `import * as p from "node:process"`), a value
+inside an object that is read later (`c.k`), a value given to any other function or `new`
+(`encodeURIComponent(process.env.KEY)`, `new URL(process.env.KEY)`), or secret values
 logged under unrelated field names without a local `process.env` link. `manifest` parsing reads
 standard block and flow YAML under `secrets:` and does not resolve YAML anchors, a quoted
 `"secrets"` key, multi-document streams or tab indentation. `@ruum/log` and the platform log redactor cover runtime output.
