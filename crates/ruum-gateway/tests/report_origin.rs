@@ -890,6 +890,34 @@ async fn without_a_client_address_anonymous_reports_fail_closed() {
     assert_eq!(r.status, 201, "the session was not released: {}", r.text());
 }
 
+/// When the telemetry reads of the space are busy, a preview and a report are not available
+/// (`503`), nothing is stored, and the same report session sends the report later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_can_be_sent_again_after_busy_telemetry_reads() {
+    let w = World::new().await.unwrap();
+    let (a, host) = public_app(&w, "plaza", "board").await;
+    let (cookie, csrf) = report_session(&w, &host, "", "").await;
+    let telemetry = &w.state.services.telemetry;
+    let tenant = World::tenant_id(&a.tenant).unwrap();
+    let busy: Vec<_> = std::iter::from_fn(|| telemetry.permit_visit(tenant).ok()).collect();
+    assert!(!busy.is_empty());
+    let r = send(
+        &w,
+        Req::get(PLATFORM, "/.ruum-report/v1/preview")
+            .header("Cookie", &cookie)
+            .header("Ruum-Report-Csrf", &csrf),
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    let r = file(&w, &cookie, &csrf, &[("description", "while busy")]).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(w.app_reports(&a).await.unwrap().is_empty());
+    drop(busy);
+    let r = file(&w, &cookie, &csrf, &[("description", "sent again")]).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(w.app_reports(&a).await.unwrap().len(), 1);
+}
+
 /// Card REPORT-6 (Kimi, findings 2 and 3): the answer to a handoff and to a filing says where the
 /// client address of that request came from, never the address: also when a bucket is full
 /// (`429`) and without a report session (`401`), so the staging check needs no free allowance.

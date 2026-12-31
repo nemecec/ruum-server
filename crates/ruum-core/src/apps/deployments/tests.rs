@@ -1405,6 +1405,156 @@ async fn a_tenant_runs_a_bounded_number_of_deployments() {
     assert_eq!(w.s.apps.deploy_slots.busy_tenants(), 0);
 }
 
+/// Folder deployments bound every visited subfolder and item (not only packed files), return
+/// 422 with a plain-words hint, leave room for 10,000 files and a normal number of subfolders,
+/// and fail over the walk bounds without holding a global deploy slot.
+#[tokio::test]
+async fn folder_source_bounds_subfolders_and_visited_items() {
+    let plan = AppPlanLimits::of(crate::tenants::Plan::Free);
+    let limits = Limits::of(&plan);
+    let defaults = source::FolderWalkLimits::for_archive(&limits);
+    assert!(
+        defaults.max_folders >= 1_000,
+        "default folder bound should fit a normal number of subfolders"
+    );
+    assert!(
+        defaults.max_items >= (limits.max_files as usize) + defaults.max_folders,
+        "default item bound should fit max_files plus max_folders"
+    );
+
+    let w = world().await;
+    let c = w.m();
+    let app = w.app("BoundedFolder").await;
+
+    // 1. One subfolder over the bound: 422 with a plain hint.
+    let root = w.folder("many-subfolders", &[]).await;
+    for i in 0..=source::MAX_VISITED_FOLDERS {
+        let new = NewNode {
+            parent_id: root,
+            name: format!("s-{i}"),
+            kind: NodeKind::Folder,
+            node_type: None,
+            link: None,
+            on_conflict: OnConflict::Fail,
+        };
+        w.s.nodes.create(&c, new).await.unwrap();
+    }
+    let err = w.deploy(&c, app, root, None).await.unwrap_err();
+    match err {
+        Error::Api(a) => {
+            assert_eq!(a.code, ErrorCode::ValidationFailed);
+            assert!(
+                a.hint.as_deref().is_some_and(|h| h.contains("subfolders")),
+                "expected plain hint naming subfolders: {a:?}"
+            );
+        }
+        other => panic!("expected 422 validation_failed, got {other:?}"),
+    }
+
+    // 2. Non-packed items (empty files without head_version) count toward visited items and fail
+    //    with 422 and a plain hint when over max_items.
+    let empties = w.folder("many-empty-files", &[]).await;
+    for i in 0..26 {
+        w.s.nodes
+            .create(
+                &c,
+                NewNode {
+                    parent_id: empties,
+                    name: format!("empty-{i}"),
+                    kind: NodeKind::File,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let empties_node = w.s.nodes.get(&c, empties).await.unwrap();
+    let small_walk = source::FolderWalkLimits {
+        max_folders: 10,
+        max_items: 25,
+        ..defaults
+    };
+    let err = source::scan_folder(&*w.s.nodes, &c, &empties_node, &limits, small_walk)
+        .await
+        .err()
+        .expect("empty files over max_items must fail");
+    match err {
+        Error::Api(a) => {
+            assert_eq!(a.code, ErrorCode::ValidationFailed);
+            assert!(
+                a.hint.as_deref().is_some_and(|h| h.contains("items")),
+                "expected plain hint naming items: {a:?}"
+            );
+        }
+        other => panic!("expected 422 validation_failed, got {other:?}"),
+    }
+
+    // 3. A folder over the walk bounds fails fast even when all global deploy slots are held by
+    //    other spaces, because walking runs before the global deploy slot.
+    let mut held_global = Vec::new();
+    for _ in 0..GLOBAL_DEPLOYS {
+        held_global.push(w.s.apps.deploy_slots.take(TenantId::new()).await.unwrap());
+    }
+    let err = w.deploy(&c, app, root, None).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Api(ref a) if a.code == ErrorCode::ValidationFailed),
+        "expected 422 while global slots are full, got {err:?}"
+    );
+    drop(held_global);
+
+    // 4. A folder that takes too long to read ends with a clear answer and a time to try again.
+    let slow = source::FolderWalkLimits {
+        max_time: Duration::ZERO,
+        ..defaults
+    };
+    let err = source::scan_folder(&*w.s.nodes, &c, &empties_node, &limits, slow)
+        .await
+        .err()
+        .expect("no time is left for the folder");
+    assert!(
+        matches!(err, Error::Api(ref a) if a.code == ErrorCode::Unavailable && a.retry_after.is_some()),
+        "{err:?}"
+    );
+}
+
+/// The places for reading source folders: a number of their own, with `409` and `Retry-After`
+/// when all are taken, and one wait for all places of a request.
+#[tokio::test(start_paused = true)]
+async fn reading_source_folders_has_places_of_its_own() {
+    let slots = DeploySlots::new(2, 1, Duration::from_secs(30));
+    // A deployment that holds the only slot of the process does not stop a folder from being read.
+    let running = slots.take(TenantId::new()).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..GLOBAL_FOLDER_SCANS {
+        let mut slot = slots.take_tenant(TenantId::new()).await.unwrap();
+        held.push(slots.take_folder_scan(&mut slot).await.unwrap());
+    }
+    let mut late = slots.take_tenant(TenantId::new()).await.unwrap();
+    let busy = slots.take_folder_scan(&mut late).await.unwrap_err();
+    assert!(
+        matches!(busy, Error::Api(ref e) if e.code == ErrorCode::Conflict && e.retry_after.is_some()),
+        "{busy:?}"
+    );
+    // 20 seconds of waiting for a place leave 10 for the slot of the process.
+    let mut waiting = slots.take_tenant(TenantId::new()).await.unwrap();
+    let free = async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        held.pop();
+    };
+    let (place, ()) = tokio::join!(slots.take_folder_scan(&mut waiting), free);
+    drop(place.unwrap());
+    let started = tokio::time::Instant::now();
+    assert!(slots.take_global(waiting).await.is_err());
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(11)).contains(&waited),
+        "{waited:?}"
+    );
+    drop(running);
+}
+
 // ------------------------------------------------- quota and collection of static sites (W2S-1)
 
 /// True when the tenant stores a file object with `data`.

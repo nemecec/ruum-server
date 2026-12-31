@@ -110,6 +110,8 @@ pub mod node22;
 pub mod preview_migrations;
 pub mod runs;
 mod source;
+#[cfg(test)]
+mod source_times_tests;
 mod stages;
 #[cfg(test)]
 mod tests;
@@ -188,6 +190,11 @@ pub const TENANT_DEPLOYS: usize = 2;
 /// How many deployments of all tenants run at the same time in one process (the same reason).
 pub const GLOBAL_DEPLOYS: usize = 4;
 
+/// How many deployments read the tree of their source folder at the same time in one process
+/// (provisional). These places are apart from [`GLOBAL_DEPLOYS`]: reading a tree holds no archive
+/// in memory. The bounds of one read ([`source::FolderWalkLimits`]) keep the wait for a place short.
+pub const GLOBAL_FOLDER_SCANS: usize = GLOBAL_DEPLOYS;
+
 /// How many deployments of a server runtime (`node22`) hold a deployment slot at the same
 /// time in one process: one fewer than [`GLOBAL_DEPLOYS`] (review I6-13, 1). A node22 preview
 /// holds its slot until its build has read the archive, which can take minutes (the build and
@@ -207,7 +214,16 @@ pub(crate) struct DeploySlots {
     global: Arc<tokio::sync::Semaphore>,
     /// The share of `global` that server runtimes may hold ([`SERVER_DEPLOYS`]).
     server: Arc<tokio::sync::Semaphore>,
+    /// The places for reading source folders ([`GLOBAL_FOLDER_SCANS`]).
+    folder_scans: Arc<tokio::sync::Semaphore>,
     tenants: std::sync::Mutex<std::collections::HashMap<TenantId, Arc<tokio::sync::Semaphore>>>,
+}
+
+/// The taken slot of a tenant, before the deployment has a slot of the process.
+pub(crate) struct TenantDeploySlot {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    /// How long the request may still wait for its other places.
+    left: std::time::Duration,
 }
 
 /// One taken slot; dropping it frees the slot.
@@ -298,6 +314,22 @@ pub(crate) async fn blocking_with_slot<T: Send + 'static>(
         .map_err(|e| Error::Internal(format!("the unpack task failed: {e}")))?
 }
 
+/// Takes a permit of `of`, waiting at most `left`, which gets smaller by the time waited; then
+/// `409 conflict` with `Retry-After`.
+async fn wait_for(
+    of: &Arc<tokio::sync::Semaphore>,
+    left: &mut std::time::Duration,
+    busy: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let started = tokio::time::Instant::now();
+    let permit = tokio::time::timeout(*left, of.clone().acquire_owned())
+        .await
+        .map_err(|_| deploys_busy(busy))?
+        .map_err(|_| Error::Internal("the deployment slots are closed".into()))?;
+    *left = left.saturating_sub(started.elapsed());
+    Ok(permit)
+}
+
 impl DeploySlots {
     pub(crate) fn new(per_tenant: usize, global: usize, wait: std::time::Duration) -> Self {
         Self {
@@ -305,6 +337,7 @@ impl DeploySlots {
             wait,
             global: Arc::new(tokio::sync::Semaphore::new(global)),
             server: Arc::new(tokio::sync::Semaphore::new(global.saturating_sub(1).max(1))),
+            folder_scans: Arc::new(tokio::sync::Semaphore::new(GLOBAL_FOLDER_SCANS)),
             tenants: std::sync::Mutex::default(),
         }
     }
@@ -333,26 +366,51 @@ impl DeploySlots {
             .clone()
     }
 
-    /// Takes a slot of `tenant`, waiting at most the slots' `wait` in all.
-    pub(crate) async fn take(&self, tenant: TenantId) -> Result<DeploySlot> {
-        let deadline = tokio::time::Instant::now() + self.wait;
-        let mine = tokio::time::timeout_at(deadline, self.of(tenant).acquire_owned())
-            .await
-            .map_err(|_| {
-                deploys_busy("this space has the most deployments running at the same time")
-            })?
-            .map_err(|_| Error::Internal("the deployment slots are closed".into()))?;
-        let global = tokio::time::timeout_at(deadline, self.global.clone().acquire_owned())
-            .await
-            .map_err(|_| {
-                deploys_busy("the server has the most deployments running at the same time")
-            })?
-            .map_err(|_| Error::Internal("the deployment slots are closed".into()))?;
+    /// Takes the slot of `tenant` only. The slots' `wait` is for the whole request: what this
+    /// wait leaves is there for the later ones ([`Self::take_folder_scan`], [`Self::take_global`]).
+    pub(crate) async fn take_tenant(&self, tenant: TenantId) -> Result<TenantDeploySlot> {
+        let mut left = self.wait;
+        let permit = wait_for(
+            &self.of(tenant),
+            &mut left,
+            "this space has the most deployments running at the same time",
+        )
+        .await?;
+        Ok(TenantDeploySlot { permit, left })
+    }
+
+    /// Takes a place for reading the tree of a source folder ([`GLOBAL_FOLDER_SCANS`]).
+    pub(crate) async fn take_folder_scan(
+        &self,
+        tenant: &mut TenantDeploySlot,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        wait_for(
+            &self.folder_scans,
+            &mut tenant.left,
+            "the server reads the most source folders at the same time",
+        )
+        .await
+    }
+
+    /// Adds a slot of the process to the slot of a tenant.
+    pub(crate) async fn take_global(&self, mut tenant: TenantDeploySlot) -> Result<DeploySlot> {
+        let global = wait_for(
+            &self.global,
+            &mut tenant.left,
+            "the server has the most deployments running at the same time",
+        )
+        .await?;
         Ok(DeploySlot {
-            _tenant: mine,
+            _tenant: tenant.permit,
             _global: global,
             server: None,
         })
+    }
+
+    /// Takes a slot of `tenant` and of the process, waiting at most the slots' `wait` in all.
+    #[cfg(test)]
+    pub(crate) async fn take(&self, tenant: TenantId) -> Result<DeploySlot> {
+        self.take_global(self.take_tenant(tenant).await?).await
     }
 
     /// The tenants with a slot taken or awaited (for the tests).
@@ -862,11 +920,17 @@ impl AppService {
         }
         let plan = self.plan_limits(ctx.tenant).await?;
         let limits = Limits::of(&plan);
-        // A slot of the tenant and of the process, held until the image stage has stored the
-        // files: the archive stays in memory that long (Kimi W-2s run 10b, 2). The wait comes before the source is read.
-        let slot = self.deploy_slots.take(ctx.tenant).await?;
+        // The tenant's slot first. A source folder is read under it and under a place of its own,
+        // before the deployment takes a slot of the process. Bytes are read only with both slots,
+        // which are held until the image stage has stored the files: the archive stays in memory
+        // that long (Kimi W-2s run 10b, 2).
+        let mut tenant_slot = self.deploy_slots.take_tenant(ctx.tenant).await?;
+        let prepared = self
+            .prepare_source(ctx, &req.source, &limits, &mut tenant_slot)
+            .await?;
+        let slot = self.deploy_slots.take_global(tenant_slot).await?;
         // unpack and validate: direct answers, nothing stored yet.
-        let packed = self.read_source(ctx, &req.source, &limits).await?;
+        let packed = self.read_prepared_source(ctx, prepared, &limits).await?;
         // Unpacking inflates and checks up to the plan's archive limit: CPU work, so it runs on
         // the blocking pool and never stalls the async workers.
         // The slot goes into the blocking task and comes back with its result: a cancelled

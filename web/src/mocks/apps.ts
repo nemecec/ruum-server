@@ -566,7 +566,13 @@ function withoutClosedNames(run: Deployment['migrations'][number]) {
 }
 
 function deploymentView(d: Deployment, s: AppState): Deployment {
-  return s.perms.deploy ? d : { ...d, migrations: d.migrations.map(withoutClosedNames) }
+  return s.perms.deploy
+    ? d
+    : {
+        ...d,
+        source: { kind: d.source.kind, node_id: null, version_id: null },
+        migrations: d.migrations.map(withoutClosedNames),
+      }
 }
 
 function view(node: Node, s: AppState): App {

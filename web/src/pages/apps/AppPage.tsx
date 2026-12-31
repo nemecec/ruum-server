@@ -410,7 +410,7 @@ function PreviewsSection(props: {
 function DeploymentList(props: { items: Deployment[]; numbers: Map<string, number>; app: App; tenantId: string; onChanged: () => void; empty: string }) {
   const { items, numbers, app, tenantId } = props
   // Where each version came from (card APP-2): the folder of a folder source, one read per folder.
-  const paths = useFolderPaths(items.flatMap((d) => (d.source.kind === 'folder' ? [d.source.node_id] : [])))
+  const paths = useFolderPaths(items.flatMap((d) => (d.source.kind === 'folder' && d.source.node_id ? [d.source.node_id] : [])))
   return (
     <List>
       {items.length === 0 && <ListEmpty>{props.empty}</ListEmpty>}

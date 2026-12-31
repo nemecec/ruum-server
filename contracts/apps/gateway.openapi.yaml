@@ -519,6 +519,8 @@ paths:
           description: A missing or wrong CSRF token.
         '429':
           description: Too many requests.
+        '503':
+          description: Reports are not available now, for example when the log reads of the space are busy. Nothing is lost; try again in a moment.
   /.ruum-report/v1/reports:
     post:
       tags: [reports]
@@ -747,6 +749,9 @@ components:
           description: The app keeps a raw copy, so `include` is possible.
         records_without_personal_fields:
           type: integer
+        may_have_more:
+          type: boolean
+          description: The visit can have more records than this preview shows and counts; the report attaches only these. Absent when the preview has them all.
         records:
           type: array
           maxItems: 200

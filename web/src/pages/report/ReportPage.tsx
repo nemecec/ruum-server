@@ -615,6 +615,7 @@ function ReportForm({
                                 personal: preview.records.length,
                               })}
                       </Text>
+                      {preview.may_have_more && <Text size="sm">{t('report.records.mayHaveMore')}</Text>}
 
                       <Note tone="info">
                         <Stack gap={1}>

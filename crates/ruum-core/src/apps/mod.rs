@@ -200,7 +200,8 @@ fn permissions_json<S: serde::Serializer>(
     .serialize(s)
 }
 
-/// `AppDeployment.source`.
+/// `AppDeployment.source`. Without `edit` on the app only `kind` has a value: `node_id` and
+/// `version_id` are `null` and `files` is absent.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SourceView {
     pub kind: String,
@@ -2173,7 +2174,8 @@ fn app_status(
 
 /// The `AppDeployment` answer. Without `edit`, stage messages, stage error details and the
 /// check result are left out (they can quote log lines), and so are the names of tables and routines
-/// that a migration closed to `PUBLIC`: who may open an app may have no role on its database.
+/// that a migration closed to `PUBLIC` and the source but its kind: who may open an app may have
+/// no role on its database or on the folder of its code.
 fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment {
     let stages = r
         .stages
@@ -2216,9 +2218,9 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         draft: r.draft.clone(),
         source: SourceView {
             kind: r.source.kind.clone(),
-            node_id: r.source.node_id,
-            version_id: r.source.version_id,
-            files: r.source.files.clone(),
+            node_id: if edit { r.source.node_id } else { None },
+            version_id: if edit { r.source.version_id } else { None },
+            files: if edit { r.source.files.clone() } else { None },
         },
         url,
         manifest: r.manifest.clone(),

@@ -646,6 +646,9 @@ pub mod wire {
     pub struct ReportPreviewWire {
         pub raw_copy: bool,
         pub records_without_personal_fields: u64,
+        /// The visit can have more records than these. False from an older core.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub may_have_more: bool,
         pub records: Vec<ReportPreviewRecord>,
     }
 
@@ -675,6 +678,10 @@ pub mod wire {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub error_reference: Option<String>,
     }
+
+    /// `error.code` of a `503` of `POST /reports/file` that the core sends only when it stored
+    /// nothing, so the gateway lets the reporter send the report again.
+    pub const REPORT_NOT_STORED: &str = "report_not_stored";
 
     fn attach_logs_default() -> bool {
         true

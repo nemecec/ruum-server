@@ -48,6 +48,8 @@ export type ReportPreview = {
   /** True when the app keeps raw copies and this reporter is signed in (`include` is possible). */
   raw_copy: boolean
   records_without_personal_fields: number
+  /** True when the visit can have more records than these. */
+  may_have_more?: boolean
   records: ReportPreviewRecord[]
 }
 

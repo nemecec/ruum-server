@@ -979,6 +979,56 @@ pub struct OldRecords {
     pub counted_from: Option<OffsetDateTime>,
 }
 
+/// The most traces of one [`TelemetryStore::read_visit_logs`].
+pub const MAX_VISIT_TRACES: usize = 64;
+
+/// What [`TelemetryStore::read_visit_logs`] reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisitLogsQuery {
+    pub app: NodeId,
+    pub environment: Environment,
+    /// Inclusive.
+    pub from: OffsetDateTime,
+    /// Exclusive.
+    pub to: OffsetDateTime,
+    /// The visit of the browser records (`ruum.visit`); empty for none.
+    pub visit: String,
+    /// The traces of the backend records; only the first [`MAX_VISIT_TRACES`] are read.
+    pub trace_ids: Vec<String>,
+    pub limit: usize,
+}
+
+/// One record of a visit without its private attributes, and the ID of its raw copy
+/// (`ruum.raw_record`), which never leaves this crate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisitLog {
+    pub log: StoredLog,
+    pub(crate) raw_record_id: Option<Uuid>,
+}
+
+impl VisitLog {
+    fn of(mut log: StoredLog) -> Self {
+        let raw_record_id = raw_copy::record_id_of(&log);
+        raw_copy::strip_log(&mut log);
+        VisitLog { log, raw_record_id }
+    }
+}
+
+/// The answer of [`TelemetryStore::read_visit_logs`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisitLogs {
+    /// Oldest first.
+    pub logs: Vec<VisitLog>,
+    /// False when the visit can have more records than these.
+    pub complete: bool,
+}
+
+/// Whether a record is one of `visit`.
+fn is_of_visit(r: &StoredLog, visit: &str) -> bool {
+    !visit.is_empty()
+        && attr(&r.attributes, ATTR_VISIT).and_then(StoredValue::as_text) == Some(visit)
+}
+
 /// The telemetry store: one storage tenant per Ruum tenant.
 #[async_trait]
 pub trait TelemetryStore: Send + Sync {
@@ -1013,6 +1063,11 @@ pub trait TelemetryStore: Send + Sync {
     /// Reads records of the storage tenant `tenant` that match `filter`, oldest first. Never a
     /// record of another tenant, whatever the filter says.
     async fn read(&self, tenant: TenantId, filter: &TelemetryFilter) -> Result<ClassifiedBatch>;
+
+    /// Reads the log records of a visit: what its browser sent and what the app's backend logged in
+    /// its traces, the `query.limit` newest, oldest first. The work of one call has a bound; when
+    /// a record may be missing because of it, the answer is not [`complete`](VisitLogs::complete).
+    async fn read_visit_logs(&self, tenant: TenantId, query: &VisitLogsQuery) -> Result<VisitLogs>;
 
     /// Deletes the log records of the storage tenant `tenant` from before `before` (backlog
     /// T-323, [`retention`]). A store may take minutes to leave them out of its answers and longer

@@ -3758,6 +3758,13 @@ export interface paths {
          *     then the post-deploy browser check of design 9.6 level 1). Wait with
          *     `getAppDeployment?wait=30`.
          *
+         *     **Bounds of a folder source** (card APPREAD): a folder may have a limited number of
+         *     subfolders and of items in all (files, folders, links and apps). Above a bound the answer
+         *     is `422 validation_failed`; its hint says what to do, for example to pack an archive. When
+         *     too many deployments or folder reads run, the answer is `409 conflict` with
+         *     `Retry-After`. When reading the folder takes too long, it is `503 unavailable` with
+         *     `Retry-After`, and nothing was deployed.
+         *
          *     **No privilege escalation through bindings** (design 9.4): for every binding the deployer
          *     (for an agent: its user's right intersected with its scope) must hold the binding's role
          *     on the target node, and for an API binding the right to grant its scopes (`manage` on the
@@ -3825,7 +3832,9 @@ export interface paths {
          *     check (console errors, failing requests, server errors, new issues), the source (which
          *     file or folder versions are deployed) and its address. Needs `view`; the check result,
          *     stage messages (they can quote log lines) and `closed_to_public` of the migrations (it
-         *     names tables and routines) need `edit`, else they are left out. With
+         *     names tables and routines) need `edit`, else they are left out. The source except its
+         *     `kind` needs `edit` too, else `node_id` and `version_id` are `null` and `files` is left
+         *     out. With
          *     `wait`, the call holds up to that many seconds until the state changes, so a client does
          *     not poll in a loop.
          */
@@ -7563,14 +7572,15 @@ export interface components {
             version_id: components["schemas"]["Uuid"] | null;
             label: string | null;
             draft: string | null;
-            /** @description The code of this deployment. Step 4 adds the commit of a build. */
+            /** @description The code of this deployment. A caller without `edit` on the app gets only `kind`; `node_id` and `version_id` are `null` and `files` is absent. Step 4 adds the commit of a build. */
             source: {
                 /** @description `file`, `folder` (`build` in step 4). An open set. */
                 kind: string;
-                node_id: components["schemas"]["Uuid"];
-                /** @description The file version used (`file`); `null` for a folder. */
+                /** @description The file or folder; `null` for a caller without `edit` on the app. */
+                node_id: components["schemas"]["Uuid"] | null;
+                /** @description The file version used (`file`); `null` for a folder and for a caller without `edit` on the app. */
                 version_id: components["schemas"]["Uuid"] | null;
-                /** @description `folder` only: the file versions that were packed. */
+                /** @description `folder` only: the file versions that were packed. Absent for a caller without `edit` on the app. */
                 files?: {
                     node_id: components["schemas"]["Uuid"];
                     version_id: components["schemas"]["Uuid"];
@@ -13455,6 +13465,19 @@ export interface operations {
             409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationFailed"];
+            /**
+             * @description The server cannot deploy now (`unavailable`): reading the source folder took too long.
+             *     Nothing was deployed. Send it again after `Retry-After` seconds, or deploy an archive.
+             */
+            503: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getAppDeployment: {
