@@ -832,6 +832,25 @@ impl TenantKeys {
         Ok(AppEventKeys::of(&root))
     }
 
+    /// Check for a wrapping key without initializing it or exposing its bytes.
+    pub async fn has_stored_key(&self, tenant: TenantId, purpose: &str) -> Result<bool> {
+        Ok(self.store.get_for(tenant, purpose).await?.is_some())
+    }
+
+    /// Look up the stored event key for read-only inspection. A missing key stays missing.
+    pub(crate) async fn stored_app_event_keys(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Option<AppEventKeys>> {
+        let Some(stored) = self.store.get_for(tenant, PURPOSE_APP_EVENTS).await? else {
+            return Ok(None);
+        };
+        let key = self
+            .unwrap_stored(tenant, PURPOSE_APP_EVENTS, &stored)
+            .await?;
+        Ok(Some(AppEventKeys::of(&key)))
+    }
+
     /// The pseudonym key of a database as the engine's handle (decision 0004-30): the key of
     /// [`TenantKeys::database_key`], handed over inside this module, so no caller outside
     /// `privacy` touches the key bytes. The engine installs it and never gives it back.

@@ -129,6 +129,16 @@ pub struct MemoryEventStore {
 }
 
 impl MemoryEventStore {
+    /// Read a queued event for an isolated store inspection without taking a delivery lease.
+    pub fn queued_event(&self, tenant: TenantId, id: Uuid) -> Option<StoredEvent> {
+        let tenants = self.lock();
+        let rows = tenants.get(&tenant)?;
+        if !rows.is_open(id) {
+            return None;
+        }
+        Some(rows.events.get(&id)?.row.clone())
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, Rows>> {
         self.tenants.lock().unwrap_or_else(|e| e.into_inner())
     }
