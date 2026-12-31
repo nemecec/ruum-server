@@ -8,10 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 type Columns = BTreeMap<String, BTreeSet<String>>;
 type Hit = (Option<TenantId>, String, String);
 
-struct TableInventory {
-    class: String,
-    columns: BTreeSet<String>,
-}
+/// The class of each column.
+type TableInventory = BTreeMap<String, String>;
 
 type Inventory = BTreeMap<String, TableInventory>;
 
@@ -53,14 +51,14 @@ fn parse_inventory() -> Inventory {
                 .is_some_and(|s| !s.trim().is_empty()),
             "missing disposition for {table}"
         );
-        let mut cols = BTreeSet::new();
+        let mut cols = TableInventory::new();
         let mut best_rank = 3u8;
         for (class, names) in spec["columns"]
             .as_object()
             .unwrap_or_else(|| panic!("missing column classes for {table}"))
         {
-            let rank = class_rank(class)
-                .unwrap_or_else(|| panic!("unknown class {class} in {table}"));
+            let rank =
+                class_rank(class).unwrap_or_else(|| panic!("unknown class {class} in {table}"));
             let names = names
                 .as_array()
                 .unwrap_or_else(|| panic!("column list for {table}.{class} must be an array"));
@@ -72,7 +70,7 @@ fn parse_inventory() -> Inventory {
                     .as_str()
                     .unwrap_or_else(|| panic!("non-string column name in {table}.{class}"));
                 assert!(
-                    cols.insert(name.to_owned()),
+                    cols.insert(name.to_owned(), class.clone()).is_none(),
                     "two classes for {table}.{name}"
                 );
             }
@@ -87,13 +85,7 @@ fn parse_inventory() -> Inventory {
             table_class, expected_class,
             "summary class for {table} must be {expected_class} based on its columns"
         );
-        classified.insert(
-            table.clone(),
-            TableInventory {
-                class: table_class.to_owned(),
-                columns: cols,
-            },
-        );
+        classified.insert(table.clone(), cols);
     }
     classified
 }
@@ -101,7 +93,7 @@ fn parse_inventory() -> Inventory {
 fn inventory_columns() -> Columns {
     parse_inventory()
         .into_iter()
-        .map(|(table, entry)| (table, entry.columns))
+        .map(|(table, columns)| (table, columns.into_keys().collect()))
         .collect()
 }
 
@@ -112,7 +104,7 @@ pub async fn check_schema(pool: &PgPool) {
                      else n.nspname || '.' || c.relname end, a.attname::text
          from pg_class c join pg_namespace n on n.oid = c.relnamespace
          left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-         where c.relkind in ('r','p') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
+         where c.relkind in ('r','p','m') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
            and (n.nspname, c.relname) <> ('public','_sqlx_migrations')
            and not exists (select from pg_depend d where d.classid = 'pg_class'::regclass
               and d.objid = c.oid and d.deptype = 'e')",
@@ -210,10 +202,10 @@ pub async fn scan_hits(
     let unique_tenants: BTreeSet<TenantId> = tenants.iter().copied().collect();
     for tenant in unique_tenants {
         let mut tx = read_tx(pool, tenant).await?;
-        for (table, entry) in &inventory {
+        for (table, columns) in &inventory {
             let scope = if table == "tenants" {
                 "id"
-            } else if entry.columns.contains("tenant_id") {
+            } else if columns.contains_key("tenant_id") {
                 "tenant_id"
             } else {
                 continue;
@@ -239,10 +231,8 @@ pub async fn scan_hits(
     }
     let global_tables: Vec<&String> = inventory
         .iter()
-        .filter(|(table, entry)| {
-            table.as_str() != "tenants"
-                && !entry.columns.contains("tenant_id")
-                && entry.class != "none"
+        .filter(|(table, columns)| {
+            table.as_str() != "tenants" && !columns.contains_key("tenant_id")
         })
         .map(|(table, _)| table)
         .collect();
@@ -280,7 +270,9 @@ pub fn require_hits(
     for &(tenant, place, marker) in expected {
         if !hits.contains(&(tenant, place.to_owned(), marker.to_owned())) {
             match tenant {
-                Some(id) => missing.push(format!("missing Postgres fixture marker at {place} in {id}")),
+                Some(id) => missing.push(format!(
+                    "missing Postgres fixture marker at {place} in {id}"
+                )),
                 None => missing.push(format!("missing global Postgres fixture marker at {place}")),
             }
         }
@@ -311,7 +303,11 @@ pub async fn scan(pool: &PgPool, p: &Person, team: &TenantFixture, visited: &Ten
     let expected = [
         (Some(p.home), "users.email", p.email.as_str()),
         (Some(p.home), "nodes.name", p.text.as_str()),
-        (Some(p.home), "identities.subject", p.original_subject.as_str()),
+        (
+            Some(p.home),
+            "identities.subject",
+            p.original_subject.as_str(),
+        ),
         (Some(p.home), "identities.subject", p.text.as_str()),
         (Some(p.home), "mail_outbox.to_email", p.email.as_str()),
         (Some(p.home), "mail_outbox.payload", p.email.as_str()),
@@ -319,7 +315,11 @@ pub async fn scan(pool: &PgPool, p: &Person, team: &TenantFixture, visited: &Ten
         (Some(team.id), "audit.target_id", agent.as_str()),
         (Some(team.id), "app_usage_hours.actor_id", user.as_str()),
         (Some(team.id), "app_usage_events.actor_id", user.as_str()),
-        (Some(team.id), "database_restore_points.label", p.text.as_str()),
+        (
+            Some(team.id),
+            "database_restore_points.label",
+            p.text.as_str(),
+        ),
         (Some(visited.id), "nodes.name", p.text.as_str()),
         (Some(team.id), "memberships.user_id", user.as_str()),
         (Some(team.id), "agents.owner_id", user.as_str()),
@@ -327,18 +327,42 @@ pub async fn scan(pool: &PgPool, p: &Person, team: &TenantFixture, visited: &Ten
         (Some(team.id), "authz_outbox.updates", user.as_str()),
         (Some(visited.id), "issue_reports.context", p.text.as_str()),
         (Some(visited.id), "issue_reports.revealed", p.text.as_str()),
-        (Some(visited.id), "telemetry_raw_holds.end_user", pairwise.as_str()),
+        (
+            Some(visited.id),
+            "telemetry_raw_holds.end_user",
+            pairwise.as_str(),
+        ),
         (
             Some(visited.id),
             "telemetry_end_user_day_keys.end_user",
             pairwise.as_str(),
         ),
         (Some(visited.id), "journal.data", p.text.as_str()),
-        (Some(visited.id), "issue_reports.reporter", p.reporter.as_str()),
+        (
+            Some(visited.id),
+            "issue_reports.reporter",
+            p.reporter.as_str(),
+        ),
         (Some(visited.id), "app_events.on_behalf_of", user.as_str()),
         (None, "oauth_clients.client_name", p.text.as_str()),
     ];
     require_hits(&hits, &expected).unwrap_or_else(|e| panic!("{e}"));
+    let wrong = hits_without_person_class(&hits, &parse_inventory());
+    assert!(
+        wrong.is_empty(),
+        "docs/account-inventory.json says \"none\" for columns that hold a fixture marker: {wrong:?}"
+    );
+}
+
+/// The places of `hits` whose class says that they hold no person.
+fn hits_without_person_class(hits: &BTreeSet<Hit>, inventory: &Inventory) -> BTreeSet<String> {
+    hits.iter()
+        .filter(|(_, place, _)| {
+            let (table, column) = place.rsplit_once('.').expect("table and column");
+            inventory[table][column] == "none"
+        })
+        .map(|(_, place, _)| place.clone())
+        .collect()
 }
 
 pub async fn scan_unplanted_must_fail(pool: &PgPool, tenants: &[TenantId]) {
@@ -393,6 +417,25 @@ fn a_single_nested_copy_is_visible() {
     let row = serde_json::json!({"entries": [{"details": {"note": "sample"}}]});
     assert!(contains(&row, "sample"));
     assert!(!contains(&row, "control"));
+}
+
+#[test]
+fn a_marker_in_a_column_without_a_person_is_reported() {
+    let inventory = Inventory::from([(
+        "sample".into(),
+        TableInventory::from([
+            ("note".into(), "embedded".into()),
+            ("size".into(), "none".into()),
+        ]),
+    )]);
+    let hits = BTreeSet::from([
+        (None, "sample.note".into(), "marker".into()),
+        (None, "sample.size".into(), "marker".into()),
+    ]);
+    assert_eq!(
+        hits_without_person_class(&hits, &inventory),
+        BTreeSet::from(["sample.size".to_owned()])
+    );
 }
 
 #[test]

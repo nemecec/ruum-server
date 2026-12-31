@@ -209,7 +209,10 @@ async fn postgres_gateway_scanner_fails_when_store_is_unreachable() {
     let visits = PgVisitStore::new(pool, &tokens);
     let tenant = TenantId::new();
     assert!(
-        reports.inspect(tenant, Kind::Code, [1u8; 32]).await.is_err(),
+        reports
+            .inspect(tenant, Kind::Code, [1u8; 32])
+            .await
+            .is_err(),
         "report scanner must fail when Postgres cannot be reached"
     );
     assert!(

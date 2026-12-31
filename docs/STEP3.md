@@ -4284,13 +4284,27 @@ column in exactly one class:
 | `embedded` | Content that can name someone, including text, JSON, arrays, and encoded payloads. |
 | `none` | No person in the value itself. Ordinary object references still matter when purging their parent. |
 
-Set each table's summary `"class"` to the first applicable class in the table above (`direct`,
-then `id`, then `embedded`, then `none`). Inspect the writer and reader of an opaque field to
-classify its contents. Rename or remove an inventory entry when its column changes. Add a marker
-and control read in `crates/ruum-testkit/tests/account_inventory` when a migration introduces a
-new store or encoding. With the test database configured, run
-`cargo test -p ruum-testkit --test account_inventory` to check the migrated catalog and fixture;
-any missing or stale table or column fails the test with the exact entry to update.
+Set each table's summary `"class"` to the first class in the table above that one of its columns
+has. Look at the code that writes a column, not only at its name. When in doubt, choose the class
+that says the column may hold a person. For some columns the choice is less clear:
+
+- A hash of content (a statement, a request, a file, an archive, a password that someone chose)
+  has the class of that content, because a known text can be compared with it: `embedded`. The
+  same holds for a keyed hash.
+- A hash of an identifier of a person is `id`. A hash of a random secret, such as a token, is `none`.
+- A list of fixed codes, a count or a time is `none`.
+- `tenant_id` is `none`: it names a space. The disposition of `tenants` covers the personal space.
+
+Change the entry when its column gets a new name or goes away. Add a marker and a control in
+`crates/ruum-testkit/tests/account_inventory` when a migration adds a new kind of store or
+encoding. With the test database configured, this command checks the migrated schema and the
+fixture:
+
+```sh
+cargo test -p ruum-testkit --test account_inventory
+```
+
+It names each table and column that has no entry, and each entry without a table or column.
 
 ## Open questions
 
