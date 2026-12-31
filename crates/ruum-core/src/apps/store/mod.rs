@@ -282,6 +282,15 @@ pub struct LiveJobs {
     pub deployment_id: Uuid,
 }
 
+/// A live deployment whose manifest asks that an instance always runs
+/// ([`AppStore::always_on_apps`], card LR-5a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AlwaysOn {
+    pub tenant_id: TenantId,
+    pub app_id: NodeId,
+    pub deployment_id: Uuid,
+}
+
 /// What the tree and the platform say of an app ([`AppStore::standing`], card TRASHSTOP).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppStanding {
@@ -1721,6 +1730,17 @@ pub trait AppStore: Send + Sync {
         after: Option<(TenantId, NodeId)>,
         limit: u32,
     ) -> Result<Vec<LiveJobs>>;
+
+    /// A page of the live deployments of server apps with `resources.min_instances` above 0, of every
+    /// tenant, in (tenant, app) order after `after`: the apps of a tenant from the oldest one on (card
+    /// LR-5a). For the keeper of the platform, not for a tenant's call. It says only what the manifests
+    /// ask for: the caller checks the plan and [`super::run_gate::RunGate`], so an app in the trash can
+    /// be in the page.
+    async fn always_on_apps(
+        &self,
+        after: Option<(TenantId, NodeId)>,
+        limit: u32,
+    ) -> Result<Vec<AlwaysOn>>;
 
     /// Stores new settings and writes `app.settings_changed` (with `data`) in the same unit,
     /// only when the stored settings are still `expected` (a compare-and-swap under a row lock).

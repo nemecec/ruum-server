@@ -57,6 +57,7 @@ pub mod events;
 pub mod image_gc;
 pub mod image_heal;
 pub mod jobs;
+pub mod keeper;
 pub mod key_files;
 pub mod limits;
 pub mod renewal;

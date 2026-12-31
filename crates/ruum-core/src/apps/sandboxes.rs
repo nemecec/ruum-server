@@ -102,10 +102,15 @@
 //!   request goes on to the running instance for [`KNOWN_FOR`] after the last "yes"; nothing starts,
 //!   nothing wakes and nothing stops.
 //!
+//! - **An always-on app has no way of its own** (card LR-5a, [`crate::apps::keeper`]). The keeper asks
+//!   [`SandboxDirectory::look`] what the shared slot's instance does, and starts through the flights,
+//!   the slot and the waits that a request uses. The instance keeps its idle timer.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
 
+use crate::apps::keeper::asks_always_on;
 use crate::apps::renewal::{HoldsPassword, MAX_PER_SWEEP, RenewalAges};
 use crate::apps::rollback::is_app_crash;
 use crate::apps::run_gate::{KNOWN_FOR, Refusal, RunGate};
@@ -566,6 +571,28 @@ enum Record {
     OverLimit,
 }
 
+/// What the instance of a deployment does ([`SandboxDirectory::look`], card LR-5a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The deployment may not run now, or no longer serves.
+    MayNotRun,
+    /// It starts, wakes or waits for its first health check.
+    Starting,
+    Running {
+        id: InstanceId,
+        unhealthy: bool,
+    },
+    /// No instance runs: there is none, it sleeps, it ended, or no request may go to it any more.
+    Down,
+}
+
+/// How often instances of always-on apps started and woke in this process, whoever asked (card LR-5a).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlwaysOnRuns {
+    pub starts: u64,
+    pub wakes: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Wake(InstanceId),
@@ -601,6 +628,7 @@ struct Inner {
     /// The last retired slot that a sweep read from the store; `None`: from the first (card LR-4).
     retired_after: Mutex<Option<(TenantId, Uuid)>>,
     slots: Mutex<HashMap<Key, Slot>>,
+    always_on: Mutex<AlwaysOnRuns>,
 }
 
 /// The map deployment -> instance of the running sandboxes (see the module docs).
@@ -629,6 +657,7 @@ impl SandboxDirectory {
                 drain: (RELEASE_DRAIN, RELEASE_START_WAIT),
                 retired_after: Mutex::new(None),
                 slots: Mutex::new(HashMap::new()),
+                always_on: Mutex::default(),
             }),
         }
     }
@@ -1107,6 +1136,18 @@ impl SandboxDirectory {
             (Err(e), Some(row)) => return self.as_last_known(q, &row, e).await,
         };
         let deadline = tokio::time::Instant::now() + self.inner.wait;
+        self.route(q, key, &row, deadline).await
+    }
+
+    /// The running instance of `row`, the record of `q` that may run now. It is woken or started when
+    /// none runs, and waited for until `deadline`.
+    async fn route(
+        &self,
+        q: &UpstreamQuery,
+        key: Key,
+        row: &DeploymentRow,
+        deadline: tokio::time::Instant,
+    ) -> Result<UpstreamAnswer> {
         // At most a few rounds: a round repeats only when a wake or a start ended between the
         // read of the slot and the decision, or gave an instance that is too old.
         for _ in 0..3 {
@@ -1126,9 +1167,7 @@ impl SandboxDirectory {
                     }
                     Ok(st) => match st.state {
                         // No sweep came in time (card DB-RENEW).
-                        InstanceState::Running
-                            if self.inner.past_last_age(&key, id, &row).await =>
-                        {
+                        InstanceState::Running if self.inner.past_last_age(&key, id, row).await => {
                             Action::Renew(id)
                         }
                         InstanceState::Running if st.warming => Action::Poll(id),
@@ -1170,10 +1209,10 @@ impl SandboxDirectory {
                 return Ok(UpstreamAnswer::Starting);
             }
             // Its image is lost and not rebuilt now: nothing is asked until the cache ends.
-            if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.lost(&key, &row) {
+            if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.lost(&key, row) {
                 return Ok(UpstreamAnswer::NotRunning);
             }
-            let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
+            let Some(flight) = self.inner.clone().flight(key, epoch, action, row) else {
                 continue;
             };
             let landed = tokio::time::timeout_at(deadline, flight).await;
@@ -1182,7 +1221,7 @@ impl SandboxDirectory {
             if let Ok(Flight::Status(st)) = &landed
                 && st.state == InstanceState::Running
                 && same_identity(st, q)
-                && self.inner.past_last_age(&key, st.id, &row).await
+                && self.inner.past_last_age(&key, st.id, row).await
             {
                 continue;
             }
@@ -1204,6 +1243,95 @@ impl SandboxDirectory {
             });
         }
         Ok(UpstreamAnswer::Starting)
+    }
+
+    /// What the instance of `q` does now, by the shared slot and the runtime (card LR-5a). It changes
+    /// nothing. An error: the store or the runtime did not answer.
+    pub(crate) async fn look(&self, q: &UpstreamQuery) -> Result<Seen> {
+        let Record::Serves(row) = self.record(q).await? else {
+            return Ok(Seen::MayNotRun);
+        };
+        let inner = &self.inner;
+        let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        let flying = {
+            let slots = inner.slots.lock().expect("sandbox slots lock");
+            slots.get(&key).is_some_and(|s| s.flight.is_some())
+        };
+        if flying {
+            return Ok(Seen::Starting);
+        }
+        let slot = inner
+            .store
+            .sandbox_slot(q.tenant_id, q.deployment_id, record_env(q.environment))
+            .await?;
+        let id = match slot {
+            Some(s) if s.pending.is_some() && s.lease_live => return Ok(Seen::Starting),
+            Some(SandboxSlot {
+                instance: Some(id), ..
+            }) => InstanceId(id),
+            _ => return Ok(Seen::Down),
+        };
+        let st = match inner.driver.status(q.tenant_id, id).await {
+            Ok(st) if !same_identity(&st, q) => return Ok(Seen::Down),
+            Ok(st) => st,
+            Err(RuntimeError::NotFound { .. }) => return Ok(Seen::Down),
+            Err(e) => return Err(Error::Internal(format!("runtime: {}", e.code()))),
+        };
+        Ok(match st.state {
+            InstanceState::Starting => Seen::Starting,
+            InstanceState::Running if st.warming => Seen::Starting,
+            InstanceState::Running if inner.past_last_age(&key, id, &row).await => Seen::Down,
+            InstanceState::Running => Seen::Running {
+                id,
+                unhealthy: st.health == Health::Unhealthy,
+            },
+            InstanceState::ScaledToZero | InstanceState::Stopped | InstanceState::Exited(_) => {
+                Seen::Down
+            }
+        })
+    }
+
+    /// Starts or wakes the instance of `q` as a request does, and waits until that ended (card LR-5a).
+    /// The rule is asked first: `not_running` when the app may not run any more.
+    pub(crate) async fn start_now(&self, q: &UpstreamQuery) -> Result<UpstreamAnswer> {
+        let Record::Serves(row) = self.record(q).await? else {
+            return Ok(UpstreamAnswer::NotRunning);
+        };
+        let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        // A little longer than a flight, so its own limit ends it first.
+        let deadline = tokio::time::Instant::now() + FLIGHT_LIMIT + Duration::from_secs(5);
+        self.route(q, key, &row, deadline).await
+    }
+
+    /// Whether the image of `q` is being rebuilt ([`HEALING_CACHE`]).
+    pub(crate) fn image_heals(&self, q: &UpstreamQuery) -> bool {
+        self.inner
+            .healing(&(q.tenant_id, q.deployment_id, runtime_env(q.environment)))
+    }
+
+    /// The starts and wakes of always-on apps in this process.
+    pub fn always_on_runs(&self) -> AlwaysOnRuns {
+        *self.inner.always_on.lock().expect("always-on runs lock")
+    }
+
+    pub(crate) fn gate(&self) -> &RunGate {
+        &self.inner.gate
+    }
+
+    /// Stops the instance `id` of `q`, so that [`Self::start_now`] makes a new one. False when the
+    /// runtime did not stop it.
+    pub(crate) async fn stop_unhealthy(&self, q: &UpstreamQuery, id: InstanceId) -> bool {
+        match self.inner.driver.stop(q.tenant_id, id).await {
+            Ok(()) | Err(RuntimeError::NotFound { .. }) => true,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop an unhealthy always-on app; it is tried again after its wait");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn restarts(&self) -> RestartPolicy {
+        self.inner.restarts
     }
 }
 
@@ -2107,7 +2235,10 @@ impl Inner {
         }
         match action {
             Action::Wake(id) => match self.driver.wake(tenant, id).await {
-                Ok(st) => (self.settle(tenant, st, warm_by).await, None),
+                Ok(st) => {
+                    self.note_run(row, true);
+                    (self.settle(tenant, st, warm_by).await, None)
+                }
                 // Its image is gone: a new start instead (card APP-HEAL), which uses the
                 // digest the deployment names now or has the image rebuilt.
                 Err(RuntimeError::ImageNotFound { .. }) => {
@@ -2275,6 +2406,22 @@ impl Inner {
         }
     }
 
+    /// Counts a start or a wake of an always-on app: each one costs money (card LR-5a).
+    fn note_run(&self, row: &DeploymentRow, wake: bool) {
+        if row.environment != RecordEnv::Live || !asks_always_on(row.manifest.as_ref()) {
+            return;
+        }
+        let runs = {
+            let mut runs = self.always_on.lock().expect("always-on runs lock");
+            match wake {
+                true => runs.wakes += 1,
+                false => runs.starts += 1,
+            }
+            *runs
+        };
+        tracing::info!(target: "ruum::apps", tenant = %row.tenant_id, app = %row.app_node_id, deployment = %row.id, wake, starts = runs.starts, wakes = runs.wakes, "an always-on app started");
+    }
+
     /// Whether the deployment of `row` still serves; not when the store does not answer.
     async fn still_serves(&self, row: &DeploymentRow) -> bool {
         let (tenant, app) = (row.tenant_id, row.app_node_id);
@@ -2380,7 +2527,10 @@ impl Inner {
                     return Some((refused, None));
                 }
                 match self.driver.wake(tenant, id).await {
-                    Ok(st) => (self.settle(tenant, st, warm_by).await, Some((id, rev))),
+                    Ok(st) => {
+                        self.note_run(row, true);
+                        (self.settle(tenant, st, warm_by).await, Some((id, rev)))
+                    }
                     // Its image is gone (card APP-HEAL): stopped, so the slot may replace it.
                     Err(RuntimeError::ImageNotFound { .. }) => {
                         if self.stop_imageless(tenant, id).await {
@@ -2517,6 +2667,7 @@ impl Inner {
         {
             Ok(true) => {
                 guard.armed = false;
+                self.note_run(row, false);
                 // The app can go to the trash, or its space reach a cap, while the instance starts:
                 // whoever stopped its instances did not see this one (card TRASHSTOP). When the store
                 // does not answer, the sweep asks.
@@ -2674,6 +2825,7 @@ mod tests {
     use crate::actor::{Actor, Context};
     use crate::apps::run_gate::CapCheck;
 
+    mod keeper;
     mod trash;
 
     use crate::apps::store::{

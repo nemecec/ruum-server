@@ -13,17 +13,17 @@ use crate::runtime::RunTokens;
 type SetTrash = Box<dyn Fn(bool) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Replicas whose app a test can put in the trash.
-struct Trash {
-    r: Replicas,
+pub(super) struct Trash {
+    pub(super) r: Replicas,
     set: SetTrash,
 }
 
 impl Trash {
-    async fn trash(&self) {
+    pub(super) async fn trash(&self) {
         (self.set)(true).await;
     }
 
-    async fn restore(&self) {
+    pub(super) async fn restore(&self) {
         (self.set)(false).await;
     }
 
@@ -33,29 +33,29 @@ impl Trash {
         StopHook::new(self.r.stores[last].clone(), self.r.driver.clone())
     }
 
-    fn cap(&self, stops: impl Fn(RecordEnv) -> bool + Send + Sync + 'static) {
+    pub(super) fn cap(&self, stops: impl Fn(RecordEnv) -> bool + Send + Sync + 'static) {
         *self.r.caps.lock().unwrap() = Some(Arc::new(move |_, env| stops(env)));
     }
 
-    fn uncap(&self) {
+    pub(super) fn uncap(&self) {
         *self.r.caps.lock().unwrap() = None;
     }
 
-    async fn trashed_hook(&self) -> Result<()> {
+    pub(super) async fn trashed_hook(&self) -> Result<()> {
         self.hook().app_trashed(self.r.tenant, self.r.app).await
     }
 
-    async fn purged_hook(&self) -> Result<()> {
+    pub(super) async fn purged_hook(&self) -> Result<()> {
         self.hook().app_purged(self.r.tenant, self.r.app).await
     }
 
     /// Every instance of `row` that has not ended.
-    async fn running(&self, row: &DeploymentRow) -> Vec<InstanceId> {
+    pub(super) async fn running(&self, row: &DeploymentRow) -> Vec<InstanceId> {
         self.r.driver.instances_of(&identity_of(row)).await.unwrap()
     }
 }
 
-async fn in_memory() -> Trash {
+pub(super) async fn in_memory() -> Trash {
     let store = Arc::new(MemoryAppStore::new(None));
     let (t, u, n) = (TenantId::new(), UserId::new(), NodeId::new());
     Trash {
@@ -67,7 +67,7 @@ async fn in_memory() -> Trash {
     }
 }
 
-async fn in_postgres(pool: sqlx::PgPool) -> Trash {
+pub(super) async fn in_postgres(pool: sqlx::PgPool) -> Trash {
     let r = pg_replicas(pool.clone()).await;
     let (tenant, app) = (r.tenant, r.app);
     Trash {

@@ -1044,6 +1044,26 @@ pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
     )
 }
 
+/// The statement of one page of [`AppStore::always_on_apps`] (card LR-5a): `$1` limit and, `after`,
+/// the cursor `$2` (tenant) and `$3` (app). The predicate of `app_deployments_always_on_idx`
+/// (migration 0106) is repeated word for word, and the cursor has its own statement, as in
+/// [`open_previews_sql`].
+pub(crate) fn always_on_apps_sql(after: bool) -> String {
+    let cursor = if after {
+        "and (d.tenant_id, d.app_node_id) > ($2, $3) "
+    } else {
+        ""
+    };
+    format!(
+        "select d.tenant_id, d.app_node_id, d.id from app_deployments d \
+         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+          and a.live_deployment_id = d.id \
+         where d.environment = 'live' and d.state = 'live' and d.manifest->>'runtime' <> 'static' \
+         and d.manifest#>'{{resources,min_instances}}' > '0'::jsonb {cursor}\
+         order by d.tenant_id, d.app_node_id limit $1"
+    )
+}
+
 /// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
 /// settings back ([`AppStore::set_approval`]).
 async fn approval_in(
@@ -1731,6 +1751,33 @@ impl AppStore for PgAppStore {
         rows.iter()
             .map(|r| {
                 Ok(LiveJobs {
+                    tenant_id: r.try_get("tenant_id")?,
+                    app_id: r.try_get("app_node_id")?,
+                    deployment_id: r.try_get("id")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn always_on_apps(
+        &self,
+        after: Option<(TenantId, NodeId)>,
+        limit: u32,
+    ) -> Result<Vec<AlwaysOn>> {
+        let mut tx = begin_system(&self.pool).await?;
+        sqlx::query("set local statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
+        let sql = always_on_apps_sql(after.is_some());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(i64::from(limit));
+        if let Some((tenant, app)) = after {
+            q = q.bind(tenant).bind(app);
+        }
+        let rows = q.fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(AlwaysOn {
                     tenant_id: r.try_get("tenant_id")?,
                     app_id: r.try_get("app_node_id")?,
                     deployment_id: r.try_get("id")?,
