@@ -90,6 +90,15 @@ impl MemoryLocks {
         }))
     }
 
+    /// Non-blocking check whether a holder currently holds the database's migration lock.
+    pub(crate) fn is_locked(&self, tenant: TenantId, node: NodeId) -> bool {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lock) = map.get(&(tenant, node)) else {
+            return false;
+        };
+        lock.mutex.try_lock().is_err()
+    }
+
     /// The holder of a lock loses it, as a server whose database connection broke (tests).
     #[cfg(test)]
     pub(crate) fn lose(&self, tenant: TenantId, node: NodeId) {
@@ -250,6 +259,38 @@ pub(crate) fn mem_lens_pending(s: &MemoryDatabaseStore) -> Vec<(TenantId, NodeId
         .collect()
 }
 
+pub(crate) fn mem_set_database_lens_pending(
+    s: &MemoryDatabaseStore,
+    tenant: TenantId,
+    node: NodeId,
+    pending: bool,
+) -> bool {
+    let mut inner = s.lock();
+    if pending {
+        inner.rows.contains_key(&(tenant, node)) && inner.lens_pending.insert((tenant, node))
+    } else {
+        inner.lens_pending.remove(&(tenant, node))
+    }
+}
+
+pub(crate) fn mem_has_lens_pending(
+    s: &MemoryDatabaseStore,
+    tenant: TenantId,
+    node: NodeId,
+) -> bool {
+    let inner = s.lock();
+    inner.lens_pending.contains(&(tenant, node))
+        || inner.migrations.iter().any(|m| {
+            m.tenant_id == tenant
+                && m.node_id == node
+                && without_lens_pending(m.error.as_deref()).is_some()
+        })
+}
+
+pub(crate) fn mem_database_lens_pending(s: &MemoryDatabaseStore) -> Vec<(TenantId, NodeId)> {
+    s.lock().lens_pending.iter().copied().collect()
+}
+
 pub(crate) fn mem_clear_lens_pending(
     s: &MemoryDatabaseStore,
     tenant: TenantId,
@@ -349,6 +390,25 @@ impl LockGuard for PgLock {
 /// The advisory lock key of a database's migration lock.
 fn lock_key(tenant: TenantId, node: NodeId) -> String {
     format!("ruum.database_migration:{}:{}", tenant.0, node.0)
+}
+
+/// Whether another session holds the database's migration lock now. It asks for the lock shared and
+/// gives it back at once: two servers that ask at the same time do not take each other for a
+/// migration, and a migration that starts meanwhile tries again ([`pg_locks`]).
+pub(crate) async fn pg_lock_held(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<bool> {
+    let key = lock_key(tenant, node);
+    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant).await?;
+    let acquired: bool =
+        sqlx::query_scalar("select pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))")
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    Ok(!acquired)
 }
 
 /// The migration lock on Postgres: a transaction-level advisory lock, held by a transaction of
@@ -643,6 +703,79 @@ pub(crate) async fn pg_clear_lens_pending(
     .rows_affected();
     tx.commit().await?;
     Ok(n == 1)
+}
+
+/// Sets or clears the durable `databases.lens_pending` flag for one database.
+pub(crate) async fn pg_set_database_lens_pending(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    node: NodeId,
+    pending: bool,
+) -> Result<bool> {
+    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant).await?;
+    let n = sqlx::query(
+        "update databases set lens_pending = $3 \
+         where tenant_id = $1 and node_id = $2 and lens_pending <> $3",
+    )
+    .bind(tenant.0)
+    .bind(node.0)
+    .bind(pending)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(n == 1)
+}
+
+/// Whether the database has unbuilt masking views (`databases.lens_pending` or a legacy
+/// `database_migrations` row carrying [`LENS_PENDING`]).
+pub(crate) async fn pg_has_lens_pending(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    node: NodeId,
+) -> Result<bool> {
+    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant).await?;
+    let pending: bool = sqlx::query_scalar(
+        "select exists ( \
+             select 1 from databases \
+              where tenant_id = $1 and node_id = $2 and lens_pending \
+         ) or exists ( \
+             select 1 from database_migrations \
+              where tenant_id = $1 and node_id = $2 \
+                and (error = $3 or right(error, length($4)) = $4) \
+         )",
+    )
+    .bind(tenant.0)
+    .bind(node.0)
+    .bind(LENS_PENDING)
+    .bind(format!("; {LENS_PENDING}"))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(pending)
+}
+
+/// Every database across all tenants whose `databases.lens_pending` flag is set (the lens
+/// sweeper; IDs only, as the system).
+pub(crate) async fn pg_database_lens_pending(
+    pool: &sqlx::PgPool,
+) -> Result<Vec<(TenantId, NodeId)>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select tenant_id, node_id from databases \
+         where lens_pending \
+         order by updated_at, tenant_id, node_id limit 500",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(t, n)| (TenantId(t), NodeId(n)))
+        .collect())
 }
 
 /// Deletes the intent rows `ids` (`failed` rows of `node` with an open outcome) in Postgres.

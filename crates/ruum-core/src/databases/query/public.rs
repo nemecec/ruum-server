@@ -456,6 +456,9 @@ async fn query_public_authorized_here(
             return Err(Error::not_found("database"));
         }
     }
+    if d.store.has_lens_pending(tenant, id).await? {
+        return Err(not_ready_error().into());
+    }
     let Some(row) = d.store.get(tenant, id).await? else {
         return Err(not_ready_error().into());
     };
@@ -976,5 +979,62 @@ mod tests {
         // Other schemas are the job of the schema check before it.
         let other = [col("ruum_x", "people")];
         assert_eq!(outside_source_table(&other, "public", pg, &allowed), None);
+    }
+
+    /// While masking views are unbuilt (`lens_pending`), public reads answer
+    /// `503 database_not_ready`, never an internal error and never raw values.
+    #[tokio::test]
+    async fn public_read_answers_not_ready_while_lens_is_pending() {
+        let w = crate::databases::tests::world().await;
+        let c = crate::databases::tests::ctx(w.team.id, w.alice);
+        let node =
+            w.s.databases
+                .create(
+                    &c,
+                    crate::databases::CreateDatabase {
+                        parent_id: w.folder,
+                        name: "PublicLens".into(),
+                        manifest: serde_json::json!({
+                            "engine": "sqlite",
+                            "version": "3",
+                            "plan": "shared-small"
+                        }),
+                        source: None,
+                        on_conflict: crate::nodes::OnConflict::Fail,
+                    },
+                )
+                .await
+                .unwrap()
+                .value
+                .node
+                .id;
+        crate::databases::tests::settled(&w.s, &c, node).await;
+        w.s.databases
+            .deps()
+            .store
+            .set_database_lens_pending(w.team.id, node, true)
+            .await
+            .unwrap();
+        let access = PublicAccess {
+            tenant: w.team.id,
+            id: node,
+            allowed_entries: ["main.items".to_string()].into_iter().collect(),
+            cache_public: true,
+        };
+        let err = query_public_authorized(
+            &w.s,
+            &access,
+            PublicQueryRequest {
+                sql: "select 1".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &PublicQueryConfig::default(),
+            &PublicQueryCache::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_api().code, ErrorCode::DatabaseNotReady);
     }
 }

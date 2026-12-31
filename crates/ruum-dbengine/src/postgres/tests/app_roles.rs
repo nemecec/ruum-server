@@ -3118,3 +3118,136 @@ async fn a_migration_takes_what_another_role_gave_to_public() {
     );
     close(owner).await;
 }
+
+/// a suspended app role never gets a second login when a new holder asks
+/// for credentials while the first role's password has not expired yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspended_app_role_refuses_new_holder_without_second_login() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let binding = Uuid::now_v7();
+    let role = app_role(&f, RoleKind::AppRead, binding).await;
+    let role_ref = role.role_ref().unwrap();
+    let holder_1 = Uuid::now_v7();
+    let holder_2 = Uuid::now_v7();
+
+    let first = creds_for(&engine, &role, holder_1, Duration::from_secs(3600)).await;
+    assert!(logs_in(&engine, &first).await);
+
+    engine
+        .suspend_app_role(&role_ref)
+        .await
+        .expect("suspend_app_role");
+    assert!(login(&engine, &first, None).await.is_err());
+
+    match engine
+        .app_credentials_for(
+            &role_ref,
+            holder_2,
+            &crate::NoFence,
+            Duration::from_secs(3600),
+        )
+        .await
+    {
+        Err(EngineError::PermissionDenied(m)) => assert_eq!(m, "app_role_suspended"),
+        other => panic!("suspended app role gave credentials to a new holder: {other:?}"),
+    }
+
+    // No second role row was created for the suspended binding.
+    let mut host = dbhost(&engine, f.db()).await;
+    let count = ok(
+        &mut host,
+        &format!("SELECT count(*) FROM ruum_meta.roles WHERE binding = '{binding}'"),
+    )
+    .await;
+    close(host).await;
+    assert_eq!(count, "1");
+
+    // Resuming restores credential issuance.
+    engine
+        .resume_app_role(&role_ref)
+        .await
+        .expect("resume_app_role");
+    let second = creds_for(&engine, &role, holder_2, Duration::from_secs(3600)).await;
+    assert!(logs_in(&engine, &second).await);
+}
+
+/// `suspend_app_role` and credential give-out take the same database
+/// lifecycle lock, so they serialize across servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspend_app_role_waits_for_lifecycle_lock() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let binding = Uuid::now_v7();
+    let role = app_role(&f, RoleKind::AppRead, binding).await;
+    let role_ref = role.role_ref().unwrap();
+    let first = creds_for(&engine, &role, Uuid::now_v7(), Duration::from_secs(3600)).await;
+
+    let lock = crate::postgres::app_roles::lifecycle_lock(&engine, &f.db().engine_name)
+        .await
+        .expect("lifecycle lock");
+    let Some(other) = super::engine().await else {
+        crate::postgres::app_roles::unlock(lock).await;
+        return;
+    };
+    // Warm, so without the lock the suspension would end long before the wait below.
+    other.app_roles(f.db()).await.expect("app roles");
+    let mut suspend = tokio::spawn(async move { other.suspend_app_role(&role_ref).await });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), &mut suspend)
+            .await
+            .is_err(),
+        "suspend_app_role must wait for the lifecycle lock"
+    );
+    assert!(logs_in(&engine, &first).await, "nothing changed yet");
+    crate::postgres::app_roles::unlock(lock).await;
+    suspend
+        .await
+        .expect("task")
+        .expect("suspend finishes once lifecycle lock is released");
+}
+
+/// A role that a crash left between two holders is suspended with its binding too (card DBSAFE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_between_two_holders_is_suspended_too() {
+    let Some(engine) = engine().await else { return };
+    let f = seeded(&engine).await;
+    let role = app_role(&f, RoleKind::AppRead, Uuid::now_v7()).await;
+    let role_ref = role.role_ref().unwrap();
+    let long = Duration::from_secs(3600);
+    let first = creds_for(&engine, &role, Uuid::now_v7(), long).await;
+    // As `empty_role` leaves it when the server dies before the next password.
+    let mut admin = engine.admin().await.unwrap();
+    let comment = ok(
+        &mut admin,
+        &format!(
+            "select shobj_description(oid, 'pg_authid') from pg_roles where rolname = '{}'",
+            first.role_name
+        ),
+    )
+    .await;
+    let base = comment.split(" for ").next().unwrap().to_string();
+    psql(
+        &mut admin,
+        &format!(
+            "alter role {r} nologin password null valid until '-infinity'; \
+             comment on role {r} is '{base} for - 0'",
+            r = first.role_name
+        ),
+    )
+    .await
+    .unwrap();
+    drop(admin);
+
+    engine.suspend_app_role(&role_ref).await.unwrap();
+    match engine
+        .app_credentials_for(&role_ref, Uuid::now_v7(), &crate::NoFence, long)
+        .await
+    {
+        Err(EngineError::PermissionDenied(m)) => assert_eq!(m, "app_role_suspended"),
+        other => panic!("a suspended role gave a password: {other:?}"),
+    }
+    engine.resume_app_role(&role_ref).await.unwrap();
+    let next = creds_for(&engine, &role, Uuid::now_v7(), long).await;
+    assert!(logs_in(&engine, &next).await);
+}

@@ -99,4 +99,37 @@ describe('database Backups tab (D-4, card U-4c)', () => {
     expect(screen.queryByRole('button', { name: 'Name this moment' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Restore from / })).not.toBeInTheDocument()
   })
+
+  it('marks hidden and bidirectional characters in restore point labels and database names', async () => {
+    const s = databaseState()
+    s.databases[0].node.name = 'gar\u202Eden'
+    s.restorePoints[0].label = 'Before \u202Eimport\u200B'
+    const { user } = renderApp(backups)
+
+    expect(await screen.findByText('Before \u27E8U+202E\u27E9import\u27E8U+200B\u27E9')).toBeInTheDocument()
+    const tab = screen.getByRole('region', { name: 'Backups' })
+    expect(tab.textContent).not.toMatch(/[\u202E\u200B]/)
+
+    await user.click(screen.getByRole('button', { name: 'Name this moment' }))
+    const createDialog = await dialog('Name this moment')
+    expect(within(createDialog).getByText(/gar\u27E8U\+202E\u27E9den/)).toBeInTheDocument()
+    expect(createDialog.textContent).not.toMatch(/[\u202E\u200B]/)
+    await user.click(within(createDialog).getByRole('button', { name: 'Cancel' }))
+
+    const restoreBtns = screen.getAllByRole('button', { name: /^Restore from / })
+    await user.click(restoreBtns[0])
+    const restoreDialog = await dialog('Restore gar\u27E8U+202E\u27E9den')
+    expect(
+      within(restoreDialog).getByText(/Before \u27E8U\+202E\u27E9import\u27E8U\+200B\u27E9/),
+    ).toBeInTheDocument()
+    await user.click(
+      within(restoreDialog).getByRole('radio', { name: 'Replace gar\u27E8U+202E\u27E9den in place' }),
+    )
+    expect(
+      within(restoreDialog).getByRole('checkbox', {
+        name: "I understand this replaces gar\u27E8U+202E\u27E9den's current data.",
+      }),
+    ).toBeInTheDocument()
+    expect(restoreDialog.textContent).not.toMatch(/[\u202E\u200B]/)
+  })
 })

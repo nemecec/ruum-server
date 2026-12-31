@@ -477,3 +477,80 @@ async fn tenant_views_over_masked_inputs_keep_their_meaning_and_are_refused_by_l
     policies(&f).await;
     unvetted_types(&f).await;
 }
+
+/// While the views are not built, the lens kinds answer `NotReady` on every server, and a rebuild
+/// on any server ends that on all of them (card DBSAFE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn masked_reads_answer_not_ready_across_engines_while_views_are_unbuilt() {
+    let Some(engine_a) = engine().await else {
+        return;
+    };
+    let Some(engine_b) = engine().await else {
+        return;
+    };
+    let f = fixture(&engine_a).await;
+
+    struct FailingSync;
+    #[async_trait]
+    impl CatalogSync for FailingSync {
+        async fn sync(&self, _catalog: &Catalog) -> Result<LensSpec, EngineError> {
+            Err(EngineError::CatalogSync("transient failure".into()))
+        }
+    }
+
+    // Leave views dropped by failing catalog sync during a migration on engine_a.
+    let err = engine_a
+        .apply_migration(
+            f.db(),
+            &f.key,
+            &MigrationRequest {
+                up: "ALTER TABLE people ADD COLUMN note text".into(),
+                timeout: Duration::from_secs(10),
+                dry_run: false,
+            },
+            &FailingSync,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::CatalogSync(_)), "{err:?}");
+
+    let stmt = StatementRequest {
+        sql: "SELECT id, email FROM people ORDER BY id".into(),
+        params: vec![],
+        mode: StatementMode::Read,
+        timeout: Duration::from_secs(10),
+        max_rows: 10,
+        max_bytes: None,
+    };
+    for (server, engine) in [("a", &engine_a), ("b", &engine_b)] {
+        for kind in [
+            RoleKind::Read,
+            RoleKind::Write,
+            RoleKind::MaskedRead,
+            RoleKind::MaskedWrite,
+        ] {
+            let role = RoleRef::new(f.db().clone(), kind).unwrap();
+            let err = engine.execute(&role, &f.key, &stmt).await.unwrap_err();
+            assert!(
+                matches!(err, EngineError::NotReady),
+                "{} on server {server}: {err:?}",
+                kind.as_str()
+            );
+        }
+    }
+
+    // Rebuilding the lens on engine_b restores normal masked reads.
+    engine_b
+        .sync_lens(f.db(), &f.key, &classes())
+        .await
+        .expect("sync_lens heals views");
+    let masked = RoleRef::new(f.db().clone(), RoleKind::MaskedRead).unwrap();
+    for engine in [&engine_a, &engine_b] {
+        let out = engine
+            .execute(&masked, &f.key, &stmt)
+            .await
+            .expect("masked read works after rebuild");
+        assert_eq!(out.rows.len(), 3);
+        assert!(matches!(&out.rows[0][1], Value::Text(s) if s.starts_with("p_")));
+    }
+}

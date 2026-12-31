@@ -28,7 +28,7 @@
 //!    on a live database, before step 3) make a request (`202`), or use an approval up
 //!    (`approval_id`).
 //! 8. A schema change by a person with `manage`, or the approved one of an agent, runs through the engine's migration path
-//!    ([`run_schema_change`], wave decision 3); every other statement runs through
+//!    (under the migration lock, `updating` while it runs; wave decision 3); every other statement runs through
 //!    `DatabaseEngine::execute` with the timeout and the caps.
 //!
 //! The limits come from the plan (`Database.limits`, [`super::DatabaseSettings`]); the request
@@ -903,8 +903,8 @@ pub fn interim_catalog_sync(engine: EngineKind, manifest: &serde_json::Value) ->
 }
 
 /// A person's schema change through `queryDatabase` (wave decision 3) with the interim sync of
-/// the manifest's classes. The query API itself calls [`run_schema_change_with`] with the sync
-/// of card Q-2.
+/// the manifest's classes, for the engine alone. The query API itself runs it with the sync of card
+/// Q-2 and the mark of the masking views ([`DatabaseService::apply_with_lens_mark`]).
 pub async fn run_schema_change(
     engine: &dyn DatabaseEngine,
     db: &DatabaseRef,
@@ -1027,7 +1027,7 @@ async fn wait_ready(
             return Err(not_ready_error().into());
         }
         let state = DatabaseStatus::of(&typed, false).state;
-        let serving = match state {
+        let mut serving = match state {
             ProviderState::Ready | ProviderState::Degraded => true,
             ProviderState::Updating => owner,
             ProviderState::Provisioning => false,
@@ -1038,6 +1038,10 @@ async fn wait_ready(
                 ));
             }
         };
+        // Also when the status does not say it yet: without the masking views only `owner` reads.
+        if serving && !owner && d.store.has_lens_pending(tenant, id).await? {
+            serving = false;
+        }
         if serving && let Some(row) = d.store.get(tenant, id).await? {
             return Ok(row);
         }
@@ -1369,9 +1373,10 @@ async fn run(
             .store
             .lock_migrations(ctx.tenant, id, super::migrations::LOCK_WAIT)
             .await?;
-        // A restore that ended while this call waited can have put another database in its place.
-        let now = d.store.get(ctx.tenant, id).await?;
-        if now.is_none_or(|now| now.database_ref() != row.database_ref()) {
+        // A restore that ended while this call waited can have put another database in its place,
+        // and the database can be in the trash by now.
+        let now = wait_ready(svc, ctx.tenant, id, t.trashed, kind == RoleKind::Owner).await?;
+        if now.database_ref() != row.database_ref() {
             return Err(not_ready_error().into());
         }
         Some(lock)
@@ -1503,24 +1508,37 @@ async fn run(
         taken?;
     }
     // 8. A schema change by a person with manage, or the approved one of an agent: the migration
-    // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W).
+    // path, with card K-1's sync and the manifest's classes on top (card Q-2, A2W). As for a
+    // migration, the database is `updating` while it runs, and masking views that could not be
+    // built again leave the mark for the lens sweeper.
     if schema_change && (kind == RoleKind::Owner || trace.spent) {
         let mut sync =
             crate::privacy::postgres::strict_sync(svc, ctx.tenant, id, row.engine).await?;
         sync.running(&req.sql);
-        run_schema_change_with(
-            &**engine_impl,
-            &row.database_ref(),
-            &key,
-            &sync,
-            &req.sql,
+        let request = MigrationRequest {
+            up: req.sql.clone(),
             timeout,
-        )
-        .await
-        .map_err(|e| engine_problem(e, manage))?;
-        // What follows can fail; a retry with the same key must not run the change again.
-        crate::identity::idempotency::write_committed();
-        sync.columns().finish().await?;
+            dry_run: false,
+        };
+        let marked = svc
+            .mark_updating(ctx.tenant, id, super::migrations::REASON_MIGRATION)
+            .await;
+        let ran = async {
+            let (applied, _) = svc
+                .apply_with_lens_mark(&**engine_impl, &row, &key, &request, &sync)
+                .await?;
+            match applied {
+                // With `CatalogSync` the change is committed; the views can wait for the sweeper.
+                Ok(_) | Err(EngineError::CatalogSync(_)) => {}
+                Err(e) => return Err(engine_problem(e, manage)),
+            }
+            // What follows can fail; a retry with the same key must not run the change again.
+            crate::identity::idempotency::write_committed();
+            sync.columns().finish().await
+        }
+        .await;
+        svc.unmark(ctx.tenant, id, marked).await;
+        ran?;
         return Ok(RunOutcome::Ran(Ran::default()));
     }
     if agent_truncate {

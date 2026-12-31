@@ -115,6 +115,8 @@ pub const MESSAGE_COPY_FAILED: &str =
     "The copy could not be made. Copy the database again, or ask for help.";
 /// The `reason` of a database in the trash.
 pub const REASON_IN_TRASH: &str = "in_trash";
+/// The reason of a database that a restore replaces or makes.
+const REASON_RESTORING: &str = "restoring";
 
 /// What the provider works with.
 pub struct ProviderDeps {
@@ -651,6 +653,9 @@ impl DatabaseProvider {
         }
     }
 
+    /// Reports the end of a restore: `failed` (`restore_failed`) when `!ok`, or `ready` /
+    /// `suspended` when `ok`: a node in the trash stays suspended, with the access of its apps. It
+    /// looks again after the report, as [`Inner::report_committed`] does.
     pub(super) async fn restore_status(
         &self,
         tenant: TenantId,
@@ -658,26 +663,67 @@ impl DatabaseProvider {
         ok: bool,
     ) -> Result<()> {
         let d = &self.inner.deps;
-        let typed = d
-            .typed
-            .get(tenant, node)
-            .await?
-            .ok_or_else(|| node_not_found(node))?;
-        let generation = self.inner.next_generation(tenant, node).await?;
-        let state = if ok {
-            ProviderState::Ready
-        } else {
-            ProviderState::Failed
-        };
-        let mut s = status(node, state, generation, Some(typed.desired_version));
         if !ok {
+            let typed = d
+                .typed
+                .get(tenant, node)
+                .await?
+                .ok_or_else(|| node_not_found(node))?;
+            let generation = self.inner.next_generation(tenant, node).await?;
+            let mut s = status(
+                node,
+                ProviderState::Failed,
+                generation,
+                Some(typed.desired_version),
+            );
             s.reason = Some("restore_failed".into());
+            if d.typed.report(tenant, &s).await? == crate::providers::store::ReportOutcome::Ignored
+            {
+                return Err(super::query::not_ready_error().into());
+            }
+            self.inner.set(tenant, &s);
+            return Ok(());
         }
-        if d.typed.report(tenant, &s).await? == crate::providers::store::ReportOutcome::Ignored {
-            return Err(super::query::not_ready_error().into());
+        let mut applied_trashed: Option<bool> = None;
+        loop {
+            let trashed = d.store.is_node_trashed(tenant, node).await?;
+            // Also when it is not in the trash: it can have been there while the restore ran, and
+            // the data that came back can hold that state.
+            if applied_trashed != Some(trashed) {
+                self.inner
+                    .app_roles_follow_trash(tenant, node, trashed)
+                    .await?;
+                applied_trashed = Some(trashed);
+            }
+            let typed = d
+                .typed
+                .get(tenant, node)
+                .await?
+                .ok_or_else(|| node_not_found(node))?;
+            let generation = self.inner.next_generation(tenant, node).await?;
+            let (state, reason) = if trashed {
+                (ProviderState::Suspended, Some(REASON_IN_TRASH.into()))
+            } else {
+                match self
+                    .inner
+                    .still_updating(tenant, node, Some(&typed))
+                    .await?
+                {
+                    Some(reason) => (ProviderState::Updating, Some(reason)),
+                    None => (ProviderState::Ready, None),
+                }
+            };
+            let mut s = status(node, state, generation, Some(typed.desired_version));
+            s.reason = reason;
+            if d.typed.report(tenant, &s).await? == crate::providers::store::ReportOutcome::Ignored
+            {
+                return Err(super::query::not_ready_error().into());
+            }
+            self.inner.set(tenant, &s);
+            if d.store.is_node_trashed(tenant, node).await? == trashed {
+                return Ok(());
+            }
         }
-        self.inner.set(tenant, &s);
-        Ok(())
     }
 
     /// What the provider works with (tests).
@@ -1412,6 +1458,30 @@ impl Inner {
         Ok((row.desired_version, manifest))
     }
 
+    /// Why a made database must not be reported as `ready` yet, or `None`: a migration runs (its
+    /// status says so, and its lock is held on some server), or the masking views wait for a
+    /// rebuild. Read from the store, so every server says the same, also after a restart.
+    ///
+    /// Neither lasts for ever. The lock of a server that died is free. The mark of the views is
+    /// healed by [`super::DatabaseService::sweep_lens_rebuilds`] of any server.
+    async fn still_updating(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        typed: Option<&TypedNodeRow>,
+    ) -> Result<Option<String>> {
+        use super::migrations::{REASON_LENS_REBUILD, REASON_MIGRATION};
+        let store = &self.deps.store;
+        if typed.is_some_and(|row| {
+            row.state == ProviderState::Updating && row.reason.as_deref() == Some(REASON_MIGRATION)
+        }) && store.migration_lock_held(tenant, node).await?
+        {
+            return Ok(Some(REASON_MIGRATION.into()));
+        }
+        let pending = store.has_lens_pending(tenant, node).await?;
+        Ok(pending.then(|| REASON_LENS_REBUILD.into()))
+    }
+
     /// `suspended` on `trashed`, `ready` again on `restored`, as a report one generation newer;
     /// the observed version stays. A node that is still being made keeps `provisioning`: its job
     /// looks at the trash when it reports ([`Self::report_committed`], P-20).
@@ -1420,10 +1490,23 @@ impl Inner {
             return Ok(());
         };
         let has_db = self.deps.store.get(tenant, node).await?.is_some();
-        let next = match (trashed, row.state) {
-            (true, s) if s.serves() => ProviderState::Suspended,
-            (true, ProviderState::Provisioning) if has_db => ProviderState::Suspended,
-            (false, ProviderState::Suspended) => ProviderState::Ready,
+        let (next, reason) = match (trashed, row.state) {
+            (true, s) if s.serves() => (ProviderState::Suspended, Some(REASON_IN_TRASH.into())),
+            (true, ProviderState::Provisioning) if has_db => {
+                (ProviderState::Suspended, Some(REASON_IN_TRASH.into()))
+            }
+            // A restore that still runs reports the end itself ([`DatabaseProvider::restore_status`]).
+            (false, ProviderState::Suspended)
+                if self.deps.store.restoring(tenant, node).await? =>
+            {
+                (restoring_state(&row), Some(REASON_RESTORING.into()))
+            }
+            (false, ProviderState::Suspended) => {
+                match self.still_updating(tenant, node, Some(&row)).await? {
+                    Some(reason) => (ProviderState::Updating, Some(reason)),
+                    None => (ProviderState::Ready, None),
+                }
+            }
             _ => return Ok(()),
         };
         let generation = self.next_generation(tenant, node).await?;
@@ -1432,9 +1515,7 @@ impl Inner {
             observed => observed,
         };
         let mut s = status(node, next, generation, observed);
-        if trashed {
-            s.reason = Some(REASON_IN_TRASH.into());
-        }
+        s.reason = reason;
         self.set(tenant, &s);
         self.deps
             .platform
@@ -1550,6 +1631,15 @@ fn failed_status(
     s.reason = Some(reason_for_kind(kind).into());
     s.message = Some(message.into());
     s
+}
+
+/// The state of a database while a restore into it runs: a new one never served.
+fn restoring_state(row: &TypedNodeRow) -> ProviderState {
+    if row.observed_version.is_some() {
+        ProviderState::Updating
+    } else {
+        ProviderState::Provisioning
+    }
 }
 
 fn status(
@@ -1882,7 +1972,17 @@ impl Provider for DatabaseProvider {
                 .await?;
         }
         let generation = self.inner.next_generation(tenant, node).await?;
-        let s = status(node, ProviderState::Ready, generation, Some(req.version_id));
+        let typed = self.inner.deps.typed.get(tenant, node).await?;
+        let reason = self
+            .inner
+            .still_updating(tenant, node, typed.as_ref())
+            .await?;
+        let state = match reason {
+            Some(_) => ProviderState::Updating,
+            None => ProviderState::Ready,
+        };
+        let mut s = status(node, state, generation, Some(req.version_id));
+        s.reason = reason;
         self.inner.set(tenant, &s);
         Ok(Reply::Done(s))
     }
@@ -1895,13 +1995,9 @@ impl Provider for DatabaseProvider {
         let typed = self.inner.deps.typed.get(tenant, node).await?;
         if self.inner.deps.store.restoring(tenant, node).await? {
             let row = typed.ok_or_else(|| node_not_found(node))?;
-            let state = if row.observed_version.is_some() {
-                ProviderState::Updating
-            } else {
-                ProviderState::Provisioning
-            };
+            let state = restoring_state(&row);
             let mut s = status(node, state, row.generation, row.observed_version);
-            s.reason = Some("restoring".into());
+            s.reason = Some(REASON_RESTORING.into());
             return Ok(s);
         }
         // A database row can survive a failed swap or lens rebuild. A restarted
@@ -1929,13 +2025,44 @@ impl Provider for DatabaseProvider {
                     s.reason = row.reason.clone().or_else(|| Some(REASON_IN_TRASH.into()));
                     return Ok(s);
                 }
-            } else if let Some(l) = self.inner.lock().get(&(tenant, node))
-                && !matches!(
-                    l.status.state,
-                    ProviderState::Provisioning | ProviderState::Suspended
-                )
-            {
-                return Ok(l.status.clone());
+            } else {
+                if let Some(reason) = self
+                    .inner
+                    .still_updating(tenant, node, typed.as_ref())
+                    .await?
+                {
+                    if let Some(row) = &typed
+                        && row.state == ProviderState::Updating
+                    {
+                        let mut s = status(node, row.state, row.generation, row.observed_version);
+                        s.reason = Some(reason);
+                        return Ok(s);
+                    }
+                    let version = self
+                        .inner
+                        .version_made(tenant, node, typed.as_ref())
+                        .await?;
+                    let generation = self.inner.next_generation(tenant, node).await?;
+                    let mut s = status(node, ProviderState::Updating, generation, version);
+                    s.reason = Some(reason);
+                    self.inner.set(tenant, &s);
+                    return Ok(s);
+                }
+                // This server's own note, unless a newer status was reported past it (a
+                // migration writes its status itself). `updating` ended above.
+                if let Some(l) = self.inner.lock().get(&(tenant, node))
+                    && !matches!(
+                        l.status.state,
+                        ProviderState::Provisioning
+                            | ProviderState::Suspended
+                            | ProviderState::Updating
+                    )
+                    && typed
+                        .as_ref()
+                        .is_none_or(|row| l.status.generation >= row.generation)
+                {
+                    return Ok(l.status.clone());
+                }
             }
             let version = self
                 .inner

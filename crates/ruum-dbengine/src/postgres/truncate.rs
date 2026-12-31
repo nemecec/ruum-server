@@ -93,7 +93,7 @@ pub(super) async fn truncate_tables(
     let mut lease = engine.pool(&state, RoleKind::Owner).acquire(engine).await?;
     let result = async {
         let conn = lease.conn();
-        session::begin(conn, check_only, timeout).await?;
+        session::begin(conn, check_only, timeout, None).await?;
         check(conn, tables).await?;
         session::refuse_tenant_code(conn, &state).await?;
         if check_only {

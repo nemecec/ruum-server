@@ -27,6 +27,7 @@ use futures::TryStreamExt;
 use sqlx::postgres::PgTypeInfo;
 use sqlx::{Column, Either, Executor, PgConnection, Row, SqlSafeStr, Statement};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -57,11 +58,13 @@ const LEXING: &str =
 
 /// Opens the request's transaction: read-only or not, with the timeout and the [`LEXING`]
 /// options. Returns the marker of the transaction (its start time in microseconds) and the
-/// session's users.
+/// session's users. For a lens kind (`lens_schema`) it is [`EngineError::NotReady`] while the lens
+/// is not built: the database itself says so ([`setup::drop_lens`]), whichever server dropped it.
 pub(super) async fn begin(
     conn: &mut PgConnection,
     read_only: bool,
     timeout: Duration,
+    lens_schema: Option<&str>,
 ) -> Result<(i64, String, String), EngineError> {
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
     let mode = if read_only { " read only" } else { "" };
@@ -74,12 +77,19 @@ pub(super) async fn begin(
     .map_err(|e| internal("begin the request's transaction", e))?;
     let row = sqlx::query(
         "select (extract(epoch from pg_catalog.now()) * 1000000)::int8, \
-                session_user::text, current_user::text",
+                session_user::text, current_user::text, \
+                $1::text is null or coalesce(pg_catalog.has_schema_privilege( \
+                    pg_catalog.to_regnamespace($1::text), 'usage'), false)",
     )
     .persistent(false)
+    .bind(lens_schema)
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| internal("read the transaction marker", e))?;
+    let lens_ready: bool = row.get(3);
+    if !lens_ready {
+        return Err(EngineError::NotReady);
+    }
     Ok((row.get(0), row.get(1), row.get(2)))
 }
 
@@ -188,11 +198,12 @@ pub(crate) async fn execute(
     }
     let row_write = pieces.first().is_some_and(|s| split::is_row_write(s));
     let _gate = engine.enter(&state).await?;
-    let lens_kind = !matches!(kind, RoleKind::Owner | RoleKind::SecretRead);
-    let _lens = if lens_kind {
-        if state.lens_down.load(Ordering::SeqCst) {
-            return Err(EngineError::NotReady);
-        }
+    let lens_schema = match kind {
+        RoleKind::Read | RoleKind::Write => Some("ruum_nosecret"),
+        RoleKind::MaskedRead | RoleKind::MaskedWrite => Some("ruum_masked"),
+        _ => None,
+    };
+    let _lens = if lens_schema.is_some() {
         Some(
             tokio::time::timeout(engine.config.request_wait, state.lens.read())
                 .await
@@ -205,7 +216,7 @@ pub(crate) async fn execute(
     let mut lease = pool.acquire(engine).await?;
     let read_only = request.mode == StatementMode::Read || !kind.can_write();
     let (marker, session_user, current_user) =
-        match begin(lease.conn(), read_only, request.timeout).await {
+        match begin(lease.conn(), read_only, request.timeout, lens_schema).await {
             Ok(v) => v,
             Err(e) => {
                 lease.close().await;
@@ -294,7 +305,16 @@ pub(crate) async fn execute(
             Err(EngineError::TransactionEnded)
         }
         (Err(e), _) => {
+            // A migration on another server can drop the lens after `begin` looked. The names of
+            // the views are then unknown to the statement, or their schema is closed.
+            let lens_gone = match lens_schema {
+                Some(schema) => !lens_built(lease.conn(), schema).await,
+                None => false,
+            };
             lease.close().await;
+            if lens_gone {
+                return Err(EngineError::NotReady);
+            }
             // A write through a lens view by a kind that cannot write fails at the rewrite of
             // the view (no INSERT right), before the read-only check: it is a read-only refusal.
             match e {
@@ -306,6 +326,26 @@ pub(crate) async fn execute(
                 other => Err(other),
             }
         }
+    }
+}
+
+/// Whether the lens in `schema` is built, after a statement failed: in a new transaction, on the same
+/// connection. True when the connection cannot say it any more (the statement's own error stays).
+async fn lens_built(conn: &mut PgConnection, schema: &str) -> bool {
+    let look = async {
+        sqlx::raw_sql("rollback").execute(&mut *conn).await?;
+        sqlx::query_scalar::<_, bool>(
+            "select coalesce(pg_catalog.has_schema_privilege( \
+                 pg_catalog.to_regnamespace($1::text), 'usage'), false)",
+        )
+        .persistent(false)
+        .bind(schema)
+        .fetch_one(&mut *conn)
+        .await
+    };
+    match tokio::time::timeout(CANCEL_GRACE, look).await {
+        Ok(Ok(built)) => built,
+        Ok(Err(_)) | Err(_) => true,
     }
 }
 
@@ -611,27 +651,15 @@ pub(crate) async fn apply_migration(
     setup::drop_lens_now(engine, &state).await?;
     let up = run_up(engine, &state, request, &apps).await;
     let synced = setup::sync_and_rebuild(engine, &state, sync, true).await;
+    // Without the rebuild the lens stays dropped, and its schemas closed ([`setup::drop_lens`]).
     match (up, synced) {
-        (Err(e), Ok(_)) => {
-            state.lens_down.store(false, Ordering::SeqCst);
-            Err(EngineError::MigrationFailed(Box::new(e)))
-        }
-        (Err(e), Err(_)) => {
-            state.lens_down.store(true, Ordering::SeqCst);
-            Err(EngineError::MigrationFailed(Box::new(e)))
-        }
-        (Ok(_), Err(e)) => {
-            // `up` is committed; the lens stays dropped and the database `updating`.
-            state.lens_down.store(true, Ordering::SeqCst);
-            Err(e)
-        }
-        (Ok((catalog, closed_to_public)), Ok(_)) => {
-            state.lens_down.store(false, Ordering::SeqCst);
-            Ok(MigrationOutcome {
-                catalog,
-                closed_to_public,
-            })
-        }
+        (Err(e), _) => Err(EngineError::MigrationFailed(Box::new(e))),
+        // `up` is committed; the database stays `updating`.
+        (Ok(_), Err(e)) => Err(e),
+        (Ok((catalog, closed_to_public)), Ok(_)) => Ok(MigrationOutcome {
+            catalog,
+            closed_to_public,
+        }),
     }
 }
 
@@ -863,7 +891,7 @@ async fn run_up(
             .timeout
             .saturating_mul(MIGRATION_WALL_CLOCK_TIMEOUTS);
     let (marker, session_user, current_user) =
-        match begin(lease.conn(), false, request.timeout).await {
+        match begin(lease.conn(), false, request.timeout, None).await {
             Ok(v) => v,
             Err(e) => {
                 lease.close().await;

@@ -123,6 +123,12 @@
 //! rows, takes the mark out of the text ([`without_lens_pending`]) and sets the database
 //! `ready`.
 //!
+//! The database itself has the mark too (`databases.lens_pending`,
+//! [`DatabaseService::apply_with_lens_mark`]): from before the engine drops the views until they are
+//! built again, for each run here and for a schema change through `queryDatabase`. So it also stays
+//! when the server dies. While it is there, no kind but `owner` reads, and no status question makes
+//! the database `ready`.
+//!
 //! # The app publish (hand-over to card W-3a)
 //!
 //! [`DatabaseService::run_migration`] is steps 6 to 11 for a caller that is checked already:
@@ -162,6 +168,7 @@ use crate::journal::{ChangeInfo, EventType, Written};
 use crate::paging::{Cursor, Page, PageRequest};
 use crate::providers::{DataCopy, ProviderState, ProviderStatus};
 use async_trait::async_trait;
+use ruum_dbengine::CatalogSync;
 use ruum_dbengine::{
     ColumnRef, DataClass, DatabaseEngine, EngineError, MigrationRequest, RestorePointMark,
 };
@@ -1063,7 +1070,7 @@ fn person_ctx(tenant: TenantId, user: UserId) -> Context {
 // ---------------------------------------------------------------------------- the service
 
 /// The status before a run marked the database `updating`, to put back after it.
-struct Marked {
+pub(super) struct Marked {
     generation: i64,
     state: ProviderState,
     reason: Option<String>,
@@ -1953,10 +1960,7 @@ impl DatabaseService {
             decider = Some(ext.decided_by);
             external_approval_id = ext.approval_id;
         }
-        let marked = if !manage_status || run.dry_run {
-            if manage_status {
-                self.wait_serving(tenant, node).await?;
-            }
+        let marked = if !manage_status {
             None
         } else {
             self.wait_serving(tenant, node).await?;
@@ -2133,6 +2137,7 @@ impl DatabaseService {
                         "a migration was applied, but its row could not be written"
                     );
                 }
+                *lens_pending_out |= ran.lens_pending;
                 if manage_status {
                     self.unmark(tenant, node, marked).await;
                 }
@@ -2276,15 +2281,16 @@ impl DatabaseService {
             dry_columns: Vec::new(),
             closed_to_public: Vec::new(),
         };
-        let applied = engine
-            .apply_migration(&db.database_ref(), &key, &request, &sync)
-            .await;
+        let (applied, lens_pending) = self
+            .apply_with_lens_mark(engine, db, &key, &request, &sync)
+            .await?;
         *touched = match &applied {
             Err(EngineError::MigrationFailed(inner)) if rolled_back_by_engine(inner) => {
                 EngineTouch::Clean
             }
             _ => EngineTouch::Maybe,
         };
+        ran.lens_pending = lens_pending;
         match applied {
             Ok(outcome) => {
                 ran.closed_to_public = outcome.closed_to_public;
@@ -2301,21 +2307,8 @@ impl DatabaseService {
                         .collect();
                 }
             }
-            // `up` is committed (or a dry run rolled back), but the lens is not rebuilt: try
-            // once more, then leave it to the sweeper.
-            Err(EngineError::CatalogSync(first)) => {
-                if let Err(e) = engine.sync_lens(&db.database_ref(), &key, &sync).await {
-                    tracing::warn!(
-                        %tenant,
-                        %node,
-                        first = %first,
-                        error = %e,
-                        "the lens was not rebuilt after a migration; the sweeper tries again"
-                    );
-                    ran.lens_pending = true;
-                    ran.error = Some(with_lens_pending(None));
-                }
-            }
+            // `up` is committed (or a dry run rolled back).
+            Err(EngineError::CatalogSync(_)) => {}
             Err(EngineError::MigrationFailed(inner)) => {
                 let copy = copy_engine_error(&inner);
                 let sanitized = query::engine_problem(copy, false).to_api();
@@ -2330,21 +2323,8 @@ impl DatabaseService {
                     *inner,
                     run.engine_text,
                 )));
-                // The engine rebuilds the lens after a failed `up` too, but it reports only the
-                // failure of `up` (Kimi review D-2, 4): rebuild once more, so a lens that the
-                // engine left dropped is rebuilt now or marked for the sweeper.
-                if let Err(e) = engine.sync_lens(&db.database_ref(), &key, &sync).await {
-                    tracing::warn!(
-                        %tenant,
-                        %node,
-                        error = %e,
-                        "the lens was not rebuilt after a failed migration; the sweeper tries again"
-                    );
-                    ran.lens_pending = true;
-                    ran.error = Some(with_lens_pending(ran.error.as_deref()));
-                }
             }
-            // Nothing ran (the engine paused the database, or failed before `up`).
+            // Nothing ran (the engine paused the database).
             Err(EngineError::NotReady) => return Err(query::not_ready_error().into()),
             Err(e) => {
                 tracing::warn!(%tenant, %node, error = %e, "a migration did not run");
@@ -2352,6 +2332,10 @@ impl DatabaseService {
                     "the database engine could not run the migration".into(),
                 ));
             }
+        }
+        // For the sweeper of a server of the previous release, which reads only this text.
+        if ran.lens_pending {
+            ran.error = Some(with_lens_pending(ran.error.as_deref()));
         }
         if let Err(e) = sync.columns().finish().await {
             tracing::warn!(
@@ -2363,6 +2347,64 @@ impl DatabaseService {
         }
         let after = d.columns.list(tenant, node).await?;
         Ok((ran, restore_point_id, before, after))
+    }
+
+    /// Runs `apply_migration` with the durable mark of the masking views (`databases.lens_pending`):
+    /// set before the engine drops the views, taken back only when they are built again. So a
+    /// server that dies in between, or a rebuild that fails, leaves a mark that
+    /// [`Self::sweep_lens_rebuilds`] of any server heals. A run that left the views dropped gets one
+    /// more try here (also after a failed `up`: the engine reports only that failure, Kimi review
+    /// D-2, 4). Returns the engine's answer, and whether the views still wait for the sweeper.
+    ///
+    /// The caller holds the migration lock. An error of the store before the run: nothing ran.
+    pub(super) async fn apply_with_lens_mark(
+        &self,
+        engine: &dyn DatabaseEngine,
+        db: &DatabaseRow,
+        key: &ruum_dbengine::PseudonymKey,
+        request: &MigrationRequest,
+        sync: &dyn CatalogSync,
+    ) -> Result<(
+        std::result::Result<ruum_dbengine::MigrationOutcome, EngineError>,
+        bool,
+    )> {
+        let store = &self.deps().store;
+        let (tenant, node) = (db.tenant_id, db.node_id);
+        let new_mark = store.set_database_lens_pending(tenant, node, true).await?;
+        let applied = engine
+            .apply_migration(&db.database_ref(), key, request, sync)
+            .await;
+        let built = match &applied {
+            Ok(_) => true,
+            // The engine paused the database before it changed anything: the views are as before.
+            Err(EngineError::NotReady) => new_mark,
+            Err(first) => match engine.sync_lens(&db.database_ref(), key, sync).await {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        %tenant,
+                        %node,
+                        first = %first,
+                        error = %e,
+                        "the lens was not rebuilt after a schema change; the sweeper tries again"
+                    );
+                    false
+                }
+            },
+        };
+        if !built {
+            return Ok((applied, true));
+        }
+        let cleared = store.set_database_lens_pending(tenant, node, false).await;
+        if let Err(e) = &cleared {
+            tracing::warn!(
+                %tenant,
+                %node,
+                error = %crate::providers::store::error_text(e),
+                "the mark of a rebuilt lens was not cleared; the sweeper clears it"
+            );
+        }
+        Ok((applied, cleared.is_err()))
     }
 
     /// The classes of an applied migration (step 11 of the module docs). Failures are logged:
@@ -2496,10 +2538,19 @@ impl DatabaseService {
     }
 
     /// Reports `updating` (reason `reason`) one generation above the stored status. Returns
-    /// what to put back, or `None` when nothing was stored.
-    async fn mark_updating(&self, tenant: TenantId, node: NodeId, reason: &str) -> Option<Marked> {
+    /// what to put back, or `None` when nothing was stored (also for a database that does not
+    /// serve, for example in the trash: it keeps its status).
+    pub(super) async fn mark_updating(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        reason: &str,
+    ) -> Option<Marked> {
         let d = self.deps();
         let row = d.typed.get(tenant, node).await.ok()??;
+        if !row.state.serves() {
+            return None;
+        }
         let status = ProviderStatus {
             node_id: node,
             state: ProviderState::Updating,
@@ -2519,7 +2570,11 @@ impl DatabaseService {
                 } else {
                     row.state
                 },
-                reason: row.reason,
+                reason: if row.state == ProviderState::Updating {
+                    None
+                } else {
+                    row.reason
+                },
                 message: row.message,
             }),
             Ok(_) => None,
@@ -2530,20 +2585,32 @@ impl DatabaseService {
         }
     }
 
-    /// Puts back the status before [`Self::mark_updating`], unless someone reported a newer one.
-    async fn unmark(&self, tenant: TenantId, node: NodeId, marked: Option<Marked>) {
-        let Some(m) = marked else { return };
+    /// Puts back the status before [`Self::mark_updating`], unless someone reported another one
+    /// since. While the masking views wait for a rebuild, the database stays `updating` (reason
+    /// `lens_rebuild`) instead. The caller holds the migration lock, so an `updating` of a
+    /// migration or a rebuild is its own, also when a manifest change of the same run reported it
+    /// again under a newer generation.
+    pub(super) async fn unmark(&self, tenant: TenantId, node: NodeId, marked: Option<Marked>) {
         let d = self.deps();
+        if d.store.has_lens_pending(tenant, node).await.unwrap_or(true) {
+            self.mark_updating(tenant, node, REASON_LENS_REBUILD).await;
+            return;
+        }
+        let Some(m) = marked else { return };
         let Ok(Some(row)) = d.typed.get(tenant, node).await else {
             return;
         };
-        if row.generation != m.generation || row.state != ProviderState::Updating {
+        let ours = matches!(
+            row.reason.as_deref(),
+            Some(REASON_MIGRATION | REASON_LENS_REBUILD)
+        );
+        if row.state != ProviderState::Updating || !(ours || row.generation == m.generation) {
             return;
         }
         let status = ProviderStatus {
             node_id: node,
             state: m.state,
-            generation: m.generation + 1,
+            generation: row.generation + 1,
             observed_version_id: row.observed_version,
             reason: m.reason,
             message: m.message,
@@ -2554,68 +2621,80 @@ impl DatabaseService {
         self.store_status(tenant, status).await;
     }
 
-    /// Rebuilds the lens of every database whose migration left it dropped ([`LENS_PENDING`]),
-    /// clears the text and sets the database `ready` again. Returns how many it rebuilt.
+    /// Rebuilds the lens of every database whose masking views are unbuilt (`databases.lens_pending`
+    /// or a legacy [`LENS_PENDING`] migration row), clears the marks and sets the database `ready`
+    /// again. Returns how many databases it rebuilt.
     pub async fn sweep_lens_rebuilds(&self) -> Result<usize> {
         let d = self.deps();
-        let mut n = 0;
+        let mut targets: HashMap<(TenantId, NodeId), Vec<Uuid>> = HashMap::new();
+        for (tenant, node) in d.store.database_lens_pending().await? {
+            targets.entry((tenant, node)).or_default();
+        }
         for (tenant, node, id) in d.store.lens_pending().await? {
-            match self.rebuild_lens(tenant, node).await {
-                Ok(()) => {
-                    d.store.clear_lens_pending(tenant, node, id).await?;
-                    if let Ok(Some(row)) = d.typed.get(tenant, node).await
-                        && row.state == ProviderState::Updating
-                        && row.reason.as_deref() == Some(REASON_LENS_REBUILD)
-                    {
-                        self.unmark(
-                            tenant,
-                            node,
-                            Some(Marked {
-                                generation: row.generation,
-                                state: ProviderState::Ready,
-                                reason: None,
-                                message: None,
-                            }),
-                        )
-                        .await;
-                    }
-                    n += 1;
-                }
+            targets.entry((tenant, node)).or_default().push(id);
+        }
+        let mut n = 0;
+        for ((tenant, node), migration_ids) in targets {
+            match self.rebuild_lens(tenant, node, &migration_ids).await {
+                Ok(true) => n += 1,
+                Ok(false) => {}
                 Err(e) => tracing::warn!(
                     %tenant,
                     %node,
                     error = %crate::providers::store::error_text(&e),
-                    "the lens rebuild after a migration failed again"
+                    "the lens rebuild after a schema change failed again"
                 ),
             }
         }
         Ok(n)
     }
 
-    /// `sync_lens` with the strict sync, under the migration lock.
-    async fn rebuild_lens(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+    /// `sync_lens` with the strict sync, then the end of the marks and of `updating`, all under the
+    /// migration lock: a schema change that starts next sets its own mark, which this must not
+    /// take. False when there was nothing to do: another server was faster, or a schema change runs
+    /// now (its mark is set while it runs, and it takes it back itself).
+    async fn rebuild_lens(&self, tenant: TenantId, node: NodeId, rows: &[Uuid]) -> Result<bool> {
         let d = self.deps();
-        let Some(row) = d.store.get(tenant, node).await? else {
-            return Ok(());
+        let lock = match d.store.lock_migrations(tenant, node, SWEEP_LOCK_WAIT).await {
+            Ok(lock) => lock,
+            Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => return Ok(false),
+            Err(e) => return Err(e),
         };
-        let engine = d
-            .engines
-            .get(row.engine)
-            .cloned()
-            .ok_or_else(|| engine_not_available(row.engine))?;
-        let lock = d
-            .store
-            .lock_migrations(tenant, node, SWEEP_LOCK_WAIT)
-            .await?;
         let done = async {
-            let key = d.queries.keys.engine_key(tenant, row.key_node_id).await?;
-            let sync =
-                crate::privacy::postgres::strict_sync(self, tenant, node, row.engine).await?;
-            engine
-                .sync_lens(&row.database_ref(), &key, &sync)
-                .await
-                .map_err(|e| Error::Internal(format!("the lens rebuild: {e}")))?;
-            sync.columns().finish().await
+            if !d.store.has_lens_pending(tenant, node).await? {
+                return Ok(false);
+            }
+            if let Some(row) = d.store.get(tenant, node).await? {
+                let engine = d
+                    .engines
+                    .get(row.engine)
+                    .cloned()
+                    .ok_or_else(|| engine_not_available(row.engine))?;
+                let key = d.queries.keys.engine_key(tenant, row.key_node_id).await?;
+                let sync =
+                    crate::privacy::postgres::strict_sync(self, tenant, node, row.engine).await?;
+                engine
+                    .sync_lens(&row.database_ref(), &key, &sync)
+                    .await
+                    .map_err(|e| Error::Internal(format!("the lens rebuild: {e}")))?;
+                sync.columns().finish().await?;
+            }
+            d.store
+                .set_database_lens_pending(tenant, node, false)
+                .await?;
+            for id in rows {
+                d.store.clear_lens_pending(tenant, node, *id).await?;
+            }
+            if let Some(row) = d.typed.get(tenant, node).await? {
+                let ready = Marked {
+                    generation: row.generation,
+                    state: ProviderState::Ready,
+                    reason: None,
+                    message: None,
+                };
+                self.unmark(tenant, node, Some(ready)).await;
+            }
+            Ok(true)
         }
         .await;
         lock.release().await;

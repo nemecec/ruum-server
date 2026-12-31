@@ -695,7 +695,8 @@ pub(crate) async fn forget_access(conn: &mut PgConnection) -> Result<(), EngineE
 
 /// A lock of the whole cluster on the life of the database `name` (an advisory lock of a
 /// session of its own, keyed by the name): `create_app_role`, `drop_app_role`,
-/// `app_credentials`, `suspend_app_access` / `resume_app_access` and `drop_database` hold it, so these steps of different server
+/// `app_credentials`, `suspend_app_access` / `resume_app_access`, `suspend_app_role` /
+/// `resume_app_role` and `drop_database` hold it, so these steps of different server
 /// replicas never interleave (Kimi run 15 on D-5, third round). Held until the returned
 /// session closes ([`unlock`]); a session that breaks or is dropped ends and lets it go.
 /// Take it before the per-process locks of the database (`ops`, the gate).
@@ -1172,6 +1173,14 @@ async fn role_for(
     let first = &rows[0];
     let names: Vec<String> = rows.iter().map(|r| r.role_name.clone()).collect();
     let states = role_states(engine, &names).await?;
+    // Suspended: no password for any holder, and no second role. A role between two holders has no
+    // login either; it is not suspended.
+    let between = |s: &RoleState| s.hold().is_some_and(|(h, _)| h == NOBODY);
+    if states.iter().any(|s| !s.can_login && !between(s)) {
+        return Err(EngineError::PermissionDenied(
+            "app_role_suspended".to_string(),
+        ));
+    }
     let newest = states.iter().map(RoleState::issued).max().unwrap_or(0);
     let tag = holder_tag(holder);
     let owns = |s: &RoleState| s.hold().is_some_and(|(h, _)| h == tag);
@@ -1188,21 +1197,16 @@ async fn role_for(
     let mut emptied = false;
     // The row of the role that was found, with the name that it has now.
     let mut row = found.and_then(|s| rows.iter().find(|r| r.role_name == s.name).cloned());
-    if let Some(s) = found {
-        let nobody = s.hold().is_some_and(|(h, _)| h == NOBODY);
-        if !s.can_login && !nobody {
-            return Err(EngineError::PermissionDenied(
-                "app_role_suspended".to_string(),
-            ));
+    if let Some(s) = found
+        && !owns(s)
+        && !s.fresh
+    {
+        let second = row.as_ref().is_some_and(|r| r.second);
+        let name = empty_role(engine, state, s, second).await?;
+        if let Some(row) = &mut row {
+            row.role_name = name;
         }
-        if !owns(s) && !s.fresh {
-            let second = row.as_ref().is_some_and(|r| r.second);
-            let name = empty_role(engine, state, s, second).await?;
-            if let Some(row) = &mut row {
-                row.role_name = name;
-            }
-            emptied = true;
-        }
+        emptied = true;
     }
     if let Some(s) = found
         && (s.name == first.role_name || s.in_use)
@@ -1827,8 +1831,9 @@ pub(crate) async fn end_sessions(
     }
 }
 
-/// `suspend_app_role` and `resume_app_role`. A role of a database whose apps are suspended
-/// (in the trash) is not resumed alone: [`set_access`] resumes them all.
+/// `suspend_app_role` and `resume_app_role`, under the database's lifecycle lock (the same lock
+/// as credential give-out). A role of a database whose apps are suspended (in the trash) is not
+/// resumed alone: [`set_access`] resumes them all.
 pub(crate) async fn set_login(
     engine: &PostgresEngine,
     role: &RoleRef,
@@ -1836,9 +1841,21 @@ pub(crate) async fn set_login(
 ) -> Result<(), EngineError> {
     require_app(role)?;
     let state = engine.resolve(role.database()).await?;
+    let lock = lifecycle_lock(engine, &state.name).await?;
+    let r = set_login_locked(engine, &state, role, login).await;
+    unlock(lock).await;
+    r
+}
+
+async fn set_login_locked(
+    engine: &PostgresEngine,
+    state: &DbState,
+    role: &RoleRef,
+    login: bool,
+) -> Result<(), EngineError> {
     let _ops = state.ops.lock().await;
     let mut names = Vec::new();
-    for row in find_all(engine, &state, role).await? {
+    for row in find_all(engine, state, role).await? {
         if can_login(engine, &row.role_name).await?.is_some() {
             names.push(row.role_name);
         }
@@ -1856,7 +1873,7 @@ pub(crate) async fn set_login(
             ));
         }
     }
-    let sql: String = names
+    let mut sql: String = names
         .iter()
         .map(|n| {
             format!(
@@ -1866,6 +1883,21 @@ pub(crate) async fn set_login(
             )
         })
         .collect();
+    if !login {
+        // A role that a crash left between two holders ([`empty_role`]) is suspended from now on, as
+        // the others: without that note, a role without a login is a suspended one.
+        for s in role_states(engine, &names).await? {
+            let (rest, mark) = mark_of(&s.comment);
+            if s.hold().is_some_and(|(h, _)| h == NOBODY) {
+                let base = rest.split(HOLDER).next().unwrap_or_default();
+                sql.push_str(&format!(
+                    "comment on role {} is {};\n",
+                    ident(&s.name),
+                    literal(&marked(base, mark))
+                ));
+            }
+        }
+    }
     let mut admin = engine.admin().await?;
     run(&mut admin, "suspend or resume the app role", sql).await?;
     drop(admin);

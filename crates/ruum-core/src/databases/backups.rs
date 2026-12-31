@@ -1119,6 +1119,15 @@ impl DatabaseService {
         // Also when the lens failed: the kept classes can be stored by then.
         self.end_outdated_roles(ctx.tenant, job.target).await;
         lens.map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
+        // The views of the target are built now, whatever an earlier schema change left.
+        if let Err(e) = self
+            .deps
+            .store
+            .set_database_lens_pending(ctx.tenant, job.target, false)
+            .await
+        {
+            tracing::warn!(tenant = %ctx.tenant, node = %job.target, error = %crate::providers::store::error_text(&e), "the mark of a rebuilt lens was not cleared; the sweeper clears it");
+        }
         Ok(())
     }
 
