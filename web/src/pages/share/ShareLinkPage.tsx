@@ -32,6 +32,7 @@ import {
   THead,
   Tr,
   VisuallyHidden,
+  shownName,
 } from '../../ui'
 import { t } from '../../i18n'
 
@@ -64,11 +65,27 @@ async function resolveLink(token: string, password?: string): Promise<State> {
  * `/s#<token>`: a visitor opens a share link without an account (journeys J3 step 8, card UX-01).
  * The page sends the token in the body of `resolveShareLink`, asks for the password when the link
  * has one, and shows the shared item with the reduced shell. The access token stays in memory.
+ * Another link opened in the same tab starts the page afresh.
  */
 export function ShareLinkPage() {
-  // The token is the part after `#`: it never goes into a request URL or a log.
   const { hash } = useLocation()
-  const token = decodeURIComponent(hash.replace(/^#/, ''))
+  const token = linkToken(hash)
+  return <ShareLink key={token} token={token} />
+}
+
+/**
+ * The token of a share link: the part after `#`, which never goes into a request URL or a log. A
+ * damaged one gives an empty string, and the page says that the link does not work.
+ */
+function linkToken(hash: string): string {
+  try {
+    return decodeURIComponent(hash.replace(/^#/, ''))
+  } catch {
+    return ''
+  }
+}
+
+function ShareLink({ token }: { token: string }) {
   const [state, setState] = useState<State>(token ? { step: 'resolving' } : { step: 'ended' })
 
   const resolve = useCallback(
@@ -191,7 +208,7 @@ function SharedView({ link, onExpired }: { link: Resolved; onExpired: () => void
   if (current.kind === 'file') {
     return (
       <Page narrow as="div">
-        <h1>{current.name}</h1>
+        <h1>{shownName(current.name)}</h1>
         <Facts>
           <dt>{t('details.type')}</dt>
           <dd>{fileTypeLabel(current)}</dd>
@@ -216,17 +233,17 @@ function SharedView({ link, onExpired }: { link: Resolved; onExpired: () => void
       <Breadcrumbs hidden={trail.length < 2}>
         {trail.map((n, i) =>
           i === trail.length - 1 ? (
-            <CurrentCrumb key={n.id}>{n.name}</CurrentCrumb>
+            <CurrentCrumb key={n.id}>{shownName(n.name)}</CurrentCrumb>
           ) : (
             <Crumb key={n.id}>
               <Button variant="link" onClick={() => setTrail(trail.slice(0, i + 1))}>
-                {n.name}
+                {shownName(n.name)}
               </Button>
             </Crumb>
           ),
         )}
       </Breadcrumbs>
-      <h1>{current.name}</h1>
+      <h1>{shownName(current.name)}</h1>
       <ErrorNote error={error} />
       <Loaded state={children}>
         {(items) =>
@@ -254,7 +271,7 @@ function SharedView({ link, onExpired }: { link: Resolved; onExpired: () => void
                     <Th scope="row">
                       <NameCell icon={<KindIcon kind={n.kind} type={n.type} name={n.name} />}>
                         <Button variant="link" onClick={() => setTrail([...trail, n])}>
-                          {n.name}
+                          {shownName(n.name)}
                         </Button>
                       </NameCell>
                     </Th>
@@ -266,7 +283,7 @@ function SharedView({ link, onExpired }: { link: Resolved; onExpired: () => void
                     </Td>
                     <Td actions>
                       {n.kind === 'file' && (
-                        <Button aria-label={t('common.download.named', { name: n.name })} onClick={() => open(n, 'attachment')}>
+                        <Button aria-label={t('common.download.named', { name: shownName(n.name) })} onClick={() => open(n, 'attachment')}>
                           {t('common.download')}
                         </Button>
                       )}

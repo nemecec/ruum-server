@@ -20,6 +20,7 @@ import {
   Select,
   Text,
   TextInput,
+  shownName,
 } from '../../ui'
 import { t } from '../../i18n'
 
@@ -68,7 +69,7 @@ export function SearchPage() {
             <option value="">{t('search.anyTag')}</option>
             {tags.data?.items.map((tag) => (
               <option key={tag.id} value={tag.id}>
-                {tag.name}
+                {shownName(tag.name)}
               </option>
             ))}
           </Select>
@@ -101,10 +102,10 @@ export function SearchPage() {
                                 : `${tenantPath(tenant.id, 'files', node.parent_id ?? '')}?node=${node.id}`
                           }
                         >
-                          {node.name}
+                          {shownName(node.name)}
                         </Link>
                         <Text as="span" tone="muted" size="sm" block>
-                          {t('search.in', { path: path.split('/').slice(1, -1).join(' / ') || t('shell.nav.files') })}
+                          {t('search.in', { path: path.split('/').slice(1, -1).map(shownName).join(' / ') || t('shell.nav.files') })}
                         </Text>
                       </ListRowMain>
                       <Text as="span" tone="muted" size="sm" hideNarrow>

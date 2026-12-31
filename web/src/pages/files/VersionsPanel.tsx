@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { client, unwrap, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
+import { safeHref } from '../../app/links'
 import { Actor } from '../../app/names'
 import { formatBytes, formatDate, formatShortDate, formatTime, whenParts } from '../../components/format'
 import {
@@ -27,6 +28,7 @@ import {
   Stack,
   Text,
   Toolbar,
+  shownName,
   useToast,
 } from '../../ui'
 import { downloadNode, refreshNode, type Node } from './api'
@@ -63,7 +65,7 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
         body: { label: label || null },
       }),
     )
-    toast(label ? t('versions.named', { label }) : t('versions.unnamed'))
+    toast(label ? t('versions.named', { label: shownName(label) }) : t('versions.unnamed'))
     versions.reload()
   }
 
@@ -79,7 +81,8 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
         ? async () => {
             await unwrap(
               client.POST('/v1/nodes/{node_id}/versions/{version_id}/restore', {
-                params: { path: { node_id: node.id, version_id: before } },
+                // The space of the file: the person can be in another one by now.
+                params: { path: { node_id: node.id, version_id: before }, header: { 'Ruum-Tenant': node.tenant_id } },
               }),
             )
             props.onRestored()
@@ -92,7 +95,7 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
   return (
     <Stack as="section" gap={4} aria-labelledby="versions-title">
       <Toolbar>
-        <h2 id="versions-title">{t('versions.title', { name: node.name })}</h2>
+        <h2 id="versions-title">{t('versions.title', { name: shownName(node.name) })}</h2>
         <Button size="sm" onClick={props.onClose}>
           {t('versions.back')}
         </Button>
@@ -127,7 +130,7 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
                       <Row gap={2}>
                         <strong>{versionWhen(v.created_at)}</strong>
                         {current && <Badge tone="primary">{t('versions.current')}</Badge>}
-                        {v.label && <Badge>{v.label}</Badge>}
+                        {v.label && <Badge>{shownName(v.label)}</Badge>}
                       </Row>
                       <Text as="div" tone="muted" size="sm">
                         <Actor pair={v} /> {t('versions.size', { size: formatBytes(v.size_bytes) })}
@@ -275,7 +278,7 @@ function CompareDialog(props: { node: Node; head: string | null; from: Schemas['
     t('compare.version', {
       when: formatShortDate(v.created_at),
       current: v.id === head ? 'yes' : 'no',
-      label: v.label ?? '',
+      label: shownName(v.label ?? ''),
       named: v.label ? 'yes' : 'no',
     })
 
@@ -334,9 +337,9 @@ function CompareDialog(props: { node: Node; head: string | null; from: Schemas['
                       <ChangeList changes={d.changes} />
                     </>
                   )}
-                  {d.render?.html && (
+                  {safeHref(d.render?.html) && (
                     <p>
-                      <a href={d.render.html} target="_blank" rel="noopener noreferrer">
+                      <a href={safeHref(d.render?.html)} target="_blank" rel="noopener noreferrer">
                         {t('compare.fullView')}
                       </a>
                     </p>

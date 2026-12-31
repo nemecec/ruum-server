@@ -2,7 +2,7 @@ import { Link, Navigate, useNavigate, useParams } from 'react-router'
 import { client, RuumApiError, unwrap } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { tenantPath, useTenant } from '../../app/tenant'
-import { Loaded, PageBody, useToast } from '../../ui'
+import { Loaded, PageBody, shownName, useToast } from '../../ui'
 import { trashNodes } from './api'
 import { isIssueNode, issuePath } from '../issues/api'
 import { EmailShareCheck } from './EmailShareCheck'
@@ -49,11 +49,11 @@ export function ItemPage() {
               }
               onTrash={async () => {
                 const { undo } = await trashNodes([n])
-                toast(t('files.trashed.one', { name: n.name }), {
+                toast(t('files.trashed.one', { name: shownName(n.name) }), {
                   undo: async () => {
                     await undo()
                     node.reload()
-                    return t('files.restored.one', { name: n.name })
+                    return t('files.restored.one', { name: shownName(n.name) })
                   },
                 })
                 navigate(tenantPath(n.tenant_id, 'shared'))

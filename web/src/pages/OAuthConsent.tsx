@@ -3,12 +3,13 @@ import { useSearchParams } from 'react-router'
 import { client, unwrap, type Schemas } from '../api/client'
 import { useApi } from '../api/useApi'
 import { browser } from '../app/browser'
+import { safeHref } from '../app/links'
 import { clientIdOfRequest, redirectUriOfRequest } from '../app/oauth'
 import { useSession } from '../app/useSession'
 import { roleInline } from '../components/format'
 import { accessSummary } from './agents/status'
 import { ScopeFields } from './agents/ScopeFields'
-import { Actions, Button, ErrorNote, Field, Fieldset, Indent, Loaded, Note, Page, Radio, Select, Stack, Text, TextInput } from '../ui'
+import { Actions, Button, ErrorNote, Field, Fieldset, Indent, Loaded, Note, Page, Radio, Select, Stack, Text, TextInput, shownName } from '../ui'
 import { currentIntl, t, tr } from '../i18n'
 
 /** The host of a URL, or `null` for a malformed value (client metadata is not trusted). */
@@ -18,16 +19,6 @@ function hostOf(url: string | null | undefined): string | null {
     return new URL(url).host
   } catch {
     return null
-  }
-}
-
-/** A safe link target: only http(s) URLs. */
-function safeHref(url: string): string | undefined {
-  try {
-    const u = new URL(url)
-    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined
-  } catch {
-    return undefined
   }
 }
 
@@ -58,7 +49,12 @@ export function OAuthConsentPage() {
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
 
-  const agents = useApi(() => unwrap(client.GET('/v1/agents', { params: { header: { 'Ruum-Tenant': tenantId } } })), [tenantId])
+  // The answer carries its space: while another space loads, or when that fails, no agent shows.
+  const loadedAgents = useApi(
+    async () => ({ tenantId, ...(await unwrap(client.GET('/v1/agents', { params: { header: { 'Ruum-Tenant': tenantId } } }))) }),
+    [tenantId],
+  )
+  const agents = loadedAgents.data?.tenantId === tenantId ? loadedAgents.data.items : undefined
 
   if (!request) {
     return (
@@ -69,8 +65,11 @@ export function OAuthConsentPage() {
     )
   }
 
-  const appName = oauthClient.data?.client_name ?? t('actor.app')
-  const spaceName = tenants.find((m) => m.tenant.id === tenantId)?.tenant.name ?? null
+  // The app's own name goes back to the server as it is; the page shows it with hidden characters marked.
+  const ownName = oauthClient.data?.client_name ?? t('actor.app')
+  const appName = shownName(ownName)
+  const rawSpaceName = tenants.find((m) => m.tenant.id === tenantId)?.tenant.name
+  const spaceName = rawSpaceName ? shownName(rawSpaceName) : null
   const folderMissing = mode === 'new' && scope.subtree === ''
 
   async function answer(approve: boolean) {
@@ -82,7 +81,7 @@ export function OAuthConsentPage() {
             request,
             approve: true,
             tenant_id: tenantId,
-            ...(mode === 'existing' ? { agent_id: agentId } : { new_agent: { name: agentName.trim() || appName, scope } }),
+            ...(mode === 'existing' ? { agent_id: agentId } : { new_agent: { name: agentName.trim() || ownName, scope } }),
           }
         : { request, approve: false }
       const res = await unwrap(client.POST('/v1/oauth/consent', { body }))
@@ -168,7 +167,7 @@ export function OAuthConsentPage() {
           >
             {tenants.map((m) => (
               <option key={m.tenant.id} value={m.tenant.id}>
-                {m.tenant.name}
+                {shownName(m.tenant.name)}
               </option>
             ))}
           </Select>
@@ -187,20 +186,20 @@ export function OAuthConsentPage() {
           <Radio
             name="mode"
             checked={mode === 'existing'}
-            disabled={!agents.data?.items.length}
+            disabled={!agents?.length}
             onChange={() => setMode('existing')}
             label={t('consent.agent.existing')}
           />
-          {mode === 'existing' && agents.data && (
+          {mode === 'existing' && agents && (
             <Indent>
               <Field label={t('consent.agent.existing.label')}>
                 <Select required value={agentId} onChange={(e) => setAgentId(e.target.value)}>
                   <option value="">{t('consent.agent.choose')}</option>
-                  {agents.data.items
+                  {agents
                     .filter((a) => !a.disabled_at)
                     .map((a) => (
                       <option key={a.id} value={a.id}>
-                        {t('consent.agent.option', { name: a.name, role: roleInline[a.scope.max_role] })}
+                        {t('consent.agent.option', { name: shownName(a.name), role: roleInline[a.scope.max_role] })}
                       </option>
                     ))}
                 </Select>

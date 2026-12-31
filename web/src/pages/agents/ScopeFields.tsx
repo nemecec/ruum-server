@@ -3,7 +3,7 @@ import { client, unwrap, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { roleLabels } from '../../components/format'
 import { FolderPicker } from '../files/dialogs'
-import { Button, Dialog, Field, Fieldset, Grow, Indent, Radio, Row, Select, Text, TextInput } from '../../ui'
+import { Button, Dialog, Field, Fieldset, Grow, Indent, Radio, Row, Select, Text, TextInput, shownName } from '../../ui'
 import { t } from '../../i18n'
 
 const roles: Schemas['Role'][] = ['view', 'comment', 'edit', 'manage']
@@ -49,8 +49,8 @@ export function ScopeFields(props: {
             <Row>
               <Grow>
                 {scope.subtree
-                  ? subtree.data
-                    ? t('scope.folder.named', { name: subtree.data.name })
+                  ? subtree.data?.id === scope.subtree
+                    ? t('scope.folder.named', { name: shownName(subtree.data.name) })
                     : t('scope.folder.unknown')
                   : t('scope.folder.none')}
               </Grow>

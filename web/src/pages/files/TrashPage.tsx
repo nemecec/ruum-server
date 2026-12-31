@@ -24,6 +24,7 @@ import {
   THead,
   Toolbar,
   Tr,
+  shownName,
   useToast,
   VisuallyHidden,
 } from '../../ui'
@@ -46,7 +47,7 @@ export function TrashPage() {
       if (res.node.parent_id) {
         try {
           const parent = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: res.node.parent_id } } }))
-          folder = parent.parent_id ? parent.name : t('shell.nav.files')
+          folder = parent.parent_id ? shownName(parent.name) : t('shell.nav.files')
         } catch {
           // The folder name is only for the toast.
         }
@@ -54,8 +55,8 @@ export function TrashPage() {
       const hasFolder = folder ? 'yes' : 'no'
       toast(
         res.node.name === name
-          ? t('trash.restored', { name, folder: folder ?? '', hasFolder })
-          : t('trash.restored.renamed', { name, folder: folder ?? '', hasFolder, newName: res.node.name }),
+          ? t('trash.restored', { name: shownName(name), folder: folder ?? '', hasFolder })
+          : t('trash.restored.renamed', { name: shownName(name), folder: folder ?? '', hasFolder, newName: shownName(res.node.name) }),
       )
       trash.reload()
     } catch (e) {
@@ -123,19 +124,19 @@ export function TrashPage() {
                         icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}
                         meta={<span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>}
                       >
-                        {node.name}
+                        {shownName(node.name)}
                       </NameCell>
                     </Th>
                     <Td hideNarrow>
                       <span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>
                     </Td>
                     <Td actions>
-                      <Button size="sm" aria-label={t('trash.restore.named', { name: node.name })} onClick={() => restore(node.id, node.name)}>
+                      <Button size="sm" aria-label={t('trash.restore.named', { name: shownName(node.name) })} onClick={() => restore(node.id, node.name)}>
                         {t('trash.restore')}
                       </Button>
                       <Menu
                         icon="more"
-                        ariaLabel={t('trash.more', { name: node.name })}
+                        ariaLabel={t('trash.more', { name: shownName(node.name) })}
                         quiet
                         align="end"
                         items={[{ label: t('trash.purge'), danger: true, onSelect: () => setPurging({ id: node.id, name: node.name }) }]}
@@ -151,14 +152,14 @@ export function TrashPage() {
       <LoadMore state={trash} />
       {purging && (
         <ConfirmDialog
-          title={t('trash.purge.title', { name: purging.name })}
+          title={t('trash.purge.title', { name: shownName(purging.name) })}
           message={t('trash.purge.message')}
           confirmLabel={t('trash.purge')}
           danger
           onClose={() => setPurging(null)}
           onConfirm={async () => {
             await unwrap(client.DELETE('/v1/nodes/{node_id}', { params: { path: { node_id: purging.id } } }))
-            toast(t('trash.purged', { name: purging.name }))
+            toast(t('trash.purged', { name: shownName(purging.name) }))
             trash.reload()
           }}
         />

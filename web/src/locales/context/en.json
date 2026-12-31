@@ -5369,6 +5369,16 @@
       "tone": "playful",
       "maxLength": 50
     },
+    "invitation.noToken.body": {
+      "description": "The page of an invitation link when it has no invitation, for example after a reload. Says what to do.",
+      "tone": "neutral",
+      "maxLength": 160
+    },
+    "invitation.noToken.title": {
+      "description": "The page of an invitation link (/invitations/accept) when it has no invitation, for example after a reload. Page title.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "invitation.preview.admin": {
       "description": "Accept invitation page: a person opens the link of an invitation to a space. What an admin of {space} does.",
       "tone": "neutral",
@@ -8088,6 +8098,11 @@
       "description": "Shared components of the design system (dialogs, toasts, menus, lists). Button on a toast: undo.",
       "tone": "neutral",
       "maxLength": 25
+    },
+    "ui.toast.undoFailed": {
+      "description": "Shared components of the design system (toasts). Toast after Undo failed. {error} is one or more full sentences that say why.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "ui.toast.undone": {
       "description": "Shared components of the design system (dialogs, toasts, menus, lists). Toast after undo: undone.",

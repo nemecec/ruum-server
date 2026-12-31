@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { publicClient, RuumApiError, unwrap, type Schemas } from '../api/client'
-import { fragmentToken, INVITATION_TOKEN_KEY } from '../app/auth'
+import { fragmentToken } from '../app/auth'
 
 export type InvitationPreview = Schemas['InvitationPreview']
 
@@ -14,28 +14,11 @@ export type PreviewState =
   | { kind: 'failed' }
 
 /**
- * The token of an invitation link: the fragment (`#token=`) first, then the one kept over sign-in,
- * then `?token=` of `search` (old mails).
+ * The token of an invitation link in an address: the fragment (`#token=`), or `?token=` of old
+ * mails. An empty string when the address has none.
  */
-export function invitationToken(search: URLSearchParams, hash = window.location.hash): string {
-  const fromHash = fragmentToken(hash)
-  if (fromHash) return fromHash
-  try {
-    const kept = sessionStorage.getItem(INVITATION_TOKEN_KEY)
-    if (kept) return kept
-  } catch {
-    // Storage can be off.
-  }
-  return search.get('token') ?? ''
-}
-
-/** Forgets the token kept over sign-in. */
-export function forgetInvitationToken(): void {
-  try {
-    sessionStorage.removeItem(INVITATION_TOKEN_KEY)
-  } catch {
-    // Storage can be off.
-  }
+export function addressToken(address: { search: string; hash: string }): string {
+  return fragmentToken(address.hash) || new URLSearchParams(address.search).get('token') || ''
 }
 
 /** Asks the server what the invitation of `token` is for. It needs no sign-in and changes nothing. */

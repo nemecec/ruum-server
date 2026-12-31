@@ -42,6 +42,7 @@ import {
   useToast,
   VisuallyHidden,
   type MenuItem,
+  shownName,
 } from '../../ui'
 import {
   appsIn,
@@ -232,6 +233,7 @@ export function FilesPage() {
     return plans
   }
 
+  /** The name of a folder as it is stored; the upload queue shows it. */
   function folderLabel(folder: Node): string {
     return folder.parent_id ? folder.name : t('shell.nav.files')
   }
@@ -339,11 +341,11 @@ export function FilesPage() {
       focusPageHeading()
       // The toasts name the kind of the items: "Moved 3 files to the trash." (card ET-KIND).
       const itemKind = itemKindOf(done)
-      toast(done.length === 1 ? t('files.trashed.one', { name: done[0].name }) : t('files.trashed', { n: done.length, itemKind }), {
+      toast(done.length === 1 ? t('files.trashed.one', { name: shownName(done[0].name) }) : t('files.trashed', { n: done.length, itemKind }), {
         undo: async () => {
           await undo()
           reload()
-          return done.length === 1 ? t('files.restored.one', { name: done[0].name }) : t('files.restored', { n: done.length, itemKind })
+          return done.length === 1 ? t('files.restored.one', { name: shownName(done[0].name) }) : t('files.restored', { n: done.length, itemKind })
         },
       })
     } catch (err) {
@@ -358,13 +360,13 @@ export function FilesPage() {
     if (nodes.some((n) => n.id === selectedId)) select(null)
     reload()
     focusPageHeading()
-    const folder = folderLabel(target)
+    const folder = shownName(folderLabel(target))
     const itemKind = itemKindOf(done)
-    toast(done.length === 1 ? t('files.moved.one', { name: done[0].name, folder }) : t('files.moved', { n: done.length, folder, itemKind }), {
+    toast(done.length === 1 ? t('files.moved.one', { name: shownName(done[0].name), folder }) : t('files.moved', { n: done.length, folder, itemKind }), {
       undo: async () => {
         await undo()
         reload()
-        return done.length === 1 ? t('files.movedBack.one', { name: done[0].name }) : t('files.movedBack', { n: done.length, itemKind })
+        return done.length === 1 ? t('files.movedBack.one', { name: shownName(done[0].name) }) : t('files.movedBack', { n: done.length, itemKind })
       },
     })
   }
@@ -433,12 +435,12 @@ export function FilesPage() {
               <DropZone
                 active={dropTarget === folder.id}
                 hintOnly={Boolean(dropRow)}
-                hint={t('files.dropHint', { folder: dropRow ? dropRow.name : folderLabel(folder) })}
+                hint={t('files.dropHint', { folder: shownName(dropRow ? dropRow.name : folderLabel(folder)) })}
                 {...dropProps}
               >
                 <Breadcrumbs hidden={ancestors.length < 2}>
                   {ancestors.map((a, i) => {
-                    const label = a.parent_id ? a.name : t('shell.nav.files')
+                    const label = shownName(folderLabel(a))
                     return i === ancestors.length - 1 ? (
                       <CurrentCrumb key={a.id}>{label}</CurrentCrumb>
                     ) : (
@@ -449,7 +451,7 @@ export function FilesPage() {
                   })}
                 </Breadcrumbs>
                 <Toolbar>
-                  <h1>{isRoot ? t('shell.nav.files') : folder.name}</h1>
+                  <h1>{shownName(folderLabel(folder))}</h1>
                   {/* The one action bar of the page (rules R1, R3): nothing below repeats it. */}
                   {canEdit && (
                     <UploadMenu
@@ -538,7 +540,7 @@ export function FilesPage() {
                     onClose={() => setNewFolder(false)}
                     onSubmit={async (name) => {
                       await unwrap(client.POST('/v1/nodes', { body: { parent_id: folder.id, name, kind: 'folder' } }))
-                      toast(t('files.newFolder.done', { name }))
+                      toast(t('files.newFolder.done', { name: shownName(name) }))
                       reload()
                     }}
                   />
@@ -546,7 +548,7 @@ export function FilesPage() {
                 {newIssue && (
                   <CreateIssueDialog
                     parentId={folder.id}
-                    folderName={folderLabel(folder)}
+                    folderName={shownName(folderLabel(folder))}
                     folderRole={folder.my_role}
                     onClose={() => setNewIssue(false)}
                     onCreated={(issue) => navigate(issuePath(tenant.id, issue.node.id))}
@@ -580,7 +582,7 @@ export function FilesPage() {
                   <ConfirmDialog
                     title={
                       trashAsk.nodes.length === 1
-                        ? t('files.trashApp.title', { name: trashAsk.nodes[0].name })
+                        ? t('files.trashApp.title', { name: shownName(trashAsk.nodes[0].name) })
                         : t('files.trashApp.titleMany', { n: trashAsk.nodes.length, itemKind: itemKindOf(trashAsk.nodes) })
                     }
                     message={trashAppMessage(trashAsk.nodes, trashAsk.apps)}
@@ -683,14 +685,14 @@ function EmptyFolder(props: { isRoot: boolean; canEdit: boolean }) {
  * decision 0006: `retired_app_slugs`).
  */
 function trashAppMessage(nodes: Node[], apps: Node[]): string {
-  const first = apps.slice(0, 3).map((a) => a.name).join(', ')
+  const first = apps.slice(0, 3).map((a) => shownName(a.name)).join(', ')
   const names = apps.length > 3 ? t('files.trashApp.more', { names: first, n: apps.length - 3 }) : first
   const one = nodes.length === 1 ? nodes[0] : null
   const which =
     one && isAppNode(one)
-      ? t('files.trashApp.self', { app: one.name })
+      ? t('files.trashApp.self', { app: shownName(one.name) })
       : one
-        ? t('files.trashApp.folder', { folder: one.name, n: apps.length, apps: names })
+        ? t('files.trashApp.folder', { folder: shownName(one.name), n: apps.length, apps: names })
         : t('files.trashApp.selection', { n: apps.length, apps: names })
   return `${which} ${t('files.trashApp.effect', { n: apps.length })}`
 }
@@ -705,15 +707,15 @@ function GuestHome({ tenantId, spaceName, personal: isPersonal }: { tenantId: st
   const personal = isPersonal ? 'yes' : 'other'
   return (
     <>
-      <h1>{t('files.guest.title', { space: spaceName, personal })}</h1>
+      <h1>{t('files.guest.title', { space: shownName(spaceName), personal })}</h1>
       <Loaded state={shared}>
         {({ items }) => {
           const here = items.filter((s) => s.node.tenant_id === tenantId)
           return here.length === 0 ? (
-            <EmptyState title={t('files.guest.none')} text={t('files.guest.text', { space: spaceName, personal })} />
+            <EmptyState title={t('files.guest.none')} text={t('files.guest.text', { space: shownName(spaceName), personal })} />
           ) : (
             <>
-              <Text tone="muted">{t('files.guest.text', { space: spaceName, personal })}</Text>
+              <Text tone="muted">{t('files.guest.text', { space: shownName(spaceName), personal })}</Text>
               <SharedTable items={here} />
             </>
           )
@@ -836,7 +838,7 @@ function FileTable(props: {
             >
               <Td check>
                 <BareCheckbox
-                  aria-label={t('files.select.named', { name: n.name })}
+                  aria-label={t('files.select.named', { name: shownName(n.name) })}
                   checked={props.checked.has(n.id)}
                   onChange={(e) => props.onToggle(n.id, e.target.checked)}
                 />
@@ -854,20 +856,20 @@ function FileTable(props: {
                 >
                   {n.kind === 'folder' ? (
                     <>
-                      <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
+                      <Link to={tenantPath(props.tenantId, 'files', n.id)}>{shownName(n.name)}</Link>
                       {n.type === 'project' && <Badge>{t('fileType.project')}</Badge>}
                     </>
                   ) : n.kind === 'typed' && n.type === 'database' ? (
-                    <Link to={tenantPath(props.tenantId, 'databases', n.id)}>{n.name}</Link>
+                    <Link to={tenantPath(props.tenantId, 'databases', n.id)}>{shownName(n.name)}</Link>
                   ) : isAppNode(n) ? (
                     // A web app opens its own page (card UI-APPS, APP-1).
-                    <Link to={tenantPath(props.tenantId, 'apps', n.id)}>{n.name}</Link>
+                    <Link to={tenantPath(props.tenantId, 'apps', n.id)}>{shownName(n.name)}</Link>
                   ) : isIssueNode(n) ? (
                     // An issue opens its own page (card U-4a).
-                    <Link to={issuePath(props.tenantId, n.id)}>{n.name}</Link>
+                    <Link to={issuePath(props.tenantId, n.id)}>{shownName(n.name)}</Link>
                   ) : (
                     <Button variant="link" onClick={() => props.onSelect(n)}>
-                      {n.name}
+                      {shownName(n.name)}
                     </Button>
                   )}
                 </NameCell>
@@ -882,12 +884,12 @@ function FileTable(props: {
                 </Text>
               </Td>
               <Td actions>
-                <Button size="sm" aria-label={t('files.details.named', { name: n.name })} onClick={() => props.onSelect(n)}>
+                <Button size="sm" aria-label={t('files.details.named', { name: shownName(n.name) })} onClick={() => props.onSelect(n)}>
                   {t('files.details')}
                 </Button>
                 <Menu
                   icon="more"
-                  ariaLabel={t('files.more', { name: n.name })}
+                  ariaLabel={t('files.more', { name: shownName(n.name) })}
                   quiet
                   size="sm"
                   align="end"

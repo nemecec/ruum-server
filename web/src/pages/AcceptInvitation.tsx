@@ -1,12 +1,13 @@
-import { useState, type ReactNode } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router'
 import { client, RuumApiError, unwrap } from '../api/client'
+import { forgetInvitationToken, keepInvitationToken, keptInvitationToken } from '../app/auth'
 import { tenantPath } from '../app/tenant'
 import { useSession } from '../app/useSession'
 import { formatDay } from '../components/format'
 import { Actions, Button, ButtonLink, ErrorNote, Loading, Note, Page, Stack, Text, useToast } from '../ui'
 import { t, tr } from '../i18n'
-import { forgetInvitationToken, invitationToken, maskEmail, useInvitationPreview, type InvitationPreview } from './invitationPreview'
+import { addressToken, maskEmail, useInvitationPreview, type InvitationPreview } from './invitationPreview'
 
 /**
  * `/invitations/accept#token=...` (card UX-02, decisions 0003-3 and 0003-6): the link of an
@@ -14,10 +15,38 @@ import { forgetInvitationToken, invitationToken, maskEmail, useInvitationPreview
  * token waits in session storage), sees what they join (`previewInvitation`: the space, who
  * invited them, the role and the end date), and joins with one click. Nothing happens without the
  * click. Old mails carry `?token=`.
+ *
+ * The page takes the token once: it then leaves the address and the storage, and lives only in this
+ * page. A token in the address wins over the one kept over sign-in, and another link opened in the
+ * same tab starts the page afresh.
  */
 export function AcceptInvitationPage() {
-  const [params] = useSearchParams()
-  const [token] = useState(() => invitationToken(params))
+  const location = useLocation()
+  const navigate = useNavigate()
+  const inAddress = addressToken(location)
+  const [token, setToken] = useState(() => inAddress || addressToken(window.location) || keptInvitationToken())
+  if (inAddress && inAddress !== token) setToken(inAddress)
+
+  const { pathname, search } = location
+  useEffect(() => {
+    forgetInvitationToken()
+    if (fragmentLeft()) window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    if (!inAddress) return
+    const rest = new URLSearchParams(search)
+    rest.delete('token')
+    navigate({ pathname, search: rest.toString(), hash: '' }, { replace: true })
+  }, [inAddress, pathname, search, navigate])
+
+  if (!token) return <Ended title={t('invitation.noToken.title')} body={t('invitation.noToken.body')} />
+  return <Invitation key={token} token={token} />
+}
+
+/** True while the browser's own address still has the token in its fragment. */
+function fragmentLeft(): boolean {
+  return addressToken({ search: '', hash: window.location.hash }) !== ''
+}
+
+function Invitation({ token }: { token: string }) {
   const preview = useInvitationPreview(token)
   const { me, reloadTenants } = useSession()
   const navigate = useNavigate()
@@ -31,16 +60,15 @@ export function AcceptInvitationPage() {
     setError(undefined)
     try {
       const member = await unwrap(client.POST('/v1/invitations/accept', { body: { token } }))
-      forgetInvitationToken()
       const tenants = await reloadTenants()
       const joined = tenants.find((m) => m.tenant.id === member.tenant_id)?.tenant
       navigate(tenantPath(member.tenant_id, 'files'), { replace: true })
       toast(joined ? t('invitation.joined', { space: joined.name, personal: yesNo(joined.kind === 'personal') }) : t('invitation.joined.unnamed'))
     } catch (e) {
-      if (e instanceof RuumApiError && e.status === 404) {
-        forgetInvitationToken()
-        setGone(true)
-      } else setError(e)
+      // The session ended on this page: the token waits again while the person signs in.
+      if (e instanceof RuumApiError && e.status === 401) keepInvitationToken(token)
+      if (e instanceof RuumApiError && e.status === 404) setGone(true)
+      else setError(e)
       setBusy(false)
     }
   }

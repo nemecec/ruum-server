@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate, useParams } from 'react-router'
-import { platformAccess, resetPlatformAccess } from '../api/admin'
-import { client, RuumApiError, setSigningOut, setTenant, unwrap, type Schemas } from '../api/client'
+import { platformAccess } from '../api/admin'
+import { client, setTenant, unwrap, type Schemas } from '../api/client'
 import { guardFileDrops } from '../components/dom'
 import { memberRoleLabels } from '../components/format'
 import {
@@ -28,9 +28,9 @@ import {
   TopBarItem,
   useToast,
 } from '../ui'
-import { browser } from './browser'
 import { NamesProvider } from './names'
 import { findSpaceName, knownSpaceName } from './sharedSpaces'
+import { signOut } from './signOut'
 import { useSession } from './useSession'
 import { lastTenant, rememberTenant, TenantContext, tenantPath } from './tenant'
 import { t } from '../i18n'
@@ -240,19 +240,12 @@ function Header({
     if (query) navigate(`${tenantPath(tenantId, 'search')}?q=${encodeURIComponent(query)}`)
   }
 
-  async function signOut() {
-    // Calls still under way answer 401 once the session ends: they must not race the browser's
-    // way to the end-session page with a navigation to sign-in.
-    setSigningOut(true)
-    resetPlatformAccess()
+  async function leave() {
+    setSignOutError(undefined)
     try {
-      const res = await unwrap(client.POST('/v1/auth/logout'))
-      browser.assign(res.logout_url)
+      await signOut(() => navigate('/signin', { replace: true }))
     } catch (e) {
-      setSigningOut(false)
-      // The session had ended already: that is signed out too.
-      if (e instanceof RuumApiError && e.status === 401) navigate('/signin', { replace: true })
-      else setSignOutError(e)
+      setSignOutError(e)
     }
   }
 
@@ -308,7 +301,7 @@ function Header({
           </NavList>
           <NavList end>
             {link('account', me.user.display_name)}
-            <NavButton onClick={signOut}>{t('shell.signOut')}</NavButton>
+            <NavButton onClick={leave}>{t('shell.signOut')}</NavButton>
           </NavList>
           <ErrorNote error={signOutError} />
         </NavRail>

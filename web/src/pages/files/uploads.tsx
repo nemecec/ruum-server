@@ -25,6 +25,7 @@ import {
   Row,
   Stack,
   Text,
+  shownName,
   useToast,
 } from '../../ui'
 import { uploadBlob, type UploadProgress } from '../../upload/upload'
@@ -258,8 +259,8 @@ function newRound(): Round {
 function summary(r: Round): string {
   const n = r.nodes.length
   const folder = r.folders.size === 1 ? [...r.folders][0] : null
-  if (n === 1) return t('uploads.toast.one', { name: r.nodes[0].name })
-  return folder ? t('uploads.toast.toFolder', { n, folder }) : t('uploads.toast.many', { n })
+  if (n === 1) return t('uploads.toast.one', { name: shownName(r.nodes[0].name) })
+  return folder ? t('uploads.toast.toFolder', { n, folder: shownName(folder) }) : t('uploads.toast.many', { n })
 }
 
 const phaseLabels: Record<UploadProgress['phase'], MessageKey> = {
@@ -273,7 +274,7 @@ function statusText(item: UploadItem): string {
     case 'waiting':
       return t('uploads.status.waiting')
     case 'done': {
-      if (item.node && item.node.name !== item.name) return t('uploads.status.savedAs', { name: item.node.name })
+      if (item.node && item.node.name !== item.name) return t('uploads.status.savedAs', { name: shownName(item.node.name) })
       return t('uploads.status.done')
     }
     case 'canceled':
@@ -297,7 +298,7 @@ function header(items: UploadItem[]): string {
   const folders = new Set(items.map((i) => i.folder))
   const folder = folders.size === 1 ? [...folders][0] : undefined
   const n = items.length - open + 1
-  if (open) return folder ? t('uploads.header.runningFolder', { folder, n, total: items.length }) : t('uploads.header.running', { n, total: items.length })
+  if (open) return folder ? t('uploads.header.runningFolder', { folder: shownName(folder), n, total: items.length }) : t('uploads.header.running', { n, total: items.length })
   if (failed) return t('uploads.header.failed', { n: failed })
   return t('uploads.header.done', { n: items.length })
 }
@@ -361,14 +362,14 @@ export function UploadPanel(props: {
               <ListRow key={i.id} block>
                 <Row justify="between" nowrap>
                   <Text as="span" truncate>
-                    {saved}
+                    {shownName(saved)}
                   </Text>
                   <Text as="span" tone="muted" size="sm" numeric>
                     {formatBytes(i.size)}
                   </Text>
                 </Row>
                 {i.status === 'active' && i.progress.phase === 'uploading' && (
-                  <ProgressBar max={total || 1} value={done} label={t('uploads.progress.label', { name: i.name })} />
+                  <ProgressBar max={total || 1} value={done} label={t('uploads.progress.label', { name: shownName(i.name) })} />
                 )}
                 <Row justify="between" nowrap>
                   <Text
@@ -380,12 +381,12 @@ export function UploadPanel(props: {
                     {statusText(i)}
                   </Text>
                   {isOpen(i) && (
-                    <Button size="sm" aria-label={t('uploads.cancel.label', { name: i.name })} onClick={() => props.onCancel(i.id)}>
+                    <Button size="sm" aria-label={t('uploads.cancel.label', { name: shownName(i.name) })} onClick={() => props.onCancel(i.id)}>
                       {t('common.cancel')}
                     </Button>
                   )}
                   {i.status === 'failed' && (
-                    <Button size="sm" aria-label={t('uploads.retry.label', { name: i.name })} onClick={() => props.onRetry(i.id)}>
+                    <Button size="sm" aria-label={t('uploads.retry.label', { name: shownName(i.name) })} onClick={() => props.onRetry(i.id)}>
                       {t('uploads.retry')}
                     </Button>
                   )}
@@ -442,7 +443,7 @@ export function ConflictDialog(props: { names: string[]; onChoose: (choice: Conf
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   // An upload conflict is always about files (`itemKind` of the messages, card ET-KIND).
-  const title = names.length === 1 ? t('conflict.title.one', { name: names[0] }) : t('conflict.title', { n: names.length, itemKind: 'file' })
+  const title = names.length === 1 ? t('conflict.title.one', { name: shownName(names[0]) }) : t('conflict.title', { n: names.length, itemKind: 'file' })
   const one = names.length === 1
   return (
     <Dialog title={title} open onClose={props.onClose}>
@@ -464,7 +465,7 @@ export function ConflictDialog(props: { names: string[]; onChoose: (choice: Conf
         {names.length > 1 && (
           <ProseList size="sm">
             {names.slice(0, 8).map((n) => (
-              <li key={n}>{n}</li>
+              <li key={n}>{shownName(n)}</li>
             ))}
             {names.length > 8 && <li>{t('conflict.more', { n: names.length - 8 })}</li>}
           </ProseList>

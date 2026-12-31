@@ -10,7 +10,14 @@ import { actorLabel, NamesContext, useNames, type ActorLike, type AgentInfo, typ
 import { AgentName } from '../ui'
 import { t } from '../i18n'
 
-/** Loads the names of a space: members (if the person may list them) and agents. */
+/** The names of one space. */
+type Book = { tenantId: string | null; people: Record<string, Person>; agents: Record<string, AgentInfo> }
+
+/**
+ * Loads the names of a space: members (if the person may list them) and agents. What it knows
+ * belongs to that space: another space starts with nothing, and an answer or a `learn` of the space
+ * before is dropped.
+ */
 export function NamesProvider(props: {
   tenantId: string | null
   canListMembers: boolean
@@ -18,17 +25,28 @@ export function NamesProvider(props: {
   children: ReactNode
 }) {
   const { tenantId, canListMembers, me } = props
-  const [people, setPeople] = useState<Record<string, Person>>({})
-  const [agents, setAgents] = useState<Record<string, AgentInfo>>({})
+  const [book, setBook] = useState<Book>({ tenantId, people: {}, agents: {} })
+  // Set while rendering, so nothing below ever renders with the names of the space before.
+  if (book.tenantId !== tenantId) setBook({ tenantId, people: {}, agents: {} })
+  const { people, agents } = book
+  const change = useCallback(
+    (patch: (b: Book) => Partial<Book>) => setBook((b) => (b.tenantId === tenantId ? { ...b, ...patch(b) } : b)),
+    [tenantId],
+  )
   // An ID that is not in the lists (an agent or a member added since they loaded) loads them
   // again, once per ID.
   const [tick, setTick] = useState(0)
-  const asked = useRef(new Set<string>())
-  const ask = useCallback((id: string) => {
-    if (asked.current.has(id) || asked.current.size > 200) return
-    asked.current.add(id)
-    setTimeout(() => setTick((t) => t + 1), 0)
-  }, [])
+  const asked = useRef({ tenantId, ids: new Set<string>() })
+  const ask = useCallback(
+    (id: string) => {
+      if (asked.current.tenantId !== tenantId) asked.current = { tenantId, ids: new Set() }
+      const { ids } = asked.current
+      if (ids.has(id) || ids.size > 200) return
+      ids.add(id)
+      setTimeout(() => setTick((t) => t + 1), 0)
+    },
+    [tenantId],
+  )
 
   useEffect(() => {
     if (!tenantId) return
@@ -42,23 +60,29 @@ export function NamesProvider(props: {
       )
         .then((items) => {
           if (active)
-            setPeople((p) => ({ ...p, ...Object.fromEntries(items.map((m) => [m.user_id, { name: m.display_name, email: m.email }])) }))
+            change((b) => ({ people: { ...b.people, ...Object.fromEntries(items.map((m) => [m.user_id, { name: m.display_name, email: m.email }])) } }))
         })
         .catch(() => {})
     }
     void collect((cursor) => unwrap(client.GET('/v1/agents', { params: { query: cursor ? { cursor } : {}, header } })))
       .then((items) => {
-        if (active) setAgents(Object.fromEntries(items.map((a) => [a.id, { name: a.name, ownerId: a.owner_id }])))
+        if (active) change(() => ({ agents: Object.fromEntries(items.map((a) => [a.id, { name: a.name, ownerId: a.owner_id }])) }))
       })
       .catch(() => {})
     return () => {
       active = false
     }
-  }, [tenantId, canListMembers, tick])
+  }, [tenantId, canListMembers, tick, change])
 
-  const learn = useCallback((id: string, person: Person) => {
-    setPeople((p) => (p[id]?.name === person.name && p[id]?.email === person.email ? p : { ...p, [id]: { ...p[id], ...person } }))
-  }, [])
+  const learn = useCallback(
+    (id: string, person: Person) =>
+      setBook((b) => {
+        const known = b.people[id]
+        if (b.tenantId !== tenantId || (known?.name === person.name && known?.email === person.email)) return b
+        return { ...b, people: { ...b.people, [id]: { ...known, ...person } } }
+      }),
+    [tenantId],
+  )
 
   const value = useMemo<Names>(
     () => ({

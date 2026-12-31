@@ -1,20 +1,15 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { client, unwrap } from '../../api/client'
-import { browser } from '../../app/browser'
+import { signInPath } from '../../app/auth'
+import { signOut } from '../../app/signOut'
 import { tenantPath } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
 import { Actions, Button, ButtonLink, EmptyState, ErrorNote, Loading, PageBody, Text } from '../../ui'
 import { t } from '../../i18n'
+import { checked } from './emailChecks'
 
-// The items for which this page load already asked the server to check email grants. The check
-// runs once per item: a second `404` means the share is not for this account.
-const checked = new Set<string>()
-
-/** Forgets the checks (tests). */
-export function resetEmailShareChecks() {
-  checked.clear()
-}
+export { resetEmailShareChecks } from './emailChecks'
 
 /**
  * The item of a share email answered `404` (decision 0003-2, 0003-3). A share to the person's
@@ -27,6 +22,7 @@ export function resetEmailShareChecks() {
 export function EmailShareCheck(props: { nodeId: string; tenantId: string; onRetry: () => void; loading?: boolean }) {
   const { nodeId, tenantId, onRetry } = props
   const { me, reloadTenants } = useSession()
+  const navigate = useNavigate()
   const key = `${tenantId}/${nodeId}`
   const [state, setState] = useState<'checking' | 'done'>(checked.has(key) ? 'done' : 'checking')
   const [error, setError] = useState<unknown>()
@@ -56,8 +52,7 @@ export function EmailShareCheck(props: { nodeId: string; tenantId: string; onRet
     setBusy(true)
     setError(undefined)
     try {
-      const res = await unwrap(client.POST('/v1/auth/logout'))
-      browser.assign(res.logout_url)
+      await signOut(() => navigate(signInPath(window.location), { replace: true }))
     } catch (e) {
       setError(e)
       setBusy(false)

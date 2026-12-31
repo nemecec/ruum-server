@@ -1,5 +1,5 @@
 import { screen, waitFor, within } from '@testing-library/react'
-import { http } from 'msw'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
@@ -48,6 +48,22 @@ describe('versions panel', () => {
     // One plain count, not the counts by kind.
     expect(within(diff).getByText('4 changes')).toBeInTheDocument()
     expect(within(diff).getByText('First idea, refined.')).toBeInTheDocument()
+  })
+
+  it('links a rendered comparison only for http and https', async () => {
+    const { user, panel } = await openVersions()
+    const base = { plugin: 'ruum-text', summary: { inserted: 0, deleted: 0, modified: 1, moved: 0 }, changes: [{ kind: 'modify', path: null, old: 'a', new: 'b' }], truncated: false }
+    let html = 'javascript:alert(1)'
+    server.use(http.get('*/v1/nodes/:id/diff', () => HttpResponse.json({ ...base, render: { html } })))
+    const compare = await within(panel).findAllByRole('button', { name: /^Compare version/ })
+    await user.click(compare[2])
+    const d = await dialog('Compare versions')
+    await within(d).findByText('1 change')
+    expect(within(d).queryByRole('link')).not.toBeInTheDocument()
+    await user.click(within(d).getAllByRole('button', { name: 'Close' })[0])
+    html = 'https://files.example/r.html'
+    await user.click((await within(panel).findAllByRole('button', { name: /^Compare version/ }))[2])
+    expect(await within(await dialog('Compare versions')).findByRole('link')).toHaveAttribute('href', html)
   })
 
   it('shows the words that changed inside a line, and compares two old versions', async () => {

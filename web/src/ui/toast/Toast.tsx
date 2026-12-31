@@ -14,6 +14,7 @@ import { errorText } from '../../api/errors'
 import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
 import { Icon, type IconName } from '../icon/Icon'
+import { onClearToasts } from './clear'
 import { toastMs, useDocumentHidden } from './timing'
 import { ToastContext, type ToastKind, type ToastOptions } from './useToast'
 import './toast.css'
@@ -43,10 +44,26 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // Where the focus was before Alt+T: Escape on a toast gives it back.
   const back = useRef<HTMLElement | null>(null)
   const remove = useCallback((id: number) => setToasts((list) => list.filter((t) => t.id !== id)), [])
-  const toast = useCallback((text: string, options: ToastOptions = {}) => {
-    const kind = options.kind ?? (options.error ? 'error' : 'success')
-    setToasts((list) => [...list.slice(-2), { id: nextId++, text, options, kind }])
-  }, [])
+  // `clearToasts` ends a round: a `toast` that work of an earlier round still holds does nothing.
+  const [round, setRound] = useState(0)
+  const live = useRef(0)
+  useEffect(
+    () =>
+      onClearToasts(() => {
+        live.current += 1
+        setRound(live.current)
+        setToasts([])
+      }),
+    [],
+  )
+  const toast = useCallback(
+    (text: string, options: ToastOptions = {}) => {
+      if (round !== live.current) return
+      const kind = options.kind ?? (options.error ? 'error' : 'success')
+      setToasts((list) => [...list.slice(-2), { id: nextId++, text, options, kind }])
+    },
+    [round],
+  )
   const update = useCallback(
     (id: number, patch: Partial<ToastData>) => setToasts((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t))),
     [],
@@ -173,7 +190,7 @@ function ToastItem(props: { toast: ToastData; onDone: () => void; onEscape: () =
               const text = await toast.options.undo!()
               onUpdate({ text: text || t('ui.toast.undone'), options: {} })
             } catch (e) {
-              onUpdate({ text: errorText(e), options: {}, kind: 'error' })
+              onUpdate({ text: t('ui.toast.undoFailed', { error: errorText(e) }), options: {}, kind: 'error' })
             }
           }}
         >

@@ -3,9 +3,10 @@
 // disclosure of an error note. The copy is in the catalogue, one message per error code.
 
 import { t, type ItemKind, type MessageKey } from '../i18n'
+import { shownName } from '../ui/untrusted/hidden'
 import { RuumApiError, type ApiError } from './client'
 
-/** What the UI knows about the place of the error, to fill in the copy. */
+/** What the UI knows about the place of the error, to fill in the copy. Names as the server sent them: the copy marks hidden characters. */
 export type ErrorContext = {
   /** The name of the item the person worked on, for `name_taken` and `version_mismatch`. */
   name?: string
@@ -51,8 +52,8 @@ const knownLimits = new Set(['members', 'agents'])
 /** The copy of an error code that needs only the context. */
 const simple = (key: MessageKey) => (_e: ErrorFields, ctx: ErrorContext) =>
   t(key, {
-    name: ctx.name ?? '',
-    space: ctx.space ?? '',
+    name: shownName(ctx.name ?? ''),
+    space: shownName(ctx.space ?? ''),
     hasName: ctx.name ? 'yes' : 'no',
     hasSpace: ctx.space ? 'yes' : 'no',
     itemKind: ctx.kind ?? 'other',
@@ -76,7 +77,7 @@ export const errorCopy: Record<Code, (e: ErrorFields, ctx: ErrorContext) => stri
   name_taken: (e, ctx) => {
     const name = ctx.name ?? (typeof e.details?.name === 'string' ? e.details.name : undefined)
     const itemKind = ctx.takenKind ?? 'other'
-    return name ? t('error.name_taken.named', { name, itemKind }) : t('error.name_taken', { itemKind })
+    return name ? t('error.name_taken.named', { name: shownName(name), itemKind }) : t('error.name_taken', { itemKind })
   },
   version_mismatch: simple('error.version_mismatch'),
   precondition_failed: simple('error.version_mismatch'),

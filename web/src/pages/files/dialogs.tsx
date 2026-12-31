@@ -23,6 +23,7 @@ import {
   Stack,
   Text,
   TextInput,
+  shownName,
 } from '../../ui'
 import { isNoAccess, listSharedWithMe, loadAncestors, type Node } from './api'
 import { itemKindOf, t, type ItemKind } from '../../i18n'
@@ -179,7 +180,7 @@ export function FolderPicker(props: {
   /** The folder the items are in now ("It's already here."). */
   currentId?: string
   onPick: (folder: Node, info: AppFolderInfo | null) => Promise<unknown> | void
-  /** The confirm button, with the name of the selected folder ("Move to “Photos”"). */
+  /** The confirm button, with the name of the selected folder as it is shown ("Move to “Photos”"). */
   pickLabel: (name: string) => string
   rootPickLabel?: string
   forApp?: boolean
@@ -254,7 +255,7 @@ export function FolderPicker(props: {
   return (
     <Loaded state={state}>
       {({ folder, ancestors, folders, files, info, marks }) => {
-        const label = (f: Node) => (f.parent_id ? f.name : t('shell.nav.files'))
+        const label = (f: Node) => (f.parent_id ? shownName(f.name) : t('shell.nav.files'))
         const insideHere = Boolean(folder && (disabled.has(folder.id) || ancestors.some((a) => disabled.has(a.id))))
         const child = selectedId ? folders.find((f) => f.id === selectedId) : undefined
         const target: Node | null = child ?? (selectedId ? null : folder)
@@ -288,7 +289,7 @@ export function FolderPicker(props: {
             <>
               {i.hasManifest && <Badge tone="success">{t('picker.badge.manifest', { file: 'app.yaml' })}</Badge>}
               {i.apps.map((a) => (
-                <Badge key={a.id}>{t('picker.badge.app', { name: a.name })}</Badge>
+                <Badge key={a.id}>{t('picker.badge.app', { name: shownName(a.name) })}</Badge>
               ))}
             </>
           ) : undefined
@@ -344,22 +345,22 @@ export function FolderPicker(props: {
                   onSelect={() => setSelectedId(f.id)}
                   onOpen={() => open(f.id)}
                   openText={t('picker.open')}
-                  openLabel={t('picker.open.named', { name: f.name })}
+                  openLabel={t('picker.open.named', { name: shownName(f.name) })}
                   badges={marks ? badges({ hasManifest: marks.manifests.has(f.id), apps: marks.apps.get(f.id) ?? [] }) : undefined}
                 >
-                  {f.name}
+                  {shownName(f.name)}
                 </PickerItem>
               ))}
               {files.map((f) => (
                 <PickerFile key={f.id} icon={<KindIcon kind={f.kind} type={f.type} name={f.name} />}>
-                  {f.name}
+                  {shownName(f.name)}
                 </PickerFile>
               ))}
               {folders.length === 0 && files.length === 0 && <PickerEmpty>{t('picker.empty')}</PickerEmpty>}
             </Picker>
             {noManifest && <Note tone="warning">{t('picker.noManifest')}</Note>}
             {forApp && target && !target.parent_id && targetInfo?.hasManifest && (
-              <Note tone="warning">{t('apps.new.rootWarning', { space: props.spaceName ?? '' })}</Note>
+              <Note tone="warning">{t('apps.new.rootWarning', { space: shownName(props.spaceName ?? '') })}</Note>
             )}
             {targetError ? <ErrorNote error={targetError} onRetry={selectedInfo.reload} /> : null}
             {reason && (
@@ -414,7 +415,7 @@ export function MoveDialog(props: { nodes: Node[]; open: boolean; onClose: () =>
   const [error, setError] = useState<unknown>()
   const { nodes } = props
   const first = nodes[0]
-  const title = nodes.length === 1 ? t('move.title.one', { name: first.name }) : t('move.title', { n: nodes.length, itemKind: itemKindOf(nodes) })
+  const title = nodes.length === 1 ? t('move.title.one', { name: shownName(first.name) }) : t('move.title', { n: nodes.length, itemKind: itemKindOf(nodes) })
   const sameParent = nodes.every((n) => n.parent_id === first.parent_id)
   // On the phone the details panel is a modal sheet and the list under it is `inert`; the dialog
   // goes to the end of the body, so Move opened from the panel stays usable (card UX-3).
