@@ -1,0 +1,942 @@
+{
+  "status": "proposal",
+  "note": "Proposed column classes and account-deletion dispositions from the ERASE-2 design. Pending owner decisions (open questions 43 to 47); nothing here is decided, implemented, or promised.",
+  "tables": {
+    "agent_keys": {
+      "class": "id",
+      "disposition": "Disable owned agents, revoke keys and remove relationships and dependent work before deleting agents. Clear attribution on surviving records.",
+      "columns": {
+        "embedded": ["name"],
+        "id": ["agent_id", "created_by", "created_obo", "revoked_by"],
+        "none": ["created_at", "created_kind", "expires_at", "id", "key_hash", "last_used_at", "prefix", "revoked_at", "revoked_kind", "tenant_id"]
+      }
+    },
+    "agent_oauth_grants": {
+      "class": "id",
+      "disposition": "End access and remove credentials, grants, codes and replay hashes after revocation takes effect. Clear incidental attribution. Keep the shared client registration and review any personal URL.",
+      "columns": {
+        "embedded": ["audience"],
+        "id": ["agent_id", "created_by", "created_obo", "ended_by"],
+        "none": ["client_id", "created_at", "created_kind", "ended_at", "ended_kind", "id", "last_used_at", "previous_refresh_hash", "refresh_expires_at", "refresh_token_hash", "tenant_id"]
+      }
+    },
+    "agent_oauth_spent_tokens": {
+      "class": "none",
+      "disposition": "End access and remove credentials, grants, codes and replay hashes after revocation takes effect. Clear incidental attribution.",
+      "columns": {
+        "none": ["grant_id", "spent_at", "tenant_id", "token_hash"]
+      }
+    },
+    "agents": {
+      "class": "id",
+      "disposition": "Disable owned agents, revoke keys and remove relationships and dependent work before deleting agents. Clear attribution on surviving records.",
+      "columns": {
+        "embedded": ["budget", "description", "name"],
+        "id": ["created_by", "created_obo", "id", "owner_id"],
+        "none": ["created_at", "created_kind", "disabled_at", "disabled_reason", "last_used_at", "scope_expires_at", "scope_max_role", "scope_subtree", "tenant_id", "updated_at"]
+      }
+    },
+    "app_api_keys": {
+      "class": "id",
+      "disposition": "Remove direct and waiting roles. Revoke partner keys issued by the person. Clear historical attribution on other keys.",
+      "columns": {
+        "embedded": ["api", "name", "scopes"],
+        "id": ["created_by", "revoked_by", "revoked_obo"],
+        "none": ["app_node_id", "created_at", "expires_at", "id", "key_hash", "last_used_at", "prefix", "rate_limit_per_minute", "revoked_at", "revoked_kind", "tenant_id"]
+      }
+    },
+    "app_approvals": {
+      "class": "id",
+      "disposition": "Purge private hosts and review shared hosts. Cancel pending or unspent approvals. Clear used decision attribution after release workers drain.",
+      "columns": {
+        "embedded": ["bound_archive_hash", "bound_bindings", "bound_manifest_hash", "changes", "classes", "comment", "telemetry_fields"],
+        "id": ["decided_by", "requested_by", "requested_obo"],
+        "none": ["app_node_id", "created_at", "decided_at", "deployment_id", "expires_at", "id", "kept_until", "requested_kind", "status", "tenant_id", "trash_seq", "used_at"]
+      }
+    },
+    "app_bindings": {
+      "class": "id",
+      "disposition": "Revoke bindings dependent on disappearing authority, remove tuples, roles and credentials, stop dependent instances.",
+      "columns": {
+        "embedded": ["api", "name", "scopes"],
+        "id": ["granted_by", "granted_obo"],
+        "none": ["app_node_id", "created_at", "deployment_id", "granted_kind", "id", "kind", "on_behalf_of_user", "principal_id", "revoke_reason", "revoked_at", "role", "target_node_id", "tenant_id"]
+      }
+    },
+    "app_deployments": {
+      "class": "id",
+      "disposition": "Fence publishes and recovery. Remove personal previews. Keep independently reviewed live releases with cleared attribution and diagnostics.",
+      "columns": {
+        "embedded": ["archive_chunks", "archive_hash", "check_result", "draft", "image_digest", "label", "manifest", "migrations", "source_files", "stages"],
+        "id": ["created_by", "created_obo"],
+        "none": ["app_node_id", "approval_id", "archive_size", "artifacts_reclaimed_at", "created_at", "created_kind", "environment", "expires_at", "id", "image_delete_failed_at", "image_swept_at", "image_unkept_at", "last_request_at", "published_at", "published_from", "run_lease_until", "short_id", "source_kind", "source_node_id", "source_version_id", "state", "tenant_id", "version_id"]
+      }
+    },
+    "app_domains": {
+      "class": "id",
+      "disposition": "Purge private hosts and review shared hosts. Cancel pending or unspent approvals. Clear used decision attribution after release workers drain.",
+      "columns": {
+        "embedded": ["error", "host"],
+        "id": ["created_by", "created_obo"],
+        "none": ["activated_at", "app_node_id", "certificate_expires_at", "created_at", "created_kind", "id", "last_attempt_at", "last_checked_at", "pending_expires_at", "state", "tenant_id", "txt_missing_since", "txt_token", "txt_token_hash"]
+      }
+    },
+    "app_event_deliveries": {
+      "class": "embedded",
+      "disposition": "Clear matching delegated attribution across delivery, replay and dead letters. Apply app-owner content handling to sealed data and recipient copies.",
+      "columns": {
+        "embedded": ["reason"],
+        "none": ["attempts", "claim_id", "event_id", "finished_at", "id", "last_status", "last_try", "lease_until", "next_try", "queued_at", "replay", "seq", "started_at", "state", "subscription_id", "tenant_id", "trial"]
+      }
+    },
+    "app_event_erased_people": {
+      "class": "id",
+      "disposition": "Keep the tenant-scoped refusal record through the one-hour late publish window.",
+      "columns": {
+        "id": ["user_id"],
+        "none": ["erased_at", "tenant_id"]
+      }
+    },
+    "app_event_erasure_jobs": {
+      "class": "id",
+      "disposition": "Keep tenant cursor and generation until its pass completes, including jobs from final user deletion.",
+      "columns": {
+        "id": ["user_id"],
+        "none": ["after_tenant", "all_tenants", "generation", "tenant_id"]
+      }
+    },
+    "app_event_rates": {
+      "class": "none",
+      "disposition": "Retain shared routing and aggregate capacity facts. Purge with the private app or tenant.",
+      "columns": {
+        "none": ["app_node_id", "tenant_id", "window_at", "window_count"]
+      }
+    },
+    "app_event_subscriptions": {
+      "class": "embedded",
+      "disposition": "Retain shared routing and aggregate capacity facts. Purge with the private app or tenant.",
+      "columns": {
+        "embedded": ["api", "binding", "scopes", "topic"],
+        "none": ["active_since", "app_node_id", "created_at", "ended_at", "failed_events", "id", "last_seq", "looks", "paused_until", "pauses", "source", "state", "target_app_id", "target_node_id", "tenant_id", "waiting"]
+      }
+    },
+    "app_event_usage": {
+      "class": "none",
+      "disposition": "Retain shared routing and aggregate capacity facts. Purge with the private app or tenant.",
+      "columns": {
+        "none": ["stored_bytes", "tenant_id", "window_at", "window_count"]
+      }
+    },
+    "app_events": {
+      "class": "id",
+      "disposition": "Clear matching delegated attribution across delivery, replay and dead letters. Apply app-owner content handling to sealed data and recipient copies. The store retains delivery history for seven days and dead letters for fourteen.",
+      "columns": {
+        "embedded": ["content", "content_hash", "key_hash", "scope", "topic"],
+        "id": ["on_behalf_of", "trace"],
+        "none": ["bytes", "id", "open", "published_at", "source_app_id", "subscribers", "tenant_id"]
+      }
+    },
+    "app_gateway_metrics": {
+      "class": "none",
+      "disposition": "Keep safe shared counts and object links. Purge private rows with their parent.",
+      "columns": {
+        "none": ["anonymous", "anonymous_error", "app_node_id", "deployment_id", "error_sources", "gateway_5xx", "gateway_id", "requests", "slot_at", "sources", "tenant_id", "updated_at", "upstream_5xx"]
+      }
+    },
+    "app_image_heals": {
+      "class": "embedded",
+      "disposition": "Stop private jobs and recovery, scrub matching diagnostics and keep safe shared schedules and operational counts.",
+      "columns": {
+        "embedded": ["moved_to", "new_digest", "old_digest", "reason"],
+        "none": ["app_node_id", "claim_token", "claimed_until", "deployment_id", "ended_at", "id", "issue_node_id", "started_at", "state", "tenant_id", "trigger"]
+      }
+    },
+    "app_image_purge_tombstones": {
+      "class": "none",
+      "disposition": "Keep progress through purge and retries. Remove private space metadata last and keep shared counters.",
+      "columns": {
+        "none": ["app_node_id", "purged_at", "tenant_id"]
+      }
+    },
+    "app_job_records": {
+      "class": "embedded",
+      "disposition": "Stop private jobs and recovery, scrub matching diagnostics and keep safe shared schedules and operational counts.",
+      "columns": {
+        "embedded": ["job", "reason"],
+        "none": ["app_node_id", "created_at", "deployment_id", "due", "duration_ms", "id", "next_try", "outcome", "run_id", "status", "tenant_id", "tries"]
+      }
+    },
+    "app_jobs": {
+      "class": "embedded",
+      "disposition": "Stop private jobs and recovery, scrub matching diagnostics and keep safe shared schedules and operational counts.",
+      "columns": {
+        "embedded": ["job"],
+        "none": ["app_node_id", "deployment_id", "lease_until", "next_due", "run_deployment", "run_id", "run_slot", "schedule", "started_at", "tenant_id", "updated_at"]
+      }
+    },
+    "app_passwords": {
+      "class": "id",
+      "disposition": "End access and remove credentials, grants, codes and replay hashes after revocation takes effect. Clear incidental attribution.",
+      "columns": {
+        "embedded": ["name"],
+        "id": ["created_by", "created_obo", "revoked_by", "revoked_obo", "user_id"],
+        "none": ["created_at", "created_kind", "expires_at", "id", "last_used_at", "prefix", "revoked_at", "revoked_kind", "secret_hash", "tenant_id"]
+      }
+    },
+    "app_purge_progress": {
+      "class": "none",
+      "disposition": "Keep progress through purge and retries. Remove private space metadata last and keep shared counters.",
+      "columns": {
+        "none": ["app_node_id", "static_after", "tenant_id", "updated_at"]
+      }
+    },
+    "app_release_runs": {
+      "class": "id",
+      "disposition": "Fence publishes and recovery. Remove personal previews. Keep independently reviewed live releases with cleared attribution and diagnostics.",
+      "columns": {
+        "embedded": ["migrations", "targets"],
+        "id": ["actor_id", "actor_obo"],
+        "none": ["actor_kind", "app_node_id", "deployment_id", "owner_id", "regrant_live_id", "started_at", "taken_at", "tenant_id", "trash_seq"]
+      }
+    },
+    "app_release_starts": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure.",
+      "columns": {
+        "none": ["app_node_id", "created_at", "deployment_id", "expires_at", "tenant_id"]
+      }
+    },
+    "app_role_grants": {
+      "class": "direct",
+      "disposition": "Remove direct and waiting roles. Revoke partner keys issued by the person. Clear historical attribution on other keys.",
+      "columns": {
+        "direct": ["grantee_email"],
+        "embedded": ["role"],
+        "id": ["granted_by", "granted_obo", "grantee_id"],
+        "none": ["app_node_id", "created_at", "granted_kind", "grantee_kind", "id", "tenant_id"]
+      }
+    },
+    "app_rollback_watches": {
+      "class": "embedded",
+      "disposition": "Stop private jobs and recovery, scrub matching diagnostics and keep safe shared schedules and operational counts.",
+      "columns": {
+        "embedded": ["issue_plan", "reason"],
+        "none": ["app_node_id", "attempts", "checked_at", "claim_token", "claimed_until", "crash_count", "created_at", "deployment_id", "issue_attempts", "issue_node_id", "issue_retry_at", "last_crashed_instance", "migrations_applied", "next_attempt_at", "previous_deployment_id", "published_at", "resolved_at", "rolled_back_to_id", "state", "tenant_id", "unhealthy_count", "watch_until"]
+      }
+    },
+    "app_secret_floors": {
+      "class": "none",
+      "disposition": "Remove private secrets and personal preview overrides. Rotate exposed shared credentials, restart consumers and clear setter attribution.",
+      "columns": {
+        "none": ["app_node_id", "max_version", "revision", "tenant_id"]
+      }
+    },
+    "app_secret_values": {
+      "class": "embedded",
+      "disposition": "Remove private secrets and personal preview overrides. Rotate exposed shared credentials, restart consumers and clear setter attribution.",
+      "columns": {
+        "embedded": ["name", "sealed"],
+        "none": ["app_node_id", "created_at", "environment", "expires_at", "key_id", "tenant_id", "version"]
+      }
+    },
+    "app_secrets": {
+      "class": "id",
+      "disposition": "Remove private secrets and personal preview overrides. Rotate exposed shared credentials, restart consumers and clear setter attribution.",
+      "columns": {
+        "embedded": ["name"],
+        "id": ["preview_set_by", "set_by", "set_obo"],
+        "none": ["app_node_id", "changed_at", "created_at", "generator", "kind", "max_version", "next_rotation_at", "overlap_hours", "preview", "revision", "rotate_days", "rotated_at", "set_at", "set_kind", "tenant_id", "vault_version"]
+      }
+    },
+    "app_sessions": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "id": ["id", "platform_session_id", "user_id"],
+        "none": ["app_node_id", "created_at", "deployment_id", "ended_at", "environment", "expires_at", "secret_hash", "tenant_id"]
+      }
+    },
+    "app_sign_in_codes": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "id": ["platform_session_id", "user_id"],
+        "none": ["app_node_id", "code_hash", "created_at", "deployment_id", "environment", "expires_at", "state_hash", "tenant_id", "used_at"]
+      }
+    },
+    "app_storage_days": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure.",
+      "columns": {
+        "none": ["bytes", "claim", "claimed_at", "day", "measured_at", "tenant_id"]
+      }
+    },
+    "app_sweep_leases": {
+      "class": "none",
+      "disposition": "Keep service-wide schema and worker progress under its normal lifecycle.",
+      "columns": {
+        "none": ["claimed_until", "holder", "kind", "next_run_at", "updated_at"]
+      }
+    },
+    "app_usage_batches": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure. The batch retry window is seven days.",
+      "columns": {
+        "none": ["applied_at", "id", "tenant_id"]
+      }
+    },
+    "app_usage_events": {
+      "class": "id",
+      "disposition": "Merge person and agent charges into app totals atomically with nil attribution. Preserve quantities and event IDs once. Fence delayed batches.",
+      "columns": {
+        "id": ["actor_id", "on_behalf_of"],
+        "none": ["app_node_id", "at", "charged", "deployment_id", "id", "meter", "quantity", "tenant_id"]
+      }
+    },
+    "app_usage_hours": {
+      "class": "id",
+      "disposition": "Merge person and agent charges into app totals atomically with nil attribution. Preserve quantities and event IDs once. Fence delayed batches.",
+      "columns": {
+        "id": ["actor_id", "on_behalf_of"],
+        "none": ["app_node_id", "charged", "hour", "meter", "quantity", "tenant_id", "updated_at"]
+      }
+    },
+    "app_usage_runs": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure. The run retry window is thirty days.",
+      "columns": {
+        "none": ["instance_id", "last_at", "run_started", "seconds", "tenant_id"]
+      }
+    },
+    "app_usage_slots": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure. The slot retry window is two days.",
+      "columns": {
+        "none": ["deployment_id", "gateway_id", "hour", "requests", "slot_at", "tenant_id"]
+      }
+    },
+    "app_usage_suspensions": {
+      "class": "none",
+      "disposition": "Drain meter batches before reconciliation. Keep safe billing facts under ordinary retention and remove private routing on closure.",
+      "columns": {
+        "none": ["app_node_id", "since", "tenant_id"]
+      }
+    },
+    "apps": {
+      "class": "embedded",
+      "disposition": "Clear personal approvals, names and move attribution. Reconfirm dependent live permissions. Restrict identifying retired addresses and remove public redirects.",
+      "columns": {
+        "embedded": ["settings", "slug"],
+        "none": ["access", "created_at", "live_deployment_id", "node_id", "slug_fixed_at", "tenant_id", "updated_at"]
+      }
+    },
+    "audit": {
+      "class": "direct",
+      "disposition": "Project actor, beneficiary, target and embedded matches to safe event fields or coarse counts. Clear client identifiers now. Activity expires after one year. The client-field policy limit is 90 days.",
+      "columns": {
+        "direct": ["ip"],
+        "embedded": ["data", "user_agent"],
+        "id": ["actor", "on_behalf_of", "target_id"],
+        "none": ["action", "actor_kind", "at", "id", "target_type", "tenant_id"]
+      }
+    },
+    "authz_outbox": {
+      "class": "embedded",
+      "disposition": "Fence old additions, deliver ordered removals and verify consistent absence before discarding spent payloads and errors.",
+      "columns": {
+        "embedded": ["last_error", "updates"],
+        "none": ["applied_at", "attempts", "created_at", "id", "retry_at", "tenant_id", "zed_token"]
+      }
+    },
+    "authz_schema_version": {
+      "class": "none",
+      "disposition": "Keep service-wide schema and worker progress under its normal lifecycle.",
+      "columns": {
+        "none": ["one_row", "version", "written_at"]
+      }
+    },
+    "build_slots": {
+      "class": "none",
+      "disposition": "Fence admission and stop workloads before releasing claims. Keep replay protection through instance retirement.",
+      "columns": {
+        "none": ["created_at", "deployment_id", "lease_token", "lease_until", "tenant_id"]
+      }
+    },
+    "chunks": {
+      "class": "embedded",
+      "disposition": "Purge private trees, links, uploads and all revisions. Anonymise shared ownership and history. Review shared content and collect unreferenced bytes after the grace period and sweep. The default grace period is 48 hours. Check versions and replicas separately.",
+      "columns": {
+        "embedded": ["hash"],
+        "none": ["created_at", "last_marked_at", "size_bytes", "tenant_id"]
+      }
+    },
+    "database_access_grants": {
+      "class": "id",
+      "disposition": "Revoke affected grants and sessions. Invalidate pending or unused decisions involving the person or agent. Remove request details and keep only safe used-decision facts.",
+      "columns": {
+        "embedded": ["reason"],
+        "id": ["agent_id", "granted_by", "revoked_by", "revoked_obo"],
+        "none": ["created_at", "expires_at", "id", "kind", "node_id", "restore_point_id", "revoked_at", "revoked_kind", "starts_at", "tenant_id"]
+      }
+    },
+    "database_approvals": {
+      "class": "id",
+      "disposition": "Revoke affected grants and sessions. Invalidate pending or unused decisions involving the person or agent. Remove request details and keep only safe used-decision facts.",
+      "columns": {
+        "embedded": ["comment", "grant_reason", "migration_name", "params", "planned_columns", "statement", "statement_hash", "tables"],
+        "id": ["decided_by", "requested_by", "requested_obo"],
+        "none": ["created_at", "decided_at", "estimated_rows", "expires_at", "grant_id", "grant_kind", "grant_minutes", "id", "node_id", "reasons", "requested_kind", "status", "subject", "tenant_id", "used_at"]
+      }
+    },
+    "database_columns": {
+      "class": "id",
+      "disposition": "Clear attribution and identifying reasons including saved column classes. Preserve effective protection and version on restore. Purge private snapshots. Keep retained_secret protection while a renamed column awaits confirmation.",
+      "columns": {
+        "embedded": ["column_name", "data_type", "definition_hash", "schema_name", "suggested_reason", "table_name", "unconfirmed_reason"],
+        "id": ["confirmed_by", "suggested_by", "suggested_obo"],
+        "none": ["attnum", "confirmed_at", "confirmed_class", "confirmed_version", "dropped_at", "first_seen_at", "follows_parent", "node_id", "parent_rels", "rel_oid", "retained_secret", "suggested_at", "suggested_class", "suggested_kind", "tenant_id", "type_oid"]
+      }
+    },
+    "database_copy_jobs": {
+      "class": "id",
+      "disposition": "Fence changes and compensate incomplete work. Clear matching authors and diagnostics. Review SQL literals and tenant identifiers in retained shared history.",
+      "columns": {
+        "embedded": ["message"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "attempts", "claim_token", "cluster", "created_at", "data", "delivery_id", "engine_names", "error_reason", "kind", "lease_until", "made_version", "node_id", "source_node_id", "state", "tenant_id", "updated_at", "version_id"]
+      }
+    },
+    "database_migrations": {
+      "class": "id",
+      "disposition": "Fence changes and compensate incomplete work. Clear matching authors and diagnostics. Review SQL literals and tenant identifiers in retained shared history.",
+      "columns": {
+        "embedded": ["checksum", "data_classes", "error", "name", "up_sql"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "at", "id", "node_id", "restore_point_id", "status", "tenant_id"]
+      }
+    },
+    "database_queries": {
+      "class": "id",
+      "disposition": "Remove statement, hash, parameters and grant trail on a match. Keep safe outcome and counts for 90 days.",
+      "columns": {
+        "embedded": ["params", "statement", "statement_hash"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "approval_id", "at", "elapsed_ms", "error_code", "grant_id", "id", "mode", "node_id", "outcome", "row_count", "rows_affected", "sqlstate", "tenant_id", "truncated"]
+      }
+    },
+    "database_restore_points": {
+      "class": "id",
+      "disposition": "Clear attribution and identifying reasons including saved column classes. Preserve effective protection and version on restore. Purge private snapshots.",
+      "columns": {
+        "embedded": ["column_classes", "label", "reason"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "applied_migrations", "at", "created_at", "dropped_at", "id", "node_id", "tenant_id", "wal_lsn"]
+      }
+    },
+    "database_restores": {
+      "class": "id",
+      "disposition": "Fence changes and compensate incomplete work. Clear matching authors and diagnostics. Review SQL literals and tenant identifiers in retained shared history.",
+      "columns": {
+        "embedded": ["error"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "before_point_id", "created_at", "finished_at", "id", "in_place", "node_id", "recovery_claimed_at", "restore_point_id", "restore_to", "state", "target_node_id", "tenant_id"]
+      }
+    },
+    "database_roles": {
+      "class": "none",
+      "disposition": "Purge private engines, branches, copies and roles. Retire affected grants and connections. Keep independently authorised shared services.",
+      "columns": {
+        "none": ["binding_id", "can_login", "created_at", "id", "kind", "node_id", "role_name", "tenant_id"]
+      }
+    },
+    "databases": {
+      "class": "embedded",
+      "disposition": "Purge private engines, branches, copies and roles. Retire affected grants and connections. Keep independently authorised shared services.",
+      "columns": {
+        "embedded": ["mask_plan"],
+        "none": ["branch_at", "branch_data", "branch_of", "cluster", "created_at", "engine", "engine_name", "engine_version", "extensions", "first_ready_at", "key_node_id", "node_id", "pitr_days", "plan", "restore_preparing", "size_bytes", "size_measured_at", "tenant_id", "updated_at"]
+      }
+    },
+    "gateway_invalidation_sweeps": {
+      "class": "none",
+      "disposition": "Keep service-wide schema and worker progress under its normal lifecycle.",
+      "columns": {
+        "none": ["done", "one_row", "pending", "pending_at", "swept"]
+      }
+    },
+    "gateway_invalidations": {
+      "class": "id",
+      "disposition": "Expire visitor buckets. Deliver and expire cache invalidations and verify loss of cached access.",
+      "columns": {
+        "embedded": ["host"],
+        "id": ["target_id"],
+        "none": ["app_id", "kind", "tenant_id", "txid"]
+      }
+    },
+    "gateway_report_pending": {
+      "class": "id",
+      "disposition": "Refuse revoked visits. Evict attributable proofs and sealed rows or confirm sweep at expiry. Preserve other visitors sharing the browser. Check expiry of the 60-second code or 15-minute report session.",
+      "columns": {
+        "embedded": ["payload"],
+        "id": ["key"],
+        "none": ["created_at", "expires_at", "filing", "kind", "previews", "seq", "tenant_id"]
+      }
+    },
+    "gateway_report_windows": {
+      "class": "id",
+      "disposition": "Refuse revoked visits. Evict attributable proofs and sealed rows or confirm sweep at expiry. Preserve other visitors sharing the browser. Confirm the sweep within the one-hour window.",
+      "columns": {
+        "id": ["bucket"],
+        "none": ["count", "kind", "map", "tenant_id", "window_start"]
+      }
+    },
+    "gateway_trace_owners": {
+      "class": "id",
+      "disposition": "Refuse revoked visits. Evict attributable proofs and sealed rows or confirm sweep at expiry. Preserve other visitors sharing the browser. Keep an independent proof through its own expiry.",
+      "columns": {
+        "id": ["trace", "visit"],
+        "none": ["proof_end", "tenant_id"]
+      }
+    },
+    "gateway_visit_entries": {
+      "class": "id",
+      "disposition": "Refuse revoked visits. Evict attributable proofs and sealed rows or confirm sweep at expiry. Preserve other visitors sharing the browser. Check expiry of the visit map within one hour.",
+      "columns": {
+        "embedded": ["payload"],
+        "id": ["visit"],
+        "none": ["expires_at", "kind", "seq", "tenant_id"]
+      }
+    },
+    "grants": {
+      "class": "direct",
+      "disposition": "Remove held and pending rights, derived index rows and issued links. Reconcile independent team rights and clear retained attribution.",
+      "columns": {
+        "direct": ["grantee_email"],
+        "id": ["created_by", "created_obo", "grantee_user_id", "updated_by", "updated_obo"],
+        "none": ["created_at", "created_kind", "grantee_kind", "id", "node_id", "role", "tenant_id", "updated_at", "updated_kind"]
+      }
+    },
+    "idempotency_keys": {
+      "class": "id",
+      "disposition": "Discard subject keys and cached answers referring to erased identities or objects. Fence stale retries.",
+      "columns": {
+        "embedded": ["key", "path", "request_hash", "response_body", "response_headers"],
+        "id": ["actor"],
+        "none": ["created_at", "expires_at", "method", "status_code", "tenant_id"]
+      }
+    },
+    "identities": {
+      "class": "direct",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "direct": ["email"],
+        "embedded": ["issuer"],
+        "id": ["id", "subject", "user_id"],
+        "none": ["email_verified", "linked_at", "tenant_id"]
+      }
+    },
+    "identity_link_flows": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "id": ["session_id", "user_id"],
+        "none": ["created_at", "expires_at", "state_hash", "tenant_id", "used_at"]
+      }
+    },
+    "invitation_tokens": {
+      "class": "none",
+      "disposition": "Revoke invitations involving the person or verified address. Remove dependent mail, tokens and messages.",
+      "columns": {
+        "none": ["created_at", "invitation_id", "tenant_id", "token_hash"]
+      }
+    },
+    "invitations": {
+      "class": "direct",
+      "disposition": "Revoke invitations involving the person or verified address. Remove dependent mail, tokens and messages.",
+      "columns": {
+        "direct": ["email"],
+        "embedded": ["message"],
+        "id": ["accepted_by", "created_by", "created_obo"],
+        "none": ["accepted_at", "content_role", "created_at", "created_kind", "expires_at", "id", "revoked_at", "role", "tenant_id", "token_hash"]
+      }
+    },
+    "issue_browser_budget": {
+      "class": "embedded",
+      "disposition": "Keep safe shared counts and object links. Purge private rows with their parent.",
+      "columns": {
+        "embedded": ["fingerprints"],
+        "none": ["app_node_id", "hour", "tenant_id"]
+      }
+    },
+    "issue_counter_workers": {
+      "class": "none",
+      "disposition": "Keep safe shared counts and object links. Purge private rows with their parent.",
+      "columns": {
+        "none": ["last_batch", "tenant_id", "updated_at", "writer"]
+      }
+    },
+    "issue_monitoring_files": {
+      "class": "embedded",
+      "disposition": "Keep safe shared counts and object links. Purge private rows with their parent.",
+      "columns": {
+        "embedded": ["fingerprint"],
+        "none": ["app_node_id", "node_id", "tenant_id"]
+      }
+    },
+    "issue_reports": {
+      "class": "direct",
+      "disposition": "Unassign affected issues. Delete verified linked reports, receipts, reveal requests, mail and attachment revisions. Scrub copied report content. Keep safe issue facts and approximate counts.",
+      "columns": {
+        "direct": ["reporter_email"],
+        "embedded": ["choices", "context", "raw_records", "refused_fields", "report_title", "revealed"],
+        "id": ["reporter", "visit_id"],
+        "none": ["created_at", "decision_gen", "issue_node_id", "raw_copy_hold_until", "raw_hold_gen", "receipt_expires_at", "receipt_token_hash", "records", "reporter_email_delete_at", "reporter_member", "screenshot_node_id", "tenant_id"]
+      }
+    },
+    "issue_reveal_requests": {
+      "class": "id",
+      "disposition": "Unassign affected issues. Delete verified linked reports, receipts, reveal requests, mail and attachment revisions. Scrub copied report content. Keep safe issue facts and approximate counts.",
+      "columns": {
+        "embedded": ["fields", "reason"],
+        "id": ["requested_by"],
+        "none": ["created_at", "decided_at", "id", "issue_node_id", "tenant_id"]
+      }
+    },
+    "issues": {
+      "class": "id",
+      "disposition": "Unassign affected issues. Delete verified linked reports, receipts, reveal requests, mail and attachment revisions. Scrub copied report content. Keep safe issue facts and approximate counts.",
+      "columns": {
+        "embedded": ["fingerprint", "template_id"],
+        "id": ["assignee_id", "error_users"],
+        "none": ["app_node_id", "assignee_kind", "closed_at", "deployment_id", "error_hours", "first_seen_at", "first_version_id", "last_seen_at", "muted_until", "node_id", "occurrences", "parent_issue_id", "source", "status", "template_version", "tenant_id", "updated_at", "users"]
+      }
+    },
+    "journal": {
+      "class": "id",
+      "disposition": "Remove address and nested identity snapshots now. Keep safe sequence and cursor facts. Anchors may outlive the 90-day journal.",
+      "columns": {
+        "embedded": ["data"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "at", "node_id", "revision", "seq", "tenant_id", "type"]
+      }
+    },
+    "journal_addresses": {
+      "class": "direct",
+      "disposition": "Remove address and nested identity snapshots now. Keep safe sequence and cursor facts. Anchors may outlive the 90-day journal.",
+      "columns": {
+        "direct": ["email"],
+        "none": ["grant_id", "last_named_at", "tenant_id"]
+      }
+    },
+    "journal_anchors": {
+      "class": "embedded",
+      "disposition": "Remove address and nested identity snapshots now. Keep safe sequence and cursor facts. Anchors may outlive the 90-day journal.",
+      "columns": {
+        "embedded": ["data"],
+        "none": ["at", "node_id", "parent_id", "seq", "slot", "tenant_id", "type"]
+      }
+    },
+    "journal_counters": {
+      "class": "none",
+      "disposition": "Keep progress through purge and retries. Remove private space metadata last and keep shared counters.",
+      "columns": {
+        "none": ["last_seq", "tenant_id"]
+      }
+    },
+    "mail_outbox": {
+      "class": "direct",
+      "disposition": "Remove subject counters. Suppress sending and remove affected messages including retries and identity notices. The ordinary sweep covers sent and abandoned mail after seven days. Delivered copies remain with recipients.",
+      "columns": {
+        "direct": ["to_email"],
+        "embedded": ["last_error", "payload"],
+        "id": ["sender_user_id"],
+        "none": ["attempts", "created_at", "dropped_at", "given_up_at", "id", "invitation_id", "kind", "next_attempt_at", "node_id", "sent_at", "tenant_id"]
+      }
+    },
+    "memberships": {
+      "class": "id",
+      "disposition": "Remove memberships and former names of the person and owned agents. Clear authorship on surviving rows. Preserve invitation replay checks through final revocation.",
+      "columns": {
+        "id": ["created_by", "created_obo", "user_id"],
+        "none": ["content_role", "created_kind", "joined_at", "role", "role_lowered_at", "tenant_id", "updated_at"]
+      }
+    },
+    "node_tags": {
+      "class": "id",
+      "disposition": "Clear attribution. Purge private tags and review identifying shared labels with the space owner.",
+      "columns": {
+        "id": ["created_by", "created_obo"],
+        "none": ["created_at", "created_kind", "node_id", "tag_id", "tenant_id"]
+      }
+    },
+    "nodes": {
+      "class": "id",
+      "disposition": "Purge private trees, links, uploads and all revisions. Anonymise shared ownership and history. Review shared content and collect unreferenced bytes after the grace period and sweep.",
+      "columns": {
+        "embedded": ["name", "type"],
+        "id": ["created_by", "created_obo", "link_target", "owner_id", "trashed_by", "trashed_obo", "updated_by", "updated_obo"],
+        "none": ["created_at", "created_kind", "editors_can_share", "head_version", "id", "kind", "link_kind", "parent_id", "purge_after", "revision", "size_bytes", "tenant_id", "trash_root", "trashed_at", "trashed_kind", "updated_at", "updated_kind"]
+      }
+    },
+    "oauth_clients": {
+      "class": "embedded",
+      "disposition": "Keep shared registrations through their normal lifetime. Review personal URLs as authored content.",
+      "columns": {
+        "embedded": ["client_name", "client_uri", "logo_uri", "redirect_uris", "software_id", "software_version"],
+        "none": ["client_id", "created_at", "grant_types", "last_used_at"]
+      }
+    },
+    "oauth_codes": {
+      "class": "embedded",
+      "disposition": "End access and remove credentials, grants, codes and replay hashes after revocation takes effect. Clear incidental attribution.",
+      "columns": {
+        "embedded": ["redirect_uri"],
+        "none": ["code_challenge", "code_hash", "created_at", "expires_at", "grant_id", "tenant_id", "used_at"]
+      }
+    },
+    "principal_names": {
+      "class": "direct",
+      "disposition": "Remove memberships and former names of the person and owned agents, including invitation cutoffs once pending invitations are revoked. Clear authorship on surviving rows.",
+      "columns": {
+        "direct": ["display_name"],
+        "id": ["principal_id"],
+        "none": ["invitations_until", "principal_kind", "tenant_id", "updated_at"]
+      }
+    },
+    "project_publications": {
+      "class": "id",
+      "disposition": "Cancel private setups and purge private publication state. Keep shared publications with independent authority and scrub operation data.",
+      "columns": {
+        "embedded": ["app_previous_access", "items"],
+        "id": ["updated_by"],
+        "none": ["audience", "project_node_id", "tenant_id", "updated_at"]
+      }
+    },
+    "provider_deliveries": {
+      "class": "embedded",
+      "disposition": "Fence hooks, drain or compensate pending work, remove copied actor, data and errors. Keep minimal routing facts. Finished payloads ordinarily clear after 90 days.",
+      "columns": {
+        "embedded": ["last_error", "payload"],
+        "none": ["attempts", "created_at", "delivered_at", "delivery_id", "hook", "next_attempt_at", "node_id", "provider", "seq", "target_node_id", "tenant_id"]
+      }
+    },
+    "public_query_limits": {
+      "class": "id",
+      "disposition": "Expire visitor buckets. Deliver and expire cache invalidations and verify loss of cached access.",
+      "columns": {
+        "embedded": ["scope"],
+        "id": ["bucket_key"],
+        "none": ["count", "tenant_id", "window_start"]
+      }
+    },
+    "rate_counters": {
+      "class": "embedded",
+      "disposition": "Remove subject counters. Suppress sending and remove affected messages including retries and identity notices.",
+      "columns": {
+        "embedded": ["key"],
+        "none": ["count", "tenant_id", "window_start"]
+      }
+    },
+    "removed_identities": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "embedded": ["issuer"],
+        "id": ["subject_hash", "user_id"],
+        "none": ["removed_at", "tenant_id"]
+      }
+    },
+    "retired_app_slugs": {
+      "class": "id",
+      "disposition": "Clear personal approvals, names and move attribution. Reconfirm dependent live permissions. Restrict identifying retired addresses and remove public redirects.",
+      "columns": {
+        "embedded": ["app_name", "slug"],
+        "id": ["moved_by"],
+        "none": ["app_node_id", "kind", "moved_at", "moved_to_app_node_id", "retired_at", "tenant_id"]
+      }
+    },
+    "runtime_launches": {
+      "class": "none",
+      "disposition": "Fence admission and stop workloads before releasing claims. Keep replay protection through instance retirement.",
+      "columns": {
+        "none": ["instance_id", "launched_at", "pod_uid", "record_uid", "tenant_id"]
+      }
+    },
+    "runtime_seal_marks": {
+      "class": "none",
+      "disposition": "Fence admission and stop workloads before releasing claims. Keep replay protection through instance retirement.",
+      "columns": {
+        "none": ["generation", "instance_id", "record_uid", "tenant_id", "updated_at"]
+      }
+    },
+    "sandbox_slots": {
+      "class": "none",
+      "disposition": "Fence admission and stop workloads before releasing claims. Keep replay protection through instance retirement.",
+      "columns": {
+        "none": ["active_until", "crashed_at", "crashed_instance", "deployment_id", "environment", "instance_id", "lease_token", "lease_until", "pending_id", "restart_count", "restarted_at", "restarted_instance", "retired_ids", "secrets_rev", "tenant_id", "updated_at"]
+      }
+    },
+    "session_tenants": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "id": ["session_id"],
+        "none": ["first_used_at", "tenant_id"]
+      }
+    },
+    "sessions": {
+      "class": "direct",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "direct": ["ip"],
+        "embedded": ["user_agent"],
+        "id": ["id", "identity_id", "user_id"],
+        "none": ["bind_checked_at", "created_at", "ended_at", "expires_at", "last_seen_at", "secret_hash", "tenant_id"]
+      }
+    },
+    "share_index": {
+      "class": "id",
+      "disposition": "Remove held and pending rights, derived index rows and issued links. Reconcile independent team rights and clear retained attribution.",
+      "columns": {
+        "id": ["principal_id", "shared_by", "shared_obo"],
+        "none": ["grant_id", "node_id", "principal_kind", "role", "shared_at", "shared_kind", "tenant_id"]
+      }
+    },
+    "share_links": {
+      "class": "id",
+      "disposition": "Remove held and pending rights, derived index rows and issued links. Reconcile independent team rights and clear retained attribution.",
+      "columns": {
+        "embedded": ["password_hash"],
+        "id": ["created_by", "created_obo", "revoked_by", "revoked_obo"],
+        "none": ["created_at", "created_kind", "expires_at", "id", "node_id", "revoked_at", "revoked_kind", "role", "tenant_id", "token_hash"]
+      }
+    },
+    "tags": {
+      "class": "id",
+      "disposition": "Clear attribution. Purge private tags and review identifying shared labels with the space owner.",
+      "columns": {
+        "embedded": ["name"],
+        "id": ["created_by", "created_obo"],
+        "none": ["color", "created_at", "created_kind", "id", "tenant_id", "updated_at"]
+      }
+    },
+    "telemetry_end_user_day_keys": {
+      "class": "id",
+      "disposition": "Derive the full app subject, shred matching legacy and visit/day keys including held keys, cascade holds.",
+      "columns": {
+        "id": ["end_user", "visit_id"],
+        "none": ["app_node_id", "expires_at", "hold_until", "key_day", "tenant_id", "wrapped_key"]
+      }
+    },
+    "telemetry_end_user_keys": {
+      "class": "id",
+      "disposition": "Derive the full app subject, shred matching legacy and visit/day keys including held keys, cascade holds.",
+      "columns": {
+        "id": ["end_user"],
+        "none": ["app_node_id", "created_at", "shredded_at", "tenant_id", "wrapped_key"]
+      }
+    },
+    "telemetry_erasure_jobs": {
+      "class": "id",
+      "disposition": "Keep tenant cursor and generation until its pass completes, including jobs from final user deletion.",
+      "columns": {
+        "id": ["user_id"],
+        "none": ["after_tenant", "all_tenants", "generation", "tenant_id"]
+      }
+    },
+    "telemetry_fields": {
+      "class": "id",
+      "disposition": "Clear confirmer and identifying reason while retaining safe classification.",
+      "columns": {
+        "embedded": ["field", "suggestion_reason"],
+        "id": ["confirmed_by"],
+        "none": ["app_node_id", "class", "confirmed_at", "created_at", "first_seen_at", "kind", "suggested_class", "tenant_id"]
+      }
+    },
+    "telemetry_raw_holds": {
+      "class": "id",
+      "disposition": "Derive the full app subject, shred matching legacy and visit/day keys including held keys, cascade holds. Report holds can last up to 30 days.",
+      "columns": {
+        "id": ["end_user", "visit_id"],
+        "none": ["app_node_id", "hold_until", "issue_gen", "key_day", "report_id", "started_at", "tenant_id"]
+      }
+    },
+    "telemetry_shredded_subjects": {
+      "class": "id",
+      "disposition": "Keep the opaque app-specific refusal marker until app purge to block delayed writes.",
+      "columns": {
+        "id": ["end_user"],
+        "none": ["app_node_id", "shredded_at", "tenant_id"]
+      }
+    },
+    "template_setups": {
+      "class": "id",
+      "disposition": "Cancel private setups and purge private publication state. Keep shared publications with independent authority and scrub operation data.",
+      "columns": {
+        "embedded": ["open_placeholders", "steps", "template_id"],
+        "id": ["created_by", "created_obo"],
+        "none": ["created_at", "created_kind", "finished_at", "id", "project_node_id", "state", "template_version", "tenant_id"]
+      }
+    },
+    "tenant_app_settings": {
+      "class": "direct",
+      "disposition": "Clear personal approvals, names and move attribution. Reconfirm dependent live permissions. Restrict identifying retired addresses and remove public redirects.",
+      "columns": {
+        "direct": ["custom_domains_approved_by", "public_apps_approved_by"],
+        "embedded": ["slug"],
+        "none": ["created_at", "custom_domains_approved_at", "public_apps_approved_at", "tenant_id", "updated_at"]
+      }
+    },
+    "tenant_keys": {
+      "class": "none",
+      "disposition": "Keep shared tenant wrapping keys for tenant lifetime. Follow private keys through purge and restore replay. Preserve the shared app-events key while the tenant needs it.",
+      "columns": {
+        "none": ["created_at", "kek_id", "key_version", "purpose", "tenant_id", "wrapped_key"]
+      }
+    },
+    "tenants": {
+      "class": "id",
+      "disposition": "Clear authorship in shared spaces. Remove the personal space, name and settings after its jobs and dependent records finish.",
+      "columns": {
+        "embedded": ["name", "settings"],
+        "id": ["created_by"],
+        "none": ["created_at", "created_kind", "id", "kind", "max_builds", "max_sandboxes", "plan", "region", "root_node_id", "updated_at", "version_grace_count", "version_grace_days", "version_grace_until"]
+      }
+    },
+    "typed_nodes": {
+      "class": "embedded",
+      "disposition": "Fence hooks, drain or compensate pending work, remove copied actor, data and errors. Keep minimal routing facts.",
+      "columns": {
+        "embedded": ["provider_state", "state_detail", "state_message"],
+        "none": ["created_at", "desired_version", "generation", "node_id", "observed_version", "provider", "state", "state_at", "state_reason", "tenant_id", "type", "updated_at"]
+      }
+    },
+    "uploads": {
+      "class": "id",
+      "disposition": "Purge private trees, links, uploads and all revisions. Anonymise shared ownership and history. Review shared content and collect unreferenced bytes after the grace period and sweep.",
+      "columns": {
+        "embedded": ["content_hash", "content_type", "manifest", "name"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "base_version", "chunking", "completed_at", "created_at", "expires_at", "id", "may_coalesce", "node_id", "on_conflict", "parent_id", "result_version", "size_bytes", "status", "tenant_id"]
+      }
+    },
+    "users": {
+      "class": "direct",
+      "disposition": "Clear the home profile after commitment. Remove the row after dependent work and check the final trigger generation.",
+      "columns": {
+        "direct": ["avatar_url", "display_name", "email"],
+        "id": ["id"],
+        "none": ["created_at", "deleted_at", "email_verified", "locale", "tenant_id", "updated_at"]
+      }
+    },
+    "versions": {
+      "class": "id",
+      "disposition": "Purge private trees, links, uploads and all revisions. Anonymise shared ownership and history. Review shared content and collect unreferenced bytes after the grace period and sweep.",
+      "columns": {
+        "embedded": ["content_hash", "content_type", "label", "manifest"],
+        "id": ["actor", "on_behalf_of"],
+        "none": ["actor_kind", "created_at", "encoding", "id", "node_id", "restored_from", "size_bytes", "tenant_id", "updated_at"]
+      }
+    }
+  }
+}

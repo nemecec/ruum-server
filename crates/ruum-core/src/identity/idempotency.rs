@@ -326,6 +326,14 @@ pub struct MemoryIdempotencyStore {
     rows: Mutex<HashMap<KeyRef, Row>>,
 }
 
+impl MemoryIdempotencyStore {
+    /// Inspect a cached response without claiming a key or expiring other rows.
+    pub fn stored_response(&self, key: &KeyRef) -> Option<StoredResponse> {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        rows.get(key)?.response.clone()
+    }
+}
+
 #[cfg(test)]
 impl MemoryIdempotencyStore {
     /// Test clock (backlog T-282): moves every row's expiry `by` into the past, the same as the

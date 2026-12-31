@@ -4294,6 +4294,48 @@ Milestones after run 55: as after run 54.
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
+## Classifying a schema change
+
+[The account inventory](account-inventory.json) lists every table and column in `migrations/`
+under `"tables"`, with a column class and a proposed account-deletion disposition. The classes
+and dispositions are a design proposal only; the owner has not yet decided on them, and nothing
+in the inventory is a promise or implemented deletion behavior.
+
+Update [the account inventory](account-inventory.json) in the same change as any migration that
+adds, renames, or removes a table or column. Give each table a proposed disposition describing
+how account closure would treat its rows, including shared data and dependent copies. Put each
+column in exactly one class:
+
+| Class | What the column stores |
+| --- | --- |
+| `direct` | A personal detail such as an email address, display name, or client IP. |
+| `id` | A person, owned agent, or linkable subject identifier, including a visit pseudonym. |
+| `embedded` | Content that can name someone, including text, JSON, arrays, and encoded payloads. |
+| `none` | No person in the value itself. Ordinary object references still matter when purging their parent. |
+
+Set each table's summary `"class"` to the first class in the table above that one of its columns
+has. Look at the code that writes a column, not only at its name. When in doubt, choose the class
+that says the column may hold a person. For some columns the choice is less clear:
+
+- A hash of content (a statement, a request, a file, an archive, a password that someone chose)
+  has the class of that content, because a known text can be compared with it: `embedded`. The
+  same holds for a keyed hash.
+- A hash of an identifier of a person is `id`. A hash of a random secret, such as a token, is `none`.
+- A list of fixed codes, a count or a time is `none`.
+- `tenant_id` is `none`: it names a space. The disposition of `tenants` covers the personal space.
+  The ID of a personal space belongs to one person, so account deletion treats it as an `id`.
+
+Change the entry when its column gets a new name or goes away. Add a marker and a control in
+`crates/ruum-testkit/tests/account_inventory` when a migration adds a new kind of store or
+encoding. With the test database configured, this command checks the migrated schema and the
+fixture:
+
+```sh
+cargo test -p ruum-testkit --test account_inventory
+```
+
+It names each table and column that has no entry, and each entry without a table or column.
+
 ## Open questions
 
 All 24 questions of `ruum-server-wt/panel/step3-open.md` have a provisional answer in

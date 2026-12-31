@@ -681,21 +681,35 @@ impl AppEvents {
     /// The content of a stored event.
     pub async fn open(&self, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
         let keys = self.keys.app_event_keys(tenant).await?;
-        let sealed = &event.content;
-        let nonce = sealed
-            .get(..NONCE)
-            .and_then(|n| <[u8; NONCE]>::try_from(n).ok());
-        let nonce = nonce.ok_or_else(not_opened)?;
-        Aes256Gcm::new(keys.sealing().into())
-            .decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: &sealed[NONCE..],
-                    aad: aad(tenant, event.app, event.id).as_bytes(),
-                },
-            )
-            .map_err(|_| not_opened())
+        open_content(&keys, tenant, event)
     }
+
+    /// Inspect stored content without creating a key or acquiring a delivery lease.
+    pub async fn inspect_content(&self, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
+        let keys = self
+            .keys
+            .stored_app_event_keys(tenant)
+            .await?
+            .ok_or_else(not_opened)?;
+        open_content(&keys, tenant, event)
+    }
+}
+
+fn open_content(keys: &AppEventKeys, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
+    let sealed = &event.content;
+    let nonce = sealed
+        .get(..NONCE)
+        .and_then(|n| <[u8; NONCE]>::try_from(n).ok());
+    let nonce = nonce.ok_or_else(not_opened)?;
+    Aes256Gcm::new(keys.sealing().into())
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &sealed[NONCE..],
+                aad: aad(tenant, event.app, event.id).as_bytes(),
+            },
+        )
+        .map_err(|_| not_opened())
 }
 
 const NONCE: usize = 12;

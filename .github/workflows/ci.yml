@@ -151,7 +151,8 @@ jobs:
           RUUM_REQUIRE_GATEWAY_ROLE: "1"
         run: |
           cargo test --workspace --exclude ruum-testkit --locked
-          cargo test -p ruum-testkit --lib --test contract --test databases_meta --locked
+          # Card ERASE-2a: migrated schema inventory and synthetic marker scanners.
+          cargo test -p ruum-testkit --lib --test contract --test databases_meta --test account_inventory --locked
 
   security-suites:
     name: tenant isolation and permission suites (${{ matrix.part }})

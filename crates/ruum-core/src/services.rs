@@ -133,6 +133,8 @@ pub struct Services {
 /// that look inside them.
 #[derive(Clone)]
 pub struct MemoryHandles {
+    pub mailer: Arc<crate::tenants::mail::MemoryMailer>,
+    pub idempotency: Arc<MemoryIdempotencyStore>,
     pub authz: Arc<MemoryAuthz>,
     pub journal: Arc<MemoryJournal>,
     pub nodes: Arc<MemoryNodeStore>,
@@ -179,7 +181,9 @@ impl Services {
         let audit = Arc::new(MemoryAuditLog::with_journal(journal.clone()));
         // The stores of the identity, tenants and agents area share one state. The sharing
         // store is the member cleanup and the node store holds the root folders (set below).
+        let mailer = Arc::new(crate::tenants::mail::MemoryMailer::default());
         let area = Arc::new(MemoryArea::new(MemoryDeps {
+            mailer: mailer.clone(),
             tokens: tokens.clone(),
             authz: Some(authz.clone() as Arc<dyn Authz>),
             nodes: Some(nodes.clone() as Arc<dyn NodeStore>),
@@ -342,7 +346,10 @@ impl Services {
                 store: pub_store,
             },
         ));
+        let idempotency = Arc::new(MemoryIdempotencyStore::default());
         let handles = MemoryHandles {
+            mailer,
+            idempotency: idempotency.clone(),
             authz: authz.clone(),
             journal: journal.clone(),
             nodes: nodes.clone(),
@@ -370,7 +377,7 @@ impl Services {
             journal,
             search,
             audit,
-            idempotency: Arc::new(MemoryIdempotencyStore::default()),
+            idempotency,
             database_engines: parts.engines,
             tenant_keys: parts.keys,
             typed_nodes: typed,

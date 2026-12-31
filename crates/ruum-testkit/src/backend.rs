@@ -273,14 +273,18 @@ impl Backend {
         })
     }
 
+    /// A disposable in-memory suite world and its concrete stores for read-only inspection.
+    pub fn memory_world_with_handles() -> (AppState, ruum_core::services::MemoryHandles) {
+        let (services, handles) = Services::in_memory_with_handles();
+        let state = AppState::new(services, ApiConfig::default());
+        (with_gallery(with_database_bindings(state)), handles)
+    }
+
     /// The services of a new world with a database of its own (Postgres) or new in-memory
     /// services. Call [`WorldDb::finish`] on the database when the world is done.
     pub async fn world(&self) -> (AppState, Option<WorldDb>) {
         match &self.pg {
-            None => (
-                with_gallery(with_database_bindings(AppState::in_memory())),
-                None,
-            ),
+            None => (Self::memory_world_with_handles().0, None),
             Some(pg) => {
                 let n = pg.worlds.fetch_add(1, Ordering::Relaxed);
                 let database = pg.copy(&format!("w{n}")).await;
