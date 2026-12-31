@@ -272,8 +272,11 @@ pub const LINK_PASSWORD_WINDOW: std::time::Duration = std::time::Duration::from_
 /// The most password checks of links at once, in this process: each takes 19 MiB and one thread
 /// (a server pod on staging has 512 MiB).
 pub const LINK_PASSWORD_CHECKS: usize = 4;
-/// How long a password check waits for its turn before the answer is `429 rate_limited`.
-pub const LINK_PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a password check waits for its turn before the answer is `429 rate_limited`. The tests
+/// of this crate share the turns of one process, and on a slow machine a debug build needs seconds
+/// for a check: there they wait longer, so one test never gets a `429` that another one caused.
+pub const LINK_PASSWORD_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 120 } else { 2 });
 /// The most links with a count of wrong passwords. A full table lets the oldest count go.
 pub const LINK_PASSWORD_LINKS: usize = 10_000;
 
