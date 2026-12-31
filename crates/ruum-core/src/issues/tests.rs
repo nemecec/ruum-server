@@ -4438,13 +4438,13 @@ mod report_origin {
     }
 
     /// Reading a visit's records takes a place in the telemetry read budget and answers 503
-    /// when the tenant's read budget is full.
+    /// when the share of visit reads is full; the tenant's own reads go on.
     #[tokio::test]
     async fn visit_records_respects_telemetry_read_budget() {
         let sc = scene(0).await;
         let me = sc.member().await;
         let visit = sc.visit("v_budget", Uuid::now_v7(), vec![]);
-        let cap = crate::telemetry::query::BudgetLimits::default().tenant_concurrent;
+        let cap = crate::telemetry::query::BudgetLimits::default().visit_concurrent;
         let mut permits = Vec::with_capacity(cap);
         for _ in 0..cap {
             permits.push(sc.w.s.telemetry.permit_visit(sc.id.tenant).unwrap());
@@ -4465,6 +4465,8 @@ mod report_origin {
             matches!(err, Error::Api(ref a) if a.code == ErrorCode::Unavailable),
             "expected 503 unavailable on file, got {err:?}"
         );
+        let staff = ctx(sc.id.tenant, sc.w.owner);
+        drop(sc.w.s.telemetry.permit(&staff).unwrap());
         permits.pop();
         let ok = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
         assert_eq!(ok.records_without_personal_fields, 0);
@@ -4518,6 +4520,23 @@ mod report_origin {
                 app_reports::MAX_RECORDS as u64
             );
             assert_eq!(p.may_have_more, more);
+        }
+    }
+
+    /// The gateway keeps the newest 64 traces of a visit: with so many, there can be records of
+    /// older traces that the preview does not have.
+    #[tokio::test]
+    async fn a_preview_says_when_the_visit_can_have_more_traces() {
+        let sc = scene(0).await;
+        let me = sc.member().await;
+        let mut visit = sc.visit("v_traces", Uuid::now_v7(), vec![]);
+        for (n, more) in [
+            (app_reports::MAX_TRACES - 1, false),
+            (app_reports::MAX_TRACES, true),
+        ] {
+            visit.traces = (1..=n).map(|i| format!("{i:032x}")).collect();
+            let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+            assert_eq!(p.may_have_more, more, "{n} traces");
         }
     }
 

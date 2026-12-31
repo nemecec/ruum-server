@@ -137,7 +137,9 @@ pub const TENANT_HEADER: &str = "X-Scope-OrgID";
 /// escapes, every other control character gets `\xNN` (or `\u{...}` style `\uNNNN` for C1
 /// controls), and every other character stays as it is. Inside the quotes `|`, `}`, `` ` ``,
 /// `{` and regex metacharacters are plain characters; the builders only use `=` matchers and
-/// `|=` line filters, never a regex matcher, so a value is never a pattern.
+/// `|=` line filters, so a value is never a pattern. The one exception is `visit_traces_logql`,
+/// whose `|~` pattern holds only checked trace IDs (32 hex digits). Never put free text into a
+/// pattern: this function does not escape regex metacharacters.
 pub fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');

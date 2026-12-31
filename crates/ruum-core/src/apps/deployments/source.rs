@@ -92,6 +92,15 @@ fn too_slow() -> Error {
     )
 }
 
+/// The bound of pages: it also counts pages whose items the caller may not see, so the answer
+/// names no number.
+fn too_large_tree() -> Error {
+    over_bound(
+        "the folder tree is too large to read".into(),
+        "deploy a smaller folder, or pack an archive file".into(),
+    )
+}
+
 fn too_many_items(max: usize) -> Error {
     over_bound(
         format!("the folder has more than {max} items"),
@@ -400,7 +409,7 @@ async fn walk_folder(
             }
             pages += 1;
             if pages > walk.max_pages() {
-                return Err(too_many_items(walk.max_items));
+                return Err(too_large_tree());
             }
             let request = PageRequest {
                 cursor: next.cursor.take(),

@@ -64,6 +64,11 @@ pub const MAX_Q_CHARS: usize = 500;
 /// always read; within a tenant, no principal holds more than
 /// [`BudgetLimits::principal_concurrent`], and the per-minute counts bound a tenant's and an
 /// agent's steady load.
+///
+/// The reads of visits (the records of a report, card APPREAD) have no principal, and a visitor
+/// outside the tenant can cause them. So all visit reads of a tenant together have a share of
+/// their own inside the tenant's bounds: [`BudgetLimits::visit_concurrent`] at once and
+/// [`BudgetLimits::visit_per_minute`] (provisional). The rest stays for the tenant's principals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BudgetLimits {
     pub global_concurrent: usize,
@@ -71,6 +76,10 @@ pub struct BudgetLimits {
     pub principal_concurrent: usize,
     pub tenant_per_minute: usize,
     pub principal_per_minute: usize,
+    /// The visit reads of a tenant at once, inside `tenant_concurrent`.
+    pub visit_concurrent: usize,
+    /// The visit reads of a tenant in a minute, inside `tenant_per_minute`.
+    pub visit_per_minute: usize,
 }
 
 impl Default for BudgetLimits {
@@ -81,6 +90,8 @@ impl Default for BudgetLimits {
             principal_concurrent: 4,
             tenant_per_minute: 600,
             principal_per_minute: 240,
+            visit_concurrent: 2,
+            visit_per_minute: 120,
         }
     }
 }
@@ -116,6 +127,8 @@ struct BudgetState {
     running: usize,
     tenants: HashMap<TenantId, Counter>,
     principals: HashMap<(TenantId, Uuid), Counter>,
+    /// The visit reads of each tenant; they count in `tenants` too.
+    visits: HashMap<TenantId, Counter>,
 }
 
 /// See [`BudgetLimits`].
@@ -128,6 +141,7 @@ pub struct ReadBudget {
 pub struct ReadPermit {
     state: Arc<Mutex<BudgetState>>,
     tenant: TenantId,
+    /// `None`: a visit read.
     principal: Option<Uuid>,
 }
 
@@ -138,9 +152,11 @@ impl Drop for ReadPermit {
         if let Some(c) = st.tenants.get_mut(&self.tenant) {
             c.running = c.running.saturating_sub(1);
         }
-        if let Some(principal) = self.principal
-            && let Some(c) = st.principals.get_mut(&(self.tenant, principal))
-        {
+        let own = match self.principal {
+            Some(principal) => st.principals.get_mut(&(self.tenant, principal)),
+            None => st.visits.get_mut(&self.tenant),
+        };
+        if let Some(c) = own {
             c.running = c.running.saturating_sub(1);
         }
     }
@@ -224,7 +240,8 @@ impl ReadBudget {
     }
 
     /// Takes a place for a read that is not of a principal (the records of a visit, for a
-    /// report); `503 unavailable` when the tenant or the process has no place left.
+    /// report); `503 unavailable` when the visit reads of the tenant, the tenant or the process
+    /// have no place left.
     pub fn acquire_tenant(&self, tenant: TenantId) -> Result<ReadPermit> {
         let l = self.limits;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,8 +249,22 @@ impl ReadBudget {
         if st.tenants.len() > 10_000 {
             st.tenants.retain(|_, c| !c.idle(now));
         }
+        if st.visits.len() > 10_000 {
+            st.visits.retain(|_, c| !c.idle(now));
+        }
         if st.running >= l.global_concurrent {
             return Err(budget_unavailable("telemetry reads at once", 1));
+        }
+        let v = st.visits.entry(tenant).or_default();
+        v.roll(now);
+        if v.running >= l.visit_concurrent {
+            return Err(budget_unavailable("visit reads of this tenant at once", 1));
+        }
+        if v.in_window >= l.visit_per_minute {
+            return Err(budget_unavailable(
+                "visit reads of this tenant in a minute",
+                60,
+            ));
         }
         let t = st.tenants.entry(tenant).or_default();
         t.roll(now);
@@ -251,6 +282,9 @@ impl ReadBudget {
         }
         t.running += 1;
         t.in_window += 1;
+        let v = st.visits.get_mut(&tenant).expect("the visit counter");
+        v.running += 1;
+        v.in_window += 1;
         st.running += 1;
         Ok(ReadPermit {
             state: self.state.clone(),
@@ -2278,6 +2312,8 @@ mod tests {
             principal_concurrent: 1,
             tenant_per_minute: 100,
             principal_per_minute: 3,
+            visit_concurrent: 2,
+            visit_per_minute: 4,
         });
         let (t1, t2, t3) = (TenantId::new(), TenantId::new(), TenantId::new());
         let (p1, p2) = (Uuid::now_v7(), Uuid::now_v7());
@@ -2309,6 +2345,42 @@ mod tests {
         );
     }
 
+    /// Visit reads can fill their own share only: the principals of the tenant still read.
+    #[test]
+    fn visit_reads_have_a_share_of_their_own_in_the_tenant_budget() {
+        let refused = |r: Result<ReadPermit>| matches!(r, Err(Error::Api(ref x)) if x.code == ErrorCode::Unavailable && x.retry_after.is_some());
+        let limits = BudgetLimits::default();
+        assert!(limits.visit_concurrent < limits.tenant_concurrent);
+        assert!(limits.visit_per_minute < limits.tenant_per_minute);
+        let (t, other) = (TenantId::new(), TenantId::new());
+        // The places at once.
+        let b = ReadBudget::new(limits);
+        let mut held: Vec<_> = (0..limits.visit_concurrent)
+            .map(|_| b.acquire_tenant(t).unwrap())
+            .collect();
+        assert!(refused(b.acquire_tenant(t)));
+        drop(b.acquire_tenant(other).unwrap());
+        let staff: Vec<_> = (0..limits.tenant_concurrent - limits.visit_concurrent)
+            .map(|_| b.acquire(t, Uuid::now_v7()).unwrap())
+            .collect();
+        assert!(b.acquire(t, Uuid::now_v7()).is_err(), "the tenant is full");
+        drop(staff);
+        // A read of a principal that ends frees no visit place; a visit read that ends does.
+        assert!(refused(b.acquire_tenant(t)));
+        held.pop();
+        drop(b.acquire_tenant(t).unwrap());
+        // The reads of a minute.
+        let b = ReadBudget::new(limits);
+        for _ in 0..limits.visit_per_minute {
+            drop(b.acquire_tenant(t).unwrap());
+        }
+        assert!(refused(b.acquire_tenant(t)));
+        for _ in 0..limits.tenant_per_minute - limits.visit_per_minute {
+            drop(b.acquire(t, Uuid::now_v7()).unwrap());
+        }
+        assert!(b.acquire(t, Uuid::now_v7()).is_err(), "the tenant's minute");
+    }
+
     #[test]
     fn the_budget_shares_tenant_and_global_slots_with_visit_reads() {
         let b = ReadBudget::new(BudgetLimits {
@@ -2317,6 +2389,8 @@ mod tests {
             principal_concurrent: 2,
             tenant_per_minute: 4,
             principal_per_minute: 4,
+            visit_concurrent: 2,
+            visit_per_minute: 4,
         });
         let (t1, t2) = (TenantId::new(), TenantId::new());
         let p1 = Uuid::now_v7();

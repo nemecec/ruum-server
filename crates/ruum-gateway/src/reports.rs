@@ -1632,7 +1632,8 @@ async fn file_report(gw: &Gateway, req: Request, client: Option<IpAddr>) -> Resp
         }
     };
     // Limits: per tenant and per app for anonymous visitors of a public app (counted first),
-    // and per visitor; a refused report counts nowhere.
+    // and per visitor; a report that these limits refuse counts nowhere. One that the core refuses
+    // later stays counted: each try costs the core a read, so the limits bound the tries too.
     let limits = gw.reports.limits();
     let scopes = public_buckets(
         &visit,

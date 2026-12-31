@@ -53,7 +53,8 @@ use time::Duration;
 
 /// The most records a report offers or attaches (`ReportPreview.records.maxItems`).
 pub const MAX_RECORDS: usize = 200;
-/// The most traces of a visit that a report reads (the gateway keeps 64 per visit).
+/// The most traces of a visit that a report reads. The gateway keeps the newest 64 per visit, so a
+/// visit with so many can have had more.
 pub const MAX_TRACES: usize = crate::telemetry::MAX_VISIT_TRACES;
 /// How far back a report reads the records of a visit.
 pub const VISIT_WINDOW: Duration = Duration::hours(24);
@@ -325,7 +326,7 @@ pub async fn visit_records(
     }
     Ok(VisitRecords {
         records: out,
-        complete,
+        complete: complete && v.traces.len() < MAX_TRACES,
     })
 }
 

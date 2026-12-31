@@ -519,6 +519,8 @@ paths:
           description: A missing or wrong CSRF token.
         '429':
           description: Too many requests.
+        '503':
+          description: Reports are not available now, for example when the log reads of the space are busy. Nothing is lost; try again in a moment.
   /.ruum-report/v1/reports:
     post:
       tags: [reports]
