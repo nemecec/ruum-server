@@ -65,6 +65,12 @@ The same holds when a folder that contains `member` links moves to another folde
 trash to another folder: you need `share` on every target, also for links that are in the trash. One step takes at
 most 10,000 such links.
 
+**Large steps take a turn.** A move or a restore to another folder with more than 500 `member` links,
+and a copy of more than 500 items, count as large. On each server one large step runs at a time for one
+person, together with all agents of that person, and two in one space. Above that the answer is "try again
+in a few seconds" (`429`), and nothing is changed. Small steps and a restore to the old place take
+no turn. The numbers are provisional.
+
 **Albums are folders of `member` links.** The
 photo stays in its original folder (one copy, one version history). An album can hold photos from
 many folders. Sharing the album shares those photos for viewing. Removing the link from the album

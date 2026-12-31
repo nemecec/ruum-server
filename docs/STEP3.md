@@ -948,6 +948,14 @@ and the agent asks again. A server of the release before refuses the approval of
 **APIs, secrets and log fields (APPROVER)**: `changes` also has `apis_changed` (the outside
 interfaces of `apis` in app.yaml with all their terms, before and after), `secrets_added` and
 `secrets_removed`. The approval names and binds them, and both publish dialogs show them.
+**The summary before a person's own publish (CHANGESUM, S-107)**: `getAppDeploymentChanges` gives the same
+`changes`, worked out by the server for the eyes of the caller (`edit` on the app). What the caller may not
+see is only counted (`hidden`: a kind, a number and the kind of person to ask). The answer has a
+`summary_hash`, a keyed hash over all that the publish changes, also what is hidden. The page sends it with
+`publishAppDeployment`; when the publish would change something else by then, the answer is `409`, hint
+`summary_stale`, and nothing runs. The server checks it before the publish and again under the live switch. A
+publish without the hash (the CLI, an older page) works as before. Summaries read archives in slots of their
+own (two for each server, one for each space), so they never hold up a publish.
 `unconfirmed_telemetry_fields` is the real number of log fields that nobody confirmed. It is not bound,
 because a field can come in at any time; an unconfirmed field stays at least `personal`.
 A decision to approve changes the bound hash too, so an approval works only when the server that
@@ -1160,6 +1168,7 @@ and the old one goes on with the calls that it has.
 (also of a folder above the app), the state of the app, the usage caps, and whether the deployment serves.
 Every way asks it: a request, a start, the sweep, a new workload token, the runtime API, a call between apps, a
 binding token, the scheduled jobs, and the gateway's questions about a deployment, an agent and a report.
+The two start checks of the pipeline (of a preview, and before a release) follow with card PROVSAFE.
 
 | The app | What happens |
 |---|---|
@@ -4241,6 +4250,17 @@ Choices of run 54 (ID-RULE, W-3d, LR-4, HUNT-FIX, API-RULES, SHARE-ADDR, SHARE-R
 - **SHARE-RULES**: a sharing write compares the rights again under its lock; a folder with links to items that the caller may not share does not go to another folder; the cursors of lists are sealed (P-305).
 
 Milestones after run 54: as after run 53; of the rollback rule W-3d and W-3p are built, and of the long-running apps LR-1 to LR-4.
+
+Choices of run 55 (ADDSIGNIN, HEAVYMOVE, CHANGESUM, TRASHSTOP, WEBSAFE; provisional, `docs/digests/2027-01-08-run55.md`):
+
+- **Migration 0104** (ADDSIGNIN): two tables and one more kind of mail. The release before (run 54) ignores them. The rules of a removed sign-in method hold when the last server of run 54 is gone.
+- **ADDSIGNIN**: DESIGN 4.2.1 has the rules (P-306).
+- **HEAVYMOVE**: DESIGN 2.3, "Large steps take a turn", has the numbers (P-307).
+- **CHANGESUM**: "The summary before a person's own publish" above has the rule (P-308).
+- **TRASHSTOP**: "Whether an app may run" above has the one rule, and what the trash and a purge do (P-309).
+- **WEBSAFE**: a new memory of the web page that holds something of a person or of a space is cleared in `web/src/app/clearSession.ts`.
+
+Milestones after run 55: as after run 54.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
