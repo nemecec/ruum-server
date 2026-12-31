@@ -99,11 +99,11 @@ export interface DevTokenInput {
   /** `live` or `preview`. Default: `preview` when the audience is a preview, else `live`. */
   env?: string;
   roles?: string[];
-  /** Default `pairwise:dev-user`. */
+  /** Default `pairwise:dev-user`, or `anonymous:<uuid>` when `actor` is `"anonymous"`. */
   sub?: string;
   /** Default `dev`. */
   tenant?: string;
-  /** Default `user`. */
+  /** Default `user`, or `anonymous` when `sub` starts with `anonymous:`. */
   actor?: string;
   nodeRoles?: Record<string, string>;
   /** Default {@link DEV_ISSUER}. */
@@ -128,16 +128,18 @@ export function devClaims(input: DevTokenInput): Record<string, unknown> {
     throw new DevModeError("the lifetime must be 1 to 60 seconds");
   }
   const now = input.now ?? Math.floor(Date.now() / 1000);
+  const actor = input.actor ?? (input.sub?.startsWith("anonymous:") ? "anonymous" : "user");
+  const sub = input.sub ?? (actor === "anonymous" ? `anonymous:${randomUUID()}` : "pairwise:dev-user");
   return {
     iss: issuer,
     aud: input.audience,
     typ: "app_user",
     env: input.env ?? (input.audience.includes("/preview/") ? "preview" : "live"),
-    sub: input.sub ?? "pairwise:dev-user",
+    sub,
     tenant: input.tenant ?? "dev",
     roles: input.roles ?? [],
     node_roles: input.nodeRoles ?? {},
-    actor: input.actor ?? "user",
+    actor,
     iat: now,
     exp: now + lifetime,
     jti: randomUUID(),

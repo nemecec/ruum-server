@@ -63,6 +63,27 @@ const vectors = [
     live: "accept",
     preview: "wrong_audience",
   },
+  {
+    name: "anonymous",
+    claims: claims({ sub: "anonymous:visit1", actor: "anonymous", roles: [], node_roles: {}, jti: "v-anon" }),
+    live: "accept",
+    preview: "wrong_audience",
+    anonymous: true,
+  },
+  {
+    name: "anonymous actor",
+    claims: claims({ actor: "anonymous", roles: [], node_roles: {}, jti: "v-anon-actor" }),
+    live: "accept",
+    preview: "wrong_audience",
+    anonymous: true,
+  },
+  {
+    name: "anonymous sub",
+    claims: claims({ sub: "anonymous:visit2", actor: "user", roles: [], node_roles: {}, jti: "v-anon-sub" }),
+    live: "accept",
+    preview: "wrong_audience",
+    anonymous: true,
+  },
 ];
 
 const out = {
@@ -81,6 +102,7 @@ const out = {
     parts: signToken(v.claims, key).split("."),
     live: v.live,
     preview: v.preview,
+    ...(v.anonymous !== undefined ? { anonymous: v.anonymous } : {}),
   })),
 };
 

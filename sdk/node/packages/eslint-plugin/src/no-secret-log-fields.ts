@@ -5,12 +5,21 @@
  * - a field whose key is on the platform deny-list (`password`, `apiKey`, `access_token`, ...);
  * - a field whose key matches a secret name of the app's manifest (`secrets` in `app.yaml`):
  *   `stripeKey` matches `STRIPE_KEY`;
- * - a value that is `process.env` or `process.env.<SECRET>` (a manifest secret or a denied name).
+ * - a value that is `process.env`, or `process.env.<NAME>` for a manifest secret, a denied name,
+ *   `RUUM_SECRET_*`, `RUUM_BINDING_*`, `HTTPS_PROXY` or `HTTP_PROXY`.
  *
  * It follows spread objects, computed keys that are string literals or plain template literals,
- * template literals, string concatenation, `JSON.stringify(...)`, local variables with an object
- * or `process.env` value (also `const env = process.env; env.STRIPE_KEY`), method chains on a
- * value (`process.env.STRIPE_KEY.trim()`), and aliased imports (`import { log as l } from "@ruum/log"`).
+ * template literals, string concatenation, `JSON.stringify(...)`, `Buffer.from(...)`, optional
+ * chaining (`?.`), TypeScript type assertions (`!`, `as`, `satisfies`), local variables and
+ * destructuring from `process.env` (also `const env = process.env; const { STRIPE_KEY } = env`),
+ * method chains on a value (`process.env.STRIPE_KEY?.trim()`), aliased/namespace imports,
+ * `createLogger(...)` and `.child(...)` (also chained directly).
+ *
+ * Limits (what static single-file analysis cannot find): values crossing module boundaries,
+ * function parameters, return values, reassigned `let` bindings, dynamic keys (`process.env[k]`,
+ * `{ [k]: v }`), loggers passed as arguments or wrapped by helper functions, and secret values
+ * stored under unrelated names without a local `process.env` origin. `@ruum/log` and the platform
+ * log redactor cover runtime output.
  */
 
 import type { Rule, Scope } from "eslint";
@@ -42,10 +51,26 @@ function isIdent(node: ESTree.Node, name: string): boolean {
   return node.type === "Identifier" && node.name === name;
 }
 
+function unwrap(node: ESTree.Node): ESTree.Node {
+  let cur = node as unknown as { type: string; expression?: ESTree.Node };
+  while (
+    (cur.type === "ChainExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSTypeAssertion") &&
+    cur.expression
+  ) {
+    cur = cur.expression as unknown as { type: string; expression?: ESTree.Node };
+  }
+  return cur as unknown as ESTree.Node;
+}
+
 /** `process.env` itself. */
-function isProcessEnv(node: ESTree.Node): boolean {
+function isProcessEnv(raw: ESTree.Node): boolean {
+  const node = unwrap(raw);
   if (node.type !== "MemberExpression") return false;
-  return isIdent(node.object, "process") && propName(node.property, node.computed) === "env";
+  return isIdent(unwrap(node.object), "process") && propName(node.property, node.computed) === "env";
 }
 
 const rule: Rule.RuleModule = {
@@ -90,44 +115,55 @@ const rule: Rule.RuleModule = {
 
     const manifestSecretOf = (name: string): string | undefined => secretNorms.get(norm(name));
 
-    const isSecretEnvName = (name: string): boolean =>
-      isDenied(name) || manifestSecretOf(name) !== undefined || name.startsWith("RUUM_SECRET_");
-
-    /** Whether `node` is a logger value: an imported logger, a namespace's `log`, or `x.child(...)`. */
-    const isLogger = (node: ESTree.Node): boolean => {
-      if (node.type === "Identifier") return loggers.has(node.name);
-      if (node.type === "MemberExpression" && node.object.type === "Identifier" && namespaces.has(node.object.name)) {
-        const p = propName(node.property, node.computed);
-        return p === "log" || p === "default";
-      }
-      if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
-        return propName(node.callee.property, node.callee.computed) === "child" && isLogger(node.callee.object);
-      }
-      return false;
+    const isSecretEnvName = (name: string): boolean => {
+      const upper = name.toUpperCase();
+      return (
+        isDenied(name) ||
+        manifestSecretOf(name) !== undefined ||
+        name.startsWith("RUUM_SECRET_") ||
+        name.startsWith("RUUM_BINDING_") ||
+        upper === "HTTPS_PROXY" ||
+        upper === "HTTP_PROXY"
+      );
     };
 
-    const isFactoryCall = (node: ESTree.Node): boolean => {
+    /** Whether `node` is a logger value: an imported logger, a namespace's `log`, `createLogger(...)`, or `x.child(...)`. */
+    const isLogger = (raw: ESTree.Node): boolean => {
+      const node = unwrap(raw);
+      if (node.type === "Identifier") return loggers.has(node.name);
+      if (node.type === "MemberExpression") {
+        const obj = unwrap(node.object);
+        if (obj.type === "Identifier" && namespaces.has(obj.name)) {
+          const p = propName(node.property, node.computed);
+          return p === "log" || p === "default";
+        }
+      }
+      return isFactoryCall(node);
+    };
+
+    const isFactoryCall = (raw: ESTree.Node): boolean => {
+      const node = unwrap(raw);
       if (node.type !== "CallExpression") return false;
-      const c = node.callee;
+      const c = unwrap(node.callee);
       if (c.type === "Identifier") return factories.has(c.name);
       if (c.type === "MemberExpression") {
-        if (c.object.type === "Identifier" && namespaces.has(c.object.name)) {
+        const obj = unwrap(c.object);
+        if (obj.type === "Identifier" && namespaces.has(obj.name)) {
           return propName(c.property, c.computed) === "createLogger";
         }
-        return propName(c.property, c.computed) === "child" && isLogger(c.object);
+        return propName(c.property, c.computed) === "child" && isLogger(obj);
       }
       return false;
     };
 
-    /** The value a local variable was given, if it has one definition with an initial value. */
-    const initOf = (id: ESTree.Identifier): ESTree.Expression | null => {
+    const varDefOf = (id: ESTree.Identifier): ESTree.VariableDeclarator | null => {
       let scope: Scope.Scope | null = context.sourceCode.getScope(id);
       while (scope) {
         const v = scope.set.get(id.name);
         if (v) {
           const def = v.defs[0];
-          if (v.defs.length === 1 && def && def.type === "Variable" && def.node.id.type === "Identifier") {
-            return def.node.init ?? null;
+          if (v.defs.length === 1 && def && def.type === "Variable") {
+            return def.node;
           }
           return null;
         }
@@ -136,19 +172,57 @@ const rule: Rule.RuleModule = {
       return null;
     };
 
-    /** `process.env`, or a local variable whose single value is `process.env` (also through aliases). */
-    const isEnvObject = (node: ESTree.Node, depth = 0): boolean => {
+    /** The value a local variable was given, if it has one simple definition with an initial value. */
+    const initOf = (id: ESTree.Identifier): ESTree.Expression | null => {
+      const decl = varDefOf(id);
+      if (decl && decl.id.type === "Identifier") return decl.init ?? null;
+      return null;
+    };
+
+    /** If `id` was destructured from an env object, returns whether it is a rest env object or a named env var. */
+    const destructuredEnvOf = (
+      id: ESTree.Identifier,
+      depth: number,
+    ): { kind: "env" } | { kind: "prop"; name: string } | null => {
+      if (depth > MAX_DEPTH) return null;
+      const decl = varDefOf(id);
+      if (!decl || !decl.init || decl.id.type !== "ObjectPattern") return null;
+      if (!isEnvObject(decl.init, depth + 1)) return null;
+      for (const p of decl.id.properties) {
+        if (p.type === "RestElement") {
+          if (p.argument.type === "Identifier" && p.argument.name === id.name) {
+            return { kind: "env" };
+          }
+          continue;
+        }
+        const target = p.value.type === "AssignmentPattern" ? p.value.left : p.value;
+        if (target.type === "Identifier" && target.name === id.name) {
+          const name = propName(p.key, p.computed);
+          return name !== null ? { kind: "prop", name } : null;
+        }
+      }
+      return null;
+    };
+
+    /** `process.env`, or a local variable (or rest destructuring) holding it. */
+    const isEnvObject = (raw: ESTree.Node, depth = 0): boolean => {
       if (depth > MAX_DEPTH) return false;
+      const node = unwrap(raw);
       if (isProcessEnv(node)) return true;
+      if (node.type === "LogicalExpression" && (node.operator === "||" || node.operator === "??")) {
+        return isEnvObject(node.left, depth + 1);
+      }
       if (node.type === "Identifier") {
         const init = initOf(node);
-        return init !== null && isEnvObject(init, depth + 1);
+        if (init !== null) return isEnvObject(init, depth + 1);
+        return destructuredEnvOf(node, depth + 1)?.kind === "env";
       }
       return false;
     };
 
-    const check = (node: ESTree.Node | null | undefined, depth: number): void => {
-      if (!node || depth > MAX_DEPTH) return;
+    const check = (rawNode: ESTree.Node | null | undefined, depth: number): void => {
+      if (!rawNode || depth > MAX_DEPTH) return;
+      const node = unwrap(rawNode);
       switch (node.type) {
         case "ObjectExpression":
           for (const p of node.properties) {
@@ -181,14 +255,24 @@ const rule: Rule.RuleModule = {
             return;
           }
           // A chain on a value: `process.env.X.trim().length`.
-          if (node.object.type === "MemberExpression" || node.object.type === "CallExpression") {
-            check(node.object, depth + 1);
+          const obj = unwrap(node.object);
+          if (obj.type === "MemberExpression" || obj.type === "CallExpression") {
+            check(obj, depth + 1);
           }
           return;
         }
         case "Identifier": {
           const init = initOf(node);
-          if (init) check(init, depth + 1);
+          if (init) {
+            check(init, depth + 1);
+            return;
+          }
+          const env = destructuredEnvOf(node, depth);
+          if (env?.kind === "env") {
+            context.report({ node, messageId: "processEnv" });
+          } else if (env?.kind === "prop" && isSecretEnvName(env.name)) {
+            context.report({ node, messageId: "envSecret", data: { name: env.name } });
+          }
           return;
         }
         case "TemplateLiteral":
@@ -213,14 +297,22 @@ const rule: Rule.RuleModule = {
           check(node.argument, depth + 1);
           return;
         case "CallExpression": {
-          const c = node.callee;
+          const c = unwrap(node.callee);
+          const cObj = c.type === "MemberExpression" ? unwrap(c.object) : null;
           const fn =
             c.type === "Identifier"
               ? c.name
-              : c.type === "MemberExpression" && c.object.type === "Identifier"
-                ? `${c.object.name}.${propName(c.property, c.computed) ?? ""}`
+              : c.type === "MemberExpression" && cObj?.type === "Identifier"
+                ? `${cObj.name}.${propName(c.property, c.computed) ?? ""}`
                 : "";
-          if (fn === "JSON.stringify" || fn === "String" || fn === "Object.assign" || fn === "Object.entries" || fn === "Object.values") {
+          if (
+            fn === "JSON.stringify" ||
+            fn === "String" ||
+            fn === "Object.assign" ||
+            fn === "Object.entries" ||
+            fn === "Object.values" ||
+            fn === "Buffer.from"
+          ) {
             for (const a of node.arguments) check(a, depth + 1);
             return;
           }
@@ -260,12 +352,13 @@ const rule: Rule.RuleModule = {
           for (const a of node.arguments) check(a, 0);
           return;
         }
-        const c = node.callee;
+        const c = unwrap(node.callee);
         if (c.type !== "MemberExpression") return;
         const method = propName(c.property, c.computed);
         if (method === null) return;
-        const isConsole = isIdent(c.object, "console") && CONSOLE_METHODS.has(method);
-        const isRuum = LOG_METHODS.has(method) && isLogger(c.object);
+        const obj = unwrap(c.object);
+        const isConsole = isIdent(obj, "console") && CONSOLE_METHODS.has(method);
+        const isRuum = LOG_METHODS.has(method) && isLogger(obj);
         if (!isConsole && !isRuum) return;
         for (const a of node.arguments) check(a, 0);
       },

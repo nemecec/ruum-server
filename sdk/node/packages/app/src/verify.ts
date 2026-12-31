@@ -71,7 +71,7 @@ export interface RuumUser {
    * {@link VerifierConfig.allowUnknownActors}: treat such a visitor like `anonymous`.
    */
   actorKnown: boolean;
-  /** Whether this is a visitor without sign-in (`sub` starts with `anonymous:`). */
+  /** Whether this is a visitor without sign-in (`actor === "anonymous"` or `sub` starts with `anonymous:`). */
   anonymous: boolean;
   name?: string;
   email?: string;
@@ -109,6 +109,10 @@ export interface VerifierConfig {
   allowUnknownActors?: boolean;
   /** The shortest time between two key-set refreshes, in milliseconds. */
   minRefreshMs?: number;
+  /** How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds. */
+  maxAgeMs?: number;
+  /** Extra time past `maxAgeMs` that a fetched URL key set stays usable while refreshes fail, in milliseconds. */
+  staleGraceMs?: number;
   /** Replaces the HTTPS GET of the key set (tests). */
   fetchText?: (url: string) => Promise<string>;
   /** The clock in seconds (tests). */
@@ -226,13 +230,17 @@ export class UserTokenVerifier {
       }
       url = `${issuer}/.well-known/app-jwks.json`;
     }
+    const nowFn = config.now;
     try {
       this.keys = new KeySet({
         ...(config.jwks ? { jwks: config.jwks } : {}),
         file: config.jwksFile,
         url,
         ...(config.minRefreshMs !== undefined ? { minRefreshMs: config.minRefreshMs } : {}),
+        ...(config.maxAgeMs !== undefined ? { maxAgeMs: config.maxAgeMs } : {}),
+        ...(config.staleGraceMs !== undefined ? { staleGraceMs: config.staleGraceMs } : {}),
         ...(config.fetchText ? { fetchText: config.fetchText } : {}),
+        ...(nowFn ? { nowMs: () => nowFn() * 1000 } : {}),
         allowDevKeys: isDevIssuer(issuer),
       });
     } catch (e) {
@@ -243,7 +251,7 @@ export class UserTokenVerifier {
       }
       throw new RuumConfigError(`the key set cannot be loaded (${e instanceof Error ? e.name : "error"})`);
     }
-    this.now = config.now ?? (() => Math.floor(Date.now() / 1000));
+    this.now = nowFn ?? (() => Math.floor(Date.now() / 1000));
     this.issuer = issuer;
     this.audience = config.audience;
     this.env = config.env;
@@ -359,7 +367,7 @@ export class UserTokenVerifier {
       node_roles: nr,
       actor,
       actorKnown: KNOWN_ACTORS.includes(actor),
-      anonymous: sub.startsWith("anonymous:"),
+      anonymous: actor === "anonymous" || sub.startsWith("anonymous:"),
       claims: Object.freeze({ ...c }),
     };
     if (isString(c["name"])) user.name = c["name"];

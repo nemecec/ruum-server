@@ -72,10 +72,36 @@ const MAX_STRING = 8192;
  * them (Kimi review of O-5, run 13, finding 1).
  */
 export const TOO_LONG = "[too long]";
+/** What a binary value (`Buffer`, typed array, `DataView`, `ArrayBuffer`, `SharedArrayBuffer`) becomes. */
+export const BINARY = "[binary]";
 const MAX_KEYS = 100;
 
 function isLevel(v: unknown): v is Level {
   return typeof v === "string" && Object.prototype.hasOwnProperty.call(LEVELS, v);
+}
+
+function isBinary(value: unknown): boolean {
+  return (
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)
+  );
+}
+
+function cleanTemplate(template: unknown): string {
+  if (typeof template === "string") {
+    return template.length > MAX_STRING ? TOO_LONG : template;
+  }
+  if (isBinary(template)) {
+    return BINARY;
+  }
+  let text: string;
+  try {
+    text = String(template);
+  } catch {
+    return "[unreadable]";
+  }
+  return text.length > MAX_STRING ? TOO_LONG : text;
 }
 
 /**
@@ -91,8 +117,10 @@ function clean(value: unknown, depth: number, seen: Set<object>): unknown {
       return Number.isFinite(value) ? value : String(value);
     case "boolean":
       return value;
-    case "bigint":
-      return value.toString();
+    case "bigint": {
+      const s = value.toString();
+      return s.length > MAX_STRING ? TOO_LONG : s;
+    }
     case "undefined":
       return null;
     case "symbol":
@@ -102,6 +130,7 @@ function clean(value: unknown, depth: number, seen: Set<object>): unknown {
       break;
   }
   const obj = value as object;
+  if (isBinary(obj)) return BINARY;
   if (seen.has(obj)) return "[circular]";
   if (depth >= MAX_DEPTH) return "[too deep]";
   seen.add(obj);
@@ -133,11 +162,17 @@ function clean(value: unknown, depth: number, seen: Set<object>): unknown {
   }
 }
 
-function cleanFields(fields: Record<string, unknown>, depth: number, seen: Set<object>): Record<string, unknown> {
+function cleanFields(fields: unknown, depth: number, seen: Set<object>): Record<string, unknown> {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields) || isBinary(fields)) {
+    return {};
+  }
+  const obj = fields as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   let n = 0;
-  for (const key of Object.keys(fields)) {
-    if (n++ >= MAX_KEYS) break;
+  for (const key of Object.keys(obj)) {
+    if (n >= MAX_KEYS) break;
+    if (key.length > MAX_STRING) continue;
+    n++;
     // A getter could throw; a denied key is never read at all.
     if (isDenied(key)) {
       Object.defineProperty(out, key, { value: HIDDEN, enumerable: true, writable: true, configurable: true });
@@ -145,7 +180,7 @@ function cleanFields(fields: Record<string, unknown>, depth: number, seen: Set<o
     }
     let v: unknown;
     try {
-      v = fields[key];
+      v = obj[key];
     } catch {
       v = "[unreadable]";
     }
@@ -155,21 +190,22 @@ function cleanFields(fields: Record<string, unknown>, depth: number, seen: Set<o
   return out;
 }
 
-/**
- * Makes a logger.
- *
- * @example
- * import { createLogger } from "@ruum/log";
- * const log = createLogger({ fields: { component: "billing" } });
- * log.info("order {orderId} paid", { orderId: order.id });
- */
-export function createLogger(options: LoggerOptions = {}): Logger {
-  const envLevel = process.env["LOG_LEVEL"]?.toLowerCase();
-  const level: Level = options.level ?? (isLevel(envLevel) ? envLevel : "info");
+function mergeFields(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let n = 0;
+  for (const src of [a, b]) {
+    for (const [k, v] of Object.entries(src)) {
+      const exists = Object.prototype.hasOwnProperty.call(out, k);
+      if (!exists && n >= MAX_KEYS) continue;
+      if (!exists) n++;
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return out;
+}
+
+function makeLogger(level: Level, sink: Sink, now: () => Date, base: Record<string, unknown>): Logger {
   const min = LEVELS[level];
-  const sink: Sink = options.sink ?? process.stdout;
-  const now = options.now ?? (() => new Date());
-  const base = options.fields ?? {};
 
   const write = (lvl: Level, template: string, fields?: Fields): void => {
     if (LEVELS[lvl] < min) return;
@@ -177,9 +213,8 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       time: now().toISOString(),
       severity_number: LEVELS[lvl],
       severity_text: lvl.toUpperCase(),
-      template: typeof template === "string" ? clean(template, 0, new Set()) : String(template),
-      // Each object is cleaned on its own: a spread would call the getter of a denied key.
-      fields: { ...cleanFields(base, 1, new Set()), ...cleanFields(fields ?? {}, 1, new Set()) },
+      template: cleanTemplate(template),
+      fields: fields !== undefined ? mergeFields(base, cleanFields(fields, 1, new Set())) : base,
     };
     let line: string;
     try {
@@ -197,8 +232,26 @@ export function createLogger(options: LoggerOptions = {}): Logger {
     warn: (t, f) => write("warn", t, f),
     error: (t, f) => write("error", t, f),
     fatal: (t, f) => write("fatal", t, f),
-    child: (fields) => createLogger({ ...options, level, sink, now, fields: { ...base, ...fields } }),
+    // Clean child fields at creation: a spread would call getters on denied keys and retain raw values.
+    child: (fields) => makeLogger(level, sink, now, mergeFields(base, cleanFields(fields, 1, new Set()))),
   };
+}
+
+/**
+ * Makes a logger.
+ *
+ * @example
+ * import { createLogger } from "@ruum/log";
+ * const log = createLogger({ fields: { component: "billing" } });
+ * log.info("order {orderId} paid", { orderId: order.id });
+ */
+export function createLogger(options: LoggerOptions = {}): Logger {
+  const envLevel = process.env["LOG_LEVEL"]?.toLowerCase();
+  const level: Level = isLevel(options.level) ? options.level : isLevel(envLevel) ? envLevel : "info";
+  const sink: Sink = options.sink ?? process.stdout;
+  const now = options.now ?? (() => new Date());
+  const base = options.fields !== undefined ? cleanFields(options.fields, 1, new Set()) : {};
+  return makeLogger(level, sink, now, base);
 }
 
 /**
