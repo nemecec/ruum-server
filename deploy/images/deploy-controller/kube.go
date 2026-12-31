@@ -43,6 +43,27 @@ var ErrConflict = errors.New("conflict: the object has changed")
 // ErrNotFound is a missing object.
 var ErrNotFound = errors.New("not found")
 
+// StatusError is an answer of the API server that is no success.
+type StatusError struct {
+	Code int
+	Text string
+}
+
+func (e *StatusError) Error() string { return e.Text }
+
+// passing says whether the same write can succeed later: no answer, too many requests or an error
+// of the server. A write that the API server refuses (forbidden, invalid) stays refused.
+func passing(err error) bool {
+	if err == nil || errors.Is(err, ErrNotFound) {
+		return false
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		return status.Code == http.StatusTooManyRequests || status.Code >= 500
+	}
+	return true
+}
+
 // Store keeps the release requests (ConfigMaps of one namespace).
 type Store interface {
 	List(ctx context.Context) ([]ConfigMap, error)
@@ -122,7 +143,7 @@ func (k *Kube) do(ctx context.Context, method, path string, body any, out any) e
 	case resp.StatusCode == http.StatusNotFound:
 		return ErrNotFound
 	case resp.StatusCode/100 != 2:
-		return fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, lastLine(string(data)))
+		return &StatusError{Code: resp.StatusCode, Text: fmt.Sprintf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, lastLine(string(data)))}
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)
