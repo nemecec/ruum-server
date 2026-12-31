@@ -716,10 +716,12 @@ async fn a_save_during_a_put_stays_in_the_history() {
     assert_eq!(sizes, [9, 8]);
 }
 
-/// The transfers of a test: before the first `open_content` the same user saves the file again.
+/// The transfers of a test: before the first `open_content` the same user saves the file again
+/// (`save`), and before the first `create_upload` another file (`at_upload`).
 struct SaveBeforeOpen {
     inner: std::sync::Arc<dyn Transfers>,
     save: std::sync::Mutex<Option<&'static [u8]>>,
+    at_upload: std::sync::Mutex<Option<(NodeId, &'static [u8])>>,
 }
 
 #[async_trait::async_trait]
@@ -740,6 +742,12 @@ impl Transfers for SaveBeforeOpen {
         self.inner.open_content(ctx, node, version, range).await
     }
     async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
+        let save = self.at_upload.lock().unwrap().take();
+        if let Some((node, data)) = save {
+            // It may fail: the file can be in the trash by now.
+            let data = bytes::Bytes::from_static(data);
+            let _ = self.inner.put_content(ctx, node, data, None, None).await;
+        }
         self.inner.create_upload(ctx, req).await
     }
     async fn get_upload(&self, ctx: &Context, id: UploadId) -> Result<Upload> {
@@ -753,14 +761,6 @@ impl Transfers for SaveBeforeOpen {
         data: bytes::Bytes,
     ) -> Result<()> {
         self.inner.put_chunk(ctx, id, hash, data).await
-    }
-    async fn complete_upload_since(
-        &self,
-        ctx: &Context,
-        id: UploadId,
-        seen: Option<i64>,
-    ) -> Result<Written<(Node, Version)>> {
-        self.inner.complete_upload_since(ctx, id, seen).await
     }
     async fn complete_upload_checked(
         &self,
@@ -829,6 +829,7 @@ async fn a_get_never_mixes_two_saves() {
         services.transfers = std::sync::Arc::new(SaveBeforeOpen {
             inner: services.transfers.clone(),
             save: std::sync::Mutex::new(Some(later)),
+            at_upload: std::sync::Mutex::new(None),
         });
         let app = ruum_webdav::router(services);
         let Auth::Basic(user, password) = &auth else {
@@ -1926,10 +1927,7 @@ async fn put_if_match_is_checked_atomically_at_commit() {
         "PUT",
         "/Projects/race.txt",
         &auth,
-        &[
-            ("if-match", &format!("W/{etag1}")),
-            ("content-length", "3"),
-        ],
+        &[("if-match", &format!("W/{etag1}")), ("content-length", "3")],
         Body::from("bad"),
     )
     .await;
@@ -2066,18 +2064,188 @@ async fn unsupported_requests_are_refused_and_change_nothing() {
     assert_eq!(get(&t.app, "/Projects/dst.txt", &auth).await.body, b"dst");
     assert_eq!(get(&t.app, "/Projects/src.txt", &auth).await.body, b"src");
 
-    // DELETE with `Depth: 0` returns 400 and changes nothing.
+    // DELETE of a folder without what is in it.
+    assert_eq!(
+        mkcol(&t.app, "/Projects/Full", &auth).await.status,
+        StatusCode::CREATED
+    );
+    let depth = |path, depth| {
+        let headers = [("depth", depth)];
+        let (app, auth) = (t.app.clone(), auth.clone());
+        async move { send(&app, "DELETE", path, &auth, &headers, Body::empty()).await }
+    };
+    for d in ["0", "1"] {
+        let r = depth("/Projects/Full", d).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{d}");
+        assert!(t.h.tree.child(a.projects, "Full").is_some());
+    }
+    let r = depth("/Projects/Full", "infinity").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // For a file the depth says nothing.
+    let r = depth("/Projects/dst.txt", "0").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// The conditions of a MOVE hold in the step that changes something: a save that comes while the
+/// content is stored cannot change the source any more, and one of the destination refuses the
+/// request, which then changes nothing.
+#[tokio::test]
+async fn a_conditional_move_changes_nothing_when_the_source_changed() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, save_source) in [("source", true), ("destination", false)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        let old = put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let target = t.h.tree.child(a.projects, &format!("{case}.txt")).unwrap();
+        let mut services = t.h.services.clone();
+        let saved = if save_source { source.id } else { target.id };
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            inner: services.transfers.clone(),
+            save: std::sync::Mutex::new(None),
+            at_upload: std::sync::Mutex::new(Some((saved, b"meanwhile"))),
+        });
+        let app = ruum_webdav::router(services);
+        let condition = if save_source {
+            format!("([{}])", new.header("etag"))
+        } else {
+            format!("<{dst}> ([{}])", old.header("etag"))
+        };
+        let headers = [("destination", dst.as_str()), ("if", &condition)];
+        let r = send(&app, "MOVE", &src, &auth, &headers, Body::empty()).await;
+        if save_source {
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            assert_eq!(get(&t.app, &dst, &auth).await.body, b"new");
+            assert!(t.h.tree.node(source.id).unwrap().trashed_at.is_some());
+        } else {
+            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+            assert_eq!(get(&t.app, &dst, &auth).await.body, b"meanwhile");
+            assert_eq!(get(&t.app, &src, &auth).await.body, b"new");
+        }
+    }
+    // Both conditions at once: the source goes first, and comes back when the save is refused.
+    let old = put(&t.app, "/Projects/both.txt", &auth, b"old").await;
+    let new = put(&t.app, "/Projects/both.tmp", &auth, b"new").await;
+    let target = t.h.tree.child(a.projects, "both.txt").unwrap();
+    let mut services = t.h.services.clone();
+    services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+        inner: services.transfers.clone(),
+        save: std::sync::Mutex::new(None),
+        at_upload: std::sync::Mutex::new(Some((target.id, b"meanwhile"))),
+    });
+    let headers = [
+        ("destination", "/Projects/both.txt"),
+        ("if-match", &new.header("etag")),
+        (
+            "if",
+            &format!("</Projects/both.txt> ([{}])", old.header("etag")),
+        ),
+    ];
+    let app = ruum_webdav::router(services);
     let r = send(
-        &t.app,
-        "DELETE",
-        "/Projects/dst.txt",
+        &app,
+        "MOVE",
+        "/Projects/both.tmp",
         &auth,
-        &[("depth", "0")],
+        &headers,
         Body::empty(),
     )
     .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert_eq!(get(&t.app, "/Projects/dst.txt", &auth).await.body, b"dst");
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    let kept = get(&t.app, "/Projects/both.txt", &auth).await;
+    assert_eq!(kept.body, b"meanwhile");
+    let kept = get(&t.app, "/Projects/both.tmp", &auth).await;
+    assert_eq!(kept.body, b"new");
+}
+
+/// Requests as common clients send them go on working: lock tokens in `If` (Finder, Windows,
+/// davfs2, LibreOffice), a tagged list of the resource and its parent, `Overwrite` in both forms, an
+/// entity tag that is not the one of the file in `If-None-Match`.
+#[tokio::test]
+async fn requests_of_common_clients_go_on_working() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let ok = |r: Res| assert!(r.status.is_success(), "{}: {}", r.status, r.text());
+    ok(put(&t.app, "/Projects/c.txt", &auth, b"1").await);
+    let token = "(<opaquetoken:1/I/E>)";
+    let tagged = "<http://dav.ruum.test/Projects/c.txt> (<urn:uuid:1>)";
+    let parents = "<http://dav.ruum.test/Projects/> (<urn:x>) \
+                   <http://dav.ruum.test/Projects/c.txt> (<urn:y>)";
+    let etag = get(&t.app, "/Projects/c.txt", &auth).await.header("etag");
+    let with_tag = format!("(<urn:uuid:1> [{etag}])");
+    for headers in [
+        vec![("if", with_tag.as_str())],
+        vec![("if", token)],
+        vec![("if", tagged)],
+        vec![("if", parents)],
+        vec![("if-none-match", "\"another\"")],
+        vec![("if-match", "*")],
+        vec![("if-unmodified-since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+    ] {
+        let mut all = headers.clone();
+        all.push(("content-length", "1"));
+        ok(send(
+            &t.app,
+            "PUT",
+            "/Projects/c.txt",
+            &auth,
+            &all,
+            Body::from("2"),
+        )
+        .await);
+    }
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/c-new.txt",
+        &auth,
+        &[("if-none-match", "*"), ("content-length", "1")],
+        Body::from("3"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // A viewer may refresh a lock: that changes nothing.
+    let guest = app_password(&t.h, &t.w.a, Who::GuestView).await;
+    for who in [&auth, &guest] {
+        let headers = [("if", token), ("timeout", "Second-600")];
+        let path = "/Projects/c.txt";
+        ok(send(&t.app, "LOCK", path, who, &headers, Body::empty()).await);
+    }
+    for (method, overwrite, status) in [
+        ("COPY", "F", StatusCode::PRECONDITION_FAILED),
+        ("MOVE", "f", StatusCode::PRECONDITION_FAILED),
+        ("COPY", "T", StatusCode::NO_CONTENT),
+        ("MOVE", "t", StatusCode::NO_CONTENT),
+    ] {
+        let headers = [
+            ("destination", "http://dav.ruum.test/Projects/c.txt"),
+            ("overwrite", overwrite),
+            ("if", tagged),
+        ];
+        let path = "/Projects/c-new.txt";
+        let r = send(&t.app, method, path, &auth, &headers, Body::empty()).await;
+        assert_eq!(r.status, status, "{method} {overwrite}: {}", r.text());
+    }
+    // The other case of a name is a rename.
+    let r = mv(&t.app, "MOVE", "/Projects/c.txt", "/Projects/C.txt", &auth).await;
+    assert!(r.status.is_success(), "{}", r.status);
+    assert!(t.h.tree.child(t.w.a.projects, "C.txt").is_some());
+    let headers = [("if", token)];
+    ok(send(
+        &t.app,
+        "DELETE",
+        "/Projects/C.txt",
+        &auth,
+        &headers,
+        Body::empty(),
+    )
+    .await);
 }
 
 /// Rule: a move or copy onto itself is refused with 403 Forbidden (case-only rename still works).

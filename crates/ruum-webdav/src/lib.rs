@@ -34,6 +34,8 @@
 //!   `Content-Disposition: attachment` and send active types (HTML, SVG, XML, scripts) as
 //!   `application/octet-stream` ([`content_safety`]). So no script runs on the sibling host
 //!   (it could otherwise set cookies for the parent domain).
+//! - `If`, `If-Match`, `If-None-Match` and `If-Unmodified-Since` hold for every method that changes
+//!   something, and the step that makes the change compares them again ([`cond`]).
 //! - Not supported in step 1: partial PUT (`Content-Range`) and PATCH, PROPPATCH of dead
 //!   properties, links and typed nodes (they are not listed).
 
@@ -47,19 +49,18 @@ mod ops;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::any;
 use dav_server::fakels::FakeLs;
 use dav_server::{DavHandler, DavMethod, DavMethodSet};
 use ruum_core::Services;
-use ruum_core::authz::Permission;
+use ruum_core::actor::Context;
 use ruum_core::blobs::Disposition;
 use ruum_core::blobs::signed::{CONTENT_CSP, disposition_header, passive_content_type};
 use ruum_core::error::ErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub use auth::REALM;
 pub use file::{
@@ -166,15 +167,16 @@ fn content_safety(method: &Method, path: &str, res: &mut Response) {
     {
         return;
     }
+    let partial = res.status() == StatusCode::PARTIAL_CONTENT;
     let h = res.headers_mut();
     let ct = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    // Multi-range 206 responses carry a boundary in `multipart/byteranges`; keep it intact so
-    // clients can parse the parts while CSP, nosniff and attachment still protect browsers.
-    let keep_byteranges = res.status() == StatusCode::PARTIAL_CONTENT
+    // An answer with several ranges is `multipart/byteranges` with a boundary, and nobody can read it
+    // without. It is no active type, and it has the other headers as well.
+    let keep_byteranges = partial
         && ct
             .split(';')
             .next()
@@ -217,94 +219,69 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
             .await
         }
         _ => {
-            // Partial PUT (`Content-Range`) is not supported: refuse before `dav-server` can
-            // open or create any file.
+            // A partial PUT is not supported. `dav-server` would open the file for it, and make
+            // one when there is none.
             if method == Method::PUT && req.headers().contains_key(header::CONTENT_RANGE) {
                 return error::status(StatusCode::NOT_IMPLEMENTED);
             }
-            // RFC 4918 section 9.3.1: MKCOL with an unsupported request body fails with 415 and
-            // creates nothing.
-            let req = if method.as_str() == "MKCOL" {
-                let (parts, body) = req.into_parts();
-                match axum::body::to_bytes(body, 1).await {
-                    Ok(b) if b.is_empty() => Request::from_parts(parts, Body::empty()),
-                    _ => return error::status(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-                }
-            } else {
-                req
+            let mut creds = Creds {
+                ctx: ctx.clone(),
+                hold: cond::Hold::default(),
             };
-            let mut creds = Creds::new(ctx.clone());
             if matches!(method.as_str(), "PUT" | "MKCOL" | "LOCK") {
-                let cond = match cond::Conditions::parse(req.headers()) {
-                    Ok(c) => c,
-                    Err(code) => return error::status(code),
-                };
-                if !cond.is_empty() {
-                    let Some(path) = ops::dav_path(req.uri().path()) else {
-                        return error::status(StatusCode::BAD_REQUEST);
-                    };
-                    let target = match fs::resolve(&st.services, &ctx, &path).await {
-                        Ok(n) => Some(n),
-                        Err(ruum_core::Error::Api(e)) if e.code == ErrorCode::NotFound => None,
-                        Err(e) => return error::response(&e),
-                    };
-                    if let Some(ref node) = target {
-                        if let Err(e) = ruum_core::authz::require(
-                            &*st.services.authz,
-                            &*st.services.nodes,
-                            &ctx,
-                            node.id,
-                            Permission::Edit,
-                        )
-                        .await
-                        {
-                            return error::response(&e);
-                        }
-                    } else if let Ok((parent, _)) =
-                        fs::resolve_parent(&st.services, &ctx, &path).await
-                        && let Err(e) = ruum_core::authz::require(
-                            &*st.services.authz,
-                            &*st.services.nodes,
-                            &ctx,
-                            parent.id,
-                            Permission::Edit,
-                        )
-                        .await
-                    {
-                        return error::response(&e);
-                    }
-                    if let Err(err) = cond
-                        .evaluate(&st.services, &ctx, &path, target.as_ref())
-                        .await
-                    {
-                        return match err {
-                            cond::CondError::Status(code) => error::status(code),
-                            cond::CondError::Core(e) => error::response(&e),
-                        };
-                    }
-                    if let Some(ref node) = target
-                        && cond.requires_unchanged_revision(&path, &path)
-                    {
-                        creds.if_revision = Some(node.revision);
-                    }
-                    creds.require_exists = cond.requires_exists();
-                    creds.require_absent = cond.requires_absent();
+                match hold(st, &ctx, req.uri(), req.headers()).await {
+                    Ok(h) => creds.hold = h,
+                    Err(res) => return *res,
                 }
             }
-            let override_status = Arc::clone(&creds.override_status);
+            let hold = creds.hold.clone();
             let principal = ctx.actor.actor.id.0.to_string();
             let res = st
                 .dav
                 .handle_guarded(req, principal, creds)
                 .await
                 .map(Body::new);
-            let code = override_status.load(Ordering::Acquire);
-            if code != 0
-                && let Ok(status) = StatusCode::from_u16(code)
-            {
-                return error::status(status);
+            // A condition that held before the body came, and not at the commit.
+            if hold.failed() {
+                return error::status(StatusCode::PRECONDITION_FAILED);
             }
             res
         }
     }
+}
+
+/// Compares the conditions of a request that `dav-server` handles with the node at its path, and says
+/// what the change must still find when it commits. `dav-server` compares them too, but not as
+/// strictly: it does not refuse a header that it cannot read, for example.
+async fn hold(
+    st: &DavState,
+    ctx: &Context,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<cond::Hold, Box<Response>> {
+    let refuse = |code| Box::new(error::status(code));
+    let conditions = cond::Conditions::parse(headers).map_err(refuse)?;
+    let path = ops::dav_path(uri.path()).ok_or_else(|| refuse(StatusCode::BAD_REQUEST))?;
+    let node = if conditions.need_node() {
+        match fs::resolve(&st.services, ctx, &path).await {
+            Ok(n) => Some(n),
+            Err(ruum_core::Error::Api(e)) if e.code == ErrorCode::NotFound => None,
+            Err(e) => return Err(Box::new(error::response(&e))),
+        }
+    } else {
+        None
+    };
+    let target = cond::At {
+        path: &path,
+        node: node.as_ref(),
+    };
+    let held = conditions
+        .check(target, None)
+        .ok_or_else(|| refuse(StatusCode::PRECONDITION_FAILED))?;
+    Ok(cond::Hold {
+        revision: node.filter(|_| held.target).map(|n| n.revision),
+        existing: conditions.need_existing(),
+        absent: conditions.need_absent(),
+        ..Default::default()
+    })
 }

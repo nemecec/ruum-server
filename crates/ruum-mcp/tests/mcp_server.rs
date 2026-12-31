@@ -834,6 +834,14 @@ async fn bound_token_refuses_mismatched_ruum_tenant_header() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"]["code"], "permission_denied");
 
+    // Two headers are refused, also when one names the right tenant.
+    let both = [
+        ("ruum-tenant", own_tenant.as_str()),
+        ("ruum-tenant", other_tenant.as_str()),
+    ];
+    let (status, _, body) = rpc(&w.app, Some(&w.agent_token), &both, init()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
     // A malformed Ruum-Tenant header is refused with 400 bad_request.
     let (status, _, body) = rpc(
         &w.app,
@@ -875,7 +883,13 @@ async fn read_file_and_untrusted_tools_mark_content_trust() {
     .await;
     assert_eq!(r["isError"], json!(false), "{r}");
 
-    let r = call(&w.app, &w.agent_token, "read_file", json!({"node_id": file})).await;
+    let r = call(
+        &w.app,
+        &w.agent_token,
+        "read_file",
+        json!({"node_id": file}),
+    )
+    .await;
     assert_eq!(r["isError"], json!(false), "{r}");
     assert_eq!(r["structuredContent"]["content_trust"], "untrusted", "{r}");
     assert_eq!(r["structuredContent"]["content"], "hello world", "{r}");
@@ -884,6 +898,14 @@ async fn read_file_and_untrusted_tools_mark_content_trust() {
         meta_text.contains("\"content_trust\":\"untrusted\""),
         "meta block must mark content_trust: {meta_text}"
     );
+
+    // An error can quote a name.
+    let missing = json!({"path": "no such file"});
+    let r = call(&w.app, &w.agent_token, "get_node_by_path", missing).await;
+    assert_eq!(error_code(&r), "not_found", "{r}");
+    assert_eq!(r["structuredContent"]["content_trust"], "untrusted", "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("content_trust: untrusted"), "{text}");
 
     // Tenant and member listings also carry content_trust: untrusted.
     for (tool, args) in [
@@ -904,12 +926,18 @@ async fn read_file_and_untrusted_tools_mark_content_trust() {
 async fn non_uuid_path_argument_and_oversized_mcp_body_are_refused() {
     let w = world().await;
     // `get_node` validates `node_id` as a UUID instead of resolving `/v1/nodes/root`.
-    let r = call(&w.app, &w.agent_token, "get_node", json!({"node_id": "root"})).await;
+    let r = call(
+        &w.app,
+        &w.agent_token,
+        "get_node",
+        json!({"node_id": "root"}),
+    )
+    .await;
     assert_eq!(error_code(&r), "validation_failed", "{r}");
     assert_eq!(r["structuredContent"]["status"], json!(422), "{r}");
 
     // Oversized HTTP body on `/mcp` is refused with 413 Payload Too Large.
-    let too_big = vec![b' '; ruum_mcp::MAX_MCP_BODY_BYTES + 1];
+    let too_big = vec![b' '; ruum_mcp::MAX_BODY_BYTES + 1];
     let req = Request::builder()
         .method("POST")
         .uri("/mcp")

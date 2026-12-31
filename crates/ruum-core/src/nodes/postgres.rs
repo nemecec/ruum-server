@@ -1892,8 +1892,7 @@ impl NodeStore for PgNodeStore {
     ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        let src0 = self.live(ctx, id).await?;
-        rules::check_revision(&src0.node, if_revision)?;
+        self.live(ctx, id).await?;
         self.require(ctx, id, Role::View).await?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx, req.parent_id).await?;
@@ -1960,10 +1959,18 @@ impl NodeStore for PgNodeStore {
             lock_tree(&mut t.tx, ctx.tenant).await?;
             t
         };
-        load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
+        // With `if_revision` the source is locked too, until the copy has committed: what was read
+        // above is the content of that revision. Two nodes are locked in the order of their IDs.
+        let mut locked = vec![req.parent_id];
         if if_revision.is_some() {
-            let src = load_live(&mut t.tx, ctx.tenant, id).await?;
-            rules::check_revision(&src.node, if_revision)?;
+            locked.push(id);
+            locked.sort_unstable();
+        }
+        for n in locked {
+            let row = load_live(&mut t.tx, ctx.tenant, n).await?;
+            if n == id {
+                rules::check_revision(&row.node, if_revision)?;
+            }
         }
         let root_name = pick_name(
             &mut t.tx,

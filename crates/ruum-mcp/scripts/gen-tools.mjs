@@ -125,9 +125,10 @@ for (const t of toolsDoc.tools) {
     if (p.in === 'cookie') continue;
     const prop = p.in === 'header' ? snake(p.name) : p.name;
     const schema = resolveSchema(p.schema ?? { type: 'string' });
-    if (t.name === 'get_node_by_path' && p.name === 'path') {
-      schema.description =
-        'Names separated by `/`, not percent-encoded (the tool encodes each segment).';
+    if (p.in === 'path' && p.name === 'path') {
+      // The server encodes a node path itself (dispatch.rs), so the text of the REST parameter,
+      // which asks for encoded names, does not hold for the tool.
+      schema.description = 'Names separated by `/`, as they are: not percent-encoded.';
     } else if (p.description && !schema.description) {
       schema.description = p.description.trim();
     }
@@ -159,9 +160,10 @@ for (const t of toolsDoc.tools) {
   }
   const input_schema = { type: 'object', properties, additionalProperties: false };
   if (required.length) input_schema.required = required;
+  // The behaviour hints (see the head of tools.yaml).
   const readOnly = method === 'get';
   if (readOnly && (t.destructive === true || t.idempotent === false || t.open_world === true)) {
-    throw new Error(`tool ${t.name}: GET tool cannot override read-only hints`);
+    throw new Error(`tool ${t.name}: a GET only reads`);
   }
   const destructive = readOnly ? false : (t.destructive ?? true);
   const idempotent = readOnly ? true : (t.idempotent ?? method === 'delete');

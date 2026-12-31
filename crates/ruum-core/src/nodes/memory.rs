@@ -392,7 +392,7 @@ impl MemoryNodeStore {
         self.set_head_if_revision(ctx, id, head, size, None)
     }
 
-    /// [`Self::set_head`] checked atomically against `if_revision` under the store lock.
+    /// [`Self::set_head`]; with `if_revision` only while that is the revision of the live node.
     pub fn set_head_if_revision(
         &self,
         ctx: &Context,
@@ -823,16 +823,6 @@ fn touch(node: &mut Node, ctx: &Context) {
 
 #[async_trait]
 impl crate::versions::HeadUpdate for MemoryNodeStore {
-    async fn set_head(
-        &self,
-        ctx: &Context,
-        node: NodeId,
-        version: VersionId,
-        size_bytes: i64,
-    ) -> Result<Node> {
-        MemoryNodeStore::set_head(self, ctx, node, Some(version), size_bytes)
-    }
-
     async fn set_head_if_revision(
         &self,
         ctx: &Context,
@@ -1536,8 +1526,7 @@ impl NodeStore for MemoryNodeStore {
     ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        let src0 = self.live(ctx.tenant, id)?;
-        rules::check_revision(&src0.node, if_revision)?;
+        self.live(ctx.tenant, id)?;
         self.require(ctx, id, Role::View).await?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx.tenant, req.parent_id)?;

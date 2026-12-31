@@ -3,9 +3,9 @@
 //!
 //! [`Transfers::open_content`]: ruum_core::blobs::Transfers::open_content
 
+use crate::cond::Hold;
 use crate::error::fs_error;
 use crate::fs::Meta;
-use axum::http::StatusCode;
 use bytes::{Buf, Bytes};
 use dav_server::fs::{DavFile, DavMetaData, FsError, FsFuture, FsResult};
 use futures::stream::BoxStream;
@@ -21,7 +21,6 @@ use ruum_core::tenants::limits::{plan_limits, tenant_limits};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
@@ -416,14 +415,8 @@ pub(crate) struct Writer {
     spool_dir: Option<PathBuf>,
     /// Reservation against the shared WebDAV spool budget.
     spool_guard: Option<SpoolGuard>,
-    /// Atomic node revision precondition enforced at commit time.
-    if_revision: Option<i64>,
-    /// True when conditional headers required the target to exist (`If-Match`).
-    require_exists: bool,
-    /// True when conditional headers required the target not to exist (`If-None-Match`).
-    require_absent: bool,
-    /// Shared status override for reporting `412 Precondition Failed` out of `dav-server`.
-    override_status: Option<Arc<AtomicU16>>,
+    /// What the conditions of the request need at the commit.
+    hold: Hold,
     spool: Option<tokio::fs::File>,
     written: u64,
     done: Option<Node>,
@@ -447,10 +440,7 @@ pub(crate) struct WriteOpts {
     pub max_quota: Option<u64>,
     pub spool_dir: Option<PathBuf>,
     pub spool_guard: Option<SpoolGuard>,
-    pub if_revision: Option<i64>,
-    pub require_exists: bool,
-    pub require_absent: bool,
-    pub override_status: Option<Arc<AtomicU16>>,
+    pub hold: Hold,
 }
 
 impl Writer {
@@ -481,10 +471,7 @@ impl Writer {
                 max_quota: Some(0),
                 spool_dir: None,
                 spool_guard: None,
-                if_revision: None,
-                require_exists: false,
-                require_absent: false,
-                override_status: None,
+                hold: Hold::default(),
             },
         );
         w.done = Some(node);
@@ -502,10 +489,7 @@ impl Writer {
             may_join: true,
             spool_dir: opts.spool_dir,
             spool_guard: opts.spool_guard,
-            if_revision: opts.if_revision,
-            require_exists: opts.require_exists,
-            require_absent: opts.require_absent,
-            override_status: opts.override_status,
+            hold: opts.hold,
             spool: None,
             written: 0,
             done: None,
@@ -513,9 +497,18 @@ impl Writer {
         }
     }
 
-    fn record_precondition_failed(&self) {
-        if let Some(slot) = &self.override_status {
-            slot.store(StatusCode::PRECONDITION_FAILED.as_u16(), Ordering::Release);
+    /// The error of a commit. When a condition of the request no longer held, it is noted.
+    fn commit_error(&self, e: &ruum_core::Error) -> FsError {
+        let failed = matches!(e, ruum_core::Error::Api(api) if match api.code {
+            ErrorCode::PreconditionFailed => true,
+            ErrorCode::NameTaken => self.hold.absent,
+            ErrorCode::NotFound => self.hold.existing || self.hold.revision.is_some(),
+            _ => false,
+        });
+        if failed {
+            self.hold.fail()
+        } else {
+            fs_error(e)
         }
     }
 
@@ -524,11 +517,6 @@ impl Writer {
         if let Some(guard) = self.spool_guard.as_mut() {
             guard.release_bytes();
         }
-    }
-
-    /// The stored node, after `flush`.
-    pub fn into_node(self) -> Option<Node> {
-        self.done
     }
 
     fn name(&self) -> &str {
@@ -593,7 +581,7 @@ impl Writer {
         Ok(())
     }
 
-    async fn commit(&mut self) -> FsResult<()> {
+    pub(crate) async fn commit(&mut self) -> FsResult<()> {
         if self.done.is_some() {
             return Ok(());
         }
@@ -644,7 +632,7 @@ impl Writer {
                 },
             )
             .await
-            .map_err(|e| fs_error(&e))?;
+            .map_err(|e| self.commit_error(&e))?;
         let result = async {
             if let Some(f) = file {
                 let at: HashMap<Hash, &Cut> = chunks.iter().map(|c| (c.chunk.hash, c)).collect();
@@ -658,31 +646,18 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            // Check `if_revision` atomically in the commit step when conditional headers constrain
-            // the target, and pass `seen` so an unconditional concurrent save stays in the history
-            // (card FILES-SAFE, FILES-5).
+            // `dav-server` compares the conditions of the request before the body is read. The
+            // revision that they need is compared again here, in the step that makes the version
+            // (`Hold`). Without a condition, a save that came meanwhile must stay in the history,
+            // so this one does not join it (card FILES-SAFE, FILES-5). The revision changes with
+            // every save, also a joined one.
             let seen = match &self.target {
                 Target::Existing(n) => Some(n.revision),
                 Target::New { .. } => None,
             };
-            t.complete_upload_checked(&self.ctx, upload.id, seen, self.if_revision)
+            t.complete_upload_checked(&self.ctx, upload.id, seen, self.hold.revision)
                 .await
-                .map_err(|e| {
-                    let is_precondition = matches!(
-                        &e,
-                        ruum_core::Error::Api(api)
-                            if matches!(
-                                api.code,
-                                ErrorCode::PreconditionFailed | ErrorCode::VersionMismatch
-                            ) || (api.code == ErrorCode::NameTaken && self.require_absent)
-                                || (api.code == ErrorCode::NotFound
-                                    && (self.require_exists || self.if_revision.is_some()))
-                    );
-                    if is_precondition {
-                        self.record_precondition_failed();
-                    }
-                    fs_error(&e)
-                })
+                .map_err(|e| self.commit_error(&e))
         }
         .await;
         // The temporary spool file has been closed; release the spool budget now.
@@ -825,10 +800,10 @@ fn cut(mut file: std::fs::File, p: &ChunkingParams) -> FsResult<(Vec<Cut>, Optio
     ))
 }
 
-/// Writes the head content of the file `from` as a new head version of the file `to`, through
-/// the upload flow. Always a version of its own, so the old content of `to` stays in its history.
-/// Chunks the tenant already has are not stored again, so for the usual case (the same chunking) no
-/// chunk is written. Returns `to` after the write.
+/// Reads the head content of the file `from` into a [`Writer`] that makes it a new version of the
+/// file `to` when the caller commits it, through the upload flow. Always a version of its own, so
+/// the old content of `to` stays in its history. Chunks the tenant already has are not stored again,
+/// so for the usual case (the same chunking) no chunk is written.
 ///
 /// The core traits have no call that reads the chunk list of a version, so the content is read
 /// and cut again here; with one, this could send the chunk list without reading the bytes.
@@ -838,8 +813,7 @@ pub(crate) async fn copy_content(
     from: &Node,
     to: Node,
     opts: WriteOpts,
-    if_src_revision: Option<i64>,
-) -> FsResult<Node> {
+) -> FsResult<Writer> {
     let mut w = Writer::existing(s.clone(), ctx.clone(), to, opts);
     w.may_join = false;
     if from.head_version.is_some() {
@@ -855,20 +829,7 @@ pub(crate) async fn copy_content(
     } else {
         w.expected = Some(0);
     }
-    if let Some(expected_rev) = if_src_revision {
-        let current = s.nodes.get(ctx, from.id).await.map_err(|e| {
-            if matches!(&e, ruum_core::Error::Api(api) if api.code == ErrorCode::NotFound) {
-                w.record_precondition_failed();
-            }
-            fs_error(&e)
-        })?;
-        if current.revision != expected_rev {
-            w.record_precondition_failed();
-            return Err(FsError::GeneralFailure);
-        }
-    }
-    w.commit().await?;
-    w.into_node().ok_or(FsError::GeneralFailure)
+    Ok(w)
 }
 
 /// The MIME type of a file, from the extension of its name.
@@ -1041,10 +1002,7 @@ mod tests {
                 max_quota: Some(16),
                 spool_dir: None,
                 spool_guard: Some(guard),
-                if_revision: None,
-                require_exists: false,
-                require_absent: false,
-                override_status: None,
+                hold: Hold::default(),
             },
         );
         assert!(writer.write(&[b'a'; 10]).await.is_ok());

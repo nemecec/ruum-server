@@ -328,36 +328,28 @@ impl MemoryContentStore {
         coalesce: bool,
         expected: Option<Expected>,
     ) -> Result<ContentWritten> {
-        self.commit_with_revision(
-            ctx,
-            node,
-            manifest,
-            content_type,
-            restored_from,
-            coalesce,
-            expected,
-            None,
-        )
-        .await
+        let how = (restored_from, coalesce);
+        self.commit_checked(ctx, node, manifest, content_type, how, expected, None)
+            .await
     }
 
-    /// [`Self::commit`] with an atomic node revision check (`if_revision`). When `if_revision` is
-    /// `Some(r)`, coalescing is disabled and the node's revision must still equal `r` when the head
-    /// is updated; otherwise the tentative version is removed and `precondition_failed` is returned.
+    /// [`Self::commit`] (`how` is `restored_from` and `coalesce`) that holds only while the node
+    /// revision is `if_revision`. The nodes have their own lock, so the revision is compared when the
+    /// head is set, and a version that did not become the head is taken out again.
     #[allow(clippy::too_many_arguments)]
-    async fn commit_with_revision(
+    async fn commit_checked(
         &self,
         ctx: &Context,
         node: Node,
         manifest: Manifest,
         content_type: Option<String>,
-        restored_from: Option<VersionId>,
-        coalesce: bool,
+        (restored_from, coalesce): (Option<VersionId>, bool),
         expected: Option<Expected>,
         if_revision: Option<i64>,
     ) -> Result<ContentWritten> {
         let policy = self.policy(ctx.tenant).await;
         let now = crate::now();
+        // A save that joined the head could not be taken out again.
         let coalesce = coalesce && if_revision.is_none();
         let (version, previous, coalesced) = {
             let mut st = self.lock();
@@ -420,40 +412,35 @@ impl MemoryContentStore {
                 }
             }
         };
-        let node = match &self.deps.heads {
+        if if_revision.is_none() {
+            crate::identity::idempotency::store_committed();
+        }
+        let set = match &self.deps.heads {
             Some(h) => {
-                match h
-                    .set_head_if_revision(ctx, node.id, version.id, version.size_bytes, if_revision)
+                h.set_head_if_revision(ctx, node.id, version.id, version.size_bytes, if_revision)
                     .await
-                {
-                    Ok(n) => n,
-                    Err(e) => {
-                        if !coalesced {
-                            let mut st = self.lock();
-                            st.versions.remove(&version.id);
-                            if let Some(ids) = st.by_node.get_mut(&node.id) {
-                                ids.retain(|id| *id != version.id);
-                            }
-                        }
-                        return Err(e);
-                    }
-                }
             }
-            None => {
-                if if_revision.is_some_and(|r| r != node.revision) {
-                    if !coalesced {
-                        let mut st = self.lock();
-                        st.versions.remove(&version.id);
-                        if let Some(ids) = st.by_node.get_mut(&node.id) {
-                            ids.retain(|id| *id != version.id);
-                        }
+            None if if_revision.is_some_and(|r| r != node.revision) => {
+                Err(logic::precondition_failed())
+            }
+            None => Ok(self.patched(node.clone())),
+        };
+        let node = match set {
+            Ok(n) => n,
+            Err(e) => {
+                if if_revision.is_some() {
+                    let mut st = self.lock();
+                    st.versions.remove(&version.id);
+                    if let Some(ids) = st.by_node.get_mut(&node.id) {
+                        ids.retain(|id| *id != version.id);
                     }
-                    return Err(logic::precondition_failed());
                 }
-                self.patched(node)
+                return Err(e);
             }
         };
-        crate::identity::idempotency::store_committed();
+        if if_revision.is_some() {
+            crate::identity::idempotency::store_committed();
+        }
         let (event, data) = match restored_from {
             Some(_) => (
                 EventType::VersionRestored,
@@ -820,15 +807,6 @@ impl Transfers for MemoryContentStore {
         Ok(())
     }
 
-    async fn complete_upload_since(
-        &self,
-        ctx: &Context,
-        id: UploadId,
-        seen: Option<i64>,
-    ) -> Result<ContentWritten> {
-        self.complete_upload_checked(ctx, id, seen, None).await
-    }
-
     async fn complete_upload_checked(
         &self,
         ctx: &Context,
@@ -869,19 +847,16 @@ impl Transfers for MemoryContentStore {
                 coalesce,
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
-                if if_revision.is_some_and(|r| r != node.revision) {
-                    return Err(logic::precondition_failed());
-                }
                 let unchanged = seen.is_none_or(|r| r == node.revision);
-                self.commit_with_revision(
+                self.commit_checked(
                     ctx,
                     node,
                     manifest,
                     u.content_type.clone(),
-                    None,
-                    if_revision.is_none()
-                        && logic::may_join_head(*coalesce, *base_version)
-                        && unchanged,
+                    (
+                        None,
+                        logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    ),
                     base_version.map(|version| Expected {
                         version,
                         refused: logic::version_mismatch,

@@ -57,20 +57,25 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppTrace.spans.app_name",
     "AppTrace.spans.attributes",
     "AppTrace.spans.name",
-    "AuditEntry.data",               // old and new names, labels, reasons
+    "AuditEntry.data", // old and new names, labels, reasons
+    "AuditEntry.on_behalf_of_display_name",
     "AuditEntry.user_agent",         // sent by the client
     "BatchItemResult.error.message", // can quote a name
-    "ClassSuggestion.reason",        // `suggestColumnClasses` (review-K-1 N-6)
-    "ColumnRef.column",              // identifiers made by migrations
+    "Change.on_behalf_of_display_name",
+    "ClassSuggestion.reason", // `suggestColumnClasses` (review-K-1 N-6)
+    "ColumnRef.column",       // identifiers made by migrations
     "ColumnRef.schema",
     "ColumnRef.table",
     "DatabaseAccessGrant.agent_display_name",
+    "DatabaseAccessGrant.granted_by_display_name",
     "DatabaseAccessGrant.reason", // the agent's reason of an approved request
     "DatabaseApproval.comment",   // people write it; marked too (backlog 2026-11-09 S-15)
+    "DatabaseApproval.decided_by_display_name",
     "DatabaseApproval.migration_name",
     "DatabaseApproval.statement",
     "DatabaseApproval.tables", // names that the agent's statement gives
-    "DatabaseColumn.type",     // can be a tenant-defined type name
+    "DatabaseColumn.confirmed_by_display_name",
+    "DatabaseColumn.type", // can be a tenant-defined type name
     "DatabaseManifest.data_classes.propertyNames", // column names (backlog 2026-11-09 S-15)
     "DatabaseManifest.migrations",
     "DatabaseMigration.closed_to_public", // names of tables and routines
@@ -99,13 +104,16 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "IssueContent.body",
     "IssueContent.fields",
     "IssueContent.title",
+    "IssueEvent.browser",
     "IssueEvent.error",
     "IssueEvent.route",
     "IssueReceipt.issue_title",
     "IssueReport.browser",
+    "IssueReport.choices.field",
     "IssueReport.revealed",
     "IssueReport.route",
     "JournalEntry.data", // names, labels
+    "JournalEntry.on_behalf_of_display_name",
     "Me.on_behalf_of_display_name",
     "Member.display_name",
     "Node.name",
@@ -113,7 +121,8 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "OAuthClient.client_name", // dynamic client registration
     "PlannedColumn.type",
     "PrincipalRef.display_name", // an agent's name
-    "QueryResult.rows",          // also `content_trust: untrusted` on the wire
+    "ProjectPublicationItem.public_schema",
+    "QueryResult.rows", // also `content_trust: untrusted` on the wire
     "RestorePoint.label",
     "ResultColumn.name",
     "ResultColumn.source.column",
@@ -128,12 +137,15 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "TelemetryField.suggestion_reason",
     "Template.description",
     "Template.name",
+    "TemplateSetup.open_placeholders",
     "TemplateSetup.steps.message",
+    "TemplateSetup.steps.name",
     "Tenant.name",
     "Upload.content_type",
     "User.display_name",
     "Version.content_type",
     "Version.label", // `setVersionLabel`, `updateDatabaseManifest`
+    "Version.on_behalf_of_display_name",
 ];
 
 /// Keys that only structure a schema; they are left out of a field's name.

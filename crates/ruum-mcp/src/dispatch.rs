@@ -5,7 +5,8 @@
 //! in read mode). The answer becomes the tool result: the JSON body on success, and on failure a
 //! result with `isError: true` that carries the Ruum error body and the HTTP status (and
 //! `retry_after`, the seconds of the `Retry-After` header, when the API sent one: an agent cannot
-//! read the headers).
+//! read the headers). An answer that can carry text of another person or system says
+//! `content_trust: untrusted`, also a file and an error.
 
 use crate::catalog::{BodyKind, ParamIn, ToolSpec};
 use axum::Router;
@@ -20,8 +21,6 @@ use tower::ServiceExt as _;
 
 /// The largest file that `read_file` returns inline (bytes before base64).
 pub const MAX_INLINE_READ: usize = 4 * 1024 * 1024;
-/// The largest base64 string that can decode to [`ruum_core::blobs::MAX_PUT_CONTENT_BYTES`].
-pub const MAX_BASE64_WRITE: usize = ruum_core::blobs::MAX_PUT_CONTENT_BYTES.div_ceil(3) * 4;
 /// The largest JSON answer a tool takes from the API.
 const MAX_JSON_ANSWER: usize = 16 * 1024 * 1024;
 
@@ -164,13 +163,9 @@ pub fn build_request(
                 "base64" => {
                     let trimmed = content.trim();
                     check_base64_size(trimmed)?;
-                    let decoded = BASE64
+                    BASE64
                         .decode(trimmed)
-                        .map_err(|_| invalid("content", "is not valid base64"))?;
-                    if decoded.len() > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
-                        return Err(write_too_large());
-                    }
-                    decoded
+                        .map_err(|_| invalid("content", "is not valid base64"))?
                 }
                 _ => return Err(invalid("encoding", "must be utf8 or base64")),
             };
@@ -243,20 +238,17 @@ fn write_too_large() -> ApiError {
     .with_hint("for larger files use the REST upload operations or the ruum CLI")
 }
 
-/// Refuses base64 content whose decoded size exceeds [`ruum_core::blobs::MAX_PUT_CONTENT_BYTES`]
-/// before decoding.
-fn check_base64_size(trimmed: &str) -> Result<(), ApiError> {
-    if trimmed.len() > MAX_BASE64_WRITE {
-        return Err(write_too_large());
-    }
-    let pad = trimmed
+/// Refuses base64 text that decodes to more than [`ruum_core::blobs::MAX_PUT_CONTENT_BYTES`]. The
+/// size follows from the length of the text, so nothing is decoded for it.
+fn check_base64_size(text: &str) -> Result<(), ApiError> {
+    let pad = text
         .bytes()
         .rev()
         .take(2)
         .take_while(|&b| b == b'=')
         .count();
-    let est = (trimmed.len() / 4) * 3;
-    if est.saturating_sub(pad) > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
+    let size = (text.len() / 4 * 3).saturating_sub(pad);
+    if size > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
         return Err(write_too_large());
     }
     Ok(())
@@ -444,6 +436,8 @@ fn error_result_with(
     if let Some(h) = &e.hint {
         text.push_str(&format!("\nhint: {h}"));
     }
+    // The message can quote a name that somebody else wrote (`Error.error.message` in the contract).
+    text.push_str("\ncontent_trust: untrusted");
     if let Some(r) = reference {
         body["error"]["reference"] = json!(r);
         text.push_str(&format!("\nreference: {r}"));
@@ -549,14 +543,10 @@ mod tests {
         let spec = c.get("query_database").unwrap();
         let id = uuid::Uuid::now_v7().to_string();
         let has_key = |body: Value| {
-            build_request(
-                &caller(),
-                spec,
-                args(json!({"node_id": id, "body": body})),
-            )
-            .unwrap()
-            .headers()
-            .contains_key(ruum_api::IDEMPOTENCY_HEADER)
+            build_request(&caller(), spec, args(json!({"node_id": id, "body": body})))
+                .unwrap()
+                .headers()
+                .contains_key(ruum_api::IDEMPOTENCY_HEADER)
         };
         assert!(!has_key(json!({"sql": "select 1"})));
         assert!(!has_key(json!({"sql": "select 1", "mode": "read"})));
@@ -609,9 +599,10 @@ mod tests {
         let c = Catalog::load();
         let spec = c.get("write_file").unwrap();
         let id = uuid::Uuid::now_v7().to_string();
-        // Oversized invalid base64: fails with PayloadTooLarge rather than ValidationFailed,
-        // confirming the size check runs before base64 decoding.
-        let over_b64 = "!".repeat(MAX_BASE64_WRITE + 4);
+        // The longest text with an allowed size, and text that is no base64 and longer: the size is
+        // the answer, so nothing was decoded.
+        let longest = ruum_core::blobs::MAX_PUT_CONTENT_BYTES.div_ceil(3) * 4;
+        let over_b64 = "!".repeat(longest + 4);
         let err = build_request(
             &caller(),
             spec,
@@ -620,8 +611,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::PayloadTooLarge);
 
-        // Exact boundary + 1 byte decoded (same encoded length as max, without `=` padding).
-        let boundary_over = "A".repeat(MAX_BASE64_WRITE);
+        // One byte too many: as long as the largest allowed text, but without its padding.
+        let boundary_over = "A".repeat(longest);
         let err = build_request(
             &caller(),
             spec,
@@ -630,7 +621,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::PayloadTooLarge);
 
-        // Oversized UTF-8 content.
+        // The largest allowed content passes.
+        let most = BASE64.encode(vec![0u8; ruum_core::blobs::MAX_PUT_CONTENT_BYTES]);
+        assert_eq!(most.len(), longest);
+        assert!(check_base64_size(&most).is_ok());
+
         let over_utf8 = "a".repeat(ruum_core::blobs::MAX_PUT_CONTENT_BYTES + 1);
         let err = build_request(
             &caller(),
@@ -657,8 +652,11 @@ mod tests {
         let res = file_result(StatusCode::OK, &headers, b"hello");
         let structured = res.structured_content.as_ref().expect("structured content");
         assert_eq!(structured["content_trust"], "untrusted");
-        let text = format!("{:?}", res.content);
-        assert!(text.contains("\"content_trust\":\"untrusted\""), "{text}");
+        // The client may show the text only.
+        let text = serde_json::to_value(&res.content).unwrap();
+        let meta = text[1]["text"].as_str().expect("metadata");
+        let meta: Value = serde_json::from_str(meta).unwrap();
+        assert_eq!(meta["content_trust"], "untrusted");
     }
 
     #[test]

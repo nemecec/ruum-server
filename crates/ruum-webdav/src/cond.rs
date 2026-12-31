@@ -1,593 +1,559 @@
-//! Conditional request evaluation for WebDAV mutating methods (RFC 9110 section 13,
-//! RFC 4918 section 10.4): `If`, `If-Match`, `If-None-Match` and `If-Unmodified-Since`.
+//! The conditions of a request that changes something: `If` (RFC 4918, section 10.4), `If-Match`,
+//! `If-None-Match` and `If-Unmodified-Since` (RFC 9110, section 13).
 //!
-//! - `If-Match` and entity-tags in `If` use strong comparison (weak `W/` tags never match).
-//! - `If-None-Match` uses weak comparison; on state-changing methods a match fails with `412`.
-//! - `If-Unmodified-Since` is ignored when `If-Match` is present (RFC 9110 section 13.2.2) and
-//!   compares whole seconds against the node's `updated_at`.
-//! - In `If`, `<DAV:no-lock>` never matches; other syntactically valid lock tokens match under
-//!   stateless `FakeLs`, while `Not` negates any single condition. Lists inside a resource group
-//!   are OR'd; conditions inside a list and distinct resource tags are AND'd.
+//! [`Conditions::check`] compares them with the nodes as they were read, and says of which nodes the
+//! revision must still be the same when the change commits ([`Held`]). The change itself compares
+//! that revision, in its own transaction ([`Hold`] carries it through `dav-server`).
+//!
+//! - `If-Match` and the entity tags in `If` use the strong comparison: `W/"x"` never matches.
+//!   `If-None-Match` uses the weak one. `If-Unmodified-Since` counts whole seconds, and only
+//!   without `If-Match`.
+//! - The `If` header holds when one of its lists holds, whatever resource each list is about (section
+//!   10.4.3); a list holds when all its conditions do.
+//! - Locks are fake, so each lock token counts as held, but not one of the `DAV:` namespace
+//!   (`<DAV:no-lock>`, section 10.4.8). This is what `dav-server` does too.
+//! - An entity tag of a resource that is neither the target nor the destination of the request cannot
+//!   be compared in the step of the change. A list with one does not hold.
+//! - A header that is not well formed, or that comes twice where one is allowed, is refused with
+//!   `400`. A date that is not valid is ignored, as RFC 9110 asks (section 13.1.4).
 
-use crate::fs::{etag, names, resolve};
+use crate::fs::{etag, names};
 use crate::ops::dav_path;
 use axum::http::{HeaderMap, StatusCode, Uri};
-use ruum_core::Services;
-use ruum_core::actor::Context;
-use ruum_core::error::{Error, ErrorCode};
+use dav_server::fs::FsError;
 use ruum_core::nodes::Node;
-use std::collections::BTreeMap;
-use time::{Date, Month, OffsetDateTime, Time};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A parsed entity-tag (`"abc"` or `W/"abc"`).
+/// The value of a header that may come once. `400` when it comes twice or is not text.
+pub(crate) fn single<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, StatusCode> {
+    let mut all = headers.get_all(name).iter();
+    let first = all.next();
+    if all.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    first
+        .map(|v| v.to_str().map(str::trim))
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+/// An entity tag: `"abc"` or `W/"abc"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EntityTag {
-    pub weak: bool,
-    pub opaque: String,
+struct EntityTag {
+    weak: bool,
+    opaque: String,
 }
 
 impl EntityTag {
-    fn strong_matches(&self, current: &str) -> bool {
-        !self.weak && self.opaque == current
+    fn matches_strongly(&self, node: &Node) -> bool {
+        !self.weak && self.opaque == etag(node)
     }
 
-    fn weak_matches(&self, current: &str) -> bool {
-        self.opaque == current
+    fn matches_weakly(&self, node: &Node) -> bool {
+        self.opaque == etag(node)
     }
 }
 
 /// The value of `If-Match` or `If-None-Match`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TagList {
+enum TagList {
     Any,
     Tags(Vec<EntityTag>),
 }
 
-/// One condition inside an `If` list.
+/// One condition of an `If` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum IfTermKind {
-    EntityTag(EntityTag),
-    StateToken(String),
+struct Term {
+    not: bool,
+    what: What,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IfTerm {
-    negated: bool,
-    kind: IfTermKind,
+enum What {
+    Token(String),
+    Tag(EntityTag),
 }
 
-/// One parenthesised conjunction `(...)` inside an `If` header.
+/// One list `(...)` of an `If` header, and the path of the resource it is about (`None`: the target
+/// of the request).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IfList(Vec<IfTerm>);
-
-/// One parsed `If` header (RFC 4918 section 10.4.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum IfHeader {
-    NoTag(Vec<IfList>),
-    Tagged(Vec<(String, Vec<IfList>)>),
+struct IfList {
+    path: Option<String>,
+    terms: Vec<Term>,
 }
 
-/// All conditional headers parsed from one HTTP request.
+impl IfList {
+    fn has_tag(&self) -> bool {
+        self.terms.iter().any(|t| matches!(t.what, What::Tag(_)))
+    }
+
+    /// Whether every condition holds for `node`, the resource of the list.
+    fn holds(&self, node: Option<&Node>) -> bool {
+        self.terms.iter().all(|t| {
+            let is = match &t.what {
+                What::Token(uri) => !uri
+                    .get(..4)
+                    .is_some_and(|ns| ns.eq_ignore_ascii_case("DAV:")),
+                What::Tag(tag) => node.is_some_and(|n| tag.matches_strongly(n)),
+            };
+            is != t.not
+        })
+    }
+}
+
+/// A path of the request and the live node there.
+#[derive(Clone, Copy)]
+pub(crate) struct At<'a> {
+    pub path: &'a str,
+    pub node: Option<&'a Node>,
+}
+
+/// The nodes whose revision the change must still find: a condition was true only of that revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub target: bool,
+    pub destination: bool,
+}
+
+/// The conditions of one request.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Conditions {
-    if_headers: Vec<IfHeader>,
+    if_lists: Option<Vec<IfList>>,
     if_match: Option<TagList>,
     if_none_match: Option<TagList>,
-    if_unmodified_since: Option<OffsetDateTime>,
-}
-
-/// Failure when evaluating parsed conditions.
-pub(crate) enum CondError {
-    Status(StatusCode),
-    Core(Error),
+    if_unmodified_since: Option<SystemTime>,
 }
 
 impl Conditions {
-    /// Parses `If`, `If-Match`, `If-None-Match` and `If-Unmodified-Since` from `headers`.
-    /// Malformed `If` syntax or non-UTF-8 conditional headers fail with `400 Bad Request`.
     pub(crate) fn parse(headers: &HeaderMap) -> Result<Self, StatusCode> {
-        let mut if_headers = Vec::new();
-        for v in headers.get_all("if") {
-            let s = v.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-            if_headers.push(parse_if_header(s)?);
-        }
-        let if_match = parse_tag_list_headers(headers, "if-match")?;
-        let if_none_match = parse_tag_list_headers(headers, "if-none-match")?;
-        let if_unmodified_since = match headers.get("if-unmodified-since") {
-            None => None,
-            Some(v) => v.to_str().ok().and_then(parse_http_date),
-        };
         Ok(Self {
-            if_headers,
-            if_match,
-            if_none_match,
-            if_unmodified_since,
+            if_lists: single(headers, "if")?.map(parse_if).transpose()?,
+            if_match: parse_tags(headers, "if-match")?,
+            if_none_match: parse_tags(headers, "if-none-match")?,
+            if_unmodified_since: single(headers, "if-unmodified-since")?
+                .and_then(|v| httpdate::parse_http_date(v).ok()),
         })
     }
 
-    /// True when no conditional header was sent.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.if_headers.is_empty()
-            && self.if_match.is_none()
-            && self.if_none_match.is_none()
-            && self.if_unmodified_since.is_none()
+    /// Whether a condition is about the node itself, and not only about lock tokens.
+    pub(crate) fn need_node(&self) -> bool {
+        self.if_match.is_some()
+            || self.if_none_match.is_some()
+            || self.if_unmodified_since.is_some()
+            || self.if_lists.iter().flatten().any(IfList::has_tag)
     }
 
-    /// True when `If-Match` requires the target resource to exist.
-    pub(crate) fn requires_exists(&self) -> bool {
+    /// `If-Match` holds only for something that exists.
+    pub(crate) fn need_existing(&self) -> bool {
         self.if_match.is_some()
     }
 
-    /// True when `If-None-Match` forbids creating over a resource that appears concurrently.
-    pub(crate) fn requires_absent(&self) -> bool {
-        self.if_none_match.is_some()
+    /// `If-None-Match: *` holds only for something that does not exist.
+    pub(crate) fn need_absent(&self) -> bool {
+        self.if_none_match == Some(TagList::Any)
     }
 
-    /// True when any condition asserts the current entity-tag or modification time of `path`,
-    /// so the write must fail with `412` if the node's revision changes before commit.
-    pub(crate) fn requires_unchanged_revision(&self, request_path: &str, path: &str) -> bool {
-        let is_request = same_path(request_path, path);
-        if is_request {
-            if matches!(self.if_match, Some(TagList::Tags(_))) {
-                return true;
-            }
-            if self.if_match.is_none() && self.if_unmodified_since.is_some() {
-                return true;
-            }
-            if matches!(self.if_none_match, Some(TagList::Tags(_))) {
-                return true;
-            }
+    /// Compares the conditions with the target of the request and, for MOVE and COPY, its
+    /// destination. `None`: a condition does not hold, so the answer is `412`.
+    pub(crate) fn check(&self, target: At<'_>, destination: Option<At<'_>>) -> Option<Held> {
+        let mut held = Held::default();
+        if let Some(lists) = &self.if_lists {
+            held = Self::check_if(lists, target, destination)?;
         }
-        for hdr in &self.if_headers {
-            match hdr {
-                IfHeader::NoTag(lists) if is_request => {
-                    if lists.iter().any(list_has_etag) {
-                        return true;
-                    }
+        match (&self.if_match, target.node) {
+            (Some(_), None) => return None,
+            (Some(TagList::Tags(tags)), Some(n)) => {
+                if !tags.iter().any(|t| t.matches_strongly(n)) {
+                    return None;
                 }
-                IfHeader::NoTag(_) => {}
-                IfHeader::Tagged(groups) => {
-                    for (tag_path, lists) in groups {
-                        if same_path(tag_path, path) && lists.iter().any(list_has_etag) {
-                            return true;
-                        }
+                held.target = true;
+            }
+            (Some(TagList::Any), Some(_)) => {}
+            (None, Some(n)) => {
+                if let Some(since) = self.if_unmodified_since {
+                    if seconds(n.updated_at.into()) > seconds(since) {
+                        return None;
                     }
+                    held.target = true;
                 }
             }
+            (None, None) => {}
         }
-        false
-    }
-
-    /// Evaluates every condition for a state-changing method on `request_path`.
-    pub(crate) async fn evaluate(
-        &self,
-        s: &Services,
-        ctx: &Context,
-        request_path: &str,
-        target: Option<&Node>,
-    ) -> Result<(), CondError> {
-        for hdr in &self.if_headers {
-            match hdr {
-                IfHeader::NoTag(lists) => {
-                    if !lists.iter().any(|l| eval_list(l, target)) {
-                        return Err(CondError::Status(StatusCode::PRECONDITION_FAILED));
-                    }
-                }
-                IfHeader::Tagged(groups) => {
-                    // Merge lists for the same resource path (OR within one resource, AND across
-                    // distinct resources).
-                    let mut by_path: BTreeMap<String, Vec<&IfList>> = BTreeMap::new();
-                    for (tag_path, lists) in groups {
-                        let key = canonical_path(tag_path);
-                        by_path.entry(key).or_default().extend(lists.iter());
-                    }
-                    for (tag_path, lists) in by_path {
-                        let resolved = if same_path(&tag_path, request_path) {
-                            target.cloned()
-                        } else {
-                            match resolve(s, ctx, &tag_path).await {
-                                Ok(n) => Some(n),
-                                Err(Error::Api(api)) if api.code == ErrorCode::NotFound => None,
-                                Err(e) => return Err(CondError::Core(e)),
-                            }
-                        };
-                        if !lists.iter().any(|l| eval_list(l, resolved.as_ref())) {
-                            return Err(CondError::Status(StatusCode::PRECONDITION_FAILED));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(im) = &self.if_match {
-            let matched = match (im, target) {
-                (TagList::Any, Some(_)) => true,
-                (TagList::Tags(tags), Some(node)) => {
-                    let cur = etag(node);
-                    tags.iter().any(|t| t.strong_matches(&cur))
-                }
-                _ => false,
-            };
-            if !matched {
-                return Err(CondError::Status(StatusCode::PRECONDITION_FAILED));
-            }
-        } else if let (Some(since), Some(node)) = (self.if_unmodified_since, target)
-            && node.updated_at.unix_timestamp() > since.unix_timestamp()
-        {
-            return Err(CondError::Status(StatusCode::PRECONDITION_FAILED));
-        }
-
-        if let (Some(inm), Some(node)) = (&self.if_none_match, target) {
-            let matched = match inm {
+        if let (Some(list), Some(n)) = (&self.if_none_match, target.node) {
+            // Nothing to hold when no tag matches: a later revision has a tag that nobody has seen.
+            let matches = match list {
                 TagList::Any => true,
-                TagList::Tags(tags) => {
-                    let cur = etag(node);
-                    tags.iter().any(|t| t.weak_matches(&cur))
-                }
+                TagList::Tags(tags) => tags.iter().any(|t| t.matches_weakly(n)),
             };
-            if matched {
-                return Err(CondError::Status(StatusCode::PRECONDITION_FAILED));
+            if matches {
+                return None;
             }
         }
+        Some(held)
+    }
 
-        Ok(())
+    fn check_if(lists: &[IfList], target: At<'_>, destination: Option<At<'_>>) -> Option<Held> {
+        let mut found = None;
+        for list in lists {
+            let (node, held) = match &list.path {
+                Some(p) if !same_path(p, target.path) => match destination {
+                    Some(d) if same_path(p, d.path) => {
+                        let held = Held {
+                            destination: true,
+                            ..Held::default()
+                        };
+                        (d.node, held)
+                    }
+                    _ if list.has_tag() => continue,
+                    _ => (None, Held::default()),
+                },
+                _ => {
+                    let held = Held {
+                        target: true,
+                        ..Held::default()
+                    };
+                    (target.node, held)
+                }
+            };
+            if !list.holds(node) {
+                continue;
+            }
+            // A list of lock tokens alone stays true whatever happens to the node.
+            if !list.has_tag() {
+                return Some(Held::default());
+            }
+            found = found.or(Some(held));
+        }
+        found
     }
 }
 
-fn list_has_etag(list: &IfList) -> bool {
-    list.0
-        .iter()
-        .any(|t| matches!(t.kind, IfTermKind::EntityTag(_)))
+/// What a PUT, MKCOL or LOCK must still find when it commits. It goes to the file system with the
+/// credentials, because `dav-server` compares the conditions before it reads the body, and it has no
+/// error for a condition that fails later: `failed` says so, and the answer becomes `412`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Hold {
+    /// The node revision of the file.
+    pub revision: Option<i64>,
+    /// Something exists at the path.
+    pub existing: bool,
+    /// Nothing exists at the path.
+    pub absent: bool,
+    pub failed: Arc<AtomicBool>,
 }
 
-fn eval_list(list: &IfList, node: Option<&Node>) -> bool {
-    list.0.iter().all(|term| {
-        let matched = match &term.kind {
-            IfTermKind::EntityTag(tag) => node.is_some_and(|n| tag.strong_matches(&etag(n))),
-            IfTermKind::StateToken(uri) => eval_state_token(uri),
+impl Hold {
+    /// Compares with the node that is at the path now.
+    pub(crate) fn check(&self, node: Option<&Node>) -> Result<(), FsError> {
+        let holds = match node {
+            Some(n) => !self.absent && self.revision.is_none_or(|r| r == n.revision),
+            None => !self.existing && self.revision.is_none(),
         };
-        if term.negated { !matched } else { matched }
-    })
-}
+        if holds { Ok(()) } else { Err(self.fail()) }
+    }
 
-/// Evaluates one state token under `FakeLs`. `<DAV:no-lock>` is defined by RFC 4918 section 10.4.8
-/// to never represent a held lock; other syntactically valid lock tokens are accepted because
-/// `FakeLs` does not persist locks.
-fn eval_state_token(uri: &str) -> bool {
-    !uri.eq_ignore_ascii_case("DAV:no-lock")
-}
+    /// Notes that a condition did not hold at the commit.
+    pub(crate) fn fail(&self) -> FsError {
+        self.failed.store(true, Ordering::Release);
+        FsError::GeneralFailure
+    }
 
-fn canonical_path(path: &str) -> String {
-    let parts = names(path);
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 }
 
+/// An HTTP date has whole seconds.
+fn seconds(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Whether two paths name the same node: names are unique without regard to case.
 fn same_path(a: &str, b: &str) -> bool {
-    let na = names(a);
-    let nb = names(b);
-    na.len() == nb.len()
-        && na
-            .iter()
-            .zip(nb.iter())
+    let (a, b) = (names(a), names(b));
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
             .all(|(x, y)| x.to_lowercase() == y.to_lowercase())
 }
 
-// ----------------------------------------------------------------------------- header parsers
-
-fn parse_tag_list_headers(headers: &HeaderMap, name: &str) -> Result<Option<TagList>, StatusCode> {
-    let mut raw = Vec::new();
+/// Parses `*` or a list of entity tags; more than one header of the name is one list.
+fn parse_tags(headers: &HeaderMap, name: &str) -> Result<Option<TagList>, StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    let mut values = Vec::new();
     for v in headers.get_all(name) {
-        raw.push(v.to_str().map_err(|_| StatusCode::BAD_REQUEST)?);
+        values.push(v.to_str().map_err(|_| bad)?);
     }
-    if raw.is_empty() {
+    if values.is_empty() {
         return Ok(None);
     }
-    let joined = raw.join(",");
-    Ok(Some(parse_tag_list(&joined)))
-}
-
-/// Parses an HTTP entity-tag list (`*` or comma-separated `"..."` / `W/"..."`).
-/// Entries that are not valid quoted entity-tags are ignored so they never match.
-fn parse_tag_list(input: &str) -> TagList {
-    let s = input.trim();
-    if s == "*" {
-        return TagList::Any;
+    let all = values.join(",");
+    if all.trim() == "*" {
+        return Ok(Some(TagList::Any));
     }
+    let separator = |c: char| c == ',' || c.is_ascii_whitespace();
+    let mut rest = all.trim_start_matches(separator);
     let mut tags = Vec::new();
-    let mut rest = s;
     while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-        if rest.is_empty() {
-            break;
+        let (tag, after) = parse_tag(rest).ok_or(bad)?;
+        tags.push(tag);
+        let next = after.trim_start_matches(separator);
+        // Two tags have a comma between them.
+        if !next.is_empty() && !after[..after.len() - next.len()].contains(',') {
+            return Err(bad);
         }
-        if let Some((tag, after)) = parse_entity_tag(rest) {
-            tags.push(tag);
-            rest = after.trim_start();
-            if let Some(next) = rest.strip_prefix(',') {
-                rest = next;
-            } else if !rest.is_empty() {
-                // Skip past an invalid trailing token until the next comma.
-                match rest.find(',') {
-                    Some(i) => rest = &rest[i + 1..],
-                    None => break,
-                }
-            }
-        } else {
-            // Skip malformed entry up to the next comma.
-            match rest.find(',') {
-                Some(i) => rest = &rest[i + 1..],
-                None => break,
-            }
-        }
+        rest = next;
     }
-    TagList::Tags(tags)
+    if tags.is_empty() {
+        return Err(bad);
+    }
+    Ok(Some(TagList::Tags(tags)))
 }
 
-/// Parses one entity-tag (`"opaque"` or `W/"opaque"`) from the start of `s`.
-fn parse_entity_tag(s: &str) -> Option<(EntityTag, &str)> {
-    let (weak, rest) = if let Some(r) = s.strip_prefix("W/") {
-        (true, r)
-    } else {
-        (false, s)
+/// The entity tag at the start of `s`, and what follows it.
+fn parse_tag(s: &str) -> Option<(EntityTag, &str)> {
+    let (weak, rest) = match s.strip_prefix("W/") {
+        Some(rest) => (true, rest),
+        None => (false, s),
     };
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let opaque = rest[..end].to_string();
-    Some((EntityTag { weak, opaque }, &rest[end + 1..]))
+    let (opaque, after) = rest.strip_prefix('"')?.split_once('"')?;
+    let opaque = opaque.to_string();
+    Some((EntityTag { weak, opaque }, after))
 }
 
-fn skip_ws(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c == ' ' || c == '\t')
+/// Parses an `If` header: lists without a resource, or resources that each have their lists.
+fn parse_if(value: &str) -> Result<Vec<IfList>, StatusCode> {
+    parse_if_lists(value).ok_or(StatusCode::BAD_REQUEST)
 }
 
-/// Parses one `If` header value (RFC 4918 section 10.4.2).
-fn parse_if_header(input: &str) -> Result<IfHeader, StatusCode> {
-    let mut rest = skip_ws(input);
-    if rest.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+fn parse_if_lists(value: &str) -> Option<Vec<IfList>> {
+    let mut rest = value.trim();
     if rest.starts_with('(') {
-        let mut lists = Vec::new();
-        while !rest.is_empty() {
-            let (list, after) = parse_if_list(rest)?;
-            lists.push(list);
-            rest = skip_ws(after);
-        }
-        return Ok(IfHeader::NoTag(lists));
+        let (lists, after) = parse_lists(rest, None)?;
+        return after.is_empty().then_some(lists);
     }
-    if rest.starts_with('<') {
-        let mut groups = Vec::new();
-        while !rest.is_empty() {
-            let (raw_uri, after) = parse_coded_url(rest)?;
-            let uri: Uri = raw_uri.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-            let path = dav_path(uri.path()).ok_or(StatusCode::BAD_REQUEST)?;
-            rest = skip_ws(after);
-            let mut lists = Vec::new();
-            while rest.starts_with('(') {
-                let (list, after_list) = parse_if_list(rest)?;
-                lists.push(list);
-                rest = skip_ws(after_list);
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (url, after) = parse_url(rest)?;
+        let path = dav_path(url.parse::<Uri>().ok()?.path())?;
+        let (lists, after) = parse_lists(after.trim_start(), Some(path))?;
+        out.extend(lists);
+        rest = after;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// One list or more, all about the resource at `path`.
+fn parse_lists(s: &str, path: Option<String>) -> Option<(Vec<IfList>, &str)> {
+    let mut rest = s;
+    let mut out = Vec::new();
+    while let Some(inner) = rest.strip_prefix('(') {
+        let mut terms = Vec::new();
+        rest = inner.trim_start();
+        while !rest.starts_with(')') {
+            let not = rest.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("not"));
+            if not {
+                rest = rest[3..].trim_start();
             }
-            if lists.is_empty() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            groups.push((path, lists));
+            let (what, after) = if let Some(tag) = rest.strip_prefix('[') {
+                let (tag, after) = parse_tag(tag.trim_start())?;
+                (What::Tag(tag), after.trim_start().strip_prefix(']')?)
+            } else {
+                let (url, after) = parse_url(rest)?;
+                (What::Token(url.to_string()), after)
+            };
+            terms.push(Term { not, what });
+            rest = after.trim_start();
         }
-        return Ok(IfHeader::Tagged(groups));
-    }
-    Err(StatusCode::BAD_REQUEST)
-}
-
-fn parse_coded_url(s: &str) -> Result<(&str, &str), StatusCode> {
-    let rest = s.strip_prefix('<').ok_or(StatusCode::BAD_REQUEST)?;
-    let end = rest.find('>').ok_or(StatusCode::BAD_REQUEST)?;
-    let inner = &rest[..end];
-    if inner.is_empty() || inner.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    Ok((inner, &rest[end + 1..]))
-}
-
-fn parse_if_list(s: &str) -> Result<(IfList, &str), StatusCode> {
-    let mut rest = skip_ws(s.strip_prefix('(').ok_or(StatusCode::BAD_REQUEST)?);
-    let mut terms = Vec::new();
-    while !rest.starts_with(')') {
-        if rest.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
+        if terms.is_empty() {
+            return None;
         }
-        let mut negated = false;
-        if rest.len() >= 3
-            && rest[..3].eq_ignore_ascii_case("not")
-            && rest
-                .as_bytes()
-                .get(3)
-                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'<' | b'['))
-        {
-            negated = true;
-            rest = skip_ws(&rest[3..]);
-        }
-        let (kind, after) = if rest.starts_with('<') {
-            let (uri, after) = parse_coded_url(rest)?;
-            (IfTermKind::StateToken(uri.to_string()), after)
-        } else if let Some(inner) = rest.strip_prefix('[') {
-            let inner = skip_ws(inner);
-            let (tag, after_tag) = parse_entity_tag(inner).ok_or(StatusCode::BAD_REQUEST)?;
-            let after_tag = skip_ws(after_tag);
-            let after_bracket = after_tag.strip_prefix(']').ok_or(StatusCode::BAD_REQUEST)?;
-            (IfTermKind::EntityTag(tag), after_bracket)
-        } else {
-            return Err(StatusCode::BAD_REQUEST);
-        };
-        terms.push(IfTerm { negated, kind });
-        rest = skip_ws(after);
+        let path = path.clone();
+        out.push(IfList { path, terms });
+        rest = rest[1..].trim_start();
     }
-    if terms.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    Ok((IfList(terms), &rest[1..]))
+    (!out.is_empty()).then_some((out, rest))
 }
 
-// ----------------------------------------------------------------------------- HTTP-date
-
-/// Parses an HTTP-date (RFC 9110 section 5.6.7): IMF-fixdate, RFC 850 or asctime.
-pub(crate) fn parse_http_date(s: &str) -> Option<OffsetDateTime> {
-    let s = s.trim();
-    parse_imf_fixdate(s)
-        .or_else(|| parse_rfc850(s))
-        .or_else(|| parse_asctime(s))
-}
-
-/// `Sun, 06 Nov 1994 08:49:37 GMT`
-fn parse_imf_fixdate(s: &str) -> Option<OffsetDateTime> {
-    let (_, rest) = s.split_once(", ")?;
-    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
-    if parts.len() != 5 || parts[4] != "GMT" {
-        return None;
-    }
-    let day: u8 = parts[0].parse().ok()?;
-    let month = parse_month(parts[1])?;
-    let year: i32 = parts[2].parse().ok()?;
-    let time = parse_hms(parts[3])?;
-    let date = Date::from_calendar_date(year, month, day).ok()?;
-    Some(date.with_time(time).assume_utc())
-}
-
-/// `Sunday, 06-Nov-94 08:49:37 GMT`
-fn parse_rfc850(s: &str) -> Option<OffsetDateTime> {
-    let (_, rest) = s.split_once(", ")?;
-    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
-    if parts.len() != 3 || parts[2] != "GMT" {
-        return None;
-    }
-    let d: Vec<&str> = parts[0].split('-').collect();
-    if d.len() != 3 {
-        return None;
-    }
-    let day: u8 = d[0].parse().ok()?;
-    let month = parse_month(d[1])?;
-    let yy: i32 = d[2].parse().ok()?;
-    if !(0..=99).contains(&yy) {
-        return None;
-    }
-    let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
-    let time = parse_hms(parts[1])?;
-    let date = Date::from_calendar_date(year, month, day).ok()?;
-    Some(date.with_time(time).assume_utc())
-}
-
-/// `Sun Nov  6 08:49:37 1994`
-fn parse_asctime(s: &str) -> Option<OffsetDateTime> {
-    let parts: Vec<&str> = s.split_ascii_whitespace().collect();
-    if parts.len() != 5 {
-        return None;
-    }
-    let month = parse_month(parts[1])?;
-    let day: u8 = parts[2].parse().ok()?;
-    let time = parse_hms(parts[3])?;
-    let year: i32 = parts[4].parse().ok()?;
-    let date = Date::from_calendar_date(year, month, day).ok()?;
-    Some(date.with_time(time).assume_utc())
-}
-
-fn parse_month(m: &str) -> Option<Month> {
-    match m {
-        "Jan" => Some(Month::January),
-        "Feb" => Some(Month::February),
-        "Mar" => Some(Month::March),
-        "Apr" => Some(Month::April),
-        "May" => Some(Month::May),
-        "Jun" => Some(Month::June),
-        "Jul" => Some(Month::July),
-        "Aug" => Some(Month::August),
-        "Sep" => Some(Month::September),
-        "Oct" => Some(Month::October),
-        "Nov" => Some(Month::November),
-        "Dec" => Some(Month::December),
-        _ => None,
-    }
-}
-
-fn parse_hms(s: &str) -> Option<Time> {
-    let p: Vec<&str> = s.split(':').collect();
-    if p.len() != 3 || p.iter().any(|x| x.len() != 2) {
-        return None;
-    }
-    let h: u8 = p[0].parse().ok()?;
-    let m: u8 = p[1].parse().ok()?;
-    let sec: u8 = p[2].parse().ok()?;
-    Time::from_hms(h, m, sec).ok()
+/// `<url>` at the start of `s`, and what follows it.
+fn parse_url(s: &str) -> Option<(&str, &str)> {
+    let (url, after) = s.strip_prefix('<')?.split_once('>')?;
+    let ok = !url.is_empty() && !url.contains(|c: char| c.is_ascii_whitespace());
+    ok.then_some((url, after))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderName;
+    use ruum_core::actor::Actor;
+    use ruum_core::ids::{NodeId, TenantId, UserId};
+    use ruum_core::nodes::NodeKind;
+    use time::macros::datetime;
 
-    #[test]
-    fn parses_http_dates_in_all_three_formats() {
-        let expected = Date::from_calendar_date(1994, Month::November, 6)
+    fn file(revision: i64) -> Node {
+        let user = UserId::new();
+        let actor = Actor::user(user);
+        Node {
+            id: NodeId::new(),
+            tenant_id: TenantId::new(),
+            parent_id: Some(NodeId::new()),
+            name: "a.txt".to_string(),
+            kind: NodeKind::File,
+            node_type: None,
+            link_kind: None,
+            link_target: None,
+            head_version: None,
+            owner_id: user,
+            size_bytes: 0,
+            revision,
+            trashed_at: None,
+            created_at: datetime!(2026-01-02 03:04:05.6 UTC),
+            updated_at: datetime!(2026-01-02 03:04:05.6 UTC),
+            created_by: actor,
+            updated_by: actor,
+            my_role: None,
+            my_can_share: None,
+            editors_can_share: None,
+            editors_can_share_effective: None,
+        }
+    }
+
+    fn parse(headers: &[(&str, &str)]) -> Result<Conditions, StatusCode> {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            let name: HeaderName = k.parse().unwrap();
+            map.append(name, v.parse().unwrap());
+        }
+        Conditions::parse(&map)
+    }
+
+    const TARGET: Held = Held {
+        target: true,
+        destination: false,
+    };
+    const DESTINATION: Held = Held {
+        target: false,
+        destination: true,
+    };
+    const NOTHING: Held = Held {
+        target: false,
+        destination: false,
+    };
+
+    /// The result for a target `/P/a.txt` (tag `T`) and a destination `/P/b.txt` (tag `D`).
+    fn check(header: &str, value: &str) -> Option<Held> {
+        let (t, d) = (file(3), file(7));
+        let value = value
+            .replace('T', &format!("\"{}\"", etag(&t)))
+            .replace('D', &format!("\"{}\"", etag(&d)));
+        let at = |path, node| At { path, node };
+        parse(&[(header, &value)])
             .unwrap()
-            .with_hms(8, 49, 37)
-            .unwrap()
-            .assume_utc();
-        assert_eq!(
-            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
-            Some(expected)
-        );
-        assert_eq!(
-            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
-            Some(expected)
-        );
-        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(expected));
-        assert_eq!(parse_http_date("not a date"), None);
+            .check(at("/P/a.txt", Some(&t)), Some(at("/P/b.txt", Some(&d))))
     }
 
     #[test]
-    fn entity_tag_strong_and_weak_comparison() {
-        let strong = parse_entity_tag("\"abc-1\"").unwrap().0;
-        let weak = parse_entity_tag("W/\"abc-1\"").unwrap().0;
-        assert!(strong.strong_matches("abc-1"));
-        assert!(!weak.strong_matches("abc-1"));
-        assert!(strong.weak_matches("abc-1"));
-        assert!(weak.weak_matches("abc-1"));
+    fn if_holds_when_one_list_holds() {
+        for (value, want) in [
+            // Tokens: what Finder, Windows, davfs2 and LibreOffice send.
+            ("(<opaquetoken:1/I/E>)", Some(NOTHING)),
+            ("<http://h/p/a.txt> (<urn:uuid:1>)", Some(NOTHING)),
+            (
+                "<http://h/P/> (<urn:x>) <http://h/Q/> (<urn:y>)",
+                Some(NOTHING),
+            ),
+            ("(Not <urn:uuid:1>)", None),
+            // No capital T or D of a tag may be in these values.
+            ("(<dav:no-lock>)", None),
+            ("(Not <dav:no-lock>)", Some(NOTHING)),
+            // Entity tags.
+            ("([T])", Some(TARGET)),
+            ("([W/T])", None),
+            ("([D])", None),
+            ("(Not [D])", Some(TARGET)),
+            ("(<urn:uuid:1> [T])", Some(TARGET)),
+            ("(<dav:no-lock> [T])", None),
+            ("([\"x\"]) ([T])", Some(TARGET)),
+            // One list is enough, also when a list about another resource fails.
+            ("</P/a.txt> ([\"x\"]) </P/b.txt> ([D])", Some(DESTINATION)),
+            ("</P/b.txt> ([T])", None),
+            // A list that no later change can break holds nothing.
+            ("([T]) (Not <dav:no-lock>)", Some(NOTHING)),
+            // A tag of a third resource is not compared, so it does not hold, also with `Not`.
+            ("</P/c.txt> ([\"x\"])", None),
+            ("</P/c.txt> (Not [\"x\"])", None),
+            ("</P/c.txt> (Not [\"x\"]) </P/a.txt> ([T])", Some(TARGET)),
+        ] {
+            assert_eq!(check("if", value), want, "{value}");
+        }
     }
 
     #[test]
-    fn parses_if_headers_and_rejects_malformed_syntax() {
-        assert!(parse_if_header("(<urn:uuid:123>)").is_ok());
-        assert!(parse_if_header("(<DAV:no-lock>)").is_ok());
-        assert!(parse_if_header("(Not <DAV:no-lock>)").is_ok());
-        assert!(parse_if_header("([\"tag-1\"]) ([W/\"tag-2\"])").is_ok());
-        assert!(parse_if_header("</Projects/a.txt> (<urn:uuid:123> [\"tag-1\"])").is_ok());
-        assert!(
-            parse_if_header("<https://dav.ruum.localhost/Projects/a%20b.txt> ([\"tag-1\"])")
-                .is_ok()
-        );
-        assert_eq!(parse_if_header(""), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(parse_if_header("()"), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(parse_if_header("garbage"), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(parse_if_header("([\"unclosed"), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(
-            parse_if_header("</Projects/a.txt>"),
-            Err(StatusCode::BAD_REQUEST)
-        );
-    }
-
-    #[test]
-    fn dav_no_lock_never_matches() {
-        let hdr = parse_if_header("(<DAV:no-lock>)").unwrap();
-        let IfHeader::NoTag(lists) = hdr else {
-            panic!("no tag");
+    fn http_conditions() {
+        for (header, value, want) in [
+            ("if-match", "*", Some(NOTHING)),
+            ("if-match", "T", Some(TARGET)),
+            ("if-match", "\"x\", T", Some(TARGET)),
+            ("if-match", "W/T", None),
+            ("if-match", "\"x\"", None),
+            ("if-none-match", "*", None),
+            ("if-none-match", "T", None),
+            ("if-none-match", "W/T", None),
+            ("if-none-match", "\"x\", W/\"y\"", Some(NOTHING)),
+        ] {
+            assert_eq!(check(header, value), want, "{header}: {value}");
+        }
+        // The file changed at 03:04:05.6; the date that a client got has no fraction.
+        let node = file(1);
+        let since = |headers: &[(&str, &str)], node: Option<&Node>| {
+            let path = "/P/a.txt";
+            parse(headers).unwrap().check(At { path, node }, None)
         };
-        assert!(!eval_list(&lists[0], None));
+        let at = "if-unmodified-since";
+        let same = [(at, "Fri, 02 Jan 2026 03:04:05 GMT")];
+        assert_eq!(since(&same, Some(&node)), Some(TARGET));
+        let before = [(at, "Fri, 02 Jan 2026 03:04:04 GMT")];
+        assert_eq!(since(&before, Some(&node)), None);
+        // `If-Match` decides alone, and a date that is not valid is ignored.
+        let with = [before[0], ("if-match", "*")];
+        assert_eq!(since(&with, Some(&node)), Some(NOTHING));
+        assert_eq!(since(&[(at, "yesterday")], Some(&node)), Some(NOTHING));
+        // Nothing at the path.
+        assert_eq!(since(&[("if-match", "*")], None), None);
+        assert_eq!(since(&[("if-none-match", "*")], None), Some(NOTHING));
+    }
 
-        let hdr = parse_if_header("(Not <DAV:no-lock>)").unwrap();
-        let IfHeader::NoTag(lists) = hdr else {
-            panic!("no tag");
-        };
-        assert!(eval_list(&lists[0], None));
+    #[test]
+    fn a_header_that_is_not_well_formed_is_refused() {
+        for value in [
+            "",
+            "()",
+            "garbage",
+            "(<urn:x>",
+            "([\"x\")",
+            "([x])",
+            "(<urn:x>) </P/a.txt> (<urn:y>)",
+            "</P/a.txt>",
+            "</P/a.txt> </P/b.txt> (<urn:x>)",
+            "(Not)",
+        ] {
+            let got = parse(&[("if", value)]).err();
+            assert_eq!(got, Some(StatusCode::BAD_REQUEST), "{value}");
+        }
+        for name in ["if-match", "if-none-match"] {
+            for value in ["", "x", "\"x", "\"x\" \"y\"", "*, \"x\""] {
+                let got = parse(&[(name, value)]).err();
+                assert_eq!(got, Some(StatusCode::BAD_REQUEST), "{name}: {value}");
+            }
+            assert!(parse(&[(name, "\"x\""), (name, "\"y\"")]).is_ok());
+        }
+        let twice = [("if", "(<urn:x>)"), ("if", "(<urn:x>)")];
+        assert_eq!(parse(&twice).err(), Some(StatusCode::BAD_REQUEST));
     }
 }

@@ -7807,6 +7807,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -9367,6 +9368,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -9935,6 +9937,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -10009,6 +10012,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -10733,6 +10737,7 @@ components:
                 - $ref: '#/components/schemas/Uuid'
                 - type: 'null'
             confirmed_by_display_name:
+              x-ruum-content-trust: untrusted
               description: >-
                 The current name of the `confirmed_by` user, filled in responses by the resolver
                 of decision 0003-5. Absent when `confirmed_by` is `null` or the name is not known.
@@ -10989,6 +10994,7 @@ components:
           $ref: '#/components/schemas/Uuid'
           description: The user who gave the grant (the agent acts for this user).
         granted_by_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `granted_by` user, filled in responses by the resolver of
             decision 0003-5. Absent when the name is not known.
@@ -11192,6 +11198,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         decided_by_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `decided_by` user, filled in responses by the resolver of
             decision 0003-5. Absent when `decided_by` is `null` or the name is not known.
@@ -13090,6 +13097,7 @@ components:
           type: string
           enum: [app, repo, database, issues]
         public_schema:
+          x-ruum-content-trust: untrusted
           type: array
           description: '`database` only: the tables and views (`schema.table`) the public may query read-only.'
           items:
@@ -13262,6 +13270,7 @@ components:
             required: [field, choice]
             properties:
               field:
+                x-ruum-content-trust: untrusted
                 type: string
               choice:
                 type: string
@@ -13393,6 +13402,7 @@ components:
           x-ruum-content-trust: untrusted
           type: [string, 'null']
         browser:
+          x-ruum-content-trust: untrusted
           type: [string, 'null']
         user:
           oneOf:
@@ -13685,6 +13695,7 @@ components:
             required: [name, kind, state, node_id, message]
             properties:
               name:
+                x-ruum-content-trust: untrusted
                 type: string
               kind:
                 type: string
@@ -13700,6 +13711,7 @@ components:
                 x-ruum-content-trust: untrusted
                 type: [string, 'null']
         open_placeholders:
+          x-ruum-content-trust: untrusted
           type: array
           items:
             type: string

@@ -317,126 +317,122 @@ fn tools_json_is_up_to_date() {
     );
 }
 
-/// Every tool's behavior hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
-/// `openWorldHint`) match its contract declaration and the real semantics of its operation.
+/// Tools that only add something although their operation can answer `200`, or is a PUT: bringing
+/// back from the trash, tagging, a suggestion (older ones stay, and it changes no class) and asking
+/// a person.
+const ADDS_ONLY: &[&str] = &[
+    "attach_tag",
+    "attach_tag_to_nodes",
+    "request_database_access_grant",
+    "restore_node",
+    "suggest_column_classes",
+];
+
+/// Whether a request schema can name a person by email, or can send an email.
+fn reaches_a_person(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(o) => {
+            o.get("properties")
+                .is_some_and(|p| p["type"]["const"] == "email" || p.get("notify").is_some())
+                || o.values().any(reaches_a_person)
+        }
+        serde_json::Value::Array(a) => a.iter().any(reaches_a_person),
+        _ => false,
+    }
+}
+
+/// The success statuses of an operation of the contract.
+fn success_statuses(operation: &str) -> BTreeSet<String> {
+    let start = OPENAPI
+        .find(&format!("      operationId: {operation}\n"))
+        .unwrap_or_else(|| panic!("no operation {operation}"));
+    let body = &OPENAPI[start..];
+    let body = &body[body.find("\n      responses:\n").expect("responses") + 18..];
+    body.lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .filter_map(|l| l.strip_prefix("        '2"))
+        .filter_map(|l| l.strip_suffix("':"))
+        .map(|rest| format!("2{rest}"))
+        .collect()
+}
+
+/// The hints that `tools/list` gives say what the operation can really do.
 #[test]
 fn tool_hints_match_their_operations() {
     let ops = operations();
     let (entries, _) = tool_lists();
     let catalog = ruum_mcp::Catalog::load();
     assert_eq!(catalog.tools.len(), entries.len());
-
-    let mut by_name = BTreeMap::new();
+    let mut hints = BTreeMap::new();
     for (spec, entry) in catalog.tools.iter().zip(&entries) {
-        let op = &ops[&spec.operation];
+        let name = spec.name.as_str();
+        let method = ops[&spec.operation].method.as_str();
         let tool = serde_json::to_value(spec.tool()).expect("tool serializes");
-        let ann = &tool["annotations"];
-        let read_only = ann["readOnlyHint"].as_bool().expect("readOnlyHint");
-        let destructive = ann["destructiveHint"].as_bool().expect("destructiveHint");
-        let idempotent = ann["idempotentHint"].as_bool().expect("idempotentHint");
-        let open_world = ann["openWorldHint"].as_bool().expect("openWorldHint");
-
-        let is_get = op.method == "get";
-        assert_eq!(read_only, is_get, "{}: readOnlyHint", spec.name);
-        if is_get {
-            assert!(!destructive, "{}: GET tool cannot be destructive", spec.name);
-            assert!(idempotent, "{}: GET tool must be idempotent", spec.name);
-            assert!(!open_world, "{}: GET tool is closed-world", spec.name);
-            assert_ne!(entry.destructive, Some(true), "{}", spec.name);
-            assert_ne!(entry.idempotent, Some(false), "{}", spec.name);
-            assert_ne!(entry.open_world, Some(true), "{}", spec.name);
-        } else {
-            let expected_destructive = entry.destructive.unwrap_or(true);
-            let expected_idempotent = entry.idempotent.unwrap_or(op.method == "delete");
-            let expected_open_world = entry.open_world.unwrap_or(false);
-            assert_eq!(
-                destructive, expected_destructive,
-                "{}: destructiveHint differs from tools.yaml",
-                spec.name
-            );
-            assert_eq!(
-                idempotent, expected_idempotent,
-                "{}: idempotentHint differs from tools.yaml",
-                spec.name
-            );
-            assert_eq!(
-                open_world, expected_open_world,
-                "{}: openWorldHint differs from tools.yaml",
-                spec.name
-            );
+        let hint = |h: &str| {
+            tool["annotations"][h]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name}: no {h}"))
+        };
+        let destructive = hint("destructiveHint");
+        let idempotent = hint("idempotentHint");
+        let open_world = hint("openWorldHint");
+        assert_eq!(hint("readOnlyHint"), method == "get", "{name}");
+        hints.insert(name, (destructive, idempotent, open_world));
+        if method == "get" {
+            assert_eq!((destructive, idempotent, open_world), (false, true, false));
+            continue;
         }
 
-        if op.method == "delete" {
-            assert!(destructive, "{}: DELETE must be destructive", spec.name);
-            assert!(idempotent, "{}: DELETE must be idempotent", spec.name);
-        }
+        // What tools.yaml says, with its defaults, is what the server says.
+        assert_eq!(destructive, entry.destructive.unwrap_or(true), "{name}");
+        let repeat = entry.idempotent.unwrap_or(method == "delete");
+        assert_eq!(idempotent, repeat, "{name}");
+        assert_eq!(open_world, entry.open_world.unwrap_or(false), "{name}");
 
-        // Operations whose request body carries `notify` can send external email.
-        let sends_email = spec
-            .input_schema
-            .get("properties")
-            .and_then(|p| p.get("body"))
-            .and_then(|b| b.get("properties"))
-            .and_then(|bp| bp.get("notify"))
-            .is_some();
-        if sends_email {
+        // Only a POST that always makes something new (`201`, `202`) just adds; for another tool
+        // somebody has to say so in ADDS_ONLY.
+        if !destructive {
+            let makes = method == "post" && !success_statuses(&spec.operation).contains("200");
             assert!(
-                open_world,
-                "{}: operation with notify email must set open_world: true",
-                spec.name
+                makes || ADDS_ONLY.contains(&name),
+                "{name} can change something that exists: destructiveHint must be true"
             );
         }
-
-        // Operations with a `coalesce` option can create a new version on every call and overwrite
-        // within the coalescing window.
-        let has_coalesce = spec
-            .input_schema
-            .get("properties")
-            .and_then(|p| p.get("coalesce"))
-            .is_some();
-        if has_coalesce {
-            assert!(destructive, "{}: coalesced write is destructive", spec.name);
-            assert!(
-                !idempotent,
-                "{}: coalesced write is not idempotent",
-                spec.name
-            );
+        if method == "delete" {
+            assert!(destructive && idempotent, "{name}");
         }
-
-        by_name.insert(
-            spec.name.as_str(),
-            (read_only, destructive, idempotent, open_world),
-        );
+        if reaches_a_person(&serde_json::Value::Object(spec.input_schema.clone())) {
+            assert!(open_world, "{name} reaches a person by email");
+        }
+        // A save without `coalesce` makes a version on every call.
+        let props = &spec.input_schema["properties"];
+        if props.get("coalesce").is_some() {
+            assert!(destructive && !idempotent, "{name}");
+        }
     }
 
     for name in [
-        "query_database",
         "apply_database_migration",
-        "rotate_app_secret",
-        "publish_app_deployment",
-        "trash_node",
         "empty_trash",
+        "publish_app_deployment",
+        "query_database",
+        "rotate_app_secret",
+        "trash_node",
         "write_file",
     ] {
-        assert!(
-            by_name[name].1,
-            "{name} must advertise destructiveHint: true"
-        );
+        assert!(hints[name].0, "{name} is destructive");
     }
-    assert!(
-        !by_name["write_file"].2,
-        "write_file must advertise idempotentHint: false"
-    );
-    for name in ["add_grant", "add_app_role_grant"] {
-        assert!(
-            by_name[name].3,
-            "{name} must advertise openWorldHint: true"
-        );
+    for name in ["copy_node", "create_app", "create_node"] {
+        assert!(!hints[name].0, "{name} only adds");
     }
-    for name in ["create_node", "copy_node", "create_database", "create_app"] {
-        assert!(
-            !by_name[name].1,
-            "{name} is additive and must advertise destructiveHint: false"
-        );
+    for name in [
+        "add_app_role_grant",
+        "add_grant",
+        "create_project_from_template",
+        "create_share_link",
+        "deploy_app_preview",
+        "publish_app_deployment",
+    ] {
+        assert!(hints[name].2, "{name} reaches the world outside the tenant");
     }
 }

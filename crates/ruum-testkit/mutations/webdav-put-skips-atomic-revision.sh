@@ -1,6 +1,6 @@
-# Rule: conditional WebDAV PUT checks the expected node revision atomically at commit time.
-DESCRIPTION="WebDAV Writer::commit drops if_revision on complete_upload_checked"
+# Rule: a conditional PUT compares the revision in the step that makes the version.
+DESCRIPTION="the commit of a conditional PUT does not compare the revision"
 FILE="crates/ruum-webdav/src/file.rs"
-PERL='s/t\.complete_upload_checked\(&self\.ctx, upload\.id, seen, self\.if_revision\)/t.complete_upload_checked(&self.ctx, upload.id, seen, None)/'
+PERL='s/seen, self\.hold\.revision\)/seen, None)/'
 TESTS="-p ruum-webdav --test dav put_if_match_is_checked_atomically_at_commit -- --exact"
 PLACEHOLDER=0

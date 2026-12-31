@@ -618,6 +618,41 @@ async fn preconditions_stop_lost_updates(h: &dyn Harness) {
     let kept = h.versions().get(&owner, node.id, d.id).await.unwrap();
     assert_eq!(kept.content_hash, Hash::of(b"H"), "it stays in the history");
     assert_eq!(read_all(&*t, &owner, node.id, None).await, b"G");
+
+    // A save that holds only for one node revision (WebDAV with `If-Match`): another save that came
+    // between refuses it, also one that joined the head and kept the version ID.
+    for (between, holds) in [(None, true), (Some(&b"J"[..]), false)] {
+        let seen = h.revision_of(node.id).await;
+        let up = t.create_upload(&owner, request(any(), b"I")).await.unwrap();
+        for hash in &up.missing {
+            let data = Bytes::from_static(b"I");
+            t.put_chunk(&owner, up.id, *hash, data).await.unwrap();
+        }
+        if let Some(data) = between {
+            put(data, None).await.unwrap();
+        }
+        let before = h.revision_of(node.id).await;
+        let list = || async {
+            let vs = h.versions();
+            let page = vs.list(&owner, node.id, PageRequest::default()).await;
+            let ids = page.unwrap().items.into_iter().map(|v| v.id);
+            ids.collect::<Vec<_>>()
+        };
+        let versions = list().await;
+        let w = t
+            .complete_upload_checked(&owner, up.id, Some(seen), Some(seen))
+            .await;
+        if holds {
+            let made = w.unwrap().value.1.id;
+            assert!(!versions.contains(&made), "it is a version of its own");
+            assert_eq!(read_all(&*t, &owner, node.id, None).await, b"I");
+        } else {
+            assert_eq!(code(w), ErrorCode::PreconditionFailed);
+            assert_eq!(h.revision_of(node.id).await, before);
+            assert_eq!(list().await, versions, "no version stays behind");
+            assert_eq!(read_all(&*t, &owner, node.id, None).await, b"J");
+        }
+    }
 }
 
 /// Card FILES-SAFE, FILES-11: a new file gets its name in NFC, whatever form the client sent, and
@@ -873,10 +908,11 @@ impl Transfers for Between {
     async fn put_chunk(&self, _: &Context, _: UploadId, _: Hash, _: Bytes) -> crate::Result<()> {
         unimplemented!()
     }
-    async fn complete_upload_since(
+    async fn complete_upload_checked(
         &self,
         _: &Context,
         _: UploadId,
+        _: Option<i64>,
         _: Option<i64>,
     ) -> crate::Result<Written<(Node, Version)>> {
         unimplemented!()

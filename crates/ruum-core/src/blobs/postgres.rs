@@ -1328,15 +1328,6 @@ impl Transfers for PgContentStore {
         Ok(())
     }
 
-    async fn complete_upload_since(
-        &self,
-        ctx: &Context,
-        id: UploadId,
-        seen: Option<i64>,
-    ) -> Result<ContentWritten> {
-        self.complete_upload_checked(ctx, id, seen, None).await
-    }
-
     async fn complete_upload_checked(
         &self,
         ctx: &Context,

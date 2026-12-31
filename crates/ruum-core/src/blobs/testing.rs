@@ -206,17 +206,6 @@ impl NodeStore for FakeNodes {
 
 #[async_trait]
 impl HeadUpdate for FakeNodes {
-    async fn set_head(
-        &self,
-        ctx: &Context,
-        node: NodeId,
-        version: VersionId,
-        size_bytes: i64,
-    ) -> Result<Node> {
-        self.set_head_if_revision(ctx, node, version, size_bytes, None)
-            .await
-    }
-
     async fn set_head_if_revision(
         &self,
         ctx: &Context,
