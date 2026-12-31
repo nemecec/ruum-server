@@ -110,7 +110,7 @@ const joined = new Set([
 
 /** "Personal", or "Personal; older versions stay until 18 Jan 2027" when the change keeps older versions until a day. */
 function planText(after: string, keptUntil: string | null): string {
-  const plan = t('limits.plan.name', { plan: after })
+  const plan = t('limits.plan.name', { plan: shownName(after) })
   if (!keptUntil || Number.isNaN(Date.parse(keptUntil))) return plan
   return t('audit.plan.versionsKept', { plan, date: formatDay(keptUntil) })
 }

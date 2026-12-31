@@ -404,7 +404,9 @@ phone the panel is a sheet with the dialog rules (4.12).
    owner first, then direct access, then "from folder *X*" groups. A direct row has a role menu
    whose last item is "Remove access". An inherited row has the role as text and "from folder
    *X*" as a link that opens that folder's share dialog. An email without an account says
-   "Invited, not joined yet". "Everyone in *Space*" is one row with its role.
+   "Invited, not joined yet". "Everyone in *Space*" is one row with its role. A guest has the mark
+   "(guest)" after the name, and a member whose name has letters of more than one alphabet in a word
+   has "(mixed alphabets)": here, in the choice, in the line under it and in the notice.
 4. **Link**: the switch "Anyone with the link"; when on: role menu, "Ends on" date picker (default
    7 days, at most the space maximum), "Password (optional)", and "Copy link" (only right after
    creation, because the API returns the link only once: "Copy the link now. For safety, Ruum
@@ -835,7 +837,10 @@ Preselected: the suggestion; else Personal. Choosing a class **lower** than the 
 than Personal when there is none) shows a warning note under the row: "Agents will see the real
 values of *phone*." (to Normal) or "Agents will see stand-ins for *token* instead of hiding it."
 (Secret to Personal). For a field that already has a class, the class of now counts too: a
-confirmation clears the suggestion. Choosing higher shows nothing. A column that was reset by a rename shows
+confirmation clears the suggestion. Log fields have their own two warnings (copy.md), because people
+with access to the logs see the same values as agents. A confirmed log field with a stricter
+suggestion that counts says "As suggested" and not "Confirmed": the API does not say which class the
+person confirmed. Choosing higher shows nothing. A column that was reset by a rename shows
 "Renamed from *mail* on 6 Nov. Choose again."
 
 The submit button counts: "Confirm *4* columns" or, in a request, "Approve and confirm *4*

@@ -3,12 +3,19 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
+import { RuumApiError } from '../../api/client'
+import { errorDetails } from '../../api/errors'
 import { appIds, appState } from '../../mocks/apps'
 import { byUser, db } from '../../mocks/db'
 import { issueIds, mockIssue } from '../../mocks/issues'
 import { server } from '../../mocks/node'
 import { setPlatformAdmin } from '../../mocks/platform'
 import { templateIds, templateState } from '../../mocks/templates'
+import type { Deployment } from '../../pages/apps/api'
+import { previewName } from '../../pages/apps/status'
+import type { IssueStatus } from '../../pages/issues/api'
+import { fieldOptionLabel, statusLabel } from '../../pages/issues/helpers'
+import { shownTemplateVersion } from '../../pages/templates/api'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -293,6 +300,25 @@ describe('names with hidden characters', () => {
     expect(screen.getByText(`Msg ${SHOWN}`)).toBeInTheDocument()
     expect(screen.getByText(`Nobody is the role_${SHOWN} yet.`)).toBeInTheDocument()
     noRaw()
+  })
+
+  it('are marked at an end of a preview label too, so two labels that differ there look different', () => {
+    const at = (label: string | null) => previewName({ label, created_at: '2026-11-06T09:00:00Z' } as Deployment, () => '09:00')
+    expect(at('Blue')).toBe('Blue')
+    expect(at('Blue\u00a0')).toBe('Blue⟨U+00A0⟩')
+    expect(at('\ufeffBlue')).toBe('⟨U+FEFF⟩Blue')
+    expect(at(' \u00a0')).toBe('Preview of 09:00')
+    expect(at(null)).toBe('Preview of 09:00')
+  })
+
+  it('are marked in values of server lists that the page does not know, and known values stay', () => {
+    expect(statusLabel('open')).toBe('Open')
+    expect(statusLabel(RAW as IssueStatus)).toBe(SHOWN)
+    expect(errorDetails(new RuumApiError(400, { code: RAW as 'conflict', message: '' }))).toBe(`Code: ${SHOWN} (400)`)
+    expect(fieldOptionLabel('severity', 'high')).toBe('High')
+    expect(fieldOptionLabel('severity', RAW)).toBeNull()
+    expect(shownTemplateVersion('1.2.0')).toBe('1.2.0')
+    expect(shownTemplateVersion('tpl-0190a000-0000-7000-a\u200bb')).toBe('…7000-a⟨U+200B⟩b')
   })
 
   it('are marked in version comparison labels and diff lines', async () => {

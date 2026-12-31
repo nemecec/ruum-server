@@ -312,11 +312,12 @@ One component (4.33) in two modes. Width 640 px; a full-screen sheet on the phon
 | + Log field plant_name                                               |
 |                                                                      |
 | WHO CAN SEE THE NEW COLUMNS                                          |
-| client_email   [Personal v]  Suggested: looks like an email          |
+| client_email   [Personal v]  Suggested class: Personal.              |
+|                              looks like an email                     |
 | plant_id       [Normal v]                                            |
 | added_at       [Normal v]                                            |
 | WHO CAN SEE THE NEW LOG FIELDS                                       |
-| plant_name     [Normal v]   Suggested by Claude Code: a plant name    |
+| plant_name     [Normal v]    Suggested class: Normal. a plant name   |
 |                                                                      |
 | It becomes version 13. People using Garden planner get it at once.   |
 | Ruum records a restore point of garden first. You can go back to     |

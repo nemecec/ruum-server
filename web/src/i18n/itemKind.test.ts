@@ -132,10 +132,10 @@ describe('messages about one item name its kind (en and et)', () => {
       folder: ['Someone else changed this folder a moment ago. Refresh to see their change.', 'Keegi teine muutis seda kausta hetk tagasi. Värskenda, et näha tema muudatust.'],
       other: ['Someone else changed this item a moment ago. Refresh to see their change.', 'Keegi teine muutis seda faili või kausta hetk tagasi. Värskenda, et näha tema muudatust.'],
     }],
-    ['share.add.inSpace', { name: 'Grace', space: 'Tiim', item: 'Plaan' }, {
-      file: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on fail Plaan. Selle kohta e-kirja ei saadeta.'],
-      folder: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on kaust Plaan. Selle kohta e-kirja ei saadeta.'],
-      other: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on Plaan. Selle kohta e-kirja ei saadeta.'],
+    ['share.add.inSpace', { name: 'Grace', space: 'Tiim', item: 'Plaan', notify: 'yes' }, {
+      file: ['Grace is in Tiim. They find Plaan under Shared with me. Ruum emails them too.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on fail Plaan. Talle saadetakse ka e-kiri.'],
+      folder: ['Grace is in Tiim. They find Plaan under Shared with me. Ruum emails them too.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on kaust Plaan. Talle saadetakse ka e-kiri.'],
+      other: ['Grace is in Tiim. They find Plaan under Shared with me. Ruum emails them too.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on Plaan. Talle saadetakse ka e-kiri.'],
     }],
     ['share.add.outside', { email: 'ann@example.com', space: 'Tiim', personal: 'no', item: 'Plaan' }, {
       file: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Kasutaja aadressiga ann@example.com ei kuulu ruumi Tiim. Ta liitub ruumiga külalisena, et avada fail Plaan.'],

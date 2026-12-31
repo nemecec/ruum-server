@@ -164,8 +164,8 @@ export function errorDetails(e: unknown): string | null {
   if (e instanceof RuumApiError) {
     // A server error's message and hint say nothing that helps a person (and may say too
     // much), and the hint repeats the reference: only the code line, for every 5xx.
-    if (e.status >= 500) return t('error.details.code', { code: e.code, status: e.status })
-    return [t('error.details.code', { code: e.code, status: e.status }), e.message && revealHidden(e.message), e.hint && revealHidden(e.hint)]
+    if (e.status >= 500) return t('error.details.code', { code: shownName(e.code), status: e.status })
+    return [t('error.details.code', { code: shownName(e.code), status: e.status }), e.message && revealHidden(e.message), e.hint && revealHidden(e.hint)]
       .filter(Boolean)
       .join('\n')
   }

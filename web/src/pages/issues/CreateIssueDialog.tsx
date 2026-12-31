@@ -183,7 +183,7 @@ export function CreateIssueDialog(props: {
                   <option value="">{t('issues.create.selectNone')}</option>
                   {f.options.map((opt) => (
                     <option key={opt} value={opt}>
-                      {shownName(fieldOptionLabel(f.key, opt))}
+                      {fieldOptionLabel(f.key, opt) ?? shownName(opt)}
                     </option>
                   ))}
                 </Select>

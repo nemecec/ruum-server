@@ -1426,7 +1426,9 @@
       "share.add.emailHelp": "agent-reviewed:b17ea278",
       "share.add.guest": "machine:67fe7edd",
       "share.add.guestsOff": "agent-reviewed:a283ca27",
-      "share.add.inSpace": "agent-reviewed:5deb39ab",
+      "share.add.inSpace": "machine:2fa36051",
+      "share.add.listChanged": "machine:926e74fc",
+      "share.add.mixedAlphabets": "machine:321cf058",
       "share.add.outside": "agent-reviewed:a3c3507b",
       "share.add.roleWins.access": "agent-reviewed:033ba5ef",
       "share.add.useLink": "agent-reviewed:0ba4a582",
@@ -2073,6 +2075,9 @@
       "apps.fields.confirmShort": "machine:eebdd24a",
       "apps.fields.change": "machine:0363a167",
       "apps.fields.saved": "machine:51362407",
+      "apps.fields.suggestionCounts": "machine:0b7845d4",
+      "apps.fields.warnNormal": "machine:dec82599",
+      "apps.fields.warnPersonal": "machine:78bc0c52",
       "error.versionReclaimed": "machine:a05e1e61",
       "error.versionFilesGone": "machine:c604cf24"
     }
@@ -3479,7 +3484,9 @@
     "share.add.emailHelp": "Avamiseks logib ta sisse selle aadressiga.",
     "share.add.guest": "{name} (külaline)",
     "share.add.guestsOff": "{personal, select, yes {Aadress {email} ei kuulu sinu isiklikku ruumi ja selle jagamise reeglites on külalised välja lülitatud. Muuda reegleid või kasuta linki.} other {Aadress {email} ei kuulu ruumi {space} ja ruumi {space} jagamise reeglites on külalised välja lülitatud. Küsi administraatorilt või kasuta linki.}}",
-    "share.add.inSpace": "{name} on ruumis {space}. Tema jaotises „Minuga jagatud“ on {itemKind, select, file {fail {item}} folder {kaust {item}} other {{item}}}. Selle kohta e-kirja ei saadeta.",
+    "share.add.inSpace": "{name} on ruumis {space}. Tema jaotises „Minuga jagatud“ on {itemKind, select, file {fail {item}} folder {kaust {item}} other {{item}}}.{notify, select, yes { Talle saadetakse ka e-kiri.} other { E-kirja ei saadeta.}}",
+    "share.add.listChanged": "Inimeste nimekiri muutus. Vali uuesti.",
+    "share.add.mixedAlphabets": "{name} (eri tähestike tähed)",
     "share.add.outside": "Kasutaja aadressiga {email} ei kuulu {personal, select, yes {sinu isiklikku ruumi} other {ruumi {space}}}. Ta liitub ruumiga külalisena, et avada {itemKind, select, file {fail {item}} folder {kaust {item}} other {{item}}}.",
     "share.add.roleWins.access": "{name} saab oma rolli järgi juba kõikjal ruumis {space} ligipääsu „{access}“. Jagamine ei saa talle vähem anda. Et ta näeks ainult mõnda kausta, tee ta külaliseks{admin, select, yes { lehel <link>Liikmed</link>} other { (küsi administraatorilt)}}.",
     "share.add.useLink": "Ei taha, et ta peaks kontot looma? <button>Kasuta hoopis linki</button> ja saada see talle ise. Siis avaneb {itemKind, select, file {fail {item}} folder {kaust {item}} other {{item}}} kõigile, kellel on link, ka sisse logimata.",
@@ -4126,6 +4133,9 @@
     "apps.fields.confirmShort": "Kinnita",
     "apps.fields.change": "Muuda: {name}",
     "apps.fields.saved": "Välja {name} klass on kinnitatud.",
+    "apps.fields.suggestionCounts": "Soovituse järgi",
+    "apps.fields.warnNormal": "Inimesed ja agendid, kellel on logidele ligipääs, näevad välja {field} päris väärtusi.",
+    "apps.fields.warnPersonal": "Ruum salvestab välja {field} jaoks asendusväärtused. Neid näevad inimesed ja agendid, kellel on logidele ligipääs.",
     "error.versionReclaimed": "See versioon eemaldati, et salvestusruumi vabastada. Vali teine versioon või tee uus eelvaade.",
     "error.versionFilesGone": "Selle versiooni failid puuduvad. Vali teine versioon või tee uus eelvaade."
   }

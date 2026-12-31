@@ -3,6 +3,7 @@
 
 import { client, unwrap, type Schemas } from '../../api/client'
 import { tenantPath } from '../../app/tenant'
+import { shownName } from '../../ui'
 
 export type Template = Schemas['Template']
 export type TemplateSetup = Schemas['TemplateSetup']
@@ -23,10 +24,10 @@ export function templateSetupPath(tenantId: string, setupId: string): string {
 /**
  * The version as people see it. A gallery template has a short release (`1.2.0`). The version of a
  * space's own template is an ID with a content hash, up to 80 characters: its end tells two apart.
- * Send the whole version back to the server, never this one.
+ * Hidden characters are marked. Send the whole version back to the server, never this one.
  */
 export function shownTemplateVersion(version: string): string {
-  return version.length > 20 ? `…${version.slice(-8)}` : version
+  return version.length > 20 ? `…${shownName(version.slice(-8))}` : shownName(version)
 }
 
 /** Lists project templates (gallery and tenant templates). */

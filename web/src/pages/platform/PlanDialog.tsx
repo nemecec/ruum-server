@@ -26,7 +26,7 @@ const PLANS: Plan[] = ['free', 'personal', 'team']
 
 /** The name of a limit in plain words; an unknown name (a newer server) as it is. */
 function limitName(limit: string): string {
-  return t('platform.plan.limit', { limit: limit.replace(/\./g, '_') })
+  return t('platform.plan.limit', { limit: shownName(limit.replace(/\./g, '_')) })
 }
 
 /** A value of a limit in the unit its name says: bytes, days, megabytes, on or off, a count. */
@@ -78,7 +78,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
   const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string; keptDays?: number } | null>(null)
   const over = overOf(error)
   const confirming = lower !== null && lower.plan === plan
-  const planName = (p: Plan) => t('limits.plan.name', { plan: p })
+  const planName = (p: Plan) => t('limits.plan.name', { plan: shownName(p) })
 
   async function save(e: FormEvent) {
     e.preventDefault()

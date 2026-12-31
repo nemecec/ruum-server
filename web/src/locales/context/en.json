@@ -7000,7 +7000,7 @@
       "maxLength": 80
     },
     "share.add.guest": {
-      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Button with the name of a person to share with, and the same text after the choice, when the person is a guest of the space (role Guest in the glossary). {name} is the person's name.",
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. The name of a person who is a guest of the space (role Guest in the glossary): on the button to choose them, after the choice, in the notice after a share, and in the list of people with access. {name} is the person's name.",
       "tone": "neutral",
       "maxLength": 60
     },
@@ -7010,9 +7010,19 @@
       "maxLength": 160
     },
     "share.add.inSpace": {
-      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {name} is in {space} and finds {item} under Shared with me (a page name); no email. {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {name} is in {space} and finds {item} under Shared with me (a page name). {notify} is yes while the box Notify people is on: then Ruum also sends an email. {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
       "tone": "neutral",
       "maxLength": 160
+    },
+    "share.add.listChanged": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Status after a click on a name in the list of people to choose from, when the people of the space changed meanwhile and the person cannot be chosen like that any more.",
+      "tone": "neutral",
+      "maxLength": 90
+    },
+    "share.add.mixedAlphabets": {
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. The name of a person with letters of more than one alphabet in one word (for example a Cyrillic letter in a Latin word), in the same places as share.add.guest: the name can look like another name. {name} is the person's name.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "share.add.outside": {
       "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {email} is outside the space; to open {item} they join as a guest (the helper above already says they sign in with this address). {personal} is yes in a personal space, whose name is a person's name: then say \"your personal space\". {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
@@ -10243,6 +10253,21 @@
       "description": "Status after the server saves a field confirmation.",
       "tone": "neutral",
       "maxLength": 51
+    },
+    "apps.fields.suggestionCounts": {
+      "description": "App settings, card Log fields. Status of a field, in the place of Confirmed: the class that applies is the one that the files of the app suggest, and may be stricter than the one that a person confirmed.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fields.warnNormal": {
+      "description": "App settings, card Log fields, and the approval of a publish. Warning when a person picks Normal for a log field, a trace detail or a metric label. Security text: exact. {field} is the name of the field.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.fields.warnPersonal": {
+      "description": "App settings, card Log fields, and the approval of a publish. Warning when a person picks Personal for a field that is or was suggested as Secret: Ruum recorded nothing of a Secret field. Security text: exact. {field} is the name of the field.",
+      "tone": "calm",
+      "maxLength": 150
     },
     "error.versionReclaimed": {
       "description": "An app version was removed to recover storage space.",

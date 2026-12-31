@@ -9,6 +9,7 @@ import { tenantPath, useTenant } from '../../app/tenant'
 import { formatDay, memberRoleInline, roleInline, roleLabels, roleMeanings } from '../../components/format'
 import type { Node } from './api'
 import { grantEmails, rememberGrantEmail } from './grantEmails'
+import { nameKey, personName, useChoices, useSpacePeople } from './spacePeople'
 import {
   Button,
   Checkbox,
@@ -31,7 +32,6 @@ import {
   Text,
   TextArea,
   TextInput,
-  hasHidden,
   shownName,
 } from '../../ui'
 import { itemKindOf, t, tr, type ItemKind } from '../../i18n'
@@ -46,18 +46,27 @@ function grantableRoles(mine: Schemas['Role'] | null | undefined): Schemas['Role
 }
 
 /**
- * The name of a grantee, never an ID, as it is shown: hidden characters are marked. `spaceName` is
- * marked already. `typed` is the address that this person typed for the grant (`grantEmails`).
+ * The name of a grantee, never an ID, as it is shown: hidden characters and guests are marked.
+ * `spaceName` is marked already. `typed` is the address that this person typed for the grant
+ * (`grantEmails`), `role` the role of the person in the space, when it is known.
  */
-function granteeName(g: Schemas['ShownGrantee'], names: Names, spaceName: string, typed: string | undefined): string {
+function granteeName(
+  g: Schemas['ShownGrantee'],
+  names: Names,
+  spaceName: string,
+  typed: string | undefined,
+  role: Schemas['MemberRole'] | undefined,
+): string {
   switch (g.type) {
     case 'user': {
-      const name = g.display_name ?? names.person(g.id)?.name
-      return shownName(name || g.email || typed || t('share.outsider'))
+      const name = g.display_name || names.person(g.id)?.name || g.email || typed
+      return name ? personName(name, role) : t('share.outsider')
     }
-    case 'email':
+    case 'email': {
       // The server leaves the address out for a caller who may not see it.
-      return shownName(g.email ?? typed ?? t('share.outsider'))
+      const address = g.email ?? typed
+      return address === undefined ? t('share.outsider') : shownName(address)
+    }
     case 'tenant_members':
       return t('share.everyone', { space: spaceName })
   }
@@ -72,62 +81,6 @@ function granteeDetail(g: Schemas['ShownGrantee'], names: Names, typed: string |
     return name && email ? shownName(email) : null
   }
   return null
-}
-
-/**
- * The people of a space (members and guests) by user ID, and the addresses the list shows for them.
- * An address in the list can belong to somebody else by now: the server decides who holds it.
- * `complete` is false when the space has more people than the dialog loads.
- */
-type SpacePeople = { byId: Map<string, Schemas['Member']>; emails: Set<string>; complete: boolean }
-
-async function loadSpacePeople(tenantId: string): Promise<SpacePeople> {
-  const byId = new Map<string, Schemas['Member']>()
-  const emails = new Set<string>()
-  let cursor: string | undefined
-  for (let i = 0; i < 20; i++) {
-    const page = await unwrap(
-      client.GET('/v1/tenants/{tenant_id}/members', { params: { path: { tenant_id: tenantId }, query: cursor ? { cursor } : {} } }),
-    )
-    for (const m of page.items) {
-      byId.set(m.user_id, m)
-      if (m.email) emails.add(m.email.toLowerCase()) // i18n-ignore: an email address as a key
-    }
-    if (!page.next_cursor) return { byId, emails, complete: true }
-    cursor = page.next_cursor
-  }
-  return { byId, emails, complete: false }
-}
-
-/**
- * A name as it reads, to compare names: without letter case, the form of the characters (NFKC),
- * characters that do not show, marks that belong to no letter, and extra spaces. The three blanks of
- * `ui/untrusted/hidden.ts` count as spaces.
- */
-function nameKey(name: string): string {
-  const lower = name.normalize('NFKC').toLowerCase() // i18n-ignore: names compared without case, never shown
-  return lower
-    .normalize('NFKC')
-    .replace(/[\s\u2800\u{1D159}\uFFFC]+/gu, ' ')
-    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{M}]/gu, '')
-    .replace(/ +/g, ' ')
-    .trim()
-}
-
-/**
- * The people of the space to choose from by name. A person's name comes from the person, so nobody
- * is offered whose name reads like the name of somebody else in the space (the caller too), has
- * characters that do not show, or is an address. Such a person gets the share by a typed address,
- * which the server resolves.
- */
-function choosable(people: Schemas['Member'][], callerId: string): { member: Schemas['Member']; key: string }[] {
-  const keyed = people.map((member) => ({ member, key: nameKey(member.display_name) }))
-  const count = new Map<string, number>()
-  for (const { key } of keyed) count.set(key, (count.get(key) ?? 0) + 1)
-  return keyed.filter(
-    ({ member, key }) =>
-      member.user_id !== callerId && key !== '' && count.get(key) === 1 && !key.includes('@') && !hasHidden(member.display_name, true),
-  )
 }
 
 /**
@@ -193,10 +146,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   )
   // Who is in the space. A share with a person outside it does not let them open the item: they
   // must also join the space as a guest (docs/STATUS.md, the 404 for a grant without membership).
-  const people = useApi(
-    () => (myTenantRole === 'guest' ? Promise.resolve(null) : loadSpacePeople(tenant.id).catch(() => null)),
-    [tenant.id, myTenantRole],
-  )
+  const { people, refresh: refreshPeople, refreshIfOld } = useSpacePeople(tenant.id, myTenantRole !== 'guest')
   const canInviteGuests = isAdmin && policy.allow_guests
   const team = tenant.kind === 'team'
   const match = (email: string): EmailMatch => {
@@ -204,13 +154,12 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
     const e = email.trim().toLowerCase()
     // i18n-ignore: email addresses compared without case
     if (e === me.user.email.toLowerCase()) return 'me'
-    const known = people.data
-    return !known?.complete || known.emails.has(e) ? 'unknown' : 'outside'
+    return !people?.complete || people.emails.has(e) ? 'unknown' : 'outside'
   }
   // Owners and admins of a team space manage everything in it through the team root; members have
   // their content role there (decision 0003-1). A share or a sharing rule can't give them less, so
   // the dialog shows that access too, one row per access.
-  const spacePeople = people.data ? [...people.data.byId.values()] : null
+  const spacePeople = people ? [...people.byId.values()] : null
   const rows = spacePeople ? teamRows(spacePeople) : null
   const myAccess = team ? teamAccess({ role: myTenantRole, content_role: spacePeople?.find((m) => m.user_id === me.user.id)?.content_role }) : null
 
@@ -258,7 +207,8 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   const linkGrantable = linkRoles.filter((r) => grantable.includes(r))
   const owner = names.person(node.owner_id)
   const typedEmail = (g: Schemas['Grant']) => grantEmails(me.user.id)[g.id]
-  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, typedEmail(g))
+  const memberOf = (g: Schemas['ShownGrantee']) => (g.type === 'user' ? people?.byId.get(g.id) : undefined)
+  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, typedEmail(g), memberOf(g.grantee)?.role)
 
   async function run(action: () => Promise<unknown>, done: string, reload: () => void): Promise<boolean> {
     setError(undefined)
@@ -288,7 +238,9 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
             itemName={itemName}
             itemKind={itemKindOf([node])}
             match={match}
-            people={people.data?.complete ? [...people.data.byId.values()] : []}
+            people={people?.complete && spacePeople ? spacePeople : []}
+            onType={refreshIfOld}
+            onNotFound={refreshPeople}
             callerId={me.user.id}
             allowGuests={policy.allow_guests}
             guestCaller={myTenantRole === 'guest'}
@@ -328,10 +280,12 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
               grants.reload()
               // The answer says who got the share.
               const got = res.grant.grantee
-              const member = target.kind === 'person' ? target.member : got.type === 'user' ? people.data?.byId.get(got.id) : undefined
+              let member = target.kind === 'person' ? target.member : memberOf(got)
+              // The person joined after the list was read: the new list says whether they are a guest.
+              if (got.type === 'user' && !member) member = (await refreshPeople())?.byId.get(got.id)
               const name = (got.type === 'user' && got.display_name) || member?.display_name
               const address = target.kind === 'email' ? target.email : (member?.email ?? '')
-              const who = target.kind === 'everyone' ? t('share.everyone', { space: spaceName }) : shownName(name || address)
+              const who = target.kind === 'everyone' ? t('share.everyone', { space: spaceName }) : got.type === 'user' ? personName(name || address, member?.role) : shownName(address)
               if (got.type === 'user') names.learn(got.id, { name: name || address, email: target.kind === 'email' ? target.email : member?.email })
               const access = member && team ? teamAccess(member) : null
               const base =
@@ -410,9 +364,9 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                   const name = nameOf(g)
                   const detail = granteeDetail(g.grantee, names, typedEmail(g))
                   const mine = g.grantee.type === 'user' && g.grantee.id === me.user.id
-                  const member = g.grantee.type === 'user' ? people.data?.byId.get(g.grantee.id) : undefined
+                  const member = memberOf(g.grantee)
                   // A person outside the space can't open the item until they join it.
-                  const notInSpace = g.grantee.type === 'user' && people.data?.complete && !mine && !member
+                  const notInSpace = g.grantee.type === 'user' && people?.complete && !mine && !member
                   // A share no stronger than the person's access from the space changes nothing for them.
                   const memberAccess = team && member ? teamAccess(member) : null
                   const roleWins = Boolean(memberAccess && covers(memberAccess, g.role) && !mine)
@@ -637,11 +591,11 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   )
 }
 
-/** The most people of the space that the add form offers for what is typed. */
-const CHOICES_MAX = 5
-
 /** Whom the add form shares with: a person chosen from the space (by user ID), a typed email, or everyone in the space. */
 type AddTarget = { kind: 'person'; member: Schemas['Member'] } | { kind: 'email'; email: string } | { kind: 'everyone' }
+
+/** How long nobody types before an address that is not found reads the list of people again. */
+const NOT_FOUND_WAIT_MS = 500
 
 /** The longest personal message of a share email (contract, `AddGrantRequest.message`). */
 const MESSAGE_MAX = 1000
@@ -661,6 +615,10 @@ function AddPersonForm(props: {
   match: (email: string) => EmailMatch
   /** The people of the space, the caller too; empty when the dialog does not know all of them. */
   people: Schemas['Member'][]
+  /** Somebody types a name or an address: an old list of people is read again. */
+  onType: () => void
+  /** The typed address belongs to nobody in the list: it is read again. */
+  onNotFound: () => void
   callerId: string
   allowGuests: boolean
   guestCaller: boolean
@@ -683,16 +641,32 @@ function AddPersonForm(props: {
   const emailGrant = typed && valid && found !== 'me'
   // People of the space to choose by name. An address finds nobody here: the server resolves it.
   const typedText = nameKey(email)
-  const choices =
-    typed && typedText.length >= 2 && !typedText.includes('@')
-      ? choosable(props.people, props.callerId)
-          .filter((c) => c.key.includes(typedText))
-          .slice(0, CHOICES_MAX)
-          .map((c) => c.member)
-      : []
-  // Two names can still look alike (letters of another script), so a guest is marked as one: the
-  // role comes from the space, not from the person.
-  const choiceName = (m: Schemas['Member']) => (m.role === 'guest' ? t('share.add.guest', { name: shownName(m.display_name) }) : shownName(m.display_name))
+  const { choices, take } = useChoices(props.people, props.callerId, typed && typedText.length >= 2 && !typedText.includes('@') ? typedText : '')
+  const choiceName = (m: Schemas['Member']) => personName(m.display_name, m.role)
+  // The person of a choice is no choice any more: say so where the focus goes, the field.
+  const [listChanged, setListChanged] = useState(false)
+  const field = useRef<HTMLInputElement>(null)
+
+  function choose(m: Schemas['Member']) {
+    const now = take(m)
+    setListChanged(!now)
+    if (now) setPerson(now)
+    else field.current?.focus()
+  }
+
+  // An address that is not found may be of a person who joined a moment ago. Once per address, and
+  // only when the typing stops.
+  const { onNotFound } = props
+  const unknownAddress = outside ? email.trim() : null
+  const askedFor = useRef<string | null>(null)
+  useEffect(() => {
+    if (!unknownAddress || askedFor.current === unknownAddress) return
+    const timer = setTimeout(() => {
+      askedFor.current = unknownAddress
+      onNotFound()
+    }, NOT_FOUND_WAIT_MS)
+    return () => clearTimeout(timer)
+  }, [unknownAddress, onNotFound])
   const access = props.team && person ? teamAccess(person) : null
   const roleWins = access !== null && covers(access, role)
 
@@ -727,12 +701,18 @@ function AddPersonForm(props: {
         ) : (
           <Field label={t('account.email')} grow>
             <TextInput
+              ref={field}
               type="email"
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onFocus={props.onType}
+              onChange={(e) => {
+                setEmail(e.target.value)
+                setListChanged(false)
+                props.onType()
+              }}
               placeholder={t('share.email.placeholder')}
-              aria-describedby={emailGrant ? 'add-email-help' : undefined}
+              aria-describedby={emailGrant ? 'add-email-help' : listChanged ? 'add-list-changed' : undefined}
             />
           </Field>
         )}
@@ -768,11 +748,16 @@ function AddPersonForm(props: {
             {t('share.add.choose', { space: spaceName, personal: props.personal ? 'yes' : 'no' })}
           </Text>
           {choices.map((m) => (
-            <Button key={m.user_id} variant="link" onClick={() => setPerson(m)}>
+            <Button key={m.user_id} variant="link" onClick={() => choose(m)}>
               {choiceName(m)}
             </Button>
           ))}
         </Row>
+      )}
+      {typed && listChanged && (
+        <Text size="sm" role="status" id="add-list-changed">
+          {t('share.add.listChanged')}
+        </Text>
       )}
       {person && (
         <Text tone="muted" size="sm">
@@ -790,7 +775,7 @@ function AddPersonForm(props: {
         (roleWins ? (
           <Note tone="warning" role="note">
             {tr('share.add.roleWins.access', {
-              name: shownName(person.display_name),
+              name: choiceName(person),
               access: roleLabels[access!],
               space: spaceName,
               admin: props.isAdmin ? 'yes' : 'no',
@@ -799,7 +784,13 @@ function AddPersonForm(props: {
           </Note>
         ) : (
           <Text tone="muted" size="sm">
-            {t('share.add.inSpace', { name: shownName(person.display_name), space: spaceName, item: props.itemName, itemKind: props.itemKind })}
+            {t('share.add.inSpace', {
+              name: choiceName(person),
+              space: spaceName,
+              item: props.itemName,
+              itemKind: props.itemKind,
+              notify: notify ? 'yes' : 'no',
+            })}
           </Text>
         ))}
       {emailGrant && (

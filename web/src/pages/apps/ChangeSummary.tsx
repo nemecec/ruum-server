@@ -45,7 +45,7 @@ export function changeText(c: Change): string {
           ? t(isNew ? 'apps.changes.offeredApi.external.new' : 'apps.changes.offeredApi.external.changed', {
               ...values,
               audience: audience.length
-                ? list(audience.map((who) => t('apps.changes.offeredApi.audience', { who })))
+                ? list(audience.map((who) => t('apps.changes.offeredApi.audience', { who: shownName(who) })))
                 : t('apps.changes.offeredApi.noAudience'),
             })
           : t(isNew ? 'apps.changes.offeredApi.internal.new' : 'apps.changes.offeredApi.internal.changed', values)
