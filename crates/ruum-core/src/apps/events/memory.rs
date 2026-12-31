@@ -105,6 +105,17 @@ impl Rows {
         }
     }
 
+    /// Whether the binding of the delivery's subscription has the scope of its event.
+    fn scope_held(&self, delivery: Uuid) -> bool {
+        self.deliveries.get(&delivery).is_some_and(|d| {
+            let scope = self.events.get(&d.event).map(|e| &e.row.scope);
+            let sub = self.subs.get(&d.sub);
+            scope
+                .zip(sub)
+                .is_some_and(|(scope, s)| s.wanted.source.scopes().contains(scope))
+        })
+    }
+
     /// Ends the lease of a delivery. Whether the outcome paused the subscription.
     fn end(&mut self, id: Uuid, outcome: Outcome, now: OffsetDateTime) -> bool {
         let Some(d) = self.deliveries.get_mut(&id) else {
@@ -126,6 +137,13 @@ impl Rows {
 #[derive(Default)]
 pub struct MemoryEventStore {
     tenants: Mutex<BTreeMap<TenantId, Rows>>,
+    /// How many of the next calls of [`EventStore::set_subscriptions`] fail.
+    #[cfg(test)]
+    pub(crate) fail_sets: std::sync::atomic::AtomicU32,
+    /// The next [`EventStore::keep_subscriptions`] with something to end leaves it, as when a sync
+    /// that read the bindings before it writes them again.
+    #[cfg(test)]
+    pub(crate) late_sync: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryEventStore {
@@ -142,6 +160,14 @@ impl EventStore for MemoryEventStore {
         app: NodeId,
         wanted: &[WantedSubscription],
     ) -> Result<u32> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = |n: u32| n.checked_sub(1);
+            if self.fail_sets.try_update(SeqCst, SeqCst, left).is_ok() {
+                return Err(Error::Internal("the event store failed (test)".into()));
+            }
+        }
         let mut all = self.lock();
         let rows = all.entry(tenant).or_default();
         if rows.purged.contains(&app) {
@@ -183,6 +209,81 @@ impl EventStore for MemoryEventStore {
         }
         let active = |s: &&Sub| s.app == app && s.ended_at.is_none();
         Ok(rows.subs.values().filter(active).count() as u32)
+    }
+
+    async fn keep_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        held: &[HeldBinding],
+    ) -> Result<u32> {
+        let mut all = self.lock();
+        let Some(rows) = all.get_mut(&tenant) else {
+            return Ok(0);
+        };
+        let now = crate::now();
+        let mut changed = 0;
+        #[cfg(test)]
+        {
+            let any = rows
+                .subs
+                .values()
+                .any(|s| s.app == app && s.ended_at.is_none());
+            if any
+                && self
+                    .late_sync
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(0);
+            }
+        }
+        let active = |s: &&mut Sub| s.app == app && s.ended_at.is_none();
+        for s in rows.subs.values_mut().filter(active) {
+            match s.wanted.still_held(held) {
+                None => s.ended_at = Some(now),
+                Some(left) if left.len() < s.wanted.source.scopes().len() => {
+                    if let EventSource::App { scopes, .. } = &mut s.wanted.source {
+                        *scopes = left;
+                    }
+                }
+                Some(_) => continue,
+            }
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    async fn subscriptions(
+        &self,
+        tenant: TenantId,
+        of: SubscriptionsOf,
+    ) -> Result<Vec<(NodeId, WantedSubscription)>> {
+        let all = self.lock();
+        let subs = all.get(&tenant).into_iter().flat_map(|r| r.subs.values());
+        Ok(subs
+            .filter(|s| s.ended_at.is_none())
+            .filter(|s| match (of, &s.wanted.source) {
+                (SubscriptionsOf::Receiver(app), _) => s.app == app,
+                (SubscriptionsOf::Publisher(p), EventSource::App { app, .. }) => *app == p,
+                (SubscriptionsOf::Publisher(_), EventSource::Node(_)) => false,
+            })
+            .map(|s| (s.app, s.wanted.clone()))
+            .collect())
+    }
+
+    async fn subscribed_apps(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>> {
+        let all = self.lock();
+        let subs = all.get(&tenant).into_iter().flat_map(|r| r.subs.values());
+        let apps: std::collections::BTreeSet<NodeId> = subs
+            .filter(|s| s.ended_at.is_none() && after.is_none_or(|a| s.app > a))
+            .map(|s| s.app)
+            .collect();
+        Ok(apps.into_iter().take(limit as usize).collect())
     }
 
     async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
@@ -381,7 +482,17 @@ impl EventStore for MemoryEventStore {
             let Some(rows) = all.get_mut(&tenant) else {
                 continue;
             };
-            let Some(id) = rows.due(sub, now) else {
+            let mut found = rows.due(sub, now);
+            for _ in 0..LOST_PER_CLAIM {
+                match found {
+                    Some(id) if !rows.scope_held(id) => {
+                        rows.end(id, Outcome::SubscriptionEnded, now);
+                        found = rows.due(sub, now);
+                    }
+                    _ => break,
+                }
+            }
+            let Some(id) = found.filter(|id| rows.scope_held(*id)) else {
                 continue;
             };
             let (Some(s), Some(d)) = (rows.subs.get(&sub), rows.deliveries.get_mut(&id)) else {
@@ -418,7 +529,8 @@ impl EventStore for MemoryEventStore {
         let active = rows
             .subs
             .get(&lease.subscription)
-            .is_some_and(|s| s.ended_at.is_none());
+            .is_some_and(|s| s.ended_at.is_none())
+            && rows.scope_held(lease.delivery);
         let Some(d) = rows.deliveries.get_mut(&lease.delivery) else {
             return Ok(None);
         };

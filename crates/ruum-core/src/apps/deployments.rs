@@ -537,7 +537,7 @@ pub(crate) fn fail_closed(m: &Value, features: DeployFeatures) -> Result<()> {
         ));
     }
     if server {
-        node22::refuse_unbuilt(m, features.narrows_egress)?;
+        node22::refuse_unbuilt(m, features.narrows_egress, features.events)?;
     }
     let non_empty = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
@@ -912,6 +912,8 @@ impl AppService {
             )
             .await?;
         super::bindings::refuse_not_ready(&resolved)?;
+        self.check_subscriptions(ctx.tenant, app, &manifest, &resolved)
+            .await?;
         // Card W-2d: every binding with migrations is a database binding with role edit.
         preview_migrations::check_targets(&manifest, &resolved)?;
         let has_bindings = !resolved.is_empty();
@@ -1138,7 +1140,8 @@ impl AppService {
             // publish of the live deployment still changes nothing else).
             if ctx.actor.is_user()
                 && let Some(m) = dep.manifest.as_ref()
-                && !self.live_bindings_complete(ctx.tenant, app, m).await?
+                && !(self.live_bindings_complete(ctx.tenant, app, m).await?
+                    && self.subscriptions_complete(ctx.tenant, app).await?)
             {
                 let _switch = self.lock_live_switch(ctx.tenant, app).await?;
                 // A release that ran while this one waited (Kimi re-check of the run 13 B-1
@@ -1170,6 +1173,9 @@ impl AppService {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned, None)
                         .await?;
+                } else {
+                    // They give no right that the bindings do not give, so nothing is checked.
+                    self.sync_event_subscriptions(ctx.tenant, app).await?;
                 }
             }
             return Ok(Published::Live(Box::new(deployment_view(
@@ -1659,6 +1665,12 @@ impl AppService {
                 .await?
         };
         super::bindings::refuse_not_ready(&planned)?;
+        // Not for a rollback: the topics of the other app may have changed since, and the way back to
+        // a version that worked must not depend on them. Such an entry then gets nothing.
+        if kind == ReleaseKind::Publish {
+            self.check_subscriptions(ctx.tenant, app.node_id, &manifest, &planned)
+                .await?;
+        }
         if !planned_migrations.is_empty() {
             preview_migrations::check_targets(&manifest, &planned)?;
         }

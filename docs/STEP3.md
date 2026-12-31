@@ -1755,7 +1755,7 @@ published. The limit of one large cell and the classes of children and partition
   gateway follows the core's feed of changes (card GW-FEED, `ruum_core::gateway_invalidations`,
   migration 0098). Without the feed it stops within the 3-second answer cache plus one request. Events (R-6) are still refused in a node22 manifest.
 - **API bindings as built (B-3b with G-3, run 32)**: `internal` and `external` `http` APIs bind
-  (`events` waits for R-6). The internal gateway (`ruum-runtime-api`) answers
+  (`events` only with the switch of events, card R-6b2). The internal gateway (`ruum-runtime-api`) answers
   `<binding>.<api>.ruum.internal` (the drivers write these names into the sandbox's
   `/etc/hosts`); the core checks the active row, the called app's live manifest (a preview:
   its live `preview_scopes`), `app_api_scope#call`, the delegation (user `use` on the called
@@ -1852,7 +1852,10 @@ published. The limit of one large cell and the classes of children and partition
   runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4 with that card (5 since DB-GATE-2), so approvals from before are stale.
   **The switch for topics (`AppService::set_events_enabled`, no server sets it) may go on only in a release after
   this one, when no server of the release before runs**: such a server publishes a stored preview without a
-  look at its topics, and shows them to nobody. An event that an app publishes for a person writes one audit
+  look at its topics, and shows them to nobody. **The subscriptions are built** (card R-6b2, behind that
+  switch): they follow the live manifest and the live bindings at each publish, rollback, trash and round
+  of upkeep (`apps/events/subscriptions.rs`; section 16 of `docs/design-proposals/2026-12-22-app-events.md`).
+  A new `events` API cannot be named `node` or `version`. An event that an app publishes for a person writes one audit
   entry (provisional; card R-6b3).
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
@@ -3257,7 +3260,8 @@ Goal:        Event delivery to subscribers (design 9.10): at least once, retries
              replay (rows in Postgres, decision 0011-4), and Ruum's own node events for a binding's
              scope. Split into cards R-6a1 to R-6g:
              docs/design-proposals/2026-12-22-app-events.md. Built: R-6a1 (the contract),
-             R-6a2 (the texts) and R-6b1 (the store); no event is accepted or delivered yet.
+             R-6a2 (the texts), R-6b1 (the store) and R-6b2 (the subscriptions follow the live
+             version and its bindings); no event is accepted or delivered yet.
 May change:  crates/ruum-runtime-api/src/events.rs.
 Done when:   a subscriber gets every event at least once; a failing path goes to the dead-letter
              queue after the retries; replay works; an app receives only events of its bindings.

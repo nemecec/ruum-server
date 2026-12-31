@@ -373,6 +373,129 @@ async fn matching_and_subscriptions(h: &Pair) {
     assert!(started.is_none(), "the subscription ended after the claim");
 }
 
+/// Card R-6b2: what an app receives never goes further than its bindings.
+async fn bindings_that_end_or_lose_a_scope(h: &Pair) {
+    const FINANCE: &str = "orders.finance";
+    let (t, u) = h.tenant().await;
+    let [shop, folder, one, two] = h.apps(t, u).await;
+    let files = WantedSubscription {
+        binding: "files".into(),
+        topic: "node.created".into(),
+        source: EventSource::Node(folder),
+    };
+    let all = [wanted("shop", "orders.*", shop, &[SCOPE, FINANCE]), files];
+    h.a.set_subscriptions(t, one, &all).await.unwrap();
+    h.subscribe(t, shop, &[two], TOPIC).await;
+    let publish = async |scope: &str| {
+        let e = NewEvent {
+            scope: scope.into(),
+            ..event(t, shop)
+        };
+        subscribers(h.a.publish(&e, &limits()).await.unwrap())
+    };
+    let held = |scopes: &[&str]| HeldBinding {
+        name: "shop".into(),
+        source: wanted("shop", TOPIC, shop, scopes).source,
+    };
+    let of = async |of: SubscriptionsOf| {
+        let mut found = h.b.subscriptions(t, of).await.unwrap();
+        found.sort_by(|x, y| x.1.binding.cmp(&y.1.binding));
+        found
+    };
+    assert_eq!(of(SubscriptionsOf::Receiver(one)).await.len(), 2);
+    assert_eq!(of(SubscriptionsOf::Publisher(shop)).await.len(), 2);
+    assert_eq!(of(SubscriptionsOf::Publisher(folder)).await, []);
+    let mut both = [one, two];
+    both.sort();
+    let apps = h.a.subscribed_apps(t, None, 1).await.unwrap();
+    assert_eq!(apps, both[..1]);
+    let apps = h.a.subscribed_apps(t, Some(both[0]), 9).await.unwrap();
+    assert_eq!(apps, both[1..]);
+
+    // Nothing changes while both bindings are there, also when one has more scopes now.
+    let node = HeldBinding {
+        name: "files".into(),
+        source: EventSource::Node(folder),
+    };
+    let more = [held(&[FINANCE, "orders.more", SCOPE]), node];
+    assert_eq!(h.a.keep_subscriptions(t, one, &more).await.unwrap(), 0);
+    assert_eq!(of(SubscriptionsOf::Receiver(one)).await[1].1, all[0]);
+
+    // One binding ends, the other loses a scope. The event of that scope waited first.
+    assert_eq!(publish(FINANCE).await, 1);
+    assert_eq!(publish(SCOPE).await, 2);
+    let less = [held(&[SCOPE, "orders.more"])];
+    assert_eq!(h.a.keep_subscriptions(t, one, &less).await.unwrap(), 2);
+    assert_eq!(h.a.keep_subscriptions(t, one, &less).await.unwrap(), 0);
+    let left = (one, wanted("shop", "orders.*", shop, &[SCOPE]));
+    assert_eq!(of(SubscriptionsOf::Receiver(one)).await, [left]);
+    assert_eq!(publish(FINANCE).await, 0);
+    let claimed = h.claim(4).await;
+    assert_eq!(claimed.len(), 2);
+    let dead = (DeliveryState::Dead, Some("subscription_ended".to_owned()));
+    assert!(h.seen(t).await.deliveries.contains(&dead));
+    // It loses the last scope after the claim: the app is not called.
+    assert_eq!(
+        h.a.keep_subscriptions(t, one, &[held(&[])]).await.unwrap(),
+        1
+    );
+    for c in &claimed {
+        let started = h.a.start(&c.lease, LONG).await.unwrap();
+        match started {
+            Some(Item::Event(e)) => assert_eq!((c.app, e.scope.as_str()), (two, SCOPE)),
+            None => assert_eq!(c.app, one),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The same name with another target, another API or another name holds nothing.
+    let mut api = held(&[SCOPE]);
+    if let EventSource::App { api, .. } = &mut api.source {
+        *api = "billing".into();
+    }
+    let elsewhere = HeldBinding {
+        name: "shop".into(),
+        source: wanted("shop", TOPIC, folder, &[SCOPE]).source,
+    };
+    let renamed = HeldBinding {
+        name: "store".into(),
+        ..held(&[SCOPE])
+    };
+    let held = [api, elsewhere, renamed];
+    assert_eq!(h.a.keep_subscriptions(t, two, &held).await.unwrap(), 1);
+    assert_eq!(of(SubscriptionsOf::Receiver(two)).await, []);
+    assert_eq!(h.a.subscribed_apps(t, None, 9).await.unwrap(), [one]);
+}
+
+/// A claim ends the deliveries of a lost scope in steps, and then comes to what is left.
+async fn lost_scopes_in_steps(h: &Pair) {
+    let (t, u) = h.tenant().await;
+    let [shop, one] = h.apps(t, u).await;
+    let both = [wanted("shop", TOPIC, shop, &[SCOPE, "orders.finance"])];
+    h.a.set_subscriptions(t, one, &both).await.unwrap();
+    for i in 0..=LOST_PER_CLAIM + 1 {
+        let e = NewEvent {
+            scope: if i <= LOST_PER_CLAIM {
+                "orders.finance"
+            } else {
+                SCOPE
+            }
+            .into(),
+            ..event(t, shop)
+        };
+        h.a.publish(&e, &limits()).await.unwrap();
+    }
+    let less = [wanted("shop", TOPIC, shop, &[SCOPE])];
+    h.a.set_subscriptions(t, one, &less).await.unwrap();
+    assert!(h.claim(4).await.is_empty());
+    assert_eq!(h.seen(t).await.count(DeliveryState::Dead), LOST_PER_CLAIM);
+    let (_, done) = h.once(Outcome::Delivered).await;
+    assert_eq!((done.state, done.more), (DeliveryState::Delivered, false));
+    assert_eq!(
+        h.seen(t).await.count(DeliveryState::Dead),
+        LOST_PER_CLAIM + 1
+    );
+}
+
 async fn idempotency(h: &Pair) {
     let (t, u) = h.tenant().await;
     let [shop, one, second] = h.apps(t, u).await;
@@ -1108,6 +1231,8 @@ macro_rules! suite {
 }
 suite!(
     matching_and_subscriptions,
+    bindings_that_end_or_lose_a_scope,
+    lost_scopes_in_steps,
     idempotency,
     rates,
     storage_cap,
@@ -1799,6 +1924,10 @@ async fn postgres_store_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
         source: EventSource::Node(shop),
     }];
     assert_eq!(h.a.set_subscriptions(b, app, &folder).await.unwrap(), 0);
+    assert_eq!(h.a.keep_subscriptions(b, app, &[]).await.unwrap(), 0);
+    let of = SubscriptionsOf::Receiver(app);
+    assert_eq!(h.a.subscriptions(b, of).await.unwrap(), []);
+    assert_eq!(h.a.subscribed_apps(b, None, 9).await.unwrap(), []);
     let foreign = Lease { tenant: b, ..lease };
     assert!(h.a.start(&foreign, LONG).await.unwrap().is_none());
     let done = h.a.done(&foreign, Outcome::Delivered).await.unwrap();
@@ -2009,6 +2138,23 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     };
     assert_eq!(h.a.publish(&e, &l).await.unwrap(), repeated);
     same("publish").await;
+    // Every read of subscriptions is of one tenant.
+    let mut both = vec![app, slow];
+    both.sort();
+    assert_eq!(h.a.subscribed_apps(b, None, 9).await.unwrap(), both);
+    for (of, n) in [
+        (SubscriptionsOf::Receiver(app), 1),
+        (SubscriptionsOf::Publisher(shop), 2),
+    ] {
+        assert_eq!(h.a.subscriptions(b, of).await.unwrap().len(), n);
+    }
+    let held = [HeldBinding {
+        name: "shop".into(),
+        source: wanted("shop", TOPIC, shop, &["other"]).source,
+    }];
+    assert_eq!(h.a.keep_subscriptions(b, app, &held).await.unwrap(), 1);
+    assert_eq!(h.a.keep_subscriptions(b, slow, &[]).await.unwrap(), 1);
+    same("keep_subscriptions").await;
     // The first of a later window: nothing is counted for A.
     let subs = [wanted("shop", TOPIC, shop, &["other"])];
     assert_eq!(h.a.set_subscriptions(b, app, &subs).await.unwrap(), 1);

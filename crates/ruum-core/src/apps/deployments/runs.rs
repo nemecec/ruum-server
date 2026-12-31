@@ -388,7 +388,7 @@ impl AppService {
 
     /// Puts the live side of every app right whose release was cut off (see the module docs).
     /// Returns how many records ended.
-    pub(super) async fn finish_cut_releases(&self) -> Result<usize> {
+    pub(crate) async fn finish_cut_releases(&self) -> Result<usize> {
         let store = &self.deps.store;
         let mut done = 0;
         for run in store.release_runs(PER_ROUND).await? {
@@ -458,7 +458,10 @@ impl AppService {
             "a release was cut off (its server stopped); its app follows the live version again");
         self.follow_live_secrets(&app_ctx(tenant, app), app, &live.manifest, true)
             .await?;
-        self.give_back_live_grants(run).await
+        self.give_back_live_grants(run).await?;
+        // Also when no grant is missing: the release may have changed only `events.subscribes`.
+        self.sync_event_subscriptions(tenant, app).await?;
+        Ok(())
     }
 
     /// After a repair, whether it passed or not: when another server took the record of `run`

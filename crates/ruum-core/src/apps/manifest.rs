@@ -225,6 +225,20 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
                 format!("{role} is not a role of this app"),
             ));
         }
+        // An event says its topic, and a receiver must not take the topic of an app for one of Ruum's
+        // own (`node.created`, `version.created`). A version from before this rule keeps its API: it
+        // has no topics, and no release looks here.
+        if api.get("protocol").and_then(Value::as_str) == Some("events")
+            && matches!(name.as_str(), "node" | "version")
+        {
+            problems.push(problem(
+                format!("/apis/{}", token(name)),
+                "api_name_reserved",
+                format!(
+                    "{name} is the name of Ruum's own events; give this events API another name"
+                ),
+            ));
+        }
         for (topic, t) in api
             .get("topics")
             .and_then(Value::as_object)
@@ -430,6 +444,40 @@ mod tests {
             "scopes": ["orders.read"],
             "topics": { "orders": { "scope": "orders.read" }, "orders.created": { "scope": "orders.read" } },
         })
+    }
+
+    /// Card R-6b2: the topics of an app never look like Ruum's own.
+    #[test]
+    fn an_events_api_has_no_name_of_ruums_own_events() {
+        for name in ["node", "version", "nodes"] {
+            let mut api = events_api();
+            api["topics"] = json!({ format!("{name}.created"): { "scope": "orders.read" } });
+            let of = |api: Value| pointers(json!({ "runtime": "static", "apis": { name: api } }));
+            let want: &[&str] = match name {
+                "node" => &["/apis/node"],
+                "version" => &["/apis/version"],
+                _ => &[],
+            };
+            assert_eq!(of(api), want);
+            // An `http` API makes no event.
+            let http = json!({ "visibility": "internal", "protocol": "http", "spec": "o.yaml",
+                "scopes": ["orders.read"] });
+            assert_eq!(of(http), Vec::<String>::new());
+        }
+        // A version from before the rule has no topics. A release asks only this.
+        let old = json!({ "runtime": "static", "apis": { "node": {
+            "visibility": "internal", "protocol": "events", "spec": "o.yaml",
+            "scopes": ["orders.read"] } } });
+        for events in [false, true] {
+            let features = crate::apps::deployments::DeployFeatures {
+                node22: true,
+                secrets: true,
+                jobs: true,
+                events,
+                narrows_egress: true,
+            };
+            assert!(crate::apps::deployments::fail_closed(&old, features).is_ok());
+        }
     }
 
     /// Card EVT-A (R-6a1): what an `events` API must say.

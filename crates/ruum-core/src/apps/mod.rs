@@ -382,6 +382,8 @@ pub struct AppDeps {
     pub api_keys: Arc<dyn apis::ApiKeyStore>,
     /// The custom domains store (card W-5, [`domains`]).
     pub domains: Arc<dyn domains::DomainStore>,
+    /// The events between apps and their subscriptions (card R-6b).
+    pub events: Arc<dyn events::EventStore>,
 }
 
 /// The parts of the apps area for [`install`].
@@ -576,6 +578,7 @@ pub fn build(
         roles: parts.roles,
         api_keys: parts.api_keys,
         domains: parts.domains,
+        events: parts.events.clone(),
     }));
     // Lost images of releases are rebuilt in the background (card APP-HEAL).
     service.bind_heals();

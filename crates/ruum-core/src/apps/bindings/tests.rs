@@ -20,6 +20,8 @@ use crate::tenants::{MemberRole, Tenant};
 use crate::{Services, UserId};
 use std::time::Duration;
 
+mod subscriptions;
+
 const INDEX: &[u8] = b"<!doctype html><title>x</title>";
 
 struct World {

@@ -7717,6 +7717,14 @@ export interface components {
                 from: components["schemas"]["AppJobTerms"] | null;
                 to: components["schemas"]["AppJobTerms"] | null;
             }[];
+            /** @description The events that the app receives (`events.subscribes` of app.yaml), for each binding and topic that the publish adds (`from` is `null`), changes (the path), or ends (`to` is `null`). Only in a summary (`getAppDeploymentChanges`); an approval has no such change, because an agent cannot publish one. An answer without this key says nothing about them. */
+            subscriptions_changed?: {
+                binding: string;
+                /** @description A topic, or a pattern that ends in `.*`. */
+                topic: string;
+                from: components["schemas"]["AppSubscriptionTerms"] | null;
+                to: components["schemas"]["AppSubscriptionTerms"] | null;
+            }[];
             /** @description The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change. */
             apis_changed?: {
                 api: string;
@@ -7782,6 +7790,11 @@ export interface components {
             path: string;
             /** @description The time limit of one run, also when app.yaml names none. */
             timeout_seconds: number;
+        };
+        /** @description Where an app gets the events of one subscription. */
+        AppSubscriptionTerms: {
+            /** @description The path of the app that Ruum sends the events to. */
+            path: string;
         };
         /** @description What an API declared in `apis` of app.yaml exposes. */
         AppApiTerms: {

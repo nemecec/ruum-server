@@ -3395,7 +3395,7 @@ mod node22_pipeline {
                 "/egress/allow",
             ),
         ] {
-            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false) else {
+            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false, false) else {
                 panic!("{m} is not refused");
             };
             assert_eq!(
@@ -3409,6 +3409,7 @@ mod node22_pipeline {
         assert!(
             n22::refuse_unbuilt(
                 &serde_json::json!({"runtime": "node22", "start": "x", "resources": {"min_instances": 0}}),
+                false,
                 false,
             )
             .is_ok()
@@ -3429,7 +3430,8 @@ mod node22_pipeline {
                             }
                         }
                     }),
-                    false
+                    false,
+                    false,
                 )
                 .is_ok(),
                 "{vis} http API should pass on node22"
@@ -3447,10 +3449,12 @@ mod node22_pipeline {
                 }
             }
         });
-        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false) else {
+        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false, false) else {
             panic!("{m} is not refused");
         };
         assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
+        // With the switch of events (card R-6b2).
+        assert!(n22::refuse_unbuilt(&m, false, true).is_ok());
         assert_eq!(
             a.details
                 .as_deref()
