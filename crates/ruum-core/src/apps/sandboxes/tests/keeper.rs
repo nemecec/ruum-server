@@ -37,6 +37,7 @@ on_both!(
     the_trash_wins_over_a_start_under_way,
     only_the_live_version_is_kept,
     a_full_workspace_is_tried_again,
+    a_preview_does_not_take_the_place_of_an_app_that_is_down,
 );
 
 fn manifest(min_instances: u32) -> Value {
@@ -73,6 +74,7 @@ fn settings() -> KeeperSettings {
     KeeperSettings {
         touch_every: IDLE / 6,
         unhealthy_for: Duration::from_millis(400),
+        turn: Duration::from_secs(20),
         ..KeeperSettings::for_idle(IDLE)
     }
 }
@@ -348,6 +350,26 @@ async fn a_full_workspace_is_tried_again(t: Trash) {
     runs(&t, &k, &row, None).await;
 }
 
+/// Card LR-5b: the app is down, and a preview waits for a place. The place of the app stays its own.
+async fn a_preview_does_not_take_the_place_of_an_app_that_is_down(t: Trash) {
+    let r = &t.r;
+    for s in &r.stores {
+        s.set_always_on(Some(plan(true).1));
+    }
+    let d = r
+        .replica_of(0, node22(&[]))
+        .with_limit(SandboxLimit::new(1, IDLE));
+    let (row, p) = (r.always_on(None).await, r.row().await);
+    let k = Keeper::new(d.clone(), plan(true).1, settings());
+    let first = runs(&t, &k, &row, None).await;
+    r.driver.stop(r.tenant, first).await.unwrap();
+    d.sweep().await;
+    let asked = query(&p, AppEnv::Preview);
+    assert_eq!(d.upstream(&asked).await.unwrap(), UpstreamAnswer::OverLimit);
+    runs(&t, &k, &row, Some(first)).await;
+    assert_eq!(t.running(&p).await, vec![]);
+}
+
 /// Postgres only: the trash of the memory store is one for all apps.
 #[sqlx::test(migrations = "../../migrations")]
 async fn only_the_first_app_of_a_workspace_is_kept(pool: sqlx::PgPool) {
@@ -453,6 +475,33 @@ async fn at_most_five_start_at_a_time() {
     for row in &e.rows {
         assert_eq!(e.t.running(row).await.len(), 1);
     }
+    assert_eq!(e.t.r.starts(), 8);
+}
+
+/// Card LR-5b: five starts take long. Their turns end, so the other apps start, and none starts twice.
+#[tokio::test]
+async fn slow_starts_do_not_hold_the_turns_of_others() {
+    let e = eight().await;
+    let turns = KeeperSettings {
+        turn: Duration::from_millis(400),
+        ..settings()
+    };
+    let k = Keeper::new(e.directory.clone(), plan(true).1, turns);
+    rounds(&[&k], Duration::from_millis(200)).await;
+    assert_eq!(e.running.0.load(Ordering::SeqCst), 5);
+    let begun = tokio::time::Instant::now();
+    while e.running.0.load(Ordering::SeqCst) < 8 {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        k.round().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    e.go.add_permits(100);
+    while e.directory.always_on_runs().starts < 8 {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        k.round().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rounds(&[&k], Duration::from_millis(200)).await;
     assert_eq!(e.t.r.starts(), 8);
 }
 

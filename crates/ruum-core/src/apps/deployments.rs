@@ -542,6 +542,8 @@ pub(crate) struct DeployFeatures {
     /// The runtime driver keeps an app to its `egress.allow` list
     /// ([`crate::runtime::RuntimeDriver::narrows_egress`], card EGRESS-1).
     pub(crate) narrows_egress: bool,
+    /// The server keeps always-on apps running ([`AppService::always_on_enabled`], card LR-5b).
+    pub(crate) always_on: bool,
 }
 
 /// The checked manifest of an archive, with the fail-closed rules applied.
@@ -595,7 +597,12 @@ pub(crate) fn fail_closed(m: &Value, features: DeployFeatures) -> Result<()> {
         ));
     }
     if server {
-        node22::refuse_unbuilt(m, features.narrows_egress, features.events)?;
+        node22::refuse_unbuilt(
+            m,
+            features.narrows_egress,
+            features.events,
+            features.always_on,
+        )?;
     }
     let non_empty = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
@@ -824,6 +831,27 @@ impl AppService {
             jobs: self.jobs_enabled(),
             events: self.events_enabled(),
             narrows_egress: self.deps.runtime.narrows_egress(),
+            always_on: self.always_on_enabled(),
+        }
+    }
+
+    /// `403 plan_limit_reached` when a release with `manifest` would be one always-on app too many
+    /// ([`super::limits::AlwaysOnPlaces::admit_release`], card LR-5b). Asked before the release changes
+    /// anything; the store asks again under the lock of the workspace.
+    async fn check_always_on(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        manifest: Option<&Value>,
+        kind: ReleaseKind,
+        automatic: bool,
+    ) -> Result<()> {
+        if !super::keeper::asks_always_on(manifest) {
+            return Ok(());
+        }
+        match self.deps.store.always_on_places(tenant).await? {
+            Some(places) => places.admit_release(app, kind, automatic),
+            None => Ok(()),
         }
     }
 
@@ -1283,6 +1311,9 @@ impl AppService {
             if let Some(m) = dep.manifest.as_ref() {
                 self.check_live_secrets(ctx.tenant, app, m).await?;
             }
+            // Nobody is asked to approve what the limit refuses.
+            self.check_always_on(ctx.tenant, app, dep.manifest.as_ref(), kind, false)
+                .await?;
             let approval = self
                 .request_approval(ctx, &row, &dep, req.force, public_url)
                 .await?;
@@ -1675,8 +1706,19 @@ impl AppService {
             .manifest
             .clone()
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
-        // The rules of today, also for an old deployment.
-        fail_closed(&manifest, self.deploy_features())?;
+        // The rules of today, also for an old deployment. But a version that was always on comes back
+        // also on a server that keeps no app always on now: then it sleeps like every other one.
+        let mut features = self.deploy_features();
+        features.always_on |= kind == ReleaseKind::Rollback;
+        fail_closed(&manifest, features)?;
+        self.check_always_on(
+            ctx.tenant,
+            app.node_id,
+            Some(&manifest),
+            kind,
+            auto.is_some(),
+        )
+        .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;
