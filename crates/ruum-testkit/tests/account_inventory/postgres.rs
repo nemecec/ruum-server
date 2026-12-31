@@ -128,7 +128,13 @@ fn differences(real: &Columns, classified: &Columns) -> Vec<String> {
     ] {
         for (table, columns) in from {
             match to.get(table) {
-                None => differences.push(format!("{label} table {table}")),
+                None => {
+                    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+                    differences.push(format!(
+                        "{label} table {table} (columns: {})",
+                        columns.join(", ")
+                    ));
+                }
                 Some(other) => differences.extend(
                     columns
                         .difference(other)
@@ -389,7 +395,8 @@ fn inventory_file_is_internally_consistent() {
 #[test]
 fn schema_drift_names_each_missing_and_stale_entry() {
     let live = Columns::from([
-        ("new_table".into(), BTreeSet::new()),
+        ("new_table".into(), BTreeSet::from(["a".into(), "b".into()])),
+        ("empty_table".into(), BTreeSet::new()),
         ("kept".into(), BTreeSet::from(["added".into()])),
     ]);
     let recorded = Columns::from([
@@ -400,9 +407,10 @@ fn schema_drift_names_each_missing_and_stale_entry() {
     assert_eq!(
         diffs,
         [
+            "unclassified table empty_table (columns: )",
             "unclassified column kept.added",
-            "unclassified table new_table",
-            "absent from schema table former_table",
+            "unclassified table new_table (columns: a, b)",
+            "absent from schema table former_table (columns: )",
             "absent from schema column kept.removed",
         ]
     );
