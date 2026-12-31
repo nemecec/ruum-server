@@ -116,22 +116,36 @@ export function choosable(people: Member[], callerId: string): { member: Member;
   )
 }
 
-/** Letters of an alphabet, and letters that ordinary words never mix with it. For East Asian letters see `IN_LATIN`. */
+/** Letters of an alphabet, and letters that ordinary words never mix with it. For East Asian letters see `eastAsianInLatin`. */
 const MIXES = [
   [/\p{Script=Latin}/u, /(?![\p{Script=Latin}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
   [/\p{Script=Cyrillic}/u, /(?![\p{Script=Cyrillic}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
   [/\p{Script=Greek}/u, /(?![\p{Script=Greek}\p{Script=Common}\p{Script=Inherited}])\p{L}/u],
 ] as const
 
+const LATIN = /\p{Script=Latin}/u
+const EAST_ASIAN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]/u
+const HANGUL_PART = /[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]/u
+
 /**
  * East Asian names mix whole Latin words in, so their letters are allowed next to Latin ones. But some
  * look like a Latin letter: a Latin word has none between two of its letters, and no single part of a
- * Hangul syllable anywhere (NFKC has joined the parts that make a syllable).
+ * Hangul syllable anywhere (NFKC has joined the parts that make a syllable). It looks at each letter
+ * once: a name comes from its person and can be long.
  */
-const IN_LATIN = [
-  /\p{Script=Latin}\P{Script=Latin}*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]\P{Script=Latin}*\p{Script=Latin}/u,
-  /\p{Script=Latin}.*[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]|[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF].*\p{Script=Latin}/u,
-] as const
+function eastAsianInLatin(word: string): boolean {
+  if (!LATIN.test(word)) return false
+  if (HANGUL_PART.test(word)) return true
+  let latin = false
+  let between = false
+  for (const letter of word) {
+    if (LATIN.test(letter)) {
+      if (between) return true
+      latin = true
+    } else if (latin && EAST_ASIAN.test(letter)) between = true
+  }
+  return false
+}
 
 /**
  * True when one word of a name has letters of more than one alphabet, for example a Cyrillic letter
@@ -140,7 +154,7 @@ const IN_LATIN = [
  */
 export function mixesAlphabets(name: string): boolean {
   const words = name.normalize('NFKC').split(/[^\p{L}\p{M}]+/u)
-  return words.some((w) => MIXES.some(([one, other]) => one.test(w) && other.test(w)) || IN_LATIN.some((mix) => mix.test(w)))
+  return words.some((w) => MIXES.some(([one, other]) => one.test(w) && other.test(w)) || eastAsianInLatin(w))
 }
 
 /**
