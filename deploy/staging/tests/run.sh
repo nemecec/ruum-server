@@ -3356,6 +3356,9 @@ jq '.pricing.volume = {price_per_gb_month: {net: "0.0572", gross: "0.0709280"}}'
 bash "$STG/price.sh" "$TMP/pricing-vol.json" "$(mutate volprice '.planned_values.root_module.resources += [{"type":"hcloud_volume","values":{"name":"ruum-staging-data","size":20,"location":"fsn1"}}]')" >"$TMP/out" 2>&1
 grep -qE 'volume ruum-staging-data \(20 GB\) +1 +1\.42 +1\.42' "$TMP/out" && ok "price.sh prices the volume (EUR 1.42)" || { bad "price.sh does not price the volume"; cat "$TMP/out"; }
 
+echo "== room for a build next to four awake apps (card CAPACITY)"
+bash "$HERE/capacity.sh" || bad "capacity: tests/capacity.sh failed (above)"
+
 echo "== connection budget of the platform cluster (backlog T-327)"
 bash "$HERE/connection-budget.sh" || bad "connection-budget: tests/connection-budget.sh failed (above)"
 if [[ $have_docker == 1 ]]; then

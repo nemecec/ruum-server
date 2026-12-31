@@ -70,7 +70,8 @@ server:
   preStopSeconds: 10
   shutdownGraceSeconds: 35
   resources:
-    requests: { cpu: 100m, memory: 200Mi }
+    # Measured: README "Room for a build". A build's output (buildOutputMax) is in memory until the push.
+    requests: { cpu: 50m, memory: 128Mi }
     limits: { memory: 512Mi }
   # New content hosts per hour that may get a certificate (the ask endpoint, review 1 B-5), for
   # all replicas together. ruum-server counts in memory, per process, so server.yaml gives each
@@ -114,7 +115,7 @@ gateway:
   replicas: 2
   preStopSeconds: 5
   resources:
-    requests: { cpu: 50m, memory: 64Mi }
+    requests: { cpu: 20m, memory: 32Mi }
     # Covers every open request, WebSocket and held request at its worst (card GW-2, measured with
     # crates/ruum-gateway/examples/open_requests.rs): 1.1 MiB an open request whose app and
     # visitor both do not read, 0.6 MiB such a WebSocket, 0.2 MiB a held request, 0.02 MiB a silent
@@ -240,7 +241,7 @@ runtimeApi:
   # process: below that, a few tenants at their budget would get the pod killed for memory and
   # break every tenant's calls (Kimi review of RT-DEPLOY, 6). Change both together.
   resources:
-    requests: { cpu: 50m, memory: 64Mi }
+    requests: { cpu: 20m, memory: 32Mi }
     limits: { memory: 768Mi }
 
 # The scheduled jobs of apps (card JOBS-1, backlog O-83; docs/STEP3.md "Scheduled jobs as built").

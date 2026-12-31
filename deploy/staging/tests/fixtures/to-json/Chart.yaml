@@ -1,0 +1,4 @@
+# Not a chart of the platform: tests/capacity.sh uses helm to read YAML (the tools have no other reader).
+apiVersion: v2
+name: to-json
+version: 0.0.0

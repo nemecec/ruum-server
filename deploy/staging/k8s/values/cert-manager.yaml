@@ -12,7 +12,7 @@ webhook:
     limits: { memory: 64Mi }
 cainjector:
   resources:
-    requests: { cpu: 10m, memory: 48Mi }
+    requests: { cpu: 10m, memory: 40Mi }
     limits: { memory: 128Mi }
 startupapicheck:
   enabled: false

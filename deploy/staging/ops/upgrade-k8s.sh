@@ -13,5 +13,8 @@ bash "$HERE/check-capacity.sh"
 # The first node of the talosconfig: a private address (the endpoints are the admin tunnel).
 first="$(talosctl config info -o json | jq -r '.nodes[0]')"
 talosctl -n "$first" upgrade-k8s --to "${KUBERNETES_VERSION#v}"
+# The upgrade puts Talos's own requests of coredns back (100m CPU, no setting for it). Ours: README "Room for a build".
+kubectl -n kube-system set resources deployment/coredns --requests="$COREDNS_REQUESTS"
+kubectl -n kube-system rollout status deployment/coredns --timeout=5m
 kubectl -n data wait --for=condition=Ready cluster/pg --timeout=15m >/dev/null
 echo "Kubernetes is at $KUBERNETES_VERSION"
