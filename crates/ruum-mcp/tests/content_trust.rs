@@ -42,6 +42,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppLogRecord.route",
     "AppLogRecord.template",
     "AppMigrationRun.closed_to_public",
+    "AppPublishSummary.changes",
     "AppRole.description",
     "AppStageError.details", // binding names and pointers from the archive
     "AppTrace.spans.app_name",

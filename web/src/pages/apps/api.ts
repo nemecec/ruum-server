@@ -1,11 +1,10 @@
-// The API calls of the app pages (card UI-APPS). Only existing operations of contracts/openapi.yaml:
-// createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment, searchAppLogs,
-// listAppRoles, list/add/removeAppRoleGrant, listAppSecrets, setAppSecret, deleteAppSecret,
-// rotateAppSecret, searchNodes (type `webapp`), getTenant, getDatabase and getVersion
-// (the database of a preview's branch binding), and for apps in the trash (card UI-3) listTrash
-// (`type=webapp`), getNode, restoreNode and purgeNode. A new version from another folder (card
-// APP-2) is createAppDeployment with that folder as its source: no new operation. Every call
-// under /v1/apps carries the tenant header (src/api/client.ts).
+// The API calls of the app pages (card UI-APPS). Operations of contracts/openapi.yaml:
+// createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment,
+// getAppDeploymentChanges (backlog S-107), searchAppLogs, listAppRoles, list/add/removeAppRoleGrant,
+// listAppSecrets, setAppSecret, deleteAppSecret, rotateAppSecret, searchNodes (type `webapp`),
+// getTenant, and for apps in the trash (card UI-3) listTrash (`type=webapp`), getNode, restoreNode
+// and purgeNode. A new version from another folder (card APP-2) is createAppDeployment
+// with that folder as its source: no new operation. Every call under /v1/apps carries the tenant header (src/api/client.ts).
 
 import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
 
@@ -24,6 +23,10 @@ export type AppApiKey = Schemas['AppApiKey']
 export type AppApiKeyCreated = Schemas['AppApiKeyCreated']
 export type CreateAppApiKeyRequest = Schemas['CreateAppApiKeyRequest']
 export type AppApiTerms = Schemas['AppApiTerms']
+export type AppHiddenChange = Schemas['AppHiddenChange']
+/** What a publish changes: the same shape in `getAppDeploymentChanges` and `AppApproval.changes`. */
+export type AppPublishChanges = Schemas['AppPublishChanges']
+export type AppPublishSummary = Schemas['AppPublishSummary']
 export type AppApproval = Schemas['AppApproval']
 export type DecideAppApprovalRequest = Schemas['DecideAppApprovalRequest']
 export type AppMetrics = Schemas['AppMetrics']
@@ -235,6 +238,40 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
   )
 }
 
+/**
+ * What publishing (or going back to) `deploymentId` changes against the live version, worked out by
+ * the server (`getAppDeploymentChanges`, backlog S-107), with the `summary_hash` for {@link publish}.
+ * `skipMigrations`: without the table changes (and without the hash), for a page that does not show
+ * them; the server then reads no archive.
+ */
+export async function getDeploymentChanges(appId: string, deploymentId: string, skipMigrations = false): Promise<AppPublishSummary> {
+  try {
+    return await unwrap(
+      client.GET('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
+        params: {
+          path: { node_id: appId, deployment_id: deploymentId },
+          query: skipMigrations ? { skip_migrations: true } : {},
+        },
+      }),
+    )
+  } catch (e) {
+    if (!(e instanceof RuumApiError) || e.status !== 404) throw e
+    // The deployment is there, so it is the address that this server does not know.
+    const found = await getDeployment(appId, deploymentId).then(
+      () => true,
+      () => false,
+    )
+    throw found ? new OlderServerError(e) : e
+  }
+}
+
+/** The server is older than this page (an update is under way): it lacks an operation of the page. */
+export class OlderServerError extends RuumApiError {
+  constructor(e: RuumApiError) {
+    super(e.status, { code: e.code, message: e.message, hint: e.hint })
+  }
+}
+
 /** The class a person chose for one column that a publish makes or changes. */
 export type PublishClass = NonNullable<Schemas['PublishAppDeploymentRequest']['classes']>[number]
 
@@ -242,13 +279,24 @@ export type PublishClass = NonNullable<Schemas['PublishAppDeploymentRequest']['c
  * Makes a deployment live: Publish for a ready preview, Go back for an older version. `force` goes
  * back across a table change (the tables stay as they are). `classes`: who may see the columns that
  * the version makes or changes; when one is missing, the server answers `409` with the hint
- * `classes_needed` and the columns, and nothing changes.
+ * `classes_needed` and the columns, and nothing changes. `summaryHash`: the `summary_hash` from
+ * {@link getDeploymentChanges}; the server checks again before switching live (`409 summary_stale`
+ * if anything changed since the summary).
  */
-export async function publish(appId: string, deploymentId: string, force = false, classes?: PublishClass[]) {
+export async function publish(
+  appId: string,
+  deploymentId: string,
+  force = false,
+  classes?: PublishClass[],
+  summaryHash?: string,
+) {
+  const body: Schemas['PublishAppDeploymentRequest'] = { force }
+  if (classes) body.classes = classes
+  if (summaryHash) body.summary_hash = summaryHash
   const res = await unwrap(
     client.POST('/v1/apps/{node_id}/deployments/{deployment_id}/publish', {
       params: { path: { node_id: appId, deployment_id: deploymentId } },
-      body: classes ? { force, classes } : { force },
+      body,
     }),
   )
   return res
@@ -293,18 +341,6 @@ export async function listRoleGrants(appId: string): Promise<{ items: RoleGrant[
 }
 
 /**
- * The database that a database branch copies (`getDatabase`, `branch_of`): a preview binds a masked
- * branch where the live version binds the database itself, so the change summary compares the two
- * by the database. `null` when the branch cannot be read or names none (the summary then shows the
- * binding as changed).
- */
-export function databaseOfBranch(tenantId: string, branchId: string): Promise<string | null> {
-  return unwrap(client.GET('/v1/databases/{node_id}', { params: { path: { node_id: branchId }, header: { 'Ruum-Tenant': tenantId } } }))
-    .then((db) => db.branch_of ?? null)
-    .catch(() => null)
-}
-
-/**
  * Gives an app role. A person gets a mail, as in the share dialog (notify on); a grant to everyone
  * in the space sends none.
  */
@@ -320,42 +356,6 @@ export function removeRoleGrant(appId: string, grantId: string) {
 }
 
 /** The space as the server has it now: `app_approval` says whether apps may be public (decision 22). */
-/** The longest chain of restores {@link manifestByPerson} follows, as the server does. */
-const MAX_RESTORE_CHAIN = 16
-
-/**
- * Whether a person acting for themselves wrote the app.yaml of a deployment (card APP-1, as
- * `manifest_by_person` of the server decides): the root `app.yaml` of a folder source, or the
- * archive of a file source, and every version it was restored from (`getVersion`). A version this
- * person cannot read (404, 403) gives false, as on the server; other errors are thrown.
- */
-export async function manifestByPerson(d: Deployment): Promise<boolean> {
-  const src = d.source
-  const start =
-    src.kind === 'file'
-      ? src.version_id
-        ? { node: src.node_id, version: src.version_id }
-        : null
-      : src.kind === 'folder'
-        ? ((f) => (f ? { node: f.node_id, version: f.version_id } : null))(src.files?.find((f) => f.path === 'app.yaml'))
-        : null
-  if (!start) return false
-  let version = start.version
-  for (let i = 0; i < MAX_RESTORE_CHAIN; i++) {
-    let v: Schemas['Version']
-    try {
-      v = await unwrap(client.GET('/v1/nodes/{node_id}/versions/{version_id}', { params: { path: { node_id: start.node, version_id: version } } }))
-    } catch (e) {
-      if (e instanceof RuumApiError && (e.status === 404 || e.status === 403)) return false
-      throw e
-    }
-    if (v.actor.kind !== 'user' || v.on_behalf_of !== null) return false
-    if (!v.restored_from) return true
-    version = v.restored_from
-  }
-  return false
-}
-
 export function getTenant(tenantId: string) {
   return unwrap(client.GET('/v1/tenants/{tenant_id}', { params: { path: { tenant_id: tenantId } } }))
 }

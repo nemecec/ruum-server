@@ -1,7 +1,7 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "5c92f48d69e73e9f2462c200ea08d5055fe151a93aa8bf3880a3cdc9ddc5da57",
- "tools_sha256": "919975f44d9e3c3fc4c0a0035afab30871d8153ef0d77a86fec101916be13836",
+ "openapi_sha256": "24d2cdc391af90445c0d30e7dbc20f410bbbad73ad198517c32872722d189828",
+ "tools_sha256": "02e0423afe8b829869f7fab0d132ba7e1c48fb2505d1e272e5263e0a978dfb95",
  "tools": [
   {
    "name": "get_me",
@@ -4565,6 +4565,10 @@
           }
          ]
         }
+       },
+       "summary_hash": {
+        "type": "string",
+        "description": "People only: the `summary_hash` returned by `getAppDeploymentChanges`. When given,\nthe server verifies again (including under the live switch) that what the publish\nchanges still matches that summary; otherwise it answers `409 conflict` with hint\n`summary_stale` and nothing goes live.\n"
        }
       }
      }

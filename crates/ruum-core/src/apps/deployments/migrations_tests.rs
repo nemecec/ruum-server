@@ -2037,7 +2037,12 @@ async fn live_publish_checks_secret_classes(w: &World) {
         .await
         .unwrap();
     let planned = apps
-        .deployment_migrations(w.team.id, &dep, manifest)
+        .deployment_migrations(
+            w.team.id,
+            &dep,
+            manifest,
+            super::preview_migrations::ArchiveUse::Publish,
+        )
         .await
         .unwrap();
     use crate::apps::approvals::{ApprovedDatabase, ApprovedMigration, ApprovedMigrations};
@@ -2535,6 +2540,7 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
                     approval_id,
                     force,
                     classes: None,
+                    summary_hash: None,
                 },
                 "https://ruum.test",
             )

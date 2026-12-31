@@ -415,6 +415,9 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
         "getAppDeployment" => {
             RequestSpec::get(app(&format!("/deployments/{}", t.app_deployment))).tenant(tid)
         }
+        "getAppDeploymentChanges" => {
+            RequestSpec::get(app(&format!("/deployments/{}/changes", t.app_deployment))).tenant(tid)
+        }
         "publishAppDeployment" => {
             RequestSpec::post(app(&format!("/deployments/{}/publish", t.app_deployment)))
                 .tenant(tid)

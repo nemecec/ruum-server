@@ -197,6 +197,76 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
   })
 
+  it('shows hidden-item notices with whom to ask and agent public-access block in AppApprovalDialog (backlog S-107)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.hidden = [
+      { kind: 'binding', count: 2, ask: 'target_owner' },
+      { kind: 'migrations', count: 1, ask: 'database_manager' },
+    ]
+    approval.changes.public_access = {
+      first_publish: true,
+      app_is_public: false,
+      manifest_asks_public: true,
+      opens_public: false,
+      blocked_reason: 'by_agent',
+      public_role: null,
+      public_role_added: null,
+    }
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('Access to 2 files, folders or databases you cannot view changes.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask the owner of that file, folder or database, or someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).getByText('Tables change in a database you cannot view.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask someone who manages that database.')).toBeInTheDocument()
+    expect(within(d).getByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('says in AppApprovalDialog that an app that is public already opens to everyone, never that nothing changes (review of S-107)', async () => {
+    const approval = addMockAppApproval(appIds.app)
+    const c = approval.changes
+    Object.assign(c, {
+      bindings_added: [],
+      bindings_removed: [],
+      roles_added: [],
+      roles_removed: [],
+      roles_changed: [],
+      runtime: null,
+      source: null,
+      egress: null,
+      jobs_changed: [],
+      apis_changed: [],
+      secrets_added: [],
+      secrets_removed: [],
+      secrets_missing: [],
+      migrations: [],
+      planned_columns: [],
+      hidden: [],
+    })
+    c.public_access = {
+      first_publish: true,
+      app_is_public: true,
+      manifest_asks_public: false,
+      opens_public: false,
+      blocked_reason: null,
+      public_role: 'member',
+      public_role_added: null,
+    }
+    const first = renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('After the publish, anyone on the internet can use this app without signing in.')).toBeInTheDocument()
+    expect(within(d).getByText('Visitors without an account get the role member.')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+    first.unmount()
+
+    // A later publish of a public app opens nothing.
+    c.public_access = { ...c.public_access, first_publish: false }
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d2 = await dialog('Publish request from Claude Code')
+    expect(within(d2).getByText(/Only the code is new/)).toBeInTheDocument()
+    expect(within(d2).queryByText(/anyone on the internet can use this app/)).not.toBeInTheDocument()
+  })
+
   it('marks hidden characters in agent, person and binding names and shows the note (WEB-7, S-106)', async () => {
     const approval = addMockAppApproval(appIds.app, {
       requested_by: {
@@ -631,6 +701,21 @@ describe('app Logs tab (P-132, card U-4c)', () => {
 })
 
 describe('app Access tab (P-132, card U-4c)', () => {
+  it('names the preview that changes bindings, and asks the server for no table changes (review of S-107)', async () => {
+    const s = appState(appIds.app)
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    preview.bindings = [
+      { name: 'photos', kind: 'node', target_node_id: ids.teamRoot, target_name: 'Photos', role: 'view', api: null, scopes: [], granted_by: byUser() },
+    ]
+    preview.manifest = { ...(preview.manifest as object), bindings: { photos: { node: '../Photos', role: 'view' } } }
+    const seen = recordRequests()
+    renderApp(`${app}/access`)
+    expect(await screen.findByRole('link', { name: 'See the preview' })).toBeInTheDocument()
+    const asked = seen.filter((r) => /\/deployments\/[^/]+\/changes/.test(r.path))
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked.every((r) => r.path.endsWith('?skip_migrations=true'))).toBe(true)
+  })
+
   it('lists live bindings, opens Give access snippet helper, and hides Give access for viewers', async () => {
     const s = appState(appIds.app)
     const live = s.deployments.find((d) => d.id === appIds.live2)!

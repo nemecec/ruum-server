@@ -769,7 +769,7 @@ impl AppService {
 
     /// The node a reference names, as the deployer's user sees it; `None` for every reference
     /// that does not resolve (see the module docs).
-    async fn resolve_target(
+    pub(crate) async fn resolve_target(
         &self,
         user_ctx: &Context,
         app: NodeId,

@@ -71,7 +71,7 @@ built yet); the card that builds an operation removes its mark and its list entr
 
 | Area (`x-ruum-area`) | Operations |
 |---|---|
-| `apps` | `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments`, `createAppDeployment`, `getAppDeployment`, `publishAppDeployment`, `listAppSecrets`, `setAppSecret` (users only), `rotateAppSecret`, `listAppDomains`, `addAppDomain` (users only), `removeAppDomain`, `listAppApprovals`, `getAppApproval`, `decideAppApproval` (users only) |
+| `apps` | `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments`, `createAppDeployment`, `getAppDeployment`, `getAppDeploymentChanges` (S-107), `publishAppDeployment`, `listAppSecrets`, `setAppSecret` (users only), `rotateAppSecret`, `listAppDomains`, `addAppDomain` (users only), `removeAppDomain`, `listAppApprovals`, `getAppApproval`, `decideAppApproval` (users only) |
 | `roles` | `listAppRoles`, `listAppRoleGrants`, `addAppRoleGrant`, `removeAppRoleGrant` |
 | `apis` | `listAppApiKeys`, `createAppApiKey` (users only), `revokeAppApiKey` |
 | `events` | `listAppEventSubscriptions`, `listAppEventDeliveries`, `redeliverAppEvents`, `replayAppEvents`, `discardAppEvents` (the last three users only); all planned (card R-6d1) |

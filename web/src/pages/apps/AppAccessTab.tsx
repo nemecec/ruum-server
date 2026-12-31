@@ -5,6 +5,7 @@
 
 import { useState } from 'react'
 import { Link } from 'react-router'
+import { useApi } from '../../api/useApi'
 import { Actor } from '../../app/names'
 import { tenantPath } from '../../app/tenant'
 import { t } from '../../i18n'
@@ -29,19 +30,19 @@ import {
   TextInput,
   Toolbar,
 } from '../../ui'
-import type { App, AppBinding, Deployment } from './api'
-import { deploymentChanges } from './changes'
+import { getDeploymentChanges, type App, type AppBinding, type Deployment } from './api'
 import { versionNumbers } from './status'
 import { deploymentTitle } from './useAppData'
 
-function previewChangingAccess(app: App, deployments: Deployment[]): Deployment | null {
-  const live = app.live_deployment
-  const ready = deployments.filter((d) => d.environment === 'preview' && d.state === 'ready')
-  for (const p of ready) {
-    const diff = deploymentChanges(p, live)
-    if (diff?.some((c) => c.kind.startsWith('access.') || c.kind.startsWith('api.'))) return p
-  }
-  return null
+/** How many of the newest ready previews the tab asks the server about, one after the other. */
+const CHECKED_PREVIEWS = 5
+
+function changesBindings(c: { bindings_added: unknown[]; bindings_removed: unknown[]; hidden?: { kind: string }[] }): boolean {
+  return (
+    c.bindings_added.length > 0 ||
+    c.bindings_removed.length > 0 ||
+    Boolean(c.hidden?.some((h) => h.kind === 'binding' || h.kind === 'api_binding' || h.kind === 'binding_removed'))
+  )
 }
 
 export function AppAccessTab({ app, deployments, tenantId }: { app: App; deployments: Deployment[] ; tenantId: string }) {
@@ -50,9 +51,26 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
   const bindings: AppBinding[] = live?.bindings ?? []
   const nodeBindings = bindings.filter((b) => b.kind !== 'api')
   const apiBindings = bindings.filter((b) => b.kind === 'api')
-  const changingPreview = previewChangingAccess(app, deployments)
-  const numbers = versionNumbers(deployments)
   const canDeploy = Boolean(app.my_permissions?.deploy)
+  const readyIds = deployments
+    .filter((d) => d.environment === 'preview' && d.state === 'ready')
+    .slice(0, CHECKED_PREVIEWS)
+    .map((d) => d.id)
+  const readyKey = readyIds.join(',')
+  const changing = useApi(async () => {
+    if (!canDeploy || readyIds.length === 0) return null
+    for (const id of readyIds) {
+      try {
+        const s = await getDeploymentChanges(app.node.id, id, true)
+        if (changesBindings(s.changes)) return deployments.find((d) => d.id === id) ?? null
+      } catch {
+        // Ignore previews whose summary cannot be read here; the publish dialog shows the error.
+      }
+    }
+    return null
+  }, [app.node.id, canDeploy, readyKey, live?.id])
+  const changingPreview = changing.data ?? null
+  const numbers = versionNumbers(deployments)
 
   return (
     <Stack gap={4}>

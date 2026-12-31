@@ -8,7 +8,7 @@
 
 import { http, type HttpHandler } from 'msw'
 import type { Schemas } from '../api/client'
-import type { AppApproval } from '../pages/apps/api'
+import type { AppApiTerms, AppApproval, AppHiddenChange, AppPublishChanges, AppPublishSummary } from '../pages/apps/api'
 import { REVIEW_RULES } from '../pages/apps/changes'
 import { byUser, db, ids, userRef } from './db'
 import { Fail, findNode, membership, newId, now, page, placeName, record, route } from './handlers'
@@ -50,6 +50,8 @@ type AppState = {
   traces: Map<string, Schemas['AppTrace']>
   /** Telemetry fields and classes (card O-1b / U-4c). */
   telemetryFields: Schemas['TelemetryField'][]
+  /** Optional hidden changes injected by tests for `getAppDeploymentChanges` (backlog S-107). */
+  hiddenChanges?: AppHiddenChange[]
 }
 
 const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
@@ -622,6 +624,290 @@ function goLive(node: Node, s: AppState, from: Deployment): Deployment {
   return live
 }
 
+/** Deterministic FNV-style hash formatted like server `blake3:<hex>` for mock `summary_hash`. */
+function mockSummaryHash(input: unknown): string {
+  const s = JSON.stringify(input)
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
+  }
+  return `blake3:${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`
+}
+
+type MockObj = Record<string, unknown>
+
+function isMockObj(v: unknown): v is MockObj {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function mockEntries(v: unknown): [string, MockObj][] {
+  return isMockObj(v) ? Object.entries(v).filter((e): e is [string, MockObj] => isMockObj(e[1])) : []
+}
+
+function mockSame(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(norm) : isMockObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm(v[k])])) : v
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b))
+}
+
+function mockSecretNames(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string').sort()
+  return isMockObj(v) ? Object.keys(v).sort() : []
+}
+
+function mockEnteredSecretNames(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string').sort()
+  if (!isMockObj(v)) return []
+  return Object.entries(v)
+    .filter(([, spec]) => !(isMockObj(spec) && 'generate' in spec))
+    .map(([name]) => name)
+    .sort()
+}
+
+function mockApiTerms(spec: MockObj): AppApiTerms {
+  const visibility: 'internal' | 'external' = spec.visibility === 'external' ? 'external' : 'internal'
+  const scopes = Array.isArray(spec.scopes) ? [...new Set(spec.scopes.filter((x): x is string => typeof x === 'string'))].sort() : []
+  const preview = Array.isArray(spec.preview_scopes) ? [...new Set(spec.preview_scopes.filter((x): x is string => typeof x === 'string'))].sort() : []
+  const audience =
+    visibility === 'external'
+      ? Array.isArray(spec.audience)
+        ? [...new Set(spec.audience.filter((x): x is AppApiTerms['audience'][number] => typeof x === 'string'))].sort()
+        : (['users'] as const)
+      : []
+  return {
+    visibility,
+    protocol: spec.protocol === 'events' ? 'events' : 'http',
+    audience: [...audience],
+    scopes,
+    preview_scopes: preview,
+    granted_by: typeof spec.granted_by === 'string' ? spec.granted_by : null,
+  }
+}
+
+function mockEgressOf(m: MockObj | null): Schemas['AppEgressReach'] | null {
+  if (!m || m.runtime === 'static') return null
+  const allow = isMockObj(m.egress) && Array.isArray(m.egress.allow) ? m.egress.allow : null
+  return allow ? { any: false, hosts: [...new Set(allow.map(String))].sort() } : { any: true, hosts: [] }
+}
+
+/** Computes the server-side `AppPublishSummary` in the mock API (backlog S-107). */
+function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string): AppPublishSummary {
+  if (!d.manifest) {
+    throw new Fail(409, 'conflict', 'this deployment has no app.yaml yet', 'manifest_not_ready')
+  }
+  const live = s.deployments.find((x) => x.id === s.liveId) ?? null
+  const nowM = d.manifest as MockObj
+  const liveM = (live?.manifest ?? null) as MockObj | null
+  const release_kind: AppPublishSummary['release_kind'] =
+    d.id === s.liveId ? 'live' : d.environment === 'preview' ? 'publish' : 'rollback'
+
+  // Bindings
+  const oldB = new Map(mockEntries(liveM?.bindings))
+  const newB = new Map(mockEntries(nowM.bindings))
+  const bindings_added: Schemas['AppBinding'][] = []
+  const bindings_removed: string[] = []
+  const bindings_removed_details: NonNullable<AppPublishChanges['bindings_removed_details']> = []
+  for (const [name, spec] of newB) {
+    const old = oldB.get(name)
+    const nextRow = d.bindings.find((b) => b.name === name)
+    const liveRow = live?.bindings.find((b) => b.name === name)
+    const sameSpec = old && mockSame(old, spec) && (!nextRow || !liveRow || nextRow.target_node_id === liveRow.target_node_id)
+    if (sameSpec) continue
+    const target_name = nextRow?.target_name ?? (typeof spec.node === 'string' ? spec.node : name)
+    const isApi = typeof spec.api === 'string'
+    bindings_added.push({
+      name,
+      kind: isApi ? 'api' : 'node',
+      target_node_id: nextRow?.target_node_id ?? ids.teamRoot,
+      target_name,
+      role: isApi ? null : spec.role === 'edit' ? 'edit' : 'view',
+      api: isApi ? (spec.api as string) : null,
+      scopes: isApi && Array.isArray(spec.scopes) ? spec.scopes.map(String) : [],
+      granted_by: byUser(),
+    })
+    if (old) bindings_removed.push(name)
+  }
+  for (const [name, spec] of oldB) {
+    if (newB.has(name)) continue
+    const liveRow = live?.bindings.find((b) => b.name === name)
+    const target_name = liveRow?.target_name ?? (typeof spec.node === 'string' ? spec.node : name)
+    const isApi = typeof spec.api === 'string'
+    bindings_removed.push(name)
+    bindings_removed_details.push({
+      name,
+      kind: isApi ? 'api' : 'node',
+      target_node_id: liveRow?.target_node_id ?? ids.teamRoot,
+      target_name,
+      role: isApi ? null : spec.role === 'edit' ? 'edit' : 'view',
+      api: isApi ? (spec.api as string) : null,
+      scopes: isApi && Array.isArray(spec.scopes) ? spec.scopes.map(String) : [],
+    })
+  }
+  bindings_removed.sort()
+
+  // Roles
+  const oldRoles = new Map(mockEntries(liveM?.roles))
+  const newRoles = new Map(mockEntries(nowM.roles))
+  const roles_added = [...newRoles.keys()].filter((r) => !oldRoles.has(r))
+  const roles_removed = [...oldRoles.keys()].filter((r) => !newRoles.has(r))
+  const roles_changed: NonNullable<AppPublishChanges['roles_changed']> = []
+  for (const [role, spec] of newRoles) {
+    const old = oldRoles.get(role)
+    const wasD = old?.default === true
+    const nowD = spec.default === true
+    const wasG = old?.grants_roles === true
+    const nowG = spec.grants_roles === true
+    if (wasD !== nowD || wasG !== nowG) {
+      roles_changed.push({ role, default: { from: wasD, to: nowD }, grants_roles: { from: wasG, to: nowG } })
+    }
+  }
+
+  // Runtime
+  const runtime =
+    liveM && typeof nowM.runtime === 'string' && typeof liveM.runtime === 'string' && nowM.runtime !== liveM.runtime
+      ? { from: liveM.runtime, to: nowM.runtime }
+      : null
+
+  // Source folder
+  const newFolder = d.source.kind === 'folder' ? d.source.node_id : null
+  const liveFolder = live?.source.kind === 'folder' ? live.source.node_id : null
+  const source = newFolder && liveFolder && newFolder !== liveFolder && live?.id !== d.id ? { from: liveFolder, to: newFolder } : null
+
+  // Egress
+  const fromEgress = mockEgressOf(liveM)
+  const toEgress = mockEgressOf(nowM)
+  const egress = toEgress && !mockSame(fromEgress, toEgress) ? { from: fromEgress, to: toEgress } : null
+
+  // Jobs
+  const oldJobs = new Map(mockEntries(liveM?.jobs))
+  const newJobs = new Map(mockEntries(nowM.jobs))
+  const jobs_changed: NonNullable<AppPublishChanges['jobs_changed']> = []
+  for (const job of [...new Set([...oldJobs.keys(), ...newJobs.keys()])].sort()) {
+    const toTerms = (j: MockObj | undefined) =>
+      j
+        ? {
+            schedule: String(j.schedule),
+            path: String(j.path),
+            timeout_seconds: typeof j.timeout_seconds === 'number' ? j.timeout_seconds : 60,
+          }
+        : null
+    const from = toTerms(oldJobs.get(job))
+    const to = toTerms(newJobs.get(job))
+    if (!mockSame(from, to)) jobs_changed.push({ job, from, to })
+  }
+
+  // Offered APIs
+  const oldApis = new Map(mockEntries(liveM?.apis).map(([k, v]) => [k, mockApiTerms(v)] as const))
+  const newApis = new Map(mockEntries(nowM.apis).map(([k, v]) => [k, mockApiTerms(v)] as const))
+  const apis_changed: NonNullable<AppPublishChanges['apis_changed']> = []
+  for (const api of [...new Set([...oldApis.keys(), ...newApis.keys()])].sort()) {
+    const from = oldApis.get(api) ?? null
+    const to = newApis.get(api) ?? null
+    if (!mockSame(from, to)) apis_changed.push({ api, from, to })
+  }
+
+  // Secrets
+  const oldSecrets = new Set(mockSecretNames(liveM?.secrets))
+  const newSecrets = new Set(mockSecretNames(nowM.secrets))
+  const secrets_added = [...newSecrets].filter((n) => !oldSecrets.has(n)).sort()
+  const secrets_removed = [...oldSecrets].filter((n) => !newSecrets.has(n)).sort()
+  const storedSecrets = secretList(s)
+  const secrets_missing = mockEnteredSecretNames(nowM.secrets).filter((n) => {
+    const row = storedSecrets.find((x) => x.name === n)
+    return !row || (row.kind === 'entered' && !row.set)
+  })
+
+  // Migrations
+  const liveRan = new Set((live?.migrations ?? []).map((m) => `${m.binding}/${m.database_id}/${m.name}`))
+  const migrations =
+    release_kind === 'publish'
+      ? d.migrations.filter((m) => !liveRan.has(`${m.binding}/${m.database_id}/${m.name}`)).map((m) => ({ ...m, status: 'pending' as const }))
+      : []
+
+  // Public access (exact same rules as server `compute_public_access` / `apply_manifest_access`)
+  const first_publish = s.liveId === null
+  const app_is_public = s.settings.access === 'public'
+  const manifest_asks_public = nowM.access === 'public'
+  const manifestPublicRole =
+    typeof nowM.public_role === 'string' && newRoles.has(nowM.public_role) ? nowM.public_role : null
+  const byPerson = d.created_by.actor.kind === 'user' && d.created_by.on_behalf_of === null && manifestByPerson(d)
+  const m = membership(tenant)
+  const isAdmin = m.role === 'owner' || m.role === 'admin'
+  const approved = Boolean(m.tenant.app_approval?.public_apps)
+  let opens_public = false
+  let blocked_reason: NonNullable<AppPublishChanges['public_access']>['blocked_reason'] = null
+  if (first_publish && !app_is_public && manifest_asks_public) {
+    if (!byPerson) blocked_reason = 'by_agent'
+    else if (!s.perms.configure) blocked_reason = 'no_manage'
+    else if (!isAdmin) blocked_reason = 'not_admin'
+    else if (!approved) blocked_reason = 'not_approved'
+    else opens_public = true
+  }
+  const storedRole = s.settings.public_role ?? null
+  let public_role: string | null = null
+  let public_role_added: string | null = null
+  if (storedRole) {
+    public_role = newRoles.has(storedRole) ? storedRole : null
+  } else if (first_publish && manifestPublicRole) {
+    const accessBlocked = !app_is_public && manifest_asks_public && !opens_public
+    if (byPerson && s.perms.configure && !accessBlocked) {
+      public_role = manifestPublicRole
+      public_role_added = manifestPublicRole
+    }
+  }
+
+  const changes: AppPublishChanges = {
+    bindings_added,
+    bindings_removed,
+    bindings_removed_details,
+    roles_added,
+    roles_removed,
+    roles_changed,
+    runtime,
+    source,
+    egress,
+    jobs_changed,
+    apis_changed,
+    secrets_added,
+    secrets_removed,
+    secrets_missing,
+    migrations,
+    planned_columns: [],
+    unconfirmed_telemetry_fields: s.telemetryFields.filter((f) => !f.confirmed).length,
+    unconfirmed_columns: 0,
+    public_access: {
+      first_publish,
+      app_is_public,
+      manifest_asks_public,
+      opens_public,
+      blocked_reason,
+      public_role,
+      public_role_added,
+    },
+    force_required: false,
+    hidden: s.hiddenChanges ?? [],
+  }
+
+  const summary_hash = mockSummaryHash({
+    deployment_id: d.id,
+    live_deployment_id: s.liveId,
+    release_kind,
+    settings: s.settings,
+    secrets_missing,
+    changes,
+  })
+  return {
+    deployment_id: d.id,
+    live_deployment_id: s.liveId,
+    release_kind,
+    summary_hash,
+    changes,
+  }
+}
+
 export const appHandlers: HttpHandler[] = [
   // Seeds the apps before any call, so Files lists the app node too; then the next handler answers.
   http.all('/v1/*', () => {
@@ -819,15 +1105,39 @@ export const appHandlers: HttpHandler[] = [
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
     return deploymentView(d, s)
   }),
+  // Server-computed publish change summary (`getAppDeploymentChanges`, backlog S-107).
+  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}/changes', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading publish changes needs edit on the app.')
+    advance(s)
+    const d = s.deployments.find((x) => x.id === params.deployment_id)
+    if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
+    const summary = computeMockPublishSummary(s, d, tenant)
+    if (query.get('skip_migrations') !== 'true') return summary
+    return { ...summary, summary_hash: null, changes: { ...summary.changes, migrations: [], planned_columns: [] } }
+  }),
   route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, body, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
     if (!s.perms.publish) throw new Fail(403, 'permission_denied', 'Publishing needs edit on the app.')
+    const reqBody = (body ?? {}) as Schemas['PublishAppDeploymentRequest']
+    if (reqBody.summary_hash) {
+      const current = computeMockPublishSummary(s, d, tenant)
+      if (current.summary_hash !== reqBody.summary_hash) {
+        throw new Fail(
+          409,
+          'conflict',
+          'what this publish would change is no longer the same as the summary you reviewed',
+          'summary_stale',
+          { reason: 'summary_changed' },
+        )
+      }
+    }
     if (d.id === s.liveId) return d
     const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
     if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')
-    const { classes } = (body ?? {}) as Schemas['PublishAppDeploymentRequest']
+    const { classes } = reqBody
     if (classes && classes.length < s.newColumns.length) {
       throw new Fail(409, 'conflict', 'this publish makes or changes table columns; choose who may see each of them', 'classes_needed', {
         planned_columns: s.newColumns,

@@ -778,6 +778,15 @@ impl AppSecrets {
         let key = self.keys.app_secrets_key(tenant, app).await?;
         Ok(Sealer::new(&key, tenant, app))
     }
+
+    /// The key of the publish summaries of an app ([`super::changes`]), derived for that use.
+    pub(crate) async fn summary_key(&self, tenant: TenantId, app: NodeId) -> Result<[u8; 32]> {
+        let key = self.keys.app_secrets_key(tenant, app).await?;
+        Ok(blake3::derive_key(
+            "ruum 2026-12-30 app publish summary v1",
+            key.as_bytes(),
+        ))
+    }
 }
 
 /// Removes the rows and values of a purged app (before its `apps` row goes).
@@ -1655,6 +1664,36 @@ impl AppService {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Names of entered secrets declared by `manifest` that do not currently have a live value,
+    /// sorted. Never reads or returns secret values.
+    pub(crate) async fn missing_live_secrets(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        manifest: &Value,
+    ) -> Result<Vec<String>> {
+        let entered: Vec<String> = declared(manifest)
+            .into_iter()
+            .filter(|d| d.kind == SecretKind::Entered)
+            .map(|d| d.name)
+            .collect();
+        if entered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(secrets) = self.secrets() else {
+            return Ok(entered);
+        };
+        let rows = secrets.store.rows(tenant, app).await?;
+        Ok(entered
+            .into_iter()
+            .filter(|name| {
+                !rows.iter().any(|r| {
+                    r.name == *name && r.kind == SecretKind::Entered && r.version.is_some()
+                })
+            })
+            .collect())
     }
 
     /// Every entered secret of the manifest has a live value (`409 conflict`, hint

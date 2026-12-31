@@ -116,6 +116,7 @@ mod tests;
 pub mod yaml;
 
 use super::archive::{self, Limits};
+use super::changes::ReviewedSummary;
 use super::plan::AppPlanLimits;
 use super::store::{
     self, Archive, DeploymentRow, DeploymentSource, DeploymentState, Environment, NewApproval,
@@ -130,6 +131,7 @@ use crate::journal::Written;
 use crate::paging::{Page, PageRequest};
 use crate::versions::{Version, VersionFilter};
 use async_trait::async_trait;
+use preview_migrations::ArchiveUse;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -401,6 +403,11 @@ pub struct PublishDeployment {
     /// missing, nothing is confirmed.
     #[serde(default)]
     pub classes: Option<Vec<super::approvals::ClassItem>>,
+    /// The `summary_hash` from `getAppDeploymentChanges` (backlog S-107). When given by a person,
+    /// the server checks again before switching live that what the publish changes still matches
+    /// that hash, else `409 conflict` (hint `summary_stale`) and nothing goes live.
+    #[serde(default)]
+    pub summary_hash: Option<String>,
 }
 
 /// The answer of `publishAppDeployment`.
@@ -1118,6 +1125,13 @@ impl AppService {
         }
         let urls = self.urls(ctx.tenant, &node).await?;
         if row.live_deployment_id == Some(dep.id) {
+            if ctx.actor.is_user()
+                && let Some(expected) = req.summary_hash.as_deref()
+            {
+                // The live deployment runs no migration.
+                self.verify_publish_summary_hash(ctx, &row, &dep, seen, &[], expected)
+                    .await?;
+            }
             // After a restore of the app its live bindings stay revoked until a person
             // publishes again: the check runs with this publisher, and the node bindings that
             // pass get their rows again (card B-1; database and API bindings get none, and the
@@ -1140,6 +1154,18 @@ impl AppService {
                     return Err(store::live_changed());
                 }
                 self.refuse_trashed(ctx.tenant, app, seen).await?;
+                if let Some(expected) = req.summary_hash.as_deref() {
+                    let fresh_trash = self.deps.typed.last_trash(ctx.tenant, app).await?;
+                    self.verify_publish_summary_hash(
+                        ctx,
+                        &current,
+                        &dep,
+                        fresh_trash,
+                        &[],
+                        expected,
+                    )
+                    .await?;
+                }
                 if !self.live_bindings_complete(ctx.tenant, app, m).await? {
                     let planned = self.check_publish_bindings(ctx, app, dep.id, m).await?;
                     self.sync_live_bindings(ctx, app, dep.id, &planned, None)
@@ -1189,6 +1215,25 @@ impl AppService {
         if !ctx.actor.is_user() {
             return Err(Error::user_required());
         }
+        // Fast fail when the caller reviewed an older publish summary (backlog S-107); checked
+        // again under the live switch lock in `release_as` so nothing races between here and
+        // the switch. The release uses the migrations read here: one publish reads its archive
+        // once.
+        let reviewed = match req.summary_hash.as_deref() {
+            Some(hash) => {
+                let migrations = match (kind, dep.manifest.as_ref()) {
+                    (ReleaseKind::Publish, Some(m)) => {
+                        self.deployment_migrations(ctx.tenant, &dep, m, ArchiveUse::Publish)
+                            .await?
+                    }
+                    _ => Vec::new(),
+                };
+                self.verify_publish_summary_hash(ctx, &row, &dep, seen, &migrations, hash)
+                    .await?;
+                Some(ReviewedSummary { hash, migrations })
+            }
+            None => None,
+        };
         // A rollback is the same as `restoreVersion` of the old deployment's version: the new
         // version records where it came from, and the journal has `version.restored` (review
         // W-2s, 5).
@@ -1206,6 +1251,7 @@ impl AppService {
                 None,
                 req.force,
                 req.classes.as_deref(),
+                reviewed,
                 seen,
             )
             .await?;
@@ -1287,6 +1333,7 @@ impl AppService {
                 Some(version),
                 None,
                 false,
+                None,
                 None,
                 seen,
             )
@@ -1441,6 +1488,7 @@ impl AppService {
     /// `approval` is the approval an agent's publish took (card W-3b): its bindings are compared
     /// with this release's plan under the live switch, and its ID is recorded on the release.
     /// `classes`: what a person confirms with the publish ([`PublishDeployment::classes`]).
+    /// `reviewed`: the summary that the person saw, checked once already.
     /// `seen`: the last trash of the app (its journal entry) when the publish was asked for, read
     /// before the app was; a later one ends the release ([`Self::refuse_trashed`]).
     #[allow(clippy::too_many_arguments)]
@@ -1454,6 +1502,7 @@ impl AppService {
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
         classes: Option<&[super::approvals::ClassItem]>,
+        reviewed: Option<ReviewedSummary<'_>>,
         seen: i64,
     ) -> Result<store::Released> {
         self.release_as(
@@ -1466,6 +1515,7 @@ impl AppService {
             force,
             None,
             classes,
+            reviewed,
             seen,
         )
         .await
@@ -1499,6 +1549,7 @@ impl AppService {
             force,
             auto,
             None,
+            None,
             seen,
         )
         .await
@@ -1530,6 +1581,7 @@ impl AppService {
         force: bool,
         auto: Option<store::RollbackDetails>,
         classes: Option<&[super::approvals::ClassItem]>,
+        reviewed: Option<ReviewedSummary<'_>>,
         seen: i64,
     ) -> Result<store::Released> {
         // Also an automatic rollback, which has a task of its own ([`super::rollback`]): a server
@@ -1581,11 +1633,15 @@ impl AppService {
                 .check_site_present(ctx.tenant, dep.id)
                 .await?;
         }
-        let planned_migrations = if kind == ReleaseKind::Publish {
-            self.deployment_migrations(ctx.tenant, dep, &manifest)
-                .await?
-        } else {
-            Vec::new()
+        let (summary_hash, planned_migrations) = match reviewed {
+            Some(r) => (Some(r.hash), r.migrations),
+            None if kind == ReleaseKind::Publish => {
+                let read = self
+                    .deployment_migrations(ctx.tenant, dep, &manifest, ArchiveUse::Publish)
+                    .await?;
+                (None, read)
+            }
+            None => (None, Vec::new()),
         };
         // Card W-4: every entered secret has a value, and the generated ones get their live
         // values (made when missing) before anything switches. The options of the new manifest
@@ -1651,6 +1707,20 @@ impl AppService {
         if let Some(a) = approval {
             self.check_release_plan(ctx.tenant, app, &planned, a)
                 .await?;
+        }
+        // A person's publish that sent `summary_hash` re-verifies under the live switch that
+        // nothing changed since the summary was computed (backlog S-107).
+        if let Some(expected) = summary_hash {
+            let fresh_trash = self.deps.typed.last_trash(ctx.tenant, app.node_id).await?;
+            self.verify_publish_summary_hash(
+                ctx,
+                &current,
+                dep,
+                fresh_trash,
+                &planned_migrations,
+                expected,
+            )
+            .await?;
         }
         let live = match current.live_deployment_id {
             Some(id) => {
@@ -2266,7 +2336,7 @@ impl AppService {
                 now,
             )
             .await?;
-        Ok(approval_json(&row, public_url))
+        self.view_for(ctx, &row, public_url, crate::now()).await
     }
 
     /// What ends with previews that expired or were interrupted: their site indexes, their

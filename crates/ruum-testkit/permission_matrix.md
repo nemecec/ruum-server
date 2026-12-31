@@ -148,6 +148,7 @@ members with a lower content role (decision 0003-1): that role on the whole team
 | `listAppDeployments` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the app |
 | `createAppDeployment` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | previews: Needs edit on the app and view on the source file |
 | `getAppDeployment` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the app |
+| `getAppDeploymentChanges` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | Needs edit on the app (server-computed publish change summary; unreadable targets, databases and folders are redacted into hidden) |
 | `publishAppDeployment` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | Needs edit; a person publishes at once (200), an agent gets a pending approval (202); the narrow agents of the fixture have view only |
 | `compareAppDeployment` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | telemetry reads need edit on the app (logs can hold personal data, design 9.6) |
 | `listAppSecrets` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | Needs edit (names and states only) |

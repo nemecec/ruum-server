@@ -88,7 +88,7 @@ describe('apps (card UI-APPS)', () => {
 
     await user.click(screen.getByRole('button', { name: 'Publish' }))
     const d = await dialog(/^Publish Preview of .*\?$/)
-    expect(within(d).getByText('It becomes version 1, the first live version of Plant shop. People you share the app with can use it at its address.')).toBeInTheDocument()
+    expect(await within(d).findByText('It becomes version 1, the first live version of Plant shop. People you share the app with can use it at its address.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Publish' }))
     expect(await screen.findByText('Plant shop is live! Version 1.')).toBeInTheDocument()
     expect(await screen.findByRole('heading', { name: 'Version 1', level: 1 })).toBeInTheDocument()
@@ -147,7 +147,7 @@ describe('apps (card UI-APPS)', () => {
     await screen.findByRole('heading', { name: 'Live versions' })
     await user.click(await screen.findByRole('button', { name: 'Go back to Version 1' }))
     const d = await dialog('Go back to Version 1?')
-    expect(within(d).getByText('Version 1 becomes live again as a new version. Version 2 stays in Versions; you can publish it again later.')).toBeInTheDocument()
+    expect(await within(d).findByText('Version 1 becomes live again as a new version. Version 2 stays in Versions; you can publish it again later.')).toBeInTheDocument()
     expect(within(d).getByText('Nothing changes in access, roles or tables. Only the code is new.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Go back' }))
     expect(await screen.findByText('Version 1 is live again.')).toBeInTheDocument()
@@ -361,9 +361,15 @@ describe('apps (card UI-APPS)', () => {
     await within(d).findByRole('alert')
     expect(within(d).queryByRole('button', { name: 'Go back anyway' })).not.toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Go back' }))
-    await user.click(await within(d).findByRole('button', { name: 'Go back anyway' }))
+    const forceBtn = await within(d).findByRole('button', { name: 'Go back anyway' })
+    await waitFor(() => expect(forceBtn).toBeEnabled())
+    await user.click(forceBtn)
     expect(await screen.findByText('Version 1 is live again.')).toBeInTheDocument()
-    expect(bodies).toEqual([{ force: false }, { force: false }, { force: true }])
+    expect(bodies).toEqual([
+      { force: false, summary_hash: expect.stringMatching(/^blake3:/) },
+      { force: false, summary_hash: expect.stringMatching(/^blake3:/) },
+      { force: true, summary_hash: expect.stringMatching(/^blake3:/) },
+    ])
   })
 
   it('requests live versions separately from paginated preview history', async () => {
@@ -419,7 +425,7 @@ describe('apps (card UI-APPS)', () => {
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
-    const changes = within(d).getByRole('list', { name: 'What changes' })
+    const changes = await within(d).findByRole('list', { name: 'What changes' })
     expect(within(changes).getByText('New access: garden.db, can change data')).toBeInTheDocument()
     expect(within(changes).getByText('approver can give and take away every app role.')).toBeInTheDocument()
     expect(within(changes).getByText('Changes tables in garden: 0001_favourites')).toBeInTheDocument()
@@ -447,7 +453,7 @@ describe('apps (card UI-APPS)', () => {
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
-    const changes = within(d).getByRole('list', { name: 'What changes' })
+    const changes = await within(d).findByRole('list', { name: 'What changes' })
     expect(within(changes).getByText('Can reach only these internet addresses: *.example.org, api.example.com')).toBeInTheDocument()
     expect(within(changes).getByText('New scheduled job nightly: calls /tasks/clean on the schedule 0 3 * * * (cron, UTC), for at most 60 seconds')).toBeInTheDocument()
     expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
@@ -464,6 +470,7 @@ describe('apps (card UI-APPS)', () => {
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeEnabled())
     await user.click(within(d).getByRole('button', { name: 'Publish' }))
     // Nothing is live yet: the server named the column, and the suggestion is only filled in.
     const col = await within(d).findByRole('group', { name: 'signups.email' })
@@ -513,7 +520,7 @@ describe('apps (card UI-APPS)', () => {
     const { user } = renderApp(app)
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
-    expect(within(d).getByText(/^Ruum can't say yet what changes/)).toBeInTheDocument()
+    expect(await within(d).findByText(/^Ruum can't say yet what changes/)).toBeInTheDocument()
     expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
   })
 
@@ -537,7 +544,7 @@ describe('apps (card UI-APPS)', () => {
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog('Publish Sortable plant list?')
     // Only a name of app.yaml has one: the label and the agent's name are clean.
-    expect(within(d).getByText(/Some names here have characters that you can't see/)).toBeInTheDocument()
+    expect(await within(d).findByText(/Some names here have characters that you can't see/)).toBeInTheDocument()
     expect(within(d).getByText(/mem⟨U\+200B⟩ber/)).toBeInTheDocument()
     expect(within(d).getByText("This preview was made by an agent. Ruum didn't check its code or app.yaml.")).toBeInTheDocument()
     expect(within(d).getByText('Offers external API orders for partners (scopes: orders.read)')).toBeInTheDocument()
@@ -875,7 +882,7 @@ describe('access of app.yaml (card APP-1)', () => {
     expect(s.settings.access).not.toBe('public')
   })
 
-  it('promises no outcome and keeps Publish off while the space cannot be read (Kimi review, finding 1)', async () => {
+  it('promises no outcome and keeps Publish off while the summary cannot be read (Kimi review, finding 1)', async () => {
     approve(true)
     const s = appState(appIds.app)
     s.deployments = s.deployments.filter((d) => d.environment === 'preview')
@@ -883,14 +890,16 @@ describe('access of app.yaml (card APP-1)', () => {
     s.deployments[0].manifest = { runtime: 'static', access: 'public' }
     const { user } = renderApp(app)
     const publishButton = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
-    // The space read fails from now on (the dialog reads it when it opens).
-    server.use(http.get('*/v1/tenants/:id', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
+    // The server summary fails when the dialog opens.
+    server.use(http.get('*/v1/apps/:id/deployments/:dep/changes', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
     await user.click(publishButton)
     const d = await dialog(/^Publish .*\?$/)
     await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled())
     expect(await within(d).findByRole('button', { name: 'Try again' })).toBeInTheDocument()
+    expect(within(d).getByText('Could not work out what this version changes. Try again.')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
     expect(within(d).queryByText(/app\.yaml asks for anyone/)).not.toBeInTheDocument()
-    // A retry that reads the space turns Publish on, with the outcome.
+    // A retry that reads the summary turns Publish on, with the outcome.
     server.resetHandlers()
     await user.click(within(d).getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeEnabled())
@@ -1299,5 +1308,78 @@ describe('public role of a public app (card PUBROLE-1)', () => {
       expect(s.settings.access).toBe('public')
       expect(s.settings.public_role).toBe('member')
     })
+  })
+})
+
+describe('server publish change summary (backlog S-107)', () => {
+  it('shows hidden-item notices with whom to ask instead of "Only the code is new" in PublishDialog', async () => {
+    const s = appState(appIds.app)
+    s.hiddenChanges = [
+      { kind: 'binding', count: 1, ask: 'target_owner' },
+      { kind: 'migrations', count: 1, ask: 'database_manager' },
+      { kind: 'source', count: 1, ask: 'app_manager' },
+    ]
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    expect(await within(d).findByText('Access to a file, folder or database you cannot view changes.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask the owner of that file, folder or database, or someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).getByText('Tables change in a database you cannot view.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask someone who manages that database.')).toBeInTheDocument()
+    expect(within(d).getByText('This version comes from a different folder that you cannot view.')).toBeInTheDocument()
+    expect(within(d).getByText('Ask someone who manages this app.')).toBeInTheDocument()
+    expect(within(d).queryByText(/Only the code is new/)).not.toBeInTheDocument()
+  })
+
+  it('says that the server is older when it does not know the address of the summary', async () => {
+    const { user } = renderApp(app)
+    const open = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
+    server.use(
+      http.get('*/v1/apps/:id/deployments/:dep/changes', () =>
+        HttpResponse.json(
+          { error: { code: 'not_found', message: 'no such route', hint: 'see contracts/openapi.yaml for the list of endpoints' } },
+          { status: 404 },
+        ),
+      ),
+    )
+    await user.click(open)
+    const d = await dialog('Publish Sortable plant list?')
+    expect(await within(d).findByText(/^This page is newer than the server/)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
+  })
+
+  it('does not call the server older when the preview itself is gone', async () => {
+    const { user } = renderApp(app)
+    const open = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
+    const gone = () => HttpResponse.json({ error: { code: 'not_found', message: 'deployment not found' } }, { status: 404 })
+    server.use(http.get('*/v1/apps/:id/deployments/:dep/changes', gone), http.get('*/v1/apps/:id/deployments/:dep', gone))
+    await user.click(open)
+    const d = await dialog('Publish Sortable plant list?')
+    expect(await within(d).findByText('Could not work out what this version changes. Try again.')).toBeInTheDocument()
+    expect(within(d).queryByText(/^This page is newer than the server/)).not.toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
+  })
+
+  it('reloads the summary and explains when publish returns 409 summary_stale', async () => {
+    const s = appState(appIds.app)
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeEnabled())
+    // Simulate a change on the server between viewing the summary and pressing Publish.
+    const preview = s.deployments.find((x) => x.id === appIds.preview)!
+    preview.manifest = { ...(preview.manifest as Record<string, unknown>), secrets: ['NEW_SECRET'] }
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(
+      await within(d).findByText(
+        'What this publish changes is no longer the same as the summary shown. Review the updated summary and try again.',
+      ),
+    ).toBeInTheDocument()
+    // The dialog reloaded the summary automatically and now shows the new secret.
+    expect(await within(d).findByText('New secret: NEW_SECRET')).toBeInTheDocument()
+    // Pressing Publish again sends the refreshed summary_hash and succeeds.
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
   })
 })

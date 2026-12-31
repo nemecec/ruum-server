@@ -3838,6 +3838,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{node_id}/deployments/{deployment_id}/changes": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                deployment_id: components["parameters"]["DeploymentId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Preview what publishing a deployment would change
+         * @description What publishing (or going back to) this deployment would change against the live
+         *     deployment, worked out by the server as for `AppApproval.changes`: bindings, app roles and
+         *     powers, offered APIs, public access and public role, database migrations and planned columns
+         *     (or the migrations that a rollback crosses), unconfirmed telemetry log fields, secrets by
+         *     name (added, removed and missing, never values), runtime, source folder, egress and
+         *     scheduled jobs.
+         *
+         *     Needs `edit` on the app; share links are refused (`403 user_required`). Never gives a name
+         *     or an ID of a binding target, a database or a folder that the caller may not `view`: such a
+         *     change is counted in `changes.hidden`, with the kind of person to ask.
+         *
+         *     A person's `publishAppDeployment` may send the `summary_hash`; the server then checks again
+         *     before it switches live (`409 conflict`, hint `summary_stale`, when something changed since).
+         *
+         *     The table changes are read from the deployment's archive. Few archives are read at the same
+         *     time: a summary waits for its turn, and after 30 seconds it gets `503 unavailable` with
+         *     `Retry-After`. A publish never waits for a summary.
+         */
+        get: operations["getAppDeploymentChanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{node_id}/deployments/{deployment_id}/publish": {
         parameters: {
             query?: never;
@@ -7586,74 +7631,131 @@ export interface components {
                 database_id: components["schemas"]["Uuid"];
                 class: components["schemas"]["DataClass"];
             })[];
+            /**
+             * @description People only: the `summary_hash` returned by `getAppDeploymentChanges`. When given,
+             *     the server verifies again (including under the live switch) that what the publish
+             *     changes still matches that summary; otherwise it answers `409 conflict` with hint
+             *     `summary_stale` and nothing goes live.
+             */
+            summary_hash?: string;
+        };
+        AppPublishSummary: {
+            deployment_id: components["schemas"]["Uuid"];
+            live_deployment_id: components["schemas"]["Uuid"] | null;
+            /** @enum {string} */
+            release_kind: "publish" | "rollback" | "live";
+            /** @description Opaque. Send it with `publishAppDeployment`; the server then refuses the publish when it would change something else than this summary (also something hidden). `null` with `skip_migrations`. */
+            summary_hash: string | null;
+            changes: components["schemas"]["AppPublishChanges"];
+        };
+        AppHiddenChange: {
+            /** @enum {string} */
+            kind: "binding" | "api_binding" | "binding_removed" | "migrations" | "rollback_migrations" | "source";
+            count: number;
+            /** @enum {string} */
+            ask: "target_owner" | "database_manager" | "app_manager";
+        };
+        AppPublicAccessSummary: {
+            first_publish: boolean;
+            app_is_public: boolean;
+            manifest_asks_public: boolean;
+            opens_public: boolean;
+            blocked_reason: ("by_agent" | "no_manage" | "not_admin" | "not_approved") | null;
+            public_role: string | null;
+            public_role_added: string | null;
+        };
+        AppRemovedBinding: {
+            name: string;
+            /** @enum {string} */
+            kind: "node" | "api";
+            target_node_id: components["schemas"]["Uuid"];
+            target_name: string;
+            role?: components["schemas"]["Role"] | null;
+            api?: string | null;
+            scopes: string[];
+        };
+        AppSourceNames: {
+            from: string;
+            to: string;
+        };
+        /** @description What the publish changes against the live deployment. Names come from the archive. */
+        AppPublishChanges: {
+            bindings_added: components["schemas"]["AppBinding"][];
+            bindings_removed: string[];
+            /** @description Details (including target names) of removed bindings whose targets the caller may view. */
+            bindings_removed_details?: components["schemas"]["AppRemovedBinding"][];
+            roles_added: string[];
+            roles_removed: string[];
+            /** @description The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change. */
+            roles_changed?: {
+                role: string;
+                /** @description Everybody who may open the app and has no other role gets this role. */
+                default: components["schemas"]["FlagChange"];
+                /** @description Holders of this role give and take away every role of the app. */
+                grants_roles: components["schemas"]["FlagChange"];
+            }[];
+            /** @description The runtime changes (`static` to `node22`, or back); `null` when it does not. */
+            runtime?: {
+                from: string;
+                to: string;
+            } | null;
+            /** @description The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder. In a summary (`getAppDeploymentChanges`) also `null` when the caller cannot view both folders; `hidden` then says so. */
+            source?: {
+                from: components["schemas"]["Uuid"];
+                to: components["schemas"]["Uuid"];
+            } | null;
+            /** @description Names of the `from` and `to` folders when `source` is present and readable to the caller. */
+            source_names?: components["schemas"]["AppSourceNames"];
+            /** @description Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it. */
+            egress?: {
+                from: components["schemas"]["AppEgressReach"] | null;
+                to: components["schemas"]["AppEgressReach"];
+            } | null;
+            /** @description The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change. */
+            jobs_changed?: {
+                job: string;
+                from: components["schemas"]["AppJobTerms"] | null;
+                to: components["schemas"]["AppJobTerms"] | null;
+            }[];
+            /** @description The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change. */
+            apis_changed?: {
+                api: string;
+                from: components["schemas"]["AppApiTerms"] | null;
+                to: components["schemas"]["AppApiTerms"] | null;
+            }[];
+            /** @description The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added. */
+            secrets_added?: components["schemas"]["AppSecretName"][];
+            /** @description The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets. */
+            secrets_removed?: components["schemas"]["AppSecretName"][];
+            secrets_missing: components["schemas"]["AppSecretName"][];
+            migrations: components["schemas"]["AppMigrationRun"][];
+            /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
+            planned_columns: (components["schemas"]["PlannedColumn"] & {
+                database_id: components["schemas"]["Uuid"];
+            })[];
+            unconfirmed_telemetry_fields: number;
+            unconfirmed_columns: number;
+            /** @description What this publish does to public access and the public role of the app. */
+            public_access?: components["schemas"]["AppPublicAccessSummary"];
+            /** @description True when this rollback crosses a release that ran database migrations and needs `force` set to `true`. */
+            force_required?: boolean;
+            /** @description In an approval only, present (`true`) when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`. */
+            force?: boolean;
+            /** @description With `force` or `force_required`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A summary (`getAppDeploymentChanges`) leaves out those on databases that the caller may not view, an approval lists all of them; `hidden` counts such databases in both. A release with migrations that comes later makes an approval stale. */
+            force_across?: {
+                deployment_id: components["schemas"]["Uuid"];
+                database_id: components["schemas"]["Uuid"];
+                name: string;
+            }[];
+            /** @description Changes of which the caller may not view a part (a binding target, a database or a folder), counted by kind, with the kind of person to ask. An approval still lists its bindings, its source and the runs of `force_across` by the names of app.yaml and by ID. An answer without this key says nothing about hidden changes. */
+            hidden?: components["schemas"]["AppHiddenChange"][];
         };
         AppApproval: {
             id: components["schemas"]["Uuid"];
             app_id: components["schemas"]["Uuid"];
             deployment_id: components["schemas"]["Uuid"];
             status: components["schemas"]["ApprovalStatus"];
-            /** @description What the publish changes against the live deployment. Names come from the archive. */
-            changes: {
-                bindings_added: components["schemas"]["AppBinding"][];
-                bindings_removed: string[];
-                roles_added: string[];
-                roles_removed: string[];
-                /** @description The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change. */
-                roles_changed?: {
-                    role: string;
-                    /** @description Everybody who may open the app and has no other role gets this role. */
-                    default: components["schemas"]["FlagChange"];
-                    /** @description Holders of this role give and take away every role of the app. */
-                    grants_roles: components["schemas"]["FlagChange"];
-                }[];
-                /** @description The runtime changes (`static` to `node22`, or back); `null` when it does not. */
-                runtime?: {
-                    from: string;
-                    to: string;
-                } | null;
-                /** @description The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder. */
-                source?: {
-                    from: components["schemas"]["Uuid"];
-                    to: components["schemas"]["Uuid"];
-                } | null;
-                /** @description Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it. */
-                egress?: {
-                    from: components["schemas"]["AppEgressReach"] | null;
-                    to: components["schemas"]["AppEgressReach"];
-                } | null;
-                /** @description The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change. */
-                jobs_changed?: {
-                    job: string;
-                    from: components["schemas"]["AppJobTerms"] | null;
-                    to: components["schemas"]["AppJobTerms"] | null;
-                }[];
-                /** @description The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change. */
-                apis_changed?: {
-                    api: string;
-                    from: components["schemas"]["AppApiTerms"] | null;
-                    to: components["schemas"]["AppApiTerms"] | null;
-                }[];
-                /** @description The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added. */
-                secrets_added?: components["schemas"]["AppSecretName"][];
-                /** @description The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets. */
-                secrets_removed?: components["schemas"]["AppSecretName"][];
-                secrets_missing: components["schemas"]["AppSecretName"][];
-                migrations: components["schemas"]["AppMigrationRun"][];
-                /** @description The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`). */
-                planned_columns: (components["schemas"]["PlannedColumn"] & {
-                    database_id: components["schemas"]["Uuid"];
-                })[];
-                unconfirmed_telemetry_fields: number;
-                unconfirmed_columns: number;
-                /** @description Present (`true`) only when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`. */
-                force?: boolean;
-                /** @description With `force`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A release with migrations that comes later makes the approval stale. */
-                force_across?: {
-                    deployment_id: components["schemas"]["Uuid"];
-                    database_id: components["schemas"]["Uuid"];
-                    name: string;
-                }[];
-            };
+            changes: components["schemas"]["AppPublishChanges"];
             requested_by: components["schemas"]["ActorPair"];
             decided_by: components["schemas"]["Uuid"] | null;
             decided_at: components["schemas"]["Timestamp"] | null;
@@ -13387,6 +13489,47 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getAppDeploymentChanges: {
+        parameters: {
+            query?: {
+                /**
+                 * @description `true` for a page that shows only the other changes: the archive is not read,
+                 *     `changes.migrations` and `changes.planned_columns` are empty whatever the version
+                 *     changes, and `summary_hash` is `null`.
+                 */
+                skip_migrations?: boolean;
+            };
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                deployment_id: components["parameters"]["DeploymentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What publishing this deployment would change, with a `summary_hash` to verify on publish. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppPublishSummary"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
         };
     };
     publishAppDeployment: {

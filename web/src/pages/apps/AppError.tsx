@@ -42,6 +42,8 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
     case 'approval_stale':
       // This page is older than the server: it did not show all that the request names.
       return t(e.details?.reason === 'review_rules' ? 'apps.error.reviewRules' : 'apps.error.stale')
+    case 'summary_stale':
+      return t('apps.error.summaryStale')
   }
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')

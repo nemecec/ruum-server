@@ -795,6 +795,12 @@ fn operation_rule(op: &str) -> Option<Rule> {
             App,
             Role::Edit,
         ),
+        "getAppDeploymentChanges" => node(
+            "Needs edit on the app (server-computed publish change summary; unreadable targets, \
+             databases and folders are redacted into hidden)",
+            App,
+            Role::Edit,
+        ),
         "publishAppDeployment" => node(
             "Needs edit; a person publishes at once (200), an agent gets a pending approval \
              (202); the narrow agents of the fixture have view only",

@@ -5491,6 +5491,62 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /v1/apps/{node_id}/deployments/{deployment_id}/changes:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+      - $ref: '#/components/parameters/DeploymentId'
+    get:
+      tags: [apps]
+      operationId: getAppDeploymentChanges
+      x-ruum-area: apps
+      summary: Preview what publishing a deployment would change
+      description: |
+        What publishing (or going back to) this deployment would change against the live
+        deployment, worked out by the server as for `AppApproval.changes`: bindings, app roles and
+        powers, offered APIs, public access and public role, database migrations and planned columns
+        (or the migrations that a rollback crosses), unconfirmed telemetry log fields, secrets by
+        name (added, removed and missing, never values), runtime, source folder, egress and
+        scheduled jobs.
+
+        Needs `edit` on the app; share links are refused (`403 user_required`). Never gives a name
+        or an ID of a binding target, a database or a folder that the caller may not `view`: such a
+        change is counted in `changes.hidden`, with the kind of person to ask.
+
+        A person's `publishAppDeployment` may send the `summary_hash`; the server then checks again
+        before it switches live (`409 conflict`, hint `summary_stale`, when something changed since).
+
+        The table changes are read from the deployment's archive. Few archives are read at the same
+        time: a summary waits for its turn, and after 30 seconds it gets `503 unavailable` with
+        `Retry-After`. A publish never waits for a summary.
+      parameters:
+        - name: skip_migrations
+          in: query
+          description: |
+            `true` for a page that shows only the other changes: the archive is not read,
+            `changes.migrations` and `changes.planned_columns` are empty whatever the version
+            changes, and `summary_hash` is `null`.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: What publishing this deployment would change, with a `summary_hash` to verify on publish.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppPublishSummary'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
   /v1/apps/{node_id}/deployments/{deployment_id}/publish:
     parameters:
       - $ref: '#/components/parameters/TenantHeader'
@@ -11900,6 +11956,270 @@ components:
                     $ref: '#/components/schemas/Uuid'
                   class:
                     $ref: '#/components/schemas/DataClass'
+        summary_hash:
+          type: string
+          description: |
+            People only: the `summary_hash` returned by `getAppDeploymentChanges`. When given,
+            the server verifies again (including under the live switch) that what the publish
+            changes still matches that summary; otherwise it answers `409 conflict` with hint
+            `summary_stale` and nothing goes live.
+    AppPublishSummary:
+      type: object
+      required: [deployment_id, live_deployment_id, release_kind, summary_hash, changes]
+      properties:
+        deployment_id:
+          $ref: '#/components/schemas/Uuid'
+        live_deployment_id:
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        release_kind:
+          type: string
+          enum: [publish, rollback, live]
+        summary_hash:
+          type: [string, 'null']
+          description: Opaque. Send it with `publishAppDeployment`; the server then refuses the publish when it would change something else than this summary (also something hidden). `null` with `skip_migrations`.
+        changes:
+          x-ruum-content-trust: untrusted
+          $ref: '#/components/schemas/AppPublishChanges'
+    AppHiddenChange:
+      type: object
+      required: [kind, count, ask]
+      properties:
+        kind:
+          type: string
+          enum: [binding, api_binding, binding_removed, migrations, rollback_migrations, source]
+        count:
+          type: integer
+          minimum: 1
+        ask:
+          type: string
+          enum: [target_owner, database_manager, app_manager]
+    AppPublicAccessSummary:
+      type: object
+      required: [first_publish, app_is_public, manifest_asks_public, opens_public, blocked_reason, public_role, public_role_added]
+      properties:
+        first_publish:
+          type: boolean
+        app_is_public:
+          type: boolean
+        manifest_asks_public:
+          type: boolean
+        opens_public:
+          type: boolean
+        blocked_reason:
+          oneOf:
+            - type: string
+              enum: [by_agent, no_manage, not_admin, not_approved]
+            - type: 'null'
+        public_role:
+          type: [string, 'null']
+        public_role_added:
+          type: [string, 'null']
+    AppRemovedBinding:
+      type: object
+      required: [name, kind, target_node_id, target_name, scopes]
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [node, api]
+        target_node_id:
+          $ref: '#/components/schemas/Uuid'
+        target_name:
+          type: string
+        role:
+          oneOf:
+            - $ref: '#/components/schemas/Role'
+            - type: 'null'
+        api:
+          type: [string, 'null']
+        scopes:
+          type: array
+          items:
+            type: string
+    AppSourceNames:
+      type: object
+      required: [from, to]
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+    AppPublishChanges:
+      type: object
+      description: What the publish changes against the live deployment. Names come from the archive.
+      required: [bindings_added, bindings_removed, roles_added, roles_removed, secrets_missing, migrations, planned_columns, unconfirmed_telemetry_fields, unconfirmed_columns]
+      properties:
+        bindings_added:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppBinding'
+        bindings_removed:
+          type: array
+          items:
+            type: string
+        bindings_removed_details:
+          type: array
+          description: Details (including target names) of removed bindings whose targets the caller may view.
+          items:
+            $ref: '#/components/schemas/AppRemovedBinding'
+        roles_added:
+          type: array
+          items:
+            type: string
+        roles_removed:
+          type: array
+          items:
+            type: string
+        roles_changed:
+          type: array
+          description: The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change.
+          items:
+            type: object
+            required: [role, default, grants_roles]
+            properties:
+              role:
+                type: string
+              default:
+                description: Everybody who may open the app and has no other role gets this role.
+                $ref: '#/components/schemas/FlagChange'
+              grants_roles:
+                description: Holders of this role give and take away every role of the app.
+                $ref: '#/components/schemas/FlagChange'
+        runtime:
+          description: The runtime changes (`static` to `node22`, or back); `null` when it does not.
+          oneOf:
+            - type: object
+              required: [from, to]
+              properties:
+                from:
+                  type: string
+                to:
+                  type: string
+            - type: 'null'
+        source:
+          description: The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder. In a summary (`getAppDeploymentChanges`) also `null` when the caller cannot view both folders; `hidden` then says so.
+          oneOf:
+            - type: object
+              required: [from, to]
+              properties:
+                from:
+                  $ref: '#/components/schemas/Uuid'
+                to:
+                  $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        source_names:
+          description: Names of the `from` and `to` folders when `source` is present and readable to the caller.
+          $ref: '#/components/schemas/AppSourceNames'
+        egress:
+          description: Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it.
+          oneOf:
+            - type: object
+              required: [from, to]
+              properties:
+                from:
+                  oneOf:
+                    - $ref: '#/components/schemas/AppEgressReach'
+                    - type: 'null'
+                to:
+                  $ref: '#/components/schemas/AppEgressReach'
+            - type: 'null'
+        jobs_changed:
+          type: array
+          description: The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change.
+          items:
+            type: object
+            required: [job, from, to]
+            properties:
+              job:
+                type: string
+              from:
+                oneOf:
+                  - $ref: '#/components/schemas/AppJobTerms'
+                  - type: 'null'
+              to:
+                oneOf:
+                  - $ref: '#/components/schemas/AppJobTerms'
+                  - type: 'null'
+        apis_changed:
+          type: array
+          description: The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change.
+          items:
+            type: object
+            required: [api, from, to]
+            properties:
+              api:
+                type: string
+              from:
+                oneOf:
+                  - $ref: '#/components/schemas/AppApiTerms'
+                  - type: 'null'
+              to:
+                oneOf:
+                  - $ref: '#/components/schemas/AppApiTerms'
+                  - type: 'null'
+        secrets_added:
+          type: array
+          description: The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added.
+          items:
+            $ref: '#/components/schemas/AppSecretName'
+        secrets_removed:
+          type: array
+          description: The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets.
+          items:
+            $ref: '#/components/schemas/AppSecretName'
+        secrets_missing:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppSecretName'
+        migrations:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppMigrationRun'
+        planned_columns:
+          type: array
+          description: The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`).
+          items:
+            allOf:
+              - $ref: '#/components/schemas/PlannedColumn'
+              - type: object
+                required: [database_id]
+                properties:
+                  database_id:
+                    $ref: '#/components/schemas/Uuid'
+        unconfirmed_telemetry_fields:
+          type: integer
+        unconfirmed_columns:
+          type: integer
+        public_access:
+          description: What this publish does to public access and the public role of the app.
+          $ref: '#/components/schemas/AppPublicAccessSummary'
+        force_required:
+          type: boolean
+          description: True when this rollback crosses a release that ran database migrations and needs `force` set to `true`.
+        force:
+          type: boolean
+          description: In an approval only, present (`true`) when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`.
+        force_across:
+          type: array
+          description: With `force` or `force_required`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A summary (`getAppDeploymentChanges`) leaves out those on databases that the caller may not view, an approval lists all of them; `hidden` counts such databases in both. A release with migrations that comes later makes an approval stale.
+          items:
+            type: object
+            required: [deployment_id, database_id, name]
+            properties:
+              deployment_id:
+                $ref: '#/components/schemas/Uuid'
+              database_id:
+                $ref: '#/components/schemas/Uuid'
+              name:
+                type: string
+        hidden:
+          type: array
+          description: Changes of which the caller may not view a part (a binding target, a database or a folder), counted by kind, with the kind of person to ask. An approval still lists its bindings, its source and the runs of `force_across` by the names of app.yaml and by ID. An answer without this key says nothing about hidden changes.
+          items:
+            $ref: '#/components/schemas/AppHiddenChange'
     AppApproval:
       type: object
       required: [id, app_id, deployment_id, status, changes, requested_by, decided_by, decided_at, comment, review_url, expires_at, created_at]
@@ -11914,159 +12234,7 @@ components:
           $ref: '#/components/schemas/ApprovalStatus'
         changes:
           x-ruum-content-trust: untrusted
-          type: object
-          description: What the publish changes against the live deployment. Names come from the archive.
-          required: [bindings_added, bindings_removed, roles_added, roles_removed, secrets_missing, migrations, planned_columns, unconfirmed_telemetry_fields, unconfirmed_columns]
-          properties:
-            bindings_added:
-              type: array
-              items:
-                $ref: '#/components/schemas/AppBinding'
-            bindings_removed:
-              type: array
-              items:
-                type: string
-            roles_added:
-              type: array
-              items:
-                type: string
-            roles_removed:
-              type: array
-              items:
-                type: string
-            roles_changed:
-              type: array
-              description: The roles whose powers change (also a new role that comes with a power). An answer without this key says nothing about powers; it does not mean that none change.
-              items:
-                type: object
-                required: [role, default, grants_roles]
-                properties:
-                  role:
-                    type: string
-                  default:
-                    description: Everybody who may open the app and has no other role gets this role.
-                    $ref: '#/components/schemas/FlagChange'
-                  grants_roles:
-                    description: Holders of this role give and take away every role of the app.
-                    $ref: '#/components/schemas/FlagChange'
-            runtime:
-              description: The runtime changes (`static` to `node22`, or back); `null` when it does not.
-              oneOf:
-                - type: object
-                  required: [from, to]
-                  properties:
-                    from:
-                      type: string
-                    to:
-                      type: string
-                - type: 'null'
-            source:
-              description: The code comes from another folder than the live version's (its node IDs); `null` when it does not, or when one of them is not from a folder.
-              oneOf:
-                - type: object
-                  required: [from, to]
-                  properties:
-                    from:
-                      $ref: '#/components/schemas/Uuid'
-                    to:
-                      $ref: '#/components/schemas/Uuid'
-                - type: 'null'
-            egress:
-              description: Where the app's server may connect changes (`from` is `null` when no server was live); `null` when it does not, or when the version has no server. An answer without this key says nothing about it.
-              oneOf:
-                - type: object
-                  required: [from, to]
-                  properties:
-                    from:
-                      oneOf:
-                        - $ref: '#/components/schemas/AppEgressReach'
-                        - type: 'null'
-                    to:
-                      $ref: '#/components/schemas/AppEgressReach'
-                - type: 'null'
-            jobs_changed:
-              type: array
-              description: The scheduled jobs that the publish adds (`from` is `null`), changes, or ends (`to` is `null`). An answer without this key says nothing about jobs; it does not mean that none change.
-              items:
-                type: object
-                required: [job, from, to]
-                properties:
-                  job:
-                    type: string
-                  from:
-                    oneOf:
-                      - $ref: '#/components/schemas/AppJobTerms'
-                      - type: 'null'
-                  to:
-                    oneOf:
-                      - $ref: '#/components/schemas/AppJobTerms'
-                      - type: 'null'
-            apis_changed:
-              type: array
-              description: The APIs of app.yaml that the publish adds (`from` is `null`), changes (any of its terms), or removes (`to` is `null`). An answer without this key says nothing about offered APIs; it does not mean that none change.
-              items:
-                type: object
-                required: [api, from, to]
-                properties:
-                  api:
-                    type: string
-                  from:
-                    oneOf:
-                      - $ref: '#/components/schemas/AppApiTerms'
-                      - type: 'null'
-                  to:
-                    oneOf:
-                      - $ref: '#/components/schemas/AppApiTerms'
-                      - type: 'null'
-            secrets_added:
-              type: array
-              description: The secret names that the version asks for and the live version did not. An answer without this key says nothing about new secrets; it does not mean that none are added.
-              items:
-                $ref: '#/components/schemas/AppSecretName'
-            secrets_removed:
-              type: array
-              description: The secret names that the live version asked for and the new version no longer does. An answer without this key says nothing about removed secrets.
-              items:
-                $ref: '#/components/schemas/AppSecretName'
-            secrets_missing:
-              type: array
-              items:
-                $ref: '#/components/schemas/AppSecretName'
-            migrations:
-              type: array
-              items:
-                $ref: '#/components/schemas/AppMigrationRun'
-            planned_columns:
-              type: array
-              description: The columns that the publish's migrations add, rename or retype, per database, with the author's class (as `DatabaseApproval.planned_columns`).
-              items:
-                allOf:
-                  - $ref: '#/components/schemas/PlannedColumn'
-                  - type: object
-                    required: [database_id]
-                    properties:
-                      database_id:
-                        $ref: '#/components/schemas/Uuid'
-            unconfirmed_telemetry_fields:
-              type: integer
-            unconfirmed_columns:
-              type: integer
-            force:
-              type: boolean
-              description: Present (`true`) only when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`.
-            force_across:
-              type: array
-              description: With `force`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A release with migrations that comes later makes the approval stale.
-              items:
-                type: object
-                required: [deployment_id, database_id, name]
-                properties:
-                  deployment_id:
-                    $ref: '#/components/schemas/Uuid'
-                  database_id:
-                    $ref: '#/components/schemas/Uuid'
-                  name:
-                    type: string
+          $ref: '#/components/schemas/AppPublishChanges'
         requested_by:
           $ref: '#/components/schemas/ActorPair'
         decided_by:
