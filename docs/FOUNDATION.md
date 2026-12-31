@@ -186,8 +186,7 @@ Checked on 2026-11-06 on `main` after the wave A merge (`DATABASE_URL` from `dev
 - `scripts/dev.sh seed` creates only the databases; the tenant and user seed comes with the core
   service.
 - The server's sign-in uses the public Zitadel client `ruum-web` with PKCE; no secret is needed.
-- The CI jobs were written but have not run on GitHub yet (nothing is pushed). The `e2e` job is a
-  placeholder until `tests/e2e` exists. `sqlx-cli` is not installed on this Mac; CI installs it.
+- The CI jobs were written but had not run on GitHub at this point. `sqlx-cli` is not installed on this Mac; CI installs it.
 - `oauth_clients` has no `tenant_id`: an OAuth client registration belongs to no tenant. This is
   an exception to the rule "every table has `tenant_id`" in `CLAUDE.md`, made by the contract
   review; the architect confirmed it (decision 0001-3).

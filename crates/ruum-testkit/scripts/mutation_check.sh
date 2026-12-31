@@ -345,7 +345,14 @@ fi
 
 if [ "${1:-}" != "--list" ] && [ "$#" -gt 0 ]; then
   files=()
-  for n in "$@"; do files+=("$mutations_dir/$n.sh"); done
+  for n in "$@"; do
+    # The file is sourced below, so it must be one of the folder.
+    if [[ ! "$n" =~ ^[a-z0-9][a-z0-9-]*$ ]] || [ ! -f "$mutations_dir/$n.sh" ]; then
+      echo "no mutation of this name (see --list): $n" >&2
+      exit 2
+    fi
+    files+=("$mutations_dir/$n.sh")
+  done
 else
   files=()
   for f in "$mutations_dir"/*.sh; do

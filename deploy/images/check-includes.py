@@ -18,7 +18,7 @@ run `cargo build -p NAME` are the Rust build stages. For each one:
    `#[cfg(test)]` or `#[cfg(all(test, ...))]`. Comments and string contents do not count;
 3. each read must be a plain string literal (an argument such as `concat!(env!(...))` cannot be
    checked and is an error), resolve to a file in the repository, be copied by a COPY of that
-   stage (without --from) to the same place under the stage's WORKDIR, and not be left out of
+   stage above the build (without --from) to the same place under the stage's WORKDIR, and not be left out of
    the build context by .dockerignore.
 
 It prints one line per problem and exits 1 when there is one, 0 when there is none, and 2 on a
@@ -54,12 +54,20 @@ class Copy:
 
 
 @dataclass
+class Build:
+    """One RUN with `cargo build`: what it builds, where, and what the COPY lines above it brought."""
+
+    packages: list[str]
+    workdir: str
+    copies: list[Copy]
+
+
+@dataclass
 class Stage:
     name: str
     workdir: str = "/"
     copies: list[Copy] = field(default_factory=list)
-    packages: list[str] = field(default_factory=list)
-    cargo_workdir: str | None = None
+    builds: list[Build] = field(default_factory=list)
 
 
 def dockerfile_lines(text: str) -> list[str]:
@@ -141,8 +149,7 @@ def parse_dockerfile(path: str) -> list[Stage]:
         elif word == "RUN":
             pkgs = cargo_packages(rest)
             if pkgs:
-                st.packages.extend(pkgs)
-                st.cargo_workdir = st.workdir
+                st.builds.append(Build(packages=pkgs, workdir=st.workdir, copies=list(st.copies)))
             elif re.search(r"(^|[\s;&|])cargo\s+build\b", rest):
                 raise Unreadable(f"{path}: a `cargo build` without -p in stage {st.name}: {line}")
     return stages
@@ -493,11 +500,8 @@ def check(root: str, dockerfiles: list[str]) -> tuple[list[str], int]:
     checked = 0
     for df in dockerfiles:
         stages = parse_dockerfile(os.path.join(root, df))
-        for st in stages:
-            if not st.packages:
-                continue
-            names = closure(crates, st.packages)
-            assert st.cargo_workdir is not None
+        for st, build in ((st, build) for st in stages for build in st.builds):
+            names = closure(crates, build.packages)
             n = 0
             for name in names:
                 for r in crate_reads(root, crates[name][0]):
@@ -507,10 +511,10 @@ def check(root: str, dockerfiles: list[str]) -> tuple[list[str], int]:
                         problems.append(f"{where}: {r.problem}" + (f" ({r.target})" if r.target else ""))
                     elif ignored(rules, r.target or ""):
                         problems.append(f"{where}: reads {r.target}, which .dockerignore leaves out of the build context")
-                    elif not in_stage(st.copies, r.target or "", st.cargo_workdir):
-                        problems.append(f"{where}: reads {r.target}, which no COPY of the stage puts at {posixpath.join(st.cargo_workdir, r.target or '')}")
+                    elif not in_stage(build.copies, r.target or "", build.workdir):
+                        problems.append(f"{where}: reads {r.target}, which no COPY of the stage puts at {posixpath.join(build.workdir, r.target or '')} before the build")
             checked += 1
-            print(f"{df}: stage {st.name}, cargo build -p {' -p '.join(st.packages)}: {len(names)} crates, {n} compile-time reads")
+            print(f"{df}: stage {st.name}, cargo build -p {' -p '.join(build.packages)}: {len(names)} crates, {n} compile-time reads")
     return problems, checked
 
 

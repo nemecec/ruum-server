@@ -143,6 +143,14 @@ sed -i.bak 's|^COPY data data$|COPY data elsewhere|' img.Dockerfile
 expect "a COPY to another place" 1 'reads data/a\.json, which no COPY of the stage puts at /src/data/a\.json'
 
 fixture
+sed -i.bak -e '/^COPY img img$/d' -e 's|^FROM scratch$|COPY img img\nFROM scratch|' img.Dockerfile
+expect "a COPY after the build" 1 'reads img/g\.txt, which no COPY of the stage puts at /src/img/g\.txt before the build'
+
+fixture
+sed -i.bak 's|^FROM scratch$|WORKDIR /other\nRUN cargo build -p gen\nFROM scratch|' img.Dockerfile
+expect "each build with its own WORKDIR" 1 'reads img/g\.txt, which no COPY of the stage puts at /other/img/g\.txt before the build'
+
+fixture
 echo 'pub const E: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/x"));' >>crates/lib/src/lib.rs
 expect "an argument that is not a plain literal" 1 'not a plain string literal'
 
