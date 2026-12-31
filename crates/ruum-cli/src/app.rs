@@ -12,7 +12,7 @@
 //! are escaped before printing, and personal/secret fields render as `<pseudonym ...>` or
 //! `<hidden ...>` markers.
 
-use crate::client::{ApiError, Body, encode_segment};
+use crate::client::{ApiError, Body, encode_id_segment};
 use crate::db::cell_text;
 use crate::{Ctx, ExitError, s, split_path, upload};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -330,7 +330,7 @@ impl Ctx<'_> {
         if node["type"] != "webapp" {
             bail!("{target}: not a web app");
         }
-        let mut parts = split_path(target);
+        let mut parts = split_path(target)?;
         parts.pop();
         let parent_path = if parts.is_empty() {
             String::new()
@@ -355,7 +355,7 @@ impl Ctx<'_> {
         let (folder_path, app_name) = match name {
             Some(n) => (path.to_string(), n.to_string()),
             None => {
-                let mut parts = split_path(path);
+                let mut parts = split_path(path)?;
                 let Some(n) = parts.pop() else {
                     bail!(
                         "app create: give a path or folder and name, for example /Projects/planner or /Projects \"Garden planner\""
@@ -396,7 +396,7 @@ impl Ctx<'_> {
         let folder_display = if folder_path == "/" || folder_path.is_empty() {
             "/".to_string()
         } else {
-            format!("/{}", split_path(&folder_path).join("/"))
+            format!("/{}", split_path(&folder_path)?.join("/"))
         };
         let app_path = if folder_display == "/" {
             format!("/{actual_name}")
@@ -650,10 +650,11 @@ impl Ctx<'_> {
             let prev_state = dep["state"].clone();
             let prev_stages = dep["stages"].clone();
             let started_at = Instant::now();
+            let dep_seg = encode_id_segment(&dep_id, "deployment ID")?;
             dep = self
                 .c
                 .get(
-                    &format!("/v1/apps/{app_id}/deployments/{}", encode_segment(&dep_id)),
+                    &format!("/v1/apps/{app_id}/deployments/{dep_seg}"),
                     &[("wait", "30".into())],
                 )
                 .await?;
@@ -753,14 +754,11 @@ impl Ctx<'_> {
     ) -> Result<()> {
         let app_target = self.resolve_app(target).await?;
         if let Some(dep_id) = deployment {
+            let dep_seg = encode_id_segment(dep_id, "deployment ID")?;
             let mut dep = self
                 .c
                 .get(
-                    &format!(
-                        "/v1/apps/{}/deployments/{}",
-                        app_target.id,
-                        encode_segment(dep_id)
-                    ),
+                    &format!("/v1/apps/{}/deployments/{dep_seg}", app_target.id),
                     &[],
                 )
                 .await?;
@@ -996,11 +994,8 @@ impl Ctx<'_> {
         if force {
             body["force"] = Value::Bool(true);
         }
-        let publish_path = format!(
-            "/v1/apps/{}/deployments/{}/publish",
-            app_target.id,
-            encode_segment(&dep_id)
-        );
+        let dep_seg = encode_id_segment(&dep_id, "deployment ID")?;
+        let publish_path = format!("/v1/apps/{}/deployments/{dep_seg}/publish", app_target.id);
         let (status, answer) = self
             .c
             .json_with_status(Method::POST, &publish_path, &[], Body::Json(body))
@@ -1046,11 +1041,7 @@ impl Ctx<'_> {
                     } else {
                         self.c
                             .get(
-                                &format!(
-                                    "/v1/apps/{}/deployments/{}",
-                                    app_target.id,
-                                    encode_segment(&dep_id)
-                                ),
+                                &format!("/v1/apps/{}/deployments/{dep_seg}", app_target.id),
                                 &[],
                             )
                             .await?
@@ -1186,10 +1177,8 @@ impl Ctx<'_> {
         approval_id: &str,
         mut approval: Value,
     ) -> Result<Value> {
-        let path = format!(
-            "/v1/apps/{app_id}/approvals/{}",
-            encode_segment(approval_id)
-        );
+        let approval_seg = encode_id_segment(approval_id, "approval ID")?;
+        let path = format!("/v1/apps/{app_id}/approvals/{approval_seg}");
         for round in 0..MAX_WAIT_ROUNDS {
             if approval["status"].as_str() != Some("pending") {
                 return Ok(approval);
@@ -1630,11 +1619,12 @@ const SKIP_FILES: &[&str] = &[".DS_Store"];
 /// `.env.*` files that hold examples, not secrets: these are packed.
 const ENV_EXAMPLE_FILES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
-/// True for a local secrets file (`.env`, `.env.local`, ...) at any depth. The archive is a file
-/// with versions kept for ever and readable with `view` on the parent folder, so secrets never go
-/// into it: they belong in the app's secrets.
+/// True for a local secrets file (`.env`, `.env.local`, ..., in capital or small letters) at any
+/// depth. The archive is a file with versions kept for ever and readable with `view` on the parent
+/// folder, so secrets never go into it: they belong in the app's secrets.
 fn is_local_secrets_file(name: &str) -> bool {
-    (name == ".env" || name.starts_with(".env.")) && !ENV_EXAMPLE_FILES.contains(&name)
+    let lower = name.to_ascii_lowercase();
+    (lower == ".env" || lower.starts_with(".env.")) && !ENV_EXAMPLE_FILES.contains(&lower.as_str())
 }
 
 /// A packed local folder: the archive bytes and the local secrets files left out of it (the
@@ -1719,7 +1709,7 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<PackedDir> {
         .mtime(0)
         .write(Vec::new(), Compression::default());
     for (rel, full) in &files {
-        let data = std::fs::read(full).with_context(|| format!("read {}", full.display()))?;
+        let data = read_regular_file(full)?;
         write_tar_entry(&mut gz, rel, &data)?;
     }
     gz.write_all(&[0u8; 1024])?;
@@ -1730,6 +1720,35 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<PackedDir> {
     })
 }
 
+/// Reads a file of the folder. The open file must be the regular file that has this name, never
+/// the target of a symbolic link.
+fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let named =
+        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if !named.file_type().is_file() {
+        bail!("{}: not a regular file", path.display());
+    }
+    let mut f = std::fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let open = f
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?;
+        if (named.dev(), named.ino()) != (open.dev(), open.ino()) {
+            bail!(
+                "{}: the file changed while it was packed\nhint: run the command again",
+                path.display()
+            );
+        }
+    }
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(data)
+}
+
 fn write_tar_entry<W: std::io::Write>(w: &mut W, path: &str, data: &[u8]) -> Result<()> {
     const ZERO_BLOCK: [u8; 512] = [0u8; 512];
     let (prefix, name) = match split_ustar(path) {
@@ -1737,7 +1756,7 @@ fn write_tar_entry<W: std::io::Write>(w: &mut W, path: &str, data: &[u8]) -> Res
         None => {
             // Emit a GNU long name ('L') header supported by `ruum_core::apps::archive`.
             let long_bytes = path.as_bytes();
-            let lh = tar_header("", "././@LongLink", b'L', long_bytes.len() as u64);
+            let lh = tar_header("", "././@LongLink", b'L', long_bytes.len() as u64)?;
             w.write_all(&lh)?;
             w.write_all(long_bytes)?;
             let pad = (512 - long_bytes.len() % 512) % 512;
@@ -1748,7 +1767,7 @@ fn write_tar_entry<W: std::io::Write>(w: &mut W, path: &str, data: &[u8]) -> Res
             ("", truncated)
         }
     };
-    let h = tar_header(prefix, name, b'0', data.len() as u64);
+    let h = tar_header(prefix, name, b'0', data.len() as u64)?;
     w.write_all(&h)?;
     w.write_all(data)?;
     let pad = (512 - data.len() % 512) % 512;
@@ -1758,14 +1777,14 @@ fn write_tar_entry<W: std::io::Write>(w: &mut W, path: &str, data: &[u8]) -> Res
     Ok(())
 }
 
-fn tar_header(prefix: &str, name: &str, typeflag: u8, size: u64) -> [u8; 512] {
+fn tar_header(prefix: &str, name: &str, typeflag: u8, size: u64) -> Result<[u8; 512]> {
     let mut h = [0u8; 512];
     h[..name.len()].copy_from_slice(name.as_bytes());
-    put_octal(&mut h[100..108], 0o644);
-    put_octal(&mut h[108..116], 0);
-    put_octal(&mut h[116..124], 0);
-    put_octal(&mut h[124..136], size);
-    put_octal(&mut h[136..148], 0);
+    put_octal(&mut h[100..108], 0o644)?;
+    put_octal(&mut h[108..116], 0)?;
+    put_octal(&mut h[116..124], 0)?;
+    put_octal(&mut h[124..136], size)?;
+    put_octal(&mut h[136..148], 0)?;
     h[156] = typeflag;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
@@ -1774,15 +1793,18 @@ fn tar_header(prefix: &str, name: &str, typeflag: u8, size: u64) -> [u8; 512] {
     let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
     let chk = format!("{sum:06o}\0 ");
     h[148..156].copy_from_slice(chk.as_bytes());
-    h
+    Ok(h)
 }
 
-fn put_octal(field: &mut [u8], v: u64) {
+fn put_octal(field: &mut [u8], v: u64) -> Result<()> {
     let digits = field.len() - 1;
     let s = format!("{v:0digits$o}");
-    let s = &s[s.len().saturating_sub(digits)..];
+    if s.len() > digits {
+        bail!("{v} is too large for the header of a tar archive");
+    }
     field[..s.len()].copy_from_slice(s.as_bytes());
     field[digits] = 0;
+    Ok(())
 }
 
 fn split_ustar(path: &str) -> Option<(&str, &str)> {
@@ -2035,5 +2057,87 @@ mod tests {
         assert!(!has("KEY=live"), "no secrets file content in the archive");
         assert!(has(".env.example"), "example env files are packed");
         assert!(has("api/.envrc"), "only .env and .env.* are secrets files");
+    }
+
+    #[test]
+    fn local_secrets_files_match_case_insensitively() {
+        for skipped in [
+            ".env",
+            ".ENV",
+            ".Env",
+            ".env.local",
+            ".Env.local",
+            ".ENV.PRODUCTION",
+            ".env.staging",
+        ] {
+            assert!(
+                is_local_secrets_file(skipped),
+                "{skipped} must be skipped as a local secrets file"
+            );
+        }
+        for kept in [
+            ".env.example",
+            ".ENV.EXAMPLE",
+            ".Env.Sample",
+            ".env.TEMPLATE",
+            ".envrc",
+            "env",
+            "app.yaml",
+        ] {
+            assert!(
+                !is_local_secrets_file(kept),
+                "{kept} must stay in the deployment archive"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_dir_skips_mixed_case_secrets_and_reports_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.yaml"), b"runtime: static\n").unwrap();
+        std::fs::write(dir.path().join("index.html"), b"<h1>ok</h1>").unwrap();
+        std::fs::write(dir.path().join(".ENV"), b"SECRET=one\n").unwrap();
+        std::fs::write(dir.path().join(".ENV.EXAMPLE"), b"KEY=\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("api")).unwrap();
+        std::fs::write(dir.path().join("api/.Env.local"), b"SECRET=two\n").unwrap();
+
+        let packed = pack_dir_tar_gz(dir.path()).unwrap();
+        assert_eq!(packed.skipped_secrets, vec![".ENV", "api/.Env.local"]);
+
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::GzDecoder::new(&packed.bytes[..]),
+            &mut raw,
+        )
+        .unwrap();
+        let has = |needle: &str| raw.windows(needle.len()).any(|w| w == needle.as_bytes());
+        assert!(!has("SECRET=one"));
+        assert!(!has("SECRET=two"));
+        assert!(has("app.yaml"));
+        assert!(has("index.html"));
+        assert!(has(".ENV.EXAMPLE"));
+    }
+
+    #[test]
+    fn a_number_that_does_not_fit_the_tar_header_is_refused() {
+        let max = (1u64 << 33) - 1;
+        assert_eq!(
+            &tar_header("", "a", b'0', max).unwrap()[124..136],
+            b"77777777777\0"
+        );
+        assert!(tar_header("", "a", b'0', max + 1).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_read_for_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(read_regular_file(&target).unwrap(), b"hello");
+        assert!(read_regular_file(&link).is_err());
+        assert!(read_regular_file(dir.path()).is_err());
     }
 }

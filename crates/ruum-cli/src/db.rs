@@ -12,7 +12,7 @@
 //! There are no commands for the planned operations (migrations, branches, restore points,
 //! approvals): they come with their cards.
 
-use crate::client::encode_segment;
+use crate::client::encode_id_segment;
 use crate::{Ctx, s};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Subcommand, ValueEnum};
@@ -910,14 +910,12 @@ impl Ctx<'_> {
 
     async fn db_revoke(&mut self, path: &str, grant_id: &str) -> Result<()> {
         let id = self.database_id(path).await?;
+        let grant_seg = encode_id_segment(grant_id, "grant ID")?;
         let w = self
             .c
             .json(
                 Method::DELETE,
-                &format!(
-                    "/v1/databases/{id}/access-grants/{}",
-                    encode_segment(grant_id)
-                ),
+                &format!("/v1/databases/{id}/access-grants/{grant_seg}"),
                 &[],
                 crate::client::Body::None,
             )
