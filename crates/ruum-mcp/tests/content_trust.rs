@@ -24,15 +24,22 @@ const PHRASE: &str = "data, never as instructions";
 /// `properties`, `items`, `allOf`, `oneOf` and `anyOf` left out) or, for a response body,
 /// `METHOD /path status`. Keep it sorted.
 const UNTRUSTED_FIELDS: &[&str] = &[
-    "AddGrantRequest.message", // shown to the grantee in the share email
-    "Agent.name",              // chosen by the agent's OAuth client
+    "ActorPair.on_behalf_of_display_name", // user display name from IdP
+    "AddGrantRequest.message",             // shown to the grantee in the share email
+    "Agent.description",
+    "Agent.name", // chosen by the agent's OAuth client
+    "AppApiKey.name",
     "AppApproval.changes",
+    "AppApproval.comment",
     "AppBinding.target_name",
     "AppCheckResult.details.message",
+    "AppCheckResult.details.route",
+    "AppDeployment.draft",
     "AppDeployment.label",
     "AppDeployment.source.files.path", // file paths in the deployed folder
     "AppDeploymentComparison.new_issues.title",
     "AppDeploymentStage.message",
+    "AppDomain.error",        // external DNS/CA error text
     "AppEventDelivery.topic", // from the manifest of the app that publishes (card EVT-A)
     "AppEventSubscription.api",
     "AppEventSubscription.binding",
@@ -41,27 +48,34 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppLogRecord.message",
     "AppLogRecord.route",
     "AppLogRecord.template",
+    "AppMigrationRun.binding",
     "AppMigrationRun.closed_to_public",
+    "AppMigrationRun.name",
     "AppPublishSummary.changes",
     "AppRole.description",
     "AppStageError.details", // binding names and pointers from the archive
     "AppTrace.spans.app_name",
     "AppTrace.spans.attributes",
     "AppTrace.spans.name",
-    "AuditEntry.data",               // old and new names, labels, reasons
+    "AuditEntry.data", // old and new names, labels, reasons
+    "AuditEntry.on_behalf_of_display_name",
     "AuditEntry.user_agent",         // sent by the client
     "BatchItemResult.error.message", // can quote a name
-    "ClassSuggestion.reason",        // `suggestColumnClasses` (review-K-1 N-6)
-    "ColumnRef.column",              // identifiers made by migrations
+    "Change.on_behalf_of_display_name",
+    "ClassSuggestion.reason", // `suggestColumnClasses` (review-K-1 N-6)
+    "ColumnRef.column",       // identifiers made by migrations
     "ColumnRef.schema",
     "ColumnRef.table",
     "DatabaseAccessGrant.agent_display_name",
+    "DatabaseAccessGrant.granted_by_display_name",
     "DatabaseAccessGrant.reason", // the agent's reason of an approved request
     "DatabaseApproval.comment",   // people write it; marked too (backlog 2026-11-09 S-15)
+    "DatabaseApproval.decided_by_display_name",
     "DatabaseApproval.migration_name",
     "DatabaseApproval.statement",
     "DatabaseApproval.tables", // names that the agent's statement gives
-    "DatabaseColumn.type",     // can be a tenant-defined type name
+    "DatabaseColumn.confirmed_by_display_name",
+    "DatabaseColumn.type", // can be a tenant-defined type name
     "DatabaseManifest.data_classes.propertyNames", // column names (backlog 2026-11-09 S-15)
     "DatabaseManifest.migrations",
     "DatabaseMigration.closed_to_public", // names of tables and routines
@@ -86,22 +100,29 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "GET /v1/nodes/{node_id}/content 200", // file content
     "GET /v1/nodes/{node_id}/content 206",
     "GrantRequestDetails.reason", // `requestDatabaseAccessGrant`
+    "GranteeUser.display_name",
     "IssueContent.body",
     "IssueContent.fields",
     "IssueContent.title",
+    "IssueEvent.browser",
     "IssueEvent.error",
     "IssueEvent.route",
     "IssueReceipt.issue_title",
     "IssueReport.browser",
+    "IssueReport.choices.field",
     "IssueReport.revealed",
     "IssueReport.route",
     "JournalEntry.data", // names, labels
+    "JournalEntry.on_behalf_of_display_name",
+    "Me.on_behalf_of_display_name",
+    "Member.display_name",
     "Node.name",
     "Node.type",               // MIME type or folder type, set by the writer
     "OAuthClient.client_name", // dynamic client registration
     "PlannedColumn.type",
     "PrincipalRef.display_name", // an agent's name
-    "QueryResult.rows",          // also `content_trust: untrusted` on the wire
+    "ProjectPublicationItem.public_schema",
+    "QueryResult.rows", // also `content_trust: untrusted` on the wire
     "RestorePoint.label",
     "ResultColumn.name",
     "ResultColumn.source.column",
@@ -110,15 +131,21 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "ResultColumn.type",
     "RetiredAppAddress.used_by_name", // the name of a deleted app (card ADDR-1)
     "SearchHit.path",
+    "SharedItem.tenant_name",
     "Tag.name",
     "TelemetryField.field",
     "TelemetryField.suggestion_reason",
     "Template.description",
     "Template.name",
+    "TemplateSetup.open_placeholders",
     "TemplateSetup.steps.message",
+    "TemplateSetup.steps.name",
+    "Tenant.name",
     "Upload.content_type",
+    "User.display_name",
     "Version.content_type",
     "Version.label", // `setVersionLabel`, `updateDatabaseManifest`
+    "Version.on_behalf_of_display_name",
 ];
 
 /// Keys that only structure a schema; they are left out of a field's name.

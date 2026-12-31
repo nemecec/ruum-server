@@ -53,6 +53,14 @@ pub struct ToolSpec {
     /// offer the tool (decision 0004-22).
     #[serde(default)]
     pub planned: bool,
+    /// Whether the answer can carry text written by another person or system.
+    #[serde(default)]
+    pub untrusted_output: bool,
+    /// The behaviour hints, from `contracts/mcp/tools.yaml` (its head says what each one means).
+    /// The generator fills in the defaults.
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
     pub description: String,
     pub notes: Option<String>,
     /// Upper case: `GET`, `POST`, ...
@@ -71,16 +79,11 @@ impl ToolSpec {
             Some(n) => format!("{} {}", self.description, n),
             None => self.description.clone(),
         };
-        let read_only = self.method == "GET";
-        let destructive = matches!(
-            self.name.as_str(),
-            "purge_node" | "empty_trash" | "delete_tag" | "remove_grant" | "revoke_share_link"
-        ) || self.method == "DELETE";
         let annotations = ToolAnnotations::new()
-            .read_only(read_only)
-            .destructive(!read_only && destructive)
-            .idempotent(matches!(self.method.as_str(), "GET" | "PUT" | "DELETE"))
-            .open_world(false);
+            .read_only(self.method == "GET")
+            .destructive(self.destructive)
+            .idempotent(self.idempotent)
+            .open_world(self.open_world);
         Tool::new(
             self.name.clone(),
             description,

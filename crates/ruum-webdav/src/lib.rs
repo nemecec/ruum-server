@@ -34,10 +34,13 @@
 //!   `Content-Disposition: attachment` and send active types (HTML, SVG, XML, scripts) as
 //!   `application/octet-stream` ([`content_safety`]). So no script runs on the sibling host
 //!   (it could otherwise set cookies for the parent domain).
+//! - `If`, `If-Match`, `If-None-Match` and `If-Unmodified-Since` hold for every method that changes
+//!   something, and the step that makes the change compares them again ([`cond`]).
 //! - Not supported in step 1: partial PUT (`Content-Range`) and PATCH, PROPPATCH of dead
 //!   properties, links and typed nodes (they are not listed).
 
 mod auth;
+mod cond;
 mod error;
 mod file;
 mod fs;
@@ -46,14 +49,16 @@ mod ops;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::any;
 use dav_server::fakels::FakeLs;
 use dav_server::{DavHandler, DavMethod, DavMethodSet};
 use ruum_core::Services;
+use ruum_core::actor::Context;
 use ruum_core::blobs::Disposition;
 use ruum_core::blobs::signed::{CONTENT_CSP, disposition_header, passive_content_type};
+use ruum_core::error::ErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -162,17 +167,27 @@ fn content_safety(method: &Method, path: &str, res: &mut Response) {
     {
         return;
     }
+    let partial = res.status() == StatusCode::PARTIAL_CONTENT;
     let h = res.headers_mut();
     let ct = h
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let safe = passive_content_type(&ct);
-    if safe != ct
-        && let Ok(v) = HeaderValue::from_str(safe)
-    {
-        h.insert(header::CONTENT_TYPE, v);
+    // An answer with several ranges is `multipart/byteranges` with a boundary, and nobody can read it
+    // without. It is no active type, and it has the other headers as well.
+    let keep_byteranges = partial
+        && ct
+            .split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("multipart/byteranges"));
+    if !keep_byteranges {
+        let safe = passive_content_type(&ct);
+        if safe != ct
+            && let Ok(v) = HeaderValue::from_str(safe)
+        {
+            h.insert(header::CONTENT_TYPE, v);
+        }
     }
     let name = ops::dav_path(path)
         .and_then(|p| fs::names(&p).last().map(|n| n.to_string()))
@@ -187,7 +202,8 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
         Ok(ctx) => ctx,
         Err(res) => return *res,
     };
-    match req.method().as_str() {
+    let method = req.method().clone();
+    match method.as_str() {
         "DELETE" | "MOVE" | "COPY" => {
             let spool_dir = st.spool_dir.clone();
             let spool = Arc::clone(&st.spool);
@@ -196,18 +212,76 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
                 &ctx,
                 spool_dir,
                 spool,
-                req.method(),
+                &method,
                 req.uri(),
                 req.headers(),
             )
             .await
         }
         _ => {
+            // A partial PUT is not supported. `dav-server` would open the file for it, and make
+            // one when there is none.
+            if method == Method::PUT && req.headers().contains_key(header::CONTENT_RANGE) {
+                return error::status(StatusCode::NOT_IMPLEMENTED);
+            }
+            let mut creds = Creds {
+                ctx: ctx.clone(),
+                hold: cond::Hold::default(),
+            };
+            if matches!(method.as_str(), "PUT" | "MKCOL" | "LOCK") {
+                match hold(st, &ctx, req.uri(), req.headers()).await {
+                    Ok(h) => creds.hold = h,
+                    Err(res) => return *res,
+                }
+            }
+            let hold = creds.hold.clone();
             let principal = ctx.actor.actor.id.0.to_string();
-            st.dav
-                .handle_guarded(req, principal, Creds { ctx })
+            let res = st
+                .dav
+                .handle_guarded(req, principal, creds)
                 .await
-                .map(Body::new)
+                .map(Body::new);
+            // A condition that held before the body came, and not at the commit.
+            if hold.failed() {
+                return error::status(StatusCode::PRECONDITION_FAILED);
+            }
+            res
         }
     }
+}
+
+/// Compares the conditions of a request that `dav-server` handles with the node at its path, and says
+/// what the change must still find when it commits. `dav-server` compares them too, but not as
+/// strictly: it does not refuse a header that it cannot read, for example.
+async fn hold(
+    st: &DavState,
+    ctx: &Context,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<cond::Hold, Box<Response>> {
+    let refuse = |code| Box::new(error::status(code));
+    let conditions = cond::Conditions::parse(headers).map_err(refuse)?;
+    let path = ops::dav_path(uri.path()).ok_or_else(|| refuse(StatusCode::BAD_REQUEST))?;
+    let node = if conditions.need_node() {
+        match fs::resolve(&st.services, ctx, &path).await {
+            Ok(n) => Some(n),
+            Err(ruum_core::Error::Api(e)) if e.code == ErrorCode::NotFound => None,
+            Err(e) => return Err(Box::new(error::response(&e))),
+        }
+    } else {
+        None
+    };
+    let target = cond::At {
+        path: &path,
+        node: node.as_ref(),
+    };
+    let held = conditions
+        .check(target, None)
+        .ok_or_else(|| refuse(StatusCode::PRECONDITION_FAILED))?;
+    Ok(cond::Hold {
+        revision: node.filter(|_| held.target).map(|n| n.revision),
+        existing: conditions.need_existing(),
+        absent: conditions.need_absent(),
+        ..Default::default()
+    })
 }

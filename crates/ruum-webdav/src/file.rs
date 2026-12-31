@@ -3,6 +3,7 @@
 //!
 //! [`Transfers::open_content`]: ruum_core::blobs::Transfers::open_content
 
+use crate::cond::Hold;
 use crate::error::fs_error;
 use crate::fs::Meta;
 use bytes::{Buf, Bytes};
@@ -12,7 +13,8 @@ use futures::{FutureExt, StreamExt};
 use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::blobs::{ByteRange, ChunkRef, ChunkingParams, Hash, NewUpload, UploadTarget};
-use ruum_core::ids::TenantId;
+use ruum_core::error::ErrorCode;
+use ruum_core::ids::{TenantId, UploadId};
 use ruum_core::nodes::{Node, OnConflict};
 use ruum_core::tenants::Plan;
 use ruum_core::tenants::limits::{plan_limits, tenant_limits};
@@ -413,8 +415,12 @@ pub(crate) struct Writer {
     spool_dir: Option<PathBuf>,
     /// Reservation against the shared WebDAV spool budget.
     spool_guard: Option<SpoolGuard>,
+    /// What the conditions of the request need at the commit.
+    hold: Hold,
     spool: Option<tokio::fs::File>,
     written: u64,
+    /// The upload whose chunks are all stored ([`Writer::prepare`]).
+    prepared: Option<UploadId>,
     done: Option<Node>,
     started: SystemTime,
 }
@@ -436,6 +442,7 @@ pub(crate) struct WriteOpts {
     pub max_quota: Option<u64>,
     pub spool_dir: Option<PathBuf>,
     pub spool_guard: Option<SpoolGuard>,
+    pub hold: Hold,
 }
 
 impl Writer {
@@ -466,6 +473,7 @@ impl Writer {
                 max_quota: Some(0),
                 spool_dir: None,
                 spool_guard: None,
+                hold: Hold::default(),
             },
         );
         w.done = Some(node);
@@ -483,10 +491,27 @@ impl Writer {
             may_join: true,
             spool_dir: opts.spool_dir,
             spool_guard: opts.spool_guard,
+            hold: opts.hold,
             spool: None,
             written: 0,
+            prepared: None,
             done: None,
             started: SystemTime::now(),
+        }
+    }
+
+    /// The error of a commit. When a condition of the request no longer held, it is noted.
+    fn commit_error(&self, e: &ruum_core::Error) -> FsError {
+        let failed = matches!(e, ruum_core::Error::Api(api) if match api.code {
+            ErrorCode::PreconditionFailed => true,
+            ErrorCode::NameTaken => self.hold.absent,
+            ErrorCode::NotFound => self.hold.existing || self.hold.revision.is_some(),
+            _ => false,
+        });
+        if failed {
+            self.hold.fail()
+        } else {
+            fs_error(e)
         }
     }
 
@@ -495,11 +520,6 @@ impl Writer {
         if let Some(guard) = self.spool_guard.as_mut() {
             guard.release_bytes();
         }
-    }
-
-    /// The stored node, after `flush`.
-    pub fn into_node(self) -> Option<Node> {
-        self.done
     }
 
     fn name(&self) -> &str {
@@ -565,7 +585,14 @@ impl Writer {
     }
 
     async fn commit(&mut self) -> FsResult<()> {
-        if self.done.is_some() {
+        self.prepare().await?;
+        self.finish().await
+    }
+
+    /// The long part of a save: cuts and hashes the spooled content and stores the missing chunks.
+    /// No node changes. [`Writer::finish`] or [`Writer::discard`] comes next.
+    pub(crate) async fn prepare(&mut self) -> FsResult<()> {
+        if self.done.is_some() || self.prepared.is_some() {
             return Ok(());
         }
         if self.expected.is_some_and(|n| n != self.written) {
@@ -615,7 +642,7 @@ impl Writer {
                 },
             )
             .await
-            .map_err(|e| fs_error(&e))?;
+            .map_err(|e| self.commit_error(&e))?;
         let result = async {
             if let Some(f) = file {
                 let at: HashMap<Hash, &Cut> = chunks.iter().map(|c| (c.chunk.hash, c)).collect();
@@ -629,31 +656,59 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            // `dav-server` checks `If-Match` before the body is read. A save that came meanwhile
-            // must stay in the history, so this one does not join it (card FILES-SAFE, FILES-5).
-            // The revision changes with every save, also a joined one.
-            let seen = match &self.target {
-                Target::Existing(n) => Some(n.revision),
-                Target::New { .. } => None,
-            };
-            t.complete_upload_since(&self.ctx, upload.id, seen)
-                .await
-                .map_err(|e| fs_error(&e))
+            Ok(())
         }
         .await;
         // The temporary spool file has been closed; release the spool budget now.
         self.spool_guard = None;
+        self.prepared = Some(upload.id);
+        if result.is_err() {
+            self.discard().await;
+        }
+        result
+    }
+
+    /// The short part of a save: makes the version of the prepared upload.
+    pub(crate) async fn finish(&mut self) -> FsResult<()> {
+        if self.done.is_some() {
+            return Ok(());
+        }
+        let Some(upload) = self.prepared else {
+            return Err(FsError::GeneralFailure);
+        };
+        // `dav-server` compares the conditions of the request before the body is read. The
+        // revision that they need is compared again here, in the step that makes the version
+        // (`Hold`). Without a condition, a save that came meanwhile must stay in the history,
+        // so this one does not join it (card FILES-SAFE, FILES-5). The revision changes with
+        // every save, also a joined one.
+        let seen = match &self.target {
+            Target::Existing(n) => Some(n.revision),
+            Target::New { .. } => None,
+        };
+        let t = &self.s.transfers;
+        let result = t
+            .complete_upload_checked(&self.ctx, upload, seen, self.hold.revision)
+            .await
+            .map_err(|e| self.commit_error(&e));
         match result {
             Ok(w) => {
+                self.prepared = None;
                 self.done = Some(w.value.0);
                 Ok(())
             }
             Err(e) => {
-                if let Err(abort) = t.abort_upload(&self.ctx, upload.id).await {
-                    tracing::warn!(error = %abort, "webdav: cannot abort an upload");
-                }
+                self.discard().await;
                 Err(e)
             }
+        }
+    }
+
+    /// Gives up a prepared upload.
+    pub(crate) async fn discard(&mut self) {
+        if let Some(upload) = self.prepared.take()
+            && let Err(abort) = self.s.transfers.abort_upload(&self.ctx, upload).await
+        {
+            tracing::warn!(error = %abort, "webdav: cannot abort an upload");
         }
     }
 }
@@ -781,10 +836,10 @@ fn cut(mut file: std::fs::File, p: &ChunkingParams) -> FsResult<(Vec<Cut>, Optio
     ))
 }
 
-/// Writes the head content of the file `from` as a new head version of the file `to`, through
-/// the upload flow. Always a version of its own, so the old content of `to` stays in its history.
-/// Chunks the tenant already has are not stored again, so for the usual case (the same chunking) no
-/// chunk is written. Returns `to` after the write.
+/// Reads the head content of the file `from` into a [`Writer`] that makes it a new version of the
+/// file `to` when the caller commits it, through the upload flow. Always a version of its own, so
+/// the old content of `to` stays in its history. Chunks the tenant already has are not stored again,
+/// so for the usual case (the same chunking) no chunk is written.
 ///
 /// The core traits have no call that reads the chunk list of a version, so the content is read
 /// and cut again here; with one, this could send the chunk list without reading the bytes.
@@ -794,7 +849,7 @@ pub(crate) async fn copy_content(
     from: &Node,
     to: Node,
     opts: WriteOpts,
-) -> FsResult<Node> {
+) -> FsResult<Writer> {
     let mut w = Writer::existing(s.clone(), ctx.clone(), to, opts);
     w.may_join = false;
     if from.head_version.is_some() {
@@ -810,8 +865,7 @@ pub(crate) async fn copy_content(
     } else {
         w.expected = Some(0);
     }
-    w.commit().await?;
-    w.into_node().ok_or(FsError::GeneralFailure)
+    Ok(w)
 }
 
 /// The MIME type of a file, from the extension of its name.
@@ -984,6 +1038,7 @@ mod tests {
                 max_quota: Some(16),
                 spool_dir: None,
                 spool_guard: Some(guard),
+                hold: Hold::default(),
             },
         );
         assert!(writer.write(&[b'a'; 10]).await.is_ok());

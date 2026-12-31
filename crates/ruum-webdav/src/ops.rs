@@ -2,6 +2,7 @@
 //! or copied as one node: one journal entry, one item in the trash, shared chunks for a copy.
 //! (`dav-server` would walk the tree and change each node on its own.)
 
+use crate::cond::{At, Conditions, Held, Hold, single};
 use crate::error::{response, status};
 use crate::file::{SpoolBudget, WriteOpts, copy_content, upload_limits};
 use crate::fs::{resolve, resolve_parent};
@@ -12,13 +13,16 @@ use dav_server::fs::FsError;
 use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::authz::{self, Permission};
-use ruum_core::error::{Error, ErrorCode};
+use ruum_core::error::{ApiError, Error, ErrorCode};
 use ruum_core::nodes::large::Admission;
 use ruum_core::nodes::{
     CopyRequest, LargeWork, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
+    validate_name,
 };
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::Instrument as _;
 
 /// Handles DELETE, MOVE or COPY on `uri`.
 pub(crate) async fn handle(
@@ -50,9 +54,9 @@ pub(crate) fn dav_path(url_path: &str) -> Option<String> {
     String::from_utf8(p.as_bytes().to_vec()).ok()
 }
 
-/// The decoded path of a `Destination` header (an absolute URL or a path).
+/// The decoded path of the one `Destination` header (an absolute URL or a path).
 fn destination(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("destination")?.to_str().ok()?;
+    let raw = single(headers, "destination").ok()??;
     let uri: Uri = raw.parse().ok()?;
     dav_path(uri.path())
 }
@@ -63,6 +67,18 @@ fn is_root(path: &str) -> bool {
 
 fn not_found(e: &Error) -> bool {
     matches!(e, Error::Api(api) if api.code == ErrorCode::NotFound)
+}
+
+/// Runs the steps of a request that belong together to their end, in a task of its own. The timeout
+/// of the server, or a client that goes away, drops the future of the request; without the task that
+/// could happen after a node went to the trash, and before the step that needs it there.
+async fn to_the_end<T: Send + 'static>(
+    steps: impl Future<Output = ruum_core::Result<T>> + Send + 'static,
+) -> ruum_core::Result<T> {
+    let steps = authz::in_current_request(steps).instrument(tracing::Span::current());
+    tokio::spawn(steps)
+        .await
+        .unwrap_or_else(|_| Err(Error::Internal("webdav: a change was stopped".into())))
 }
 
 async fn require(s: &Services, ctx: &Context, node: &Node, p: Permission) -> ruum_core::Result<()> {
@@ -76,14 +92,28 @@ async fn delete(
     path: &str,
     headers: &HeaderMap,
 ) -> ruum_core::Result<Response<Body>> {
+    let (cond, depth) = match (Conditions::parse(headers), single(headers, "depth")) {
+        (Ok(c), Ok(d)) => (c, d),
+        _ => return Ok(status(StatusCode::BAD_REQUEST)),
+    };
     if is_root(path) {
         return Ok(status(StatusCode::FORBIDDEN));
     }
     let node = resolve(s, ctx, path).await?;
-    if !if_match(headers, &node) {
+    require(s, ctx, &node, Permission::Manage).await?;
+    // A folder goes with all that is in it (RFC 4918, section 9.6.1). For a file the depth says
+    // nothing.
+    if node.kind == NodeKind::Folder && !depth.is_none_or(|d| d.eq_ignore_ascii_case("infinity")) {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    }
+    let target = At {
+        path,
+        node: Some(&node),
+    };
+    if cond.check(target, None).is_none() {
         return Ok(status(StatusCode::PRECONDITION_FAILED));
     }
-    require(s, ctx, &node, Permission::Manage).await?;
+    // The trash compares the revision, so the conditions still hold when the node goes.
     s.nodes.trash(ctx, node.id, Some(node.revision)).await?;
     Ok(status(StatusCode::NO_CONTENT))
 }
@@ -114,14 +144,25 @@ async fn copy_or_move(
     let Some(dest) = destination(headers) else {
         return Ok(status(StatusCode::BAD_REQUEST));
     };
-    let overwrite = headers
-        .get("overwrite")
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("f"));
-    let depth_zero = match headers.get("depth").and_then(|v| v.to_str().ok()) {
+    let headers = (
+        Conditions::parse(headers),
+        single(headers, "overwrite"),
+        single(headers, "depth"),
+    );
+    let (Ok(cond), Ok(overwrite), Ok(depth)) = headers else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
+    // `T` or `F` (RFC 4918, section 10.6). Another value is refused: it may mean "do not overwrite".
+    let overwrite = match overwrite {
+        None => true,
+        Some(v) if v.eq_ignore_ascii_case("t") => true,
+        Some(v) if v.eq_ignore_ascii_case("f") => false,
+        Some(_) => return Ok(status(StatusCode::BAD_REQUEST)),
+    };
+    let depth_zero = match depth {
         None => false,
-        Some(d) if d.trim().eq_ignore_ascii_case("infinity") => false,
-        Some(d) if d.trim() == "0" && !is_move => true,
+        Some(d) if d.eq_ignore_ascii_case("infinity") => false,
+        Some("0") if !is_move => true,
         Some(_) => return Ok(status(StatusCode::BAD_REQUEST)),
     };
     if is_root(path) && is_move {
@@ -131,9 +172,6 @@ async fn copy_or_move(
         return Ok(status(StatusCode::FORBIDDEN));
     }
     let node = resolve(s, ctx, path).await?;
-    if !if_match(headers, &node) {
-        return Ok(status(StatusCode::PRECONDITION_FAILED));
-    }
     let (parent, name) = match resolve_parent(s, ctx, &dest).await {
         Ok(v) => v,
         // The parent of the destination does not exist (RFC 4918: 409).
@@ -145,27 +183,45 @@ async fn copy_or_move(
         Err(e) if not_found(&e) => None,
         Err(e) => return Err(e),
     };
-    // Names are unique without regard to case, so `a.txt` -> `A.txt` finds the node itself.
-    let existing = existing.filter(|n| n.id != node.id);
-    if existing.is_some() && !overwrite {
-        return Ok(status(StatusCode::PRECONDITION_FAILED));
+    // Onto itself (RFC 4918, sections 9.8.5 and 9.9.4). Names are unique without regard to case, so
+    // a MOVE of `a.txt` to `A.txt` finds the node itself too: that is a rename.
+    if existing.as_ref().is_some_and(|n| n.id == node.id) {
+        let same = name == node.name || validate_name(&name).is_ok_and(|n| n == node.name);
+        if same || !is_move {
+            return Ok(status(StatusCode::FORBIDDEN));
+        }
     }
+    let existing = existing.filter(|n| n.id != node.id);
     // Not into itself or its own subtree (checked before anything changes).
     if node.id == parent.id || s.nodes.ancestors(ctx, parent.id).await?.contains(&node.id) {
         return Ok(status(StatusCode::FORBIDDEN));
+    }
+    let target = At {
+        path,
+        node: Some(&node),
+    };
+    let destination = At {
+        path: &dest,
+        node: existing.as_ref(),
+    };
+    let Some(needs) = cond.check(target, Some(destination)) else {
+        return Ok(status(StatusCode::PRECONDITION_FAILED));
+    };
+    if existing.is_some() && !overwrite {
+        return Ok(status(StatusCode::PRECONDITION_FAILED));
     }
 
     if let Some(old) = existing
         .as_ref()
         .filter(|o| o.kind == NodeKind::File && node.kind == NodeKind::File)
     {
-        return file_over_file(s, ctx, spool_dir, spool, &node, old.clone(), is_move).await;
+        let old = old.clone();
+        return file_over_file(s, ctx, spool_dir, spool, &node, old, is_move, needs).await;
     }
 
     // Check every right and every precondition before the trash, so a refused request changes
     // nothing.
     check_rights(s, ctx, &node, &parent, is_move).await?;
-    let mut trashed = None;
     let mut held = None;
     if let Some(old) = &existing {
         require(s, ctx, old, Permission::Manage).await?;
@@ -184,36 +240,39 @@ async fn copy_or_move(
         if let Some(work) = work {
             held = Some(s.nodes.admit(ctx, node.id, work).await?);
         }
-        trashed = Some(s.nodes.trash(ctx, old.id, Some(old.revision)).await?.value);
     }
     let to = Target {
-        parent: &parent,
+        parent,
         name,
-        held: held.as_ref(),
+        held,
+        // MOVE always compares the revision of the source, and COPY when a condition needs it.
+        source: needs.target.then_some(node.revision),
     };
-    let result = run(s, ctx, &node, to, is_move, depth_zero).await;
+    let overwritten = existing.is_some();
+    let (s, ctx) = (s.clone(), ctx.clone());
+    let result = to_the_end(async move {
+        let mut trashed = None;
+        if let Some(old) = &existing {
+            trashed = Some(s.nodes.trash(&ctx, old.id, Some(old.revision)).await?.value);
+        }
+        let result = run(&s, &ctx, &node, to, is_move, depth_zero).await;
+        if result.is_err()
+            && let Some(old) = trashed
+        {
+            // A failed overwrite deletes nothing.
+            put_back(&s, &ctx, &old).await;
+        }
+        result
+    })
+    .await;
     if let Err(e) = result {
-        if let Some(old) = trashed {
-            // Put the old destination back, so a failed overwrite deletes nothing.
-            let back = s
-                .nodes
-                .restore(
-                    ctx,
-                    old.id,
-                    RestoreRequest {
-                        parent_id: None,
-                        on_conflict: OnConflict::Fail,
-                        if_revision: Some(old.revision),
-                    },
-                )
-                .await;
-            if let Err(r) = back {
-                tracing::error!(error = %r, node = %old.id, "webdav: cannot restore an overwritten node");
-            }
+        // Somebody else made the destination meanwhile.
+        if !overwrite && matches!(&e, Error::Api(api) if api.code == ErrorCode::NameTaken) {
+            return Ok(status(StatusCode::PRECONDITION_FAILED));
         }
         return Err(e);
     }
-    Ok(status(if existing.is_some() {
+    Ok(status(if overwritten {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::CREATED
@@ -221,10 +280,24 @@ async fn copy_or_move(
 }
 
 /// Where MOVE or COPY puts the node, and the place that it holds when it freed the destination.
-struct Target<'a> {
-    parent: &'a Node,
+struct Target {
+    parent: Node,
     name: String,
-    held: Option<&'a Admission>,
+    held: Option<Admission>,
+    /// The revision that the source of a COPY must still have.
+    source: Option<i64>,
+}
+
+/// Takes a node that this request trashed out of the trash again.
+async fn put_back(s: &Services, ctx: &Context, old: &Node) {
+    let req = RestoreRequest {
+        parent_id: None,
+        on_conflict: OnConflict::Fail,
+        if_revision: Some(old.revision),
+    };
+    if let Err(e) = s.nodes.restore(ctx, old.id, req).await {
+        tracing::error!(error = %e, node = %old.id, "webdav: cannot restore a node of a failed request");
+    }
 }
 
 /// The node operation of MOVE or COPY, once the destination is free.
@@ -232,11 +305,16 @@ async fn run(
     s: &Services,
     ctx: &Context,
     node: &Node,
-    to: Target<'_>,
+    to: Target,
     is_move: bool,
     depth_zero: bool,
 ) -> ruum_core::Result<()> {
-    let Target { parent, name, held } = to;
+    let Target {
+        parent,
+        name,
+        held,
+        source,
+    } = to;
     let new_name = (name != node.name).then_some(name.clone());
     if is_move {
         if node.parent_id == Some(parent.id) {
@@ -256,11 +334,26 @@ async fn run(
                         on_conflict: OnConflict::Fail,
                         if_revision: Some(node.revision),
                     },
-                    held,
+                    held.as_ref(),
                 )
                 .await?;
         }
     } else if depth_zero && node.kind == NodeKind::Folder {
+        // Nothing of the source is copied, so its revision is compared right before the change and
+        // not in the same transaction.
+        if let Some(revision) = source {
+            let same = match s.nodes.get(ctx, node.id).await {
+                Ok(now) => now.revision == revision && now.trashed_at.is_none(),
+                Err(e) if not_found(&e) => false,
+                Err(e) => return Err(e),
+            };
+            if !same {
+                return Err(Error::Api(ApiError::new(
+                    ErrorCode::PreconditionFailed,
+                    "the source changed since the conditions of the request were compared",
+                )));
+            }
+        }
         s.nodes
             .create(
                 ctx,
@@ -276,7 +369,7 @@ async fn run(
             .await?;
     } else {
         s.nodes
-            .copy_admitted(
+            .copy_admitted_if_revision(
                 ctx,
                 node.id,
                 CopyRequest {
@@ -284,7 +377,8 @@ async fn run(
                     name: Some(name),
                     on_conflict: OnConflict::Fail,
                 },
-                held,
+                held.as_ref(),
+                source,
             )
             .await?;
     }
@@ -293,6 +387,15 @@ async fn run(
 
 /// MOVE or COPY of the file `node` onto the existing file `old`: the content of `node` becomes
 /// a new head version of `old`; MOVE then trashes `node`.
+///
+/// The content is read and its chunks are stored before any node changes. The steps after that are
+/// short, and run to their end also when the request ends first ([`to_the_end`]).
+///
+/// With a condition on the source, MOVE trashes it first, because only the trash compares its
+/// revision in the step that changes something, and takes it out again when the save fails. Without
+/// one, the save comes first: a server that stops in between leaves two files, and not one in the
+/// trash.
+#[allow(clippy::too_many_arguments)]
 async fn file_over_file(
     s: &Services,
     ctx: &Context,
@@ -301,6 +404,7 @@ async fn file_over_file(
     node: &Node,
     old: Node,
     is_move: bool,
+    needs: Held,
 ) -> ruum_core::Result<Response<Body>> {
     // `view` on the source is checked by `resolve`.
     require(s, ctx, &old, Permission::Edit).await?;
@@ -310,7 +414,15 @@ async fn file_over_file(
     let limits = upload_limits(s, ctx).await;
     let size = node.size_bytes.max(0) as u64;
     let old_size = old.size_bytes.max(0) as u64;
-    let checked = match limits
+    let hold = Hold {
+        revision: needs.destination.then_some(old.revision),
+        ..Hold::default()
+    };
+    let refused = |e| {
+        let failed = hold.failed().then_some(StatusCode::PRECONDITION_FAILED);
+        Ok(status(failed.unwrap_or_else(|| fs_status(e))))
+    };
+    let read = match limits
         .check(size, old_size)
         .and_then(|()| spool.acquire(ctx.tenant, Some(size)))
     {
@@ -321,18 +433,59 @@ async fn file_over_file(
                 max_quota: limits.quota_cap(old_size),
                 spool_dir,
                 spool_guard: Some(guard),
+                hold: hold.clone(),
             };
             copy_content(s, ctx, node, old, opts).await
         }
         Err(e) => Err(e),
     };
-    if let Err(e) = checked {
-        return Ok(status(fs_status(e)));
+    let mut content = match read {
+        Ok(w) => w,
+        Err(e) => return refused(e),
+    };
+    if let Err(e) = content.prepare().await {
+        return refused(e);
     }
-    if is_move {
-        s.nodes.trash(ctx, node.id, Some(node.revision)).await?;
+    // A save can change the content of a version (design 5.3), so what was read is the content of
+    // `node` only when its revision is still the same.
+    if is_move || needs.target {
+        let now = s.nodes.get(ctx, node.id).await;
+        if !matches!(&now, Ok(n) if n.revision == node.revision) {
+            content.discard().await;
+            now?;
+            return Ok(status(StatusCode::PRECONDITION_FAILED));
+        }
     }
-    Ok(status(StatusCode::NO_CONTENT))
+    let (s, ctx) = (s.clone(), ctx.clone());
+    let (id, revision) = (node.id, Some(node.revision));
+    let saved = to_the_end(async move {
+        let trashed = if is_move && needs.target {
+            match s.nodes.trash(&ctx, id, revision).await {
+                Ok(w) => Some(w.value),
+                Err(e) => {
+                    content.discard().await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(e) = content.finish().await {
+            if let Some(node) = trashed {
+                put_back(&s, &ctx, &node).await;
+            }
+            return Ok(Err(e));
+        }
+        if is_move && trashed.is_none() {
+            s.nodes.trash(&ctx, id, revision).await?;
+        }
+        Ok(Ok(()))
+    })
+    .await?;
+    match saved {
+        Ok(()) => Ok(status(StatusCode::NO_CONTENT)),
+        Err(e) => refused(e),
+    }
 }
 
 /// The HTTP status of a file system error (as `dav-server` answers it).
@@ -366,18 +519,6 @@ async fn check_rights(
     }
 }
 
-/// The `If-Match` precondition against the node's entity tag (`*` matches any node).
-fn if_match(headers: &HeaderMap, node: &Node) -> bool {
-    let Some(v) = headers.get("if-match").and_then(|v| v.to_str().ok()) else {
-        return true;
-    };
-    let tag = crate::fs::etag(node);
-    v.split(',').any(|t| {
-        let t = t.trim();
-        t == "*" || t.trim_start_matches("W/").trim_matches('"') == tag
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,5 +540,68 @@ mod tests {
         assert_eq!(destination(&h).as_deref(), Some("/New Folder/x.txt"));
         h.insert("destination", "/y".parse().unwrap());
         assert_eq!(destination(&h).as_deref(), Some("/y"));
+        // Two of them do not say which one the client means.
+        h.append("destination", "/z".parse().unwrap());
+        assert_eq!(destination(&h), None);
+    }
+
+    /// Rule: a COPY of only the folder (`Depth: 0`) with a condition on the source makes nothing when
+    /// the source changed or went to the trash after the first comparison.
+    #[tokio::test]
+    async fn a_shallow_copy_compares_its_source_before_the_change() {
+        let s = Services::in_memory();
+        let login = ruum_core::identity::VerifiedLogin {
+            issuer: "https://id.test".into(),
+            subject: "owner".into(),
+            email: Some("owner@test.example".into()),
+            email_verified: true,
+            name: Some("Owner".into()),
+            id_token: None,
+        };
+        let owner = s.identity.upsert_from_login(&login).await.unwrap();
+        let actor = ruum_core::actor::Actor::user(owner.id);
+        let tenant = s.tenants.create_team(&actor, "Copy".into()).await.unwrap();
+        let ctx = Context {
+            tenant: tenant.id,
+            actor,
+            scope: None,
+            idempotency_key: None,
+        };
+        let root = s.nodes.root(&ctx).await.unwrap();
+        let folder = NewNode {
+            parent_id: root.id,
+            name: "from".into(),
+            kind: NodeKind::Folder,
+            node_type: None,
+            link: None,
+            on_conflict: OnConflict::Fail,
+        };
+        let read = s.nodes.create(&ctx, folder).await.unwrap().value;
+        let copy = async |name: &str| {
+            let to = Target {
+                parent: root.clone(),
+                name: name.into(),
+                held: None,
+                source: Some(read.revision),
+            };
+            run(&s, &ctx, &read, to, false, true).await
+        };
+        let refused = |r: ruum_core::Result<()>| matches!(r, Err(Error::Api(e)) if e.code == ErrorCode::PreconditionFailed);
+        copy("same").await.unwrap();
+        let renamed = s
+            .nodes
+            .rename(&ctx, read.id, "other".into(), OnConflict::Fail, None)
+            .await
+            .unwrap()
+            .value;
+        assert!(refused(copy("changed").await));
+        s.nodes
+            .trash(&ctx, read.id, Some(renamed.revision))
+            .await
+            .unwrap();
+        assert!(refused(copy("trashed").await));
+        for name in ["changed", "trashed"] {
+            assert!(resolve(&s, &ctx, &format!("/{name}")).await.is_err());
+        }
     }
 }

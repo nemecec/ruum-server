@@ -361,8 +361,29 @@ impl MemoryContentStore {
         coalesce: bool,
         expected: Option<Expected>,
     ) -> Result<ContentWritten> {
+        let how = (restored_from, coalesce);
+        self.commit_checked(ctx, node, manifest, content_type, how, expected, None)
+            .await
+    }
+
+    /// [`Self::commit`] (`how` is `restored_from` and `coalesce`) that holds only while the node
+    /// revision is `if_revision`. The nodes have their own lock, so the revision is compared when the
+    /// head is set, and a version that did not become the head is taken out again.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_checked(
+        &self,
+        ctx: &Context,
+        node: Node,
+        manifest: Manifest,
+        content_type: Option<String>,
+        (restored_from, coalesce): (Option<VersionId>, bool),
+        expected: Option<Expected>,
+        if_revision: Option<i64>,
+    ) -> Result<ContentWritten> {
         let policy = self.policy(ctx.tenant).await;
         let now = crate::now();
+        // A save that joined the head could not be taken out again.
+        let coalesce = coalesce && if_revision.is_none();
         let (version, previous, coalesced) = {
             let mut st = self.lock();
             let ids = st.by_node.get(&node.id).cloned().unwrap_or_default();
@@ -424,14 +445,35 @@ impl MemoryContentStore {
                 }
             }
         };
-        crate::identity::idempotency::store_committed();
-        let node = match &self.deps.heads {
+        if if_revision.is_none() {
+            crate::identity::idempotency::store_committed();
+        }
+        let set = match &self.deps.heads {
             Some(h) => {
-                h.set_head(ctx, node.id, version.id, version.size_bytes)
-                    .await?
+                h.set_head_if_revision(ctx, node.id, version.id, version.size_bytes, if_revision)
+                    .await
             }
-            None => self.patched(node),
+            None if if_revision.is_some_and(|r| r != node.revision) => {
+                Err(logic::precondition_failed())
+            }
+            None => Ok(self.patched(node.clone())),
         };
+        let node = match set {
+            Ok(n) => n,
+            Err(e) => {
+                if if_revision.is_some() {
+                    let mut st = self.lock();
+                    st.versions.remove(&version.id);
+                    if let Some(ids) = st.by_node.get_mut(&node.id) {
+                        ids.retain(|id| *id != version.id);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if if_revision.is_some() {
+            crate::identity::idempotency::store_committed();
+        }
         let (event, data) = match restored_from {
             Some(_) => (
                 EventType::VersionRestored,
@@ -872,11 +914,12 @@ impl Transfers for MemoryContentStore {
         Ok(())
     }
 
-    async fn complete_upload_since(
+    async fn complete_upload_checked(
         &self,
         ctx: &Context,
         id: UploadId,
         seen: Option<i64>,
+        if_revision: Option<i64>,
     ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let (u, _completing) = self.claim_upload(ctx, id)?;
@@ -927,17 +970,20 @@ impl Transfers for MemoryContentStore {
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
                 let unchanged = seen.is_none_or(|r| r == node.revision);
-                self.commit(
+                self.commit_checked(
                     ctx,
                     node,
                     manifest,
                     u.content_type.clone(),
-                    None,
-                    logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    (
+                        None,
+                        logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    ),
                     base_version.map(|version| Expected {
                         version,
                         refused: logic::version_mismatch,
                     }),
+                    if_revision,
                 )
                 .await?
             }

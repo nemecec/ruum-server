@@ -84,6 +84,9 @@ struct Entry {
     description: Option<String>,
     input: Option<String>,
     reason: Option<String>,
+    destructive: Option<bool>,
+    idempotent: Option<bool>,
+    open_world: Option<bool>,
 }
 
 /// The `tools` and `not_exposed` lists of `tools.yaml`.
@@ -135,6 +138,14 @@ fn unquote(v: &str) -> String {
     }
 }
 
+fn parse_bool(k: &str, v: &str) -> bool {
+    match v {
+        "true" => true,
+        "false" => false,
+        other => panic!("field {k} in tools.yaml must be true or false, got {other}"),
+    }
+}
+
 fn field(e: &mut Entry, kv: &str) {
     let (k, v) = kv.split_once(": ").expect("key: value");
     let v = unquote(v);
@@ -144,6 +155,9 @@ fn field(e: &mut Entry, kv: &str) {
         "description" => e.description = Some(v),
         "input" => e.input = Some(v),
         "reason" => e.reason = Some(v),
+        "destructive" => e.destructive = Some(parse_bool(k, &v)),
+        "idempotent" => e.idempotent = Some(parse_bool(k, &v)),
+        "open_world" => e.open_world = Some(parse_bool(k, &v)),
         "notes" | "note" => {}
         other => panic!("unknown field {other} in tools.yaml"),
     }
@@ -284,5 +298,141 @@ fn tools_json_is_up_to_date() {
                 assert!(required.contains(&p), "{}: {p} is not required", spec.name);
             }
         }
+    }
+    let by_path = catalog
+        .tools
+        .iter()
+        .find(|t| t.name == "get_node_by_path")
+        .expect("get_node_by_path");
+    let path_desc = by_path
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.get("path"))
+        .and_then(|p| p.get("description"))
+        .and_then(|d| d.as_str())
+        .unwrap_or_default();
+    assert!(
+        path_desc.contains("not percent-encoded"),
+        "get_node_by_path path description must tell callers not to percent-encode: {path_desc}"
+    );
+}
+
+/// Tools that only add something although their operation can answer `200`, or is a PUT: bringing
+/// back from the trash, tagging, a suggestion (older ones stay, and it changes no class) and asking
+/// a person.
+const ADDS_ONLY: &[&str] = &[
+    "attach_tag",
+    "attach_tag_to_nodes",
+    "request_database_access_grant",
+    "restore_node",
+    "suggest_column_classes",
+];
+
+/// Whether a request schema can name a person by email, or can send an email.
+fn reaches_a_person(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(o) => {
+            o.get("properties")
+                .is_some_and(|p| p["type"]["const"] == "email" || p.get("notify").is_some())
+                || o.values().any(reaches_a_person)
+        }
+        serde_json::Value::Array(a) => a.iter().any(reaches_a_person),
+        _ => false,
+    }
+}
+
+/// The success statuses of an operation of the contract.
+fn success_statuses(operation: &str) -> BTreeSet<String> {
+    let start = OPENAPI
+        .find(&format!("      operationId: {operation}\n"))
+        .unwrap_or_else(|| panic!("no operation {operation}"));
+    let body = &OPENAPI[start..];
+    let body = &body[body.find("\n      responses:\n").expect("responses") + 18..];
+    body.lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .filter_map(|l| l.strip_prefix("        '2"))
+        .filter_map(|l| l.strip_suffix("':"))
+        .map(|rest| format!("2{rest}"))
+        .collect()
+}
+
+/// The hints that `tools/list` gives say what the operation can really do.
+#[test]
+fn tool_hints_match_their_operations() {
+    let ops = operations();
+    let (entries, _) = tool_lists();
+    let catalog = ruum_mcp::Catalog::load();
+    assert_eq!(catalog.tools.len(), entries.len());
+    let mut hints = BTreeMap::new();
+    for (spec, entry) in catalog.tools.iter().zip(&entries) {
+        let name = spec.name.as_str();
+        let method = ops[&spec.operation].method.as_str();
+        let tool = serde_json::to_value(spec.tool()).expect("tool serializes");
+        let hint = |h: &str| {
+            tool["annotations"][h]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name}: no {h}"))
+        };
+        let destructive = hint("destructiveHint");
+        let idempotent = hint("idempotentHint");
+        let open_world = hint("openWorldHint");
+        assert_eq!(hint("readOnlyHint"), method == "get", "{name}");
+        hints.insert(name, (destructive, idempotent, open_world));
+        if method == "get" {
+            assert_eq!((destructive, idempotent, open_world), (false, true, false));
+            continue;
+        }
+
+        // What tools.yaml says, with its defaults, is what the server says.
+        assert_eq!(destructive, entry.destructive.unwrap_or(true), "{name}");
+        let repeat = entry.idempotent.unwrap_or(method == "delete");
+        assert_eq!(idempotent, repeat, "{name}");
+        assert_eq!(open_world, entry.open_world.unwrap_or(false), "{name}");
+
+        // Only a POST that always makes something new (`201`, `202`) just adds; for another tool
+        // somebody has to say so in ADDS_ONLY.
+        if !destructive {
+            let makes = method == "post" && !success_statuses(&spec.operation).contains("200");
+            assert!(
+                makes || ADDS_ONLY.contains(&name),
+                "{name} can change something that exists: destructiveHint must be true"
+            );
+        }
+        if method == "delete" {
+            assert!(destructive && idempotent, "{name}");
+        }
+        if reaches_a_person(&serde_json::Value::Object(spec.input_schema.clone())) {
+            assert!(open_world, "{name} reaches a person by email");
+        }
+        // A save without `coalesce` makes a version on every call.
+        let props = &spec.input_schema["properties"];
+        if props.get("coalesce").is_some() {
+            assert!(destructive && !idempotent, "{name}");
+        }
+    }
+
+    for name in [
+        "apply_database_migration",
+        "empty_trash",
+        "publish_app_deployment",
+        "query_database",
+        "rotate_app_secret",
+        "trash_node",
+        "write_file",
+    ] {
+        assert!(hints[name].0, "{name} is destructive");
+    }
+    for name in ["copy_node", "create_app", "create_node"] {
+        assert!(!hints[name].0, "{name} only adds");
+    }
+    for name in [
+        "add_app_role_grant",
+        "add_grant",
+        "create_project_from_template",
+        "create_share_link",
+        "deploy_app_preview",
+        "publish_app_deployment",
+    ] {
+        assert!(hints[name].2, "{name} reaches the world outside the tenant");
     }
 }

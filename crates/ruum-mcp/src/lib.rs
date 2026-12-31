@@ -41,6 +41,10 @@ pub use dispatch::Caller;
 
 /// The path of the MCP endpoint.
 pub const MCP_PATH: &str = "/mcp";
+/// The largest request body of `/mcp`: 4 MiB, the default of `rmcp`, which answers `413` over it. It
+/// is named here so that an update of the library does not change it. A larger file goes through the
+/// REST upload operations or the CLI.
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The MCP router, to merge into the server. `state` is the state of the REST API; tool calls
 /// run through `ruum_api::router(state)` in process.
@@ -77,6 +81,7 @@ fn http_config(public_url: &str) -> StreamableHttpServerConfig {
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_sse_keep_alive(None)
+        .with_max_request_body_bytes(MAX_BODY_BYTES)
         .with_allowed_hosts(hosts)
 }
 
@@ -111,19 +116,44 @@ async fn authenticate(State(state): State<AppState>, mut req: Request, next: Nex
         Ok(t) => t,
         Err(e) => return reject(&state, e),
     };
-    // A user token is bound to no tenant; such a caller may name one with `Ruum-Tenant`.
-    let tenant = req
+    // A user token is bound to no tenant; such a caller may name one with `Ruum-Tenant`. A token
+    // that is bound refuses another tenant, as the REST API does.
+    if req
         .headers()
-        .get(ruum_api::TENANT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .get_all(ruum_api::TENANT_HEADER)
+        .iter()
+        .count()
+        > 1
+    {
+        return reject(
+            &state,
+            Error::Api(
+                ApiError::new(ErrorCode::BadRequest, "more than one Ruum-Tenant header")
+                    .with_hint("send one Ruum-Tenant header with one tenant ID"),
+            ),
+        );
+    }
+    let header_tenant = match ruum_api::auth::tenant_header(req.headers()) {
+        Ok(t) => t,
+        Err(e) => return reject(&state, e),
+    };
+    if let (Some(bound), Some(asked)) = (who.bound_tenant, header_tenant)
+        && bound != asked
+    {
+        return reject(
+            &state,
+            Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "the credentials are bound to another tenant",
+                )
+                .with_hint("leave out the Ruum-Tenant header, or send the tenant of the token"),
+            ),
+        );
+    }
     req.extensions_mut().insert(Caller {
         token: api_token,
-        tenant: if who.bound_tenant.is_none() {
-            tenant
-        } else {
-            None
-        },
+        tenant: header_tenant.map(|t| t.to_string()),
     });
     next.run(req).await
 }

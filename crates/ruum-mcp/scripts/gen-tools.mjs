@@ -125,7 +125,13 @@ for (const t of toolsDoc.tools) {
     if (p.in === 'cookie') continue;
     const prop = p.in === 'header' ? snake(p.name) : p.name;
     const schema = resolveSchema(p.schema ?? { type: 'string' });
-    if (p.description && !schema.description) schema.description = p.description.trim();
+    if (p.in === 'path' && p.name === 'path') {
+      // The server encodes a node path itself (dispatch.rs), so the text of the REST parameter,
+      // which asks for encoded names, does not hold for the tool.
+      schema.description = 'Names separated by `/`, as they are: not percent-encoded.';
+    } else if (p.description && !schema.description) {
+      schema.description = p.description.trim();
+    }
     properties[prop] = schema;
     if (p.required) required.push(prop);
     params.push({ name: p.name, in: p.in, prop });
@@ -154,6 +160,14 @@ for (const t of toolsDoc.tools) {
   }
   const input_schema = { type: 'object', properties, additionalProperties: false };
   if (required.length) input_schema.required = required;
+  // The behaviour hints (see the head of tools.yaml).
+  const readOnly = method === 'get';
+  if (readOnly && (t.destructive === true || t.idempotent === false || t.open_world === true)) {
+    throw new Error(`tool ${t.name}: a GET only reads`);
+  }
+  const destructive = readOnly ? false : (t.destructive ?? true);
+  const idempotent = readOnly ? true : (t.idempotent ?? method === 'delete');
+  const open_world = readOnly ? false : (t.open_world ?? false);
   tools.push({
     name: t.name,
     operation: t.operation,
@@ -161,6 +175,9 @@ for (const t of toolsDoc.tools) {
     planned: op['x-ruum-status'] === 'planned',
     // The answer can carry text that an agent wrote (decision 0005 B-3).
     untrusted_output: answersUntrusted(op),
+    destructive,
+    idempotent,
+    open_world,
     description: t.description,
     notes: t.notes ?? null,
     method: method.toUpperCase(),

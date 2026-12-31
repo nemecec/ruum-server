@@ -1513,11 +1513,12 @@ impl Transfers for PgContentStore {
         Ok(())
     }
 
-    async fn complete_upload_since(
+    async fn complete_upload_checked(
         &self,
         ctx: &Context,
         id: UploadId,
         seen: Option<i64>,
+        if_revision: Option<i64>,
     ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let mut tx = journal::postgres::begin_tenant(&self.pool, ctx.tenant).await?;
@@ -1592,6 +1593,9 @@ impl Transfers for PgContentStore {
         let n = match &up.target {
             UploadTarget::NewVersion { base_version, .. } => {
                 check_file(&locked_target, true)?;
+                if if_revision.is_some_and(|r| r != locked_target.revision) {
+                    return Err(logic::precondition_failed());
+                }
                 if base_version.is_some() && *base_version != locked_target.head_version {
                     return Err(logic::version_mismatch());
                 }
@@ -1633,7 +1637,8 @@ impl Transfers for PgContentStore {
                     base_version,
                     ..
                 } => {
-                    logic::may_join_head(*coalesce, *base_version)
+                    if_revision.is_none()
+                        && logic::may_join_head(*coalesce, *base_version)
                         && seen.is_none_or(|r| r == n.revision)
                 }
                 UploadTarget::NewFile { .. } => true,

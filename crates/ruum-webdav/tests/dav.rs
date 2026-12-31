@@ -716,10 +716,41 @@ async fn a_save_during_a_put_stays_in_the_history() {
     assert_eq!(sizes, [9, 8]);
 }
 
-/// The transfers of a test: before the first `open_content` the same user saves the file again.
+/// The transfers of a test: before the first `open_content` the same user saves the file again
+/// (`save`), before the first `create_upload` another file (`at_upload`), and before the first
+/// `complete_upload_checked` too (`at_commit`). With a `gate`, that last call waits.
 struct SaveBeforeOpen {
     inner: std::sync::Arc<dyn Transfers>,
     save: std::sync::Mutex<Option<&'static [u8]>>,
+    at_upload: std::sync::Mutex<Option<(NodeId, &'static [u8])>>,
+    at_commit: std::sync::Mutex<Option<(NodeId, &'static [u8])>>,
+    gate: Option<std::sync::Arc<Gate>>,
+}
+
+impl SaveBeforeOpen {
+    fn new(inner: &std::sync::Arc<dyn Transfers>) -> Self {
+        SaveBeforeOpen {
+            inner: inner.clone(),
+            save: Default::default(),
+            at_upload: Default::default(),
+            at_commit: Default::default(),
+            gate: None,
+        }
+    }
+    /// Another save of the same user. It may fail: the file can be in the trash by now.
+    async fn save_other(&self, ctx: &Context, save: Option<(NodeId, &'static [u8])>) {
+        if let Some((node, data)) = save {
+            let data = bytes::Bytes::from_static(data);
+            let _ = self.inner.put_content(ctx, node, data, None, None).await;
+        }
+    }
+}
+
+/// Holds a commit until the test lets it go.
+#[derive(Default)]
+struct Gate {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -740,6 +771,8 @@ impl Transfers for SaveBeforeOpen {
         self.inner.open_content(ctx, node, version, range).await
     }
     async fn create_upload(&self, ctx: &Context, req: NewUpload) -> Result<Upload> {
+        let save = self.at_upload.lock().unwrap().take();
+        self.save_other(ctx, save).await;
         self.inner.create_upload(ctx, req).await
     }
     async fn get_upload(&self, ctx: &Context, id: UploadId) -> Result<Upload> {
@@ -754,13 +787,22 @@ impl Transfers for SaveBeforeOpen {
     ) -> Result<()> {
         self.inner.put_chunk(ctx, id, hash, data).await
     }
-    async fn complete_upload_since(
+    async fn complete_upload_checked(
         &self,
         ctx: &Context,
         id: UploadId,
         seen: Option<i64>,
+        if_revision: Option<i64>,
     ) -> Result<Written<(Node, Version)>> {
-        self.inner.complete_upload_since(ctx, id, seen).await
+        if let Some(gate) = &self.gate {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+        }
+        let save = self.at_commit.lock().unwrap().take();
+        self.save_other(ctx, save).await;
+        self.inner
+            .complete_upload_checked(ctx, id, seen, if_revision)
+            .await
     }
     async fn abort_upload(&self, ctx: &Context, id: UploadId) -> Result<()> {
         self.inner.abort_upload(ctx, id).await
@@ -816,8 +858,8 @@ async fn a_get_never_mixes_two_saves() {
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
         let mut services = t.h.services.clone();
         services.transfers = std::sync::Arc::new(SaveBeforeOpen {
-            inner: services.transfers.clone(),
             save: std::sync::Mutex::new(Some(later)),
+            ..SaveBeforeOpen::new(&services.transfers)
         });
         let app = ruum_webdav::router(services);
         let Auth::Basic(user, password) = &auth else {
@@ -1716,4 +1758,706 @@ async fn files_are_served_as_sandboxed_attachments() {
     assert_eq!(r.status, StatusCode::MULTI_STATUS);
     assert!(r.header("content-security-policy").starts_with("sandbox"));
     assert_eq!(r.header("x-content-type-options"), "nosniff");
+}
+
+// ------------------------------------------------------------ conditions, self-ops, partial PUT
+
+/// Rule: conditional headers (`If`, `If-Match`, `If-None-Match`, `If-Unmodified-Since`) hold on
+/// DELETE, MOVE and COPY, with strong comparison for `If-Match` and `If`.
+#[tokio::test]
+async fn conditional_headers_hold_on_delete_move_and_copy() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let r = put(&t.app, "/Projects/cond.txt", &auth, b"original").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let etag = r.header("etag");
+    let weak = format!("W/{etag}");
+
+    let failing = [
+        ("if", "([\"wrong-etag\"])"),
+        ("if", "(<DAV:no-lock>)"),
+        ("if", &format!("([{weak}])")),
+        ("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT"),
+        ("if-none-match", "*"),
+        ("if-none-match", &etag),
+        ("if-match", &weak),
+    ];
+
+    for (hdr, val) in failing {
+        let r = send(
+            &t.app,
+            "DELETE",
+            "/Projects/cond.txt",
+            &auth,
+            &[(hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "DELETE with {hdr}: {val}"
+        );
+
+        let r = send(
+            &t.app,
+            "MOVE",
+            "/Projects/cond.txt",
+            &auth,
+            &[("destination", "/Projects/cond-moved.txt"), (hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "MOVE with {hdr}: {val}"
+        );
+
+        let r = send(
+            &t.app,
+            "COPY",
+            "/Projects/cond.txt",
+            &auth,
+            &[("destination", "/Projects/cond-copied.txt"), (hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "COPY with {hdr}: {val}"
+        );
+    }
+
+    // Malformed `If` header returns 400 and changes nothing.
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond.txt",
+        &auth,
+        &[("if", "not-valid-if")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get(&t.app, "/Projects/cond.txt", &auth).await.body,
+        b"original"
+    );
+    assert_eq!(
+        get(&t.app, "/Projects/cond-moved.txt", &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&t.app, "/Projects/cond-copied.txt", &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Matching strong `If-Match` and `If` succeed.
+    let r = send(
+        &t.app,
+        "COPY",
+        "/Projects/cond.txt",
+        &auth,
+        &[
+            ("destination", "/Projects/cond-copied.txt"),
+            ("if-match", &etag),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond-copied.txt",
+        &auth,
+        &[("if", "(Not <DAV:no-lock>)")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond.txt",
+        &auth,
+        &[("if", &format!("([{etag}])"))],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+}
+
+/// Rule: conditional headers also hold on MKCOL and LOCK (which can create an empty file).
+#[tokio::test]
+async fn conditional_headers_hold_on_mkcol_and_lock() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    let lock_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>
+<D:locktype><D:write/></D:locktype><D:owner><D:href>client</D:href></D:owner></D:lockinfo>"#;
+
+    for (hdr, val) in [("if-match", "*"), ("if", "(<DAV:no-lock>)")] {
+        let r = send(
+            &t.app,
+            "MKCOL",
+            "/Projects/CondDir",
+            &auth,
+            &[(hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "MKCOL with {hdr}: {val}"
+        );
+        assert!(t.h.tree.child(a.projects, "CondDir").is_none());
+
+        let r = send(
+            &t.app,
+            "LOCK",
+            "/Projects/cond-lock.docx",
+            &auth,
+            &[
+                ("timeout", "Second-600"),
+                ("content-type", "text/xml"),
+                (hdr, val),
+            ],
+            Body::from(lock_body),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "LOCK with {hdr}: {val}"
+        );
+        assert!(t.h.tree.child(a.projects, "cond-lock.docx").is_none());
+    }
+}
+
+/// Rule: conditional `PUT` checks its precondition in the same step as the commit, so a concurrent
+/// save (even a coalesced one by the same user) causes `412` and is not overwritten.
+#[tokio::test]
+async fn put_if_match_is_checked_atomically_at_commit() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let r = put(&t.app, "/Projects/race.txt", &auth, b"first").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let etag1 = r.header("etag");
+
+    // Weak ETag and `<DAV:no-lock>` are refused on PUT.
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[("if-match", &format!("W/{etag1}")), ("content-length", "3")],
+        Body::from("bad"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[("if", "(<DAV:no-lock>)"), ("content-length", "3")],
+        Body::from("bad"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    // Interleave a second PUT while an `If-Match` PUT is streaming its body.
+    let (app, other) = (t.app.clone(), auth.clone());
+    let parts = futures::StreamExt::then(futures::stream::iter(0..2), move |part| {
+        let (app, other) = (app.clone(), other.clone());
+        async move {
+            if part == 0 {
+                return Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"slow "));
+            }
+            let r = put(&app, "/Projects/race.txt", &other, b"meanwhile").await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            Ok(bytes::Bytes::from_static(b"put"))
+        }
+    });
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[("if-match", &etag1), ("x-expected-entity-length", "8")],
+        Body::from_stream(parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(
+        get(&t.app, "/Projects/race.txt", &auth).await.body,
+        b"meanwhile"
+    );
+
+    // Interleave file creation while a `PUT` with `If-None-Match: *` is streaming its body.
+    let (app, other) = (t.app.clone(), auth.clone());
+    let parts = futures::StreamExt::then(futures::stream::iter(0..2), move |part| {
+        let (app, other) = (app.clone(), other.clone());
+        async move {
+            if part == 0 {
+                return Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"late "));
+            }
+            let r = put(&app, "/Projects/new-race.txt", &other, b"winner").await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+            Ok(bytes::Bytes::from_static(b"put"))
+        }
+    });
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/new-race.txt",
+        &auth,
+        &[("if-none-match", "*"), ("x-expected-entity-length", "8")],
+        Body::from_stream(parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(
+        get(&t.app, "/Projects/new-race.txt", &auth).await.body,
+        b"winner"
+    );
+}
+
+/// Rule: unsupported WebDAV requests are refused and change nothing.
+#[tokio::test]
+async fn unsupported_requests_are_refused_and_change_nothing() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+
+    // Partial PUT (`Content-Range`) on a missing path returns 501 and creates no file.
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/new-partial.txt",
+        &auth,
+        &[("content-range", "bytes 0-4/10"), ("content-length", "5")],
+        Body::from("hello"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{}", r.text());
+    assert!(t.h.tree.child(a.projects, "new-partial.txt").is_none());
+
+    // Extended MKCOL with a body returns 415 and creates no folder.
+    let r = send(
+        &t.app,
+        "MKCOL",
+        "/Projects/BodyDir",
+        &auth,
+        &[("content-type", "application/xml")],
+        Body::from("<D:mkcol xmlns:D=\"DAV:\"/>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", r.text());
+    assert!(t.h.tree.child(a.projects, "BodyDir").is_none());
+
+    // Invalid `Overwrite` values return 400 and do not overwrite an existing destination.
+    assert_eq!(
+        put(&t.app, "/Projects/src.txt", &auth, b"src").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&t.app, "/Projects/dst.txt", &auth, b"dst").await.status,
+        StatusCode::CREATED
+    );
+    for bad in ["false", "0", "yes", ""] {
+        for method in ["COPY", "MOVE"] {
+            let r = send(
+                &t.app,
+                method,
+                "/Projects/src.txt",
+                &auth,
+                &[("destination", "/Projects/dst.txt"), ("overwrite", bad)],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{method} Overwrite: {bad:?}"
+            );
+        }
+    }
+    assert_eq!(get(&t.app, "/Projects/dst.txt", &auth).await.body, b"dst");
+    assert_eq!(get(&t.app, "/Projects/src.txt", &auth).await.body, b"src");
+
+    // DELETE of a folder without what is in it.
+    assert_eq!(
+        mkcol(&t.app, "/Projects/Full", &auth).await.status,
+        StatusCode::CREATED
+    );
+    let depth = |path, depth| {
+        let headers = [("depth", depth)];
+        let (app, auth) = (t.app.clone(), auth.clone());
+        async move { send(&app, "DELETE", path, &auth, &headers, Body::empty()).await }
+    };
+    for d in ["0", "1"] {
+        let r = depth("/Projects/Full", d).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{d}");
+        assert!(t.h.tree.child(a.projects, "Full").is_some());
+    }
+    let r = depth("/Projects/Full", "infinity").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // For a file the depth says nothing.
+    let r = depth("/Projects/dst.txt", "0").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// The conditions of a MOVE hold in the step that changes something: a save that comes while the
+/// content is stored cannot change the source any more, and one of the destination refuses the
+/// request, which then changes nothing.
+#[tokio::test]
+async fn a_conditional_move_changes_nothing_when_the_source_changed() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, save_source) in [("source", true), ("destination", false)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        let old = put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let target = t.h.tree.child(a.projects, &format!("{case}.txt")).unwrap();
+        let mut services = t.h.services.clone();
+        let saved = if save_source { source.id } else { target.id };
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            at_commit: std::sync::Mutex::new(Some((saved, b"meanwhile"))),
+            ..SaveBeforeOpen::new(&services.transfers)
+        });
+        let app = ruum_webdav::router(services);
+        let condition = if save_source {
+            format!("([{}])", new.header("etag"))
+        } else {
+            format!("<{dst}> ([{}])", old.header("etag"))
+        };
+        let headers = [("destination", dst.as_str()), ("if", &condition)];
+        let r = send(&app, "MOVE", &src, &auth, &headers, Body::empty()).await;
+        if save_source {
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            assert_eq!(get(&t.app, &dst, &auth).await.body, b"new");
+            assert!(t.h.tree.node(source.id).unwrap().trashed_at.is_some());
+        } else {
+            assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+            assert_eq!(get(&t.app, &dst, &auth).await.body, b"meanwhile");
+            assert_eq!(get(&t.app, &src, &auth).await.body, b"new");
+        }
+    }
+    // Both conditions at once: the source goes first, and comes back when the save is refused.
+    let old = put(&t.app, "/Projects/both.txt", &auth, b"old").await;
+    let new = put(&t.app, "/Projects/both.tmp", &auth, b"new").await;
+    let target = t.h.tree.child(a.projects, "both.txt").unwrap();
+    let mut services = t.h.services.clone();
+    services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+        at_commit: std::sync::Mutex::new(Some((target.id, b"meanwhile"))),
+        ..SaveBeforeOpen::new(&services.transfers)
+    });
+    let headers = [
+        ("destination", "/Projects/both.txt"),
+        ("if-match", &new.header("etag")),
+        (
+            "if",
+            &format!("</Projects/both.txt> ([{}])", old.header("etag")),
+        ),
+    ];
+    let app = ruum_webdav::router(services);
+    let r = send(
+        &app,
+        "MOVE",
+        "/Projects/both.tmp",
+        &auth,
+        &headers,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    let kept = get(&t.app, "/Projects/both.txt", &auth).await;
+    assert_eq!(kept.body, b"meanwhile");
+    let kept = get(&t.app, "/Projects/both.tmp", &auth).await;
+    assert_eq!(kept.body, b"new");
+}
+
+/// A MOVE whose source changes while its content is stored changes nothing, with a condition and
+/// without one.
+#[tokio::test]
+async fn a_move_of_a_source_that_changes_meanwhile_is_refused() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, conditional) in [("with", true), ("without", false)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let mut services = t.h.services.clone();
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            at_upload: std::sync::Mutex::new(Some((source.id, b"meanwhile"))),
+            ..SaveBeforeOpen::new(&services.transfers)
+        });
+        let tag = new.header("etag");
+        let mut headers = vec![("destination", dst.as_str())];
+        if conditional {
+            headers.push(("if-match", &tag));
+        }
+        let app = ruum_webdav::router(services);
+        let r = send(&app, "MOVE", &src, &auth, &headers, Body::empty()).await;
+        assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{case}");
+        assert_eq!(get(&t.app, &dst, &auth).await.body, b"old", "{case}");
+        assert_eq!(get(&t.app, &src, &auth).await.body, b"meanwhile", "{case}");
+    }
+}
+
+/// Rule: a MOVE whose request ends early (a timeout of the server, a client that goes away) while the
+/// source is in the trash still goes on to its end: the save is made, or the source comes back.
+#[tokio::test]
+async fn a_move_that_loses_its_request_never_leaves_the_source_in_the_trash_alone() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    for (case, fails) in [("saved", false), ("refused", true)] {
+        let (src, dst) = (
+            format!("/Projects/{case}.tmp"),
+            format!("/Projects/{case}.txt"),
+        );
+        let old = put(&t.app, &dst, &auth, b"old").await;
+        let new = put(&t.app, &src, &auth, b"new").await;
+        assert_eq!(new.status, StatusCode::CREATED, "{}", new.text());
+        let source = t.h.tree.child(a.projects, &format!("{case}.tmp")).unwrap();
+        let target = t.h.tree.child(a.projects, &format!("{case}.txt")).unwrap();
+        let gate = std::sync::Arc::new(Gate::default());
+        let mut services = t.h.services.clone();
+        services.transfers = std::sync::Arc::new(SaveBeforeOpen {
+            at_commit: std::sync::Mutex::new(fails.then_some((target.id, b"meanwhile"))),
+            gate: Some(gate.clone()),
+            ..SaveBeforeOpen::new(&services.transfers)
+        });
+        let app = ruum_webdav::router(services);
+        let (path, to, user) = (src.clone(), dst.clone(), auth.clone());
+        let (source_tag, target_tag) = (new.header("etag"), old.header("etag"));
+        let request = tokio::spawn(async move {
+            let both = format!("<{to}> ([{target_tag}])");
+            let headers = [
+                ("destination", to.as_str()),
+                ("if-match", &source_tag),
+                ("if", &both),
+            ];
+            send(&app, "MOVE", &path, &user, &headers, Body::empty()).await
+        });
+        gate.reached.notified().await;
+        assert!(t.h.tree.node(source.id).unwrap().trashed_at.is_some());
+        request.abort();
+        assert!(request.await.is_err_and(|e| e.is_cancelled()));
+        gate.open.notify_one();
+
+        let done = async || {
+            let trashed = t.h.tree.node(source.id).unwrap().trashed_at.is_some();
+            let content = get(&t.app, &dst, &auth).await.body;
+            match fails {
+                false => trashed && content == b"new",
+                true => !trashed && content == b"meanwhile",
+            }
+        };
+        let wait = async {
+            while !done().await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the MOVE stopped halfway"));
+    }
+}
+
+/// Requests as common clients send them go on working: lock tokens in `If` (Finder, Windows,
+/// davfs2, LibreOffice), a tagged list of the resource and its parent, `Overwrite` in both forms, an
+/// entity tag that is not the one of the file in `If-None-Match`.
+#[tokio::test]
+async fn requests_of_common_clients_go_on_working() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let ok = |r: Res| assert!(r.status.is_success(), "{}: {}", r.status, r.text());
+    ok(put(&t.app, "/Projects/c.txt", &auth, b"1").await);
+    let token = "(<opaquetoken:1/I/E>)";
+    let tagged = "<http://dav.ruum.test/Projects/c.txt> (<urn:uuid:1>)";
+    let parents = "<http://dav.ruum.test/Projects/> (<urn:x>) \
+                   <http://dav.ruum.test/Projects/c.txt> (<urn:y>)";
+    let etag = get(&t.app, "/Projects/c.txt", &auth).await.header("etag");
+    let with_tag = format!("(<urn:uuid:1> [{etag}])");
+    for headers in [
+        vec![("if", with_tag.as_str())],
+        vec![("if", token)],
+        vec![("if", tagged)],
+        vec![("if", parents)],
+        vec![("if-none-match", "\"another\"")],
+        vec![("if-match", "*")],
+        vec![("if-unmodified-since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+    ] {
+        let mut all = headers.clone();
+        all.push(("content-length", "1"));
+        ok(send(
+            &t.app,
+            "PUT",
+            "/Projects/c.txt",
+            &auth,
+            &all,
+            Body::from("2"),
+        )
+        .await);
+    }
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/c-new.txt",
+        &auth,
+        &[("if-none-match", "*"), ("content-length", "1")],
+        Body::from("3"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // A viewer may refresh a lock: that changes nothing.
+    let guest = app_password(&t.h, &t.w.a, Who::GuestView).await;
+    for who in [&auth, &guest] {
+        let headers = [("if", token), ("timeout", "Second-600")];
+        let path = "/Projects/c.txt";
+        ok(send(&t.app, "LOCK", path, who, &headers, Body::empty()).await);
+    }
+    for (method, overwrite, status) in [
+        ("COPY", "F", StatusCode::PRECONDITION_FAILED),
+        ("MOVE", "f", StatusCode::PRECONDITION_FAILED),
+        ("COPY", "T", StatusCode::NO_CONTENT),
+        ("MOVE", "t", StatusCode::NO_CONTENT),
+    ] {
+        let headers = [
+            ("destination", "http://dav.ruum.test/Projects/c.txt"),
+            ("overwrite", overwrite),
+            ("if", tagged),
+        ];
+        let path = "/Projects/c-new.txt";
+        let r = send(&t.app, method, path, &auth, &headers, Body::empty()).await;
+        assert_eq!(r.status, status, "{method} {overwrite}: {}", r.text());
+    }
+    // The other case of a name is a rename.
+    let r = mv(&t.app, "MOVE", "/Projects/c.txt", "/Projects/C.txt", &auth).await;
+    assert!(r.status.is_success(), "{}", r.status);
+    assert!(t.h.tree.child(t.w.a.projects, "C.txt").is_some());
+    let headers = [("if", token)];
+    ok(send(
+        &t.app,
+        "DELETE",
+        "/Projects/C.txt",
+        &auth,
+        &headers,
+        Body::empty(),
+    )
+    .await);
+}
+
+/// Rule: a move or copy onto itself is refused with 403 Forbidden (case-only rename still works).
+#[tokio::test]
+async fn self_move_and_self_copy_are_refused() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    assert_eq!(
+        put(&t.app, "/Projects/self.txt", &auth, b"keep")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        mkcol(&t.app, "/Projects/SelfDir", &auth).await.status,
+        StatusCode::CREATED
+    );
+
+    // Exact self-MOVE (with default Overwrite and Overwrite: F) -> 403.
+    let r = mv(
+        &t.app,
+        "MOVE",
+        "/Projects/self.txt",
+        "/Projects/self.txt",
+        &auth,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(
+        &t.app,
+        "MOVE",
+        "/Projects/self.txt",
+        &auth,
+        &[("destination", "/Projects/self.txt"), ("overwrite", "F")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+
+    // Self-COPY (exact and case-folded) -> 403.
+    for dest in ["/Projects/self.txt", "/Projects/SELF.TXT"] {
+        let r = mv(&t.app, "COPY", "/Projects/self.txt", dest, &auth).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "COPY -> {dest}");
+    }
+
+    // Folder self-MOVE and self-COPY -> 403.
+    for method in ["MOVE", "COPY"] {
+        let r = mv(
+            &t.app,
+            method,
+            "/Projects/SelfDir",
+            "/Projects/SelfDir",
+            &auth,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} SelfDir");
+    }
+    assert_eq!(get(&t.app, "/Projects/self.txt", &auth).await.body, b"keep");
+}
+
+/// Multi-range `206 Partial Content` keeps its `multipart/byteranges; boundary=...` content type
+/// while preserving `sandbox`, `nosniff` and `attachment`.
+#[tokio::test]
+async fn multi_range_get_preserves_multipart_byteranges_content_type() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    assert_eq!(
+        put(&t.app, "/Projects/ranges.txt", &auth, b"0123456789")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let r = send(
+        &t.app,
+        "GET",
+        "/Projects/ranges.txt",
+        &auth,
+        &[("range", "bytes=0-1, 3-4")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT, "{}", r.text());
+    let ct = r.header("content-type");
+    assert!(
+        ct.to_ascii_lowercase()
+            .starts_with("multipart/byteranges; boundary="),
+        "expected multipart/byteranges with boundary, got {ct:?}"
+    );
+    assert!(r.header("content-security-policy").starts_with("sandbox"));
+    assert_eq!(r.header("x-content-type-options"), "nosniff");
+    assert!(r.header("content-disposition").starts_with("attachment;"));
 }

@@ -4,6 +4,7 @@
 //! with [`authz::require`] before it reads or writes. Folders are collections and files are
 //! files. Links and typed nodes are not shown in step 1.
 
+use crate::cond::Hold;
 use crate::error::fs_error;
 use crate::file::{Reader, SpoolBudget, UploadLimits, WriteOpts, Writer, upload_limits};
 use dav_server::davpath::DavPath;
@@ -17,17 +18,30 @@ use ruum_core::actor::Context;
 use ruum_core::authz::{self, Permission};
 use ruum_core::blobs::{Hash, NewUpload, SMALL_CHUNKING, UploadTarget};
 use ruum_core::error::ErrorCode;
-use ruum_core::ids::TenantId;
 use ruum_core::nodes::{ChildOrder, NewNode, Node, NodeKind, OnConflict};
 use ruum_core::paging::PageRequest;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// The credentials of one request: the context of the signed-in principal in its tenant.
+/// The credentials of one request: the context of the signed-in principal in its tenant, and what
+/// the conditions of the request need when its change commits.
 #[derive(Clone)]
 pub struct Creds {
     pub ctx: Context,
+    pub(crate) hold: Hold,
+}
+
+impl Creds {
+    /// The error of making a node. A name that somebody took meanwhile fails `If-None-Match: *`.
+    fn create_error(&self, e: &ruum_core::Error) -> FsError {
+        match e {
+            ruum_core::Error::Api(api) if api.code == ErrorCode::NameTaken && self.hold.absent => {
+                self.hold.fail()
+            }
+            _ => fs_error(e),
+        }
+    }
 }
 
 /// The file system over the core services.
@@ -205,18 +219,19 @@ impl RuumFs {
 
     fn write_opts(
         &self,
-        tenant: TenantId,
+        creds: &Creds,
         expected: Option<u64>,
         old_size: u64,
         limits: &UploadLimits,
     ) -> FsResult<WriteOpts> {
-        let guard = self.spool.acquire(tenant, expected)?;
+        let guard = self.spool.acquire(creds.ctx.tenant, expected)?;
         Ok(WriteOpts {
             expected,
             max_file: limits.max_file,
             max_quota: limits.quota_cap(old_size),
             spool_dir: self.spool_dir.clone(),
             spool_guard: Some(guard),
+            hold: creds.hold.clone(),
         })
     }
 
@@ -224,8 +239,9 @@ impl RuumFs {
         &self,
         path: &DavPath,
         options: OpenOptions,
-        ctx: &Context,
+        creds: &Creds,
     ) -> FsResult<Box<dyn DavFile>> {
+        let ctx = &creds.ctx;
         // Partial writes (Content-Range, PATCH) are not supported: every PUT is a whole version.
         // `write` + `create` without `truncate` is LOCK on a name (handled below).
         if options.append {
@@ -245,6 +261,7 @@ impl RuumFs {
             Some(node) if node.kind != NodeKind::File => return Err(FsError::Forbidden),
             Some(_) if !options.truncate => return Err(FsError::NotImplemented),
             Some(node) => {
+                creds.hold.check(Some(&node))?;
                 authz::require(
                     &*self.s.authz,
                     &*self.s.nodes,
@@ -259,11 +276,12 @@ impl RuumFs {
                 if let Some(size) = options.size {
                     limits.check(size, old_size)?;
                 }
-                let opts = self.write_opts(ctx.tenant, options.size, old_size, &limits)?;
+                let opts = self.write_opts(creds, options.size, old_size, &limits)?;
                 Writer::existing(self.s.clone(), ctx.clone(), node, opts)
             }
             None if !options.create => return Err(FsError::NotFound),
             None => {
+                creds.hold.check(None)?;
                 authz::require(
                     &*self.s.authz,
                     &*self.s.nodes,
@@ -276,14 +294,14 @@ impl RuumFs {
                 if !options.truncate {
                     // LOCK on a name that does not exist yet (Windows, Office): make an empty
                     // file now, so the name is taken and the PUT that follows is a new version.
-                    let node = self.create_empty(ctx, &parent, name).await?;
+                    let node = self.create_empty(creds, &parent, name).await?;
                     return Ok(Box::new(Writer::stored(self.s.clone(), ctx.clone(), node)));
                 }
                 let limits = upload_limits(&self.s, ctx).await;
                 if let Some(size) = options.size {
                     limits.check(size, 0)?;
                 }
-                let opts = self.write_opts(ctx.tenant, options.size, 0, &limits)?;
+                let opts = self.write_opts(creds, options.size, 0, &limits)?;
                 Writer::new_file(self.s.clone(), ctx.clone(), parent, name, opts)
             }
         };
@@ -291,7 +309,8 @@ impl RuumFs {
     }
 
     /// Makes an empty file through the upload flow (no chunks, the BLAKE3 hash of no bytes).
-    async fn create_empty(&self, ctx: &Context, parent: &Node, name: String) -> FsResult<Node> {
+    async fn create_empty(&self, creds: &Creds, parent: &Node, name: String) -> FsResult<Node> {
+        let ctx = &creds.ctx;
         let t = &self.s.transfers;
         let content_type = crate::file::content_type(&name);
         let upload = t
@@ -318,7 +337,7 @@ impl RuumFs {
                 if let Err(abort) = t.abort_upload(ctx, upload.id).await {
                     tracing::warn!(error = %abort, "webdav: cannot abort an upload");
                 }
-                Err(fs_error(&e))
+                Err(creds.create_error(&e))
             }
         }
     }
@@ -333,7 +352,7 @@ impl GuardedFileSystem<Creds> for RuumFs {
     ) -> FsFuture<'a, Box<dyn DavFile>> {
         async move {
             if options.write || options.append || options.create || options.create_new {
-                return self.open_write(path, options, &c.ctx).await;
+                return self.open_write(path, options, c).await;
             }
             let node = self.node(path, &c.ctx).await?;
             if node.kind != NodeKind::File {
@@ -385,6 +404,8 @@ impl GuardedFileSystem<Creds> for RuumFs {
 
     fn create_dir<'a>(&'a self, path: &'a DavPath, c: &'a Creds) -> FsFuture<'a, ()> {
         async move {
+            // A new folder needs a path where nothing is.
+            c.hold.check(None)?;
             let p = path_str(path)?;
             let (parent, name) = resolve_parent(&self.s, &c.ctx, &p)
                 .await
@@ -412,7 +433,7 @@ impl GuardedFileSystem<Creds> for RuumFs {
                     },
                 )
                 .await
-                .map_err(|e| fs_error(&e))?;
+                .map_err(|e| c.create_error(&e))?;
             Ok(())
         }
         .boxed()

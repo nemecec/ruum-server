@@ -98,6 +98,21 @@ pub trait HeadUpdate: Send + Sync {
         node: NodeId,
         version: VersionId,
         size_bytes: i64,
+    ) -> Result<Node> {
+        self.set_head_if_revision(ctx, node, version, size_bytes, None)
+            .await
+    }
+
+    /// [`Self::set_head`] that holds only while the revision of the live node is `if_revision`:
+    /// compared under the lock that also sets the head. Another revision fails with
+    /// `precondition_failed` and changes nothing.
+    async fn set_head_if_revision(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: VersionId,
+        size_bytes: i64,
+        if_revision: Option<i64>,
     ) -> Result<Node>;
 }
 

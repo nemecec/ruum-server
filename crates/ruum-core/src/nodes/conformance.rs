@@ -1917,6 +1917,11 @@ async fn large_operations_have_a_limit(w: &World, b: &dyn Backend) {
     // Small operations go on.
     s.move_node(&m, few.id, mv(to.id, None)).await.unwrap();
     s.copy(&m, targets[0], cp(to.id)).await.unwrap();
+    // A copy of one revision only.
+    let now = s.get(&m, targets[0]).await.unwrap().revision;
+    let copy_of = |rev| s.copy_admitted_if_revision(&m, targets[0], cp(to.id), None, Some(rev));
+    assert_eq!(code(copy_of(now + 1).await), "412");
+    copy_of(now).await.unwrap();
     // A restore into another folder is refused; one to the old place is not.
     s.trash(&m, many.id, None).await.unwrap();
     assert_eq!(code(s.restore(&m, many.id, rs(Some(to.id))).await), "429");

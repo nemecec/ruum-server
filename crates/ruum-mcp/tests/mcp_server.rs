@@ -803,3 +803,150 @@ async fn share_link_tokens_are_refused_on_mcp() {
     assert!(headers.contains_key(header::WWW_AUTHENTICATE));
     assert_eq!(body["error"]["code"], "unauthenticated");
 }
+
+#[tokio::test]
+async fn bound_token_refuses_mismatched_ruum_tenant_header() {
+    let w = world().await;
+    let other = user(&w.state, "kalle").await;
+    let other_tenant = other.home_tenant_id.0.to_string();
+    let own_tenant = w.tenant.0.to_string();
+
+    // Another tenant in Ruum-Tenant is refused with 403 permission_denied, not ignored.
+    let (status, _, body) = rpc(
+        &w.app,
+        Some(&w.agent_token),
+        &[("ruum-tenant", other_tenant.as_str())],
+        init(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "permission_denied");
+
+    // Also on tools/call.
+    let (status, _, body) = rpc(
+        &w.app,
+        Some(&w.agent_token),
+        &[("ruum-tenant", other_tenant.as_str())],
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+               "params": {"name": "get_root", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "permission_denied");
+
+    // Two headers are refused, also when one names the right tenant.
+    let both = [
+        ("ruum-tenant", own_tenant.as_str()),
+        ("ruum-tenant", other_tenant.as_str()),
+    ];
+    let (status, _, body) = rpc(&w.app, Some(&w.agent_token), &both, init()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A malformed Ruum-Tenant header is refused with 400 bad_request.
+    let (status, _, body) = rpc(
+        &w.app,
+        Some(&w.agent_token),
+        &[("ruum-tenant", "not-a-uuid")],
+        init(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_request");
+
+    // Matching the bound tenant succeeds.
+    let r = call_with(
+        &w.app,
+        &w.agent_token,
+        &[("ruum-tenant", own_tenant.as_str())],
+        "get_root",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+}
+
+#[tokio::test]
+async fn read_file_and_untrusted_tools_mark_content_trust() {
+    let w = world().await;
+    let Some(root) = root_id(&w).await else {
+        return;
+    };
+    let Some(file) = create_node(&w, &root, "note.txt", "file").await else {
+        return;
+    };
+    let r = call(
+        &w.app,
+        &w.agent_token,
+        "write_file",
+        json!({"node_id": file, "content": "hello world", "encoding": "utf8"}),
+    )
+    .await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+
+    let r = call(
+        &w.app,
+        &w.agent_token,
+        "read_file",
+        json!({"node_id": file}),
+    )
+    .await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+    assert_eq!(r["structuredContent"]["content_trust"], "untrusted", "{r}");
+    assert_eq!(r["structuredContent"]["content"], "hello world", "{r}");
+    let meta_text = r["content"][1]["text"].as_str().unwrap_or_default();
+    assert!(
+        meta_text.contains("\"content_trust\":\"untrusted\""),
+        "meta block must mark content_trust: {meta_text}"
+    );
+
+    // An error can quote a name.
+    let missing = json!({"path": "no such file"});
+    let r = call(&w.app, &w.agent_token, "get_node_by_path", missing).await;
+    assert_eq!(error_code(&r), "not_found", "{r}");
+    assert_eq!(r["structuredContent"]["content_trust"], "untrusted", "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("content_trust: untrusted"), "{text}");
+
+    // Tenant and member listings also carry content_trust: untrusted.
+    for (tool, args) in [
+        ("list_tenants", json!({})),
+        ("get_tenant", json!({"tenant_id": w.tenant.0.to_string()})),
+        ("list_members", json!({"tenant_id": w.tenant.0.to_string()})),
+    ] {
+        let r = call(&w.app, &w.agent_token, tool, args).await;
+        assert_eq!(r["isError"], json!(false), "{tool}: {r}");
+        assert_eq!(
+            r["structuredContent"]["content_trust"], "untrusted",
+            "{tool}: {r}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_uuid_path_argument_and_oversized_mcp_body_are_refused() {
+    let w = world().await;
+    // `get_node` validates `node_id` as a UUID instead of resolving `/v1/nodes/root`.
+    let r = call(
+        &w.app,
+        &w.agent_token,
+        "get_node",
+        json!({"node_id": "root"}),
+    )
+    .await;
+    assert_eq!(error_code(&r), "validation_failed", "{r}");
+    assert_eq!(r["structuredContent"]["status"], json!(422), "{r}");
+
+    // Oversized HTTP body on `/mcp` is refused with 413 Payload Too Large.
+    let too_big = vec![b' '; ruum_mcp::MAX_BODY_BYTES + 1];
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {}", w.agent_token))
+        .body(Body::from(too_big))
+        .unwrap();
+    let res = w.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

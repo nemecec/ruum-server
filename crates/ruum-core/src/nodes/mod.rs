@@ -607,6 +607,22 @@ pub trait NodeStore: Send + Sync {
         let _ = held;
         self.copy(ctx, id, req).await
     }
+    /// [`Self::copy_admitted`] that holds only while the revision of the source is `if_revision`:
+    /// compared in the step that makes the copy. Another revision fails with `precondition_failed`
+    /// and copies nothing. A store that cannot compare it refuses such a copy.
+    async fn copy_admitted_if_revision(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&large::Admission>,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
+        if if_revision.is_some() {
+            return Err(crate::Error::not_implemented("a copy of one revision"));
+        }
+        self.copy_admitted(ctx, id, req, held).await
+    }
     /// Moves a node (and its subtree) to the trash. `if_revision` is the `If-Match` revision.
     async fn trash(
         &self,
