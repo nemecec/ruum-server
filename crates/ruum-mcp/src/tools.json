@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "5ed1ac8757e02233edd004d0ebe32ff6a60e1cb6f65767d89504f33740303afc",
+ "openapi_sha256": "d33434023c39c18626b088885887d3b366e6df3c8a3691e24efa22cb06fcf80d",
  "tools_sha256": "bfebce40e53408691c8439250fa9eb709986eedfb353664c792110d3daf364be",
  "tools": [
   {

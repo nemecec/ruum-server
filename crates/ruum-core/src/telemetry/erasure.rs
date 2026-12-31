@@ -19,7 +19,11 @@ impl RawCopies {
     /// pages of [`APPS_PER_PAGE`]; apps that still hold keys but are no longer in the directory
     /// (none in PostgreSQL: the keys cascade with the app row) are shredded too.
     pub async fn shred_person(&self, tenant: TenantId, user: UserId) -> Result<u64> {
-        let root = self.keys.tenant_key(tenant).await?;
+        // Without a pseudonym key the space never made a pairwise subject: no raw copy names a
+        // person, and no visit that was issued before can bring one. The erasure makes no key.
+        let Some(root) = self.keys.existing_tenant_key(tenant).await? else {
+            return Ok(0);
+        };
         let mut count = 0;
         if let Some(directory) = &self.apps {
             let mut after = None;

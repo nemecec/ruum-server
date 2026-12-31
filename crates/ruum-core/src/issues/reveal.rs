@@ -28,6 +28,8 @@ pub const MAX_FIELD_NAME_LEN: usize = 200;
 
 /// Hint when a reveal request asks for a field the reporter refused.
 pub const FIELD_REFUSED_HINT: &str = "field_refused";
+/// Hint when an open reveal request asks for a field already.
+pub const FIELD_ASKED_HINT: &str = "field_already_asked";
 /// Hint when a reveal request or decision asks to recover a field the reporter removed.
 pub const FIELD_REMOVED_HINT: &str = "field_removed";
 /// Hint when a reveal request asks for a field that is already included.
@@ -49,6 +51,35 @@ pub fn field_refused() -> Error {
         )
         .with_hint(FIELD_REFUSED_HINT),
     )
+}
+
+/// `409 conflict`: an open request asks for this field already; the reporter answers that one.
+pub fn field_asked() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the reporter was asked for one or more of these fields and has not answered yet",
+        )
+        .with_hint(FIELD_ASKED_HINT),
+    )
+}
+
+/// One open request per field: refuses `fields` when a request of `open` (the requests of the issue)
+/// still waits for the answer about one of them. The stores call it under the lock of the report.
+pub(crate) fn check_not_asked(
+    open: &[RevealRequestRow],
+    fields: &BTreeMap<String, RevealFieldState>,
+) -> Result<()> {
+    let asked = |r: &RevealRequestRow| {
+        r.decided_at.is_none()
+            && fields
+                .keys()
+                .any(|f| r.fields.get(f) == Some(&RevealFieldState::Pending))
+    };
+    if open.iter().any(asked) {
+        return Err(field_asked());
+    }
+    Ok(())
 }
 
 /// `409 conflict`: the reporter removed this field; it cannot be recovered.
@@ -371,7 +402,9 @@ impl IssueService {
     /// `createIssueRevealRequest`: users only (`403 user_required` for agents and share links),
     /// needs `edit` on the issue and on its app, asks the reporter to reveal named `personal` fields of the
     /// attached records with a reason (1..=500 chars). Refused fields cannot be asked again
-    /// (`409 conflict`); possible only while the raw copy exists (`409 conflict`, hint
+    /// (`409 conflict`), and neither can a field that an open request asks for (hint
+    /// `field_already_asked`). At most `mailing::REVEAL_REQUEST_PER_USER` requests per person and
+    /// `REVEAL_REQUEST_PER_TENANT` per space in an hour (`429`). Possible only while the raw copy exists (`409 conflict`, hint
     /// `raw_copy_gone`). Writes `issue.reveal_requested` and emails the reporter via the mail
     /// outbox when they left an address.
     pub async fn create_reveal_request(

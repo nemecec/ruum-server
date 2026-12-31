@@ -1801,6 +1801,20 @@ impl AppStore for MemoryAppStore {
                     instance,
                     pending,
                     lease_live: pending.is_some() && slot.is_some_and(|(_, s)| s.lease_live(now)),
+                    release_start: false,
+                });
+            }
+        }
+        let clock = crate::now();
+        for ((t, dep), (a, until)) in &st.release_starts {
+            if *t == tenant && *a == app && !st.deployments.contains_key(&(*t, *dep)) {
+                out.push(AppSandbox {
+                    deployment_id: *dep,
+                    environment: Environment::Live,
+                    instance: None,
+                    pending: None,
+                    lease_live: *until > clock,
+                    release_start: true,
                 });
             }
         }
@@ -3658,9 +3672,9 @@ impl AppStore for MemoryAppStore {
         if !st.apps.contains_key(&(tenant, app)) {
             return Err(Error::not_found("app"));
         }
-        let now = crate::now();
+        let kept = crate::now() - RELEASE_START_KEPT;
         st.release_starts
-            .retain(|(t, _), (_, exp)| *t != tenant || *exp > now);
+            .retain(|(t, _), (_, exp)| *t != tenant || *exp > kept);
         st.release_starts.insert((tenant, deployment), (app, until));
         Ok(())
     }
@@ -3677,6 +3691,46 @@ impl AppStore for MemoryAppStore {
             .release_starts
             .get(&(tenant, deployment))
             .is_some_and(|(a, exp)| *a == app && *exp > now))
+    }
+
+    async fn expire_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
+        let now = crate::now();
+        if let Some((_, until)) = self.st().release_starts.get_mut(&(tenant, deployment)) {
+            *until = (*until).min(now);
+        }
+        Ok(())
+    }
+
+    async fn stray_release_starts(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<StrayReleaseStart>> {
+        let mut all: Vec<StrayReleaseStart> = {
+            let st = self.st();
+            st.release_starts
+                .iter()
+                .filter(|(k, _)| after.is_none_or(|a| **k > a) && !st.deployments.contains_key(k))
+                .map(|((tenant, dep), (app, until))| StrayReleaseStart {
+                    tenant_id: *tenant,
+                    app_node_id: *app,
+                    deployment_id: *dep,
+                    until: *until,
+                })
+                .collect()
+        };
+        all.sort_by_key(StrayReleaseStart::key);
+        let mut out = Vec::new();
+        for s in all {
+            if out.len() >= limit as usize {
+                break;
+            }
+            if s.until <= now || self.standing(s.tenant_id, s.app_node_id).await?.trashed {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {

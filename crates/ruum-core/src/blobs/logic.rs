@@ -534,7 +534,10 @@ pub fn decode_version_cursor(
     }
     let nanos: i128 = parts.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
     let id: uuid::Uuid = parts.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
-    let at = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| bad())?;
+    let at = time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .filter(|at| crate::paging::is_row_time(*at))
+        .ok_or_else(bad)?;
     Ok((at, VersionId(id)))
 }
 
@@ -576,6 +579,26 @@ pub async fn require_trashed_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Card PROVSAFE: a time that no version can have is a bad cursor and never reaches the store.
+    #[test]
+    fn a_version_cursor_out_of_range_is_refused() {
+        use base64::Engine as _;
+        let id = VersionId::new();
+        let cursor = |at: time::OffsetDateTime| {
+            let text = format!("v1.{}.{id}", at.unix_timestamp_nanos());
+            crate::paging::Cursor(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text))
+        };
+        let good = cursor(crate::now());
+        assert_eq!(decode_version_cursor(&good).unwrap().1, id);
+        for at in [
+            time::OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(1),
+            time::PrimitiveDateTime::MIN.assume_utc(),
+        ] {
+            let e = decode_version_cursor(&cursor(at));
+            assert!(matches!(e, Err(Error::Api(a)) if a.code == ErrorCode::BadRequest));
+        }
+    }
 
     #[test]
     fn ranges_are_resolved_against_the_size() {

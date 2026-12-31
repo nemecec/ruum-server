@@ -4867,7 +4867,10 @@ export interface paths {
          * @description Design 9.7 "Asking again later": a person working on a report issue asks the reporter to
          *     reveal named `personal` fields of the attached records, with a short reason. The reporter
          *     gets the request on the receipt link (and by email when they left one) and decides per
-         *     field. Fields the reporter refused cannot be asked again (`409 conflict`); possible only
+         *     field. Fields the reporter refused cannot be asked again (`409 conflict`), and a field that
+         *     an open request asks for cannot be asked a second time (`409 conflict`, hint
+         *     `field_already_asked`). At most 50 requests per person and 500 per space in an hour
+         *     (`429 rate_limited`). Possible only
          *     while the encrypted raw copy exists (the report holds it until the issue closes, at most
          *     30 days; else `409 conflict`, hint `raw_copy_gone`). Needs `edit` on the issue and `edit`
          *     on the issue's app, as `listIssueEvents` (`403 permission_denied`). Users only
@@ -14624,6 +14627,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
         };
     };
     resolveIssueReceipt: {

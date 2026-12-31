@@ -302,6 +302,29 @@ pub struct AppSandbox {
     pub pending: Option<Uuid>,
     /// The lease of that start runs.
     pub lease_live: bool,
+    /// It is the start before a release, whose deployment has no row yet
+    /// ([`AppStore::open_release_start`]); `lease_live` is then its record that has not expired.
+    pub release_start: bool,
+}
+
+/// How long the record of a start before a release stays after its end when no sweep ends it.
+pub const RELEASE_START_KEPT: time::Duration = time::Duration::days(1);
+
+/// The start before a release whose instance must stop ([`AppStore::stray_release_starts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrayReleaseStart {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    /// Until when its record counts. Once that is past and nothing of it runs, the record can end.
+    pub until: OffsetDateTime,
+}
+
+impl StrayReleaseStart {
+    /// Its place in the order of the pages.
+    pub fn key(&self) -> (TenantId, Uuid) {
+        (self.tenant_id, self.deployment_id)
+    }
 }
 
 /// A sandbox slot that names an instance of a deployment that no longer serves
@@ -1926,7 +1949,8 @@ pub trait AppStore: Send + Sync {
     async fn standing(&self, tenant: TenantId, app: NodeId) -> Result<AppStanding>;
 
     /// The deployments of `app` that may have an instance: every one whose slot names an instance or
-    /// a start, the live one and every open preview (card TRASHSTOP). Not one that runs no sandbox.
+    /// a start, the live one and every open preview (card TRASHSTOP), and every start before a release
+    /// that has a record and no deployment yet, expired or not. Not one that runs no sandbox.
     async fn app_sandboxes(&self, tenant: TenantId, app: NodeId) -> Result<Vec<AppSandbox>>;
 
     /// Gives a store that does not hold the tree its nodes and typed nodes, for
@@ -2711,8 +2735,9 @@ pub trait AppStore: Send + Sync {
 
     /// Records the start before a release (card RT-SEC, backlog T-307;
     /// `app_release_starts`): the release of app `app` starts the image as the live
-    /// environment of `deployment`, which has no row yet, until at most `until`. The tenant's
-    /// records that expired go. `not_found` when the app is not in the tenant.
+    /// environment of `deployment`, which has no row yet, until at most `until`. The sweep ends the
+    /// records that expired, once their instance is gone; those that expired longer than
+    /// [`RELEASE_START_KEPT`] ago go here. `not_found` when the app is not in the tenant.
     async fn open_release_start(
         &self,
         tenant: TenantId,
@@ -2731,9 +2756,24 @@ pub trait AppStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<bool>;
 
-    /// Ends the record of the start before a release of `deployment` (the start ended, passed
-    /// or not). Nothing when there is none.
+    /// Ends the record of the start before a release of `deployment`: the start passed, or nothing of
+    /// it runs any more. Nothing when there is none.
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()>;
+
+    /// The start before a release of `deployment` did not pass: its record counts no longer
+    /// ([`Self::release_start_open`]) and stays for the sweep, which looks for what still runs of it.
+    async fn expire_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()>;
+
+    /// The next `limit` starts before a release, of all tenants in the order of their keys after
+    /// `after`, whose instance must not run on: the record expired at `now` (the server process that
+    /// started it is gone), or the app is in the trash. Not one whose deployment was written: it is a
+    /// release like any other. For the sweep of the platform, not for a tenant's call.
+    async fn stray_release_starts(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<StrayReleaseStart>>;
 
     /// Until when a start before a release without a record still counts by the age of its ID
     /// (card RT-SEC, backlog T-307; expand, then contract, design 12.7): a core of the previous

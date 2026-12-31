@@ -5657,26 +5657,67 @@ pub(crate) async fn release_starts_are_records_of_their_tenant(h: &dyn Harness) 
             .await,
         Err(Error::Api(e)) if e.code == ErrorCode::NotFound
     ));
+    // Card PROVSAFE: the starts of an app are among what may run of it, with no deployment row.
+    let runs = |tenant, app| async move {
+        let list = s.app_sandboxes(tenant, app).await.unwrap();
+        list.into_iter()
+            .filter(|x| x.release_start)
+            .map(|x| (x.deployment_id, x.environment, x.lease_live))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(runs(a, n).await, [(dep, Environment::Live, true)]);
+    assert_eq!(runs(b, m).await, []);
+    assert_eq!(runs(b, n).await, []);
+    // One that has its time left strays only when its app is in the trash.
+    let strays = |at: OffsetDateTime| async move {
+        let list = s.stray_release_starts(None, at, 1000).await.unwrap();
+        list.into_iter()
+            .filter(|x| [a, b].contains(&x.tenant_id))
+            .map(|x| (x.tenant_id, x.app_node_id, x.deployment_id, x.until <= at))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strays(now).await, []);
+    let later = now + time::Duration::minutes(10);
+    assert_eq!(strays(later).await, [(a, n, dep, true)]);
+    let page = s.stray_release_starts(None, later, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    let rest = s
+        .stray_release_starts(page.last().map(StrayReleaseStart::key), later, 1000)
+        .await
+        .unwrap();
+    assert!(!rest.contains(&page[0]));
     // Ending it in another tenant changes nothing; ending it in its own ends it.
     s.end_release_start(b, dep).await.unwrap();
     assert!(s.release_start_open(a, n, dep, now).await.unwrap());
     s.end_release_start(a, dep).await.unwrap();
     assert!(!s.release_start_open(a, n, dep, now).await.unwrap());
     s.end_release_start(a, dep).await.unwrap();
-    // A record that expired goes at the tenant's next start; others stay.
+    // Card PROVSAFE: a start that did not pass counts no longer, and its record stays for the sweep.
+    let failed = Uuid::now_v7();
+    s.open_release_start(a, n, failed, later).await.unwrap();
+    s.expire_release_start(b, failed).await.unwrap();
+    assert!(s.release_start_open(a, n, failed, now).await.unwrap());
+    s.expire_release_start(a, failed).await.unwrap();
+    s.expire_release_start(a, Uuid::now_v7()).await.unwrap();
+    let soon = crate::now() + time::Duration::seconds(1);
+    assert!(!s.release_start_open(a, n, failed, soon).await.unwrap());
+    assert_eq!(strays(soon).await, [(a, n, failed, true)]);
+    // It stays at the tenant's next start too. One that no sweep ended for long goes; others stay.
+    let long = RELEASE_START_KEPT + time::Duration::seconds(1);
     let stale = Uuid::now_v7();
-    s.open_release_start(a, n, stale, crate::now() - time::Duration::seconds(1))
+    s.open_release_start(a, n, stale, crate::now() - long)
         .await
         .unwrap();
     let other = Uuid::now_v7();
-    s.open_release_start(b, m, other, crate::now() - time::Duration::seconds(1))
+    s.open_release_start(b, m, other, crate::now() - long)
         .await
         .unwrap();
     let fresh = Uuid::now_v7();
     s.open_release_start(a, n, fresh, crate::now() + time::Duration::minutes(1))
         .await
         .unwrap();
-    let past = crate::now() - time::Duration::minutes(1);
+    let past = crate::now() - long - time::Duration::minutes(1);
+    assert!(s.release_start_open(a, n, failed, past).await.unwrap());
     assert!(
         !s.release_start_open(a, n, stale, past).await.unwrap(),
         "gone"

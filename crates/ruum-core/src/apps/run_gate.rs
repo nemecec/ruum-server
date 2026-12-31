@@ -22,11 +22,11 @@
 //! | Way | On an error | Why |
 //! |---|---|---|
 //! | a request to an instance that runs | as last known, for [`KNOWN_FOR`] | an app must not go down for a blink of the database |
-//! | a start, a wake | closed | nothing may start that the platform cannot stop: the start needs the store for its slot too |
+//! | a start, a wake, the start of a preview, the start before a release | closed | nothing may start that the platform cannot stop: the start needs the store for its slot too |
 //! | the sweep | decides nothing | a fault stops no instance; the next sweep asks again |
 //! | a new workload token | an error, no refusal | the old token holds for 10 more minutes, and the driver asks again |
 //! | the runtime API, calls between apps, binding tokens | closed | their answer needs the bindings of the same database; the app gets an error that it may try again |
-//! | the gateway's questions about a deployment, an agent, a report | closed | they decide who gets in, and the gateway keeps its answers for some seconds itself |
+//! | the gateway's questions about a deployment, an agent, a report, a session, a login, a partner key | closed | they decide who gets in, and the gateway keeps its answers for some seconds itself |
 //!
 //! # The cost
 //!
@@ -92,6 +92,14 @@ impl RunGate {
     /// Whether `app` is in the trash or gone.
     pub async fn in_trash(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
         Ok(self.store.standing(tenant, app).await?.trashed)
+    }
+
+    /// Whether `app` takes sessions, logins and partner keys now: the whole rule but the usage caps. A
+    /// visitor of an app that is over a cap still comes to the page that says so, and the app does not
+    /// run behind it. The environment changes only the caps.
+    pub async fn admits(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
+        let verdict = self.ask(tenant, app, Environment::Live).await?;
+        Ok(matches!(verdict, Ok(()) | Err(Refusal::OverLimit)))
     }
 
     /// Whether `app` may run in `env` now, whatever its deployment.

@@ -134,8 +134,10 @@ fn json<T: serde::Serialize>(v: &T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|e| Error::Internal(e.to_string()))
 }
 
-/// Whether a share mail to `to_email` for `node` was queued in the last `seconds`, in the
-/// caller's transaction.
+/// Whether a share mail to `to_email` for `node` was sent in the last `seconds`, in the caller's
+/// transaction. One that was written in that time and goes out in a moment counts too. A mail of another
+/// kind does not count, and neither does one that never went out (dropped, given up, or waiting for
+/// longer).
 pub async fn recent_share(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -145,8 +147,9 @@ pub async fn recent_share(
 ) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (select 1 from mail_outbox where tenant_id = $1 \
-         and lower(to_email) = lower($2) and node_id = $3 \
-         and created_at > now() - make_interval(secs => $4))",
+         and lower(to_email) = lower($2) and node_id = $3 and kind = 'share' \
+         and dropped_at is null and given_up_at is null \
+         and coalesce(sent_at, created_at) > now() - make_interval(secs => $4))",
     )
     .bind(tenant.0)
     .bind(to_email)
@@ -548,6 +551,11 @@ pub async fn clean(pool: &PgPool) -> Result<Cleaned> {
 /// How often the worker cleans up.
 const CLEAN_EVERY: Duration = Duration::from_secs(600);
 
+/// Whether the worker cleans up now: in its first round, and then every [`CLEAN_EVERY`].
+fn clean_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|l| now.saturating_duration_since(l) >= CLEAN_EVERY)
+}
+
 /// Sends due mails when woken ([`wake`]) or every `every`, for ever, and cleans up every 10
 /// minutes. Errors are logged; the next round tries again.
 pub async fn run_worker(
@@ -556,15 +564,15 @@ pub async fn run_worker(
     public_url: String,
     every: Duration,
 ) {
-    let mut last_clean = std::time::Instant::now() - CLEAN_EVERY;
+    let mut last_clean = None;
     loop {
         match run_once(&pool, mailer.as_ref(), &public_url).await {
             Ok(r) if r != Round::default() => tracing::info!(?r, "mail outbox round"),
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "the mail outbox round failed"),
         }
-        if last_clean.elapsed() >= CLEAN_EVERY {
-            last_clean = std::time::Instant::now();
+        if clean_due(last_clean, std::time::Instant::now()) {
+            last_clean = Some(std::time::Instant::now());
             match clean(&pool).await {
                 Ok(c) if c != Cleaned::default() => tracing::info!(?c, "mail outbox clean-up"),
                 Ok(_) => {}
@@ -580,5 +588,24 @@ pub async fn run_worker(
             }
         }
         let _ = tokio::time::timeout(every, WAKE.notified()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worker_cleans_up_first_and_then_from_time_to_time() {
+        let t = std::time::Instant::now();
+        assert!(clean_due(None, t));
+        assert!(!clean_due(Some(t), t));
+        assert!(!clean_due(
+            Some(t),
+            t + CLEAN_EVERY - Duration::from_secs(1)
+        ));
+        assert!(clean_due(Some(t), t + CLEAN_EVERY));
+        // A time before the last clean-up is no reason to fail.
+        assert!(!clean_due(Some(t + CLEAN_EVERY), t));
     }
 }

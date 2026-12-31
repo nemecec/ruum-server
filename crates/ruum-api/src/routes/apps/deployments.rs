@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use ruum_core::apps::deployments::{CreateDeployment, PublishDeployment, Published};
 use ruum_core::apps::store::Environment;
-use ruum_core::{ApiError, Error, ErrorCode, NodeId};
+use ruum_core::{ApiError, Context, Error, ErrorCode, NodeId};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -29,6 +29,21 @@ pub fn router() -> Router<AppState> {
         )
 }
 
+/// Refuses a deployment of `app` in a space over its usage cap (card I-8), after the check of the
+/// caller's right to deploy.
+pub(crate) async fn check_cap(
+    state: &AppState,
+    ctx: &Context,
+    app: NodeId,
+    env: Environment,
+) -> Result<(), Error> {
+    if let Err(cap) = state.services.usage.check_cap(ctx.tenant, env) {
+        state.services.apps.require_deployer(ctx, app).await?;
+        return Err(cap);
+    }
+    Ok(())
+}
+
 /// Deploy an archive as a preview. `POST /v1/apps/{node_id}/deployments` (operationId
 /// `createAppDeployment`): `202` with the deployment; the cheap stages answer directly.
 pub async fn create_app_deployment(
@@ -39,8 +54,7 @@ pub async fn create_app_deployment(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let id = path_id(node)?;
     // A space over its usage cap starts no preview (card I-8).
-    let usage = &state.services.usage;
-    usage.check_cap(ctx.tenant, Environment::Preview)?;
+    check_cap(&state, &ctx, id, Environment::Preview).await?;
     let d = state.services.apps.create_deployment(&ctx, id, b).await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&d)?)))
 }
@@ -74,8 +88,7 @@ pub async fn publish_app_deployment(
             )
         })?
     };
-    let usage = &state.services.usage;
-    usage.check_cap(ctx.tenant, Environment::Live)?;
+    check_cap(&state, &ctx, NodeId(node), Environment::Live).await?;
     let public_url = state.config.public_url.clone();
     match state
         .services

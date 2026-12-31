@@ -4,7 +4,7 @@
 //! `listIssueEvents`.
 
 use super::limits::FilingLimits;
-use super::store::NewReport;
+use super::store::{IssueStore, NewReport, RevealRequestRow};
 use super::*;
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::agents::{AgentScope, Budget, NewAgent};
@@ -5120,12 +5120,15 @@ async fn revealed_values_and_reveal_requests_need_edit_on_the_app() {
         .add_grant(&w.o(), app, Grantee::User { id: w.commenter }, Role::Edit)
         .await
         .unwrap();
-    for c in [w.m(), tester] {
+    for c in [w.m(), tester.clone()] {
         let read = w.s.issues.get(&w.s, &c, id).await.unwrap();
         let revealed = read.report.unwrap().revealed;
         assert_eq!(revealed[0].values, vec![json!("kati@example.test")]);
-        ask(c).await.unwrap();
     }
+    ask(w.m()).await.unwrap();
+    // The tester passes the check of the rights too; the open request asks for this field already.
+    let again = ask(tester).await;
+    assert_eq!(api_hint(again).as_deref(), Some(reveal::FIELD_ASKED_HINT));
 }
 
 /// Backlog T-185: the report sweep takes a non-blocking advisory lock so only one replica sweeps
@@ -5187,4 +5190,137 @@ async fn report_sweep_skips_unchanged_holds_and_serializes_replicas() {
     let s3 = w.s.issues.sweep_reports(&w.s, now).await.unwrap();
     assert_eq!(s3.holds_synced, 1);
     assert!(raw.hold_until(w.team.id, issue.node.id).is_none());
+}
+
+/// Card PROVSAFE: the state of an issue follows its hooks and its versions from any stored
+/// generation, and a late report of a version never replaces the state of the trash or of a newer
+/// version.
+#[tokio::test]
+async fn the_state_of_an_issue_does_not_depend_on_a_clock() {
+    use crate::providers::ProviderState;
+    use crate::providers::store::status;
+    let w = world().await;
+    let id = w.file(&w.m(), w.req("clocks")).await.unwrap().node.id;
+    let typed = w.s.typed_nodes.clone();
+    let row = async || typed.get(w.team.id, id).await.unwrap().unwrap();
+    let first = row().await;
+    assert_eq!((first.state, first.generation), (ProviderState::Ready, 1));
+    let ahead = (crate::now().unix_timestamp() + 100_000_000) * 1_000_000;
+    let other = status(id, ProviderState::Ready, ahead, first.observed_version);
+    typed.report(w.team.id, &other).await.unwrap();
+
+    w.update(&w.m(), id, json!({ "title": "Next" }))
+        .await
+        .unwrap();
+    let next = row().await;
+    assert_ne!(next.desired_version, first.desired_version);
+    assert_eq!(next.observed_version, Some(next.desired_version));
+    assert_eq!(next.generation, ahead + 1);
+
+    let provider = w.s.issues.provider().clone();
+    let report = async |v| provider.report_version(w.team.id, id, v).await.unwrap();
+    report(first.desired_version).await;
+    assert_eq!(row().await, next, "an older version says nothing");
+    w.s.nodes.trash(&w.m(), id, None).await.unwrap();
+    w.deliver().await;
+    let trashed = row().await;
+    assert_eq!(
+        (trashed.state, trashed.reason.as_deref()),
+        (ProviderState::Suspended, Some("trashed"))
+    );
+    report(next.desired_version).await;
+    assert_eq!(row().await, trashed);
+}
+
+/// Card PROVSAFE: one open request per field, and a limit per person and per space.
+#[tokio::test]
+async fn a_field_is_asked_once_until_the_answer() {
+    let w = world().await;
+    let id = w.report_issue(w.app().await).await.node.id;
+    let store = w.s.issues.store();
+    store
+        .insert_full_report(w.team.id, id, reveal_report())
+        .await
+        .unwrap();
+    let people: Vec<UserId> = (0..REVEAL_PEOPLE).map(|_| UserId::new()).collect();
+    reveal_rules(store.as_ref(), &w.m(), &people, id).await;
+}
+
+/// How many people [`reveal_rules`] needs: as many as bring the space to its limit, and one more.
+pub(super) const REVEAL_PEOPLE: i64 =
+    crate::mailing::REVEAL_REQUEST_PER_TENANT / crate::mailing::REVEAL_REQUEST_PER_USER + 2;
+
+/// A report for [`reveal_rules`], with a pseudonymised field for each request.
+pub(super) fn reveal_report() -> super::store::NewFullReport {
+    let now = crate::now();
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let choices: serde_json::Map<String, Value> = (0..=crate::mailing::REVEAL_REQUEST_PER_TENANT)
+        .map(|i| (format!("f{i}"), json!("pseudonymise")))
+        .collect();
+    super::store::NewFullReport {
+        visit_id: "0123456789abcdef0123456789abcdef".into(),
+        reporter: "p_abcdef012345".into(),
+        reporter_member: false,
+        reporter_email: None,
+        reporter_email_delete_at: None,
+        choices: Value::Object(choices),
+        context: json!({ "route": "/orders" }),
+        report_title: "Order failed".into(),
+        screenshot_node_id: None,
+        records: 1,
+        raw_records: json!([]),
+        raw_copy_hold_until: Some(now + reports::MAX_RAW_COPY_HOLD),
+        receipt_token_hash: Some(crate::identity::secret::sha256(&token)),
+        receipt_expires_at: Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        revealed: json!({}),
+        refused_fields: Vec::new(),
+        created_at: now,
+    }
+}
+
+/// The rules of `IssueStore::create_reveal_request` on [`reveal_report`], on both stores.
+pub(super) async fn reveal_rules(
+    store: &dyn IssueStore,
+    ctx: &Context,
+    people: &[UserId],
+    issue: NodeId,
+) {
+    use crate::mailing::{REVEAL_REQUEST_PER_TENANT, REVEAL_REQUEST_PER_USER};
+    let (member, other) = (people[0], *people.last().unwrap());
+    let ask = async |fields: &[i64], by: UserId| {
+        let row = RevealRequestRow {
+            tenant_id: ctx.tenant,
+            id: uuid::Uuid::now_v7(),
+            issue_node_id: issue,
+            fields: fields
+                .iter()
+                .map(|f| (format!("f{f}"), RevealFieldState::Pending))
+                .collect(),
+            reason: "which one".into(),
+            requested_by: by,
+            created_at: crate::now(),
+            decided_at: None,
+        };
+        store.create_reveal_request(ctx, &row, None).await
+    };
+    let asked = |r: Result<bool>| api_hint(r).as_deref() == Some(reveal::FIELD_ASKED_HINT);
+    ask(&[0], member).await.unwrap();
+    assert!(asked(ask(&[0], member).await));
+    assert!(asked(ask(&[0], other).await), "whoever asks");
+    assert!(asked(ask(&[1, 0], member).await));
+    // A refused request leaves nothing open and counts nothing.
+    for made in 1..REVEAL_REQUEST_PER_USER {
+        ask(&[made], member).await.unwrap();
+    }
+    let mut made = REVEAL_REQUEST_PER_USER;
+    assert_eq!(code(ask(&[made], member).await), ErrorCode::RateLimited);
+    // The limit of the space: other people, and each of them within the own limit.
+    for by in &people[1..] {
+        for _ in 0..REVEAL_REQUEST_PER_USER.min(REVEAL_REQUEST_PER_TENANT - made) {
+            ask(&[made], *by).await.unwrap();
+            made += 1;
+        }
+    }
+    assert_eq!(made, REVEAL_REQUEST_PER_TENANT);
+    assert_eq!(code(ask(&[made], other).await), ErrorCode::RateLimited);
 }

@@ -882,3 +882,28 @@ async fn a_hold_that_the_plan_allows_always_opens() {
         assert!(!f.can_read(&src, &subject, &past).await, "{plan:?}");
     }
 }
+
+/// Card PROVSAFE: an erasure in a space without a key makes none, and says that nothing went.
+async fn an_erasure_makes_no_key(pool: Option<PgPool>, tenant: TenantId) {
+    let f = Fixture::new(Arc::new(MemoryTelemetryStore::new()), pool);
+    let key = async || f.copies.keys.existing_tenant_key(tenant).await.unwrap();
+    assert!(key().await.is_none());
+    assert_eq!(
+        f.copies.shred_person(tenant, UserId::new()).await.unwrap(),
+        0
+    );
+    assert!(key().await.is_none());
+    f.copies.keys.tenant_key(tenant).await.unwrap();
+    assert!(key().await.is_some());
+}
+
+#[tokio::test]
+async fn an_erasure_makes_no_key_in_memory() {
+    an_erasure_makes_no_key(None, TenantId::new()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_erasure_makes_no_key_in_postgres(pool: PgPool) {
+    let (tenant, _) = pg_tenant(&pool).await;
+    an_erasure_makes_no_key(Some(pool), tenant).await;
+}

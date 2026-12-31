@@ -508,13 +508,13 @@ pub mod gateway {
         (StatusCode::NOT_FOUND, [(STATIC_MISSING_HEADER, "missing")]).into_response()
     }
 
-    /// Whether the app node is in the trash (or gone): `ruum_core::apps::run_gate`.
-    pub(crate) async fn app_in_trash(
+    /// Whether the app takes sessions, logins and partner keys: `ruum_core::apps::run_gate`.
+    pub(crate) async fn app_admits(
         s: &AppState,
         tenant: TenantId,
         app: NodeId,
     ) -> ruum_core::Result<bool> {
-        s.services.run_gate().in_trash(tenant, app).await
+        s.services.run_gate().admits(tenant, app).await
     }
 
     async fn deployment(State(s): State<AppState>, Json(q): Json<DeploymentQuery>) -> Response {
@@ -740,9 +740,9 @@ pub mod gateway {
         {
             return Ok(None);
         }
-        // An app in the trash, or one that is purged and whose provider is not done yet, serves
-        // nobody, whatever the graph says (card TREE-1).
-        if app_in_trash(s, b.tenant_id, b.app_id).await? {
+        // An app in the trash, one that is purged and whose provider is not done yet, and one that
+        // the platform stopped serve nobody, whatever the graph says (card TREE-1).
+        if !app_admits(s, b.tenant_id, b.app_id).await? {
             return Ok(None);
         }
         let (allowed, admitted) = if may_open(s, b, session.user_id).await? {
@@ -1460,7 +1460,7 @@ pub mod gateway {
         else {
             return Ok(None);
         };
-        if api_open && app_in_trash(s, q.tenant_id, q.app_id).await? {
+        if api_open && !app_admits(s, q.tenant_id, q.app_id).await? {
             api_open = false;
         }
         let now = ruum_core::now();
@@ -2720,6 +2720,14 @@ mod tests {
                 scope: None,
                 idempotency_key: None,
             };
+            // It has an API for partners, for the questions about their keys.
+            let mut manifest = seeded.manifest.unwrap();
+            manifest["apis"] = serde_json::json!({ "orders": {
+                "visibility": "external",
+                "protocol": "http",
+                "audience": ["partners"],
+                "scopes": ["orders.read"],
+            } });
             let live = NewDeployment {
                 image_digest: None,
                 id,
@@ -2732,7 +2740,7 @@ mod tests {
                 new_chunks: Vec::new(),
                 source: seeded.source,
                 archive: seeded.archive,
-                manifest: seeded.manifest,
+                manifest: Some(manifest),
                 stages: serde_json::json!([]),
                 migrations: serde_json::json!([]),
                 published_from: None,
@@ -2995,10 +3003,11 @@ mod tests {
             let live = row.live_deployment_id.unwrap();
             let live = store.get_deployment(q.tenant_id, q.app_id, live).await;
             let live = live.unwrap().unwrap();
+            let who = std::cell::Cell::new(live.created_by);
             let ctx = || {
                 RequestContext(Context {
                     tenant: q.tenant_id,
-                    actor: live.created_by,
+                    actor: who.get(),
                     scope: None,
                     idempotency_key: None,
                 })
@@ -3043,6 +3052,9 @@ mod tests {
             assert_eq!(refused(&previews).await, [true, false, false]);
             let space = capped(&state, true).await;
             assert_eq!(refused(&space).await, [true, true, true]);
+            // Card PROVSAFE: who may not deploy the app does not learn of the cap.
+            who.set(ruum_core::actor::Actor::user(ruum_core::UserId::new()));
+            assert_eq!(refused(&space).await, [false, false, false]);
         }
 
         #[tokio::test]
@@ -3420,6 +3432,77 @@ mod tests {
             assert_eq!(ways(&state).await, (Some(true), true, true));
             let over = capped(&state, false).await;
             assert_eq!(ways(&over).await, (Some(true), true, true));
+            // Card PROVSAFE: the check of a session, a login and the check of a partner key.
+            let store = state.services.apps.store();
+            let dep = store.get_deployment(q.tenant_id, q.app_id, q.deployment_id);
+            let owner = Context {
+                tenant: q.tenant_id,
+                actor: dep.await.unwrap().unwrap().created_by,
+                scope: None,
+                idempotency_key: None,
+            };
+            let user = ruum_core::actor::require_user_actor(&owner).unwrap();
+            let identity = &state.services.identity;
+            let (platform, cookie) = identity.create_session(user, None).await.unwrap();
+            let binding = AppBinding::preview(q.tenant_id, q.app_id, q.deployment_id);
+            let code = ruum_core::identity::app_sign_in::NewAppCode {
+                binding,
+                user,
+                platform_session: platform.id,
+                state: "validstatevalue12345".into(),
+            };
+            let code = identity.create_app_code(code).await.unwrap();
+            let redeemed = identity.redeem_app_code(&binding, &code, "validstatevalue12345");
+            let (_, session) = redeemed.await.unwrap().unwrap();
+            let key = ruum_core::apps::apis::CreateAppApiKey {
+                name: "partner".into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                expires_in_days: 30,
+            };
+            let key = state
+                .services
+                .apps
+                .create_app_api_key(&owner, q.app_id, key);
+            let key = key.await.unwrap().value.key.id;
+            let admits = async |state: &AppState| {
+                let post = async |path: &str, body: serde_json::Value| {
+                    let req = Request::builder()
+                        .method("POST")
+                        .uri(format!("{PREFIX}/{path}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                    let resp = routes(state.clone()).oneshot(req).await.unwrap();
+                    let body = http_body_util::BodyExt::collect(resp.into_body());
+                    let body = body.await.unwrap().to_bytes();
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()
+                };
+                let ask = serde_json::json!({ "binding": binding, "session": session });
+                let of_session = post("session", ask).await;
+                let ask = serde_json::json!({
+                    "tenant_id": q.tenant_id, "app_id": q.app_id, "key_id": key,
+                });
+                let of_key = post("partner-key", ask).await;
+                let login = Request::builder()
+                    .uri(format!(
+                        "/v1/auth/login?app_tenant={}&app_id={}&app_deployment={}\
+                         &app_state=validstatevalue12345",
+                        q.tenant_id, q.app_id, q.deployment_id
+                    ))
+                    .header("cookie", format!("ruum_session={cookie}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let login = crate::router(state.clone()).oneshot(login).await.unwrap();
+                (
+                    of_session["allowed"].as_bool().unwrap_or(false),
+                    login.status() == StatusCode::OK,
+                    of_key["api_open"].as_bool().unwrap(),
+                )
+            };
+            assert_eq!(admits(&state).await, (true, true, true));
+            assert_eq!(admits(&over).await, (true, true, true));
 
             let typed = &state.services.typed_nodes;
             let row = typed.get(q.tenant_id, q.app_id).await.unwrap().unwrap();
@@ -3436,18 +3519,12 @@ mod tests {
             };
             typed.report(q.tenant_id, &status).await.unwrap();
             assert_eq!(ways(&state).await, (Some(false), false, false));
+            assert_eq!(admits(&state).await, (false, false, false));
 
-            let store = state.services.apps.store();
-            let dep = store.get_deployment(q.tenant_id, q.app_id, q.deployment_id);
-            let owner = Context {
-                tenant: q.tenant_id,
-                actor: dep.await.unwrap().unwrap().created_by,
-                scope: None,
-                idempotency_key: None,
-            };
             let nodes = &state.services.nodes;
             nodes.trash(&owner, q.app_id, None).await.unwrap();
             assert_eq!(ways(&state).await, (None, false, false));
+            assert_eq!(admits(&state).await, (false, false, false));
         }
 
         /// The gateway passes only what this route calls foreign: a token that Ruum signed for a

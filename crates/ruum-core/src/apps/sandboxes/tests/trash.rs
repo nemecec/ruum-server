@@ -124,6 +124,10 @@ on_both!(
     a_late_trash_hook_leaves_a_restored_app_alone,
     the_cap_of_the_previews_stops_the_previews_only,
     a_cap_stops_a_restored_app_and_one_with_only_previews,
+    a_start_before_a_release_stops_with_its_app,
+    the_sweep_ends_what_a_lost_start_before_a_release_left,
+    the_sweep_leaves_a_release_that_was_written_meanwhile,
+    a_gate_admits_what_the_rule_admits,
 );
 
 fn preview(row: &DeploymentRow) -> UpstreamQuery {
@@ -607,4 +611,136 @@ async fn suspended(w: &World, tenant: TenantId, app: NodeId, reason: Option<&str
     typed.report(tenant, &status).await.unwrap();
     let row = typed.get(tenant, app).await.unwrap().unwrap();
     assert_eq!((row.state, row.reason.as_deref()), (status.state, reason));
+}
+
+/// The instance of a start before a release, which has no deployment row, and the ID of the release.
+async fn release_start(t: &Trash, left: time::Duration) -> (InstanceId, WorkloadIdentity) {
+    let r = &t.r;
+    let identity = WorkloadIdentity {
+        tenant: r.tenant,
+        app: r.app,
+        deployment: uuid::Uuid::now_v7(),
+        environment: crate::runtime::Environment::Live,
+    };
+    let spec = spec_for(identity, Vec::new());
+    r.registry.push(&identity, &digest());
+    r.stores[0]
+        .open_release_start(r.tenant, r.app, identity.deployment, crate::now() + left)
+        .await
+        .unwrap();
+    (r.driver.start(spec).await.unwrap().id, identity)
+}
+
+/// Card PROVSAFE: the trash, its sweep and the purge find the instance of a start before a release,
+/// whose deployment has no row yet.
+async fn a_start_before_a_release_stops_with_its_app(t: Trash) {
+    let r = &t.r;
+    let minutes = time::Duration::minutes(10);
+    let (id, _) = release_start(&t, minutes).await;
+    let other = r.replica(1, None);
+    other.sweep().await;
+    assert_eq!(
+        r.state(id).await,
+        InstanceState::Running,
+        "a start under way"
+    );
+    t.trash().await;
+    t.trashed_hook().await.unwrap();
+    assert_eq!(r.state(id).await, InstanceState::Stopped);
+
+    // The hook did not run, or this one started after it: the sweep.
+    let (id, identity) = release_start(&t, minutes).await;
+    assert_eq!(other.sweep().await, 1);
+    assert_eq!(r.state(id).await, InstanceState::Stopped);
+
+    // The purge waits until the start has ended, also when nothing of it runs now.
+    assert!(t.purged_hook().await.is_err());
+    r.stores[0]
+        .end_release_start(r.tenant, identity.deployment)
+        .await
+        .unwrap();
+    assert!(t.purged_hook().await.is_err(), "the first start is open");
+    let open = r.stores[0].app_sandboxes(r.tenant, r.app).await.unwrap();
+    for s in open.iter().filter(|s| s.release_start) {
+        r.stores[0]
+            .end_release_start(r.tenant, s.deployment_id)
+            .await
+            .unwrap();
+    }
+    t.purged_hook().await.unwrap();
+}
+
+/// Card PROVSAFE: the release writes its deployment while the sweep looks at the start before it:
+/// what runs of it now serves, and goes on.
+async fn the_sweep_leaves_a_release_that_was_written_meanwhile(t: Trash) {
+    let r = &t.r;
+    let (id, identity) = release_start(&t, -time::Duration::hours(1)).await;
+    let (store, user) = (r.stores[0].clone(), r.user);
+    *r.driver.before_list.lock().unwrap() = Some(Box::pin(async move {
+        let ctx = Context {
+            tenant: identity.tenant,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        let live = (RecordEnv::Live, DeploymentState::Live);
+        let mut d = crate::apps::store::conformance::deployment(identity.app, live.0, live.1);
+        d.id = identity.deployment;
+        store.insert_deployment(&ctx, d).await.unwrap();
+    }));
+    assert_eq!(r.replica(1, None).sweep().await, 0);
+    assert!(r.driver.before_list.lock().unwrap().is_none());
+    assert_eq!(r.state(id).await, InstanceState::Running);
+}
+
+/// Card PROVSAFE: the server that started an instance before a release is gone. Its record ran out:
+/// the sweep of another server stops the instance and then ends the record, not before. While a start
+/// may still be under way, the record stays.
+async fn the_sweep_ends_what_a_lost_start_before_a_release_left(t: Trash) {
+    let r = &t.r;
+    let (id, identity) = release_start(&t, -time::Duration::seconds(1)).await;
+    let other = r.replica(1, None);
+    assert_eq!(other.sweep().await, 1);
+    assert_eq!(r.state(id).await, InstanceState::Stopped);
+    other.sweep().await;
+    let open = r.stores[0].app_sandboxes(r.tenant, r.app).await.unwrap();
+    assert!(open.iter().any(|s| s.deployment_id == identity.deployment));
+    r.stores[0]
+        .end_release_start(r.tenant, identity.deployment)
+        .await
+        .unwrap();
+
+    let (id, identity) = release_start(&t, -time::Duration::hours(1)).await;
+    let strays = async || {
+        r.stores[0]
+            .stray_release_starts(None, crate::now(), 100)
+            .await
+            .unwrap()
+            .len()
+    };
+    *r.driver.failing_stop.lock().unwrap() = Some(id);
+    other.sweep().await;
+    assert_eq!(
+        (r.state(id).await, strays().await),
+        (InstanceState::Running, 1)
+    );
+    *r.driver.failing_stop.lock().unwrap() = None;
+    assert_eq!(other.sweep().await, 1);
+    assert_eq!(
+        (r.state(id).await, strays().await),
+        (InstanceState::Stopped, 0)
+    );
+    assert_eq!(r.driver.instances_of(&identity).await.unwrap(), vec![]);
+}
+
+/// Card PROVSAFE: sessions, logins and partner keys ask the whole rule; only a usage cap does not
+/// turn the visitor away.
+async fn a_gate_admits_what_the_rule_admits(t: Trash) {
+    let r = &t.r;
+    let admits = async || r.gate(1).admits(r.tenant, r.app).await.unwrap();
+    assert!(admits().await);
+    t.cap(|_| true);
+    assert!(admits().await);
+    t.trash().await;
+    assert!(!admits().await);
 }

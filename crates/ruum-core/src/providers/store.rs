@@ -271,6 +271,29 @@ pub enum DeliveryOutcome {
     Refused { error: String },
 }
 
+/// `last_error` of a `purged` that the provider took while something still refers to the node.
+pub const TOMBSTONE_REFERENCED: &str = "tombstone_referenced";
+
+/// A delete hook that waits longer than this is late ([`WaitingHooks::late_deletes`]). Provisional.
+pub const DELETE_LATE: Duration = Duration::from_secs(3600);
+
+/// From this many failed attempts on, a hook is tried often ([`WaitingHooks::tried_often`]): about
+/// two hours with the default backoff. Provisional.
+pub const TRIED_OFTEN: i32 = 10;
+
+/// The deliveries that wait, of all tenants. Counts and times only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaitingHooks {
+    pub waiting: i64,
+    /// The delete hooks (`purged`, `tenant_deleted`) that are older than [`DELETE_LATE`].
+    pub late_deletes: i64,
+    /// The age of the oldest delete hook, in seconds; 0 when none waits.
+    pub oldest_delete_seconds: f64,
+    /// The hooks with [`TRIED_OFTEN`] failed attempts or more.
+    pub tried_often: i64,
+    pub max_attempts: i32,
+}
+
 /// The state of one delivery, for tests and operators.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeliveryState {
@@ -298,6 +321,14 @@ pub trait Deliver: Send + Sync {
     /// does not read).
     fn retry_after(&self, failed: i32) -> Duration {
         super::deliveries::Backoff::default().after(failed)
+    }
+}
+
+/// The outcome of a `purged` that the provider took while something still refers to the node.
+pub(super) fn still_referenced(d: &PendingDelivery, deliver: &dyn Deliver) -> DeliveryOutcome {
+    DeliveryOutcome::Retry {
+        error: TOMBSTONE_REFERENCED.into(),
+        after: deliver.retry_after(d.attempts + 1),
     }
 }
 
@@ -342,7 +373,25 @@ pub trait TypedNodeStore: Send + Sync {
     async fn deliver_next(
         &self,
         deliver: &dyn Deliver,
+    ) -> Result<Option<(PendingDelivery, DeliveryOutcome)>> {
+        self.deliver_next_of(None, deliver).await
+    }
+
+    /// [`Self::deliver_next`] of one tenant. A delivered `purged` also ends the node on the platform
+    /// side. While something still refers to the node, that is not possible: the outcome is a retry
+    /// ([`TOMBSTONE_REFERENCED`]), and the node keeps its place in the plan until it is gone.
+    async fn deliver_next_of(
+        &self,
+        tenant: Option<TenantId>,
+        deliver: &dyn Deliver,
     ) -> Result<Option<(PendingDelivery, DeliveryOutcome)>>;
+
+    /// The tenants that have a due delivery which is first in its queue, the one that waits longest
+    /// first.
+    async fn due_tenants(&self, limit: usize) -> Result<Vec<TenantId>>;
+
+    /// What waits in the queues of all tenants, for the platform's own alarm.
+    async fn waiting(&self) -> Result<WaitingHooks>;
 
     /// Makes a waiting delivery due now (an operator's "retry now"). False when the delivery
     /// does not exist in this tenant or has ended.
@@ -415,6 +464,113 @@ impl PlatformApi for StoreReports {
     }
 }
 
+/// A status without a reason.
+pub(crate) fn status(
+    node: NodeId,
+    state: ProviderState,
+    generation: i64,
+    observed: Option<VersionId>,
+) -> ProviderStatus {
+    ProviderStatus {
+        node_id: node,
+        state,
+        generation,
+        observed_version_id: observed,
+        reason: None,
+        message: None,
+        detail: None,
+        export: None,
+        at: crate::now(),
+    }
+}
+
+/// The generation of the next report of an in-process provider: one more than the stored one. It
+/// never comes from a clock: the servers write side by side, and their clocks differ.
+///
+/// The previous release takes its number from its clock. During a rolling deploy both work on one row:
+/// this release counts on from any stored number, and a report applies only when its number is higher
+/// than the stored one.
+pub fn generation_after(row: Option<&TypedNodeRow>) -> i64 {
+    row.map_or(0, |r| r.generation).saturating_add(1)
+}
+
+/// Whether the state of the row belongs to its lifecycle hooks: an answer about a version does not
+/// change it. The restore reports the next state.
+pub fn settled(row: &TypedNodeRow) -> bool {
+    matches!(row.state, ProviderState::Suspended | ProviderState::Deleted)
+}
+
+/// The answer of an in-process provider that has applied `version` at once: ready, one generation after
+/// the stored status, or the state that a hook gave the node ([`settled`]). A hook that comes after the
+/// read of `row` has a higher or the same generation, so the answer changes nothing then.
+pub fn applied(node: NodeId, version: VersionId, row: Option<&TypedNodeRow>) -> ProviderStatus {
+    let mut s = status(
+        node,
+        ProviderState::Ready,
+        generation_after(row),
+        Some(version),
+    );
+    if let Some(row) = row.filter(|r| settled(r)) {
+        s.state = row.state;
+        s.reason = row.reason.clone();
+    }
+    s
+}
+
+/// How often [`report_next`] reads the row again after another report came first.
+const REPORT_TRIES: usize = 8;
+
+/// Reports the status that `make` gives for the stored row, one generation after it. When another
+/// report came first, the row is read again and `make` decides again: `None` says that the row needs
+/// this report no more. Returns whether a status was stored. A conflict is never taken for success:
+/// after [`REPORT_TRIES`] of them the answer is `503`, so a hook is delivered again.
+pub async fn report_next(
+    typed: &dyn TypedNodeStore,
+    platform: &dyn PlatformApi,
+    tenant: TenantId,
+    node: NodeId,
+    make: &(dyn Fn(&TypedNodeRow) -> Option<ProviderStatus> + Send + Sync),
+) -> Result<bool> {
+    for _ in 0..REPORT_TRIES {
+        let row = typed
+            .get(tenant, node)
+            .await?
+            .ok_or_else(|| node_not_found(node))?;
+        let Some(mut status) = make(&row) else {
+            return Ok(false);
+        };
+        status.generation = generation_after(Some(&row));
+        let report = StatusReport {
+            status,
+            tenant_id: tenant,
+            delivery_id: None,
+        };
+        match platform.report_status(report).await {
+            Err(Error::Api(e)) if e.code == ErrorCode::Conflict => {}
+            other => return other.map(|()| true),
+        }
+    }
+    Err(Error::api(
+        ErrorCode::Unavailable,
+        "other reports of this node came first each time; try again",
+    ))
+}
+
+/// Reports the status that answered a create, if the node has no report yet: what came since (the
+/// trash, another server's create) is newer.
+pub async fn report_first(
+    typed: &dyn TypedNodeStore,
+    platform: &dyn PlatformApi,
+    tenant: TenantId,
+    status: &ProviderStatus,
+) -> Result<bool> {
+    report_next(typed, platform, tenant, status.node_id, &|row| {
+        (row.state == ProviderState::Provisioning && row.observed_version.is_none())
+            .then(|| status.clone())
+    })
+    .await
+}
+
 // ------------------------------------------------------------------------------- the memory
 
 /// The in-memory store. It also stands in for the manifest versions (`versions` rows) that the
@@ -430,6 +586,8 @@ struct MemInner {
     /// (tenant, version) -> (node, manifest, author)
     versions: HashMap<(TenantId, VersionId), (NodeId, Value, ActorPair)>,
     deliveries: BTreeMap<(TenantId, DeliveryId), MemDelivery>,
+    /// Nodes that something still refers to (the foreign keys of Postgres).
+    referenced: HashSet<(TenantId, NodeId)>,
     /// Deliveries that a worker holds (the row lock of Postgres).
     held: HashSet<(TenantId, DeliveryId)>,
     /// The write order of deliveries (`created_at`).
@@ -477,6 +635,32 @@ impl MemDelivery {
     }
 }
 
+impl MemInner {
+    /// The due deliveries that are first in their queues and that nobody holds, oldest first.
+    fn due(&self) -> Vec<((TenantId, DeliveryId), MemDelivery)> {
+        let now = crate::now();
+        let open: Vec<(&(TenantId, DeliveryId), &MemDelivery)> = self
+            .deliveries
+            .iter()
+            .filter(|(_, d)| d.delivered_at.is_none())
+            .collect();
+        let first_in_queue = |key: &(TenantId, DeliveryId), d: &MemDelivery| {
+            !open.iter().any(|(k, e)| {
+                k.0 == key.0 && e.queue() == d.queue() && e.order(k.1) < d.order(key.1)
+            })
+        };
+        let mut due: Vec<_> = open
+            .iter()
+            .filter(|(k, d)| {
+                d.next_attempt_at <= now && !self.held.contains(k) && first_in_queue(k, d)
+            })
+            .map(|(k, d)| (**k, (*d).clone()))
+            .collect();
+        due.sort_by_key(|(k, d)| (d.next_attempt_at, d.written, k.1));
+        due
+    }
+}
+
 impl MemoryTypedNodeStore {
     pub fn new() -> Self {
         Self::default()
@@ -487,6 +671,25 @@ impl MemoryTypedNodeStore {
     pub(crate) fn age(&self, tenant: TenantId, node: NodeId, by: Duration) {
         if let Some(r) = self.lock().rows.get_mut(&(tenant, node)) {
             r.state_at -= by;
+        }
+    }
+
+    /// Something refers to a node from now on, or no more (tests).
+    #[cfg(test)]
+    pub(crate) fn set_referenced(&self, tenant: TenantId, node: NodeId, on: bool) {
+        let mut inner = self.lock();
+        if on {
+            inner.referenced.insert((tenant, node));
+        } else {
+            inner.referenced.remove(&(tenant, node));
+        }
+    }
+
+    /// Makes a delivery older (tests).
+    #[cfg(test)]
+    pub(crate) fn age_delivery(&self, tenant: TenantId, id: DeliveryId, by: Duration) {
+        if let Some(d) = self.lock().deliveries.get_mut(&(tenant, id)) {
+            d.written_at -= by;
         }
     }
 
@@ -679,30 +882,17 @@ impl TypedNodeStore for MemoryTypedNodeStore {
             .map(|d| d.state(tenant, delivery)))
     }
 
-    async fn deliver_next(
+    async fn deliver_next_of(
         &self,
+        tenant: Option<TenantId>,
         deliver: &dyn Deliver,
     ) -> Result<Option<(PendingDelivery, DeliveryOutcome)>> {
         let pending = {
             let mut inner = self.lock();
-            let now = crate::now();
-            let open: Vec<(&(TenantId, DeliveryId), &MemDelivery)> = inner
-                .deliveries
-                .iter()
-                .filter(|(_, d)| d.delivered_at.is_none())
-                .collect();
-            let first_in_queue = |key: &(TenantId, DeliveryId), d: &MemDelivery| {
-                !open.iter().any(|(k, e)| {
-                    k.0 == key.0 && e.queue() == d.queue() && e.order(k.1) < d.order(key.1)
-                })
-            };
-            let pick = open
-                .iter()
-                .filter(|(k, d)| {
-                    d.next_attempt_at <= now && !inner.held.contains(k) && first_in_queue(k, d)
-                })
-                .min_by_key(|(k, d)| (d.next_attempt_at, d.written, k.1))
-                .map(|(k, d)| (**k, (*d).clone()));
+            let pick = inner
+                .due()
+                .into_iter()
+                .find(|(k, _)| tenant.is_none_or(|t| t == k.0));
             let Some((key, d)) = pick else {
                 return Ok(None);
             };
@@ -727,9 +917,16 @@ impl TypedNodeStore for MemoryTypedNodeStore {
             }
         }
         let release = Release(self, key);
-        let outcome = deliver.deliver(&pending).await;
+        let mut outcome = deliver.deliver(&pending).await;
         let mut inner = self.lock();
         inner.held.remove(&key);
+        if outcome == DeliveryOutcome::Delivered
+            && pending.kind == HookKind::Purged
+            && let Some(node) = pending.hook.node_id
+            && inner.referenced.contains(&(pending.tenant_id, node))
+        {
+            outcome = still_referenced(&pending, deliver);
+        }
         std::mem::forget(release);
         if let Some(d) = inner.deliveries.get_mut(&key) {
             let now = crate::now();
@@ -763,6 +960,37 @@ impl TypedNodeStore for MemoryTypedNodeStore {
                 .retain(|(t, _), (n, _, _)| !(*t == tenant && *n == node));
         }
         Ok(Some((pending, outcome)))
+    }
+
+    async fn due_tenants(&self, limit: usize) -> Result<Vec<TenantId>> {
+        let mut out = Vec::new();
+        for ((tenant, _), _) in self.lock().due() {
+            if out.len() < limit && !out.contains(&tenant) {
+                out.push(tenant);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn waiting(&self) -> Result<WaitingHooks> {
+        let now = crate::now();
+        let inner = self.lock();
+        let mut w = WaitingHooks::default();
+        for d in inner
+            .deliveries
+            .values()
+            .filter(|d| d.delivered_at.is_none())
+        {
+            w.waiting += 1;
+            w.max_attempts = w.max_attempts.max(d.attempts);
+            w.tried_often += i64::from(d.attempts >= TRIED_OFTEN);
+            if super::deliveries::must_succeed(d.hook.hook) {
+                let age = now - d.written_at;
+                w.late_deletes += i64::from(age > DELETE_LATE);
+                w.oldest_delete_seconds = w.oldest_delete_seconds.max(age.as_seconds_f64());
+            }
+        }
+        Ok(w)
     }
 
     async fn retry_now(&self, tenant: TenantId, delivery: DeliveryId) -> Result<bool> {
@@ -881,6 +1109,12 @@ mod tests {
         /// transaction; a tenant hook has no entry. Returns whether the delivery was written
         /// and the `seq`.
         async fn enqueue(&self, d: NewDelivery) -> (bool, Option<i64>);
+        /// Puts the node in the trash, and lets a row refer to it from now on, or no more.
+        async fn refer(&self, tenant: TenantId, node: NodeId, on: bool);
+        /// Whether the platform still keeps the node after its purge.
+        async fn kept(&self, tenant: TenantId, node: NodeId) -> bool;
+        /// Makes a delivery older.
+        async fn age(&self, tenant: TenantId, id: DeliveryId, by: Duration);
     }
 
     #[derive(Default)]
@@ -930,6 +1164,15 @@ mod tests {
             }
             let seq = d.hook.seq;
             (self.store.enqueue(d).unwrap(), seq)
+        }
+        async fn refer(&self, tenant: TenantId, node: NodeId, on: bool) {
+            self.store.set_referenced(tenant, node, on);
+        }
+        async fn kept(&self, tenant: TenantId, node: NodeId) -> bool {
+            self.store.lock().rows.contains_key(&(tenant, node))
+        }
+        async fn age(&self, tenant: TenantId, id: DeliveryId, by: Duration) {
+            self.store.age_delivery(tenant, id, by);
         }
     }
 
@@ -1129,6 +1372,66 @@ mod tests {
             let written = pg::enqueue(&mut tx, &d).await.unwrap();
             tx.commit().await.unwrap();
             (written, d.hook.seq)
+        }
+        async fn refer(&self, tenant: TenantId, node: NodeId, on: bool) {
+            let (owner, _) = self.owner(tenant);
+            let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant)
+                .await
+                .unwrap();
+            let trash = "update nodes set trashed_at = coalesce(trashed_at, now()), trash_root = id \
+                 where tenant_id = $1 and id = $2";
+            // A node below it: its foreign key refuses the delete.
+            let below = if on {
+                "insert into nodes (id, tenant_id, parent_id, name, kind, owner_id, created_kind, \
+                 created_by, updated_kind, updated_by) \
+                 values (gen_random_uuid(), $1, $2, 'refers', 'folder', $3, 'user', $3, 'user', $3)"
+            } else {
+                "delete from nodes where tenant_id = $1 and parent_id = $2 and owner_id = $3"
+            };
+            sqlx::query(trash)
+                .bind(tenant)
+                .bind(node)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(below)
+                .bind(tenant)
+                .bind(node)
+                .bind(owner.0)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        async fn kept(&self, tenant: TenantId, node: NodeId) -> bool {
+            let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant)
+                .await
+                .unwrap();
+            sqlx::query_scalar(
+                "select exists (select 1 from nodes where tenant_id = $1 and id = $2)",
+            )
+            .bind(tenant)
+            .bind(node)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+        }
+        async fn age(&self, tenant: TenantId, id: DeliveryId, by: Duration) {
+            let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant)
+                .await
+                .unwrap();
+            let done = sqlx::query(
+                "update provider_deliveries set created_at = created_at - make_interval(secs => $3) \
+                 where tenant_id = $1 and delivery_id = $2",
+            )
+            .bind(tenant)
+            .bind(id.0)
+            .bind(by.as_secs_f64())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(done.rows_affected(), 1);
+            tx.commit().await.unwrap();
         }
     }
 
@@ -2185,6 +2488,292 @@ mod tests {
         );
     }
 
+    /// The platform, with another report that comes first `races` times.
+    struct Raced {
+        inner: StoreReports,
+        typed: Arc<dyn TypedNodeStore>,
+        races: std::sync::atomic::AtomicUsize,
+        /// What the other report says.
+        other: ProviderState,
+    }
+
+    #[async_trait]
+    impl PlatformApi for Raced {
+        async fn report_status(&self, r: StatusReport) -> Result<()> {
+            if self
+                .races
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                let mut first = r.status.clone();
+                first.state = self.other;
+                let stored = self.typed.report(r.tenant_id, &first).await.unwrap();
+                assert_eq!(stored, ReportOutcome::Stored);
+            }
+            self.inner.report_status(r).await
+        }
+        async fn check_access(&self, req: CheckRequest) -> Result<CheckResult> {
+            self.inner.check_access(req).await
+        }
+        async fn write_upload(
+            &self,
+            tenant: TenantId,
+            upload: &UploadTarget,
+            bytes: Vec<u8>,
+        ) -> Result<NodeId> {
+            self.inner.write_upload(tenant, upload, bytes).await
+        }
+    }
+
+    /// Card PROVSAFE: a report of an in-process provider goes on from the stored generation,
+    /// however far ahead it is. Another report that comes first is no success: the row is read and
+    /// decided again, and an end to that is an error that may be tried again.
+    async fn the_next_report_goes_on_from_the_stored_one(h: &dyn Harness) {
+        let s = h.store();
+        let t = h.tenant().await;
+        let (node, v1) = node_with_row(h, t).await;
+        let raced = |races: usize| Raced {
+            inner: StoreReports::new(s.clone(), Arc::new(MemoryPlatform::new())),
+            typed: s.clone(),
+            races: races.into(),
+            other: ProviderState::Degraded,
+        };
+        let ready = |_: &TypedNodeRow| Some(status(node, ProviderState::Ready, 0, Some(v1)));
+        let row = async || s.get(t, node).await.unwrap().unwrap();
+
+        assert!(report_next(&*s, &raced(0), t, node, &ready).await.unwrap());
+        assert_eq!(
+            (row().await.generation, row().await.state),
+            (1, ProviderState::Ready)
+        );
+        // The clock of the previous release, years ahead.
+        let ahead = (crate::now().unix_timestamp() + 100_000_000) * 1_000_000;
+        s.report(t, &status(node, ProviderState::Suspended, ahead, Some(v1)))
+            .await
+            .unwrap();
+        assert!(report_next(&*s, &raced(0), t, node, &ready).await.unwrap());
+        assert_eq!(
+            (row().await.generation, row().await.state),
+            (ahead + 1, ProviderState::Ready)
+        );
+        // Two reports come first: this one is stored after them.
+        assert!(report_next(&*s, &raced(2), t, node, &ready).await.unwrap());
+        assert_eq!(
+            (row().await.generation, row().await.state),
+            (ahead + 4, ProviderState::Ready)
+        );
+        // What came first can make the report needless.
+        let unless = |r: &TypedNodeRow| {
+            (r.state != ProviderState::Degraded)
+                .then(|| status(node, ProviderState::Ready, 0, Some(v1)))
+        };
+        assert!(!report_next(&*s, &raced(1), t, node, &unless).await.unwrap());
+        assert_eq!(row().await.state, ProviderState::Degraded);
+        let e = report_next(&*s, &raced(usize::MAX), t, node, &ready).await;
+        assert!(
+            matches!(&e, Err(Error::Api(a)) if a.code == ErrorCode::Unavailable),
+            "{e:?}"
+        );
+        assert_eq!(row().await.state, ProviderState::Degraded);
+        let nobody = report_next(&*s, &raced(0), t, NodeId::new(), &ready).await;
+        assert!(matches!(nobody, Err(Error::Api(a)) if a.code == ErrorCode::NotFound));
+
+        // What a provider has applied does not change the state that a hook gave the node.
+        for (state, want) in [
+            (ProviderState::Suspended, ProviderState::Suspended),
+            (ProviderState::Degraded, ProviderState::Ready),
+        ] {
+            let mut r = row().await;
+            r.state = state;
+            r.reason = Some("trashed".into());
+            let s = applied(node, v1, Some(&r));
+            assert_eq!((s.state, s.generation), (want, r.generation + 1));
+            assert_eq!(s.reason.is_some(), want == ProviderState::Suspended);
+        }
+
+        // The answer of a create counts for a node without a report only.
+        let made = |n| status(n, ProviderState::Ready, 7, None);
+        assert!(!report_first(&*s, &raced(0), t, &made(node)).await.unwrap());
+        assert_eq!(row().await.state, ProviderState::Degraded);
+        let (fresh, _) = node_with_row(h, t).await;
+        assert!(report_first(&*s, &raced(0), t, &made(fresh)).await.unwrap());
+        assert_eq!(s.get(t, fresh).await.unwrap().unwrap().generation, 1);
+    }
+
+    /// Card PROVSAFE: the provider ended its part of a purge while something still refers to the
+    /// node. The purge is not done: it comes again, holds the later hooks of the node, and ends once
+    /// nothing refers to it.
+    async fn a_purge_that_cannot_end_comes_again(h: &dyn Harness) {
+        let s = h.store();
+        let t = h.tenant().await;
+        let (node, _) = node_with_row(h, t).await;
+        h.refer(t, node, true).await;
+        let purged = delivery(HookKind::Purged, t, Some(node));
+        h.enqueue(purged.clone()).await;
+        let later = delivery(HookKind::Moved, t, Some(node));
+        h.enqueue(later.clone()).await;
+        let r = Arc::new(Recorder::default());
+        let w = worker(h, &r);
+        for attempts in 1..=2 {
+            s.retry_now(t, purged.delivery_id).await.unwrap();
+            let round = w.run_once(100).await.unwrap();
+            assert_eq!((round.retried, round.delivered), (1, 0), "{round:?}");
+            let st = s.delivery(t, purged.delivery_id).await.unwrap().unwrap();
+            assert_eq!(st.delivered_at, None);
+            assert_eq!(st.attempts, attempts);
+            assert_eq!(st.last_error.as_deref(), Some(TOMBSTONE_REFERENCED));
+            assert!(st.next_attempt_at > crate::now());
+            assert!(h.kept(t, node).await);
+            let held = s.delivery(t, later.delivery_id).await.unwrap().unwrap();
+            assert_eq!((held.attempts, held.delivered_at), (0, None));
+        }
+        h.refer(t, node, false).await;
+        assert!(s.retry_now(t, purged.delivery_id).await.unwrap());
+        assert_eq!(w.run_once(100).await.unwrap().delivered, 2);
+        let st = s.delivery(t, purged.delivery_id).await.unwrap().unwrap();
+        assert!(st.delivered_at.is_some());
+        assert_eq!(st.last_error, None);
+        assert!(!h.kept(t, node).await);
+    }
+
+    /// A [`Deliver`] that takes `slow` for each hook of the tenants in `of`, and notes the order.
+    struct Slow {
+        of: Vec<TenantId>,
+        slow: Duration,
+        done: Mutex<Vec<TenantId>>,
+    }
+
+    #[async_trait]
+    impl Deliver for Slow {
+        async fn deliver(&self, d: &PendingDelivery) -> DeliveryOutcome {
+            if self.of.contains(&d.tenant_id) {
+                tokio::time::sleep(self.slow).await;
+            }
+            self.done.lock().unwrap().push(d.tenant_id);
+            DeliveryOutcome::Delivered
+        }
+    }
+
+    /// Card PROVSAFE: spaces whose hooks take long, as many as have a turn at a time, hold up the
+    /// hooks of another space for one turn at most, and still get all of theirs.
+    async fn a_slow_space_does_not_hold_up_the_others(h: &dyn Harness) {
+        use crate::providers::deliveries::{TENANTS_AT_ONCE, TURN_LIMIT};
+        let each = 2 * TURN_LIMIT + 1;
+        let mut of = Vec::new();
+        for _ in 0..TENANTS_AT_ONCE {
+            of.push(h.tenant().await);
+        }
+        for t in &of {
+            for _ in 0..each {
+                h.enqueue(delivery(HookKind::Moved, *t, Some(NodeId::new())))
+                    .await;
+            }
+        }
+        let quick = h.tenant().await;
+        h.enqueue(delivery(HookKind::Moved, quick, Some(NodeId::new())))
+            .await;
+        let slow = Arc::new(Slow {
+            of: of.clone(),
+            slow: Duration::from_millis(10),
+            done: Mutex::default(),
+        });
+        let s = h.store();
+        assert_eq!(
+            s.due_tenants(100).await.unwrap(),
+            [of.clone(), vec![quick]].concat()
+        );
+        assert_eq!(s.due_tenants(1).await.unwrap(), of[..1]);
+        let round = DeliveryWorker::with_deliver(s.clone(), slow.clone())
+            .run_once(1000)
+            .await
+            .unwrap();
+        assert_eq!(round.delivered, each * TENANTS_AT_ONCE + 1);
+        let done = slow.done.lock().unwrap().clone();
+        let at = done.iter().position(|t| *t == quick).unwrap();
+        assert!(at <= TURN_LIMIT * TENANTS_AT_ONCE, "after {at} others");
+        assert_eq!(s.due_tenants(100).await.unwrap(), []);
+        // The limit of a round holds over all spaces.
+        for t in [of[0], quick] {
+            for _ in 0..3 {
+                h.enqueue(delivery(HookKind::Moved, t, Some(NodeId::new())))
+                    .await;
+            }
+        }
+        let w = DeliveryWorker::with_deliver(s.clone(), slow.clone());
+        assert_eq!(w.run_once(4).await.unwrap().delivered, 4);
+        assert_eq!(w.run_once(4).await.unwrap().delivered, 2);
+    }
+
+    /// Card PROVSAFE: spaces with more due hooks than a round delivers do not take the next round too: the
+    /// space that had no turn comes first.
+    async fn the_next_round_goes_on_with_the_others(h: &dyn Harness) {
+        use crate::providers::deliveries::{TENANTS_AT_ONCE, TURN_LIMIT};
+        let round = TURN_LIMIT * TENANTS_AT_ONCE;
+        for _ in 0..TENANTS_AT_ONCE {
+            let t = h.tenant().await;
+            for _ in 0..3 * TURN_LIMIT {
+                h.enqueue(delivery(HookKind::Moved, t, Some(NodeId::new())))
+                    .await;
+            }
+        }
+        let quick = h.tenant().await;
+        h.enqueue(delivery(HookKind::Moved, quick, Some(NodeId::new())))
+            .await;
+        let r = Arc::new(Slow {
+            of: Vec::new(),
+            slow: Duration::ZERO,
+            done: Mutex::default(),
+        });
+        let w = DeliveryWorker::with_deliver(h.store(), r.clone());
+        for _ in 0..2 {
+            assert_eq!(w.run_once(round).await.unwrap().delivered, round);
+        }
+        assert!(r.done.lock().unwrap().contains(&quick));
+    }
+
+    /// Card PROVSAFE: what waits, for the alarm: a delete hook that is late, and a hook that was
+    /// tried often.
+    async fn what_waits_is_counted(h: &dyn Harness) {
+        let s = h.store();
+        assert_eq!(s.waiting().await.unwrap(), WaitingHooks::default());
+        let t = h.tenant().await;
+        let mut ids = HashMap::new();
+        for kind in [HookKind::Purged, HookKind::Moved, HookKind::TenantDeleted] {
+            let node = (!kind.is_tenant_hook()).then(NodeId::new);
+            let d = delivery(kind, t, node);
+            h.enqueue(d.clone()).await;
+            ids.insert(hook_name(kind), d.delivery_id);
+        }
+        let w = s.waiting().await.unwrap();
+        assert_eq!(
+            (w.waiting, w.late_deletes, w.tried_often),
+            (3, 0, 0),
+            "{w:?}"
+        );
+        assert!(w.oldest_delete_seconds < 60.0);
+        for id in ids.values() {
+            h.age(t, *id, DELETE_LATE + HOUR).await;
+        }
+        let w = s.waiting().await.unwrap();
+        assert_eq!(
+            (w.waiting, w.late_deletes),
+            (3, 2),
+            "a moved is never late: {w:?}"
+        );
+        assert!((7200.0..7300.0).contains(&w.oldest_delete_seconds), "{w:?}");
+        let r = Arc::new(Recorder::default());
+        let moved = ids[hook_name(HookKind::Moved)];
+        r.plan(t, moved, vec![retry_in_an_hour(); TRIED_OFTEN as usize]);
+        for n in 1..=TRIED_OFTEN {
+            s.retry_now(t, moved).await.unwrap();
+            worker(h, &r).run_once(100).await.unwrap();
+            let w = s.waiting().await.unwrap();
+            assert_eq!(w.max_attempts, n);
+            assert_eq!(w.tried_often, i64::from(n == TRIED_OFTEN));
+            assert_eq!((w.waiting, w.late_deletes), (1, 0));
+        }
+    }
+
     macro_rules! suite {
         ($($case:ident),* $(,)?) => {
             mod memory_runs {
@@ -2219,6 +2808,11 @@ mod tests {
         the_worker_delivers_through_the_registry,
         a_delete_hook_is_retried_after_a_4xx,
         copies_are_never_created_again,
+        the_next_report_goes_on_from_the_stored_one,
+        a_purge_that_cannot_end_comes_again,
+        a_slow_space_does_not_hold_up_the_others,
+        the_next_round_goes_on_with_the_others,
+        what_waits_is_counted,
     );
 
     // -------------------------------------------------------------- re-review-P-2 cases

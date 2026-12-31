@@ -168,6 +168,31 @@ pub fn share_mail_user_key(user: uuid::Uuid) -> String {
 }
 pub const SHARE_MAIL_TENANT_KEY: &str = "share_mail:tenant";
 
+/// Reveal requests per asking person and tenant, per window: the limits of the share mails.
+pub const REVEAL_REQUEST_PER_USER: i64 = SHARE_MAIL_PER_USER;
+/// Reveal requests per tenant, per window.
+pub const REVEAL_REQUEST_PER_TENANT: i64 = SHARE_MAIL_PER_TENANT;
+/// The window of the reveal request limits.
+pub const REVEAL_REQUEST_WINDOW_SECONDS: i64 = SHARE_MAIL_WINDOW_SECONDS;
+pub fn reveal_request_user_key(user: uuid::Uuid) -> String {
+    format!("reveal_request:user:{user}")
+}
+pub const REVEAL_REQUEST_TENANT_KEY: &str = "reveal_request:tenant";
+
+/// The answer of a reveal request over the limit.
+pub fn reveal_request_rate_limited() -> crate::error::Error {
+    crate::error::Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::RateLimited,
+            "too many reveal requests in a short time",
+        )
+        .with_hint(format!(
+            "at most {REVEAL_REQUEST_PER_USER} reveal requests per person and \
+             {REVEAL_REQUEST_PER_TENANT} per space in an hour; wait and try again"
+        )),
+    )
+}
+
 /// The answer of a refused `addGrant` over the limit.
 pub fn add_grant_rate_limited() -> crate::error::Error {
     crate::error::Error::Api(

@@ -2348,7 +2348,7 @@ impl AppStore for PgAppStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let rows = sqlx::query(
             "select d.id, coalesce(s.environment, d.environment)::text as environment, \
-             s.instance_id, s.pending_id, \
+             s.instance_id, s.pending_id, false as release_start, \
              coalesce(s.pending_id is not null and s.lease_until > now(), false) as lease_live \
              from app_deployments d \
              join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
@@ -2358,7 +2358,12 @@ impl AppStore for PgAppStore {
               or (d.manifest->>'runtime' <> 'static' \
                and (d.id = a.live_deployment_id or (d.environment = 'preview' \
                 and d.state in ('pending', 'running', 'ready'))))) \
-             order by d.id",
+             union all \
+             select r.deployment_id, 'live', null, null, true, r.expires_at > now() \
+             from app_release_starts r where r.tenant_id = $1 and r.app_node_id = $2 \
+             and not exists (select 1 from app_deployments d \
+              where d.tenant_id = r.tenant_id and d.id = r.deployment_id) \
+             order by 1",
         )
         .bind(tenant)
         .bind(app)
@@ -2375,6 +2380,7 @@ impl AppStore for PgAppStore {
                     instance: r.try_get("instance_id")?,
                     pending: r.try_get("pending_id")?,
                     lease_live: r.try_get("lease_live")?,
+                    release_start: r.try_get("release_start")?,
                 })
             })
             .collect()
@@ -4988,11 +4994,12 @@ impl AppStore for PgAppStore {
         until: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        // The tenant's records of starts that never ended (a server process stopped) go.
         sqlx::query(
-            "delete from app_release_starts where tenant_id = $1 and expires_at <= clock_timestamp()",
+            "delete from app_release_starts where tenant_id = $1 \
+             and expires_at <= clock_timestamp() - make_interval(secs => $2)",
         )
         .bind(tenant)
+        .bind(RELEASE_START_KEPT.as_seconds_f64())
         .execute(&mut *tx)
         .await?;
         let done = sqlx::query(
@@ -5047,6 +5054,60 @@ impl AppStore for PgAppStore {
         let compat = time::Duration::try_from(super::RELEASE_START_COMPAT)
             .map_err(|e| Error::Internal(format!("the release start compat window: {e}")))?;
         Ok(row.map(|(at,)| at + compat))
+    }
+
+    async fn expire_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_release_starts set expires_at = least(expires_at, clock_timestamp()) \
+             where tenant_id = $1 and deployment_id = $2",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn stray_release_starts(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<StrayReleaseStart>> {
+        let mut tx = begin_system(&self.pool).await?;
+        sqlx::query("set local statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await?;
+        // A record lives for minutes, so the table holds a few rows.
+        let rows = sqlx::query(
+            "select r.tenant_id, r.app_node_id, r.deployment_id, r.expires_at \
+             from app_release_starts r \
+             join nodes n on n.tenant_id = r.tenant_id and n.id = r.app_node_id \
+             where (r.expires_at <= $1 or n.trashed_at is not null) \
+             and ($3::uuid is null or (r.tenant_id, r.deployment_id) > ($3, $4)) \
+             and not exists (select 1 from app_deployments d \
+              where d.tenant_id = r.tenant_id and d.id = r.deployment_id) \
+             order by r.tenant_id, r.deployment_id limit $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .bind(after.map(|(t, _)| t))
+        .bind(after.map(|(_, d)| d))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(StrayReleaseStart {
+                    tenant_id: r.try_get("tenant_id")?,
+                    app_node_id: r.try_get("app_node_id")?,
+                    deployment_id: r.try_get("deployment_id")?,
+                    until: r.try_get("expires_at")?,
+                })
+            })
+            .collect()
     }
 
     async fn end_release_start(&self, tenant: TenantId, deployment: Uuid) -> Result<()> {

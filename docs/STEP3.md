@@ -1159,7 +1159,9 @@ and the old one goes on with the calls that it has.
 **Whether an app may run now (card TRASHSTOP).** One rule, `ruum_core::apps::run_gate`, looks at the trash
 (also of a folder above the app), the state of the app, the usage caps, and whether the deployment serves.
 Every way asks it: a request, a start, the sweep, a new workload token, the runtime API, a call between apps, a
-binding token, the scheduled jobs, and the gateway's questions about a deployment, an agent and a report.
+binding token, the scheduled jobs, the start of a preview, the start before a release, and the gateway's
+questions about a deployment, an agent, a report, a session, a login and a partner key. A usage cap does not
+turn away a login, a session or a partner key: the visitor comes to the page that says so.
 
 | The app | What happens |
 |---|---|
@@ -1177,8 +1179,36 @@ binding token, the scheduled jobs, and the gateway's questions about a deploymen
 - **When the database does not answer**, an instance that runs still gets requests for 30 s after the last
   answer. Nothing starts, wakes or stops, and a token renewal is tried again while the old token holds. Every
   other way refuses with an error.
+- **The start before a release** has no deployment yet. Its own record names it, so the trash, the sweep and
+  the purge find its instance too. When the server that started it ends, the record runs out, and the next sweep
+  stops the instance and then ends the record.
 - The cost: a warm request through the gateway makes three small reads, as before. A token renewal makes three
   instead of two, once in five minutes for each instance.
+
+**The state of apps and issues, and their hooks (card PROVSAFE; the numbers are provisional).**
+
+- **The next generation counts from the stored one**, as for databases, and never from a clock. When another
+  report comes first, the server reads the row and decides again. After eight tries it answers an error, and the
+  hook comes again. The answer of a create counts only while the node has no report.
+- **A report applies only when its number is higher than the stored one.** During a rolling deploy this holds for
+  the servers of both releases, and this release counts on from any stored number, however high.
+- **An answer about a version** does not change the state that a hook gave the item (suspended, deleted).
+- **A purge that cannot finish** because something still refers to the item is not done: the hook comes again
+  with the usual waits, and the item keeps its place in the plan until it is gone.
+- **Turns.** The delivery of hooks works on three spaces at a time. A turn starts nothing more after 5 s or 10
+  hooks, and then the next space has its turn: the one that had none for longest, also in the next round. The
+  order of the hooks of one item does not change.
+- **The alarm.** Each server counts once a minute what waits. A delete hook that waits longer than an hour, or
+  a hook that was tried 10 times or more, writes an error line. `deploy/staging/ops/error-log-check.sh` fails at
+  one such line, whatever its threshold.
+
+**Limits of the reveal requests (card PROVSAFE; provisional).** One open request per field: the next one for this
+field waits for the reporter's answer (`409 conflict`, hint `field_already_asked`). A person makes at most 50 in
+an hour, and a space at most 500 (`429 rate_limited`), as for share mails.
+
+**The audit export (card PROVSAFE; provisional).** The first page is read before the `200`, so a cursor that is not
+valid is a `400`. Before each later page the caller must still be an admin. The whole export ends after 10
+minutes; the client then sees a cut answer, and asks for a shorter time.
 
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
