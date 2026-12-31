@@ -4,17 +4,19 @@
 
 use crate::auth::{JsonBody, RequestContext};
 use crate::error::ApiResult;
+use crate::routes::changes::bad_query;
 use crate::routes::nodes::{path_id, to_json};
 use crate::state::AppState;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Json, Path, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Json, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use ruum_core::apps::deployments::{CreateDeployment, PublishDeployment, Published};
 use ruum_core::apps::store::Environment;
 use ruum_core::{ApiError, Error, ErrorCode, NodeId};
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -34,6 +36,13 @@ pub fn router() -> Router<AppState> {
         )
 }
 
+/// The query parameters of `getAppDeploymentChanges`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DeploymentChangesParams {
+    #[serde(default)]
+    pub skip_migrations: bool,
+}
+
 /// What publishing this deployment would change against the live deployment.
 /// `GET /v1/apps/{node_id}/deployments/{deployment_id}/changes`
 /// (operationId `getAppDeploymentChanges`).
@@ -41,7 +50,9 @@ pub async fn get_app_deployment_changes(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
     ids: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    params: Result<Query<DeploymentChangesParams>, QueryRejection>,
 ) -> ApiResult<Json<Value>> {
+    let Query(params) = params.map_err(bad_query)?;
     let (node, deployment) = ids.map(|Path(v)| v).map_err(|e| {
         Error::Api(
             ApiError::new(ErrorCode::BadRequest, format!("bad path: {e}"))
@@ -51,7 +62,7 @@ pub async fn get_app_deployment_changes(
     let summary = state
         .services
         .apps
-        .publish_changes(&ctx, NodeId(node), deployment)
+        .publish_changes(&ctx, NodeId(node), deployment, params.skip_migrations)
         .await?;
     Ok(Json(to_json(&summary)?))
 }

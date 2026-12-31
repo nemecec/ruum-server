@@ -530,7 +530,7 @@ export function PublishDialog(props: {
     [app.node.id, d.id, hasManifest],
   )
   const serverChanges = summary.data?.changes ?? null
-  const summaryHash = summary.data?.summary_hash
+  const summaryHash = summary.data?.summary_hash ?? undefined
   const summaryReady = hasManifest && !summary.loading && !summary.error && Boolean(summary.data)
 
   const columns: NewColumn[] = extraColumns.length > 0 ? extraColumns : (serverChanges?.planned_columns ?? [])
@@ -555,7 +555,6 @@ export function PublishDialog(props: {
     summaryReady && !back && pa?.first_publish && !pa?.app_is_public && pa?.manifest_asks_public && !pa?.opens_public,
   )
   const blockedReason = pa?.blocked_reason ?? null
-  const roleAfter = opensPublic || isPublicAfter ? (pa?.public_role ?? null) : null
   const log = useLogDays(tenant.id, opensPublic || isPublicAfter)
   const noticeShown = !(opensPublic || isPublicAfter) || log.days !== undefined
   const forceNeeded = Boolean(back && (force || serverChanges?.force_required))
@@ -678,9 +677,6 @@ export function PublishDialog(props: {
           <Text id={messageId} role={back ? 'status' : undefined}>
             {message}
           </Text>
-        )}
-        {(opensPublic || isPublicAfter) && (
-          <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
         {(opensPublic || isPublicAfter) && <PublicPrivacy app={app} log={log} />}
         {staysShared && (

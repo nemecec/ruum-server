@@ -61,7 +61,7 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
     if (!canDeploy || readyIds.length === 0) return null
     for (const id of readyIds) {
       try {
-        const s = await getDeploymentChanges(app.node.id, id)
+        const s = await getDeploymentChanges(app.node.id, id, true)
         if (changesBindings(s.changes)) return deployments.find((d) => d.id === id) ?? null
       } catch {
         // Ignore previews whose summary cannot be read here; the publish dialog shows the error.

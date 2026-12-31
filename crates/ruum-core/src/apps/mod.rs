@@ -1805,6 +1805,18 @@ impl AppService {
         ctx: &Context,
         source: &store::DeploymentSource,
     ) -> bool {
+        self.manifest_by_person_checked(ctx, source)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// [`Self::manifest_by_person`], but a read that failed (not "no `view`" or "gone") is an error:
+    /// for the publish summary, which must not promise an outcome that the publish does not have.
+    pub(crate) async fn manifest_by_person_checked(
+        &self,
+        ctx: &Context,
+        source: &store::DeploymentSource,
+    ) -> Result<bool> {
         let start = match source.kind.as_str() {
             "file" => source.node_id.zip(source.version_id),
             "folder" => source
@@ -1815,21 +1827,27 @@ impl AppService {
             _ => None,
         };
         let Some((node, mut version)) = start else {
-            return false;
+            return Ok(false);
         };
         for _ in 0..MAX_RESTORE_CHAIN {
-            let Ok(v) = self.deps.versions.get(ctx, node, version).await else {
-                return false;
+            let v = match self.deps.versions.get(ctx, node, version).await {
+                Ok(v) => v,
+                Err(Error::Api(e))
+                    if !matches!(e.code, ErrorCode::Internal | ErrorCode::Unavailable) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
             };
             if !v.actor.is_user() {
-                return false;
+                return Ok(false);
             }
             match v.restored_from {
                 Some(from) => version = from,
-                None => return true,
+                None => return Ok(true),
             }
         }
-        false
+        Ok(false)
     }
 
     /// `listAppDeployments`, newest first.

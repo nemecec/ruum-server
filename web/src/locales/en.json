@@ -202,6 +202,7 @@
     "apps.changes.offeredApi.noAudience": "nobody",
     "apps.changes.offeredApi.previews": "{text}; previews of other apps can use: {scopes}",
     "apps.changes.offeredApi.removed": "No longer offers API {api}",
+    "apps.changes.publicAfter": "After the publish, anyone on the internet can use this app without signing in.",
     "apps.changes.publicNoManage": "Only someone who can manage this app can open it to everyone on the internet.",
     "apps.changes.role.defaultOff": "{role} is no longer the role of everyone who can use the app.",
     "apps.changes.role.defaultOn": "{role} becomes the role of everyone who can use the app.",

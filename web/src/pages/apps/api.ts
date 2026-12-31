@@ -241,12 +241,17 @@ export function getDeployment(appId: string, deploymentId: string, wait = 0, sig
 /**
  * What publishing (or going back to) `deploymentId` changes against the live version, worked out by
  * the server (`getAppDeploymentChanges`, backlog S-107), with the `summary_hash` for {@link publish}.
+ * `skipMigrations`: without the table changes (and without the hash), for a page that does not show
+ * them; the server then reads no archive.
  */
-export async function getDeploymentChanges(appId: string, deploymentId: string): Promise<AppPublishSummary> {
+export async function getDeploymentChanges(appId: string, deploymentId: string, skipMigrations = false): Promise<AppPublishSummary> {
   try {
     return await unwrap(
       client.GET('/v1/apps/{node_id}/deployments/{deployment_id}/changes', {
-        params: { path: { node_id: appId, deployment_id: deploymentId } },
+        params: {
+          path: { node_id: appId, deployment_id: deploymentId },
+          query: skipMigrations ? { skip_migrations: true } : {},
+        },
       }),
     )
   } catch (e) {

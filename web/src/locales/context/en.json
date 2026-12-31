@@ -989,6 +989,11 @@
       "tone": "calm",
       "maxLength": 120
     },
+    "apps.changes.publicAfter": {
+      "description": "Change summary of an app's first publish (publish dialog and approval of an agent's request): warning that the app is open to everyone after it. The line below names the role that visitors without an account get.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "apps.changes.publicNoManage": {
       "description": "App first publish dialog: reason why app.yaml asking for public access does not open the app when the publisher does not have manage rights on the app.",
       "tone": "calm",

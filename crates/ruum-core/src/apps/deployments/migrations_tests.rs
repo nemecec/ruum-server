@@ -2037,7 +2037,12 @@ async fn live_publish_checks_secret_classes(w: &World) {
         .await
         .unwrap();
     let planned = apps
-        .deployment_migrations(w.team.id, &dep, manifest)
+        .deployment_migrations(
+            w.team.id,
+            &dep,
+            manifest,
+            super::preview_migrations::ArchiveUse::Publish,
+        )
         .await
         .unwrap();
     use crate::apps::approvals::{ApprovedDatabase, ApprovedMigration, ApprovedMigrations};

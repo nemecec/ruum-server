@@ -564,29 +564,95 @@ async fn check_statement_rules(
     Ok(())
 }
 
-/// At most this many archive rereads of publishes ([`AppService::deployment_migrations`]) run
-/// at the same time in one process, and at most [`ARCHIVE_READS_PER_TENANT`] of one tenant; a
-/// read waits at most [`ARCHIVE_READ_WAIT`] for a slot, then gets `503` (Kimi W-3a-m, 6).
-/// Provisional, to be set from a benchmark with the person.
+/// At most this many archive rereads of publishes and approval requests
+/// ([`AppService::deployment_migrations`]) run at the same time in one process, and at most
+/// [`ARCHIVE_READS_PER_TENANT`] of one tenant; a read waits at most [`ARCHIVE_READ_WAIT`] for a
+/// slot, then gets `503` (Kimi W-3a-m, 6). Provisional, to be set from a benchmark with the person.
 pub const ARCHIVE_READS: usize = 4;
 /// See [`ARCHIVE_READS`].
 pub const ARCHIVE_READS_PER_TENANT: usize = 2;
 /// See [`ARCHIVE_READS`].
 pub const ARCHIVE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The slots of the publish summaries (`getAppDeploymentChanges`, backlog S-107), apart from
+/// [`ARCHIVE_READS`]: somebody who only looks never takes the slot of a publish. A summary also
+/// waits for the slot of its tenant, up to [`ARCHIVE_READ_WAIT`]. Provisional as well.
+pub const SUMMARY_ARCHIVE_READS: usize = 2;
+/// See [`SUMMARY_ARCHIVE_READS`].
+pub const SUMMARY_ARCHIVE_READS_PER_TENANT: usize = 1;
 
-static ARCHIVE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ARCHIVE_READS)));
-static ARCHIVE_TENANTS: std::sync::LazyLock<std::sync::Mutex<HashMap<TenantId, usize>>> =
-    std::sync::LazyLock::new(Default::default);
+/// For whom an archive is read again: each has slots of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ArchiveUse {
+    /// A publish, or the approval request of an agent.
+    Publish,
+    /// The summary of a publish.
+    Summary,
+}
 
-/// A slot of [`ARCHIVE_READS`], given back on drop.
-struct ArchiveRead {
+struct ArchiveSlots {
+    process: Arc<tokio::sync::Semaphore>,
+    per_tenant: usize,
+    /// Whether a read waits for the slot of its tenant, or gets `503` at once.
+    waits_for_tenant: bool,
+    tenants: std::sync::Mutex<HashMap<TenantId, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl ArchiveSlots {
+    fn new(process: usize, per_tenant: usize, waits_for_tenant: bool) -> Self {
+        Self {
+            process: Arc::new(tokio::sync::Semaphore::new(process)),
+            per_tenant,
+            waits_for_tenant,
+            tenants: Default::default(),
+        }
+    }
+}
+
+static PUBLISH_SLOTS: std::sync::LazyLock<ArchiveSlots> =
+    std::sync::LazyLock::new(|| ArchiveSlots::new(ARCHIVE_READS, ARCHIVE_READS_PER_TENANT, false));
+static SUMMARY_SLOTS: std::sync::LazyLock<ArchiveSlots> = std::sync::LazyLock::new(|| {
+    ArchiveSlots::new(
+        SUMMARY_ARCHIVE_READS,
+        SUMMARY_ARCHIVE_READS_PER_TENANT,
+        true,
+    )
+});
+
+/// The slots of one tenant while somebody uses or waits for them: the last one that lets go
+/// removes them from the map, also when its request was dropped while it waited.
+struct TenantSlots {
+    of: &'static ArchiveSlots,
     tenant: TenantId,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Drop for TenantSlots {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.of.tenants.lock() {
+            self.slots = None;
+            if t.get(&self.tenant)
+                .is_some_and(|s| Arc::strong_count(s) == 1)
+            {
+                t.remove(&self.tenant);
+            }
+        }
+    }
+}
+
+/// A slot of [`ARCHIVE_READS`] or [`SUMMARY_ARCHIVE_READS`], given back on drop.
+pub(crate) struct ArchiveRead {
+    // Dropped in this order: the permits hold the semaphore that `_tenant` counts.
+    _process_permit: tokio::sync::OwnedSemaphorePermit,
+    _tenant_permit: tokio::sync::OwnedSemaphorePermit,
+    _tenant: TenantSlots,
 }
 
 impl ArchiveRead {
-    async fn take(tenant: TenantId) -> Result<Self> {
+    pub(crate) async fn take(tenant: TenantId, for_: ArchiveUse) -> Result<Self> {
+        let of: &'static ArchiveSlots = match for_ {
+            ArchiveUse::Publish => &PUBLISH_SLOTS,
+            ArchiveUse::Summary => &SUMMARY_SLOTS,
+        };
         let busy = || {
             let mut e = ApiError::new(
                 ErrorCode::Unavailable,
@@ -595,48 +661,34 @@ impl ArchiveRead {
             e.retry_after = Some(5);
             Error::Api(e)
         };
-        {
-            let mut t = ARCHIVE_TENANTS
-                .lock()
-                .map_err(|_| Error::Internal("archive read slots poisoned".into()))?;
-            let n = t.entry(tenant).or_insert(0);
-            if *n >= ARCHIVE_READS_PER_TENANT {
-                return Err(busy());
-            }
-            *n += 1;
-        }
-        let release_tenant = || {
-            if let Ok(mut t) = ARCHIVE_TENANTS.lock()
-                && let Some(n) = t.get_mut(&tenant)
-            {
-                *n -= 1;
-                if *n == 0 {
-                    t.remove(&tenant);
-                }
-            }
+        let slots = of
+            .tenants
+            .lock()
+            .map_err(|_| Error::Internal("archive read slots poisoned".into()))?
+            .entry(tenant)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(of.per_tenant)))
+            .clone();
+        let of_tenant = TenantSlots {
+            of,
+            tenant,
+            slots: Some(slots.clone()),
         };
-        match tokio::time::timeout(ARCHIVE_READ_WAIT, ARCHIVE_SLOTS.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(Self {
-                tenant,
-                _permit: permit,
+        let until = tokio::time::Instant::now() + ARCHIVE_READ_WAIT;
+        let tenant_permit = if of.waits_for_tenant {
+            match tokio::time::timeout_at(until, slots.acquire_owned()).await {
+                Ok(Ok(p)) => p,
+                _ => return Err(busy()),
+            }
+        } else {
+            slots.try_acquire_owned().map_err(|_| busy())?
+        };
+        match tokio::time::timeout_at(until, of.process.clone().acquire_owned()).await {
+            Ok(Ok(process_permit)) => Ok(Self {
+                _process_permit: process_permit,
+                _tenant_permit: tenant_permit,
+                _tenant: of_tenant,
             }),
-            _ => {
-                release_tenant();
-                Err(busy())
-            }
-        }
-    }
-}
-
-impl Drop for ArchiveRead {
-    fn drop(&mut self) {
-        if let Ok(mut t) = ARCHIVE_TENANTS.lock()
-            && let Some(n) = t.get_mut(&self.tenant)
-        {
-            *n -= 1;
-            if *n == 0 {
-                t.remove(&self.tenant);
-            }
+            _ => Err(busy()),
         }
     }
 }
@@ -893,6 +945,7 @@ impl AppService {
         tenant: TenantId,
         dep: &DeploymentRow,
         manifest: &Value,
+        for_: ArchiveUse,
     ) -> Result<Vec<PlannedMigration>> {
         if !has_migrations(manifest) {
             return Ok(Vec::new());
@@ -908,7 +961,7 @@ impl AppService {
         }
         // Bounded per tenant and per process (Kimi W-3a-m, 6): an agent that asks for the
         // approval of one publish again and again rereads the archive each time.
-        let _slot = ArchiveRead::take(tenant).await?;
+        let slot = ArchiveRead::take(tenant, for_).await?;
         let blob_manifest = BlobManifest::decode(ManifestFormat::ChunksV1, &dep.archive.chunks)?;
         let mut stream = std::pin::pin!(crate::blobs::logic::stream_chunks(
             self.deps.blobs.clone(),
@@ -935,6 +988,8 @@ impl AppService {
         }
         let manifest = manifest.clone();
         tokio::task::spawn_blocking(move || {
+            // Until the work ends, also when the request that asked for it is gone by then.
+            let _slot = slot;
             let unpacked = archive::unpack(&bytes, &limits).map_err(|r| r.into_error())?;
             planned(&unpacked, &manifest)
         })
@@ -957,7 +1012,7 @@ impl AppService {
         resolved: &[Resolved],
     ) -> Result<(Vec<Value>, Vec<Value>, usize)> {
         let planned_migs = self
-            .deployment_migrations(ctx.tenant, dep, manifest)
+            .deployment_migrations(ctx.tenant, dep, manifest, ArchiveUse::Publish)
             .await?;
         if planned_migs.is_empty() {
             return Ok((Vec::new(), Vec::new(), 0));
@@ -1020,7 +1075,8 @@ impl AppService {
     /// `view` are never named or listed: if any migration for such a database is pending (or its
     /// target cannot be verified as already applied), `hidden_databases` is incremented and only
     /// `fingerprint` records the internal pending state for `summary_hash`. `known`: the migrations
-    /// of `dep` when the caller has read its archive already.
+    /// of `dep` when the caller has read its archive already; else it is read in a slot of
+    /// [`SUMMARY_ARCHIVE_READS`].
     pub(crate) async fn plan_review_migrations(
         &self,
         ctx: &Context,
@@ -1035,7 +1091,7 @@ impl AppService {
             Some(m) => m,
             None => {
                 read = self
-                    .deployment_migrations(ctx.tenant, dep, manifest)
+                    .deployment_migrations(ctx.tenant, dep, manifest, ArchiveUse::Summary)
                     .await?;
                 &read
             }

@@ -155,7 +155,10 @@ export function ChangeSummary({
   // An approval names both folders by ID; that line itself says when one cannot be seen.
   const hidden = (changes?.hidden ?? []).filter((h) => !(h.kind === 'source' && changes?.source))
   const forceAcross = changes?.force_across ?? []
-  const showForceNote = Boolean(changes && (changes.force || (changes.force_required && forceAcross.length > 0)))
+  const showForceNote = Boolean(changes && (changes.force || changes.force_required))
+  // The first publish opens the app to everyone: app.yaml asks for it, or its setting says so already.
+  const pa = changes?.public_access
+  const opensToEveryone = Boolean(pa && (pa.opens_public || (pa.first_publish && pa.app_is_public)))
   const hasAnything = Boolean(
     changes &&
       (lines.length > 0 ||
@@ -163,8 +166,8 @@ export function ChangeSummary({
         changes.source ||
         changes.secrets_missing.length > 0 ||
         showForceNote ||
-        changes.public_access?.opens_public ||
-        changes.public_access?.public_role_added),
+        opensToEveryone ||
+        pa?.public_role_added),
   )
 
   return (
@@ -205,6 +208,16 @@ export function ChangeSummary({
                     ))}
                   </List>
                 )}
+              </Stack>
+            </Note>
+          )}
+          {opensToEveryone && (
+            <Note tone="warning">
+              <Stack gap={1}>
+                <Text weight="strong">{t('apps.changes.publicAfter')}</Text>
+                <Text size="sm">
+                  {pa?.public_role ? t('apps.settings.publicRole.role', { role: shownName(pa.public_role) }) : t('apps.settings.publicRole.none')}
+                </Text>
               </Stack>
             </Note>
           )}

@@ -17,12 +17,13 @@
 //! `ask` is a kind of person, never a name. An unchanged binding that the caller cannot see is not
 //! counted.
 //!
-//! An approval ([`AppService::approval_changes_for`]) keeps the bindings and the source as the
-//! request stored them: names from app.yaml and IDs, which `getAppDeployment` gives an editor of the
-//! app too. A page of the release before does not know `hidden`; without these lines its reader
-//! would approve what the page does not show. It adds the names that the caller may see and counts
-//! the rest in `hidden`. Table changes of a database that the caller cannot see are left out: such a
-//! caller cannot approve them (`manage` on every listed database).
+//! An approval ([`AppService::approval_changes_for`]) keeps the bindings, the source and the runs
+//! that a forced rollback crosses as the request stored them: names from app.yaml and IDs, which
+//! `getAppDeployment` gives an editor of the app too. A page of the release before does not know
+//! `hidden`; without these lines its reader would approve what the page does not show. It adds the
+//! names that the caller may see and counts the rest in `hidden`. Table changes of a database that
+//! the caller cannot see are left out: such a caller cannot approve them (`manage` on every listed
+//! database, and none of them in the trash).
 //!
 //! # The hash
 //!
@@ -67,12 +68,29 @@ pub(crate) enum ChangesMode<'a> {
     /// changes that the request does not show, and migrations that break the rules. `force`: the
     /// publish's `force` (a rollback across a release that ran migrations).
     Approval { force: bool },
-    /// The summary of a person's own publish. `trash_seq`: the last trash of the app. `migrations`:
-    /// those of the deployment when the caller has read them already.
+    /// The summary of a person's own publish. `trash_seq`: the last trash of the app.
     Review {
         trash_seq: i64,
-        migrations: Option<&'a [PlannedMigration]>,
+        migrations: SummaryMigrations<'a>,
     },
+}
+
+/// Where a summary has the migrations of the deployment from.
+#[derive(Clone, Copy)]
+pub(crate) enum SummaryMigrations<'a> {
+    /// It reads the archive, in a slot of the summaries.
+    Read,
+    /// The caller has read the archive already.
+    Known(&'a [PlannedMigration]),
+    /// It says nothing about migrations and reads no archive; it gets no `summary_hash`.
+    LeftOut,
+}
+
+/// The summary that a person reviewed before a publish, and the migrations of the deployment, read
+/// for its first check.
+pub(crate) struct ReviewedSummary<'a> {
+    pub hash: &'a str,
+    pub migrations: Vec<PlannedMigration>,
 }
 
 /// One grouped redaction notice in `changes.hidden`.
@@ -101,7 +119,8 @@ pub struct PublishSummary {
     pub deployment_id: Uuid,
     pub live_deployment_id: Option<Uuid>,
     pub release_kind: &'static str,
-    pub summary_hash: String,
+    /// `None` when the migrations were left out: such a summary does not say all that a publish does.
+    pub summary_hash: Option<String>,
     pub changes: Value,
 }
 
@@ -390,6 +409,11 @@ fn summary_release_kind(
     if app.live_deployment_id == Some(dep.id) {
         return Ok((None, "live"));
     }
+    release_kind_of(dep)
+}
+
+/// The kind of release `dep` makes, also as `release_kind`, or `409`.
+fn release_kind_of(dep: &DeploymentRow) -> Result<(Option<ReleaseKind>, &'static str)> {
     Ok(match release_kind(dep)? {
         k @ ReleaseKind::Publish => (Some(k), "publish"),
         k @ ReleaseKind::Rollback => (Some(k), "rollback"),
@@ -404,11 +428,13 @@ impl AppService {
     ///
     /// Needs `edit` on the app (share links refused). Returns the caller-safe publish change
     /// summary and a `summary_hash` that `publishAppDeployment` can verify before going live.
+    /// `skip_migrations`: for a page that only shows the other changes; it reads no archive.
     pub async fn publish_changes(
         &self,
         ctx: &Context,
         app_id: NodeId,
         deployment_id: Uuid,
+        skip_migrations: bool,
     ) -> Result<PublishSummary> {
         refuse_share_link(ctx)?;
         self.app_node(ctx, app_id).await?;
@@ -443,35 +469,45 @@ impl AppService {
                 &dep,
                 ChangesMode::Review {
                     trash_seq,
-                    migrations: None,
+                    migrations: if skip_migrations {
+                        SummaryMigrations::LeftOut
+                    } else {
+                        SummaryMigrations::Read
+                    },
                 },
             )
             .await?;
+        let summary_hash = if skip_migrations {
+            None
+        } else {
+            Some(
+                self.summary_hash(ctx.tenant, app.node_id, &computed.fingerprint)
+                    .await?,
+            )
+        };
         Ok(PublishSummary {
             deployment_id: dep.id,
             live_deployment_id: app.live_deployment_id,
             release_kind: computed.release_kind,
-            summary_hash: self
-                .summary_hash(ctx.tenant, app.node_id, &computed.fingerprint)
-                .await?,
+            summary_hash,
             changes: computed.changes,
         })
     }
 
     /// `409 summary_stale` unless `expected` is the hash of what publishing `dep` changes now.
-    /// `migrations`: those of `dep` when the caller has read them.
+    /// `migrations`: those of `dep` (none for a rollback and for the live deployment).
     pub(crate) async fn verify_publish_summary_hash(
         &self,
         ctx: &Context,
         app: &AppRow,
         dep: &DeploymentRow,
         trash_seq: i64,
-        migrations: Option<&[PlannedMigration]>,
+        migrations: &[PlannedMigration],
         expected: &str,
     ) -> Result<()> {
         let mode = ChangesMode::Review {
             trash_seq,
-            migrations,
+            migrations: SummaryMigrations::Known(migrations),
         };
         let now = self.compute_publish_changes(ctx, app, dep, mode).await?;
         let hash = self
@@ -508,7 +544,11 @@ impl AppService {
         mode: ChangesMode<'_>,
     ) -> Result<ComputedChanges> {
         let tenant = ctx.tenant;
-        let (release_kind_opt, release_kind_str) = summary_release_kind(app, dep)?;
+        let (release_kind_opt, release_kind_str) = match mode {
+            // An approval of the live deployment is refused, as a release of it.
+            ChangesMode::Approval { .. } => release_kind_of(dep)?,
+            ChangesMode::Review { .. } => summary_release_kind(app, dep)?,
+        };
         let manifest = match mode {
             ChangesMode::Approval { .. } => dep.manifest.clone().unwrap_or(Value::Null),
             ChangesMode::Review { .. } => dep.manifest.clone().ok_or_else(|| {
@@ -756,20 +796,27 @@ impl AppService {
                 removed.dedup();
                 let bound = bound_of(&new_side_map, &old_side);
 
-                let mig_plan = if release_kind_opt == Some(ReleaseKind::Publish)
-                    && has_migrations(&manifest)
-                {
-                    self.plan_review_migrations(
-                        ctx,
-                        dep,
-                        &manifest,
-                        &recorded_targets,
-                        &readable_targets,
-                        migrations,
-                    )
-                    .await?
-                } else {
-                    ReviewMigrationsPlan::default()
+                let known = match migrations {
+                    SummaryMigrations::Read => Some(None),
+                    SummaryMigrations::Known(m) => Some(Some(m)),
+                    SummaryMigrations::LeftOut => None,
+                };
+                let mig_plan = match known {
+                    Some(known)
+                        if release_kind_opt == Some(ReleaseKind::Publish)
+                            && has_migrations(&manifest) =>
+                    {
+                        self.plan_review_migrations(
+                            ctx,
+                            dep,
+                            &manifest,
+                            &recorded_targets,
+                            &readable_targets,
+                            known,
+                        )
+                        .await?
+                    }
+                    _ => ReviewMigrationsPlan::default(),
                 };
                 hidden.add("migrations", "database_manager", mig_plan.hidden_databases);
                 (
@@ -970,7 +1017,8 @@ impl AppService {
         let by_person = reads_yaml
             && ctx.actor.is_user()
             && dep.created_by.is_user()
-            && self.manifest_by_person(ctx, &dep.source).await;
+            // Never "it stays private" because a version could not be read.
+            && self.manifest_by_person_checked(ctx, &dep.source).await?;
         let has_manage = if by_person {
             let d = &self.deps;
             match authz::require(&*d.authz, &*d.nodes, ctx, app.node_id, Role::Manage).await {
@@ -1148,11 +1196,11 @@ impl AppService {
 
         let crossed = list(&changes, "force_across");
         if !crossed.is_empty() {
-            let visible = self
-                .redact_crossed_runs(ctx, &crossed, seen, &mut hidden)
+            // The runs stay as the request stored them: `manage` on their databases is not needed
+            // to approve, so a page that does not know `hidden` must still show them.
+            self.redact_crossed_runs(ctx, &crossed, seen, &mut hidden)
                 .await?;
             changes["force_required"] = json!(true);
-            changes["force_across"] = Value::Array(visible);
         }
         changes["hidden"] = json!(hidden.into_vec());
         Ok(changes)

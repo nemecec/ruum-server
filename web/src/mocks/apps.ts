@@ -1106,13 +1106,15 @@ export const appHandlers: HttpHandler[] = [
     return deploymentView(d, s)
   }),
   // Server-computed publish change summary (`getAppDeploymentChanges`, backlog S-107).
-  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}/changes', ({ params, tenant }) => {
+  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}/changes', ({ params, query, tenant }) => {
     const { s } = findApp(params.node_id, tenant)
     if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading publish changes needs edit on the app.')
     advance(s)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
-    return computeMockPublishSummary(s, d, tenant)
+    const summary = computeMockPublishSummary(s, d, tenant)
+    if (query.get('skip_migrations') !== 'true') return summary
+    return { ...summary, summary_hash: null, changes: { ...summary.changes, migrations: [], planned_columns: [] } }
   }),
   route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, body, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)

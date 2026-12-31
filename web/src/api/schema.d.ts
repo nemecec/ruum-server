@@ -3777,6 +3777,10 @@ export interface paths {
          *
          *     A person's `publishAppDeployment` may send the `summary_hash`; the server then checks again
          *     before it switches live (`409 conflict`, hint `summary_stale`, when something changed since).
+         *
+         *     The table changes are read from the deployment's archive. Few archives are read at the same
+         *     time: a summary waits for its turn, and after 30 seconds it gets `503 unavailable` with
+         *     `Retry-After`. A publish never waits for a summary.
          */
         get: operations["getAppDeploymentChanges"];
         put?: never;
@@ -7514,8 +7518,8 @@ export interface components {
             live_deployment_id: components["schemas"]["Uuid"] | null;
             /** @enum {string} */
             release_kind: "publish" | "rollback" | "live";
-            /** @description Opaque. Send it with `publishAppDeployment`; the server then refuses the publish when it would change something else than this summary (also something hidden). */
-            summary_hash: string;
+            /** @description Opaque. Send it with `publishAppDeployment`; the server then refuses the publish when it would change something else than this summary (also something hidden). `null` with `skip_migrations`. */
+            summary_hash: string | null;
             changes: components["schemas"]["AppPublishChanges"];
         };
         AppHiddenChange: {
@@ -7611,13 +7615,13 @@ export interface components {
             force_required?: boolean;
             /** @description In an approval only, present (`true`) when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`. */
             force?: boolean;
-            /** @description With `force` or `force_required`, the migration runs of the releases that the rollback crosses, newest release first, on databases that the caller may view; the databases keep them. A release with migrations that comes later makes an approval stale. */
+            /** @description With `force` or `force_required`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A summary (`getAppDeploymentChanges`) leaves out those on databases that the caller may not view, an approval lists all of them; `hidden` counts such databases in both. A release with migrations that comes later makes an approval stale. */
             force_across?: {
                 deployment_id: components["schemas"]["Uuid"];
                 database_id: components["schemas"]["Uuid"];
                 name: string;
             }[];
-            /** @description Changes of which the caller may not view a part (a binding target, a database or a folder), counted by kind, with the kind of person to ask. An approval still lists its bindings and its source by the names of app.yaml and by ID. An answer without this key says nothing about hidden changes. */
+            /** @description Changes of which the caller may not view a part (a binding target, a database or a folder), counted by kind, with the kind of person to ask. An approval still lists its bindings, its source and the runs of `force_across` by the names of app.yaml and by ID. An answer without this key says nothing about hidden changes. */
             hidden?: components["schemas"]["AppHiddenChange"][];
         };
         AppApproval: {
@@ -13262,7 +13266,14 @@ export interface operations {
     };
     getAppDeploymentChanges: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `true` for a page that shows only the other changes: the archive is not read,
+                 *     `changes.migrations` and `changes.planned_columns` are empty whatever the version
+                 *     changes, and `summary_hash` is `null`.
+                 */
+                skip_migrations?: boolean;
+            };
             header?: {
                 /**
                  * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for

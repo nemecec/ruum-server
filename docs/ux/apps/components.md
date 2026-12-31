@@ -134,6 +134,8 @@ icon and words (never a colour alone): added (+), removed (−, warning style), 
   the grant, and it works again if a version brings the role back."
 - Tables: "Adds the table *favourites* with *3* columns, in *garden*" / "Changes *2* tables in
   *garden*" with "Show the change (SQL)".
+- Open to everyone (first publish only, both dialogs): "After the publish, anyone on the internet can
+  use this app without signing in." (warning style), with the role of visitors without an account.
 - Log fields: "*2* new log fields" (the list follows in the classification part).
 - Secrets: "*STRIPE_KEY* has no value yet." (danger).
 - Internet addresses: "Can reach only these internet addresses: *api.example.com*" / "Can reach

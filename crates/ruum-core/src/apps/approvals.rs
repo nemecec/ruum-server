@@ -304,6 +304,26 @@ fn needs_database_manage() -> Error {
     )
 }
 
+/// Whether the answer to the decider leaves out table changes ([`AppService::approval_changes_for`]).
+/// With `manage` on every listed database, that is one in the trash.
+fn hides_tables(changes: &Value) -> bool {
+    changes
+        .get("hidden")
+        .and_then(Value::as_array)
+        .is_some_and(|h| h.iter().any(|h| h["kind"] == json!("migrations")))
+}
+
+/// Nobody approves table changes that the page cannot show (review of S-107, N1).
+fn tables_not_shown() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "a database that this publish changes is in the trash, so its changes cannot be shown",
+        )
+        .with_hint("restore the database first (restoreNode)"),
+    )
+}
+
 // ---------------------------------------------------------------------------- the checks
 
 /// What an agent's publish request of a deployment computes ([`AppService::requested`]): the
@@ -1149,6 +1169,14 @@ impl AppService {
         if approve && req.review_rules != Some(REVIEW_RULES) {
             return Err(old_review_page());
         }
+        // Read before any write: a decision that is stored never answers with a failed read, and a
+        // failed read confirms no telemetry field.
+        let changes = self
+            .approval_changes_for(ctx, &a, now, &mut SeenNodes::default())
+            .await?;
+        if approve && hides_tables(&changes) {
+            return Err(tables_not_shown());
+        }
         // The telemetry fields, as confirmAppTelemetryFields (manage, the same rules). A
         // refusal leaves the request pending.
         let confirmed = if telemetry.is_empty() {
@@ -1183,10 +1211,6 @@ impl AppService {
             trash_seq,
             event,
         };
-        // Read before the write: a decision that is stored never answers with a failed read.
-        let changes = self
-            .approval_changes_for(ctx, &a, now, &mut SeenNodes::default())
-            .await?;
         let w = d
             .store
             .decide_approval(ctx, app, id, decision, crate::now())
