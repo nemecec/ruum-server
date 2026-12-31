@@ -283,6 +283,23 @@ EOF
 }
 cap 960Mi; [[ $RC == 0 ]] && has "without a: 2048 MiB to place, 2048 MiB on the other nodes" "the capacity check: the pods that stay with a node do not count when it is away" || bad "check-capacity: $OUT"
 cap 961Mi; [[ $RC == 1 ]] && has "DOES NOT FIT" "one MiB more does not fit" || bad "check-capacity passes: $OUT"
+[[ "$OUT" != *NOTE* ]] || bad "check-capacity: a NOTE without a reason: $OUT"
+# Card CAPACITY: Talos's own requests are back.
+dns() { # dns <cpu of coredns>
+  cat >"$TMP/cap/kubectl" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"get nodes"*) echo '{"items":[{"metadata":{"name":"a"},"status":{"allocatable":{"memory":"2Gi"}}},{"metadata":{"name":"b"},"status":{"allocatable":{"memory":"2Gi"}}}]}' ;;
+  *) echo '{"items":[
+    {"metadata":{"namespace":"kube-system","name":"coredns-1"},"spec":{"nodeName":"a","containers":[{"resources":{"requests":{"cpu":"$1","memory":"70Mi"}}}]},"status":{"phase":"Running"}},
+    {"metadata":{"namespace":"kube-system","name":"kube-proxy-1"},"spec":{"nodeName":"a","containers":[{"resources":{"requests":{"cpu":"20m"}}}]},"status":{"phase":"Running"}},
+    {"metadata":{"namespace":"other","name":"coredns-2"},"spec":{"nodeName":"a","containers":[{"resources":{"requests":{"cpu":"1"}}}]},"status":{"phase":"Running"}}]}' ;;
+esac
+EOF
+  OUT="$(PATH="$TMP/cap:$PATH" KUBECONFIG=/none bash "$STG/ops/check-capacity.sh" 2>&1)"; RC=$?
+}
+dns 100m; [[ $RC == 0 && "$(grep -c NOTE <<<"$OUT")" == 1 ]] && has "NOTE coredns asks for 100m CPU" "the capacity check says when Talos's requests are back" || bad "check-capacity: $OUT"
+dns 20m; [[ $RC == 0 && "$OUT" != *NOTE* ]] && ok "no note for the requests of ours" || bad "check-capacity: $OUT"
 cap 1x; [[ $RC != 0 ]] && ok "an unreadable quantity stops the check" || bad "check-capacity passes with an odd quantity"
 
 # The restore test reads what is in a customer's database through ops/table-digest.sh only; that this runs

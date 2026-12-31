@@ -754,12 +754,20 @@ The servers were not busy: each used about 0.4 to 0.6 of its 2 CPUs and had 1500
 
 **The rule, and its test.** `tests/capacity.sh` (in CI) renders the charts, adds up all requests and proves:
 
-- While nothing rolls out, one build fits next to four awake apps, wherever the pods and the apps are.
-- While one Helm release rolls out, with all its extra pods at once, a build fits while no server has more than two
-  of the four awake apps. With three on one server it can wait for the end of the rollout; a build waits 2 minutes.
+- While nothing else runs, one build fits next to four awake apps, wherever the pods and the apps are.
+- While one of these runs, a build fits while no server has more than two of the four awake apps: the nightly copy of the
+  blobs (`blob-copy`, from 02:30 UTC, at most 4 hours), the migration step of a release, or one Helm release that rolls out, with
+  all its extra pods at once. With three on one server a build can wait for the end of it, but it waits only 2 minutes.
+- **Not proven, and the test prints a NOTE:** a rollout of `charts/ruum` during the nightly copy. So do not release then.
 
-Not in the sum: the short pods of the release checks and of the restore tests, and a server that is down. When you raise
-a request, run the test. With `DATA_CLUSTER=on` it fails: that needs larger servers first.
+"Four awake apps" are four sandbox pods of the default size (250m and 256 MiB, plus gVisor). A job of an app is one more
+such pod, and so is the second pod of an app while its new version starts. An app with a larger size counts for more.
+
+**The rule holds on staging only after the hand steps below.** The test reads the numbers of this repository, not of the
+cluster. `ops/check-capacity.sh` reads the cluster and prints a NOTE when coredns, flannel or kube-proxy asks for more.
+
+Not in the sum: the short pods of the release checks and of the restore tests, the jobs of other people's charts (Zitadel's
+setup), and a server that is down. When you raise a request, run the test. With `DATA_CLUSTER=on` it fails: that needs larger servers first.
 
 **What was measured** (read only, 2026-12-31). "Peak" is the kernel's highest memory of the container since it started,
 page cache included; "over" is that time. "CPU" is the mean over the same time, then the highest value between two readings about
@@ -800,7 +808,7 @@ No limit changed.
 
 **The hand steps** (the orchestrator, once, after the release with the new charts is live). Not during a release and
 not while a build runs. They were not tried on a live cluster yet (read from the code of Talos v1.14.5; the config passes
-`talosctl validate`). Until step 6 is done, flannel, kube-proxy and coredns still ask for 100m, and the rule above does not hold in full.
+`talosctl validate`). Until step 5 is done, flannel, kube-proxy and coredns still ask for 100m, and the rule above does not hold in full.
 
 1. For stg-3 (`10.20.1.13`), look at the change without applying it. It must show only the requests of the two documents, and
    it must not ask for a reboot:
@@ -828,7 +836,9 @@ not while a build runs. They were not tried on a live cluster yet (read from the
    ```
 
 5. Do it. The version is the same, so no other part restarts. Each DaemonSet replaces its pod on one server and goes on when
-   that pod is ready. Open connections stay: the routes and the rules are in the kernel.
+   that pod is ready. Open connections stay: the routes and the rules are in the kernel. At its end the script sets the
+   requests of coredns (`COREDNS_REQUESTS` in `versions.env`): Talos has no setting for them and puts its own 100m back at
+   every run. Its check at the start still prints the three NOTE lines.
 
    ```sh
    deploy/staging/tool.sh bash deploy/staging/ops/upgrade-k8s.sh
@@ -836,17 +846,8 @@ not while a build runs. They were not tried on a live cluster yet (read from the
    deploy/staging/tool.sh kubectl -n kube-system rollout status ds/kube-proxy
    ```
 
-6. coredns. Talos has no setting for its requests, so this is a change of the Deployment. **Every later
-   `ops/upgrade-k8s.sh` puts the 100m back: do this step again after it.**
-
-   ```sh
-   deploy/staging/tool.sh kubectl -n kube-system set resources deployment/coredns --requests=cpu=20m,memory=70Mi
-   deploy/staging/tool.sh kubectl -n kube-system rollout status deployment/coredns
-   ```
-
-7. Check: `deploy/staging/tool.sh kubectl describe nodes` ("Allocated resources") shows the 10m and 20m, and
-   `status.sh --checks` passes.
-8. Bring the OpenTofu state to the same config. The plan must show an update in place of the three machine configs
+6. Check: `deploy/staging/tool.sh bash deploy/staging/ops/check-capacity.sh` prints no NOTE, and `status.sh --checks` passes.
+7. Bring the OpenTofu state to the same config. The plan must show an update in place of the three machine configs
    and nothing else:
 
    ```sh
@@ -854,9 +855,9 @@ not while a build runs. They were not tried on a live cluster yet (read from the
    RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply --infra-only
    ```
 
-**The way back.** Steps 1 to 5 with the requests of before (`"cpu":"100m","memory":"50Mi"` in both patches): one server after the
-other, then the sync, which also gives coredns its 100m again. Then revert the lines in `talos/patches/cluster.yaml` on main
-and do step 8. For the charts: the values of before, and a release.
+**The way back.** Set `COREDNS_REQUESTS=cpu=100m,memory=70Mi` in `versions.env`. Then steps 1 to 5 with the requests of before
+(`"cpu":"100m","memory":"50Mi"` in both patches): one server after the other, then the sync, which also sets coredns. Then revert
+the lines in `talos/patches/cluster.yaml` and `versions.env` on main and do step 7. For the charts: the values of before, and a release.
 
 **An open question for the owner (nothing of it is built).** When no server has room, may Ruum put a preview of the same
 space to sleep? Today the build waits 2 minutes (`KUBE_SCHEDULE_WAIT`) and ends with "not enough resources, try again in

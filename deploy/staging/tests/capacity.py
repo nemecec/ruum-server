@@ -13,9 +13,11 @@ sum(w[i] * need[i]), no spread blocks every server. That is a proof for "it fits
 there is no such proof. A pod that could be split makes the bound a little too strict, never too weak.
 
 Two rules:
-- nothing is rolling out: a build fits wherever the pods and the apps are, also with all apps on one server;
-- one Helm release rolls out, with all its extra pods at once: it fits while no server has more than two
-  of the awake apps.
+- nothing else runs: a build fits wherever the pods and the apps are, also with all apps on one server;
+- one of these runs: it fits while no server has more than two of the awake apps. A CronJob; a step of a
+  release before its rollout (the migration); one Helm release that rolls out, with all its extra pods at
+  once. The CronJobs may run at any time, so they count beside the steps and the rollouts too. The input
+  names the rollouts for which that is not proven ("not_beside_cronjobs"): they get a NOTE.
 """
 import itertools
 import json
@@ -25,7 +27,7 @@ import sys
 
 UNIT = {"": 1, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "k": 10**3, "M": 10**6, "G": 10**9}
 CPU, MEM = 0, 1
-APPS_IN_A_ROLLOUT = 2  # the most awake apps on one server for the second rule
+APPS_BESIDE_OTHERS = 2  # the most awake apps on one server for the second rule
 WEIGHTS = [x / 20 for x in range(1, 161)]
 
 
@@ -68,8 +70,8 @@ def surge(strategy, replicas):
 
 
 def read(docs):
-    """Of one release: requests on every server, pods that can be anywhere, extra pods of a rollout."""
-    every, free, extra = [], [], []
+    """Of one release: requests on every server, pods that can be anywhere, extra pods of a rollout, CronJobs by name."""
+    every, free, extra, timed = [], [], [], {}
     for d in docs:
         kind, spec = d.get("kind"), d.get("spec") or {}
         if kind == "Deployment":
@@ -84,12 +86,12 @@ def read(docs):
         elif kind == "Job":
             extra.append(pod(spec["template"]["spec"]))
         elif kind == "CronJob":
-            extra.append(pod(spec["jobTemplate"]["spec"]["template"]["spec"]))
+            timed[d["metadata"]["name"]] = pod(spec["jobTemplate"]["spec"]["template"]["spec"])
         elif kind == "Cluster":  # CloudNativePG; its job pods have the same request
             free += [req(spec)] * spec["instances"]
         elif "template" in spec or kind in ("Pod", "StatefulSet", "ReplicaSet"):
             sys.exit(f"capacity: cannot count a {kind}")
-    return every, free, extra
+    return every, free, extra, timed
 
 
 def spare(room, app, apps, pods, most):
@@ -118,12 +120,18 @@ def main(path):
     node, build, app = ((cpu(d[k]["cpu"]), mem(d[k]["memory"])) for k in ("node", "build", "app"))
     every = [(cpu(r["cpu"]), mem(r["memory"])) for r in d["system_every"]]
     free = [(cpu(r["cpu"]), mem(r["memory"])) for r in d["system_free"]]
-    rollouts = {}
+    rollouts, timed = {}, {}
     for name, docs in d["releases"].items():
-        e, f_, x = read(docs)
+        e, f_, x, t = read(docs)
         if not e + f_:
             sys.exit(f"capacity: nothing to count in {name}")
         every, free, rollouts[name] = every + e, free + f_, x
+        timed.update(t)
+    steps = {}
+    for name, docs in d["steps"].items():
+        e, f_, steps[name], t = read(docs)
+        if e or f_ or t or not steps[name]:
+            sys.exit(f"capacity: {name} is not a Job")
     fixed = add(*every)
     room = {
         "servers": range(d["servers"]),
@@ -135,14 +143,25 @@ def main(path):
     print(f"     on every server {fixed[0]:.0f}m and {fixed[1]:.0f} MiB; pods that can be anywhere {total[0]:.0f}m and {total[1]:.0f} MiB;")
     print(f"     {d['apps']} apps of {app[0]:.0f}m and {app[1]:.0f} MiB; a build {build[0]:.0f}m and {build[1]:.0f} MiB; a server {node[0]:.0f}m and {node[1]:.0f} MiB")
     failed = False
-    cases = [("nothing rolls out", [], d["apps"])]
-    cases += [(f"{n} rolls out", x, APPS_IN_A_ROLLOUT) for n, x in rollouts.items() if x]
-    for what, extra, most in cases:
+    crons, beside = list(timed.values()), f" while {' and '.join(timed)} runs" if timed else ""
+    alone = d["not_beside_cronjobs"]
+    if set(alone) - set(rollouts):
+        sys.exit(f"capacity: no release {alone}")
+    # (what, extra pods, most apps on a server, must it be proven)
+    cases = [("nothing else runs", [], d["apps"], True)]
+    cases += [(f"{n} runs", [p], APPS_BESIDE_OTHERS, True) for n, p in timed.items()]
+    cases += [(n + beside, x + crons, APPS_BESIDE_OTHERS, True) for n, x in steps.items()]
+    for n, x in rollouts.items():
+        if n in alone:
+            cases.append((f"{n} rolls out", x, APPS_BESIDE_OTHERS, True))
+        if x:
+            cases.append((f"{n} rolls out{beside}", x + crons, APPS_BESIDE_OTHERS, n not in alone))
+    for what, extra, most, must in cases:
         left, spread, why = spare(room, app, d["apps"], free + extra, most)
         good = left > 0
-        failed |= not good
+        failed |= must and not good
         print(
-            f"{'ok  ' if good else 'FAIL'} {what}, at most {most} awake apps on a server: "
+            f"{'ok  ' if good else 'FAIL' if must else 'NOTE'} {what}, at most {most} awake apps on a server: "
             f"{'a build fits on a server' if good else 'A BUILD MAY NOT FIT'}"
             f" (spare {left:.0f}; the tightest: apps {'+'.join(map(str, spread))}, short of {', '.join(why)})"
         )
