@@ -1221,6 +1221,33 @@ an hour, and a space at most 500 (`429 rate_limited`), as for share mails.
 valid is a `400`. Before each later page the caller must still be an admin. The whole export ends after 10
 minutes; the client then sees a cut answer, and asks for a shorter time.
 
+**Always-on apps (card LR-5a; off by default, the numbers are provisional).** `RUUM_APPS_ALWAYS_ON=on`
+starts the keeper (`ruum_core::apps::keeper`) in a server process. It keeps one instance of an app running
+without a visitor when `resources.min_instances` of its live version is above 0. A publish still refuses that
+number until card LR-5b, so today no app is kept.
+
+- The keeper of each server looks every 30 s. It touches a running instance every 3 minutes. It starts one
+  that sleeps or ended, also after a publish and after a restart of the server.
+- **The instance keeps its idle timer.** So when the keeper is off, or the version is no longer live, the
+  instance sleeps after its idle time.
+- **Who is kept:** the plan allows it (Team), and only the oldest always-on app of the space that may run now
+  by the rule above. An app in the trash or over a cap takes no place. This is asked again before each start, so
+  a restore, a rollback or a smaller plan does not go around it. Previews are never kept.
+- The servers share the slot of a request's start, so two of them make one instance. A process does at most 5
+  starts at a time.
+- **Waits:** a crash loop waits as for requests (10 s, 30 s, 2 min, then 5 min). A start that fails waits the
+  same times in its process. An instance that is unhealthy for 5 minutes is replaced, with the same waits.
+- When the store or the runtime does not answer, nothing changes in that round.
+- **A lost node:** its pod counts as running until Kubernetes deletes it (about 5 minutes) and one minute more.
+  Then the app starts elsewhere. When many nodes do not answer, Kubernetes deletes later. Then the replacement
+  after 5 unhealthy minutes can come first, and the old process can still write until it is cut off or ends.
+  Card LR-5b tests this on staging before the setting goes on.
+- **Limits, for card LR-5b:** the waits after a failed start or an unhealthy instance are kept per process and per
+  version, so a publish or a restart of the server begins them again. A replacement whose start also fails counts
+  twice. A start that does not get healthy holds one of the 5 turns for up to 65 s, so many such apps delay the
+  starts of the others. In a workspace with more than 100 always-on apps the later ones are not kept.
+- **The cost:** the log line `an always-on app started` names each start and wake. A summary comes every hour.
+
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when

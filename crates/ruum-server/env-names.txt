@@ -83,6 +83,9 @@ RUUM_APPS_DOMAIN optional
 # `true`: the sweeper also ends the previews that the release before PUBLISH-2 left in running, and
 # their stored files go. Off by default: it only counts them. The owner decides.
 RUUM_APPS_END_OLD_PREVIEWS optional
+# `on`: the keeper of always-on apps runs (card LR-5a; ruum-core apps::keeper, wiring.rs). Off by
+# default. No app can ask for it before card LR-5b.
+RUUM_APPS_ALWAYS_ON optional
 # Custom domains (card W-5; ruum-core apps::domains): server switch (default off), CNAME edge
 # target, extra forbidden domains, and optional DNS resolver server list.
 RUUM_APPS_CUSTOM_DOMAINS optional

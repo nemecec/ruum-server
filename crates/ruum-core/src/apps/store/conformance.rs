@@ -4457,6 +4457,89 @@ async fn only_live_deployments_have_jobs(h: &dyn Harness) {
     assert_eq!(got, want);
 }
 
+/// The keeper's list (card LR-5a): only the live deployment of a server app that asks for an instance
+/// that always runs, in pages over every tenant, the oldest app of a tenant first.
+async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
+    let s = h.store();
+    let asks = |app, env, state, manifest: Value| NewDeployment {
+        manifest: Some(manifest),
+        ..deployment(app, env, state)
+    };
+    let live = |app, manifest| asks(app, Environment::Live, DeploymentState::Live, manifest);
+    let min =
+        |n: u32| serde_json::json!({ "runtime": "node22", "resources": { "min_instances": n } });
+    let mut want = Vec::new();
+    let mut tenants = Vec::new();
+    for _ in 0..2 {
+        let (t, u) = h.tenant().await;
+        let c = ctx(t, u);
+        tenants.push(t);
+        let mut apps = Vec::new();
+        for i in 0..9 {
+            let node = h.app_node(t, u).await;
+            s.insert_app(&c, app(node, &unique(&format!("always{i}"))))
+                .await
+                .unwrap()
+                .unwrap();
+            apps.push(node);
+        }
+        // The newer app first: the order is the age of the app, not of the release.
+        let newer = s
+            .insert_deployment(&c, live(apps[1], min(2)))
+            .await
+            .unwrap();
+        s.insert_deployment(&c, live(apps[0], min(1)))
+            .await
+            .unwrap();
+        let second = s
+            .insert_deployment(&c, live(apps[0], min(1)))
+            .await
+            .unwrap();
+        want.push((t, apps[0], second.id));
+        want.push((t, apps[1], newer.id));
+        // A preview only; a release that no longer asks; none; no server; no number.
+        let preview = asks(
+            apps[2],
+            Environment::Preview,
+            DeploymentState::Ready,
+            min(1),
+        );
+        s.insert_deployment(&c, preview).await.unwrap();
+        s.insert_deployment(&c, live(apps[3], min(1)))
+            .await
+            .unwrap();
+        s.insert_deployment(&c, live(apps[3], min(0)))
+            .await
+            .unwrap();
+        let none = serde_json::json!({ "runtime": "node22" });
+        s.insert_deployment(&c, live(apps[4], none)).await.unwrap();
+        let mut site = min(1);
+        site["runtime"] = "static".into();
+        s.insert_deployment(&c, live(apps[5], site)).await.unwrap();
+        let mut null = min(1);
+        null["resources"]["min_instances"] = Value::Null;
+        s.insert_deployment(&c, live(apps[6], null)).await.unwrap();
+        // The schema takes 1.0 for an integer. Postgres sorts `true` above every number.
+        let mut float = min(1);
+        float["resources"]["min_instances"] = serde_json::json!(1.0);
+        let float = s.insert_deployment(&c, live(apps[7], float)).await.unwrap();
+        want.push((t, apps[7], float.id));
+        let mut yes = min(1);
+        yes["resources"]["min_instances"] = true.into();
+        s.insert_deployment(&c, live(apps[8], yes)).await.unwrap();
+    }
+    want.sort();
+    let mut got = Vec::new();
+    let mut after = None;
+    while let Some(a) = s.always_on_apps(after, 1).await.unwrap().pop() {
+        after = Some((a.tenant_id, a.app_id));
+        if tenants.contains(&a.tenant_id) {
+            got.push((a.tenant_id, a.app_id, a.deployment_id));
+        }
+    }
+    assert_eq!(got, want);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -4492,6 +4575,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     release_runs_are_records_of_their_app(h).await;
     image_heals_begin_once_within_their_bound(h).await;
     only_live_deployments_have_jobs(h).await;
+    only_live_server_apps_are_always_on(h).await;
     version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h).await;
     the_last_versions_are_the_last_ones_that_were_live(h).await;
     a_request_of_a_server_that_is_behind_keeps_its_version(h).await;
@@ -7534,6 +7618,68 @@ pub(crate) mod tests {
         assert!(first.contains("sandbox_slots_instance_idx"), "{first}");
         assert!(!first.contains("Seq Scan on sandbox_slots"), "{first}");
         assert!(!first.contains("Rows Removed by Filter"), "{first}");
+    }
+
+    /// Card LR-5a: a page of the always-on apps reads the partial index of migration 0106 from the
+    /// cursor on, also in a generic plan: no deployment that asks for nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_always_on_apps_uses_its_partial_index(pool: sqlx::PgPool) {
+        use crate::apps::store::postgres::always_on_apps_sql;
+        let (t, u) = pg_tenant(&pool).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        let mut want = Vec::new();
+        for i in 0..600 {
+            let n = pg_app_node(&pool, t, u).await;
+            store
+                .insert_app(&c, app(n, &unique("always-plan")))
+                .await
+                .unwrap()
+                .unwrap();
+            let min = u32::from(i % 60 == 0);
+            let d = NewDeployment {
+                manifest: Some(
+                    serde_json::json!({ "runtime": "node22", "resources": { "min_instances": min } }),
+                ),
+                ..deployment(n, Environment::Live, DeploymentState::Live)
+            };
+            store.insert_deployment(&c, d).await.unwrap();
+            if min > 0 {
+                want.push((t, n));
+            }
+        }
+        sqlx::query("analyze app_deployments, apps")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cursor = want[4];
+        let page = store.always_on_apps(Some(cursor), 3).await.unwrap();
+        let page: Vec<_> = page.iter().map(|a| (a.tenant_id, a.app_id)).collect();
+        assert_eq!(page, want[5..8]);
+        let late = generic_plan_in(
+            pg_system(&pool).await,
+            &always_on_apps_sql(true),
+            "bigint, uuid, uuid",
+            &format!("3, '{}', '{}'", cursor.0.0, cursor.1.0),
+        )
+        .await;
+        assert!(late.contains("app_deployments_always_on_idx"), "{late}");
+        assert!(
+            late.lines()
+                .any(|l| l.contains("Index Cond:") && l.contains("$2")),
+            "the cursor is not an index bound:\n{late}"
+        );
+        let first = generic_plan_in(
+            pg_system(&pool).await,
+            &always_on_apps_sql(false),
+            "bigint",
+            "3",
+        )
+        .await;
+        for plan in [late, first] {
+            assert!(plan.contains("app_deployments_always_on_idx"), "{plan}");
+            assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
+        }
     }
 
     /// Card LR-4: migration 0103 after a build that was interrupted. The broken index stops the next

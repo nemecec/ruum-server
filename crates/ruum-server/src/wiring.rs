@@ -596,6 +596,11 @@ pub fn install_apps(
             ));
         // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1; card LR-4).
         tokio::spawn(directory.clone().run_sweeper(SANDBOX_SWEEP_EVERY));
+        let always_on = std::env::var("RUUM_APPS_ALWAYS_ON").ok();
+        if let Some(keeper) = keeper(services, &directory, idle, always_on.as_deref()) {
+            tracing::info!("always-on apps: the keeper runs (card LR-5a)");
+            tokio::spawn(keeper.run());
+        }
         let directory = Arc::new(directory);
         services.apps.set_sandbox_release_notice(directory.clone());
         services.sandboxes = Some(directory);
@@ -875,6 +880,26 @@ async fn mirror_base(builder: Arc<ruum_runtime::builder::kube::KubeBuilder>) {
 fn cfg_record_key(hex: &str) -> anyhow::Result<ruum_runtime::kube::RecordKey> {
     ruum_runtime::kube::RecordKey::from_hex(hex)
         .map_err(|e| anyhow::anyhow!("RUUM_KUBE_RECORD_KEY_FILE: {e}"))
+}
+
+/// The keeper of always-on apps, when the setting `RUUM_APPS_ALWAYS_ON` is `on` (card LR-5a; off by
+/// default). `idle`: the idle time of the instances.
+fn keeper(
+    services: &Services,
+    directory: &ruum_core::apps::sandboxes::SandboxDirectory,
+    idle: std::time::Duration,
+    setting: Option<&str>,
+) -> Option<ruum_core::apps::keeper::Keeper> {
+    use ruum_core::apps::keeper::{Keeper, KeeperSettings};
+    setting
+        .is_some_and(ruum_core::apps::domains::parse_switch)
+        .then(|| {
+            Keeper::new(
+                directory.clone(),
+                services.apps.always_on_plans(),
+                KeeperSettings::for_idle(idle),
+            )
+        })
 }
 
 /// The sandbox directory over the Kubernetes driver: the gateway reaches a running pod at its
@@ -1378,6 +1403,31 @@ mod tests {
             access_key_id: "test-key".into(),
             secret_access_key: "test-secret".into(),
             force_path_style: true,
+        }
+    }
+
+    /// Card LR-5a: no keeper runs unless the setting says `on`.
+    #[tokio::test]
+    async fn the_keeper_is_off_by_default() {
+        use ruum_core::apps::{run_gate::RunGate, sandboxes::SandboxDirectory};
+        use ruum_core::runtime::{MemoryDriver, MemoryRegistry, MemoryUsage};
+        let services = Services::in_memory();
+        let store = Arc::new(ruum_core::apps::store::memory::MemoryAppStore::new(None));
+        let driver = MemoryDriver::new(MemoryRegistry::new(), Arc::new(MemoryUsage::new()));
+        let directory = SandboxDirectory::new(
+            RunGate::uncapped(store),
+            Arc::new(driver),
+            Arc::new(|_| None),
+        );
+        let idle = std::time::Duration::from_secs(900);
+        for (setting, runs) in [
+            (None, false),
+            (Some(""), false),
+            (Some("off"), false),
+            (Some("on"), true),
+        ] {
+            let keeper = keeper(&services, &directory, idle, setting);
+            assert_eq!(keeper.is_some(), runs, "{setting:?}");
         }
     }
 

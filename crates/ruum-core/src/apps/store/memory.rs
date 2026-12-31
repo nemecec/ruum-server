@@ -1217,6 +1217,41 @@ impl AppStore for MemoryAppStore {
         Ok(out)
     }
 
+    async fn always_on_apps(
+        &self,
+        after: Option<(TenantId, NodeId)>,
+        limit: u32,
+    ) -> Result<Vec<AlwaysOn>> {
+        #[cfg(test)]
+        if self
+            .faults
+            .sandbox_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the store failed (test)".into()));
+        }
+        let st = self.st();
+        let mut out: Vec<AlwaysOn> = st
+            .apps
+            .values()
+            .filter(|a| after.is_none_or(|c| (a.tenant_id, a.node_id) > c))
+            .filter_map(|a| st.deployments.get(&(a.tenant_id, a.live_deployment_id?)))
+            .filter(|d| {
+                d.environment == Environment::Live
+                    && d.state == DeploymentState::Live
+                    && crate::apps::keeper::asks_always_on(d.manifest.as_ref())
+            })
+            .map(|d| AlwaysOn {
+                tenant_id: d.tenant_id,
+                app_id: d.app_node_id,
+                deployment_id: d.id,
+            })
+            .collect();
+        out.sort_by_key(|a| (a.tenant_id, a.app_id));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,
