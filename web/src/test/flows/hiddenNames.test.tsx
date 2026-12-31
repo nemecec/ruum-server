@@ -99,6 +99,17 @@ describe('names with hidden characters', () => {
     await waitFor(() => expect(seen.find((r) => r.method === 'POST' && r.path.endsWith('/role-grants'))?.body).toMatchObject({ role: RAW }))
   })
 
+  it('are marked in the question before an app opens to everyone', async () => {
+    appState(appIds.app) // The mock adds the app node on first use.
+    node(appIds.app).name = RAW
+    db.tenants.find((m) => m.tenant.id === ids.team)!.tenant.name = `Team ${RAW}`
+    const { user } = renderApp(`${team}/apps/${appIds.app}/settings`)
+    await user.click(await screen.findByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await screen.findByRole('dialog', { name: `Open ${SHOWN} to everyone on the internet?` })
+    expect(d.textContent).not.toContain('\u202E')
+  })
+
   it('are marked in the admin console', async () => {
     db.tenants.find((m) => m.tenant.id === ids.team)!.tenant.name = RAW
     setPlatformAdmin(true)

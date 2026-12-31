@@ -45,26 +45,29 @@ function grantableRoles(mine: Schemas['Role'] | null | undefined): Schemas['Role
   return roles.filter((_, i) => i <= top)
 }
 
-/** The name of a grantee, never an ID, as it is shown: hidden characters are marked. `spaceName` is marked already. */
-function granteeName(g: Schemas['ShownGrantee'], names: Names, spaceName: string, grantId?: string): string {
+/**
+ * The name of a grantee, never an ID, as it is shown: hidden characters are marked. `spaceName` is
+ * marked already. `typed` is the address that this person typed for the grant (`grantEmails`).
+ */
+function granteeName(g: Schemas['ShownGrantee'], names: Names, spaceName: string, typed: string | undefined): string {
   switch (g.type) {
     case 'user': {
       const name = g.display_name ?? names.person(g.id)?.name
-      return shownName(name || g.email || (grantId && grantEmails()[grantId]) || t('share.outsider'))
+      return shownName(name || g.email || typed || t('share.outsider'))
     }
     case 'email':
       // The server leaves the address out for a caller who may not see it.
-      return shownName(g.email ?? (grantId ? grantEmails()[grantId] : undefined) ?? t('share.outsider'))
+      return shownName(g.email ?? typed ?? t('share.outsider'))
     case 'tenant_members':
       return t('share.everyone', { space: spaceName })
   }
 }
 
 /** The second line of a grantee: the email under a name, or "Invited, not joined yet". */
-function granteeDetail(g: Schemas['ShownGrantee'], names: Names, grantId: string): string | null {
+function granteeDetail(g: Schemas['ShownGrantee'], names: Names, typed: string | undefined): string | null {
   if (g.type === 'email') return t('share.invitedNotJoined')
   if (g.type === 'user') {
-    const email = g.email ?? names.person(g.id)?.email ?? grantEmails()[grantId]
+    const email = g.email ?? names.person(g.id)?.email ?? typed
     const name = g.display_name ?? names.person(g.id)?.name
     return name && email ? shownName(email) : null
   }
@@ -254,7 +257,8 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
   // Share links never give manage, and never more than the caller has.
   const linkGrantable = linkRoles.filter((r) => grantable.includes(r))
   const owner = names.person(node.owner_id)
-  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, g.id)
+  const typedEmail = (g: Schemas['Grant']) => grantEmails(me.user.id)[g.id]
+  const nameOf = (g: Schemas['Grant']) => granteeName(g.grantee, names, spaceName, typedEmail(g))
 
   async function run(action: () => Promise<unknown>, done: string, reload: () => void): Promise<boolean> {
     setError(undefined)
@@ -320,7 +324,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                 setError(e)
                 return false
               }
-              if (target.kind === 'email' && res.grant.grantee.type === 'email') rememberGrantEmail(res.grant.id, target.email)
+              if (target.kind === 'email' && res.grant.grantee.type === 'email') rememberGrantEmail(me.user.id, res.grant.id, target.email)
               grants.reload()
               // The answer says who got the share.
               const got = res.grant.grantee
@@ -404,7 +408,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
                 )}
                 {page.items.map((g) => {
                   const name = nameOf(g)
-                  const detail = granteeDetail(g.grantee, names, g.id)
+                  const detail = granteeDetail(g.grantee, names, typedEmail(g))
                   const mine = g.grantee.type === 'user' && g.grantee.id === me.user.id
                   const member = g.grantee.type === 'user' ? people.data?.byId.get(g.grantee.id) : undefined
                   // A person outside the space can't open the item until they join it.

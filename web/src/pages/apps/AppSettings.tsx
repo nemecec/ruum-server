@@ -188,7 +188,7 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
       const body: Schemas['UpdateAppSettingsRequest'] =
         app.settings.public_role == null && manifestRole != null ? { access: 'public', public_role: manifestRole } : { access: 'public' }
       await updateSettings(app.node.id, body)
-      toast(t('apps.manifestAccess.done', { app: app.node.name }))
+      toast(t('apps.manifestAccess.done', { app: shownName(app.node.name) }))
       onChanged()
     } catch (e) {
       setError(e)
@@ -214,11 +214,11 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
       }
     >
       <Stack gap={2}>
-        <Text>{t('apps.manifestAccess.asks', { app: app.node.name })}</Text>
+        <Text>{t('apps.manifestAccess.asks', { app: shownName(app.node.name) })}</Text>
         {notApproved ? (
-          <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
+          <Text>{t('apps.error.publicNotApproved', { space: shownName(tenant.name) })}</Text>
         ) : notAdmin ? (
-          <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
+          <Text>{t('apps.error.publicNotOwner', { space: shownName(tenant.name) })}</Text>
         ) : canSwitch ? (
           <>
             <Text>{t('apps.settings.public.text')}</Text>
@@ -341,11 +341,11 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
               : t('apps.settings.publicRole.none')}
         </Text>
         {notApproved ? (
-          <Note id="public-why">{t('apps.error.publicNotApproved', { space: tenant.name })}</Note>
+          <Note id="public-why">{t('apps.error.publicNotApproved', { space: shownName(tenant.name) })}</Note>
         ) : notAdmin ? (
-          <Note id="public-why">{t('apps.error.publicNotOwner', { space: tenant.name })}</Note>
+          <Note id="public-why">{t('apps.error.publicNotOwner', { space: shownName(tenant.name) })}</Note>
         ) : null}
-        {!canChange && <Text tone="muted" size="sm">{t('apps.settings.readOnly', { app: app.node.name })}</Text>}
+        {!canChange && <Text tone="muted" size="sm">{t('apps.settings.readOnly', { app: shownName(app.node.name) })}</Text>}
         <AppErrorNote error={error} space={tenant.name} />
         {canChange && (
           <Actions align="start">
@@ -357,7 +357,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
       </Stack>
       {confirm && (
         <ConfirmDialog
-          title={t('apps.settings.public.title', { app: app.node.name })}
+          title={t('apps.settings.public.title', { app: shownName(app.node.name) })}
           message={
             <Stack gap={3}>
               <Text>
@@ -775,7 +775,7 @@ function SecretsCard({ app }: { app: App }) {
         <Text tone="muted" size="sm">
           {t('apps.secrets.namesOnly')}
         </Text>
-        {!canChange && <Text tone="muted" size="sm">{t('apps.secrets.readOnly', { app: app.node.name })}</Text>}
+        {!canChange && <Text tone="muted" size="sm">{t('apps.secrets.readOnly', { app: shownName(app.node.name) })}</Text>}
       </Stack>
       {asking && (
         <ConfirmDialog
@@ -807,7 +807,7 @@ function AddressCard({ app, domainsApproved }: { app: App; domainsApproved: bool
         {app.my_permissions?.configure && <MovedFromSection app={app} />}
         <h3>{t('apps.domains')}</h3>
         <Text tone="muted" size="sm">
-          {domainsApproved ? t('apps.domains.later') : t('apps.domains.notApproved', { space: tenant.name })}
+          {domainsApproved ? t('apps.domains.later') : t('apps.domains.notApproved', { space: shownName(tenant.name) })}
         </Text>
       </Stack>
     </Card>
@@ -864,13 +864,13 @@ function MovedFromSection({ app }: { app: App }) {
     <Stack gap={2}>
       <h3>{t('apps.moved')}</h3>
       <Text tone="muted" size="sm">
-        {t('apps.moved.help', { app: app.node.name })}
+        {t('apps.moved.help', { app: shownName(app.node.name) })}
       </Text>
       <Loaded state={former}>
         {() => (
           <Stack gap={2}>
             {mine.length > 0 && (
-              <List aria-label={t('apps.moved.list', { app: app.node.name })}>
+              <List aria-label={t('apps.moved.list', { app: shownName(app.node.name) })}>
                 {mine.map((a) => (
                   <ListRow key={a.slug}>
                     <Row gap={2}>

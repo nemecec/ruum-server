@@ -17,9 +17,11 @@ import { ids, personal, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
 const KEPT = 'ruum.invitationToken'
+const TYPED = 'ruum.grantEmails'
 
 afterEach(() => {
   sessionStorage.clear()
+  localStorage.removeItem(TYPED)
   checked.clear()
   window.history.replaceState(null, '', '/')
 })
@@ -71,7 +73,34 @@ describe('the token of an invitation link', () => {
     expect(await screen.findByRole('button', { name: 'Join Lovelace Lab' })).toBeInTheDocument()
   })
 
-  it('is forgotten at "Not now" and at an ended invitation', async () => {
+  it.each([
+    ['demo-expired', 'The invitation to Lovelace Lab has ended'],
+    ['demo-revoked', "This invitation doesn't work any more"],
+    ['unknown-token', "This invitation doesn't work any more"],
+  ])('is forgotten at an ended invitation (%s)', async (token, title) => {
+    sessionStorage.setItem(KEPT, token)
+    const first = renderApp('/invitations/accept')
+    expect(await screen.findByRole('heading', { name: title })).toBeInTheDocument()
+    expect(sessionStorage.getItem(KEPT)).toBeNull()
+    first.unmount()
+    renderApp('/invitations/accept')
+    expect(await screen.findByRole('heading', { name: 'Open the invitation link again' })).toBeInTheDocument()
+  })
+
+  it('still works after a sign-in when the page opened without a session', async () => {
+    db.signedIn = false
+    rememberGrantEmail(ids.charles, 'g1', 'typed@example.com')
+    const first = renderApp('/invitations/accept#token=demo-invite')
+    await screen.findByRole('heading', { name: 'Sign in to Ruum' })
+    await waitFor(() => expect(localStorage.getItem(TYPED)).toBeNull())
+    expect(sessionStorage.getItem(KEPT)).toBe('demo-invite')
+    first.unmount()
+    db.signedIn = true
+    renderApp('/invitations/accept')
+    expect(await screen.findByRole('button', { name: 'Join Lovelace Lab' })).toBeInTheDocument()
+  })
+
+  it('is forgotten at "Not now"', async () => {
     const seen = recordRequests()
     const { user, router } = renderApp('/invitations/accept#token=demo-invite')
     await user.click(await screen.findByRole('link', { name: 'Not now' }))
@@ -149,13 +178,13 @@ describe('what a session leaves', () => {
     setPlatformAdmin(true)
     rememberSpaceNames([{ node: { tenant_id: ids.guest }, tenant_name: 'Engine Works' }] as never)
     checked.add(ids.notes)
-    rememberGrantEmail('g1', 'charles@example.com')
+    rememberGrantEmail(ids.ada, 'g1', 'charles@example.com')
     sessionStorage.setItem(KEPT, 'demo-invite')
   }
   async function expectClean() {
     expect(knownSpaceName(ids.guest)).toBeUndefined()
     expect(checked.size).toBe(0)
-    expect(grantEmails()).toEqual({})
+    expect(localStorage.getItem(TYPED)).toBeNull()
     expect(sessionStorage.getItem(KEPT)).toBeNull()
     expect(screen.queryByText('Moved notes.md to the trash.')).not.toBeInTheDocument()
     // The next person is asked for again, and no call names the space of the last one.
@@ -210,11 +239,54 @@ describe('what a session leaves', () => {
     server.use(http.post('*/v1/auth/logout', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
     const { user, assign } = renderApp(`${personal}/files`)
     await signOutButton()
-    rememberGrantEmail('g1', 'charles@example.com')
+    rememberGrantEmail(ids.ada, 'g1', 'charles@example.com')
     await user.click(await signOutButton())
     expect((await screen.findAllByText(/went wrong|try again/i)).length).toBeGreaterThan(0)
     expect(assign).not.toHaveBeenCalled()
-    expect(grantEmails()).toEqual({ g1: 'charles@example.com' })
+    expect(grantEmails(ids.ada)).toEqual({ g1: 'charles@example.com' })
+  })
+})
+
+describe('the addresses that a person typed for a share', () => {
+  const grantId = '0190a000-0000-7000-8000-000000000701'
+  /** Opens the share dialog of a file whose share names nobody: the server left the person out. */
+  async function openShare() {
+    db.grants.find((g) => g.id === grantId)!.grantee = { type: 'user', id: '0190a000-0000-7000-8000-0000000000ff' }
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('button', { name: 'Details of notes.md' }))
+    await user.click(within(await screen.findByRole('region', { name: 'notes.md' })).getByRole('button', { name: 'Share' }))
+    const d = await screen.findByRole('dialog', { name: 'Share notes.md' })
+    return within(d).findByRole('region', { name: 'People with access' })
+  }
+
+  it('show to that person', async () => {
+    rememberGrantEmail(ids.ada, grantId, 'typed@example.com')
+    expect(await within(await openShare()).findByText('typed@example.com')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['of another person', () => rememberGrantEmail(ids.charles, grantId, 'typed@example.com')],
+    ['kept without a person', () => localStorage.setItem(TYPED, JSON.stringify({ [grantId]: 'typed@example.com' }))],
+  ])('go when a person signs in: those %s', async (_, keep) => {
+    keep()
+    expect(await within(await openShare()).findByText('A person outside this space')).toBeInTheDocument()
+    expect(screen.queryByText('typed@example.com')).not.toBeInTheDocument()
+    expect(localStorage.getItem(TYPED)).toBeNull()
+  })
+
+  it('go when the session ended before the page opened', async () => {
+    db.signedIn = false
+    rememberGrantEmail(ids.ada, grantId, 'typed@example.com')
+    renderApp(`${personal}/files`)
+    await screen.findByRole('heading', { name: 'Sign in to Ruum' })
+    expect(localStorage.getItem(TYPED)).toBeNull()
+  })
+
+  it('never mix with those of the person before', () => {
+    rememberGrantEmail(ids.charles, 'g1', 'one@example.com')
+    rememberGrantEmail(ids.ada, 'g2', 'two@example.com')
+    expect(grantEmails(ids.ada)).toEqual({ g2: 'two@example.com' })
+    expect(grantEmails(ids.charles)).toEqual({})
   })
 })
 
