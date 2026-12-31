@@ -266,7 +266,8 @@ case "$all" in
   *" wait "*) : ;;
   *"get cronjob blob-copy"*) echo '{"spec":{"jobTemplate":{"spec":{"backoffLimit":2,"template":{"spec":{"containers":[{"name":"rclone","args":["exec rclone copy hetzner:ruum-staging-blobs-x secure: --checksum"],"env":[{"name":"HOME","value":"/tmp"}]}]}}}}}}' ;;
   "-n data create -f -"*) kind="$(sed -n 's/^kind: //p')"
-    if [[ "$kind" == Lease && -e "$RT/busy" ]]; then echo "already exists" >&2; exit 1; fi
+    if [[ "$kind" == Lease && -e "$RT/busy" ]]; then echo 'Error from server (AlreadyExists): error when creating "STDIN": leases.coordination.k8s.io "pg-restore-test" already exists' >&2; exit 1; fi
+    if [[ "$kind" == Lease && -e "$RT/no-right" ]]; then echo 'Error from server (Forbidden): leases.coordination.k8s.io is forbidden' >&2; exit 1; fi
     echo "$kind" >>"$RT/created" ;;
   *"get lease"*) printf '2026-12-31T00:00:00.000000Z' ;;
   *"-n ops create -f -"*) cat >"$RT/job.json" ;;
@@ -314,6 +315,8 @@ grep 'delete cluster' "$RT/deleted" | grep -vqE 'delete cluster -l ruum.space/re
 # Card CISAFE: one run at a time.
 rtest "a run next to another one stops before it writes the marker" "another run is active" busy x
 [[ ! -e "$RT/marker" && ! -e "$RT/created" ]] && ok "restore test: a second run changes nothing of the first" || bad "restore test: a second run writes next to the first"
+rtest "a Lease that cannot be made for another reason stops the run and shows that reason" "cannot take the Lease pg-restore-test: Error from server (Forbidden)" no-right x
+grep -q 'another run\|delete lease' "$RT/out" || [[ -e "$RT/marker" || -e "$RT/created" ]] && bad "restore test: an error of the API is called another run, or the run goes on" || ok "restore test: an error of the API is not called another run"
 grep -A12 'name: pg-restore-from-operator' "$STG/charts/platform/templates/networkpolicies.yaml" | grep -qF 'kubernetes.io/metadata.name: cnpg-system' &&
   ok "restore test: the operator reaches pg-restore through the default deny" || bad "restore test: no network policy lets the operator reach pg-restore"
 grep -qF 'NOT TESTED' "$STG/ops/status-steps.sh" && ok "status.sh says NOT TESTED without a passed restore test" || bad "status.sh does not show the restore test"
@@ -324,7 +327,8 @@ unpinned() { grep -HnE '^[[:space:]]*(- )?uses:' "$1"/*.yml | grep -vE 'uses: (\
 [[ -z "$(unpinned "$wf")" ]] && ok "every action of the workflows is pinned by its commit" || bad "actions without a commit: $(unpinned "$wf" | sed 's/.*workflows.//')"
 mkdir -p "$TMP/wf"; printf 'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v5\n' >"$TMP/wf/x.yml"
 [[ -n "$(unpinned "$TMP/wf")" ]] && ok "the pin check refuses a tag" || bad "the pin check accepts a tag"
-grep -v '^ *#' "$wf/images.yml" | grep -qE 'cache-(from|to):|type=gha|actions/cache|rust-cache' && bad "images.yml uses a cache that ci.yml can write, and signs the result" || ok "images.yml builds the signed images without a shared cache"
+# The caches inside the actions of images.yml: tests/workflows.sh.
+grep -v '^ *#' "$wf/images.yml" | grep -qE 'cache-(from|to):|type=gha|actions/cache|rust-cache' && bad "images.yml uses a cache that ci.yml can write, and signs the result" || ok "images.yml names no shared cache for the signed images"
 grep -q 'No backups yet' "$wf"/*.yml && bad "a workflow still has the green placeholder of the restore test" || ok "no workflow reports a restore test that did not run"
 
 [[ $failed == 0 ]] && echo "ops9 tests: all passed" || echo "ops9 tests: FAILED"

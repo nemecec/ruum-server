@@ -31,6 +31,7 @@ n=$(($(cat "$T/n" 2>/dev/null || echo 0) + 1)); echo "$n" >"$T/n"
 case "$ANSWER" in
   policy) echo "The pods \"x\" is invalid: : ValidatingAdmissionPolicy 'ruum-builds-shape' with binding 'ruum-builds-shape' denied request: no" >&2 ;;
   security) echo 'Error from server (Forbidden): pods "x" is forbidden: violates PodSecurity "restricted:latest": host namespaces' >&2 ;;
+  class) echo 'Error from server (Forbidden): pods "x" is forbidden: pod rejected: RuntimeClass "runc" not found' >&2 ;;
   down) echo "The connection to the server 127.0.0.1:16443 was refused - connection refused" >&2 ;;
   rights) echo 'Error from server (Forbidden): pods is forbidden: User "x" cannot create resource "pods" in API group ""' >&2 ;;
   admits) echo created; exit 0 ;;
@@ -38,8 +39,9 @@ esac
 exit 1
 FAKE
 bcheck() { rm -f "$TMP/n"; run env ANSWER="$1" KUBE_READ_PAUSE=0 KUBE_READ_TRIES=2 bash "$STG/ops/build-check.sh"; }
-for a in policy security; do
-  bcheck $a; [[ $rc == 0 && "$(grep -c '^PASS' <<<"$out")" == 22 ]] && ok "build-check: a refusal by a rule ($a) passes" || { bad "build-check: a refusal by a rule ($a) (exit $rc)"; tail_out; }
+for a in "policy:admission policy" "security:pod security level" "class:no such runtime class"; do
+  by="${a#*:}" a="${a%%:*}"
+  bcheck $a; [[ $rc == 0 && "$(grep -c '^PASS' <<<"$out")" == 22 && "$(grep -c "^PASS ruum-builds refuses .* ($by)\$" <<<"$out")" == 21 ]] && ok "build-check: a refusal by a rule ($a) passes and is named" || { bad "build-check: a refusal by a rule ($a) (exit $rc)"; tail_out; }
 done
 for a in down rights; do
   bcheck $a; [[ $rc == 1 && "$(grep -c '^PASS' <<<"$out")" == 1 && "$(grep -c '^FAIL not checked' <<<"$out")" == 21 ]] && ok "build-check: an error that is no refusal ($a) is not checked" || { bad "build-check: an error that is no refusal ($a) passes (exit $rc)"; tail_out; }

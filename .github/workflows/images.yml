@@ -160,7 +160,10 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
+      # Both caches of an action in this job are off, for the reason given at no-cache below.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: "false"
       # Into a file, not to a registry. The file holds the image with its SBOM and provenance, under the
       # digest that it is published with.
       - name: Build
@@ -205,6 +208,9 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+          # The default is true: the program and its database would come from the cache that every job of
+          # ci.yml can write, and that program runs next to the file that the publish job signs.
+          cache: "false"
       - name: Keep the scanned image for the publish job
         if: needs.check.result == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

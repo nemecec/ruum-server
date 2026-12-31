@@ -47,14 +47,19 @@ pod() {
 dry() { knet dry_once "$1"; }
 dry_once() { printf '%s\n' "$1" | kubectl apply --dry-run=server -f -; }
 # refused WHAT JSON: the object must be refused by a rule: the admission policy, or one that the API server
-# asks before it (the pod security level of the namespace, a runtime class that does not exist).
+# asks before it (the pod security level of the namespace, a runtime class that does not exist). The line says
+# which one it was: a refusal by an earlier rule does not show that the admission policy has its own.
 refused() {
   local out json="$2"
   [[ -n "$json" ]] || { fail "not checked: $1 (the test could not make it)"; return; }
   if out="$(dry "$json")"; then
     fail "$NS admits $1"
-  elif [[ "$out" == *ValidatingAdmissionPolicy*denied* || "$out" == *'violates PodSecurity'* || "$out" == *'pod rejected: RuntimeClass'* ]]; then
-    pass "$NS refuses $1"
+  elif [[ "$out" == *ValidatingAdmissionPolicy*denied* ]]; then
+    pass "$NS refuses $1 (admission policy)"
+  elif [[ "$out" == *'violates PodSecurity'* ]]; then
+    pass "$NS refuses $1 (pod security level)"
+  elif [[ "$out" == *'pod rejected: RuntimeClass'* ]]; then
+    pass "$NS refuses $1 (no such runtime class)"
   else
     fail "not checked: $1: $(tail -n 1 <<<"$out" | head -c 300)"
   fi
