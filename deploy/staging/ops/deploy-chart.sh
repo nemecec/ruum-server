@@ -210,6 +210,10 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+# The controller stops a deploy that runs out of time with SIGTERM to this script and to helm. With this
+# trap bash waits until helm went back and ended, and only then releases the lock; without it the lock would
+# be free at once.
+trap 'exit 143' TERM
 
 # 0. The deploy lock, then the live release again (Kimi review of O-25, findings 2 and 3).
 kubectl auth can-i update leases.coordination.k8s.io/ruum-deploy -n ruum >/dev/null 2>&1 ||

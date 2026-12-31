@@ -105,6 +105,7 @@ func (s Script) Run(ctx context.Context, args []string, line func(string)) error
 	}
 	// A process that the script left in the background goes too.
 	_ = syscall.Kill(-group, syscall.SIGKILL)
+	reap(group, 2*time.Second)
 	// Only a process that left the group could still hold the output open.
 	select {
 	case <-read:
@@ -139,6 +140,13 @@ func (s Script) stop(group int, exited <-chan error) {
 				return
 			}
 		}
+	}
+}
+
+// reap waits at most wait until nothing of a killed group is left, not even as a zombie.
+func reap(group int, wait time.Duration) {
+	for end := time.Now().Add(wait); !groupEmpty(group) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

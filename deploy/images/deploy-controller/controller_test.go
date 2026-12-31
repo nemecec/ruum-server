@@ -335,10 +335,13 @@ func TestControllerDeletesOldFinishedRequests(t *testing.T) {
 
 func TestRedact(t *testing.T) {
 	for in, want := range map[string]string{
-		"dsn postgres://ruum:pw@pg:5432/ruum ok": "dsn postgres://[redacted]@pg:5432/ruum ok",
-		"https://user@example.com/x":             "https://[redacted]@example.com/x",
-		"https://example.com/a@b":                "https://example.com/a@b",
-		"no url here":                            "no url here",
+		"dsn postgres://ruum:pw@pg:5432/ruum ok":  "dsn postgres://[redacted]@pg:5432/ruum ok",
+		"https://user@example.com/x":              "https://[redacted]@example.com/x",
+		"https://example.com/a@b":                 "https://example.com/a@b",
+		"postgres://ruum:p/a@s/s@pg:5432/ruum ok": "postgres://[redacted]@pg:5432/ruum ok",
+		"redis://:p/w@cache ok a@b":               "redis://[redacted]@cache ok a@b",
+		"https://example.com:8080/a ok":           "https://example.com:8080/a ok",
+		"no url here":                             "no url here",
 	} {
 		if got := redact(in); got != want {
 			t.Errorf("redact(%q) = %q, want %q", in, got, want)
@@ -572,6 +575,8 @@ func TestRedactSecrets(t *testing.T) {
 		"KEY1=hunter2 next":                          "KEY1=[redacted] next",
 		"token2: hunter2":                            "token2: [redacted]",
 		"clientsecret=hunter2":                       "clientsecret=[redacted]",
+		"sslpassword=hunter2 sslmode=require":        "sslpassword=[redacted] sslmode=require",
+		"sslkey=hunter2 sslcert=hunter3":             "sslkey=[redacted] sslcert=[redacted]",
 		"sent Basic dXNlcjpwYXNz upstream":           "sent Basic [redacted] upstream",
 		"curl: basic dXNlcjpwYQ== refused":           "curl: basic [redacted] refused",
 		"the basic check of sha256 failed":           "the basic check of sha256 failed",
@@ -756,5 +761,49 @@ func TestRecoverInterruptedTriesAgainAndSkipsWhatCannotChange(t *testing.T) {
 	f.times = 0
 	if err := c.RecoverInterrupted(context.Background()); err != nil || s.phase("a") != PhaseFailed {
 		t.Fatalf("%v, phase %q", err, s.phase("a"))
+	}
+}
+
+// fakePods answers for each pod: it runs, it is gone, or the error.
+type fakePods map[string]any
+
+func (p fakePods) Runs(_ context.Context, name string) (bool, error) {
+	switch v := p[name].(type) {
+	case error:
+		return false, v
+	case bool:
+		return v, nil
+	}
+	return false, nil
+}
+
+// While the pod of an earlier process still works on its request (a node drain), the request stays
+// and the caller waits; it is Failed only when that pod is gone.
+func TestRecoverInterruptedWaitsForAPodThatStillRuns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pod   any
+		by    string
+		phase string
+	}{
+		"runs":             {true, "deploy-controller-old", PhaseRunning},
+		"no answer":        {errors.New("i/o timeout"), "deploy-controller-old", PhaseRunning},
+		"gone":             {false, "deploy-controller-old", PhaseFailed},
+		"read refused":     {&StatusError{Code: 403, Text: "HTTP 403"}, "deploy-controller-old", PhaseFailed},
+		"the same pod":     {true, "deploy-controller-me", PhaseFailed},
+		"no name of a pod": {true, "../configmaps/x", PhaseFailed},
+	} {
+		s := newStore()
+		s.add("x", t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+		cm, _ := s.Get(context.Background(), "x")
+		cm.Metadata.Annotations = map[string]string{annPhase: PhaseRunning, annClaimedBy: tc.by}
+		if _, err := s.Update(context.Background(), cm); err != nil {
+			t.Fatal(err)
+		}
+		c := newController(s, &fakeDeployer{})
+		c.Me, c.Pods = "deploy-controller-me", fakePods{tc.by: tc.pod}
+		err := c.RecoverInterrupted(context.Background())
+		if p := s.phase("x"); p != tc.phase || (err != nil) != (tc.phase == PhaseRunning) {
+			t.Errorf("%s: phase %q, error %v; want %q", name, p, err, tc.phase)
+		}
 	}
 }

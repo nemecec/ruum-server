@@ -51,15 +51,15 @@ type StatusError struct {
 
 func (e *StatusError) Error() string { return e.Text }
 
-// passing says whether the same write can succeed later: no answer, too many requests or an error
-// of the server. A write that the API server refuses (forbidden, invalid) stays refused.
+// passing says whether the same call can succeed later: no answer, too many requests, an error of
+// the server, or a token that it did not know (the token is read again for each call). A write that the API server refuses (forbidden, invalid) stays refused.
 func passing(err error) bool {
 	if err == nil || errors.Is(err, ErrNotFound) {
 		return false
 	}
 	var status *StatusError
 	if errors.As(err, &status) {
-		return status.Code == http.StatusTooManyRequests || status.Code >= 500
+		return status.Code == http.StatusUnauthorized || status.Code == http.StatusTooManyRequests || status.Code >= 500
 	}
 	return true
 }
@@ -212,6 +212,38 @@ func (r Requests) Update(ctx context.Context, cm ConfigMap) (ConfigMap, error) {
 	var out ConfigMap
 	err := r.Kube.do(ctx, http.MethodPut, r.path(cm.Metadata.Name), cm, &out)
 	return out, err
+}
+
+// Pod is the part of a pod that says whether it still runs.
+type Pod struct {
+	Metadata struct {
+		// DeletionTimestamp is when its time to stop ends, once it is being deleted.
+		DeletionTimestamp *time.Time `json:"deletionTimestamp"`
+	} `json:"metadata"`
+	Status struct {
+		Phase string `json:"phase"`
+	} `json:"status"`
+}
+
+// runs says whether a container of the pod can still run at now. The object of a pod can stay
+// after its end: an evicted pod is Failed, and one of a dead node stays in deletion, so a minute after
+// its time to stop it counts as gone.
+func (p Pod) runs(now time.Time) bool {
+	if p.Status.Phase == "Succeeded" || p.Status.Phase == "Failed" {
+		return false
+	}
+	end := p.Metadata.DeletionTimestamp
+	return end == nil || now.Before(end.Add(time.Minute))
+}
+
+// Runs implements Pods.
+func (r Requests) Runs(ctx context.Context, name string) (bool, error) {
+	var pod Pod
+	err := r.Kube.do(ctx, http.MethodGet, "/api/v1/namespaces/"+url.PathEscape(r.Namespace)+"/pods/"+url.PathEscape(name), nil, &pod)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && pod.runs(time.Now()), err
 }
 
 // Delete implements Store.

@@ -20,7 +20,8 @@ die() { echo "release-request: $*" >&2; exit 1; }
 
 NS=ruum-deploy
 CLAIM_SECONDS="${RUUM_RELEASE_CLAIM_SECONDS:-240}"
-DONE_SECONDS="${RUUM_RELEASE_DONE_SECONDS:-3600}"
+# As long as one deploy can last with its stop and its outcome (tests/platform-safe.sh).
+DONE_SECONDS="${RUUM_RELEASE_DONE_SECONDS:-4620}"
 POLL="${RUUM_RELEASE_POLL_SECONDS:-5}"
 
 [[ $# -ge 3 ]] || die "usage: release-request.sh <commit> <server-ref> <edge-ref> --expect-deployed <commit|none> [--rollback | --rollback-older] [--acme ISSUER] [--acme-email EMAIL]"

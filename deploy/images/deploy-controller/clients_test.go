@@ -324,7 +324,7 @@ func TestKubeAnswersThatPassAndThatStay(t *testing.T) {
 	code := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "x", code) }))
 	r := Requests{Kube: &Kube{Base: srv.URL, HTTP: srv.Client()}, Namespace: "ruum-deploy"}
-	for c, want := range map[int]bool{403: false, 404: false, 409: true, 422: false, 429: true, 500: true, 503: true} {
+	for c, want := range map[int]bool{401: true, 403: false, 404: false, 409: true, 422: false, 429: true, 500: true, 503: true} {
 		code = c
 		if _, err := r.Get(context.Background(), "a"); err == nil || passing(err) != want {
 			t.Errorf("HTTP %d: passing(%v), want %v", c, err, want)
@@ -333,5 +333,44 @@ func TestKubeAnswersThatPassAndThatStay(t *testing.T) {
 	srv.Close()
 	if _, err := r.Get(context.Background(), "a"); !passing(err) {
 		t.Errorf("no answer: %v", err)
+	}
+}
+
+// A pod runs until its end, or until its time to stop has ended (a dead node never says so).
+func TestPodRuns(t *testing.T) {
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	body, code := "", 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/ruum-deploy/pods/p" {
+			http.Error(w, "bad path", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	r := Requests{Kube: &Kube{Base: srv.URL, HTTP: srv.Client()}, Namespace: "ruum-deploy"}
+	for name, tc := range map[string]struct {
+		body string
+		want bool
+	}{
+		"running":               {`{"metadata":{},"status":{"phase":"Running"}}`, true},
+		"stopping":              {`{"metadata":{"deletionTimestamp":"` + at(time.Hour) + `"},"status":{"phase":"Running"}}`, true},
+		"its time has ended":    {`{"metadata":{"deletionTimestamp":"` + at(-2*time.Minute) + `"},"status":{"phase":"Running"}}`, false},
+		"evicted":               {`{"metadata":{},"status":{"phase":"Failed"}}`, false},
+		"ended without a fault": {`{"metadata":{},"status":{"phase":"Succeeded"}}`, false},
+	} {
+		body = tc.body
+		if got, err := r.Runs(context.Background(), "p"); err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	code, body = 404, ""
+	if got, err := r.Runs(context.Background(), "p"); err != nil || got {
+		t.Errorf("no such pod: %v, %v", got, err)
+	}
+	code = 503
+	if _, err := r.Runs(context.Background(), "p"); err == nil {
+		t.Error("an error of the server was taken as an answer")
 	}
 }

@@ -116,6 +116,10 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, list, watch, update, delete]
+  # Whether the pod that claimed a request still runs (this namespace has only the controller's pods).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -156,8 +160,9 @@ metadata:
     ruum.space/commit: {{ $commit | quote }}
 spec:
   replicas: 1
-  # One controller at a time: a new pod starts after the old one stopped. A pod that stops
-  # during a deploy leaves its request Running; the next pod marks it Failed.
+  # One controller at a time: at a rollout the new pod starts after the old one stopped. At a node
+  # drain it starts earlier: it takes no request while the old pod still works on one. A pod that
+  # died during a deploy leaves its request Running; the next pod marks it Failed.
   strategy: { type: Recreate }
   selector:
     matchLabels: { app: deploy-controller }
@@ -171,8 +176,9 @@ spec:
       # A stop (the platform step, a node drain) lets a running deploy finish: the controller
       # takes no new request after SIGTERM, and one deploy lasts at most 5 minutes of checks,
       # 55 minutes of deploy-chart.sh, 3 minutes to stop it after that and 5 minutes to write the
-      # outcome (deploy/images/deploy-controller/main.go). Without a deploy it stops at once.
-      terminationGracePeriodSeconds: 4140
+      # outcome (deploy/images/deploy-controller/main.go), and some calls between them (4 minutes to
+      # spare). Without a deploy it stops at once.
+      terminationGracePeriodSeconds: 4320
       {{- include "platform.podSecurity" . | nindent 6 }}
       containers:
         - name: controller

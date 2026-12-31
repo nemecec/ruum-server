@@ -45,6 +45,8 @@ type Controller struct {
 	Store    Store
 	Checker  Checker
 	Deployer Deployer
+	// Pods knows whether the pod that claimed a request still runs. Without it: it does not.
+	Pods Pods
 	// Me names this pod in the claim annotation.
 	Me string
 	// MaxAge: a request that waited longer than this before the controller saw it is refused, so
@@ -95,12 +97,19 @@ func (c *Controller) logf(format string, args ...any) {
 	fmt.Fprintf(c.Log, "%s deploy-controller: %s\n", c.Now().UTC().Format(time.RFC3339), fmt.Sprintf(format, args...))
 }
 
+// Pods says whether a pod of the controller's namespace still runs.
+type Pods interface {
+	Runs(ctx context.Context, name string) (bool, error)
+}
+
 // RecoverInterrupted marks the requests that an earlier controller process left Running as Failed:
 // its deploy-chart.sh died with it. It runs before this process takes a request, so every Running
 // one is of an earlier process, also when the name of the pod is the same (the kubelet restarts a
-// container in its pod). The deploy lock (Lease ruum/ruum-deploy) stays until it expires, so a new
-// request waits for it or is refused by deploy-chart.sh. An error means: call it again. A request
-// that the API server refuses to change is skipped, so it never blocks the others.
+// container in its pod). A pod that is being deleted (a node drain) finishes its deploy while its
+// replacement is here already: its request stays, and the error says so. The deploy lock (Lease
+// ruum/ruum-deploy) stays until it expires, so a new request waits for it or is refused by
+// deploy-chart.sh. An error means: call it again, and take no request before. A request that the
+// API server refuses to change is skipped, so it never blocks the others.
 func (c *Controller) RecoverInterrupted(ctx context.Context) error {
 	items, err := c.Store.List(ctx)
 	if err != nil {
@@ -111,14 +120,41 @@ func (c *Controller) RecoverInterrupted(ctx context.Context) error {
 		if cm.Metadata.Annotations[annPhase] != PhaseRunning || c.isCurrent(cm.Metadata.Name) {
 			continue
 		}
-		c.logf("request %s was Running in an earlier process of %s", cm.Metadata.Name, cm.Metadata.Annotations[annClaimedBy])
-		err := c.finish(ctx, cm, PhaseFailed, "the deploy controller restarted during this deploy; check the release (status.sh) and run deploy.sh again (the deploy lock expires after at most 30 minutes)", nil)
+		by := cm.Metadata.Annotations[annClaimedBy]
+		runs, err := c.podRuns(ctx, by)
+		if err != nil {
+			again = append(again, fmt.Errorf("request %s: is the pod %s gone: %w", cm.Metadata.Name, by, err))
+			continue
+		}
+		if runs {
+			again = append(again, fmt.Errorf("request %s: the pod %s still works on it", cm.Metadata.Name, by))
+			continue
+		}
+		c.logf("request %s was Running in an earlier process of %s", cm.Metadata.Name, by)
+		err = c.finish(ctx, cm, PhaseFailed, "the deploy controller restarted during this deploy; check the release (status.sh) and run deploy.sh again (the deploy lock expires after at most 30 minutes)", nil)
 		if passing(err) {
 			again = append(again, fmt.Errorf("request %s: %w", cm.Metadata.Name, err))
 		}
 	}
 	return errors.Join(again...)
 }
+
+// podRuns says whether another pod still runs. An answer that will not change (the API server
+// refuses the read) counts as no: the deploy lock still keeps two deploys apart.
+func (c *Controller) podRuns(ctx context.Context, name string) (bool, error) {
+	if c.Pods == nil || name == c.Me || !podNameRE.MatchString(name) {
+		return false, nil
+	}
+	runs, err := c.Pods.Runs(ctx, name)
+	if err != nil && !passing(err) {
+		c.logf("cannot read the pod %s, taking it as gone: %v", name, err)
+		return false, nil
+	}
+	return runs, err
+}
+
+// podNameRE: the claim is an annotation, so it can hold anything.
+var podNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 
 // Reconcile takes the oldest new request, if any, and runs it to the end. It returns after one
 // request, so the caller can call it in a loop.
@@ -384,8 +420,10 @@ func (c *Controller) remove(ctx context.Context, name, why string) {
 }
 
 // userinfoRE matches the user and password part of a URL (postgres://user:password@host), up to
-// the last @ before the path: a password can hold an @ itself.
-var userinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/]+@`)
+// the last @ before the path: a password can hold an @ itself. After a user and a colon it goes to
+// the last @ of the word, because a password can also hold a slash. That can mask a little too much
+// (the path after a port), which is the safe side.
+var userinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/:]*:\S*|[^\s/]+)@`)
 
 // redact masks credentials in URLs.
 func redact(s string) string { return userinfoRE.ReplaceAllString(s, "${1}[redacted]@") }
@@ -409,6 +447,7 @@ var secretWords = map[string]bool{
 	"pgpassword": true, "pgpass": true, "dbpassword": true, "dbpass": true, "userpassword": true,
 	"rootpassword": true, "adminpassword": true, "accesskey": true, "secretkey": true, "privatekey": true,
 	"signingkey": true, "clientsecret": true, "accesstoken": true, "authtoken": true,
+	"sslpassword": true, "sslkey": true, "sslcert": true,
 }
 
 // authSchemes are the words that come before a credential in an Authorization value.

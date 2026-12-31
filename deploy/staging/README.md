@@ -649,18 +649,21 @@ could read every Secret there (Kimi review of O-25, finding 1). Now:
   this stays an admin decision until backlog O-37 (`schema_floor`), also when the deployer
   kubeconfig is with an agent or CI.
 - **A stop of the controller** (the platform step, a node drain): it takes no new request after
-  SIGTERM and lets a running deploy finish (`terminationGracePeriodSeconds` 4140, longer than one
+  SIGTERM and lets a running deploy finish (`terminationGracePeriodSeconds` 4320, longer than one
   deploy with its stop and its outcome). The platform step (`k8s/apply.sh`) stops before any
   change while a deploy runs (the deploy lock is held, or a request is `Running`); the admin can
   pass `secrets-push.sh platform --ignore-running-deploy`.
 
 - **A deploy that runs out of time** (55 minutes) is stopped with all that it started: SIGTERM, three
   minutes in which helm can go back, then SIGKILL. Only then is the request `Failed` and the next one taken.
-  When helm was killed in the middle, the next deploy says that another operation is in progress:
+  The deploy lock is released when helm has ended; when it had to be killed, the lock stays until it expires
+  (at most 30 minutes). When helm was killed in the middle, the next deploy says that another operation is in progress:
   "Known gaps" has the recovery.
 - **The outcome is written again** for five minutes while the API server does not answer. A request that an
   earlier process of the controller left `Running` is `Failed` at the next start, also when the
   container restarted in the same pod.
+  At a node drain the new pod starts while the old one still works on its request: it takes no
+  request until the old pod has ended.
 
 ### Observer (troubleshooting)
 
