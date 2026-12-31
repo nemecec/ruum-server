@@ -241,7 +241,7 @@ function pathLabel(c: Schemas['DiffChange']): string | null {
   if (!c.path) return null
   const line = /^lines?\/(\d+)$/.exec(c.path)
   if (line) return t('diff.line', { n: line[1] })
-  return shownName(c.path.replace(/\//g, ' > '))
+  return c.path.split('/').map(shownName).join(' > ')
 }
 
 /**

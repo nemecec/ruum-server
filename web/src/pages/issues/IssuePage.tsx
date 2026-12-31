@@ -392,7 +392,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
 
           {issue.content.links.error_reference && (
             <Fact label={t('issues.field.errorReference')}>
-              <Code>{issue.content.links.error_reference}</Code>
+              <Code>{shownName(issue.content.links.error_reference)}</Code>
             </Fact>
           )}
 

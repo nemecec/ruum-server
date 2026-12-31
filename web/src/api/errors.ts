@@ -155,7 +155,7 @@ export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOpt
   }
   if (e instanceof DOMException && e.name === 'AbortError') return t('error.cancelled')
   if (e instanceof TypeError) return t('error.network')
-  if (e instanceof Error && e.message) return revealHidden(e.message)
+  if (e instanceof Error && e.message) return e.message
   return t('error.network')
 }
 
@@ -169,6 +169,7 @@ export function errorDetails(e: unknown): string | null {
       .filter(Boolean)
       .join('\n')
   }
-  if (e instanceof Error) return revealHidden(e.message)
+  // Not the API's words: Ruum's own localised text (it may group digits with U+00A0) or the browser's.
+  if (e instanceof Error) return e.message
   return null
 }

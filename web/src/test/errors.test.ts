@@ -158,6 +158,12 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorDetails(u)).toBe('Code: upstream_broke (502)')
   })
 
+  it("shows Ruum's own message as it is, with the space that groups digits", () => {
+    const own = new Error('Kuni 10\u00A0000 faili')
+    expect(errorText(own)).toBe(own.message)
+    expect(errorDetails(own)).toBe(own.message)
+  })
+
   it('marks hidden and direction characters in app error text, step errors and error details', () => {
     const raw = 'x\u202Egnp.exe'
     const shown = 'x⟨U+202E⟩gnp.exe'

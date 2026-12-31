@@ -900,9 +900,9 @@ function AppAddressCard() {
       </Loaded>
       {asking && (
         <ConfirmDialog
-          title={t('appAddress.confirm.title', { slug: wanted })}
+          title={t('appAddress.confirm.title', { slug: shownName(wanted) })}
           message={<p>{t('appAddress.confirm.message')}</p>}
-          confirmLabel={t('appAddress.confirm.button', { slug: wanted })}
+          confirmLabel={t('appAddress.confirm.button', { slug: shownName(wanted) })}
           onClose={() => setAsking(false)}
           onConfirm={choose}
         />

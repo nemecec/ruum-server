@@ -24,6 +24,9 @@ The look is defined once (design 12.5, `docs/ux/design-system.md` section 6):
 - **Components** in `src/ui/`, exported by `src/ui/index.ts`, each with its CSS and Ladle stories.
   Screens (`src/app`, `src/pages`, `src/components`) use only these components: no `className`,
   no `style`, no CSS files, no raw controls (`scripts/check-ui-rules.mjs`).
+- Text that a person, an agent, an app or another space wrote is shown through `shownName` (one line)
+  or `revealHidden` (longer text) of `src/ui`; requests, fields and copies keep the real value
+  (`scripts/check-shown-names.mjs` finds the known fields shown without it).
 - **stylelint** (`stylelint.config.mjs`) refuses colour, length, font, shadow, layer and timing
   values outside the token files.
 - **Catalogue:** `npm run ladle` / `npm run ladle:build` (to `build-ladle/`). Light and dark with

@@ -234,7 +234,7 @@ function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge
 /** The folder of an app from its search path ("/Projects/Garden/Garden planner" gives "/Projects/Garden"). */
 function parentPath(path: string): string {
   const cut = path.lastIndexOf('/')
-  return cut > 0 ? '/' + path.slice(1, cut).split('/').map(shownName).join('/') : '/'
+  return cut > 0 ? path.slice(0, cut).split('/').map(shownName).join('/') : '/'
 }
 
 /**
