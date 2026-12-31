@@ -105,7 +105,8 @@
   left: auto;
 }
 
-/* A context menu (a right click on a row): at the pointer, set by the component. */
+/* A context menu (a right click on a row) at the pointer, and the menu of a table row at its
+   button: placed by the component, over the table that would cut it. */
 .ui-menu-list.ui-menu-at {
   position: fixed;
   top: var(--menu-y, 0);
