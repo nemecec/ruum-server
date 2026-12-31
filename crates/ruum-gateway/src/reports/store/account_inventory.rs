@@ -9,14 +9,14 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 enum Reports {
-    Memory(MemoryReportStore),
+    Memory(Box<MemoryReportStore>),
     Postgres(PgReportStore),
 }
 
 impl Reports {
     fn writer(&self) -> &dyn ReportStore {
         match self {
-            Self::Memory(store) => store,
+            Self::Memory(store) => store.as_ref(),
             Self::Postgres(store) => store,
         }
     }
@@ -93,7 +93,7 @@ async fn markers(backend: Backend) {
             )
         }
         None => (
-            Reports::Memory(MemoryReportStore::new()),
+            Reports::Memory(Box::new(MemoryReportStore::new())),
             Box::new(MemoryVisitStore::new()),
         ),
     };
