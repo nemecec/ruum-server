@@ -31,6 +31,7 @@ import {
   Picker,
   PickerEmpty,
   PickerItem,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -53,7 +54,7 @@ export function UpdateFromFolderDialog(props: { folder?: Node; app?: App; deploy
   // What the picker read of the chosen folder; a preset folder is read by the review.
   const [pickedInfo, setPickedInfo] = useState<AppFolderInfo | null>(null)
   const [busy, setBusy] = useState(false)
-  const title = app ? t('apps.update.title', { app: app.node.name }) : t('apps.update.titlePick')
+  const title = app ? t('apps.update.title', { app: shownName(app.node.name) }) : t('apps.update.titlePick')
   return (
     <Dialog title={title} open onClose={() => !busy && props.onClose()} size="md">
       {!app ? (
@@ -91,7 +92,7 @@ function AppChoice({ folder, onPick }: { folder: Node; onPick: (app: App) => voi
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const [refused, setRefused] = useState<string | null>(null)
-  const folderName = folder.parent_id ? folder.name : t('shell.nav.files')
+  const folderName = folder.parent_id ? shownName(folder.name) : t('shell.nav.files')
   return (
     <Stack gap={4}>
       <Text>{t('apps.update.pickApp', { folder: folderName })}</Text>
@@ -114,14 +115,14 @@ function AppChoice({ folder, onPick }: { folder: Node; onPick: (app: App) => voi
                       setError(undefined)
                     }}
                   >
-                    {node.name}
+                    {shownName(node.name)}
                   </PickerItem>
                 ))}
                 {/* With more pages, Load more may still find one: no "no apps" text yet. */}
                 {choices.length === 0 && !nextCursor && <PickerEmpty>{t('apps.update.noApps')}</PickerEmpty>}
               </Picker>
               <LoadMore state={apps} />
-              {refused && <Note tone="warning">{t('apps.update.cannotDeploy', { app: refused })}</Note>}
+              {refused && <Note tone="warning">{t('apps.update.cannotDeploy', { app: shownName(refused) })}</Note>}
               <ErrorNote error={error} />
               <Actions>
                 <Button
@@ -144,7 +145,7 @@ function AppChoice({ folder, onPick }: { folder: Node; onPick: (app: App) => voi
                     }
                   }}
                 >
-                  {chosen ? t('picker.useApp', { name: chosen.node.name }) : t('apps.update.chooseApp')}
+                  {chosen ? t('picker.useApp', { name: shownName(chosen.node.name) }) : t('apps.update.chooseApp')}
                 </Button>
               </Actions>
             </Stack>
@@ -160,7 +161,7 @@ function FolderChoice({ app, onPick }: { app: App; onPick: (folder: Node, info: 
   const { tenant } = useTenant()
   return (
     <Stack gap={4}>
-      <Text>{t('apps.update.pickFolder', { app: app.node.name })}</Text>
+      <Text>{t('apps.update.pickFolder', { app: shownName(app.node.name) })}</Text>
       <FolderPicker
         tenantId={tenant.id}
         startId={app.node.parent_id ?? undefined}
@@ -203,6 +204,8 @@ function Review(props: {
     return currentFolderOf(app, newest)
   }, [app.node.id, props.deployments])
   const folderName = folder.parent_id ? folder.name : t('shell.nav.files')
+  const shownFolderName = folder.parent_id ? shownName(folder.name) : t('shell.nav.files')
+  const shownAppName = shownName(app.node.name)
   const otherApps = (info.data?.apps ?? []).filter((a) => a.id !== app.node.id)
   const noManifest = info.data !== undefined && !info.data.hasManifest
   const same = now.data === folder.id
@@ -215,7 +218,7 @@ function Review(props: {
     setError(undefined)
     try {
       const d = await deployFolder(app.node.id, folder.id, label.trim() || undefined)
-      toast(t('apps.update.started', { app: app.node.name, folder: folderName }))
+      toast(t('apps.update.started', { app: shownAppName, folder: shownFolderName }))
       props.onClose()
       navigate(tenantPath(tenant.id, 'apps', app.node.id, 'versions', d.id), { state: { deployment: d } satisfies DeploymentPageState })
     } catch (err) {
@@ -228,7 +231,7 @@ function Review(props: {
     <Stack as="form" gap={4} onSubmit={submit}>
       <Facts>
         <Fact label={t('apps.update.fact.app')}>
-          {app.node.name}
+          {shownAppName}
           {props.onOtherApp && (
             <>
               {' '}
@@ -262,10 +265,10 @@ function Review(props: {
       <ErrorNote error={now.error} onRetry={now.reload} />
       {info.loading && <Loading label={t('apps.new.checking')} />}
       <ErrorNote error={info.error} onRetry={info.reload} />
-      {same && <Note>{t('apps.update.same', { app: app.node.name })}</Note>}
+      {same && <Note>{t('apps.update.same', { app: shownAppName })}</Note>}
       {noManifest && (
         <Note tone="warning">
-          {t('apps.error.noManifest', { hasFolder: 'yes', folder: folderName })}
+          {t('apps.error.noManifest', { hasFolder: 'yes', folder: shownFolderName })}
           {props.onOtherFolder && (
             <>
               {' '}
@@ -279,9 +282,9 @@ function Review(props: {
       {otherApps.length > 0 && (
         <Note tone="warning">
           <Stack gap={2}>
-            <Text>{t('apps.update.otherApp', { other: otherApps[0].name, app: app.node.name })}</Text>
+            <Text>{t('apps.update.otherApp', { other: shownName(otherApps[0].name), app: shownAppName })}</Text>
             <Checkbox
-              label={t('apps.update.otherApp.confirm', { app: app.node.name })}
+              label={t('apps.update.otherApp.confirm', { app: shownAppName })}
               checked={confirmed}
               disabled={props.busy}
               onChange={(e) => setConfirmed(e.target.checked)}
@@ -289,8 +292,8 @@ function Review(props: {
           </Stack>
         </Note>
       )}
-      {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: tenant.name })}</Note>}
-      <Text>{t('apps.update.text', { app: app.node.name })}</Text>
+      {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: shownName(tenant.name) })}</Note>}
+      <Text>{t('apps.update.text', { app: shownAppName })}</Text>
       <Field label={t('apps.preview.label')} hint={t('apps.preview.labelHint')}>
         <TextInput maxLength={200} value={label} disabled={props.busy} onChange={(e) => setLabel(e.target.value)} placeholder={t('apps.preview.labelPlaceholder')} />
       </Field>

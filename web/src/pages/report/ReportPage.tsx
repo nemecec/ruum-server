@@ -222,7 +222,7 @@ export function ReportPage() {
             <Card>
               <Stack gap={3}>
                 <h1>{t('report.confirmOrigin.title')}</h1>
-                <Text>{t('report.confirmOrigin.text', { host: state.host })}</Text>
+                <Text>{t('report.confirmOrigin.text', { host: shownName(state.host) })}</Text>
                 <Actions align="start">
                   <Button
                     variant="primary"

@@ -183,7 +183,7 @@ function Spaces() {
                         {[kindLabel(s), ownerLine(s)].filter(Boolean).join(' · ')}
                       </Text>
                       <NarrowMeta>
-                        {s.app_slug ?? t('platform.address.none')} · {shortId(s.id)}
+                        {s.app_slug ? shownName(s.app_slug) : t('platform.address.none')} · {shortId(s.id)}
                       </NarrowMeta>
                       <NarrowLine>
                         <Row gap={1} nowrap>
@@ -215,7 +215,7 @@ function Spaces() {
                     <Td hideNarrow>
                       {s.app_slug ? (
                         <Text as="span" mono size="sm" truncate>
-                          {s.app_slug}
+                          {shownName(s.app_slug)}
                         </Text>
                       ) : (
                         <Text as="span" tone="muted">

@@ -28,6 +28,7 @@ import {
   Loaded,
   LoadMore,
   Note,
+  revealHidden,
   Row,
   Select,
   shownName,
@@ -71,7 +72,7 @@ function sinceIso(range: TimeRange, anchor: number): string {
 
 export function AppLogsTab({ app, deployments }: { app: App; deployments: Deployment[] }) {
   if (!app.my_permissions?.read_telemetry) {
-    return <Note>{t('apps.logs.noPermission', { app: app.node.name })}</Note>
+    return <Note>{t('apps.logs.noPermission', { app: shownName(app.node.name) })}</Note>
   }
   return <LogsViewer app={app} deployments={deployments} />
 }
@@ -213,7 +214,7 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
                 </Button>
               }
             >
-              {t('apps.logs.lookup.showing', { standIn: personStandIn })}
+              {t('apps.logs.lookup.showing', { standIn: shownName(personStandIn) })}
             </Note>
           )}
 
@@ -230,7 +231,7 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
                 </Actions>
               }
             >
-              {t('apps.logs.traceFiltering', { traceId: traceFilter })}
+              {t('apps.logs.traceFiltering', { traceId: shownName(traceFilter) })}
             </Note>
           )}
         </Stack>
@@ -242,7 +243,7 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
             {items.length === 0 && (
               <ListEmpty>
                 {personStandIn
-                  ? t('apps.logs.emptyPerson', { standIn: personStandIn })
+                  ? t('apps.logs.emptyPerson', { standIn: shownName(personStandIn) })
                   : hasFilters
                     ? t('apps.logs.emptyFiltered')
                     : t('apps.logs.empty')}
@@ -257,14 +258,14 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
                     </Text>
                     <Badge tone={levelTone[record.level]}>{t('apps.logs.level.badge', { level: record.level })}</Badge>
                     <Badge>{t('apps.logs.origin.badge', { origin: record.origin })}</Badge>
-                    {record.route && <Code>{record.route}</Code>}
+                    {record.route && <Code>{shownName(record.route)}</Code>}
                   </Row>
                   <Button size="sm" variant="quiet" onClick={() => setSelected(selected === record ? null : record)}>
                     {selected === record ? t('apps.logs.hideDetails') : t('apps.logs.details')}
                   </Button>
                 </Row>
                 <Text mono size="sm">
-                  {record.message}
+                  {revealHidden(record.message)}
                 </Text>
               </ListRow>
             ))}
@@ -311,10 +312,10 @@ function TelemetryValueView({ value }: { value: LogRecord['fields'][string] }) {
       return <Chip kind="hidden">{t('apps.logs.hiddenField', { cls: value.class })}</Chip>
     }
     if (value.$ruum === 'pseudonym') {
-      return <Chip kind="standin">{value.id}</Chip>
+      return <Chip kind="standin">{shownName(value.id)}</Chip>
     }
   }
-  return <Text as="span" mono>{String(value)}</Text>
+  return <Text as="span" mono>{revealHidden(String(value))}</Text>
 }
 
 function LogRecordPanel({
@@ -341,19 +342,19 @@ function LogRecordPanel({
           </Actions>
         </Toolbar>
         <Note>{t('apps.logs.untrustedNote')}</Note>
-        <Text mono>{record.message}</Text>
+        <Text mono>{revealHidden(record.message)}</Text>
         <Facts>
           <Fact label={t('apps.logs.record.time')}>{formatShortDate(record.at)}</Fact>
           <Fact label={t('apps.logs.filter.level')}>{t('apps.logs.level.badge', { level: record.level })}</Fact>
           <Fact label={t('apps.logs.filter.origin')}>{t('apps.logs.origin.badge', { origin: record.origin })}</Fact>
           {record.route && (
             <Fact label={t('apps.logs.record.route')}>
-              <Code>{record.route}</Code>
+              <Code>{shownName(record.route)}</Code>
             </Fact>
           )}
           {record.template && (
             <Fact label={t('apps.logs.record.template')}>
-              <Code>{record.template}</Code>
+              <Code>{revealHidden(record.template)}</Code>
             </Fact>
           )}
         </Facts>
@@ -363,7 +364,7 @@ function LogRecordPanel({
             <List aria-label={t('apps.logs.fields')}>
               {entries.map(([k, v]) => (
                 <ListRow key={k}>
-                  <Code>{k}</Code>
+                  <Code>{shownName(k)}</Code>
                   <TelemetryValueView value={v} />
                 </ListRow>
               ))}
@@ -497,7 +498,7 @@ function TraceDialog({ appId, traceId, onClose }: { appId: string; traceId: stri
     <Dialog title={t('apps.logs.traceTitle')} open size="md" onClose={onClose}>
       <Stack gap={4}>
         <Text size="sm" tone="muted">
-          <Code>{traceId}</Code>
+          <Code>{shownName(traceId)}</Code>
         </Text>
         <Loaded state={trace} skeleton={3}>
           {(data) => (
@@ -510,7 +511,7 @@ function TraceDialog({ appId, traceId, onClose }: { appId: string; traceId: stri
                     <Row justify="between">
                       <Row gap={2}>
                         <Text as="span" weight="strong" mono>
-                          {span.opaque ? t('apps.logs.opaqueSpan', { app: span.app_name ?? span.app_id }) : span.name}
+                          {span.opaque ? t('apps.logs.opaqueSpan', { app: shownName(span.app_name ?? span.app_id) }) : shownName(span.name)}
                         </Text>
                         <Badge tone={span.status === 'error' ? 'danger' : span.status === 'ok' ? 'success' : 'neutral'}>
                           {t('apps.logs.spanStatus', { status: span.status })}
@@ -524,7 +525,7 @@ function TraceDialog({ appId, traceId, onClose }: { appId: string; traceId: stri
                       <List aria-label={t('apps.logs.fields')}>
                         {Object.entries(span.attributes).map(([k, v]) => (
                           <ListRow key={k}>
-                            <Code>{k}</Code>
+                            <Code>{shownName(k)}</Code>
                             <TelemetryValueView value={v} />
                           </ListRow>
                         ))}

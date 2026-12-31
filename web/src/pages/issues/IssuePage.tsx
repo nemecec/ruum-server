@@ -36,8 +36,10 @@ import {
   LoadMore,
   Menu,
   Note,
+  revealHidden,
   Row,
   Select,
+  shownName,
   Stack,
   Table,
   TBody,
@@ -178,8 +180,8 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
   const fixItems: MenuItem[] = [
     { label: t('issues.fix.copyMessage'), onSelect: () => void copyAgentMessage() },
     ...agents.map((a) => ({
-      label: t('issues.fix.assignAgent', { agent: a.name }),
-      onSelect: () => void applyUpdate({ assignee: a.id }, t('issues.assignedDone', { name: a.name })),
+      label: t('issues.fix.assignAgent', { agent: shownName(a.name) }),
+      onSelect: () => void applyUpdate({ assignee: a.id }, t('issues.assignedDone', { name: shownName(a.name) })),
     })),
   ]
 
@@ -233,7 +235,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
               <Link to={tenantPath(tenantId, 'apps')}>{t('apps.title')}</Link>
             </Crumb>
             <Crumb>
-              <Link to={tenantPath(tenantId, 'apps', appId)}>{appName}</Link>
+              <Link to={tenantPath(tenantId, 'apps', appId)}>{shownName(appName)}</Link>
             </Crumb>
             <Crumb>
               <Link to={tenantPath(tenantId, 'apps', appId, 'issues')}>{t('issues.title')}</Link>
@@ -244,7 +246,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
             {parentFolders.map((f) => (
               <Crumb key={f.id}>
                 <Link to={f.parent_id ? tenantPath(tenantId, 'files', f.id) : tenantPath(tenantId, 'files')}>
-                  {f.parent_id ? f.name : t('shell.nav.files')}
+                  {f.parent_id ? shownName(f.name) : t('shell.nav.files')}
                 </Link>
               </Crumb>
             ))}
@@ -257,13 +259,13 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
             <Link to={issuesPath(tenantId)}>{t('issues.title')}</Link>
           </Crumb>
         )}
-        <CurrentCrumb>{issue.content.title}</CurrentCrumb>
+        <CurrentCrumb>{shownName(issue.content.title)}</CurrentCrumb>
       </Breadcrumbs>
 
       <Toolbar>
         <Stack gap={1}>
           <Row gap={2}>
-            <h1>{issue.content.title}</h1>
+            <h1>{shownName(issue.content.title)}</h1>
             <span role="status">
               <IssueStatusBadges issue={issue} />
             </span>
@@ -274,7 +276,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
             {appId && appName && (
               <>
                 {' · '}
-                <Link to={tenantPath(tenantId, 'apps', appId)}>{appName}</Link>
+                <Link to={tenantPath(tenantId, 'apps', appId)}>{shownName(appName)}</Link>
               </>
             )}
           </Text>
@@ -323,7 +325,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
                 onChange={(e) => {
                   const next = e.target.value as IssueStatus
                   if (next === issue.content.status || next === 'regressed') return
-                  void applyUpdate({ status: next }, t('issues.statusChanged', { title: issue.content.title, status: statusLabel(next) }))
+                  void applyUpdate({ status: next }, t('issues.statusChanged', { title: shownName(issue.content.title), status: statusLabel(next) }))
                 }}
               >
                 {issue.content.status === 'regressed' && (
@@ -354,7 +356,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
                   const chosen = assigneeOptions.find((o) => o.id === id)
                   void applyUpdate(
                     { assignee: id ? id : null },
-                    id && chosen ? t('issues.assignedDone', { name: chosen.name }) : t('issues.unassignedDone'),
+                    id && chosen ? t('issues.assignedDone', { name: shownName(chosen.name) }) : t('issues.unassignedDone'),
                   )
                 }}
               >
@@ -363,9 +365,9 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
                   <option key={opt.id} value={opt.id}>
                     {opt.kind === 'agent'
                       ? opt.ownerName
-                        ? t('actor.agentOf', { name: opt.name, person: opt.ownerName })
-                        : opt.name
-                      : opt.name}
+                        ? t('actor.agentOf', { name: shownName(opt.name), person: shownName(opt.ownerName) })
+                        : shownName(opt.name)
+                      : shownName(opt.name)}
                   </option>
                 ))}
               </Select>
@@ -423,7 +425,7 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
             </Facts>
           )}
           {issue.content.body ? (
-            <Text>{issue.content.body}</Text>
+            <Text>{revealHidden(issue.content.body)}</Text>
           ) : (
             displayFieldEntries.length === 0 && <Text tone="muted">{t('issues.details.empty')}</Text>
           )}
@@ -563,7 +565,7 @@ function EditIssueCard(props: {
                   <option value="">{t('issues.create.selectNone')}</option>
                   {f.options.map((opt) => (
                     <option key={opt} value={opt}>
-                      {fieldOptionLabel(f.key, opt)}
+                      {shownName(fieldOptionLabel(f.key, opt))}
                     </option>
                   ))}
                 </Select>
@@ -605,7 +607,7 @@ function EditIssueCard(props: {
 function revealRequestErrorText(err: unknown, fields: string[]): string | undefined {
   if (!(err instanceof RuumApiError)) return undefined
   if (err.code === 'conflict') {
-    if (err.hint === 'field_refused') return t('issues.report.ask.refused', { fields: fields.join(', ') })
+    if (err.hint === 'field_refused') return t('issues.report.ask.refused', { fields: fields.map(shownName).join(', ') })
     if (err.hint === 'raw_copy_gone') return t('issues.report.ask.gone')
     if (err.hint === 'field_removed') return t('issues.report.ask.removed')
     if (err.hint === 'field_already_included') return t('issues.report.ask.alreadyIncluded')
@@ -647,7 +649,7 @@ function IssueReportCard({
     setLastAsked(selected)
     try {
       await createIssueRevealRequest(issueId, { fields: selected, reason: cleanReason })
-      toast(t('issues.report.ask.sent', { fields: selected.join(', ') }))
+      toast(t('issues.report.ask.sent', { fields: selected.map(shownName).join(', ') }))
       setAsking(false)
       setSelected([])
       setReason('')
@@ -682,11 +684,11 @@ function IssueReportCard({
           </Fact>
           {report.route && (
             <Fact label={t('issues.report.route')}>
-              <Code>{report.route}</Code>
+              <Code>{shownName(report.route)}</Code>
             </Fact>
           )}
-          {report.browser && <Fact label={t('issues.report.browser')}>{report.browser}</Fact>}
-          {report.screen && <Fact label={t('issues.report.screen')}>{report.screen}</Fact>}
+          {report.browser && <Fact label={t('issues.report.browser')}>{shownName(report.browser)}</Fact>}
+          {report.screen && <Fact label={t('issues.report.screen')}>{shownName(report.screen)}</Fact>}
           <Fact label={t('issues.report.records')}>{t('issues.report.recordsCount', { n: report.records })}</Fact>
         </Facts>
         {report.choices.length > 0 && (
@@ -697,7 +699,7 @@ function IssueReportCard({
             <List>
               {report.choices.map((c) => (
                 <ListRow key={c.field}>
-                  <Code>{c.field}</Code>
+                  <Code>{shownName(c.field)}</Code>
                   <Badge tone="neutral">{t('issues.report.choice', { choice: c.choice })}</Badge>
                 </ListRow>
               ))}
@@ -712,7 +714,7 @@ function IssueReportCard({
             <List>
               {report.revealed.map((item) => (
                 <ListRow key={item.field} block>
-                  <Code>{item.field}</Code>
+                  <Code>{shownName(item.field)}</Code>
                   <Row gap={2}>
                     {item.values.map((val, idx) => (
                       <IssueFieldValue key={idx} value={val} />
@@ -730,7 +732,7 @@ function IssueReportCard({
                 {askableFields.map((field) => (
                   <Checkbox
                     key={field}
-                    label={<Code>{field}</Code>}
+                    label={<Code>{shownName(field)}</Code>}
                     checked={selected.includes(field)}
                     disabled={busy}
                     onChange={() => toggleField(field)}
@@ -818,23 +820,23 @@ function IssueEventRow({ ev }: { ev: IssueEvent }) {
           <Text as="span" weight="strong" size="sm" title={formatDate(ev.at)}>
             {formatShortDate(ev.at)}
           </Text>
-          {ev.route && <Code>{ev.route}</Code>}
+          {ev.route && <Code>{shownName(ev.route)}</Code>}
           {ev.browser && (
             <Text as="span" tone="muted" size="sm">
-              {ev.browser}
+              {shownName(ev.browser)}
             </Text>
           )}
         </Row>
         {ev.user && <PseudonymChip pseudonym={ev.user} />}
       </Row>
       <Text size="sm">
-        {ev.error.type}
-        {ev.error.message ? `: ${ev.error.message}` : ''}
+        {shownName(ev.error.type)}
+        {ev.error.message ? `: ${revealHidden(ev.error.message)}` : ''}
       </Text>
       {topFrame && (
         <Text tone="muted" size="sm" mono>
-          {topFrame.file}:{topFrame.line}
-          {topFrame.function ? ` (${topFrame.function})` : ''}
+          {shownName(topFrame.file)}:{topFrame.line}
+          {topFrame.function ? ` (${shownName(topFrame.function)})` : ''}
         </Text>
       )}
       {(ev.error.frames.length > 0 || ev.trace_id) && (
@@ -843,14 +845,14 @@ function IssueEventRow({ ev }: { ev: IssueEvent }) {
           <Stack gap={1}>
             {ev.error.frames.map((fr, idx) => (
               <Text key={idx} size="sm" mono>
-                {fr.file}:{fr.line}
+                {shownName(fr.file)}:{fr.line}
                 {fr.column !== undefined ? `:${fr.column}` : ''}
-                {fr.function ? ` (${fr.function})` : ''}
+                {fr.function ? ` (${shownName(fr.function)})` : ''}
               </Text>
             ))}
             {ev.trace_id && (
               <Text size="sm" tone="muted">
-                {t('issues.events.trace')} <Code>{ev.trace_id}</Code>
+                {t('issues.events.trace')} <Code>{shownName(ev.trace_id)}</Code>
               </Text>
             )}
           </Stack>

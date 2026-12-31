@@ -62,7 +62,7 @@ export function ScopeFields(props: {
           name={`${idPrefix}-where`}
           checked={typeof scope.subtree !== 'string'}
           onChange={() => onChange({ ...scope, subtree: null })}
-          label={props.spaceName ? t('scope.everywhere', { space: props.spaceName }) : t('scope.everywhere.here')}
+          label={props.spaceName ? t('scope.everywhere', { space: shownName(props.spaceName) }) : t('scope.everywhere.here')}
         />
       </Fieldset>
       <Field label={t('scope.role')}>
@@ -100,7 +100,7 @@ export function ScopeFields(props: {
         <Dialog title={t('scope.picker.title')} open onClose={() => setPicking(false)}>
           <FolderPicker
             tenantId={tenantId}
-            rootPickLabel={props.spaceName ? t('scope.picker.everywhere', { space: props.spaceName }) : t('scope.picker.everywhereHere')}
+            rootPickLabel={props.spaceName ? t('scope.picker.everywhere', { space: shownName(props.spaceName) }) : t('scope.picker.everywhereHere')}
             startId={scope.subtree || undefined}
             pickLabel={(name) => t('picker.use', { name })}
             onPick={(folder) => {

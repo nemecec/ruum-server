@@ -27,6 +27,7 @@ import {
   Row,
   Select,
   SecretBox,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -51,9 +52,9 @@ export function AccountPage() {
       <Card aria-labelledby="profile-title">
         <h2 id="profile-title">{t('account.profile')}</h2>
         <Facts>
-          <Fact label={t('account.name')}>{me.user.display_name}</Fact>
+          <Fact label={t('account.name')}>{shownName(me.user.display_name)}</Fact>
           <Fact label={t('account.email')}>
-            {me.user.email}{' '}
+            {shownName(me.user.email)}{' '}
             {me.user.email_verified ? (
               <Badge tone="success">{t('account.verified')}</Badge>
             ) : (
@@ -74,11 +75,11 @@ export function AccountPage() {
               {items.map((i) => (
                 <ListRow key={i.id}>
                   <ListRowMain>
-                    {providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : (i.provider ?? i.issuer)}
+                    {providerNames[i.provider ?? ''] ? t(providerNames[i.provider ?? '']) : shownName(i.provider ?? i.issuer)}
                     {i.email && (
                       <Text as="span" tone="muted">
                         {' '}
-                        {t('account.identity.email', { email: i.email })}
+                        {t('account.identity.email', { email: shownName(i.email) })}
                       </Text>
                     )}
                   </ListRowMain>
@@ -103,7 +104,7 @@ export function AccountPage() {
               {items.map((s) => (
                 <ListRow key={s.id}>
                   <ListRowMain>
-                    {s.user_agent ?? t('account.session.unknown')} {s.current && <Badge tone="primary">{t('account.session.current')}</Badge>}
+                    {s.user_agent ? shownName(s.user_agent) : t('account.session.unknown')} {s.current && <Badge tone="primary">{t('account.session.current')}</Badge>}
                     <Text as="span" tone="muted" size="sm">
                       {' '}
                       {t('account.session.lastSeen', { when: formatDate(s.last_seen_at) })}
@@ -112,7 +113,7 @@ export function AccountPage() {
                   {!s.current && (
                     <ConfirmButton
                       label={t('account.session.signOut')}
-                      ariaLabel={s.user_agent ? t('account.session.signOut.named', { name: s.user_agent }) : t('account.session.signOut.session')}
+                      ariaLabel={s.user_agent ? t('account.session.signOut.named', { name: shownName(s.user_agent) }) : t('account.session.signOut.session')}
                       title={t('account.session.end.title')}
                       message={t('account.session.end.message')}
                       confirmLabel={t('account.session.end.confirm')}
@@ -167,7 +168,7 @@ function AppPasswords() {
         <Button onClick={() => (setSecret(null), setCreating(true))}>{t('account.appPasswords.new')}</Button>
       </Toolbar>
       <Text tone="muted" size="sm">
-        {t('account.appPasswords.intro', { space: tenant.name })}
+        {t('account.appPasswords.intro', { space: shownName(tenant.name) })}
       </Text>
       <Loaded state={passwords}>
         {({ items }) => (
@@ -176,7 +177,7 @@ function AppPasswords() {
             {items.map((p) => (
               <ListRow key={p.id}>
                 <ListRowMain>
-                  {p.name} <Code>{p.prefix}...</Code>
+                  {shownName(p.name)} <Code>{shownName(p.prefix)}...</Code>
                   <Text as="span" tone="muted" size="sm">
                     {' '}
                     {p.last_used_at ? t('account.appPassword.lastUsed', { when: formatDate(p.last_used_at) }) : t('account.appPassword.neverUsed')}
@@ -184,7 +185,7 @@ function AppPasswords() {
                 </ListRowMain>
                 <ConfirmButton
                   label={t('account.appPassword.off')}
-                  ariaLabel={t('account.appPassword.off.named', { name: p.name })}
+                  ariaLabel={t('account.appPassword.off.named', { name: shownName(p.name) })}
                   title={t('account.appPassword.off.title')}
                   message={t('account.appPassword.off.message')}
                   confirmLabel={t('account.appPassword.off.confirm')}

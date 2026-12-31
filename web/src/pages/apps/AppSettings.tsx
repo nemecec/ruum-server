@@ -327,7 +327,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
               )}
               {activeRoles.map((r) => (
                 <option key={r} value={r}>
-                  {r}
+                  {shownName(r)}
                 </option>
               ))}
             </Select>
@@ -666,7 +666,7 @@ function SecretsCard({ app }: { app: App }) {
     // enters it again to change it (Kimi review of W-4, finding 3).
     setValue('')
     setEditing(null)
-    await run(() => setSecret(app.node.id, name, { value: sent }), t('apps.secrets.saved', { name }))
+    await run(() => setSecret(app.node.id, name, { value: sent }), t('apps.secrets.saved', { name: shownName(name) }))
   }
 
   return (
@@ -679,23 +679,24 @@ function SecretsCard({ app }: { app: App }) {
               {items.length === 0 && <ListEmpty>{app.live_deployment ? t('apps.secrets.none') : t('apps.secrets.noLive')}</ListEmpty>}
               {items.map((s: AppSecret) => {
                 const entered = s.kind === 'entered'
+                const secretLabel = shownName(s.name)
                 return (
                   <ListRow key={s.name} block>
                     <Row gap={2}>
-                      <Code>{s.name}</Code>
+                      <Code>{secretLabel}</Code>
                       <Text as="span" tone="muted" size="sm">
                         {entered ? t('apps.secrets.entered') : t('apps.secrets.generated')}
                       </Text>
                       {canList && (s.set ? <Badge>{t('apps.secrets.set')}</Badge> : <Badge tone="warning">{t('apps.secrets.unset')}</Badge>)}
                     </Row>
-                    {canList && entered && !s.set && <Note tone="warning">{t('apps.secrets.missing', { name: s.name })}</Note>}
+                    {canList && entered && !s.set && <Note tone="warning">{t('apps.secrets.missing', { name: secretLabel })}</Note>}
                     {canChange && entered && (
                       <Checkbox
                         checked={s.preview}
                         disabled={busy}
                         onChange={(e) => {
                           const on = e.target.checked
-                          void run(() => setSecret(app.node.id, s.name, { preview: on }), t('apps.secrets.saved.preview', { name: s.name }))
+                          void run(() => setSecret(app.node.id, s.name, { preview: on }), t('apps.secrets.saved.preview', { name: secretLabel }))
                         }}
                         label={t('apps.secrets.preview')}
                         aria-describedby={`secret-preview-${s.name}`}
@@ -708,7 +709,7 @@ function SecretsCard({ app }: { app: App }) {
                     )}
                     {canChange && editing === s.name && (
                       <Stack as="form" gap={2} onSubmit={(e: FormEvent) => void save(e, s.name)}>
-                        <Field label={t('apps.secrets.value', { name: s.name })}>
+                        <Field label={t('apps.secrets.value', { name: secretLabel })}>
                           <TextInput
                             type="password"
                             autoComplete="off"
@@ -757,7 +758,7 @@ function SecretsCard({ app }: { app: App }) {
                           <Button
                             size="sm"
                             disabled={busy}
-                            aria-label={t('apps.secrets.delete.named', { name: s.name })}
+                            aria-label={t('apps.secrets.delete.named', { name: secretLabel })}
                             onClick={() => setAsking({ kind: 'delete', name: s.name })}
                           >
                             {t('apps.secrets.delete')}
@@ -779,7 +780,7 @@ function SecretsCard({ app }: { app: App }) {
       </Stack>
       {asking && (
         <ConfirmDialog
-          title={asking.kind === 'delete' ? t('apps.secrets.delete.title', { name: asking.name }) : t('apps.secrets.rotate.title', { name: asking.name })}
+          title={asking.kind === 'delete' ? t('apps.secrets.delete.title', { name: shownName(asking.name) }) : t('apps.secrets.rotate.title', { name: shownName(asking.name) })}
           message={asking.kind === 'delete' ? t('apps.secrets.delete.text') : t('apps.secrets.rotate.text')}
           confirmLabel={asking.kind === 'delete' ? t('apps.secrets.delete') : t('apps.secrets.rotate')}
           danger={asking.kind === 'delete'}
@@ -787,8 +788,8 @@ function SecretsCard({ app }: { app: App }) {
           onConfirm={async () => {
             const a = asking
             setAsking(null)
-            if (a.kind === 'delete') await run(() => deleteSecret(app.node.id, a.name), t('apps.secrets.deleted', { name: a.name }))
-            else await run(() => rotateSecret(app.node.id, a.name), t('apps.secrets.rotated', { name: a.name }))
+            if (a.kind === 'delete') await run(() => deleteSecret(app.node.id, a.name), t('apps.secrets.deleted', { name: shownName(a.name) }))
+            else await run(() => rotateSecret(app.node.id, a.name), t('apps.secrets.rotated', { name: shownName(a.name) }))
           }}
         />
       )}
@@ -874,12 +875,12 @@ function MovedFromSection({ app }: { app: App }) {
                 {mine.map((a) => (
                   <ListRow key={a.slug}>
                     <Row gap={2}>
-                      <Code>{a.url}</Code>
+                      <Code>{shownName(a.url)}</Code>
                       <Button
                         size="sm"
                         disabled={locked}
-                        aria-label={t('apps.moved.remove.named', { address: a.url })}
-                        onClick={() => void change({ remove: [a.slug] }, t('apps.moved.removed', { address: a.url }))}
+                        aria-label={t('apps.moved.remove.named', { address: shownName(a.url) })}
+                        onClick={() => void change({ remove: [a.slug] }, t('apps.moved.removed', { address: shownName(a.url) }))}
                       >
                         {t('apps.moved.remove')}
                       </Button>
@@ -895,7 +896,7 @@ function MovedFromSection({ app }: { app: App }) {
                     <option value="">{t('apps.moved.pick.none')}</option>
                     {free.map((a) => (
                       <option key={a.slug} value={a.slug}>
-                        {a.used_by_name ? t('apps.moved.option', { address: a.url, app: a.used_by_name }) : a.url}
+                        {a.used_by_name ? t('apps.moved.option', { address: shownName(a.url), app: shownName(a.used_by_name) }) : shownName(a.url)}
                       </option>
                     ))}
                   </Select>
@@ -905,7 +906,7 @@ function MovedFromSection({ app }: { app: App }) {
                   busy={busy}
                   onClick={() => {
                     const address = free.find((a) => a.slug === pick)?.url ?? pick
-                    void change({ add: [pick] }, t('apps.moved.added', { address }))
+                    void change({ add: [pick] }, t('apps.moved.added', { address: shownName(address) }))
                   }}
                 >
                   {t('apps.moved.add')}
