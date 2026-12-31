@@ -7,7 +7,7 @@ import { Actor } from '../../app/names'
 import { actorLabel, useNames } from '../../app/useNames'
 import { formatDay } from '../../components/format'
 import { t, tr } from '../../i18n'
-import { AgentName, Badge, Chip, Code, Row, Text } from '../../ui'
+import { AgentName, Badge, Chip, Code, revealHidden, Row, shownName, Text } from '../../ui'
 import type { Issue } from './api'
 import {
   fieldOptionLabel,
@@ -40,19 +40,19 @@ export function IssueFieldValue({ value, fieldKey, unwrapped }: { value: unknown
     )
   }
   if (typeof value === 'string') {
-    return <span>{fieldKey ? fieldOptionLabel(fieldKey, value) : value}</span>
+    return <span>{revealHidden(fieldKey ? fieldOptionLabel(fieldKey, value) : value)}</span>
   }
   if (typeof value === 'number' || typeof value === 'boolean') {
     return <span>{String(value)}</span>
   }
-  return <Code>{JSON.stringify(value)}</Code>
+  return <Code>{revealHidden(JSON.stringify(value))}</Code>
 }
 
 /** Renders a pseudonym object (`{ $ruum: "pseudonym", id }`) as a stand-in chip. */
 export function PseudonymChip({ pseudonym }: { pseudonym: { $ruum: 'pseudonym'; id: string } }) {
   return (
-    <Chip kind="standin" title={t('issues.privacy.standinTitle', { id: pseudonym.id })}>
-      {t('issues.privacy.standin', { id: shortPseudonym(pseudonym.id) })}
+    <Chip kind="standin" title={t('issues.privacy.standinTitle', { id: shownName(pseudonym.id) })}>
+      {t('issues.privacy.standin', { id: shownName(shortPseudonym(pseudonym.id)) })}
     </Chip>
   )
 }
@@ -75,7 +75,7 @@ export function IssueSourceText({ issue, appName }: { issue: Issue; appName?: st
   const { source } = issue.content
   if (source === 'monitoring') return <span>{t('issues.source.monitoring')}</span>
   if (source === 'report') {
-    return <span>{appName ? t('issues.source.reportApp', { app: appName }) : t('issues.source.report')}</span>
+    return <span>{appName ? t('issues.source.reportApp', { app: shownName(appName) }) : t('issues.source.report')}</span>
   }
   return <span>{tr('issues.source.filedBy', { who: <Actor pair={issue.node.created_by} /> })}</span>
 }

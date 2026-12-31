@@ -21,6 +21,7 @@ import {
   NavRail,
   Note,
   SearchForm,
+  shownName,
   SkipLink,
   Stack,
   TextInput,
@@ -102,7 +103,8 @@ function PageTitle({ space }: { space: string }) {
     if (!main) return
     const update = () => {
       const h1 = main.querySelector('h1')?.textContent?.trim()
-      document.title = h1 ? t('shell.title', { page: h1, space }) : t('shell.title.space', { space })
+      const shownSpace = shownName(space)
+      document.title = h1 ? t('shell.title', { page: h1, space: shownSpace }) : t('shell.title.space', { space: shownSpace })
     }
     update()
     const observer = new MutationObserver(update)
@@ -269,12 +271,12 @@ function Header({
               ellipsis and shows it whole in its tooltip; each space has its role on a second line. */}
           <Menu
             wide
-            label={current.tenant.name}
-            title={current.tenant.name}
+            label={shownName(current.tenant.name)}
+            title={shownName(current.tenant.name)}
             context={t('shell.space.switch')}
             items={[
               ...options.map((m) => ({
-                label: m === unlisted ? t('shell.space.shared', { name: m.tenant.name }) : m.tenant.name,
+                label: m === unlisted ? t('shell.space.shared', { name: shownName(m.tenant.name) }) : shownName(m.tenant.name),
                 hint: m === unlisted ? undefined : spaceHint(m),
                 checked: m.tenant.id === tenantId,
                 onSelect: () => {
@@ -300,7 +302,7 @@ function Header({
             {platformAdmin && link('platform', t('shell.nav.platform'))}
           </NavList>
           <NavList end>
-            {link('account', me.user.display_name)}
+            {link('account', shownName(me.user.display_name))}
             <NavButton onClick={leave}>{t('shell.signOut')}</NavButton>
           </NavList>
           <ErrorNote error={signOutError} />
@@ -330,7 +332,7 @@ export function StartTeamDialog({ onClose }: { onClose: () => void }) {
       await reloadTenants()
       onClose()
       navigate(tenantPath(created.id, 'admin', 'invitations'))
-      toast(t('shell.startTeam.done', { name: created.name }))
+      toast(t('shell.startTeam.done', { name: shownName(created.name) }))
     } catch (err) {
       setError(err)
       setBusy(false)

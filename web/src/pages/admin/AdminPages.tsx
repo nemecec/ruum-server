@@ -51,6 +51,7 @@ import {
   Radio,
   Row,
   Select,
+  shownName,
   Stack,
   Table,
   Tabs,
@@ -80,7 +81,7 @@ export function AdminLayout() {
     return (
       <PageBody>
         <h1>{t('shell.nav.admin')}</h1>
-        <p>{t('admin.only', { space: tenant.name })}</p>
+        <p>{t('admin.only', { space: shownName(tenant.name) })}</p>
       </PageBody>
     )
   }
@@ -95,7 +96,7 @@ export function AdminLayout() {
     : [['members', 'admin.members']]
   return (
     <PageBody>
-      <h1>{t('admin.title', { space: tenant.name })}</h1>
+      <h1>{t('admin.title', { space: shownName(tenant.name) })}</h1>
       {isAdmin ? <Tabs label={t('admin.tabs')} items={tabs.map(([to, label]) => ({ to, label: t(label) }))} /> : <Outlet />}
       {isAdmin && <Outlet />}
     </PageBody>
@@ -104,7 +105,7 @@ export function AdminLayout() {
 
 /** The help line of a content role (ui-followups item 1). */
 export function contentRoleHelp(role: Schemas['ContentRole'], space: string): string {
-  return t('contentRole.help', { role, space })
+  return t('contentRole.help', { role, space: shownName(space) })
 }
 
 /** The counts of a refused change to guest (`guest_agents_over_limit`): the person's agents and a guest's limit. */
@@ -177,18 +178,18 @@ export function MembersPage() {
 
   const agentsOver = guestAgentsOver(error)
   const changeRole = (m: Schemas['Member'], role: Schemas['MemberRole']) =>
-    update(m, { role }, t('members.changed', { name: m.display_name, role: memberRoleInline[role] }))
+    update(m, { role }, t('members.changed', { name: shownName(m.display_name), role: memberRoleInline[role] }))
 
   const changeContent = (m: Schemas['Member'], content_role: Schemas['ContentRole']) =>
-    update(m, { role: 'member', content_role }, t('members.content.changed', { name: m.display_name, role: roleInline[content_role], space: tenant.name }))
+    update(m, { role: 'member', content_role }, t('members.content.changed', { name: shownName(m.display_name), role: roleInline[content_role], space: shownName(tenant.name) }))
 
   return (
     <section aria-labelledby="members-title">
       <h2 id="members-title">{t('admin.members')}</h2>
-      {!isAdmin && <Text tone="muted">{t('members.readOnly', { space: tenant.name })}</Text>}
+      {!isAdmin && <Text tone="muted">{t('members.readOnly', { space: shownName(tenant.name) })}</Text>}
       {agentsOver ? (
         <Note role="alert" tone="warning">
-          {t('members.toGuest.agents', { name: failed, ...agentsOver })}
+          {t('members.toGuest.agents', { name: shownName(failed), ...agentsOver })}
         </Note>
       ) : (
         <ErrorNote error={error} context={{ limit: 'members' }} />
@@ -197,12 +198,12 @@ export function MembersPage() {
         <MemberConfirmDialog
           member={toGuest}
           target={{ role: 'guest' }}
-          title={t('members.toGuest.title', { name: toGuest.display_name })}
+          title={t('members.toGuest.title', { name: shownName(toGuest.display_name) })}
           message={
             <p>
               {t('members.toGuest.message', {
-                name: toGuest.display_name,
-                space: tenant.name,
+                name: shownName(toGuest.display_name),
+                space: shownName(tenant.name),
                 role: memberRoleInline[toGuest.role],
               })}
             </p>
@@ -222,7 +223,7 @@ export function MembersPage() {
           onClosedWithList={invitations.reload}
           onClose={() => setToMember(null)}
           onConfirm={(content_role) =>
-            update(toMember, { role: 'member', content_role }, t('members.changed', { name: toMember.display_name, role: memberRoleInline.member }))
+            update(toMember, { role: 'member', content_role }, t('members.changed', { name: shownName(toMember.display_name), role: memberRoleInline.member }))
           }
         />
       )}
@@ -230,9 +231,9 @@ export function MembersPage() {
         <MemberConfirmDialog
           member={lowering.member}
           target={lowering.target}
-          title={t('members.lower.title', { name: lowering.member.display_name })}
+          title={t('members.lower.title', { name: shownName(lowering.member.display_name) })}
           message={<p>{t('members.lower.message', {
-            name: lowering.member.display_name,
+            name: shownName(lowering.member.display_name),
             role: lowering.target.content_role ? roleLabels[lowering.target.content_role] : memberRoleLabels[lowering.target.role],
           })}</p>}
           confirmLabel={t('members.lower.confirm')}
@@ -248,9 +249,9 @@ export function MembersPage() {
         <MemberConfirmDialog
           member={removing}
           target={null}
-          title={t('members.remove.title', { name: removing.display_name, space: tenant.name })}
+          title={t('members.remove.title', { name: shownName(removing.display_name), space: shownName(tenant.name) })}
           message={<p>{t('members.remove.message')}</p>}
-          confirmLabel={t('members.remove.label', { name: removing.display_name })}
+          confirmLabel={t('members.remove.label', { name: shownName(removing.display_name) })}
           danger
           onInvitationCancelled={invitationCancelled}
           onClosedWithList={invitations.reload}
@@ -261,7 +262,7 @@ export function MembersPage() {
                 params: { path: { tenant_id: tenant.id, user_id: removing.user_id } },
               }),
             )
-            toast(t('members.removed', { name: removing.display_name, space: tenant.name }))
+            toast(t('members.removed', { name: shownName(removing.display_name), space: shownName(tenant.name) }))
             members.reload()
             invitations.reload()
           }}
@@ -315,19 +316,21 @@ export function MembersPage() {
                       },
                     }))
                   const content = m.role === 'member' ? (m.content_role ?? 'manage') : null
+                  const memberName = shownName(m.display_name)
+                  const memberEmail = shownName(m.email)
                   return (
                     <Tr key={m.user_id}>
                       <Th scope="row">
-                        {m.display_name}
+                        {memberName}
                         {self && (
                           <Text as="span" tone="muted">
                             {' '}
                             {t('share.you')}
                           </Text>
                         )}
-                        <NarrowMeta>{m.email}</NarrowMeta>
+                        <NarrowMeta>{memberEmail}</NarrowMeta>
                       </Th>
-                      <Td hideNarrow>{m.email}</Td>
+                      <Td hideNarrow>{memberEmail}</Td>
                       <Td>
                         <Stack gap={1}>
                           <Row gap={2}>
@@ -336,13 +339,13 @@ export function MembersPage() {
                                 {memberRoleLabels[m.role]}
                               </Text>
                             ) : (
-                              <Menu label={memberRoleLabels[m.role]} context={t('members.role.of', { name: m.display_name })} items={roleItems} size="sm" />
+                              <Menu label={memberRoleLabels[m.role]} context={t('members.role.of', { name: memberName })} items={roleItems} size="sm" />
                             )}
                             {content &&
                               (isAdmin ? (
                                 <Menu
                                   label={roleLabels[content]}
-                                  context={t('members.content.of', { name: m.display_name })}
+                                  context={t('members.content.of', { name: memberName })}
                                   size="sm"
                                   items={contentRoles.map((r) => ({
                                     label: roleLabels[r],
@@ -376,10 +379,10 @@ export function MembersPage() {
                           {!locked && (
                             <Menu
                               icon="more"
-                              ariaLabel={t('members.more', { name: m.display_name })}
+                              ariaLabel={t('members.more', { name: memberName })}
                               quiet
                               align="end"
-                              items={[{ label: t('members.remove.item', { space: tenant.name }), danger: true, onSelect: () => setRemoving(m) }]}
+                              items={[{ label: t('members.remove.item', { space: shownName(tenant.name) }), danger: true, onSelect: () => setRemoving(m) }]}
                             />
                           )}
                         </Td>
@@ -411,7 +414,7 @@ async function cancelInvitation(tenantId: string, i: Invitation) {
 function cancelInvitationTexts(i: Invitation) {
   return {
     title: t('invitations.cancel.title'),
-    message: t('invitations.cancel.message', { email: i.email }),
+    message: t('invitations.cancel.message', { email: shownName(i.email) }),
     confirmLabel: t('invitations.cancel'),
   }
 }
@@ -420,7 +423,7 @@ function InvitationRow({ invitation: i, action }: { invitation: Invitation; acti
   return (
     <ListRow>
       <ListRowMain>
-        {i.email} <Badge>{memberRoleLabels[i.role]}</Badge>
+        {shownName(i.email)} <Badge>{memberRoleLabels[i.role]}</Badge>
         {i.role === 'member' && i.content_role && <Badge>{roleLabels[i.content_role]}</Badge>}
         <Text as="span" tone="muted" size="sm" block>
           {t('invitations.waiting', { date: formatDay(i.expires_at) })}
@@ -508,7 +511,7 @@ function InvitationImpact({ id, member, target, items, onCancel }: {
         {!items && <Text>{t('members.invitations.counting')}</Text>}
         {items === 'unknown' && <Text>{t('members.invitations.unknown', { sent: endsSent ? 'yes' : 'no' })}</Text>}
         {Array.isArray(items) && endsSent && <Text>{t('members.invitations.cancel', { n: known.filter((i) => sentBy(i, member)).length })}</Text>}
-        {waiting > 0 && <Text>{t('members.invitations.waiting', { n: waiting, email: member.email })}</Text>}
+        {waiting > 0 && <Text>{t('members.invitations.waiting', { n: waiting, email: shownName(member.email) })}</Text>}
       </Stack>
       {others.length > 0 && (
         <>
@@ -519,7 +522,7 @@ function InvitationImpact({ id, member, target, items, onCancel }: {
                 key={i.id}
                 invitation={i}
                 action={
-                  <Button aria-label={t('invitations.cancel.label', { email: i.email })} onClick={() => onCancel(i)}>
+                  <Button aria-label={t('invitations.cancel.label', { email: shownName(i.email) })} onClick={() => onCancel(i)}>
                     {t('invitations.cancel')}
                   </Button>
                 }
@@ -553,10 +556,10 @@ function MakeMemberDialog(props: {
     <MemberConfirmDialog
       member={props.member}
       target={{ role: 'member', content_role: content }}
-      title={t('members.toMember.title', { name: props.member.display_name })}
+      title={t('members.toMember.title', { name: shownName(props.member.display_name) })}
       message={
         <Stack>
-          <p>{t('members.toMember.message', { name: props.member.display_name, space: props.space })}</p>
+          <p>{t('members.toMember.message', { name: shownName(props.member.display_name), space: shownName(props.space) })}</p>
           <Fieldset legend={t('members.content.label')} plain>
             {contentRoles.map((r) => (
               <Stack key={r} gap={1}>
@@ -644,7 +647,7 @@ export function InvitationsPage() {
       else setError(err)
     }
     if (sent.length) {
-      toast(sent.length === 1 ? t('invitations.sent.one', { email: sent[0] }) : t('invitations.sent', { n: sent.length }))
+      toast(sent.length === 1 ? t('invitations.sent.one', { email: shownName(sent[0]) }) : t('invitations.sent', { n: sent.length }))
       setEmails(list.filter((x) => !sent.includes(x)).join(', '))
       if (sent.length === list.length) setMessage('')
       invitations.reload()
@@ -699,8 +702,8 @@ export function InvitationsPage() {
           <Note>
             <p>
               {tenant.kind === 'personal'
-                ? t('invitations.personal', { space: tenant.name })
-                : t('invitations.full', { space: tenant.name })}
+                ? t('invitations.personal', { space: shownName(tenant.name) })
+                : t('invitations.full', { space: shownName(tenant.name) })}
             </p>
             {tenant.kind === 'personal' && <Button onClick={() => setStartTeam(true)}>{t('shell.startTeam.title')}</Button>}
           </Note>
@@ -714,7 +717,7 @@ export function InvitationsPage() {
         <ErrorNote error={error} context={{ space: tenant.name, limit: 'members' }} />
         {badEmail && (
           <Note tone="danger" role="alert">
-            {t('invitations.badEmail', { email: badEmail })}
+            {t('invitations.badEmail', { email: shownName(badEmail) })}
           </Note>
         )}
         <Actions>
@@ -739,7 +742,7 @@ export function InvitationsPage() {
                   <ConfirmButton
                     {...cancelInvitationTexts(i)}
                     label={t('invitations.cancel')}
-                    ariaLabel={t('invitations.cancel.label', { email: i.email })}
+                    ariaLabel={t('invitations.cancel.label', { email: shownName(i.email) })}
                     danger
                     onConfirm={async () => {
                       await cancelInvitation(tenant.id, i)
@@ -852,7 +855,7 @@ function AppAddressCard() {
       await unwrap(client.PATCH('/v1/tenants/{tenant_id}', { params: { path: { tenant_id: tenant.id } }, body: { app_slug: wanted } }))
     } catch (err) {
       if (!(err instanceof RuumApiError)) throw err
-      if (err.hint === 'app_slug_taken') return setProblem(t('appAddress.taken', { slug: wanted }))
+      if (err.hint === 'app_slug_taken') return setProblem(t('appAddress.taken', { slug: shownName(wanted) }))
       if (err.hint === 'app_slug_fixed') {
         toast(t('appAddress.fixedNow'))
         return current.reload()
@@ -860,7 +863,7 @@ function AppAddressCard() {
       if (err.code === 'validation_failed') return setProblem(t('appAddress.invalid'))
       throw err
     }
-    toast(t('appAddress.saved', { slug: wanted }))
+    toast(t('appAddress.saved', { slug: shownName(wanted) }))
     setSlug('')
     current.reload()
   }
@@ -871,7 +874,7 @@ function AppAddressCard() {
       <Loaded state={current}>
         {(tn) =>
           tn.app_slug ? (
-            <Text>{tr('appAddress.fixed', { slug: tn.app_slug, b: (chunks) => <strong>{chunks}</strong> })}</Text>
+            <Text>{tr('appAddress.fixed', { slug: shownName(tn.app_slug), b: (chunks) => <strong>{chunks}</strong> })}</Text>
           ) : (
             <Stack as="form" gap={4} onSubmit={ask}>
               <Text>{t('appAddress.random')}</Text>
@@ -897,9 +900,9 @@ function AppAddressCard() {
       </Loaded>
       {asking && (
         <ConfirmDialog
-          title={t('appAddress.confirm.title', { slug: wanted })}
+          title={t('appAddress.confirm.title', { slug: shownName(wanted) })}
           message={<p>{t('appAddress.confirm.message')}</p>}
-          confirmLabel={t('appAddress.confirm.button', { slug: wanted })}
+          confirmLabel={t('appAddress.confirm.button', { slug: shownName(wanted) })}
           onClose={() => setAsking(false)}
           onConfirm={choose}
         />
@@ -1045,7 +1048,7 @@ export function AuditPage() {
               </Note>
             )}
             {loaded.length === 0 ? (
-              <EmptyState title={t('audit.none.title')} text={t('audit.none.text', { space: tenant.name })} />
+              <EmptyState title={t('audit.none.title')} text={t('audit.none.text', { space: shownName(tenant.name) })} />
             ) : shown.length === 0 ? null : (
               <List>
                 {shown.map((a) => (
@@ -1099,7 +1102,7 @@ function AuditWhat({ entry, items }: { entry: Schemas['AuditEntry']; items: Reco
   const item = !detail.item ? (
     ''
   ) : it ? (
-    <Link to={it.folder ? tenantPath(tenant.id, 'files', detail.item) : tenantPath(tenant.id, 'item', detail.item)}>{it.name}</Link>
+    <Link to={it.folder ? tenantPath(tenant.id, 'files', detail.item) : tenantPath(tenant.id, 'item', detail.item)}>{shownName(it.name)}</Link>
   ) : (
     <span>{t('audit.anItem')}</span>
   )

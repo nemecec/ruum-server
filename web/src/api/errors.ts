@@ -3,7 +3,7 @@
 // disclosure of an error note. The copy is in the catalogue, one message per error code.
 
 import { t, type ItemKind, type MessageKey } from '../i18n'
-import { shownName } from '../ui/untrusted/hidden'
+import { revealHidden, shownName } from '../ui/untrusted/hidden'
 import { RuumApiError, type ApiError } from './client'
 
 /** What the UI knows about the place of the error, to fill in the copy. Names as the server sent them: the copy marks hidden characters. */
@@ -165,8 +165,11 @@ export function errorDetails(e: unknown): string | null {
     // A server error's message and hint say nothing that helps a person (and may say too
     // much), and the hint repeats the reference: only the code line, for every 5xx.
     if (e.status >= 500) return t('error.details.code', { code: e.code, status: e.status })
-    return [t('error.details.code', { code: e.code, status: e.status }), e.message, e.hint].filter(Boolean).join('\n')
+    return [t('error.details.code', { code: e.code, status: e.status }), e.message && revealHidden(e.message), e.hint && revealHidden(e.hint)]
+      .filter(Boolean)
+      .join('\n')
   }
+  // Not the API's words: Ruum's own localised text (it may group digits with U+00A0) or the browser's.
   if (e instanceof Error) return e.message
   return null
 }

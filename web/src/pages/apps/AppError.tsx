@@ -4,7 +4,7 @@
 // error note (ERR-1 owns it), which keeps its "Details".
 
 import { RuumApiError } from '../../api/client'
-import { ErrorNote } from '../../ui'
+import { ErrorNote, shownName } from '../../ui'
 import { t } from '../../i18n'
 
 /**
@@ -26,18 +26,18 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
   if (!(e instanceof RuumApiError) || e.status >= 500) return null
   switch (e.hint) {
     case 'public_apps_not_allowed':
-      return t('apps.error.publicNotApproved', { space })
+      return t('apps.error.publicNotApproved', { space: shownName(space) })
     case 'custom_domains_not_allowed':
-      return t('apps.domains.notApproved', { space })
+      return t('apps.domains.notApproved', { space: shownName(space) })
     case 'tenant_admin_required':
-      return t('apps.error.publicNotOwner', { space })
+      return t('apps.error.publicNotOwner', { space: shownName(space) })
     case 'slug_retired':
       return t('apps.error.slugRetired')
     case 'binding_not_allowed':
       return t('apps.error.bindingNotAllowed')
     case 'secret_missing':
       return typeof e.details?.secret === 'string' && e.details.secret
-        ? t('apps.error.secretMissingNamed', { name: e.details.secret })
+        ? t('apps.error.secretMissingNamed', { name: shownName(e.details.secret) })
         : t('apps.error.secretMissing')
     case 'approval_stale':
       // This page is older than the server: it did not show all that the request names.
@@ -48,7 +48,7 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')
   if (deploy && e.code === 'validation_failed' && e.status === 422) {
-    if (e.hint === 'manifest_missing') return t('apps.error.noManifest', { folder: folder ?? '', hasFolder: folder ? 'yes' : 'no' })
+    if (e.hint === 'manifest_missing') return t('apps.error.noManifest', { folder: folder ? shownName(folder) : '', hasFolder: folder ? 'yes' : 'no' })
     if (e.hint === 'manifest_too_large') return t('apps.error.manifestLarge')
     if (e.hint === 'manifest_not_utf8') return t('apps.error.manifestEncoding')
     const invalid = e.hint === 'manifest_invalid' || (e.details?.stage === 'validate' &&

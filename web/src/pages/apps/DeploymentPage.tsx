@@ -29,6 +29,7 @@ import {
   ListRow,
   Loaded,
   Note,
+  revealHidden,
   Row,
   shownName,
   Skeleton,
@@ -187,7 +188,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
           <Link to={tenantPath(tenantId, 'apps')}>{t('apps.title')}</Link>
         </Crumb>
         <Crumb>
-          <Link to={tenantPath(tenantId, 'apps', app.node.id)}>{app.node.name}</Link>
+          <Link to={tenantPath(tenantId, 'apps', app.node.id)}>{shownName(app.node.name)}</Link>
         </Crumb>
         <Crumb>
           <Link to={tenantPath(tenantId, 'apps', app.node.id, 'versions')}>{t('apps.tab.versions')}</Link>
@@ -219,7 +220,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
         </Actions>
       </Toolbar>
       <Text tone="muted">
-        {preview ? t('apps.preview.of', { app: app.node.name }) : t('apps.version.of', { app: app.node.name })}
+        {preview ? t('apps.preview.of', { app: shownName(app.node.name) }) : t('apps.version.of', { app: shownName(app.node.name) })}
         {' · '}
         <span title={formatDate(d.created_at)}>{formatWhen(d.created_at)}</span>
         {' · '}
@@ -249,7 +250,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
         )}
         {d.manifest && typeof d.manifest.runtime === 'string' && (
           <Fact label={t('apps.fact.runtime')}>
-            <Code>{d.manifest.runtime}</Code>
+            <Code>{shownName(d.manifest.runtime)}</Code>
           </Fact>
         )}
       </Facts>
@@ -320,7 +321,7 @@ function StepsSection({ d, steps }: { d: Deployment | undefined; steps: Stage[] 
             >
               {s.state === 'running' && s.message && (
                 <Text as="span" size="sm" tone="muted">
-                  {s.message}
+                  {revealHidden(s.message)}
                 </Text>
               )}
               {s.state === 'failed' && <FailedStep s={s} d={d} />}
@@ -376,16 +377,16 @@ function TechnicalDetails({ s, d }: { s: Stage; d: Deployment }) {
       <Stack gap={2}>
         <Facts>
           <Fact label={t('apps.stepError.step')}>
-            <Code>{s.name}</Code>
+            <Code>{shownName(s.name)}</Code>
           </Fact>
           {s.error && (
             <Fact label={t('apps.stepError.code')}>
-              <Code>{s.error.code}</Code>
+              <Code>{shownName(s.error.code)}</Code>
             </Fact>
           )}
           {s.error?.hint && (
             <Fact label={t('apps.stepError.hint')}>
-              <Code>{s.error.hint}</Code>
+              <Code>{shownName(s.error.hint)}</Code>
             </Fact>
           )}
           <Fact label={t('apps.stepError.id', { preview: d.environment === 'preview' ? 'yes' : 'no' })}>
@@ -399,13 +400,13 @@ function TechnicalDetails({ s, d }: { s: Stage; d: Deployment }) {
               {t('apps.stepError.message')}
             </Text>
             <Text size="sm" mono>
-              {s.message}
+              {revealHidden(s.message)}
             </Text>
           </Stack>
         )}
         {details && (
           <Text size="sm" mono>
-            {details}
+            {revealHidden(details)}
           </Text>
         )}
         {hasAgent && <Text size="sm">{t('apps.stepError.agent')}</Text>}
@@ -492,10 +493,10 @@ function CheckResult({ d }: { d: Deployment }) {
           {c.details.slice(0, 20).map((x, i) => (
             <ListRow key={i} block>
               <Text size="sm" mono>
-                {x.route}
+                {shownName(x.route)}
               </Text>
               <Text size="sm" mono tone="muted">
-                {x.message}
+                {revealHidden(x.message)}
               </Text>
             </ListRow>
           ))}
@@ -586,7 +587,7 @@ function LogGroups({ items, steps, running }: { items: LogRecord[]; steps: Stage
                     </Text>
                   )}
                   <Text as="span" size="sm" mono>
-                    {r.message}
+                    {revealHidden(r.message)}
                   </Text>
                 </ListRow>
               ))}

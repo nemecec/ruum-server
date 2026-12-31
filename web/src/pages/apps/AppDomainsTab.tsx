@@ -23,7 +23,9 @@ import {
   ListRow,
   Loaded,
   Note,
+  revealHidden,
   Row,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -79,7 +81,7 @@ export function AppDomainsTab({ app }: { app: App }) {
     try {
       const added = await addAppDomain(app.node.id, normalized)
       setHost('')
-      toast(t('apps.domains.added', { host: added.host }))
+      toast(t('apps.domains.added', { host: shownName(added.host) }))
       domains.reload()
     } catch (err) {
       setError(err)
@@ -112,9 +114,9 @@ export function AppDomainsTab({ app }: { app: App }) {
             </Actions>
           </Toolbar>
 
-          {notApproved && <Note>{t('apps.domains.notApproved', { space: tenant.name })}</Note>}
-          {!notApproved && canConfigure && notAdmin && <Note>{t('apps.domains.notOwner', { space: tenant.name })}</Note>}
-          {!canConfigure && <Text tone="muted" size="sm">{t('apps.domains.readOnly', { app: app.node.name })}</Text>}
+          {notApproved && <Note>{t('apps.domains.notApproved', { space: shownName(tenant.name) })}</Note>}
+          {!notApproved && canConfigure && notAdmin && <Note>{t('apps.domains.notOwner', { space: shownName(tenant.name) })}</Note>}
+          {!canConfigure && <Text tone="muted" size="sm">{t('apps.domains.readOnly', { app: shownName(app.node.name) })}</Text>}
 
           {canAdd && (
             <Stack as="form" gap={3} onSubmit={onAdd} aria-label={t('apps.domains.add')}>
@@ -152,7 +154,7 @@ export function AppDomainsTab({ app }: { app: App }) {
                     canRemove={canConfigure}
                     onRemove={async () => {
                       await removeAppDomain(app.node.id, d.id)
-                      toast(t('apps.domains.removed', { host: d.host }))
+                      toast(t('apps.domains.removed', { host: shownName(d.host) }))
                       domains.reload()
                     }}
                   />
@@ -167,20 +169,21 @@ export function AppDomainsTab({ app }: { app: App }) {
 }
 
 function DomainRow({ domain, canRemove, onRemove }: { domain: AppDomain; canRemove: boolean; onRemove: () => Promise<void> }) {
+  const host = shownName(domain.host)
   return (
     <ListRow block>
       <Row justify="between">
         <Row gap={2}>
-          <Code>{domain.host}</Code>
+          <Code>{host}</Code>
           <Badge tone={stateTone[domain.state]}>{t('apps.domains.state', { state: domain.state })}</Badge>
         </Row>
         {canRemove && (
           <ConfirmButton
             size="sm"
             label={t('apps.domains.remove')}
-            ariaLabel={t('apps.domains.remove.named', { host: domain.host })}
-            title={t('apps.domains.remove.title', { host: domain.host })}
-            message={t('apps.domains.remove.text', { host: domain.host })}
+            ariaLabel={t('apps.domains.remove.named', { host })}
+            title={t('apps.domains.remove.title', { host })}
+            message={t('apps.domains.remove.text', { host })}
             confirmLabel={t('apps.domains.remove')}
             danger
             onConfirm={onRemove}
@@ -190,13 +193,13 @@ function DomainRow({ domain, canRemove, onRemove }: { domain: AppDomain; canRemo
       <Text tone="muted" size="sm" title={formatDate(domain.created_at)}>
         {t('apps.domains.addedWhen', { when: formatWhen(domain.created_at) })}
       </Text>
-      {domain.error && <Note tone="danger">{domain.error}</Note>}
+      {domain.error && <Note tone="danger">{revealHidden(domain.error)}</Note>}
       {domain.dns_records.length > 0 && (
         <Stack gap={2}>
           <Text size="sm" weight="strong">
             {t('apps.domains.dnsIntro')}
           </Text>
-          <List aria-label={t('apps.domains.dnsList', { host: domain.host })}>
+          <List aria-label={t('apps.domains.dnsList', { host })}>
             {domain.dns_records.map((rec, idx) => (
               <ListRow key={`${rec.type}-${rec.name}-${idx}`} block>
                 <Row gap={2}>

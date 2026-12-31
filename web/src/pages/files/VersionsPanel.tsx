@@ -23,6 +23,7 @@ import {
   Loaded,
   Loading,
   LoadMore,
+  revealHidden,
   Row,
   Select,
   Stack,
@@ -231,16 +232,16 @@ function pluginLabel(id: string, inline = false): string {
     binary: 'diff.plugin.binary.inline',
   }
   // A plugin the UI does not know: its ID as the server sends it.
-  return (inline ? inlineLabels : labels)[name] ? t((inline ? inlineLabels : labels)[name]) : name
+  return (inline ? inlineLabels : labels)[name] ? t((inline ? inlineLabels : labels)[name]) : shownName(name)
 }
 
 /** A change path in plain words: `lines/2` is "Line 2". */
 function pathLabel(c: Schemas['DiffChange']): string | null {
-  if (c.label) return c.label
+  if (c.label) return shownName(c.label)
   if (!c.path) return null
   const line = /^lines?\/(\d+)$/.exec(c.path)
   if (line) return t('diff.line', { n: line[1] })
-  return c.path.replace(/\//g, ' > ')
+  return c.path.split('/').map(shownName).join(' > ')
 }
 
 /**
@@ -365,7 +366,14 @@ function ChangeList({ changes }: { changes: Schemas['DiffChange'][] }) {
   return (
     <DiffList>
       {changes.map((c, i) => (
-        <DiffChange key={`${c.path ?? ''}-${i}`} kind={t(kindLabels[c.kind])} where={pathLabel(c)} old={c.old} new={c.new} format={c.change}>
+        <DiffChange
+          key={`${c.path ?? ''}-${i}`}
+          kind={t(kindLabels[c.kind])}
+          where={pathLabel(c)}
+          old={c.old !== undefined ? revealHidden(c.old) : undefined}
+          new={c.new !== undefined ? revealHidden(c.new) : undefined}
+          format={c.change ? shownName(c.change) : c.change}
+        >
           {c.detail && c.detail.length > 0 && <ChangeList changes={c.detail} />}
         </DiffChange>
       ))}

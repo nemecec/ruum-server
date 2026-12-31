@@ -26,6 +26,7 @@ import {
   Menu,
   NameCell,
   Note,
+  shownName,
   Stack,
   Table,
   TBody,
@@ -82,8 +83,8 @@ export function AppsPage() {
       const res = await restoreTrashed(item.rootId)
       toast(
         item.folder
-          ? t('apps.trash.restored.folder', { app: item.node.name, folder: res.node.name })
-          : t('apps.trash.restored', { app: res.node.name }),
+          ? t('apps.trash.restored.folder', { app: shownName(item.node.name), folder: shownName(res.node.name) })
+          : t('apps.trash.restored', { app: shownName(res.node.name) }),
       )
       reload()
     } catch (err) {
@@ -135,7 +136,7 @@ export function AppsPage() {
                   <Tr key={node.id}>
                     <Th scope="row">
                       <NameCell icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}>
-                        <Link to={tenantPath(tenant.id, 'apps', node.id)}>{node.name}</Link>
+                        <Link to={tenantPath(tenant.id, 'apps', node.id)}>{shownName(node.name)}</Link>
                       </NameCell>
                     </Th>
                     <Td hideNarrow>
@@ -167,12 +168,12 @@ export function AppsPage() {
         <ConfirmDialog
           title={
             purging.folder
-              ? t('apps.trash.purge.titleFolder', { folder: purging.folder.name })
-              : t('apps.trash.purge.title', { app: purging.node.name })
+              ? t('apps.trash.purge.titleFolder', { folder: shownName(purging.folder.name) })
+              : t('apps.trash.purge.title', { app: shownName(purging.node.name) })
           }
           message={
             purging.folder
-              ? t('apps.trash.purge.messageFolder', { app: purging.node.name, folder: purging.folder.name })
+              ? t('apps.trash.purge.messageFolder', { app: shownName(purging.node.name), folder: shownName(purging.folder.name) })
               : t('apps.trash.purge.message')
           }
           confirmLabel={t('trash.purge')}
@@ -180,7 +181,7 @@ export function AppsPage() {
           onClose={() => setPurging(null)}
           onConfirm={async () => {
             await purgeTrashed(purging.rootId)
-            toast(t('trash.purged', { name: purging.folder ? purging.folder.name : purging.node.name }))
+            toast(t('trash.purged', { name: shownName(purging.folder ? purging.folder.name : purging.node.name) }))
             reload()
           }}
         />
@@ -196,12 +197,13 @@ export function AppsPage() {
  */
 function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge: () => void }) {
   const { node, folder } = props.item
-  const where = folder ? t('apps.trash.withFolder', { folder: folder.name }) : undefined
+  const appLabel = shownName(node.name)
+  const where = folder ? t('apps.trash.withFolder', { folder: shownName(folder.name) }) : undefined
   return (
     <Tr muted>
       <Th scope="row">
         <NameCell icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />} meta={where}>
-          {node.name} <Badge>{t('apps.trash.badge')}</Badge>
+          {appLabel} <Badge>{t('apps.trash.badge')}</Badge>
         </NameCell>
       </Th>
       <Td hideNarrow>
@@ -214,12 +216,12 @@ function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge
         {node.trashed_at && <span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>}
       </Td>
       <Td actions>
-        <Button size="sm" aria-label={t('trash.restore.named', { name: node.name })} onClick={props.onRestore}>
+        <Button size="sm" aria-label={t('trash.restore.named', { name: appLabel })} onClick={props.onRestore}>
           {t('trash.restore')}
         </Button>
         <Menu
           icon="more"
-          ariaLabel={t('trash.more', { name: node.name })}
+          ariaLabel={t('trash.more', { name: appLabel })}
           quiet
           align="end"
           items={[{ label: t('trash.purge'), danger: true, onSelect: props.onPurge }]}
@@ -232,7 +234,7 @@ function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge
 /** The folder of an app from its search path ("/Projects/Garden/Garden planner" gives "/Projects/Garden"). */
 function parentPath(path: string): string {
   const cut = path.lastIndexOf('/')
-  return cut > 0 ? path.slice(0, cut) : '/'
+  return cut > 0 ? path.slice(0, cut).split('/').map(shownName).join('/') : '/'
 }
 
 /**
@@ -307,7 +309,7 @@ export function NewAppDialog(props: {
     props.onCreated?.()
     try {
       const preview = await deployFolder(appId, folder.id)
-      toast(t('apps.new.started', { name: appName }))
+      toast(t('apps.new.started', { name: shownName(appName) }))
       props.onClose()
       navigate(tenantPath(tenant.id, 'apps', appId, 'versions', preview.id))
     } catch (err) {
@@ -316,7 +318,7 @@ export function NewAppDialog(props: {
       const reason = appErrorText(err, tenant.name, true, folderName) ?? (err instanceof RuumApiError ? errorText(err, { space: tenant.name }) : t('error.try_again'))
       props.onClose()
       navigate(tenantPath(tenant.id, 'apps', appId))
-      toast(t('apps.new.previewFailed', { name: appName, reason }), { error: true })
+      toast(t('apps.new.previewFailed', { name: shownName(appName), reason }), { error: true })
     }
   }
 
@@ -345,7 +347,7 @@ export function NewAppDialog(props: {
       ) : (
         <Stack as="form" gap={4} onSubmit={submit}>
           <Text>
-            {t('apps.new.from', { folder: folder.parent_id ? folder.name : t('shell.nav.files') })}{' '}
+            {t('apps.new.from', { folder: folder.parent_id ? shownName(folder.name) : t('shell.nav.files') })}{' '}
             <Button
               variant="link"
               disabled={busy}
@@ -361,7 +363,7 @@ export function NewAppDialog(props: {
           {checkingPreset && <ErrorNote error={presetInfo.error} />}
           {noManifest && (
             <Note tone="warning">
-              {t('apps.error.noManifest', { hasFolder: 'yes', folder: folder.parent_id ? folder.name : t('shell.nav.files') })}{' '}
+              {t('apps.error.noManifest', { hasFolder: 'yes', folder: folder.parent_id ? shownName(folder.name) : t('shell.nav.files') })}{' '}
               <Button
                 variant="link"
                 onClick={() => {
@@ -375,8 +377,8 @@ export function NewAppDialog(props: {
           )}
           {presetApps.length > 0 && (
             <Note>
-              {t('apps.new.existing', { app: presetApps[0].name })}{' '}
-              <Link to={tenantPath(tenant.id, 'apps', presetApps[0].id)}>{t('apps.new.existing.open', { app: presetApps[0].name })}</Link>
+              {t('apps.new.existing', { app: shownName(presetApps[0].name) })}{' '}
+              <Link to={tenantPath(tenant.id, 'apps', presetApps[0].id)}>{t('apps.new.existing.open', { app: shownName(presetApps[0].name) })}</Link>
             </Note>
           )}
           <Field
@@ -405,7 +407,7 @@ export function NewAppDialog(props: {
               <Stack gap={2}>
                 <Text>
                   {former.usedBy
-                    ? t('apps.new.reuse.warning', { app: former.usedBy })
+                    ? t('apps.new.reuse.warning', { app: shownName(former.usedBy) })
                     : t('apps.new.reuse.warningUnnamed')}
                 </Text>
                 <Text>{t('apps.new.reuse.browserData')}</Text>
@@ -428,7 +430,7 @@ export function NewAppDialog(props: {
             </Note>
           )}
           {/* The space's top folder: the preview packs every file of the space (review note 4). */}
-          {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: tenant.name })}</Note>}
+          {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: shownName(tenant.name) })}</Note>}
           <Text tone="muted" size="sm">
             {t('apps.new.access')}
           </Text>

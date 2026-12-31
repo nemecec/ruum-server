@@ -24,7 +24,9 @@ import {
   Loaded,
   Note,
   PageBody,
+  revealHidden,
   Row,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -86,7 +88,7 @@ function parsePeople(raw: string): { emails: string[] } | { problem: string } {
     .map((s) => s.trim())
     .filter(Boolean)
   const bad = emails.find((e) => !EMAIL.test(e))
-  if (bad) return { problem: t('templates.placeholderBadEmail', { email: bad }) }
+  if (bad) return { problem: t('templates.placeholderBadEmail', { email: shownName(bad) }) }
   if (emails.length > MAX_PEOPLE) return { problem: t('templates.placeholderTooMany', { max: MAX_PEOPLE }) }
   return { emails: [...new Set(emails)] }
 }
@@ -119,7 +121,7 @@ export function TemplatesPage() {
         </Breadcrumbs>
 
         <Toolbar>
-          <h1>{chosen ? chosen.name : t('templates.title')}</h1>
+          <h1>{chosen ? shownName(chosen.name) : t('templates.title')}</h1>
           {chosen && (
             <Actions>
               <Button onClick={() => setChosen(null)}>{t('templates.back')}</Button>
@@ -131,7 +133,7 @@ export function TemplatesPage() {
 
         <Row gap={2}>
           <Text as="span" tone="muted">
-            {t('templates.inFolder', { folder: folderName })}
+            {t('templates.inFolder', { folder: shownName(folderName) })}
           </Text>
           {!guestBlocked && (
             <Button size="sm" variant="quiet" onClick={() => setPickingFolder(true)}>
@@ -141,7 +143,7 @@ export function TemplatesPage() {
         </Row>
 
         {!guestBlocked && targetFolder && !canCreateInFolder && (
-          <Note tone="warning">{t('templates.folderReadOnly', { folder: folderName })}</Note>
+          <Note tone="warning">{t('templates.folderReadOnly', { folder: shownName(folderName) })}</Note>
         )}
 
         {chosen ? (
@@ -174,7 +176,7 @@ export function TemplatesPage() {
                   {space.length > 0 && (
                     <TemplateGroup
                       id="templates-space"
-                      heading={t('templates.group.space', { space: tenant.name })}
+                      heading={t('templates.group.space', { space: shownName(tenant.name) })}
                       items={space}
                       disabled={guestBlocked}
                       onChoose={setChosen}
@@ -224,15 +226,16 @@ function TemplateGroup({
         <Columns>
           {items.map((tpl) => {
             const summary = templateSummary(tpl)
+            const tplName = shownName(tpl.name)
             return (
-              <Card key={tpl.id} aria-label={tpl.name}>
+              <Card key={tpl.id} aria-label={tplName}>
                 <Stack gap={3}>
                   <Row justify="between">
-                    <h3>{tpl.name}</h3>
-                    <Badge>{shownTemplateVersion(tpl.version)}</Badge>
+                    <h3>{tplName}</h3>
+                    <Badge>{shownName(shownTemplateVersion(tpl.version))}</Badge>
                   </Row>
                   <Text tone="muted" size="sm">
-                    {tpl.description}
+                    {revealHidden(tpl.description)}
                   </Text>
                   {summary && (
                     <Text size="sm">
@@ -322,7 +325,7 @@ function ConfigureTemplateForm({
       <Stack as="form" gap={4} onSubmit={submit}>
         <h2 id="template-configure-title">{t('templates.configureTitle')}</h2>
         <Text tone="muted" size="sm">
-          {full.description}
+          {revealHidden(full.description)}
         </Text>
         <Field label={t('templates.projectName')}>
           <TextInput
@@ -338,8 +341,8 @@ function ConfigureTemplateForm({
         {placeholders.map((p) => (
           <Field
             key={p.name}
-            label={t('templates.placeholderLabel', { role: p.name })}
-            hint={p.description ? `${p.description} — ${t('templates.placeholderHint')}` : t('templates.placeholderHint')}
+            label={t('templates.placeholderLabel', { role: shownName(p.name) })}
+            hint={p.description ? `${revealHidden(p.description)} — ${t('templates.placeholderHint')}` : t('templates.placeholderHint')}
             error={problems[p.name]}
           >
             <TextInput
@@ -355,7 +358,7 @@ function ConfigureTemplateForm({
           </Field>
         ))}
 
-        <Note>{t('templates.accessNote', { folder: folderName })}</Note>
+        <Note>{t('templates.accessNote', { folder: shownName(folderName) })}</Note>
         <ErrorNote error={error} context={{ name: name.trim(), space: tenant.name }} />
 
         <Actions>
