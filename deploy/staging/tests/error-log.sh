@@ -88,6 +88,22 @@ out="$(RUUM_STAGING_ERRORS_MAX=25 run)"; rc=$?
 [[ $rc == 0 && "$out" == *"PASS: 23 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
 out="$(RUUM_STAGING_ERRORS_MAX=99 RUUM_STAGING_ERRORS_LIMIT=200 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a log over the size limit fails (it may be cut)" || bad "error-log: limit ($rc): $out"
+# An alarm fails the check whatever the threshold; its message is one of the code, and no value of its
+# line is printed.
+DELIVERIES="$HERE/../../../crates/ruum-core/src/providers/deliveries.rs"
+alarms="$(sed -n '/^ALARMS=(/,/^)/ s/^  "\(.*\)"$/\1/p' "$CHECK")"
+[[ "$(grep -c . <<<"$alarms")" == 2 ]] && ok "error-log: the rule names two alarms" || bad "error-log: alarms: $alarms"
+while read -r a; do
+  grep -qF "\"$a\"" "$DELIVERIES" && ok "error-log: the code writes: $a" || bad "error-log: the code does not write the alarm: $a"
+  line="2026-12-01T08:01:00Z ERROR ruum::providers: $a oldest=\"s3cr3t\""
+  printf '%s\n' "$a" "the database went away" >"$TMP/templates"
+  out="$(RUUM_STAGING_ERRORS_TEMPLATES="$TMP/templates" bash "$CHECK" --summarize ruum-server <<<"$line")"
+  has "$out" "ALARM $a" "an alarm is named: $a"
+  lacks "$out" s3cr3t
+  fake "$GW" "echo '$line'"
+  out="$(RUUM_STAGING_ERRORS_TEMPLATES="$TMP/templates" RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
+  [[ $rc == 1 && "$out" == *"FAIL: an alarm since the last deploy"* ]] && ok "error-log: one alarm line fails the check: $a" || bad "error-log: alarm ($rc): $out"
+done <<<"$alarms"
 fake "$GW" 'exit 1'
 out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a failed read of a previous container fails" || bad "error-log: previous ($rc): $out"

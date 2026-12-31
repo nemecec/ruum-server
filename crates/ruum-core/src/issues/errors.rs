@@ -450,8 +450,7 @@ impl IssueService {
                     if sync_hold {
                         self.sync_hold(s, ctx.tenant, node).await;
                     }
-                    self.version_ready(s, ctx.tenant, node, written.value, now)
-                        .await;
+                    self.version_ready(ctx.tenant, node, written.value).await;
                     return Ok(());
                 }
                 Err(e) => return Err(e),

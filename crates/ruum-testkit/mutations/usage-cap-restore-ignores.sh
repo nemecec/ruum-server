@@ -2,6 +2,6 @@
 # suspended space.
 DESCRIPTION="a restore of an app runs over the usage cap"
 FILE="crates/ruum-api/src/routes/versions.rs"
-PERL='s/state\.services\.usage\.check_cap\(ctx\.tenant, live\)\?;/let _ = live;/'
+PERL='s/crate::routes::apps::deployments::check_cap\(&state, &ctx, node, live\)\.await\?;/let _ = live;/'
 TESTS="-p ruum-api --lib internal::tests::upstream_route::a_usage_cap_stops_deployments -- --exact"
 PLACEHOLDER=0

@@ -249,7 +249,10 @@ pub(crate) fn decode_cursor(c: &Cursor) -> Result<(OffsetDateTime, Uuid)> {
     let rest = text.strip_prefix(CURSOR_PREFIX).ok_or_else(bad)?;
     let (nanos, id) = rest.split_once('.').ok_or_else(bad)?;
     let nanos: i128 = nanos.parse().map_err(|_| bad())?;
-    let at = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| bad())?;
+    let at = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .filter(|at| crate::paging::is_row_time(*at))
+        .ok_or_else(bad)?;
     let id = Uuid::parse_str(id).map_err(|_| bad())?;
     Ok((at, id))
 }

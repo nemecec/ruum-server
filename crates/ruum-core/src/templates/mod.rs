@@ -242,7 +242,7 @@ impl TemplateService {
                 .ok_or_else(not_found),
             TemplateRef::Node(node) => {
                 let folder = template_folder(s, ctx, node).await?;
-                match read_manifest(s, ctx, &folder, None).await? {
+                match read_manifest(s, ctx, &folder).await? {
                     Ok((m, version)) => Ok(tenant_view(&folder, m, version)),
                     Err(p) => Err(p.into_error()),
                 }
@@ -342,28 +342,16 @@ fn manifest_version(id: VersionId, content: &crate::blobs::Hash) -> String {
 
 /// Reads and checks the `template.yaml` of a template folder. The outer error is a store
 /// failure; the inner one a missing or invalid manifest (with its pointer). The text is the
-/// [`manifest_version`] of the content that was read. `path` is the
-/// folder's display path when the caller knows it.
+/// [`manifest_version`] of the content that was read. The folder is read by its ID, so a template that
+/// is shared with a guest works too.
 pub(crate) async fn read_manifest(
     s: &Services,
     ctx: &Context,
     folder: &Node,
-    path: Option<&str>,
 ) -> Result<std::result::Result<(Value, String), manifest::Problem>> {
     let missing =
         || manifest::Problem::new("", "the template folder has no readable template.yaml");
-    let path = match path {
-        Some(p) => p.to_string(),
-        None => s.nodes.path_of(ctx, folder.id).await?,
-    };
-    let file = match s
-        .nodes
-        .get_by_path(
-            ctx,
-            &format!("{}/{MANIFEST_FILE}", path.trim_end_matches('/')),
-        )
-        .await
-    {
+    let file = match s.nodes.get_below(ctx, folder.id, MANIFEST_FILE).await {
         Ok(f) => f,
         Err(Error::Api(_)) => return Ok(Err(missing())),
         Err(e) => return Err(e),
@@ -453,7 +441,7 @@ async fn tenant_templates(s: &Services, ctx: &Context) -> Result<Vec<Template>> 
             if hit.node.tenant_id != ctx.tenant || !is_template_folder(&hit.node) {
                 continue;
             }
-            if let Ok((m, v)) = read_manifest(s, ctx, &hit.node, Some(&hit.path)).await? {
+            if let Ok((m, v)) = read_manifest(s, ctx, &hit.node).await? {
                 out.push(tenant_view(&hit.node, m, v));
             }
         }

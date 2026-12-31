@@ -533,6 +533,31 @@ pub trait NodeStore: Send + Sync {
     async fn get(&self, ctx: &Context, id: NodeId) -> Result<Node>;
     /// Resolves a path from the tenant root. Trashed nodes are not found.
     async fn get_by_path(&self, ctx: &Context, path: &str) -> Result<Node>;
+    /// Resolves the path `path` below the folder `folder`, which its ID names. So it also works for a
+    /// caller who sees the folder and not the folders above it. Trashed nodes are not found.
+    async fn get_below(&self, ctx: &Context, folder: NodeId, path: &str) -> Result<Node> {
+        let mut at = self.get(ctx, folder).await?;
+        for name in split_path(path).map_err(|_| rules::node_not_found())? {
+            let key = name_key(&name);
+            let mut cursor = None;
+            at = loop {
+                let page = PageRequest {
+                    cursor: cursor.take(),
+                    limit: Some(crate::paging::MAX_PAGE_SIZE),
+                };
+                let page = match self.list_children(ctx, at.id, ChildOrder::Name, page).await {
+                    // A file has nothing below it.
+                    Err(_) if at.kind == NodeKind::File => return Err(rules::node_not_found()),
+                    other => other?,
+                };
+                if let Some(n) = page.items.into_iter().find(|n| name_key(&n.name) == key) {
+                    break n;
+                }
+                cursor = Some(page.next_cursor.ok_or_else(rules::node_not_found)?);
+            };
+        }
+        Ok(at)
+    }
     async fn list_children(
         &self,
         ctx: &Context,

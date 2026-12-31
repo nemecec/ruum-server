@@ -30,9 +30,11 @@ use super::store::{AppStore, NewApp, SlugState};
 use super::{NODE_TYPE, PROVIDER_ID};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
-use crate::ids::{NodeId, PrincipalId, TenantId, UserId};
+use crate::ids::{NodeId, PrincipalId, TenantId, UserId, VersionId};
 use crate::paging::PageRequest;
-use crate::providers::store::TypedNodeStore;
+use crate::providers::store::{
+    TypedNodeStore, applied, report_first, report_next, settled, status,
+};
 use crate::providers::{
     ActorPair, ApplyManifestRequest, CheckRequest, CheckResult, CreateTypedNodeRequest, DeliveryId,
     ExportRequest, HookDelivery, HookKind, HookResult, PlatformApi, Provider, ProviderDescriptor,
@@ -132,58 +134,42 @@ impl WebAppProvider {
             .push(hook);
     }
 
-    /// A status of the node, with a generation that grows with time (the store keeps the
-    /// newest).
-    fn status(
-        &self,
-        node: NodeId,
-        state: ProviderState,
-        reason: Option<&str>,
-        observed: Option<crate::ids::VersionId>,
-        detail: Option<Map<String, Value>>,
-    ) -> ProviderStatus {
-        let now = crate::now();
-        ProviderStatus {
-            node_id: node,
-            state,
-            generation: (now.unix_timestamp_nanos() / 1_000) as i64,
-            observed_version_id: observed,
-            reason: reason.map(str::to_string),
-            message: None,
-            detail,
-            export: None,
-            at: now,
-        }
-    }
-
-    async fn report(&self, tenant: TenantId, status: ProviderStatus) -> Result<()> {
-        match self
-            .platform
-            .report_status(StatusReport {
-                status,
-                tenant_id: tenant,
-                delivery_id: None,
-            })
-            .await
-        {
-            // An older generation than the stored one: a newer report won, nothing to do.
-            Err(Error::Api(e)) if e.code == crate::error::ErrorCode::Conflict => Ok(()),
-            other => other,
-        }
-    }
-
-    /// The observed version of a node (its desired version: the placeholder manifest never
-    /// needs work).
-    async fn desired(
+    /// Reports a state of the node, one generation after the stored one ([`report_next`]). The
+    /// observed version is the desired one: the placeholder manifest never needs work.
+    async fn report(
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<crate::ids::VersionId>> {
-        Ok(self
-            .typed
-            .get(tenant, node)
-            .await?
-            .map(|r| r.desired_version))
+        state: ProviderState,
+        reason: Option<&str>,
+        detail: Option<Map<String, Value>>,
+    ) -> Result<()> {
+        report_next(&*self.typed, &*self.platform, tenant, node, &|row| {
+            let mut s = status(node, state, 0, Some(row.desired_version));
+            s.reason = reason.map(str::to_string);
+            s.detail = detail.clone();
+            Some(s)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Stores the answer of a create ([`report_first`]).
+    pub async fn report_created(&self, tenant: TenantId, status: &ProviderStatus) -> Result<()> {
+        report_first(&*self.typed, &*self.platform, tenant, status)
+            .await
+            .map(|_| ())
+    }
+
+    /// The node is ready with `version`, one generation after the stored status.
+    async fn ready(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        version: VersionId,
+    ) -> Result<Reply<ProviderStatus>> {
+        let row = self.typed.get(tenant, node).await?;
+        Ok(Reply::Done(applied(node, version, row.as_ref())))
     }
 
     async fn copied(&self, hook: &HookDelivery) -> Result<()> {
@@ -193,14 +179,19 @@ impl WebAppProvider {
             ));
         };
         let tenant = hook.tenant_id;
-        if self.store.get_app(tenant, target).await?.is_some() {
-            return Ok(()); // a retry of a delivery that was done
+        let copied = self.store.get_app(tenant, target).await?.is_some();
+        let Some(src) = self.store.get_app(tenant, source).await? else {
+            if copied {
+                return Ok(()); // a retry; the source is gone since
+            }
+            return Err(node_not_found(source));
+        };
+        if copied {
+            // A retry: the row was written, and its report may be missing.
+            return self
+                .report_copy(tenant, source, target, src.live_deployment_id)
+                .await;
         }
-        let src = self
-            .store
-            .get_app(tenant, source)
-            .await?
-            .ok_or_else(|| node_not_found(source))?;
         let ctx = Context {
             tenant,
             actor: actor_of(hook.by),
@@ -242,17 +233,34 @@ impl WebAppProvider {
         if done.is_none() {
             return Err(super::store::no_free_slug());
         }
+        self.report_copy(tenant, source, target, src.live_deployment_id)
+            .await
+    }
+
+    /// Reports that the copy is ready and what it was made from, once, and not over a state that a hook
+    /// of the copy gave it.
+    async fn report_copy(
+        &self,
+        tenant: TenantId,
+        source: NodeId,
+        target: NodeId,
+        live: Option<uuid::Uuid>,
+    ) -> Result<()> {
         let mut detail = Map::new();
         detail.insert("copy_of".into(), json!(source));
-        if let Some(live) = src.live_deployment_id {
+        if let Some(live) = live {
             detail.insert("preview_from".into(), json!(live));
         }
-        let observed = self.desired(tenant, target).await?;
-        self.report(
-            tenant,
-            self.status(target, ProviderState::Ready, None, observed, Some(detail)),
-        )
+        report_next(&*self.typed, &*self.platform, tenant, target, &|row| {
+            if settled(row) || row.detail.contains_key("copy_of") {
+                return None;
+            }
+            let mut s = status(target, ProviderState::Ready, 0, Some(row.desired_version));
+            s.detail = Some(detail.clone());
+            Some(s)
+        })
         .await
+        .map(|_| ())
     }
 }
 
@@ -332,14 +340,7 @@ impl Provider for WebAppProvider {
         _delivery: DeliveryId,
         req: CreateTypedNodeRequest,
     ) -> Result<Reply<ProviderStatus>> {
-        let status = self.status(
-            req.node_id,
-            ProviderState::Ready,
-            None,
-            Some(req.version_id),
-            None,
-        );
-        Ok(Reply::Done(status))
+        self.ready(req.tenant_id, req.node_id, req.version_id).await
     }
 
     async fn apply_manifest(
@@ -348,13 +349,7 @@ impl Provider for WebAppProvider {
         node: crate::ids::NodeId,
         req: ApplyManifestRequest,
     ) -> Result<Reply<ProviderStatus>> {
-        Ok(Reply::Done(self.status(
-            node,
-            ProviderState::Ready,
-            None,
-            Some(req.version_id),
-            None,
-        )))
+        self.ready(req.tenant_id, node, req.version_id).await
     }
 
     async fn get_typed_node_status(
@@ -403,16 +398,12 @@ impl Provider for WebAppProvider {
                     if let Some(e) = failed {
                         return Err(e);
                     }
-                    let observed = self.desired(tenant, node).await?;
                     self.report(
                         tenant,
-                        self.status(
-                            node,
-                            ProviderState::Suspended,
-                            Some("trashed"),
-                            observed,
-                            None,
-                        ),
+                        node,
+                        ProviderState::Suspended,
+                        Some("trashed"),
+                        None,
                     )
                     .await?;
                 }
@@ -427,12 +418,8 @@ impl Provider for WebAppProvider {
                 for h in self.lifecycle_hooks() {
                     h.app_restored(tenant, node).await?;
                 }
-                let observed = self.desired(tenant, node).await?;
-                self.report(
-                    tenant,
-                    self.status(node, ProviderState::Ready, None, observed, None),
-                )
-                .await?;
+                self.report(tenant, node, ProviderState::Ready, None, None)
+                    .await?;
             }
             HookKind::Purged => {
                 if let Some(node) = hook.node_id {

@@ -3,8 +3,8 @@
 
 use super::reports::raw_copy_gone;
 use super::reveal::{
-    RevealFieldState, check_reveal_request_against_report, receipt_not_found, reveal_decided_data,
-    reveal_requested_data,
+    RevealFieldState, check_not_asked, check_reveal_request_against_report, receipt_not_found,
+    reveal_decided_data, reveal_requested_data,
 };
 use super::store::{
     ExpiredHold, FullReportRow, IssueRow, IssueStore, NewFullReport, NewReport, ReportHoldChange,
@@ -17,7 +17,7 @@ use crate::identity::secret;
 use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::journal::memory::MemoryJournal;
 use crate::journal::{ChangeInfo, EventType, NewEntry, Written};
-use crate::mailing::IssueRevealFields;
+use crate::mailing::{self, IssueRevealFields};
 use crate::nodes::NodeKind;
 use crate::nodes::memory::MemoryNodeStore;
 use crate::providers::store::MemoryTypedNodeStore;
@@ -55,6 +55,8 @@ pub struct MemoryIssueStore {
     #[cfg(test)]
     error_group_reads: std::sync::atomic::AtomicUsize,
     inner: Mutex<Inner>,
+    /// The counts of the reveal requests (`rate_counters` on Postgres).
+    counters: mailing::rate::MemoryCounters,
 }
 
 impl MemoryIssueStore {
@@ -78,6 +80,7 @@ impl MemoryIssueStore {
             #[cfg(test)]
             error_group_reads: Default::default(),
             inner: Mutex::new(Inner::default()),
+            counters: Default::default(),
         }
     }
 
@@ -517,6 +520,19 @@ impl IssueStore for MemoryIssueStore {
             .ok_or_else(super::reveal::not_a_report)?;
         let field_names: Vec<String> = req.fields.keys().cloned().collect();
         check_reveal_request_against_report(report, &field_names, req.created_at)?;
+        if let Some(asked) = inner.reveal_requests.get(&key) {
+            check_not_asked(asked, &req.fields)?;
+        }
+        let user_key = mailing::reveal_request_user_key(req.requested_by.0);
+        let w = mailing::REVEAL_REQUEST_WINDOW_SECONDS;
+        let space = mailing::REVEAL_REQUEST_TENANT_KEY;
+        if self.counters.peek(ctx.tenant, &user_key, w) >= mailing::REVEAL_REQUEST_PER_USER
+            || self.counters.peek(ctx.tenant, space, w) >= mailing::REVEAL_REQUEST_PER_TENANT
+        {
+            return Err(mailing::reveal_request_rate_limited());
+        }
+        self.counters.hit(ctx.tenant, &user_key, w);
+        self.counters.hit(ctx.tenant, space, w);
         self.journal.append(
             ctx,
             NewEntry {

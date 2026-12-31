@@ -1405,8 +1405,7 @@ async fn a_folder_from_step_never_copies_a_database() {
         )
         .await
         .unwrap();
-    let path = w.s.nodes.path_of(&o, project).await.unwrap();
-    let (dest, _) = ensure_folder(&w.s, &o, project, &path, "Dest", None, Some("Source"))
+    let (dest, _) = ensure_folder(&w.s, &o, project, "Dest", None, Some("Source"))
         .await
         .unwrap();
     assert!(w.child(dest, "notes.txt").await.is_some());
@@ -1530,8 +1529,7 @@ async fn a_folder_from_step_never_copies_an_excluded_folder() {
     )
     .await
     .unwrap();
-    let path = w.s.nodes.path_of(&o, project).await.unwrap();
-    let r = ensure_folder(&w.s, &o, project, &path, "Copy", None, Some("Inbox")).await;
+    let r = ensure_folder(&w.s, &o, project, "Copy", None, Some("Inbox")).await;
     assert!(r.is_err(), "{r:?}");
     assert!(w.child(project, "Copy").await.is_none());
 }
@@ -1546,7 +1544,7 @@ async fn hand_runner(
     template: &str,
     parent: NodeId,
     project_name: &str,
-) -> (Runner, String) {
+) -> Runner {
     let (origin, manifest, version) = match TemplateRef::parse(template).unwrap() {
         TemplateRef::Gallery(slug) => {
             let t = w.s.templates.source().get(&slug).unwrap();
@@ -1556,8 +1554,7 @@ async fn hand_runner(
         }
         TemplateRef::Node(node) => {
             let folder = super::super::template_folder(&w.s, c, node).await.unwrap();
-            let path = w.s.nodes.path_of(c, folder.id).await.unwrap();
-            let (m, v) = super::super::read_manifest(&w.s, c, &folder, Some(&path))
+            let (m, v) = super::super::read_manifest(&w.s, c, &folder)
                 .await
                 .unwrap()
                 .ok()
@@ -1565,7 +1562,6 @@ async fn hand_runner(
             (
                 Origin::Tenant {
                     folder: Box::new(folder),
-                    path,
                 },
                 m,
                 v,
@@ -1579,9 +1575,8 @@ async fn hand_runner(
             .await
             .unwrap()
             .value;
-    let project_path = w.s.nodes.path_of(c, project.id).await.unwrap();
     let n = steps.len();
-    let runner = Runner {
+    Runner {
         s: w.s.clone(),
         ctx: c.clone(),
         id: Uuid::now_v7(),
@@ -1601,8 +1596,7 @@ async fn hand_runner(
             template_version: version,
             archive_folders,
         },
-    };
-    (runner, project_path)
+    }
 }
 
 /// An archive of a node22 app whose `app.yaml` has this `bindings:` block.
@@ -1732,13 +1726,13 @@ async fn a_template_app_binds_only_nodes_of_its_project() {
 async fn the_preview_deploys_the_archive_version_the_copy_made() {
     let w = world().await;
     let m = w.m();
-    let (mut r, path) = hand_runner(&w, &m, "gallery:static-site", w.projects, "pinned").await;
+    let mut r = hand_runner(&w, &m, "gallery:static-site", w.projects, "pinned").await;
     let actions = r.plan.actions.clone();
     assert!(matches!(actions[0], Action::Copy));
     assert!(matches!(actions[1], Action::App { .. }));
     assert!(matches!(actions[2], Action::Preview { .. }));
-    r.run_action(&actions[0], &path).await.unwrap();
-    r.made[1] = r.run_action(&actions[1], &path).await.unwrap();
+    r.run_action(&actions[0]).await.unwrap();
+    r.made[1] = r.run_action(&actions[1]).await.unwrap();
     let archive = w.child(r.project.id, "app.tar.gz").await.unwrap();
     let copied = archive.head_version.unwrap();
     // Another editor replaces the archive with an app that binds a node outside the project.
@@ -1749,7 +1743,7 @@ async fn the_preview_deploys_the_archive_version_the_copy_made() {
         .unwrap();
     let now = w.child(r.project.id, "app.tar.gz").await.unwrap();
     assert_ne!(now.head_version, Some(copied), "a new head version");
-    r.run_action(&actions[2], &path).await.unwrap();
+    r.run_action(&actions[2]).await.unwrap();
     let app = r.made[1].unwrap();
     let a = w.s.apps.get(&m, app).await.unwrap();
     assert_eq!(a.previews.len(), 1);
@@ -1979,9 +1973,9 @@ async fn a_template_is_never_instantiated_into_itself() {
         assert!(w.child(parent, "self").await.is_none());
     }
     // At the copy: a project that is inside the template by then fails the file step.
-    let (mut r, path) = hand_runner(&w, &m, &kit.to_string(), docs, "moved in").await;
+    let mut r = hand_runner(&w, &m, &kit.to_string(), docs, "moved in").await;
     let copy = r.plan.actions[0].clone();
-    let (status, msg) = code(r.run_action(&copy, &path).await);
+    let (status, msg) = code(r.run_action(&copy).await);
     assert_eq!(status, 422);
     assert!(msg.contains("inside its own template"), "{msg}");
     // Control: next to the template it works.
@@ -2091,13 +2085,13 @@ async fn a_disabled_agent_stops_inside_a_step() {
     let a = w.agent(w.owner, Some(w.projects), Role::Manage).await;
     let agent = crate::ids::AgentId(a.actor.actor.id.0);
     // Copy: control first (an active agent copies), then disabled.
-    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "active").await;
+    let mut r = hand_runner(&w, &a, "gallery:static-site", w.projects, "active").await;
     let copy = r.plan.actions[0].clone();
-    r.run_action(&copy, &path).await.unwrap();
+    r.run_action(&copy).await.unwrap();
     assert!(w.child(r.project.id, "app.tar.gz").await.is_some());
-    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "stopped").await;
+    let mut r = hand_runner(&w, &a, "gallery:static-site", w.projects, "stopped").await;
     w.s.agents.set_disabled(&w.o(), agent, true).await.unwrap();
-    let (status, msg) = code(r.run_action(&copy, &path).await);
+    let (status, msg) = code(r.run_action(&copy).await);
     assert_eq!(status, 422);
     assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
     assert!(w.child(r.project.id, PROJECT_FILE).await.is_none());
@@ -2109,7 +2103,7 @@ async fn a_disabled_agent_stops_inside_a_step() {
         on: String::new(),
         grantees: vec![Grantee::User { id: w.member }],
     }];
-    let (status, msg) = code(r.run_action(&Action::Grants, &path).await);
+    let (status, msg) = code(r.run_action(&Action::Grants).await);
     assert_eq!(status, 422);
     assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
     let grants =
@@ -2139,24 +2133,21 @@ async fn a_disabled_agent_makes_no_database_app_or_deployment() {
     let w = world().await;
     let a = w.agent(w.owner, Some(w.projects), Role::Manage).await;
     let agent = crate::ids::AgentId(a.actor.actor.id.0);
-    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "late").await;
+    let mut r = hand_runner(&w, &a, "gallery:static-site", w.projects, "late").await;
     let actions = r.plan.actions.clone();
-    r.run_action(&actions[0], &path).await.unwrap();
-    r.made[1] = r.run_action(&actions[1], &path).await.unwrap();
+    r.run_action(&actions[0]).await.unwrap();
+    r.made[1] = r.run_action(&actions[1]).await.unwrap();
     let app = r.made[1].unwrap();
     w.s.agents.set_disabled(&w.o(), agent, true).await.unwrap();
     // The preview: the archive check runs, then the agent check refuses the deployment.
-    let (_, msg) = code(r.run_action(&actions[2], &path).await);
+    let (_, msg) = code(r.run_action(&actions[2]).await);
     assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
     assert!(w.s.apps.get(&w.o(), app).await.unwrap().previews.is_empty());
     // An app and a database: refused before they exist.
     let (_, msg) = code(
-        r.run_action(
-            &Action::App {
-                name: "second".into(),
-            },
-            &path,
-        )
+        r.run_action(&Action::App {
+            name: "second".into(),
+        })
         .await,
     );
     assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
@@ -2174,7 +2165,7 @@ async fn a_disabled_agent_makes_no_database_app_or_deployment() {
             ],
         )
         .await;
-    let (mut d, path) = hand_runner(&w, &w.o(), &kit.to_string(), w.projects, "dbs").await;
+    let mut d = hand_runner(&w, &w.o(), &kit.to_string(), w.projects, "dbs").await;
     d.ctx = a.clone();
     let db = Action::Database {
         name: "app-db".into(),
@@ -2182,7 +2173,7 @@ async fn a_disabled_agent_makes_no_database_app_or_deployment() {
         migrations: None,
         sample_data: None,
     };
-    let (_, msg) = code(d.run_action(&db, &path).await);
+    let (_, msg) = code(d.run_action(&db).await);
     assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
     assert!(w.child(d.project.id, "app-db").await.is_none());
 }
@@ -2284,4 +2275,67 @@ async fn the_web_app_postgres_template_publishes_live_on_the_data_cluster() {
         }
     }
     let _ = engine.drop_database(&db_row.database_ref()).await;
+}
+
+/// Card PROVSAFE: a template folder that is shared with a guest works for the guest, who sees nothing
+/// above it.
+#[tokio::test]
+async fn a_shared_template_works_for_a_guest() {
+    let w = world().await;
+    w.allow_guests().await;
+    let hidden =
+        w.s.nodes
+            .create(&w.o(), folder(w.team.root_node_id, "Kits", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    let kit = w
+        .tenant_template(
+            hidden,
+            "kit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: Kit\nversion: \"0\"\nsetup:\n  - folder:\n      path: Copy\n      from: docs\n",
+                ),
+                ("docs/a.txt", b"one"),
+            ],
+        )
+        .await;
+    let (status, _) = code(instantiate_t(&w.s, &w.g(), &kit.to_string(), w.req("no")).await);
+    assert_eq!(status, 404, "not shared");
+    w.s.sharing
+        .add_grant(&w.o(), kit, Grantee::User { id: w.guest }, Role::View)
+        .await
+        .unwrap();
+    assert!(w.s.nodes.get(&w.g(), hidden).await.is_err());
+    let t = w.s.templates.get(&w.s, &w.g(), &kit.to_string()).await;
+    assert_eq!(t.unwrap().name, "Kit");
+    let setup = w.run(&w.g(), &kit.to_string(), w.req("Mine")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    let copy = w.child(setup.project_id, "Copy").await.unwrap();
+    let file = w.child(copy.id, "a.txt").await.unwrap();
+    assert_eq!(w.content(file.id).await, b"one");
+}
+
+/// Card PROVSAFE: a folder step never copies a folder into itself, whatever the names say.
+#[tokio::test]
+async fn a_folder_step_never_copies_a_folder_into_itself() {
+    let w = world().await;
+    let (o, s) = (w.o(), &w.s);
+    let make = async |at, name| {
+        let made = s.nodes.create(&o, folder(at, name, None)).await;
+        made.unwrap().value.id
+    };
+    let a = make(w.projects, "a").await;
+    let b = make(a, "b").await;
+    let (status, msg) = code(ensure_folder(s, &o, w.projects, "a/b/c", None, Some("a")).await);
+    assert_eq!(status, 422, "{msg}");
+    assert!(msg.contains("into itself"), "{msg}");
+    assert!(w.child(b, "c").await.is_none());
+    let (id, _) = ensure_folder(s, &o, w.projects, "copy", None, Some("a"))
+        .await
+        .unwrap();
+    assert!(w.child(id, "b").await.is_some());
 }

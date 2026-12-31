@@ -4,8 +4,8 @@
 
 use super::reports::raw_copy_gone;
 use super::reveal::{
-    RevealFieldState, check_reveal_request_against_report, receipt_not_found, reveal_decided_data,
-    reveal_requested_data,
+    RevealFieldState, check_not_asked, check_reveal_request_against_report, receipt_not_found,
+    reveal_decided_data, reveal_requested_data,
 };
 use super::store::{
     ExpiredHold, FullReportRow, IssueRow, IssueStore, KeyValue, NewFullReport, NewReport,
@@ -18,8 +18,8 @@ use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::journal::postgres::{append, begin_tenant};
 use crate::journal::{ChangeInfo, EventType, NewEntry, Written};
-use crate::mailing::IssueRevealFields;
 use crate::mailing::outbox::{Queued, queue as queue_mail, wake as wake_mail};
+use crate::mailing::{self, IssueRevealFields, rate};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -817,6 +817,30 @@ impl IssueStore for PgIssueStore {
         let report = full_report_of(&row)?;
         let field_names: Vec<String> = req.fields.keys().cloned().collect();
         check_reveal_request_against_report(&report, &field_names, req.created_at)?;
+        // The lock of the report orders the requests of the issue.
+        let open = sqlx::query(
+            "select tenant_id, id, issue_node_id, fields, reason, requested_by, created_at, \
+             decided_at from issue_reveal_requests \
+             where tenant_id = $1 and issue_node_id = $2 and decided_at is null",
+        )
+        .bind(ctx.tenant.0)
+        .bind(req.issue_node_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        let open = open
+            .iter()
+            .map(reveal_request_of)
+            .collect::<Result<Vec<_>>>()?;
+        check_not_asked(&open, &req.fields)?;
+        // A refused request counts nothing: the transaction ends with the error.
+        let user_key = mailing::reveal_request_user_key(req.requested_by.0);
+        let w = mailing::REVEAL_REQUEST_WINDOW_SECONDS;
+        if rate::hit(&mut tx, ctx.tenant, &user_key, w).await? > mailing::REVEAL_REQUEST_PER_USER
+            || rate::hit(&mut tx, ctx.tenant, mailing::REVEAL_REQUEST_TENANT_KEY, w).await?
+                > mailing::REVEAL_REQUEST_PER_TENANT
+        {
+            return Err(mailing::reveal_request_rate_limited());
+        }
 
         let fields_json = serde_json::to_value(&req.fields)
             .map_err(|e| Error::Internal(format!("reveal request fields: {e}")))?;
@@ -1599,6 +1623,41 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(next.is_some());
+    }
+
+    /// Card PROVSAFE: one open request per field, and a limit per person and per space.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_field_is_asked_once_until_the_answer(pool: PgPool) {
+        use crate::issues::tests::{REVEAL_PEOPLE, reveal_report, reveal_rules};
+        let store = PgIssueStore::new(pool.clone());
+        let (tenant, issue) = (TenantId::new(), NodeId::new());
+        let people: Vec<UserId> = (0..REVEAL_PEOPLE).map(|_| UserId::new()).collect();
+        seed_pg_issue(&pool, tenant, people[0], issue).await;
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        for u in &people[1..] {
+            sqlx::query(
+                "insert into users (id, tenant_id, email, email_verified, display_name) \
+                 values ($1, $2, $3, true, 'Tester')",
+            )
+            .bind(u.0)
+            .bind(tenant.0)
+            .bind(format!("u-{}@example.test", u.0.simple()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        store
+            .insert_full_report(tenant, issue, reveal_report())
+            .await
+            .unwrap();
+        let ctx = Context {
+            tenant,
+            actor: crate::actor::Actor::user(people[0]),
+            scope: None,
+            idempotency_key: None,
+        };
+        reveal_rules(&store, &ctx, &people, issue).await;
     }
 
     #[sqlx::test(migrations = "../../migrations")]

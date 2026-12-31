@@ -205,7 +205,7 @@ impl MemorySharingStore {
             }
             self.counters.hit(ctx.tenant, &user_key, w);
             self.counters.hit(ctx.tenant, m::SHARE_MAIL_TENANT_KEY, w);
-            recent.push((ctx.tenant, key, node.id, now));
+            recent.push((ctx.tenant, key.clone(), node.id, now));
         }
         let fields = ShareFields {
             sharer: me.map(|n| n.display_name.clone()).unwrap_or_default(),
@@ -219,6 +219,9 @@ impl MemorySharingStore {
         let mail = fields.render(&to, public_url, ctx.tenant.0, node.id.0);
         if let Err(e) = mailer.send(mail).await {
             tracing::warn!(error = %e, "the share email was not sent");
+            // Only a sent mail holds back the next one.
+            let mut recent = self.recent_mails.lock().unwrap_or_else(|e| e.into_inner());
+            recent.retain(|r| *r != (ctx.tenant, key.clone(), node.id, now));
         }
         Ok(true)
     }

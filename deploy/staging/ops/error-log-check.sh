@@ -28,6 +28,10 @@
 # {"level":"error"}); only a text or JSON line of
 # another level (TRACE, DEBUG, INFO, WARN) is skipped.
 #
+# The alarms (ALARMS below) are messages that the platform writes only while a person has to look: one
+# such line fails the check, whatever the threshold. The rule names them word for word, and the test
+# finds them in the code.
+#
 # Fails closed: a failed kubectl call, an unreadable pod list, a log over the size limit (it may
 # be cut) or a jq failure is exit 2, never a count of zero.
 #
@@ -45,6 +49,11 @@ LIMIT="${RUUM_STAGING_ERRORS_LIMIT:-52428800}"
 for v in MAX TOP LIMIT; do
   [[ "${!v}" =~ ^[0-9]{1,10}$ ]] || { echo "error-log-check: RUUM_STAGING_ERRORS_$v must be a number" >&2; exit 2; }
 done
+# crates/ruum-core/src/providers/deliveries.rs (report_waiting).
+ALARMS=(
+  "a purge waits too long"
+  "a hook was tried many times"
+)
 APPS=(ruum-server ruum-gateway ruum-egress)
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -124,10 +133,11 @@ kinds() {
       ) catch (if ($line | test("ERROR")) then "unparsable ERROR line" else empty end)' | printable
 }
 
-# summarize NAME: the report of one component from its log lines on stdin; the last line of the
-# output is "COUNT <n>", or "COUNT ERR" when the lines could not be read.
+# summarize NAME: the report of one component from its log lines on stdin, with a line
+# "ALARM <message>" for each alarm in it; the last line of the output is "COUNT <n>", or "COUNT ERR"
+# when the lines could not be read.
 summarize() {
-  local name="$1" k n
+  local name="$1" k n a
   if ! k="$(kinds)"; then
     printf '  %s: FAIL the log lines could not be read (jq)\n' "$name"
     printf 'COUNT ERR\n'
@@ -143,6 +153,11 @@ summarize() {
     printf '%s\n' "$k" | sort | uniq -c | sort -rn -k1,1 | head -n "$TOP" |
       awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "    %6d  %s\n", c, $0 }'
   fi
+  for a in "${ALARMS[@]}"; do
+    if [[ $'\n'"$k"$'\n' == *": $a"$'\n'* ]]; then
+      printf '    ALARM %s\n' "$a"
+    fi
+  done
   printf 'COUNT %s\n' "$n"
 }
 
@@ -173,7 +188,7 @@ fetch() {
   [[ "$size" -lt "$LIMIT" ]]
 }
 
-total=0 unreadable=0
+total=0 unreadable=0 alarms=0
 for app in "${APPS[@]}"; do
   if ! k get pods -l "app=$app" -o json >"$TMP/pods.json" 2>/dev/null; then
     echo "  $app: FAIL the pods could not be listed"
@@ -248,10 +263,15 @@ for app in "${APPS[@]}"; do
   printf '%s\n' "$report" | sed '/^COUNT /d' |
     sed "1s|\$| ($pods_n pods since $since, $restarts restarts)|"
   total=$((total + n))
+  ! grep -q '^    ALARM ' <<<"$report" || alarms=1
 done
 if [[ $unreadable == 1 ]]; then
   echo "  FAIL: some logs could not be read ($total ERROR lines in what was read)"
   exit 2
+fi
+if [[ $alarms == 1 ]]; then
+  echo "  FAIL: an alarm since the last deploy (ALARM above; docs/STEP3.md, card PROVSAFE)"
+  exit 1
 fi
 if [[ $total -gt $MAX ]]; then
   echo "  FAIL: $total ERROR lines since the last deploy (threshold $MAX, RUUM_STAGING_ERRORS_MAX)"

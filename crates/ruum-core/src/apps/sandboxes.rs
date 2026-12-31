@@ -112,7 +112,7 @@ use crate::apps::run_gate::{KNOWN_FOR, Refusal, RunGate};
 use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{
     AppRow, AppStore, DeploymentRow, DeploymentState, RestartPolicy, RetiredSandboxSlot,
-    SandboxSlot, SlotClaim, SlotClaimed,
+    SandboxSlot, SlotClaim, SlotClaimed, StrayReleaseStart,
 };
 use crate::identity::app_sign_in::AppEnv;
 use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery, UpstreamTold};
@@ -600,6 +600,8 @@ struct Inner {
     drain: (Duration, Duration),
     /// The last retired slot that a sweep read from the store; `None`: from the first (card LR-4).
     retired_after: Mutex<Option<(TenantId, Uuid)>>,
+    /// The same for the starts before a release ([`Inner::stop_stray_release_starts`]).
+    strays_after: Mutex<Option<(TenantId, Uuid)>>,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -628,6 +630,7 @@ impl SandboxDirectory {
                 renewal: None,
                 drain: (RELEASE_DRAIN, RELEASE_START_WAIT),
                 retired_after: Mutex::new(None),
+                strays_after: Mutex::new(None),
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -773,7 +776,7 @@ impl SandboxDirectory {
             held.sort_by_key(|(tried, (_, id, _, _))| (*tried, id.0));
             held.into_iter().map(|(_, h)| h).collect()
         };
-        let mut stopped = 0;
+        let mut stopped = self.inner.stop_stray_release_starts().await;
         let mut renewed = 0;
         for (key, id, rev, known_app) in held {
             let (tenant, deployment, env) = key;
@@ -1489,6 +1492,84 @@ impl Inner {
                 self.adopt(&key, epoch, id, s.secrets_rev, s.app_node_id);
             }
         }
+    }
+
+    /// Stops what the starts before a release left ([`AppStore::stray_release_starts`]): their
+    /// deployment has no row, so no slot names the instance. The record of one that expired ends once
+    /// nothing of it runs, and not before a start under way can have made its instance (the lease of a
+    /// start); until then the next sweep looks again. The count of stopped instances.
+    async fn stop_stray_release_starts(&self) -> usize {
+        let after = *self.strays_after.lock().expect("stray starts lock");
+        let now = crate::now();
+        let page = match self
+            .store
+            .stray_release_starts(after, now, RETIRED_PAGE)
+            .await
+        {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "could not read the starts before a release");
+                return 0;
+            }
+        };
+        *self.strays_after.lock().expect("stray starts lock") = page
+            .last()
+            .filter(|_| page.len() == RETIRED_PAGE as usize)
+            .map(StrayReleaseStart::key);
+        let mut stopped = 0;
+        for s in page {
+            let (n, complete) = self.stop_stray_release_start(&s).await;
+            stopped += n;
+            if complete
+                && s.until + self.lease <= now
+                && let Err(e) = self
+                    .store
+                    .end_release_start(s.tenant_id, s.deployment_id)
+                    .await
+            {
+                tracing::warn!(target: "ruum::apps", error = %e, "could not end the record of a release start; the next sweep tries again");
+            }
+        }
+        stopped
+    }
+
+    /// The count of stopped instances of one start, and whether nothing of it runs any more.
+    async fn stop_stray_release_start(&self, s: &StrayReleaseStart) -> (usize, bool) {
+        let identity = crate::runtime::WorkloadIdentity {
+            tenant: s.tenant_id,
+            app: s.app_node_id,
+            deployment: s.deployment_id,
+            environment: Environment::Live,
+        };
+        let listed = match self.driver.instances_of(&identity).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::debug!(target: "ruum::apps", code = e.code(), "the runtime does not list the instances of a deployment");
+                return (0, false);
+            }
+        };
+        // The release can write its deployment at any time, and what serves starts after that. So
+        // only what was listed while the deployment has no row yet is of the start before it.
+        match self
+            .store
+            .get_deployment(s.tenant_id, s.app_node_id, s.deployment_id)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return (0, false),
+        }
+        let (mut stopped, mut complete) = (0, true);
+        for id in listed {
+            match self.driver.stop(s.tenant_id, id).await {
+                Ok(()) => stopped += 1,
+                Err(RuntimeError::NotFound { .. }) => {}
+                Err(e) => {
+                    complete = false;
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of a start before a release; the next sweep tries again");
+                }
+            }
+        }
+        (stopped, complete)
     }
 
     /// [`Self::draining`] for a deployment of `app`: only one that a publish or a person's
@@ -2723,6 +2804,8 @@ mod tests {
         no_room: Mutex<Option<Uuid>>,
         /// Happens right after the next status (card LR-2: a change by another replica).
         after_status: Mutex<Option<BoxFuture<'static, ()>>>,
+        /// Happens right before the next list of the instances of a deployment (card PROVSAFE).
+        before_list: Mutex<Option<BoxFuture<'static, ()>>>,
         /// The next wake panics to verify single-flight cleanup on task unwind.
         panic_next_wake: std::sync::atomic::AtomicBool,
     }
@@ -2748,6 +2831,7 @@ mod tests {
                 starting: Mutex::new(None),
                 no_room: Mutex::new(None),
                 after_status: Mutex::new(None),
+                before_list: Mutex::new(None),
                 panic_next_wake: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -2845,6 +2929,10 @@ mod tests {
             &self,
             identity: &WorkloadIdentity,
         ) -> std::result::Result<Vec<InstanceId>, RuntimeError> {
+            let first = self.before_list.lock().unwrap().take();
+            if let Some(first) = first {
+                first.await;
+            }
             self.inner.instances_of(identity).await
         }
         async fn touch(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {

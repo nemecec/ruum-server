@@ -127,8 +127,11 @@ pub async fn restore_version(
         databases.restore_version(&ctx, node, version).await?
     } else if apps.is_app(ctx.tenant, node).await? {
         // A web app version is one live deployment: restoring it is a rollback (card W-2s).
-        let live = ruum_core::apps::store::Environment::Live;
-        state.services.usage.check_cap(ctx.tenant, live)?;
+        // Anyone but a person is refused below, whatever the cap.
+        if ctx.actor.is_user() {
+            let live = ruum_core::apps::store::Environment::Live;
+            crate::routes::apps::deployments::check_cap(&state, &ctx, node, live).await?;
+        }
         apps.restore_version(&ctx, node, version).await?
     } else {
         state.services.versions.restore(&ctx, node, version).await?

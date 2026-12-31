@@ -538,6 +538,18 @@ fn counts_of(row: &IssueRow) -> Option<IssueCounts> {
     }
 }
 
+/// A status that is not stored holds back no request: the reconciler reports it later.
+fn log_unstored(tenant: TenantId, node: NodeId, stored: Result<()>) {
+    if let Err(e) = stored {
+        tracing::warn!(
+            %tenant,
+            %node,
+            error = %crate::providers::store::error_text(&e),
+            "could not store a status of the issue provider"
+        );
+    }
+}
+
 impl IssueService {
     pub fn new(store: Arc<dyn IssueStore>, provider: Arc<IssueProvider>) -> Self {
         Self {
@@ -673,7 +685,11 @@ impl IssueService {
             let delivery =
                 crate::providers::reconciler::create_delivery_id(ctx.tenant, node, version);
             match self.provider.create_typed_node(delivery, req).await {
-                Ok(reply) => self.store_status(s, ctx.tenant, reply.into_inner()).await,
+                Ok(reply) => {
+                    let status = reply.into_inner();
+                    let stored = self.provider.report_created(ctx.tenant, &status).await;
+                    log_unstored(ctx.tenant, node, stored);
+                }
                 Err(e) => tracing::warn!(
                     tenant = %ctx.tenant,
                     node = %node,
@@ -683,22 +699,6 @@ impl IssueService {
             }
         }
         Ok(written)
-    }
-
-    async fn store_status(
-        &self,
-        s: &Services,
-        tenant: TenantId,
-        status: crate::providers::ProviderStatus,
-    ) {
-        if let Err(e) = s.typed_nodes.report(tenant, &status).await {
-            tracing::warn!(
-                %tenant,
-                node = %status.node_id,
-                error = %crate::providers::store::error_text(&e),
-                "could not store a status of the issue provider"
-            );
-        }
     }
 
     /// The view of an issue node with its content, for a caller with `role`.
@@ -1096,13 +1096,11 @@ impl IssueService {
         // Without `If-Match`, a change made in between is not an error: the change is applied
         // again to the new head (a few times), so no other change is lost.
         let mut attempt = 0;
-        let (content, w, now, release_hold) = loop {
+        let (content, w, release_hold) = loop {
             attempt += 1;
-            let (content, row, write, release_hold) =
-                self.change(s, ctx, id, &req, if_revision).await?;
-            let now = row.updated_at;
+            let (content, write, release_hold) = self.change(s, ctx, id, &req, if_revision).await?;
             match self.store.write_version(ctx, write).await {
-                Ok(w) => break (content, w, now, release_hold),
+                Ok(w) => break (content, w, release_hold),
                 Err(e) if is_changed(&e) && if_revision.is_none() && attempt < 3 => continue,
                 Err(e) => return Err(e),
             }
@@ -1110,7 +1108,7 @@ impl IssueService {
         if release_hold {
             self.sync_hold(s, ctx.tenant, id).await;
         }
-        self.version_ready(s, ctx.tenant, id, w.value, now).await;
+        self.version_ready(ctx.tenant, id, w.value).await;
         let node = s.nodes.get(ctx, id).await?;
         let role = node.my_role;
         let issue = self.view(node, content, role, Some((s, ctx))).await?;
@@ -1122,24 +1120,12 @@ impl IssueService {
 
     pub(super) async fn version_ready(
         &self,
-        s: &Services,
         tenant: TenantId,
         id: NodeId,
         version: crate::ids::VersionId,
-        now: OffsetDateTime,
     ) {
-        let status = crate::providers::ProviderStatus {
-            node_id: id,
-            state: crate::providers::ProviderState::Ready,
-            generation: (now.unix_timestamp_nanos() / 1_000) as i64,
-            observed_version_id: Some(version),
-            reason: None,
-            message: None,
-            detail: None,
-            export: None,
-            at: now,
-        };
-        self.store_status(s, tenant, status).await;
+        let stored = self.provider.report_version(tenant, id, version).await;
+        log_unstored(tenant, id, stored);
     }
 
     /// The new content, row and version write of an `updateIssue` from the current head.
@@ -1150,7 +1136,7 @@ impl IssueService {
         id: NodeId,
         req: &UpdateIssue,
         if_revision: Option<i64>,
-    ) -> Result<(IssueContent, IssueRow, VersionWrite, bool)> {
+    ) -> Result<(IssueContent, VersionWrite, bool)> {
         let (mut content, head) = self.content_of(ctx.tenant, id).await?;
         let now = crate::now();
         let from = content.status;
@@ -1216,7 +1202,7 @@ impl IssueService {
             report_hold,
         };
         let sync_hold = write.report_hold.is_some();
-        Ok((content, row, write, sync_hold))
+        Ok((content, write, sync_hold))
     }
 
     /// `listIssueEvents` (see the module docs).

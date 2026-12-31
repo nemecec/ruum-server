@@ -15,9 +15,9 @@
 
 use super::deliveries::must_succeed;
 use super::store::{
-    Deliver, DeliveryOutcome, DeliveryState, NewDelivery, NewTypedNode, PendingDelivery,
-    ReconcileItem, ReportOutcome, TypedNodeRow, TypedNodeStore, check_status, hook_name,
-    parse_state, state_name,
+    DELETE_LATE, Deliver, DeliveryOutcome, DeliveryState, NewDelivery, NewTypedNode,
+    PendingDelivery, ReconcileItem, ReportOutcome, TRIED_OFTEN, TypedNodeRow, TypedNodeStore,
+    WaitingHooks, check_status, hook_name, parse_state, state_name, still_referenced,
 };
 use super::*;
 use crate::journal::postgres::begin_tenant;
@@ -165,6 +165,36 @@ pub(crate) async fn finish_purge(
         }
     }
     Ok(true)
+}
+
+/// The due rows that are first in their queues: no undelivered row of the same tenant and node with a
+/// smaller (seq, delivery_id), or for a tenant hook, no undelivered tenant hook of the same tenant with
+/// a smaller delivery_id (UUIDv7: the write order). A row that waits for its retry still blocks its
+/// queue.
+macro_rules! due {
+    () => {
+        " from provider_deliveries d \
+          where d.delivered_at is null and d.next_attempt_at <= now() \
+            and not exists (select 1 from provider_deliveries e \
+                where e.tenant_id = d.tenant_id and e.delivered_at is null \
+                  and ((d.node_id is not null and e.node_id = d.node_id \
+                        and (e.seq, e.delivery_id) < (d.seq, d.delivery_id)) \
+                    or (d.node_id is null and e.node_id is null \
+                        and e.delivery_id < d.delivery_id))) "
+    };
+}
+
+/// The next row to deliver; `$of` narrows it.
+macro_rules! next_delivery {
+    ($of:literal) => {
+        concat!(
+            "select tenant_id, delivery_id, provider, payload, attempts, hook::text as hook_column",
+            due!(),
+            $of,
+            " order by d.next_attempt_at, d.created_at, d.delivery_id \
+             limit 1 for update of d skip locked"
+        )
+    };
 }
 
 /// The store on Postgres.
@@ -361,33 +391,62 @@ impl TypedNodeStore for PgTypedNodeStore {
         row.as_ref().map(delivery_from).transpose()
     }
 
-    async fn deliver_next(
+    async fn due_tenants(&self, limit: usize) -> Result<Vec<TenantId>> {
+        let mut tx = begin_system(&self.pool).await?;
+        let tenants = sqlx::query_scalar(concat!(
+            "select d.tenant_id",
+            due!(),
+            "group by d.tenant_id order by min(d.next_attempt_at), d.tenant_id limit $1"
+        ))
+        .bind(limit as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(tenants)
+    }
+
+    async fn waiting(&self) -> Result<WaitingHooks> {
+        let mut tx = begin_system(&self.pool).await?;
+        let row = sqlx::query(
+            "select count(*) as waiting, \
+              count(*) filter (where del and created_at < now() - make_interval(secs => $1)) \
+               as late_deletes, \
+              coalesce(extract(epoch from now() - min(created_at) filter (where del)), 0)::float8 \
+               as oldest_delete, \
+              count(*) filter (where attempts >= $2) as tried_often, \
+              coalesce(max(attempts), 0) as max_attempts \
+             from (select created_at, attempts, hook in ('purged', 'tenant_deleted') as del \
+              from provider_deliveries where delivered_at is null) w",
+        )
+        .bind(DELETE_LATE.as_secs_f64())
+        .bind(TRIED_OFTEN)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(WaitingHooks {
+            waiting: row.try_get("waiting")?,
+            late_deletes: row.try_get("late_deletes")?,
+            oldest_delete_seconds: row.try_get("oldest_delete")?,
+            tried_often: row.try_get("tried_often")?,
+            max_attempts: row.try_get("max_attempts")?,
+        })
+    }
+
+    async fn deliver_next_of(
         &self,
+        tenant: Option<TenantId>,
         deliver: &dyn Deliver,
     ) -> Result<Option<(PendingDelivery, DeliveryOutcome)>> {
         let mut tx = begin_system(&self.pool).await?;
         // The row lock guards the provider call below, so the transaction is idle on purpose.
         crate::db_pool::hold_while_idle(&mut tx).await?;
-        // The oldest due row that is first in its queue: no undelivered row of the same tenant
-        // and node with a smaller (seq, delivery_id), or for a tenant hook, no undelivered
-        // tenant hook of the same tenant with a smaller delivery_id (UUIDv7: the write order).
-        // A row that waits for its retry still blocks its queue. Rows that another worker
-        // holds are skipped, and so are the later rows of their queues.
-        let row = sqlx::query(
-            "select tenant_id, delivery_id, provider, payload, attempts, \
-              hook::text as hook_column from provider_deliveries d \
-              where d.delivered_at is null and d.next_attempt_at <= now() \
-                and not exists (select 1 from provider_deliveries e \
-                    where e.tenant_id = d.tenant_id and e.delivered_at is null \
-                      and ((d.node_id is not null and e.node_id = d.node_id \
-                            and (e.seq, e.delivery_id) < (d.seq, d.delivery_id)) \
-                        or (d.node_id is null and e.node_id is null \
-                            and e.delivery_id < d.delivery_id))) \
-              order by d.next_attempt_at, d.created_at, d.delivery_id \
-              limit 1 for update of d skip locked",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        // The oldest due row that is first in its queue. Rows that another worker holds are
+        // skipped, and so are the later rows of their queues.
+        let next = match tenant {
+            Some(t) => sqlx::query(next_delivery!("and d.tenant_id = $1")).bind(t),
+            None => sqlx::query(next_delivery!("")),
+        };
+        let row = next.fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
@@ -435,7 +494,16 @@ impl TypedNodeStore for PgTypedNodeStore {
             hook,
             attempts,
         };
-        let outcome = deliver.deliver(&pending).await;
+        let mut outcome = deliver.deliver(&pending).await;
+        // The provider ended its part. While something still refers to the node, the purge is not
+        // done: it comes again.
+        if outcome == DeliveryOutcome::Delivered
+            && kind == HookKind::Purged
+            && let Some(node) = pending.hook.node_id
+            && !finish_purge(&mut tx, tenant, node).await?
+        {
+            outcome = still_referenced(&pending, deliver);
+        }
         match &outcome {
             DeliveryOutcome::Delivered => {
                 sqlx::query(
@@ -447,11 +515,6 @@ impl TypedNodeStore for PgTypedNodeStore {
                 .bind(delivery.0)
                 .execute(&mut *tx)
                 .await?;
-                if kind == HookKind::Purged
-                    && let Some(node) = pending.hook.node_id
-                {
-                    finish_purge(&mut tx, tenant, node).await?;
-                }
             }
             DeliveryOutcome::Retry { error, after } => {
                 sqlx::query(

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use tower::ServiceExt;
 
 /// Knows the role of each user in each tenant; everything else is out of scope here.
-struct Roles(HashMap<(TenantId, UserId), MemberRole>);
+struct Roles(std::sync::Mutex<HashMap<(TenantId, UserId), MemberRole>>);
 
 #[async_trait]
 impl TenantStore for Roles {
@@ -47,7 +47,7 @@ impl TenantStore for Roles {
         unimplemented!()
     }
     async fn role_of(&self, tenant: TenantId, user: UserId) -> Result<Option<MemberRole>> {
-        Ok(self.0.get(&(tenant, user)).copied())
+        Ok(self.0.lock().unwrap().get(&(tenant, user)).copied())
     }
     async fn list_members(&self, _: &Context, _: PageRequest) -> Result<Page<Member>> {
         unimplemented!()
@@ -98,6 +98,7 @@ struct World {
     admin: UserId,
     member: UserId,
     journal: Arc<MemoryJournal>,
+    roles: Arc<Roles>,
 }
 
 fn user_ctx(tenant: TenantId, user: UserId) -> Context {
@@ -115,11 +116,12 @@ async fn world() -> World {
     let journal = Arc::new(MemoryJournal::default());
     let mut services = Services::in_memory();
     services.audit = Arc::new(MemoryAuditLog::with_journal(journal.clone()));
-    services.tenants = Arc::new(Roles(HashMap::from([
+    let roles = Arc::new(Roles(std::sync::Mutex::new(HashMap::from([
         ((tenant, admin), MemberRole::Admin),
         ((tenant, member), MemberRole::Member),
         ((other, member), MemberRole::Owner),
-    ])));
+    ]))));
+    services.tenants = roles.clone();
     let state = AppState::new(services, Default::default());
     let log = state.services.audit.clone();
     let client = ClientInfo {
@@ -165,6 +167,33 @@ async fn world() -> World {
         admin,
         member,
         journal,
+        roles,
+    }
+}
+
+impl World {
+    /// More entries of the tenant than one export page.
+    fn fill(&self) {
+        for i in 0..1205 {
+            let entry = NewEntry {
+                node_id: None,
+                revision: None,
+                event: EventType::NodeSharingUpdated,
+                data: json!({ "old_editors_can_share": null, "new_editors_can_share": i % 2 == 0 }),
+            };
+            let admin = user_ctx(self.tenant, self.admin);
+            self.journal.append(&admin, entry).unwrap();
+        }
+    }
+
+    fn query(&self) -> AuditQuery {
+        AuditQuery {
+            since: None,
+            until: None,
+            actor: None,
+            action: None,
+            page: PageRequest::default(),
+        }
     }
 }
 
@@ -303,20 +332,7 @@ async fn filters_and_paging() {
 async fn the_ndjson_export_streams_every_entry() {
     let w = world().await;
     let admin = user_ctx(w.tenant, w.admin);
-    // More entries than one export page.
-    for i in 0..1205 {
-        w.journal
-            .append(
-                &admin,
-                NewEntry {
-                    node_id: None,
-                    revision: None,
-                    event: EventType::NodeSharingUpdated,
-                    data: json!({ "old_editors_can_share": null, "new_editors_can_share": i % 2 == 0 }),
-                },
-            )
-            .unwrap();
-    }
+    w.fill();
     let (status, ct, body) = call(
         &w,
         admin,
@@ -421,4 +437,93 @@ fn accept_headers_pick_the_export() {
     assert!(h("application/x-ndjson; charset=utf-8"));
     assert!(!h("application/json"));
     assert!(!wants_ndjson(&HeaderMap::new()));
+}
+
+/// Card PROVSAFE: a cursor that this server did not make is an error before the answer begins, for the
+/// page and for the export.
+#[tokio::test]
+async fn a_bad_cursor_is_an_error_and_no_empty_export() {
+    let w = world().await;
+    for accept in [None, Some("application/x-ndjson")] {
+        let admin = user_ctx(w.tenant, w.admin);
+        let (status, _, body) =
+            call(&w, admin, &w.tenant.to_string(), "?cursor=nonsense", accept).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{accept:?}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+}
+
+/// Card PROVSAFE: the export asks before each further page whether the caller is still an admin.
+#[tokio::test]
+async fn an_export_ends_when_the_caller_is_no_admin_any_more() {
+    let w = world().await;
+    w.fill();
+    let s = &w.state.services;
+    let ctx = user_ctx(w.tenant, w.admin);
+    let res = export(
+        s.audit.clone(),
+        s.tenants.clone(),
+        ctx,
+        w.query(),
+        EXPORT_TIME,
+    )
+    .await;
+    let mut body = res.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let lines = first.iter().filter(|b| **b == b'\n').count();
+    assert!(lines > 0 && lines < 1205, "{lines}");
+    w.roles
+        .0
+        .lock()
+        .unwrap()
+        .insert((w.tenant, w.admin), MemberRole::Member);
+    assert!(
+        body.frame().await.unwrap().is_err(),
+        "the client sees a cut"
+    );
+    assert!(body.frame().await.is_none());
+}
+
+/// A log whose pages take `0` each.
+struct SlowLog(Duration, Arc<dyn AuditLog>);
+
+#[async_trait]
+impl AuditLog for SlowLog {
+    async fn record(&self, ctx: &Context, e: NewAuditEntry) -> Result<()> {
+        self.1.record(ctx, e).await
+    }
+    async fn record_first_use(&self, ctx: &Context, s: Uuid, e: NewAuditEntry) -> Result<bool> {
+        self.1.record_first_use(ctx, s, e).await
+    }
+    async fn list(&self, ctx: &Context, q: AuditQuery) -> Result<Page<AuditEntry>> {
+        tokio::time::sleep(self.0).await;
+        self.1.list(ctx, q).await
+    }
+}
+
+/// Card PROVSAFE: the time limit holds for the whole export and not for a page.
+#[tokio::test(start_paused = true)]
+async fn an_export_ends_in_its_time() {
+    let w = world().await;
+    w.fill();
+    let s = &w.state.services;
+    let page = Duration::from_secs(10);
+    let run = async |time: Duration| {
+        let log = Arc::new(SlowLog(page, s.audit.clone()));
+        let ctx = user_ctx(w.tenant, w.admin);
+        export(log, s.tenants.clone(), ctx, w.query(), time).await
+    };
+    let e = run(page / 2).await.unwrap_err();
+    assert!(matches!(e, Error::Api(e) if e.code == ErrorCode::Unavailable));
+    let mut body = run(page + page / 2).await.unwrap().into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    assert!(body.frame().await.unwrap().is_err());
+    assert!(body.frame().await.is_none());
+    // A client that takes the first page late.
+    let mut body = run(page * 2).await.unwrap().into_body();
+    tokio::time::sleep(page).await;
+    assert!(body.frame().await.unwrap().is_err());
+    let whole = run(page * 10).await.unwrap().into_body().collect().await;
+    assert!(whole.unwrap().to_bytes().ends_with(b"\n"));
 }

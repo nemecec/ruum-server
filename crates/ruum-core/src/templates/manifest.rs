@@ -112,6 +112,20 @@ pub fn check(manifest: &Value) -> Result<(), Problem> {
     for (pointer, path) in named_paths(manifest) {
         check_relative(&pointer, &path)?;
     }
+    for (i, step) in setup_steps(manifest) {
+        let text = |f: &str| {
+            let v = step.get("folder").and_then(|b| b.get(f));
+            v.and_then(Value::as_str)
+        };
+        if let (Some(path), Some(from)) = (text("path"), text("from"))
+            && below(path, from)
+        {
+            return Err(Problem::new(
+                format!("/setup/{i}/folder/path"),
+                "the folder is inside the folder it copies (from)",
+            ));
+        }
+    }
     if let Some(issue) = manifest.get("issue") {
         check_issue(
             issue.get("schema").unwrap_or(&Value::Null),
@@ -152,6 +166,26 @@ pub fn named_paths(manifest: &Value) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The setup steps with their index.
+fn setup_steps(manifest: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    let steps = manifest.get("setup").and_then(Value::as_array);
+    steps.into_iter().flatten().enumerate()
+}
+
+/// Whether `path` is below the folder `from`, by the names that the tree compares. The same path is
+/// not: such a step names a folder that the project has, and copies nothing.
+fn below(path: &str, from: &str) -> bool {
+    let names = |p: &str| -> Option<Vec<String>> {
+        let names = crate::nodes::split_path(p).ok()?;
+        Some(names.iter().map(|n| crate::nodes::name_key(n)).collect())
+    };
+    // A path with a name that no node can have names nothing.
+    let (Some(path), Some(from)) = (names(path), names(from)) else {
+        return false;
+    };
+    path.len() > from.len() && path.starts_with(&from)
 }
 
 /// A JSON pointer token (RFC 6901).
@@ -425,6 +459,27 @@ mod tests {
             "a\u{2069}b",
         ] {
             assert!(check_relative("/p", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_copied_into_itself() {
+        let step = |path: &str, from: &str| {
+            json!({ "kind": "project", "name": "x", "version": "1", "setup": [
+                { "folder": { "path": "Other" } },
+                { "folder": { "path": path, "from": from } },
+            ] })
+        };
+        for (path, from) in [
+            ("a/b", "a"),
+            ("A/b/c", "a/B/"),
+            ("Caf\u{e9}/x", "cafe\u{301}"),
+        ] {
+            let e = check(&step(path, from)).unwrap_err();
+            assert_eq!(e.pointer, "/setup/1/folder/path", "{path} {from}");
+        }
+        for (path, from) in [("a", "a"), ("ab/c", "a"), ("a", "a/b"), ("b/a", "a")] {
+            check(&step(path, from)).unwrap();
         }
     }
 

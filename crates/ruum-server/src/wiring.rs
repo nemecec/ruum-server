@@ -479,6 +479,8 @@ pub fn install_apps(
             .clone()
             .run_flusher(ruum_core::usage::service::PASS_EVERY),
     );
+    // The start of a preview and the start before a release ask the same rule as a visit.
+    services.apps.set_run_gate(services.run_gate());
     // Custom domains (card W-5): real DNS resolver for the background verifier worker.
     services.apps.set_domain_resolver(Arc::new(
         ruum_core::apps::domains::resolver::DnsDomainResolver::from_env(),
@@ -1318,6 +1320,8 @@ pub fn start_typed_node_tasks(services: &Services) {
         services.providers.clone(),
         Backoff::default(),
     ));
+    let watched = worker.clone();
+    tokio::spawn(async move { watched.watch().await });
     tokio::spawn(async move {
         loop {
             let w = worker.clone();

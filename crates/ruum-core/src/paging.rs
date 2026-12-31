@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 
 /// The key derivation purpose for sealed list cursors.
 pub const CURSOR_KEY_PURPOSE: &str = "cursor:list";
+/// Whether a row of the platform can have the time `at` of a cursor. A cursor is the client's text: any
+/// other time is refused before it reaches the store, which cannot hold every time of [`time`].
+pub fn is_row_time(at: time::OffsetDateTime) -> bool {
+    at.year() >= 1970
+}
+
 /// The default number of raw rows one permission-filtered list page scans before stopping early
 /// with a sealed continuation cursor.
 pub const DEFAULT_SCAN_PAGE: usize = 1_000;
