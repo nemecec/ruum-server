@@ -14,7 +14,7 @@ function tunnel(host) {
       resolve({ error: 'no proxy' });
       return;
     }
-    const basic = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
+    const basic = Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64');
     const req = http.request({
       host: proxy.hostname,
       port: proxy.port,

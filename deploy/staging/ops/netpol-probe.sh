@@ -390,9 +390,16 @@ if ! why="$(no_pod_ends)"; then
 fi
 
 # 1. An unknown pod: every platform port is closed to it.
-kubectl create namespace netpol-probe >/dev/null
-kubectl label namespace netpol-probe pod-security.kubernetes.io/enforce=restricted >/dev/null
+# The namespace of a run just before may still end: a pod that is made in it goes away with it. No fresh
+# namespace, no probe: the run stops here, as a check that could not run.
+no_namespace() { echo "FAIL the namespace netpol-probe: not checked: $1"; echo "netpol probe: FAILED (a check could not run)"; exit 3; }
+kubectl delete namespace netpol-probe --ignore-not-found --wait=true --timeout=180s >/dev/null 2>"$KREAD_ERR" ||
+  no_namespace "the one of the run before does not go away: $(kread_err)"
 trap 'kubectl delete namespace netpol-probe --wait=false >/dev/null 2>&1; probe_exit' EXIT
+# A create whose answer was lost runs again and finds its own namespace.
+knet kubectl create namespace netpol-probe >"$KREAD_ERR" || grep -q AlreadyExists "$KREAD_ERR" || no_namespace "it cannot be made: $(kread_err)"
+knet kubectl label namespace netpol-probe pod-security.kubernetes.io/enforce=restricted >"$KREAD_ERR" ||
+  no_namespace "it cannot get its label: $(kread_err)"
 out="$(probe pod_probe probe - -- "${ALL[@]}")"
 for t in "${ALL[@]}"; do check unknown-pod "$out" "$t" closed; done
 

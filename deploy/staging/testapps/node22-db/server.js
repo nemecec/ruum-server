@@ -5,7 +5,9 @@
 //   GET  /state      how many rows, whether their e-mail addresses are pseudonyms, TLS
 //   POST /add        one more row
 //   POST /delete     every row goes (before a restore)
-//   GET  /isolation  what this app must not reach with its own password: each line "refused" or "OPEN"
+//   GET  /isolation  what this app must not reach with its own password: each line "refused", "OPEN", or
+//                    "failed (<code>)" when something else than a refusal stopped the try; an error
+//                    when the app's own connection does not work before and after them
 //   GET  /memory     a query over the memory limit of a session: "refused" when Postgres says so
 //
 // No answer holds a value of the database, a password or an address.
@@ -17,18 +19,28 @@ const url = process.env.RUUM_BINDING_DB;
 const pool = url ? new pg.Pool({ connectionString: url, max: 3, connectionTimeoutMillis: 10000 }) : null;
 pool?.on('error', () => {});
 
-async function once(connectionString, sql) {
+// `denied`: the error that counts as a refusal. In the app's own database only "no right" (42501) is one: a
+// table that is not there is none. A connection as somebody else, or to another place, is refused by any
+// error (the pooler lets a client wait after a login that Postgres refused), but only while the app's own
+// connection works: see isolation().
+async function once(connectionString, sql, denied = () => true) {
   const c = new pg.Client({ connectionString, connectionTimeoutMillis: 5000 });
   c.on('error', () => {});
   try {
     await c.connect();
     await c.query(sql);
     return 'OPEN';
-  } catch {
-    return 'refused';
+  } catch (e) {
+    return denied(e) ? 'refused' : `failed (${e.code ?? 'no code'})`;
   } finally {
     await c.end().catch(() => {});
   }
+}
+const right = (e) => e.code === '42501';
+
+// The app's own connection, made anew: without it no refusal means anything.
+async function control() {
+  if ((await once(url, 'select 1')) !== 'OPEN') throw Object.assign(new Error('no control'), { code: 'the own connection does not work' });
 }
 
 const reach = (host, port) =>
@@ -57,6 +69,7 @@ async function isolation(query) {
     change(u);
     return u.toString();
   };
+  await control();
   const out = {
     // With this app's own role and password.
     'the database postgres': await once(as((u) => (u.pathname = '/postgres')), 'select 1'),
@@ -64,15 +77,16 @@ async function isolation(query) {
     'the console of the pooler': await once(as((u) => (u.pathname = '/pgbouncer')), 'show users'),
     'a connection without TLS': await once(as((u) => (u.search = '?sslmode=disable')), 'select 1'),
     'the engine role ruum_dbhost': await once(as((u) => (u.username = 'ruum_dbhost')), 'select 1'),
-    'the list of passwords': await once(url, 'select rolpassword from pg_authid'),
-    'the pseudonym key': await once(url, 'select * from ruum_mask.key'),
-    'a program on the server': await once(url, "copy people from program 'id'"),
+    'the list of passwords': await once(url, 'select rolpassword from pg_authid', right),
+    'the pseudonym key': await once(url, 'select * from ruum_mask.key', right),
+    'a program on the server': await once(url, "copy people from program 'id'", right),
   };
   // Another database and the addresses of the cluster, when the check names them.
   if (/^d_[0-9a-f]{16}$/.test(query.get('other') ?? '')) {
     out["another customer's database"] = await once(as((u) => (u.pathname = `/${query.get('other')}`)), 'select 1');
   }
   if (net.isIP(query.get('cluster') ?? '')) out['Postgres without the pooler'] = await reach(query.get('cluster'), 5432);
+  await control();
   return out;
 }
 

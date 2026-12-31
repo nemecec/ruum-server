@@ -265,6 +265,10 @@ case "$all" in
   *" wait "*pg-restore*) [[ ! -e "$RT/not-ready" ]] ;;
   *" wait "*) : ;;
   *"get cronjob blob-copy"*) echo '{"spec":{"jobTemplate":{"spec":{"backoffLimit":2,"template":{"spec":{"containers":[{"name":"rclone","args":["exec rclone copy hetzner:ruum-staging-blobs-x secure: --checksum"],"env":[{"name":"HOME","value":"/tmp"}]}]}}}}}}' ;;
+  "-n data create -f -"*) kind="$(sed -n 's/^kind: //p')"
+    if [[ "$kind" == Lease && -e "$RT/busy" ]]; then echo "already exists" >&2; exit 1; fi
+    echo "$kind" >>"$RT/created" ;;
+  *"get lease"*) printf '2026-12-31T00:00:00.000000Z' ;;
   *"-n ops create -f -"*) cat >"$RT/job.json" ;;
   *"-n ops get job"*) printf '{"status":{"conditions":[{"type":"%s","status":"True"}]}}' "$(answer job-state Complete)" ;;
   *"-n ops logs"*) answer job-log 'chunks compared: 5' ;;
@@ -288,7 +292,7 @@ rtest() { # rtest <description> <0 or a text of the failure> [<file> <content>].
   fi
 }
 rtest "passes and records when everything agrees" 0
-grep -q 'delete cluster pg-restore' "$RT/deleted" && ok "restore test: deletes the temporary cluster" || bad "restore test: leaves pg-restore"
+grep -qE 'delete cluster -l ruum.space/restore-run=[0-9a-f]{16} ' "$RT/deleted" && ok "restore test: deletes the temporary cluster" || bad "restore test: leaves pg-restore"
 jq -e '.kind == "Job" and .spec.backoffLimit == 0 and (.spec.template.spec.containers[0] | (.args[0] | contains("rclone cat") and (contains("rclone copy") | not)) and any(.env[]; .name == "SOURCE" and .value == "ruum-staging-blobs-x") and any(.env[]; .name == "HOME"))' "$RT/job.json" >/dev/null &&
   ok "restore test: the Job has the settings of the nightly copy and only reads" || bad "restore test: the Job: $(cat "$RT/job.json")"
 grep -q '11111111' "$RT/out" && bad "restore test: prints a tenant" || ok "restore test: prints no tenant or object name"
@@ -306,7 +310,10 @@ rtest "a chunk with other bytes fails" "a copied chunk has other bytes" job-stat
 rtest "fewer chunks than asked fail" "the blob copy" job-log 'chunks compared: 1'
 rtest "a restore that is not Ready fails" "did not become Ready" not-ready x
 rtest "a left-over pg-restore stops the run" "a cluster pg-restore exists" leftover cluster.postgresql.cnpg.io/pg-restore
-[[ ! -e "$RT/deleted" ]] && ok "restore test: another run's pg-restore is not deleted" || bad "restore test: deletes another run's cluster"
+grep 'delete cluster' "$RT/deleted" | grep -vqE 'delete cluster -l ruum.space/restore-run=[0-9a-f]{16} ' && bad "restore test: deletes another run's cluster" || ok "restore test: another run's pg-restore is not deleted"
+# Card CISAFE: one run at a time.
+rtest "a run next to another one stops before it writes the marker" "another run is active" busy x
+[[ ! -e "$RT/marker" && ! -e "$RT/created" ]] && ok "restore test: a second run changes nothing of the first" || bad "restore test: a second run writes next to the first"
 grep -A12 'name: pg-restore-from-operator' "$STG/charts/platform/templates/networkpolicies.yaml" | grep -qF 'kubernetes.io/metadata.name: cnpg-system' &&
   ok "restore test: the operator reaches pg-restore through the default deny" || bad "restore test: no network policy lets the operator reach pg-restore"
 grep -qF 'NOT TESTED' "$STG/ops/status-steps.sh" && ok "status.sh says NOT TESTED without a passed restore test" || bad "status.sh does not show the restore test"

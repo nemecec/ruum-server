@@ -42,8 +42,10 @@ for h in "$PUBLIC" "$AUTH" "$DAV"; do
   hsts="$(c -o /dev/null -D - "https://$h/healthz" | tr -d '\r' | awk -F': ' 'tolower($1) == "strict-transport-security" { print $2 }')"
   [[ "$hsts" == max-age=*includeSubDomains* && "$hsts" != *preload* ]] && pass "HSTS on $h ($hsts)" || fail "HSTS on $h: '$hsts'"
 done
-hsts="$(c -o /dev/null -D - "https://$CONTENT/" | tr -d '\r' | awk -F': ' 'tolower($1) == "strict-transport-security"')"
-[[ -z "$hsts" ]] && pass "no HSTS on $CONTENT" || fail "HSTS on $CONTENT (ruumapps.net must not get it)"
+headers="$(c -o /dev/null -D - "https://$CONTENT/" | tr -d '\r')"
+if [[ "$headers" != HTTP/* ]]; then fail "no answer of $CONTENT, so its HSTS header was not checked"
+elif grep -qi '^strict-transport-security:' <<<"$headers"; then fail "HSTS on $CONTENT (ruumapps.net must not get it)"
+else pass "no HSTS on $CONTENT"; fi
 
 # Review 1 B-8 / stgsec M-4: the console and admin APIs answer 403 to every public address
 # (adminSources is empty; the person reaches the console with kubectl port-forward).
@@ -54,8 +56,11 @@ done
 
 # On-demand TLS: a content host that is no tenant gets no certificate (review 1 B-6).
 rnd="x$(openssl rand -hex 6).$CONTENT"
-if echo | openssl s_client -connect "$CONTENT:443" -servername "$rnd" 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+tls="$(echo | openssl s_client -connect "$CONTENT:443" -servername "$rnd" 2>&1)"
+if grep -q 'BEGIN CERTIFICATE' <<<"$tls"; then
   fail "a certificate for the unknown host $rnd"
+elif ! grep -q '^CONNECTED' <<<"$tls"; then
+  fail "no connection to $CONTENT, so a certificate for an unknown host was not checked"
 else
   pass "no certificate for an unknown content host"
 fi

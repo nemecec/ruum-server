@@ -108,7 +108,7 @@ spec:
             - { name: telemetry, mountPath: /telemetry, readOnly: true }
       volumes:
         - name: keys
-          secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }] }
+          secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
         - name: pg-ca
           secret: { secretName: pg-ca, items: [{ key: ca.crt, path: ca.crt }] }
         # No `optional`: without the credential the gateway's report calls would fail closed.

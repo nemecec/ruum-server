@@ -259,7 +259,8 @@ if [[ -n "$live" && "$live" != "$commit" ]]; then previous_value="$live"; else p
 
 if [[ $backup == 1 ]]; then
   # Review 2 U-3: a release with new migrations gets an on-demand backup first.
-  name="pre-deploy-${commit:0:12}-$(date -u +%Y%m%d%H%M)"
+  # To the second, as the name of the migration Job below: a deploy that fails fast can start again.
+  name="pre-deploy-${commit:0:12}-$(date -u +%Y%m%d%H%M%S)"
   kubectl -n data create -f - >/dev/null <<YAML
 apiVersion: postgresql.cnpg.io/v1
 kind: Backup
@@ -286,7 +287,7 @@ ruum_lock_renew "$holder" || die "lost the deploy lock after the backup; not mig
 # 2. The migration step (design 12.7, backlog O-25), before the rollout.
 kubectl auth can-i create jobs.batch -n ruum >/dev/null 2>&1 ||
   die "the deploy controller may not create Jobs in ruum; apply the platform first (k8s/apply.sh, backlog O-34)"
-job="ruum-migrate-${commit:0:12}-$(date -u +%Y%m%d%H%M)"
+job="ruum-migrate-${commit:0:12}-$(date -u +%Y%m%d%H%M%S)"
 jq -n --arg server "$server" --arg edge "$edge" --arg commit "$commit" --arg job "$job" '
   { images: { server: $server, edge: $edge }, commit: $commit, migrationJob: true, migrationJobName: $job }
 ' >"$tmp/job-values.json"

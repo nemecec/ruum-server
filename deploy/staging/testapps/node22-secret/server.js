@@ -2,7 +2,8 @@
 //
 // At its start it prints the app secret SBX1_TEST_SECRET once on stdout and once on stderr. The
 // sandbox supervisor must replace the value with "<hidden secret>" before the kubelet's log. The
-// value must be the fixed fake test value below, never a real secret: the app says whether it is.
+// value must be the fixed fake test value below, never a real secret: the app says whether it is, and
+// prints no other value.
 //
 // GET /healthz answers "ok". GET /proc1 tries to write to /proc/1/fd/1 (the supervisor's standard
 // output) and answers the result; under gVisor the supervisor is not dumpable, so the write must
@@ -19,8 +20,10 @@ if (value === undefined || value === '') {
   console.log('sbx1-secret-unset');
 } else {
   console.log(`sbx1-secret-match=${value === TEST_VALUE ? 'yes' : 'no'}`);
-  console.log(`sbx1-secret-out=${value}`);
-  console.error(`sbx1-secret-err=${value}`);
+  if (value === TEST_VALUE) {
+    console.log(`sbx1-secret-out=${value}`);
+    console.error(`sbx1-secret-err=${value}`);
+  }
 }
 
 function proc1Write() {

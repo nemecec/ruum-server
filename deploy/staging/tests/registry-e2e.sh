@@ -51,7 +51,7 @@ pw() { openssl rand -hex 20; }
 pull="$(pw)" push="$(pw)" sweep="$(pw)"
 mkdir -p "$TMP/auth"
 for u in "ruum-pull:$pull" "ruum-push:$push" "ruum-sweep:$sweep"; do
-  htpasswd -nbB -C 10 "${u%%:*}" "${u#*:}" | head -1
+  printf '%s\n' "${u#*:}" | htpasswd -niB -C 10 "${u%%:*}" | head -1
 done >"$TMP/auth/htpasswd"
 chmod -R a+rX "$TMP"
 

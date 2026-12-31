@@ -20,6 +20,20 @@ hapi() {
   printf 'header = "Authorization: Bearer %s"\n' "$HCLOUD_TOKEN" | curl -fsS -K - "https://api.hetzner.cloud/v1/$1"
 }
 
+# rrset ZONE NAME TYPE: its JSON, or nothing when there is none (HTTP 404: before the first apply, after a
+# destroy, between two runs of sweep). Every other answer than 200 is an error.
+rrset() {
+  local out code
+  out="$(printf 'header = "Authorization: Bearer %s"\n' "$HCLOUD_TOKEN" |
+    curl -sS -K - -w '\n%{http_code}' "https://api.hetzner.cloud/v1/zones/$1/rrsets/$2/$3")" || return 1
+  code="${out##*$'\n'}"
+  case "$code" in
+    200) printf '%s\n' "${out%$'\n'*}" ;;
+    404) ;;
+    *) echo "error: reading the DNS records $2 $3 of $1: HTTP $code" >&2; return 1 ;;
+  esac
+}
+
 # The staging DNS names: the same list as check-plan.sh (rrsets.json), as "zone name type" lines.
 staging_rrsets() { jq -r '.[] | join(" ")' "$HERE/rrsets.json"; }
 
@@ -27,15 +41,16 @@ staging_rrsets() { jq -r '.[] | join(" ")' "$HERE/rrsets.json"; }
 # group, snapshots) and the staging rrsets that carry env=staging, as "kind name" lines
 # ("rrset zone name type" for DNS).
 labelled() {
-  local kind zone name type
+  local kind zone name type names json
   for kind in servers primary_ips load_balancers networks firewalls placement_groups volumes; do
     hapi "$kind?label_selector=env%3Dstaging&per_page=50" | jq -r --arg k "$kind" '.[$k][] | "\($k) \(.name)"'
   done
+  names="$(staging_rrsets)"
   hapi "images?type=snapshot&label_selector=env%3Dstaging" | jq -r '.images[] | "snapshot \(.description)"'
   while read -r zone name type; do
-    hapi "zones/$zone/rrsets/$name/$type" 2>/dev/null |
-      jq -r --arg z "$zone" --arg n "$name" --arg t "$type" 'select(.rrset.labels.env == "staging") | "rrset \($z) \($n) \($t)"'
-  done < <(staging_rrsets)
+    json="$(rrset "$zone" "$name" "$type")"
+    jq -r --arg z "$zone" --arg n "$name" --arg t "$type" 'select(.rrset.labels.env == "staging") | "rrset \($z) \($n) \($t)"' <<<"$json"
+  done <<<"$names"
   return 0
 }
 
