@@ -36,6 +36,7 @@ const pages: Record<string, string> = {
   branch: `${personal}/databases/${id('602')}`,
   issues: `${team}/issues`,
   issue: `${team}/issues/${id('f11')}`,
+  'platform admin': `${personal}/platform?mockPlatformAdmin=1`,
 }
 
 const sizes = { phone: { width: 360, height: 740 }, tablet: { width: 768, height: 1024 }, desktop: { width: 1280, height: 800 } }
@@ -122,6 +123,99 @@ for (const [name, path] of Object.entries(pages)) {
   })
 }
 
+// The words are longer in Estonian, and the tables were cut there first.
+test.describe('Estonian', () => {
+  test.use({ locale: 'et-EE' })
+  for (const name of ['files', 'folder', 'members', 'shared', 'trash', 'apps', 'agents', 'platform admin']) {
+    test(`${name}: nothing is beside the window`, async ({ page }) => {
+      await show(page, pages[name])
+      await expect(page.locator('html')).toHaveAttribute('lang', /^et/)
+      await fitsAtEachSize(page, pages[name])
+    })
+  }
+})
+
+/** The rows of the page's table: the text a person sees in each cell. */
+function cells(page: Page): Promise<string[][]> {
+  return page.locator('main .ui-table tbody tr').evaluateAll((rows) =>
+    rows.map((row) => Array.from(row.children).flatMap((c) => ((c as HTMLElement).offsetParent === null ? [] : [(c as HTMLElement).innerText.replace(/\s+/g, ' ').trim()]))),
+  )
+}
+
+// A table without room for a column shows the fact of that column under the name (design-system 4.0).
+for (const name of ['files', 'folder', 'shared', 'trash', 'apps', 'agents', 'platform admin']) {
+  test(`${name}: a narrow table shows every fact of the wide one`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await show(page, pages[name])
+    await expect(page.locator('main .ui-table-narrow')).toHaveCount(0)
+    const wide = await page.locator('main .ui-table tbody tr').evaluateAll((rows) =>
+      // Not the row's buttons, which may be in its menu; "-" is no fact.
+      rows.map((row) =>
+        Array.from(row.querySelectorAll<HTMLElement>('.ui-hide-narrow:not(.ui-cell-actions)')).flatMap((c) => {
+          const copy = c.cloneNode(true) as HTMLElement
+          copy.querySelectorAll('button, .ui-visually-hidden').forEach((b) => b.remove())
+          // Each part of the cell on its own: "Yesterday at 14:00" and the person under it.
+          const parts = copy.children.length ? Array.from(copy.children) : [copy]
+          return parts.map((p) => p.textContent!.replace(/\s+/g, ' ').trim()).filter((s) => s && s !== '-')
+        }),
+      ),
+    )
+    expect(wide.flat().length).toBeGreaterThan(0)
+    for (const size of [sizes.phone, sizes.tablet]) {
+      await page.setViewportSize(size)
+      await expect(page.locator('main .ui-table-narrow')).toHaveCount(1)
+      const narrow = await cells(page)
+      const lost = wide.flatMap((facts, i) => facts.filter((fact) => !narrow[i].join(' ').includes(fact)).map((fact) => `row ${i + 1}: ${fact}`))
+      expect(lost).toEqual([])
+    }
+  })
+}
+
+// Closing the details gives the focus back to the row, not to the top of the page (WCAG 2.4.3).
+test.describe('the focus after the details of a file', () => {
+  for (const [size, viewport] of Object.entries({
+    phone: sizes.phone,
+    tablet: sizes.tablet,
+    'narrow desktop': { width: 1100, height: 800 },
+    'wide desktop': { width: 1440, height: 900 },
+  })) {
+    test(`${size}: it is in the same row`, async ({ page }) => {
+      await page.setViewportSize(viewport)
+      await show(page, pages.files)
+      const row = page.locator('main .ui-table tbody tr').filter({ hasText: 'notes.md' })
+      const heading = page.locator('aside h2').first()
+      const name = row.getByRole('button', { name: 'notes.md', exact: true })
+      const details = row.getByRole('button', { name: 'Details of notes.md' })
+      const menu = row.locator('button[aria-haspopup="menu"]')
+      const openers: [string, () => Promise<void>][] = [
+        ['name', () => name.click()],
+        ['name, by key', () => name.press('Enter')],
+        [
+          'row menu',
+          async () => {
+            await menu.click()
+            await page.getByRole('menuitem').first().click()
+          },
+        ],
+      ]
+      if (await details.isVisible()) openers.push(['Details', () => details.click()])
+      else expect(viewport.width).toBeLessThan(1000)
+      for (const [opener, open] of openers) {
+        for (const close of ['button', 'Escape']) {
+          await open()
+          await expect(heading).toBeFocused()
+          if (close === 'Escape') await page.keyboard.press('Escape')
+          else await page.locator('aside').getByRole('button', { name: /^Close/ }).click()
+          await expect(page.locator('aside')).toHaveCount(0)
+          // Longer than the 50 ms after which the page looks for a lost focus.
+          await page.waitForTimeout(150)
+          expect(await row.evaluate((el) => el.contains(document.activeElement)), `${opener}, ${close}`).toBe(true)
+        }
+      }
+    })
+  }
+})
+
 /** Opens the menu of `button` and checks that each item is in the window and not covered. */
 async function menuInView(page: Page, button: ReturnType<Page['locator']>) {
   await button.scrollIntoViewIfNeeded()
@@ -160,6 +254,15 @@ test.describe('menus in a low window', () => {
       }
     })
   }
+
+  test('details sheet of the phone: every item of its menu is in the window', async ({ page }) => {
+    await page.setViewportSize(low[0])
+    await show(page, pages.details)
+    const buttons = page.locator('aside button[aria-haspopup="menu"]:visible')
+    await expect(buttons.first()).toBeVisible()
+    await menuInView(page, buttons.first())
+    await menuInView(page, buttons.last())
+  })
 
   test('share dialog: the role menu of the last person is in the window', async ({ page }) => {
     for (const viewport of low) {

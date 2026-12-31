@@ -173,16 +173,20 @@ export function NarrowMeta({ children }: { children: ReactNode }) {
 
 /**
  * A second line of a row that shows only in a narrow table (the phone, P-153): the facts and buttons of the columns
- * that are hidden there (`hideNarrow`), side by side, wrapping as needed. Put it in the row's first
+ * that are hidden there (`hideNarrow`), side by side, wrapping as needed. The copy of a control in
+ * such a column goes into `WideOnly`. Put this line in the row's first
  * cell; give that cell an `aria-labelledby` without this line, so the row header keeps a short name.
  */
 export function NarrowLine({ children }: { children: ReactNode }) {
-  // Rendered only in a narrow table, so a button here and its copy in a hidden column are never both
-  // in the page (one name, one control; also where no style sheet applies).
+  // Rendered only in a narrow table, and the column's copy only in a wide one (`WideOnly`): one name,
+  // one control, also where no style sheet applies.
   return useContext(Narrow) ? <div className="ui-narrow-line">{children}</div> : null
 }
 
-/** A button of a row that has no room in a narrow table: only when the row menu has the same action. */
+/**
+ * A control that is in the page only where the table is wide: a button whose action is also in the
+ * row menu, or the column's copy of a control that a narrow table shows in its `NarrowLine`.
+ */
 export function WideOnly({ children }: { children: ReactNode }) {
   return useContext(Narrow) ? null : <>{children}</>
 }

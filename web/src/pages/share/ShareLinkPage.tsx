@@ -269,7 +269,15 @@ function SharedView({ link, onExpired }: { link: Resolved; onExpired: () => void
                 {items.map((n) => (
                   <Tr key={n.id}>
                     <Th scope="row">
-                      <NameCell icon={<KindIcon kind={n.kind} type={n.type} name={n.name} />}>
+                      <NameCell
+                        icon={<KindIcon kind={n.kind} type={n.type} name={n.name} />}
+                        meta={
+                          <>
+                            <span title={formatDate(n.updated_at)}>{formatWhen(n.updated_at)}</span>
+                            {n.kind !== 'folder' && <> · {formatBytes(n.size_bytes)}</>}
+                          </>
+                        }
+                      >
                         <Button variant="link" onClick={() => setTrail([...trail, n])}>
                           {shownName(n.name)}
                         </Button>

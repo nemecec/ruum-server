@@ -100,10 +100,13 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
                   <NameCell
                     icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}
                     meta={
-                      // On the phone the other columns are hidden; the row opens the item, which has Download.
-                      showSpace
-                        ? t('shared.meta.space', { space: spaceName(item), access: roleLabels[role], who: sharer })
-                        : t('shared.meta', { access: roleLabels[role], who: sharer })
+                      // In a narrow table the other columns are hidden; the row opens the item, which has Download.
+                      <>
+                        {showSpace
+                          ? t('shared.meta.space', { space: spaceName(item), access: roleLabels[role], who: sharer })
+                          : t('shared.meta', { access: roleLabels[role], who: sharer })}{' '}
+                        · <span title={formatDate(shared_at)}>{formatWhen(shared_at)}</span>
+                      </>
                     }
                   >
                     <Link to={node.kind === 'typed' && node.type === 'database' ? `/t/${node.tenant_id}/databases/${node.id}` : sharedItemPath(node)}>

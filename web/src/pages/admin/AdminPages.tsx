@@ -67,6 +67,7 @@ import {
   useToast,
   VisuallyHidden,
   type MenuItem,
+  WideOnly,
 } from '../../ui'
 import { t, tr, type MessageKey } from '../../i18n'
 
@@ -383,7 +384,9 @@ export function MembersPage() {
                       <Td hideNarrow name>
                         {memberEmail}
                       </Td>
-                      <Td hideNarrow>{access(hintId)}</Td>
+                      <Td hideNarrow>
+                        <WideOnly>{access(hintId)}</WideOnly>
+                      </Td>
                       {isAdmin && (
                         <Td actions>
                           {!locked && (

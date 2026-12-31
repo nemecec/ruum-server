@@ -848,10 +848,11 @@ function FileTable(props: {
                 <NameCell
                   icon={<KindIcon kind={n.kind} type={n.type} name={n.name} />}
                   meta={
-                    // On the phone the Changed column is hidden: when and who (an agent with its
-                    // mark) go under the name, so the agent is visible in one look (journey J5).
+                    // In a narrow table the Changed and Size columns are hidden: when and who (an agent
+                    // with its mark) go under the name, so the agent is visible in one look (journey J5).
                     <>
                       <span title={formatDate(n.updated_at)}>{formatWhen(n.updated_at)}</span> · <Actor pair={n.updated_by} />
+                      {n.kind !== 'folder' && <> · {formatBytes(n.size_bytes)}</>}
                     </>
                   }
                 >

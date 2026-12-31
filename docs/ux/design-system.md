@@ -192,7 +192,10 @@ These hold for every component below.
    a toast (2.4.11 Focus Not Obscured). When a control goes away with its own action (a restored
    row, a removed tag, "Change" that opens a form), the focus goes to the control that took its
    place, else to the main region (2.4.3). `AppMain` does this for every page; a component that
-   knows a better place sets the focus itself.
+   knows a better place sets the focus itself. In a list the new place is often the same button of
+   the next row, so a row action that runs without a dialog must be one that can be undone; a held
+   Enter key never acts on the next row. When the details panel closes, the focus goes back to the
+   row it was opened from.
 3. **Target size** (2.5.8): at least 24 x 24 px; our standard is 44 x 44 px on touch and 36 px
    high on desktop.
 4. **Names.** Every control has a visible label or, for icon buttons, an `aria-label` that starts
@@ -258,10 +261,13 @@ effect, and it names the effect.
   and never pushes a button out of view. Mark a table cell that holds a name with `Td name`. An
   ordinary word never breaks in a cell.
 - A table narrower than 610 px (a phone, or a page where the navigation or the details panel takes
-  the room) uses its phone form: the extra columns go away and their facts stand under the name.
+  the room) uses its phone form: the extra columns go away and all their facts stand under the name
+  (`meta` of `NameCell`, `NarrowMeta`), their controls too (`NarrowLine`, with the column's copy in
+  `WideOnly`). A button may go away only when the row menu or the page behind the name has the same action.
 - An open menu stands over the page (`Menu`), at most 360 px wide, below its button or above it
   when there is no room below. All its items are inside the window; a menu longer than the window
-  scrolls.
+  scrolls. It is `position: fixed`, so a box that holds a menu must not have `transform`, `filter`,
+  `contain` or `container-type`: they would move the menu.
 - Tabs that do not fit scroll sideways, and the current one is in view when the page opens.
 - The label of a button stays on one line; one that holds a long name ("Move to “...”") wraps.
 
@@ -312,7 +318,7 @@ not text.
 "Shared" mark icon and the tag dots), Changed (relative time and who: "2 hours ago, Claude Desktop (agent of Liis Tamm)"
 with the agent mark), Size (files only), a "Details" button ("Details of *name*") that opens the
 details panel, where the actions are (the main ones as buttons, the rest in its "More" menu). On
-the phone the Changed column moves under the name as a second line, with the agent mark, and the
+the phone the Changed and Size columns move under the name as a second line, with the agent mark, and the
 "Details" button is only in the row menu, whose first item it is, so the name has room. Folders
 first. Column headers are sort buttons. Above the list: the selection bar when something is
 selected ("3 selected", Move, Download, Move to trash, Clear), and filter chips ("Changed by
