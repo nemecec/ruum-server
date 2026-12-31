@@ -28,7 +28,10 @@
 #      not fire the workflow_run, 2026-12-02), start images.yml by workflow_dispatch with the full
 #      sha and wait for that run;
 #   7. RUUM_STAGING_APPLY=yes secrets-push.sh platform (repeated up to two times after a network
-#      error, but never when its output has a FAIL line of a check: a check result is final);
+#      error, but never when its output has a FAIL line of a check: a check result is final).
+#      Before it, and three minutes after it, ops/edge-source-check.sh (card CTRLSAFE): the platform
+#      step sets the one address that reaches the edge, and a wrong one closes the site. Each of the
+#      two stops the release;
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --netpol, before the other checks: those wake test apps that then hold the room of its
 #      probe pods. Its exit 2 (paths without an answer after its retries: the admin tunnel or the
@@ -78,6 +81,8 @@
 #   RUUM_RELEASE_IMAGES_WAIT     seconds after the ci success before images.yml is dispatched (900)
 #   RUUM_RELEASE_SIGSTORE_RERUNS reruns of a run whose jobs failed only on the transparency log (3)
 #   RUUM_RELEASE_SIGSTORE_WAIT   seconds before each such rerun (300)
+#   RUUM_RELEASE_EDGE_WAIT       seconds between the platform step and the second look at the edge (180:
+#                                the nodes forget ended connections after 120)
 #   RUUM_RELEASE_GITLEAKS_IMAGE  the gitleaks image (zricethezav/gitleaks:v8.18.4)
 set -euo pipefail
 # Never trace: a trace would print the token (bash -x, SHELLOPTS).
@@ -90,6 +95,7 @@ AUTHOR="${RUUM_RELEASE_AUTHOR:-neeme@praks.net}"
 LOG_DIR="${RUUM_RELEASE_LOG_DIR:-$HOME/.cache/ruum/release}"
 POLL="${RUUM_RELEASE_POLL:-30}"
 VIEW_TRIES="${RUUM_RELEASE_VIEW_TRIES:-5}"
+EDGE_WAIT="${RUUM_RELEASE_EDGE_WAIT:-180}"
 VIEW_BACKOFF="${RUUM_RELEASE_VIEW_BACKOFF:-2}"
 APPEAR_TIMEOUT="${RUUM_RELEASE_APPEAR_TIMEOUT:-900}"
 RUN_TIMEOUT="${RUUM_RELEASE_RUN_TIMEOUT:-7200}"
@@ -630,7 +636,23 @@ while :; do
   sleep "$POLL"
 done
 
+# edge_sources WHEN HELP: ops/edge-source-check.sh, up to three times while a node cannot be read (exit 2).
+# Any other failure is a check result and stops the release.
+edge_sources() {
+  local rc try
+  for try in 1 2 3; do
+    rc=0
+    run_logged "edge-$1" bash "$HERE/tool.sh" bash deploy/staging/ops/edge-source-check.sh || rc=$?
+    [[ $rc != 0 ]] || return 0
+    [[ $rc == 2 && $try -lt 3 ]] || break
+    say "the connections of a node could not be read; again ($((try + 1)) of 3)"
+    sleep "$POLL"
+  done
+  die "ops/edge-source-check.sh $1 the platform step failed (exit $rc; 1: another address, or no answered connection; 2: a node could not be read). $2; its output: $out"
+}
+
 step "7. platform step (secrets-push.sh platform)"
+edge_sources before "Nothing changed on staging"
 for attempt in 1 2 3; do
   rc=0
   run_logged platform env RUUM_STAGING_APPLY=yes bash "$HERE/secrets-push.sh" platform || rc=$?
@@ -648,6 +670,9 @@ for attempt in 1 2 3; do
   fi
   die "secrets-push.sh platform failed (exit $rc, attempt $attempt of 3); its output: $out"
 done
+say "the edge: a second look at who reaches it, in $EDGE_WAIT s"
+sleep "$EDGE_WAIT"
+edge_sources after "Nothing was deployed. When the site is closed, open the edge again (README \"Who reaches the edge\", the way back)"
 
 step "8. deploy $sha"
 # deploy.sh reads the ci run and verifies the attestation with gh: the only step with the token.

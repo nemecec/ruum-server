@@ -357,6 +357,7 @@ address closes the site. So, around the platform step that changes it:
 2. The platform step.
 3. Three minutes later (the nodes forget ended connections after two): the same command, then
    `deploy/staging/ops/smoke.sh`. Both must pass.
+   `release.sh` does 1 to 3 itself and stops at a failure; `deploy.sh` runs the smoke check at its end.
 4. The way back, when the site is closed (the admin; it opens the edge to the node subnet again, as before
    this rule):
 
@@ -398,7 +399,8 @@ the platform step installs the manifests and the deploy controller of this check
    at most two more times. The `ERROR ... (a cluster read, not a check result)` line of a check
    in `ops/` counts as a network error too (card OPS-8). A `FAIL` line of a check (or the summary
    `gvisor check: FAILED`) is a check result: the step is never repeated then, also when the
-   output has a network error next to it.
+   output has a network error next to it. Before the step, and three minutes after it, the script runs
+   `ops/edge-source-check.sh` ("Who reaches the edge"); a failure stops the release.
 8. `deploy.sh <sha> --acme zerossl`.
 9. `status.sh --netpol` first: the other checks wake test apps, which then hold the room of its probe
    pods (card OPS-13). Exit 2 (a path without an answer) and exit 3 (a check could not run, for example

@@ -120,6 +120,10 @@ EOF
 cat >"$TMP/steps/tool.sh" <<'EOF'
 #!/usr/bin/env bash
 printf 'tool.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
+if [[ "$*" == *edge-source-check.sh* ]]; then # edge-rc.N: the exit status of the Nth look at the edge
+  n=$(($(cat "$FAKE_STATE/n-edge" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE_STATE/n-edge"
+  exit "$(cat "$FAKE_STATE/edge-rc.$n" 2>/dev/null || echo 0)"
+fi
 exit "$(cat "$FAKE_STATE/rbac-rc" 2>/dev/null || echo 0)"
 EOF
 
@@ -177,7 +181,7 @@ release() {
   RC=0
   OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
     RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 RUUM_RELEASE_VIEW_BACKOFF=0 \
-    RUUM_RELEASE_SIGSTORE_WAIT=0 bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
+    RUUM_RELEASE_SIGSTORE_WAIT=0 RUUM_RELEASE_EDGE_WAIT=0 bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
 }
 has() { [[ "$OUT" == *"$1"* ]] && ok "release: $2" || { bad "release: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
 called() { grep -qF -- "$1" "$S/calls" && ok "release: $2" || bad "release: $2 (no call '$1')"; }
@@ -211,6 +215,9 @@ order "push origin $SHA:refs/heads/main" "--workflow ci.yml --branch main" "main
 order "--workflow images.yml --branch main" "secrets-push.sh platform APPLY=yes" "the platform step comes after the images"
 called "secrets-push.sh platform APPLY=yes" "the platform step runs with RUUM_STAGING_APPLY=yes"
 order "secrets-push.sh platform" "deploy.sh $SHA --acme zerossl" "deploy.sh <sha> --acme zerossl after the platform step"
+[[ "$(grep -oE '^(secrets-push|deploy)\.sh|edge-source-check' "$S/calls" | paste -sd ' ' -)" == "edge-source-check secrets-push.sh edge-source-check deploy.sh" ]] &&
+  ok "release: looks at the sources of the edge before and after the platform step, before the deploy (card CTRLSAFE)" ||
+  bad "release: the looks at the edge: $(grep -oE '^(secrets-push|deploy)\.sh|edge-source-check' "$S/calls" | paste -sd ' ' -)"
 order "deploy.sh $SHA" "status.sh --netpol" "status.sh --netpol after the deploy"
 order "status.sh --netpol" "status.sh --checks" "status.sh --netpol before the checks, which wake test apps (card OPS-13)"
 order "status.sh --checks" "tool.sh bash deploy/staging/ops/rbac-check.sh live" "the live rbac check last"
@@ -807,6 +814,30 @@ release ops/x
 code 1 "a third network error stops the release"
 [[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 3 ]] && ok "release: no fourth platform attempt" || bad "release: platform attempts: $(grep -c '^secrets-push.sh' "$S/calls")"
 not_called "deploy.sh" "no deploy after a failed platform step"
+setup edgebefore
+echo 1 >"$S/edge-rc.1"
+release ops/x
+code 1 "another address at the edge stops the release before the platform step (card CTRLSAFE)"
+has "Nothing changed on staging" "says that nothing changed"
+not_called "secrets-push.sh" "no platform step after a failed look at the edge"
+[[ "$(grep -c edge-source-check "$S/calls")" == 1 ]] && ok "release: a check result of the edge is not repeated" || bad "release: the look at the edge was repeated"
+setup edgeafter
+echo 1 >"$S/edge-rc.2"
+release ops/x
+code 1 "an edge that nobody reaches after the platform step stops the release"
+has "the way back" "names the way back"
+not_called "deploy.sh" "no deploy after a failed look at the edge"
+setup edgeunread
+echo 2 >"$S/edge-rc.1"
+echo 2 >"$S/edge-rc.3"
+release ops/x
+code 0 "a look at the edge that could not read a node is repeated"
+[[ "$(grep -c edge-source-check "$S/calls")" == 4 ]] && ok "release: one more look each" || bad "release: looks at the edge: $(grep -c edge-source-check "$S/calls")"
+setup edgenever
+for n in 1 2 3; do echo 2 >"$S/edge-rc.$n"; done
+release ops/x
+code 1 "three looks without an answer stop the release"
+not_called "secrets-push.sh" "no platform step when the edge could not be read"
 setup platformfail
 echo "secrets-push: STG_RUUM_LOCAL_KEK is missing" >"$S/platform-fail.1"
 release ops/x
