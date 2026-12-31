@@ -62,10 +62,12 @@ pub mod limits;
 pub mod renewal;
 pub mod roles;
 pub mod rollback;
+pub mod run_gate;
 pub mod runtime_api;
 pub mod runtime_tokens;
 pub mod sandboxes;
 pub mod secrets;
+pub mod stops;
 mod sweep_lease;
 pub mod workload_tokens;
 
@@ -555,6 +557,8 @@ pub fn build(
         platform,
     ));
     registry.register_shared(provider.clone())?;
+    // The app store knows the trash and the state of an app (card TRASHSTOP).
+    parts.store.set_tree(nodes.clone(), typed.clone());
     let service = Arc::new(AppService::new(AppDeps {
         nodes,
         authz,
@@ -575,6 +579,14 @@ pub fn build(
     }));
     // Lost images of releases are rebuilt in the background (card APP-HEAL).
     service.bind_heals();
+    // The trash and the purge stop the instances of the app, before any row goes (card TRASHSTOP).
+    // First: the rows say what runs.
+    let stops = Arc::new(stops::StopHook::new(
+        service.deps.store.clone(),
+        service.deps.runtime.clone(),
+    ));
+    service.deps.provider.add_purge_hook(stops.clone());
+    service.deps.provider.add_lifecycle_hook(stops);
     // The active flags of app roles follow the live manifest, and a purge deletes the role
     // grants before the app rows (card B-2).
     service.add_live_hook(Arc::new(service.active_roles()));

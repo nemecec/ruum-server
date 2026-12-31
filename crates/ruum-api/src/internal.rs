@@ -245,8 +245,9 @@ pub mod gateway {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
+    use ruum_core::apps::run_gate::{Refusal, Verdict};
     use ruum_core::apps::settings::{Access, WidgetPosition};
-    use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
+    use ruum_core::apps::store::{Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
         ACTIVITY_TIMEOUT_SECS, AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
@@ -350,38 +351,52 @@ pub mod gateway {
 
     /// The deployment of a host, as the core sees it. `None` when the app or the deployment is
     /// gone, or the app is in the trash.
+    ///
+    /// Whether it serves is the platform's one rule (`ruum_core::apps::run_gate`). A deployment that
+    /// only a usage cap stops still counts as serving here (card I-8): the gateway shows a status page
+    /// and not "not found", and a person can still report a problem with the app.
     pub async fn deployment_info(
         s: &AppState,
         tenant: TenantId,
         app: NodeId,
         deployment: Uuid,
     ) -> ruum_core::Result<Option<DeploymentInfo>> {
+        Ok(deployment_verdict(s, tenant, app, deployment)
+            .await?
+            .map(|(info, _)| info))
+    }
+
+    /// [`deployment_info`], and what the rule says of the deployment.
+    async fn deployment_verdict(
+        s: &AppState,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+    ) -> ruum_core::Result<Option<(DeploymentInfo, Verdict)>> {
         let store = s.services.apps.store();
         let Some(row) = store.get_app(tenant, app).await? else {
             return Ok(None);
         };
-        // An app in the trash serves nothing (the host lookup leaves it out too).
-        if app_in_trash(s, tenant, app).await? {
-            return Ok(None);
-        }
         let Some(dep) = store.get_deployment(tenant, app, deployment).await? else {
             return Ok(None);
         };
+        // An app in the trash serves nothing, also a deployment that would not serve anyway (the
+        // host lookup leaves it out too).
+        let gate = s.services.run_gate();
+        let rule = gate.ask(tenant, app, dep.environment).await?;
+        if rule == Err(Refusal::Trashed) {
+            return Ok(None);
+        }
         let public_approved = store
             .tenant_settings(tenant)
             .await?
             .is_some_and(|t| t.public_apps_approved);
-        let now = ruum_core::now();
-        let (environment, serving) = match dep.environment {
-            Environment::Live => (
-                AppEnv::Live,
-                dep.state == DeploymentState::Live && row.live_deployment_id == Some(dep.id),
-            ),
-            Environment::Preview => (
-                AppEnv::Preview,
-                dep.state == DeploymentState::Ready && dep.expires_at.is_none_or(|t| t > now),
-            ),
+        let environment = match dep.environment {
+            Environment::Live => AppEnv::Live,
+            Environment::Preview => AppEnv::Preview,
         };
+        let serving = matches!(rule, Ok(()) | Err(Refusal::OverLimit))
+            && ruum_core::apps::sandboxes::serving(&row, &dep, ruum_core::now());
         let public_role = if environment == AppEnv::Live
             && row.settings.access == Access::Public
             && public_approved
@@ -400,7 +415,7 @@ pub mod gateway {
         } else {
             None
         };
-        Ok(Some(DeploymentInfo {
+        let info = DeploymentInfo {
             environment,
             access: match row.settings.access {
                 Access::Platform => "platform".into(),
@@ -421,39 +436,31 @@ pub mod gateway {
                 WidgetPosition::TopRight => "top_right".into(),
                 WidgetPosition::TopLeft => "top_left".into(),
             },
-        }))
-    }
-
-    /// Whether a usage cap stops the deployments of `env` of the space (card I-8). The stopped
-    /// deployments still exist for the gateway, so it shows a status page and not "not found".
-    fn capped(s: &AppState, tenant: TenantId, env: AppEnv) -> bool {
-        let env = match env {
-            AppEnv::Live => Environment::Live,
-            AppEnv::Preview => Environment::Preview,
         };
-        s.services.usage.stops(tenant, env)
+        Ok(Some((info, rule)))
     }
 
     /// Where the instance of a sandbox deployment runs (card G-1b). The core's directory reads
-    /// the deployment record by the query's tenant, app and deployment and checks its
-    /// environment; without a directory the answer is `not_running`, and
-    /// that is no fault of the app.
+    /// the deployment record by the query's tenant, app and deployment, checks its
+    /// environment and asks whether the app may run now (`ruum_core::apps::run_gate`); without a
+    /// directory the answer is `not_running`, and that is no fault of the app.
     /// A deployment that a usage cap stops (card I-8) answers `over_limit` and starts nothing.
     async fn upstream(State(s): State<AppState>, Json(q): Json<UpstreamQuery>) -> Response {
-        match app_in_trash(&s, q.tenant_id, q.app_id).await {
-            Ok(false) => {}
-            Ok(true) => return Json(UpstreamAnswer::NotRunning).into_response(),
-            Err(e) => return failed("upstream trash", e),
-        }
-        if capped(&s, q.tenant_id, q.environment) {
-            return Json(UpstreamAnswer::OverLimit).into_response();
-        }
         let Some(dir) = s.services.sandboxes.clone() else {
-            return Json(UpstreamTold {
-                answer: UpstreamAnswer::NotRunning,
-                platform_fault: true,
-            })
-            .into_response();
+            let env = match q.environment {
+                AppEnv::Live => Environment::Live,
+                AppEnv::Preview => Environment::Preview,
+            };
+            let gate = s.services.run_gate();
+            return match gate.ask(q.tenant_id, q.app_id, env).await {
+                Ok(Err(Refusal::OverLimit)) => Json(UpstreamAnswer::OverLimit).into_response(),
+                Ok(_) => Json(UpstreamTold {
+                    answer: UpstreamAnswer::NotRunning,
+                    platform_fault: true,
+                })
+                .into_response(),
+                Err(e) => failed("upstream", e),
+            };
         };
         match dir.upstream_told(&q).await {
             Ok(a) => Json(a).into_response(),
@@ -470,12 +477,12 @@ pub mod gateway {
         if !sites.links_enabled() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        match deployment_info(&s, q.tenant_id, q.app_id, q.deployment_id).await {
+        match deployment_verdict(&s, q.tenant_id, q.app_id, q.deployment_id).await {
             // Stopped by a usage cap (card I-8): the gateway shows its "unavailable" page.
-            Ok(Some(info)) if info.serving && capped(&s, q.tenant_id, info.environment) => {
+            Ok(Some((info, Err(Refusal::OverLimit)))) if info.serving => {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            Ok(Some(info)) if info.serving && !info.sandbox => {}
+            Ok(Some((info, Ok(())))) if info.serving && !info.sandbox => {}
             Ok(_) => return no_static_file(),
             Err(e) => return failed("static file", e),
         }
@@ -501,30 +508,13 @@ pub mod gateway {
         (StatusCode::NOT_FOUND, [(STATIC_MISSING_HEADER, "missing")]).into_response()
     }
 
-    /// Whether the app node is in the trash (or gone), read as the app itself (no permission
-    /// check, like the runtime API's check that an app still serves).
+    /// Whether the app node is in the trash (or gone): `ruum_core::apps::run_gate`.
     pub(crate) async fn app_in_trash(
         s: &AppState,
         tenant: TenantId,
         app: NodeId,
     ) -> ruum_core::Result<bool> {
-        let ctx = ruum_core::Context {
-            tenant,
-            actor: ruum_core::Actor {
-                actor: ruum_core::PrincipalRef {
-                    kind: ruum_core::PrincipalKind::App,
-                    id: ruum_core::PrincipalId(app.0),
-                },
-                on_behalf_of: None,
-            },
-            scope: None,
-            idempotency_key: None,
-        };
-        match s.services.nodes.is_trashed(&ctx, app).await {
-            Ok(t) => Ok(t),
-            Err(ruum_core::Error::Api(a)) if a.code == ruum_core::ErrorCode::NotFound => Ok(true),
-            Err(e) => Err(e),
-        }
+        s.services.run_gate().in_trash(tenant, app).await
     }
 
     async fn deployment(State(s): State<AppState>, Json(q): Json<DeploymentQuery>) -> Response {
@@ -838,8 +828,14 @@ pub mod gateway {
         // and only with open_preview of its user and a scope that allows edit on the app node
         // (decision 0006-10).
         let mut allowed = b.environment == AppEnv::Preview && bound == b.tenant_id;
-        if allowed && app_in_trash(s, b.tenant_id, b.app_id).await? {
-            allowed = false;
+        if allowed {
+            let gate = s.services.run_gate();
+            // Over a usage cap the agent still gets in, and `upstream` tells it about the cap.
+            allowed = matches!(
+                gate.ask(b.tenant_id, b.app_id, Environment::Preview)
+                    .await?,
+                Ok(()) | Err(Refusal::OverLimit)
+            );
         }
         if allowed && may_open(s, b, user).await? {
             let ctx = ruum_core::identity::auth::context_for(&s.services, &who, Some(bound), None)
@@ -1326,8 +1322,8 @@ pub mod gateway {
             .map(|i| i.of)
             .collect();
         let looks = active.into_iter().map(|q| {
-            let (s, dir) = (s.clone(), dir.clone());
-            async move { still_used(&s, &dir, &q).await.map(|_| ()) }
+            let dir = dir.clone();
+            async move { dir.active(&q).await.map(|_| ()) }
         });
         let done = all_within(looks, ACTIVITY_ITEM_LIMIT, ACTIVITY_LIMIT).await;
         if !done {
@@ -1357,19 +1353,6 @@ pub mod gateway {
                 all && matches!(one, Ok(Ok(())))
             });
         tokio::time::timeout(all, every).await.unwrap_or(false)
-    }
-
-    /// Keeps the running instance of `q` awake (card LR-2), unless the platform stops the app: a
-    /// usage cap, the trash, or a deployment that no longer serves.
-    async fn still_used(
-        s: &AppState,
-        dir: &ruum_core::apps::sandboxes::SandboxDirectory,
-        q: &UpstreamQuery,
-    ) -> ruum_core::Result<bool> {
-        if capped(s, q.tenant_id, q.environment) || app_in_trash(s, q.tenant_id, q.app_id).await? {
-            return Ok(false);
-        }
-        dir.active(q).await
     }
 
     /// `POST /internal/gateway/v1/metrics` (card W-3c): stores the cumulative per-slot counts
@@ -2903,7 +2886,7 @@ mod tests {
                 })
                 .unwrap()
             };
-            let mut state = AppState::in_memory();
+            let state = AppState::in_memory();
             let q = seed(&state, "node22").await.query;
             // For the cap of the last part; it also sets a credential.
             report_requests(&state, &q, 10).await;
@@ -2949,16 +2932,18 @@ mod tests {
                 routes: Vec::new(),
                 egress_allow: None,
             };
-            let locator: Locator = Arc::new(|_: &InstanceStatus| None);
-            let dir = Arc::new(SandboxDirectory::new(
-                state.services.apps.store().clone(),
-                driver.clone(),
-                locator,
-            ));
-            state.services.sandboxes = Some(dir.clone());
+            let with_directory = |mut state: AppState| {
+                let locator: Locator = Arc::new(|_: &InstanceStatus| None);
+                let gate = state.services.run_gate();
+                let dir = SandboxDirectory::new(gate, driver.clone(), locator);
+                state.services.sandboxes = Some(Arc::new(dir));
+                state
+            };
+            let state = with_directory(state);
             // Sends `body` for two idle times and gives the state of a new instance after that.
             let after = async |state: &AppState, token: &str, body: Vec<u8>, want: StatusCode| {
                 let id = driver.start(spec()).await.unwrap().id;
+                let dir = state.services.sandboxes.clone().unwrap();
                 dir.register(q.tenant_id, id).await.unwrap();
                 for _ in 0..16 {
                     tokio::time::sleep(IDLE / 8).await;
@@ -2991,7 +2976,7 @@ mod tests {
             ] {
                 assert_eq!(after(&state, token, body, want).await, asleep, "{want}");
             }
-            let stopped = capped(&state, false).await;
+            let stopped = with_directory(capped(&state, false).await);
             assert_eq!(after(&stopped, TOKEN, report(&q, 0, 1), ok).await, asleep);
         }
 
@@ -3122,7 +3107,7 @@ mod tests {
                     port: 3000,
                 })
             });
-            let dir = SandboxDirectory::new(state.services.apps.store().clone(), driver, locator);
+            let dir = SandboxDirectory::new(state.services.run_gate(), driver, locator);
             dir.register(q.tenant_id, st.id).await.unwrap();
             state.services.sandboxes = Some(Arc::new(dir));
             let app = routes(state);
@@ -3277,7 +3262,7 @@ mod tests {
                     port: 3000,
                 })
             });
-            let dir = SandboxDirectory::new(state.services.apps.store().clone(), driver, locator);
+            let dir = SandboxDirectory::new(state.services.run_gate(), driver, locator);
             dir.register(q.tenant_id, st.id).await.unwrap();
             state.services.sandboxes = Some(Arc::new(dir));
 
@@ -3380,6 +3365,89 @@ mod tests {
                 after_ans,
                 AgentAnswer::Agent { allowed: false, .. }
             ));
+        }
+
+        /// Card TRASHSTOP: the questions of the gateway follow the one rule. An app over a usage cap
+        /// stays visible (the gateway shows a status page, and a report still arrives), one that the
+        /// platform stopped does not serve, and one in the trash is gone.
+        #[tokio::test]
+        async fn the_questions_of_the_gateway_follow_the_state_of_an_app() {
+            use ruum_core::identity::app_sign_in::AppBinding;
+            use ruum_core::providers::{ProviderState, ProviderStatus};
+            const TOKEN: &str = "gw-trashstop-test-token-0123456789";
+            let state = AppState::in_memory();
+            let q = seed(&state, "node22").await.query;
+            let agent = register_preview_agent(&state, &q).await;
+            report_requests(&state, &q, 10).await;
+            let auth = ruum_core::telemetry::source::BrowserSourceAuthenticator::with_token(
+                SecretValue::new(TOKEN),
+            );
+            state.services.telemetry.set_browser_auth(Arc::new(auth));
+            // Whether the deployment serves (`None`: it is not found), a report arrives and the
+            // agent gets in.
+            let ways = async |state: &AppState| {
+                let post = async |path: &str, body: serde_json::Value| {
+                    let req = Request::builder()
+                        .method("POST")
+                        .uri(format!("{PREFIX}/{path}"))
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {TOKEN}"))
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                    let resp = routes(state.clone()).oneshot(req).await.unwrap();
+                    let status = resp.status();
+                    let body = http_body_util::BodyExt::collect(resp.into_body());
+                    let body = body.await.unwrap().to_bytes();
+                    let body: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+                    (status, body.unwrap_or_default())
+                };
+                let of = serde_json::json!({
+                    "tenant_id": q.tenant_id,
+                    "app_id": q.app_id,
+                    "deployment_id": q.deployment_id,
+                });
+                let (_, info) = post("deployment", of.clone()).await;
+                let (report, _) = post("reports/app", of).await;
+                let binding = AppBinding::preview(q.tenant_id, q.app_id, q.deployment_id);
+                let ask = serde_json::json!({ "binding": binding, "token": agent });
+                let (_, admitted) = post("agent", ask).await;
+                (
+                    info["serving"].as_bool(),
+                    report == StatusCode::OK,
+                    admitted["allowed"].as_bool().unwrap(),
+                )
+            };
+            assert_eq!(ways(&state).await, (Some(true), true, true));
+            let over = capped(&state, false).await;
+            assert_eq!(ways(&over).await, (Some(true), true, true));
+
+            let typed = &state.services.typed_nodes;
+            let row = typed.get(q.tenant_id, q.app_id).await.unwrap().unwrap();
+            let status = ProviderStatus {
+                node_id: q.app_id,
+                state: ProviderState::Suspended,
+                generation: row.generation + 1,
+                observed_version_id: None,
+                reason: Some("over_quota".into()),
+                message: None,
+                detail: None,
+                export: None,
+                at: ruum_core::now(),
+            };
+            typed.report(q.tenant_id, &status).await.unwrap();
+            assert_eq!(ways(&state).await, (Some(false), false, false));
+
+            let store = state.services.apps.store();
+            let dep = store.get_deployment(q.tenant_id, q.app_id, q.deployment_id);
+            let owner = Context {
+                tenant: q.tenant_id,
+                actor: dep.await.unwrap().unwrap().created_by,
+                scope: None,
+                idempotency_key: None,
+            };
+            let nodes = &state.services.nodes;
+            nodes.trash(&owner, q.app_id, None).await.unwrap();
+            assert_eq!(ways(&state).await, (None, false, false));
         }
 
         /// The gateway passes only what this route calls foreign: a token that Ruum signed for a

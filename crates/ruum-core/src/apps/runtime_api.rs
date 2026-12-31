@@ -67,9 +67,10 @@
 use crate::Services;
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::apps::AppService;
+use crate::apps::run_gate::Refusal as NotServing;
 use crate::apps::runtime_tokens::{Credential, Workload};
+use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{AppRow, BindingKind, BindingQuery, BindingRow, DeploymentRow};
-use crate::apps::store::{DeploymentState, Environment as RecordEnv};
 use crate::authz::{self, ObjectRef, Role, SubjectRef};
 use crate::blobs::Content;
 use crate::error::{ApiError, Error, ErrorCode, Result};
@@ -77,7 +78,6 @@ use crate::identity::app_sign_in::{AppEnv, pairwise};
 use crate::ids::{AgentId, NodeId, PrincipalId, TenantId, UserId};
 use crate::nodes::{ChildOrder, Node, NodeKind};
 use crate::paging::{Cursor, PageRequest};
-use crate::providers::ProviderState;
 use aes_gcm::aes::Aes256;
 use aes_gcm::aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use serde_json::Value;
@@ -881,64 +881,55 @@ impl RuntimeApiService {
 
     /// The app row and the deployment of a principal that still serves (see the module docs).
     pub async fn serving(&self, c: &Caller) -> Result<Option<(AppRow, DeploymentRow)>> {
+        Ok(self.serving_or_why(c).await?.ok())
+    }
+
+    /// [`Self::serving`], or why the platform does not let it run.
+    pub async fn serving_or_why(
+        &self,
+        c: &Caller,
+    ) -> Result<std::result::Result<(AppRow, DeploymentRow), NotServing>> {
         self.serving_as(c, false).await
     }
 
-    /// [`Self::serving`]; with `any_release` a live caller serves with its live deployment of now,
-    /// whichever one its token names.
+    /// [`Self::serving_or_why`]; with `any_release` a live caller serves with its live deployment of
+    /// now, whichever one its token names.
     async fn serving_as(
         &self,
         c: &Caller,
         any_release: bool,
-    ) -> Result<Option<(AppRow, DeploymentRow)>> {
+    ) -> Result<std::result::Result<(AppRow, DeploymentRow), NotServing>> {
+        let gone = Ok(Err(NotServing::Stopped));
         let store = self.apps().store();
         let Some(app) = store.get_app(c.tenant_id, c.app_id).await? else {
-            return Ok(None);
+            return gone;
         };
         let dep_id = match c.environment {
             // A live token serves only while its deployment is the live one.
             AppEnv::Live if c.principal == c.app_id.0 => match app.live_deployment_id {
                 Some(d) if any_release || d == c.deployment_id => d,
-                _ => return Ok(None),
+                _ => return gone,
             },
-            AppEnv::Live => return Ok(None),
+            AppEnv::Live => return gone,
             AppEnv::Preview if c.deployment_id == c.principal => c.principal,
-            AppEnv::Preview => return Ok(None),
+            AppEnv::Preview => return gone,
         };
         let Some(dep) = store.get_deployment(c.tenant_id, c.app_id, dep_id).await? else {
-            return Ok(None);
+            return gone;
         };
-        let now = crate::now();
-        let serves = dep.tenant_id == c.tenant_id
-            && dep.app_node_id == c.app_id
-            && dep.environment == record_env(c.environment)
-            && match dep.environment {
-                RecordEnv::Live => {
-                    dep.state == DeploymentState::Live && app.live_deployment_id == Some(dep.id)
-                }
-                RecordEnv::Preview => {
-                    dep.state == DeploymentState::Ready && dep.expires_at.is_none_or(|t| t > now)
-                }
-            };
-        if !serves {
-            return Ok(None);
-        }
-        // The trash at once (the provider hook that suspends the app runs later).
-        match self.s.nodes.is_trashed(&principal_ctx(c), c.app_id).await {
-            Ok(false) => {}
-            Ok(true) => return Ok(None),
-            Err(e) if is_not_found(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        if let Some(t) = self.s.typed_nodes.get(c.tenant_id, c.app_id).await?
-            && matches!(
-                t.state,
-                ProviderState::Suspended | ProviderState::Deleted | ProviderState::Failed
-            )
+        if dep.tenant_id != c.tenant_id
+            || dep.app_node_id != c.app_id
+            || dep.environment != record_env(c.environment)
         {
-            return Ok(None);
+            return gone;
         }
-        Ok(Some((app, dep)))
+        // The trash at once: the provider hook that suspends the app runs later.
+        Ok(self
+            .s
+            .run_gate()
+            .serves(&app, &dep)
+            .await?
+            .map(|()| (app, dep)))
     }
 
     /// The active rows of the principal ([`bound_rows`]).
@@ -1588,49 +1579,36 @@ impl RuntimeApiService {
         )
     }
 
-    /// Checks whether `target` in `tenant` is a live, non-trashed, non-suspended web app and
-    /// returns its live deployment row and parsed live manifest.
+    /// The live deployment and the parsed live manifest of `target` in `tenant`, a web app that may
+    /// run now ([`super::run_gate`]), or why not.
     async fn serving_target(
         &self,
         tenant: TenantId,
         target: NodeId,
-    ) -> Result<Option<(AppRow, DeploymentRow, Value)>> {
+    ) -> Result<std::result::Result<(AppRow, DeploymentRow, Value), NotServing>> {
         let store = self.apps().store();
         let Some(app) = store.get_app(tenant, target).await? else {
-            return Ok(None);
+            return Ok(Err(NotServing::Stopped));
         };
         let Some(live_id) = app.live_deployment_id else {
-            return Ok(None);
+            return Ok(Err(NotServing::Stopped));
         };
         let Some(dep) = store.get_deployment(tenant, target, live_id).await? else {
-            return Ok(None);
+            return Ok(Err(NotServing::Stopped));
         };
         if dep.tenant_id != tenant
             || dep.app_node_id != target
             || dep.environment != RecordEnv::Live
-            || dep.state != DeploymentState::Live
         {
-            return Ok(None);
+            return Ok(Err(NotServing::Stopped));
         }
-        let target_ctx = super::bindings::app_ctx(tenant, target);
-        match self.s.nodes.is_trashed(&target_ctx, target).await {
-            Ok(false) => {}
-            Ok(true) => return Ok(None),
-            Err(e) if is_not_found(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        if let Some(t) = self.s.typed_nodes.get(tenant, target).await?
-            && matches!(
-                t.state,
-                ProviderState::Suspended | ProviderState::Deleted | ProviderState::Failed
-            )
-        {
-            return Ok(None);
+        if let Err(why) = self.s.run_gate().serves(&app, &dep).await? {
+            return Ok(Err(why));
         }
         let Some(manifest) = dep.manifest.clone() else {
-            return Ok(None);
+            return Ok(Err(NotServing::Stopped));
         };
-        Ok(Some((app, dep, manifest)))
+        Ok(Ok((app, dep, manifest)))
     }
 
     /// Checks whether the delegated user (and agent, if any) may use `target`, and returns the
@@ -1721,8 +1699,12 @@ impl RuntimeApiService {
             return Ok(Err(ApiAuthFailure::RateLimited(retry_after)));
         }
         self.fresh(c.tenant_id).await?;
-        if self.serving(c).await?.is_none() {
-            return Ok(Err(ApiAuthFailure::Gone));
+        match self.serving_or_why(c).await? {
+            Ok(_) => {}
+            Err(NotServing::OverLimit) => return Ok(Err(ApiAuthFailure::OverLimit)),
+            Err(NotServing::Trashed | NotServing::Stopped) => {
+                return Ok(Err(ApiAuthFailure::Gone));
+            }
         }
         let rows = self.active_rows(c).await?;
         let Some(row) = rows.into_iter().find(|r| {
@@ -1739,9 +1721,12 @@ impl RuntimeApiService {
             return Ok(Err(ApiAuthFailure::Denied));
         }
         let target = row.target_node_id;
-        let Some((_, target_dep, manifest)) = self.serving_target(c.tenant_id, target).await?
-        else {
-            return Ok(Err(ApiAuthFailure::Denied));
+        let (target_dep, manifest) = match self.serving_target(c.tenant_id, target).await? {
+            Ok((_, dep, manifest)) => (dep, manifest),
+            Err(NotServing::OverLimit) => return Ok(Err(ApiAuthFailure::OverLimit)),
+            Err(NotServing::Trashed | NotServing::Stopped) => {
+                return Ok(Err(ApiAuthFailure::Denied));
+            }
         };
         let Some(manifest_api) = super::apis::find_manifest_api(&manifest, &api_name) else {
             return Ok(Err(ApiAuthFailure::Denied));
@@ -1924,15 +1909,13 @@ impl RuntimeApiService {
         {
             Ok(a) => a,
             Err(ApiAuthFailure::Gone) => return Ok(ApiCallAnswer::Gone),
+            // A space over its usage cap (card I-8): the called app neither starts nor answers.
+            Err(ApiAuthFailure::OverLimit) => return Ok(ApiCallAnswer::OverLimit),
             Err(ApiAuthFailure::Denied) => return Ok(ApiCallAnswer::Denied),
             Err(ApiAuthFailure::RateLimited(retry_after)) => {
                 return Ok(ApiCallAnswer::RateLimited { retry_after });
             }
         };
-        // A space over its usage cap (card I-8): the called app neither starts nor answers.
-        if self.s.usage.stops(q.caller.tenant_id, RecordEnv::Live) {
-            return Ok(ApiCallAnswer::OverLimit);
-        }
         let upstream_url = if auth.target_sandbox {
             match &self.s.sandboxes {
                 Some(dir) => {
@@ -2207,7 +2190,10 @@ impl RuntimeApiService {
             .await?
         {
             Ok(a) => a,
-            Err(ApiAuthFailure::Gone) => return Ok(BindingTokenAnswer::Gone),
+            // An app whose space is over its cap stops too: it gets no new token.
+            Err(ApiAuthFailure::Gone | ApiAuthFailure::OverLimit) => {
+                return Ok(BindingTokenAnswer::Gone);
+            }
             Err(ApiAuthFailure::Denied) => return Ok(BindingTokenAnswer::Denied),
             Err(ApiAuthFailure::RateLimited(retry_after)) => {
                 return Ok(BindingTokenAnswer::RateLimited { retry_after });
@@ -2279,11 +2265,11 @@ impl RuntimeApiService {
         self.fresh(tenant).await?;
         let caller = caller_of(&bt.caller);
         let mut serving = self.serving_as(&caller, recheck).await?;
-        if recheck && serving.is_none() {
+        if recheck && serving.is_err() {
             // The app and its deployment are two reads: a release between them is no end.
             serving = self.serving_as(&caller, true).await?;
         }
-        if serving.is_none() {
+        if serving.is_err() {
             return Ok(AppBindingAnswer::Unauthorized);
         }
         // Check that the binding row is still active (revocation check).
@@ -2296,7 +2282,7 @@ impl RuntimeApiService {
         }) else {
             return Ok(AppBindingAnswer::Forbidden);
         };
-        let Some((_, target_dep, manifest)) = self.serving_target(tenant, target_app).await? else {
+        let Ok((_, target_dep, manifest)) = self.serving_target(tenant, target_app).await? else {
             return Ok(AppBindingAnswer::Forbidden);
         };
         let Some(manifest_api) = super::apis::find_manifest_api(&manifest, &bt.api) else {
@@ -2424,6 +2410,8 @@ pub const VIA_GATEWAY: &str = "gateway";
 enum ApiAuthFailure {
     Gone,
     Denied,
+    /// A usage cap stops the calling or the called app (card I-8).
+    OverLimit,
     RateLimited(u64),
 }
 

@@ -559,7 +559,7 @@ pub fn install_apps(
         // deployment serves. Without a workload key the runs keep the spec's random token.
         if let Some(issuer) = &services.workload_tokens {
             k.set_run_tokens(Arc::new(ruum_core::apps::sandboxes::ServingRunTokens::new(
-                services.apps.store().clone(),
+                services.run_gate(),
                 issuer.clone(),
             )));
         }
@@ -588,11 +588,6 @@ pub fn install_apps(
             )
             // A start that finds the image of a release gone rebuilds it (card APP-HEAL).
             .with_image_lost(services.apps.image_lost_hook())
-            // A release starts nothing in a space over its usage cap (card LR-4).
-            .with_cap({
-                let usage = services.usage.clone();
-                Arc::new(move |tenant, env| usage.stops(tenant, env))
-            })
             .with_limit(ruum_core::apps::sandboxes::SandboxLimit::new(
                 limits.sandboxes,
                 idle,
@@ -894,7 +889,7 @@ pub fn sandbox_directory(
             .upstream(st.id)
             .map(|(host, port)| Upstream { host, port })
     });
-    SandboxDirectory::new(services.apps.store().clone(), driver, locator)
+    SandboxDirectory::new(services.run_gate(), driver, locator)
 }
 
 /// The static sites over S3 (decision 0008-4). With `static_bucket` (`RUUM_STATIC_S3_BUCKET`):
