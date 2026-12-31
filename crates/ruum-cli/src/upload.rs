@@ -11,6 +11,25 @@ use std::collections::HashSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
+/// The lowest `min_size` that the CLI accepts. The cutter itself allows less, but smaller chunks
+/// only make the list of chunks long.
+const MIN_CHUNK_SIZE: usize = 1024;
+
+/// Checks the chunking sizes of the server: in order, even, and inside the limits of the cutter
+/// (`fastcdc::v2020`), which accepts no others.
+fn check_chunking_bounds(min: usize, avg: usize, max: usize) -> Result<()> {
+    use fastcdc::v2020::{AVERAGE_MAX, MAXIMUM_MAX, MINIMUM_MAX};
+    let in_limits =
+        (MIN_CHUNK_SIZE..=MINIMUM_MAX).contains(&min) && avg <= AVERAGE_MAX && max <= MAXIMUM_MAX;
+    let even = [min, avg, max].iter().all(|n| n.is_multiple_of(2));
+    if !in_limits || !even || !(min < avg && avg < max) {
+        bail!(
+            "the server returned unsupported chunking sizes (min={min}, avg={avg}, max={max})\nhint: update the ruum CLI"
+        );
+    }
+    Ok(())
+}
+
 /// One chunk of the local file.
 struct Chunk {
     offset: u64,
@@ -95,7 +114,11 @@ async fn chunking_params(c: &mut Client, size: u64) -> Result<(String, usize, us
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| anyhow!("the chunking parameters have no {k}"))
     };
-    Ok((id, num("min_size")?, num("avg_size")?, num("max_size")?))
+    let min = num("min_size")?;
+    let avg = num("avg_size")?;
+    let max = num("max_size")?;
+    check_chunking_bounds(min, avg, max)?;
+    Ok((id, min, avg, max))
 }
 
 async fn start_upload(
@@ -202,6 +225,7 @@ fn cut_reader<R: std::io::Read>(
     avg: usize,
     max: usize,
 ) -> Result<(Vec<Chunk>, String)> {
+    check_chunking_bounds(min, avg, max)?;
     let mut whole = blake3::Hasher::new();
     let mut chunks = Vec::new();
     for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
@@ -249,5 +273,32 @@ mod tests {
         assert!(chunks.is_empty());
         assert_eq!(hash, blake3::hash(b"").to_hex().to_string());
         std::fs::remove_file(&e).unwrap();
+    }
+
+    #[test]
+    fn chunking_bounds_refuse_invalid_and_oversized_sizes() {
+        check_chunking_bounds(16 * 1024, 32 * 1024, 64 * 1024).unwrap();
+        check_chunking_bounds(1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024).unwrap();
+
+        for (min, avg, max) in [
+            (0, 32 * 1024, 64 * 1024),
+            (64, 256, 512),
+            (64 * 1024, 32 * 1024, 16 * 1024),
+            (16 * 1024, 16 * 1024, 64 * 1024),
+            (16 * 1024, 32 * 1024, 32 * 1024),
+            (16 * 1024, 32 * 1024, 128 * 1024 * 1024),
+            (2 * 1024 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024),
+            (1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024),
+            (16 * 1024 + 1, 32 * 1024, 64 * 1024),
+        ] {
+            assert!(
+                check_chunking_bounds(min, avg, max).is_err(),
+                "expected error for ({min}, {avg}, {max})"
+            );
+            assert!(
+                cut_reader(std::io::Cursor::new(b"hello"), min, avg, max).is_err(),
+                "cut_reader must refuse ({min}, {avg}, {max})"
+            );
+        }
     }
 }

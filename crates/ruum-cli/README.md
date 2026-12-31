@@ -10,7 +10,7 @@ The command line client for Ruum (`crates/ruum-cli`). It talks to the Ruum REST 
 | `--api-key` | `RUUM_API_KEY` | — | Agent API key (`ruum_agent_...`). Exchanged for short-lived tokens; not saved. |
 | `--token` | `RUUM_TOKEN` | — | Person's access token, sent as-is and never saved (conflicts with `--api-key`). |
 | `--tenant` | `RUUM_TENANT` | home space (for `--token`) | Tenant (space) ID sent in `Ruum-Tenant`. Agent keys are bound to their space. |
-| `--credentials` | `RUUM_CREDENTIALS` | `~/.config/ruum/credentials.json` | Saved credentials file (mode `0600`). |
+| `--credentials` | `RUUM_CREDENTIALS` | `~/.config/ruum/credentials.json` | Saved credentials file (on Unix mode `0600` in a folder with mode `0700`). The default folder comes from `XDG_CONFIG_HOME` or `HOME`, on Windows then from `APPDATA` or `USERPROFILE`; when none is set, name the file. |
 | `--json` | — | off | Print the server's JSON on stdout instead of human text. |
 
 Sign in once with an agent key:
@@ -21,7 +21,7 @@ ruum whoami
 ruum logout
 ```
 
-Tokens and API keys are never printed by any command.
+Tokens and API keys are never printed by any command. The CLI follows no redirects. It has no limit for the total time of a transfer: a large upload or download on a slow line goes on while data moves. It stops when the server sends nothing for 150 seconds; while a request body is sent, the wait is longer by one second for each KiB.
 
 ## Web apps (`ruum app`)
 
@@ -30,7 +30,7 @@ An app is addressed by its path from the space root (`/Projects/planner`) or by 
 - **`ruum app create <path> [name]`** (`--access platform|public`, `--rename`, `--reuse-retired-address`)
   Creates a web app node in a folder. Accepts either `/Projects/planner` or `/Projects "Garden planner"`.
 - **`ruum app deploy <app> [dir|archive]`** (`--from-folder <remote>`, `--from-file <remote> [--version <id>]`, `--label <text>`, `--draft <name>`, `--wait`, `--no-wait`)
-  Packs a local directory (default `.`) into a deterministic `.tar.gz` (skipping `.git`, `.ruum`, `node_modules`, `.DS_Store`; leaving out local secrets files `.env` and `.env.*` at any depth, except `.env.example`, `.env.sample` and `.env.template`, and naming each on stderr, because the archive is kept with all its versions and readable by everyone with `view` on the parent folder: put secrets in the app's secrets instead; refusing symbolic links; requiring `app.yaml` at the root), uploads it to `<parent>/.ruum/<slug>.tar.gz` as a new version (`coalesce: false`), starts a preview deployment, and waits with stage progress on stderr unless `--no-wait` is given. On success, stdout prints the preview URL and deployment ID.
+  Packs a local directory (default `.`) into a deterministic `.tar.gz` (skipping `.git`, `.ruum`, `node_modules`, `.DS_Store`; leaving out local secrets files `.env` and `.env.*` in capital or small letters at any depth, except `.env.example`, `.env.sample` and `.env.template`, and naming each on stderr, because the archive is kept with all its versions and readable by everyone with `view` on the parent folder: put secrets in the app's secrets instead; refusing symbolic links; requiring `app.yaml` at the root), uploads it to `<parent>/.ruum/<slug>.tar.gz` as a new version (`coalesce: false`), starts a preview deployment, and waits with stage progress on stderr unless `--no-wait` is given. On success, stdout prints the preview URL and deployment ID.
 - **`ruum app status <app>`** (`--deployment <id> [--wait]`)
   Shows the app's address, access setting, status, live deployment, ready previews, pending publish requests, missing secrets, and your permissions. Pass `--deployment <id>` to inspect a single deployment's stages and browser check.
 - **`ruum app publish <app> [deployment]`** (`--approval <id>`, `--force`, `--wait`, `--yes`)
@@ -43,6 +43,8 @@ An app is addressed by its path from the space root (`/Projects/planner`) or by 
 ## Files and databases
 
 - Files: `ruum ls`, `ruum mkdir`, `ruum upload`, `ruum download`, `ruum mv`, `ruum rm`, `ruum versions`, `ruum share`, `ruum changes`, `ruum agents`.
+  - `ruum download <remote> [local]` writes to stdout only when `-` is given explicitly as `[local]`. Without `[local]`, or when it is a folder, the file gets its remote name. That name must be valid for one file on your system (no `/` or control characters; on Windows also no `\` or `:`, no dot or space at the end, no device name); else give a local file name. A download goes to a temporary file beside the target, which gets the final name at the end.
+  - Remote paths cannot contain `..` segments.
 - Databases: `ruum db create|show|manifest|schema|query|queries|columns|suggest|confirm|grants|grant|revoke`.
 
 ## Exit codes

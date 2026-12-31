@@ -23,8 +23,52 @@ use clap::{Parser, Subcommand, ValueEnum};
 use client::{ApiError, Body, Client, Credentials, default_credentials_path, encode_segment};
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Removes a temporary file on drop unless [`Self::disarm`] is called.
+pub(crate) struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn arm(&mut self, path: PathBuf) {
+        self.0 = Some(path);
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// The kind of system whose rules for file names and folders apply; a parameter, so that tests on
+/// one system check the rules of the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Unix,
+    Windows,
+}
+
+impl Platform {
+    pub(crate) fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+}
 
 /// The default API origin (the laptop stack).
 pub const DEFAULT_URL: &str = "https://ruum.localhost";
@@ -202,15 +246,26 @@ where
     run(cli, out).await
 }
 
+fn resolve_credentials_path(cli: &Cli) -> Result<PathBuf> {
+    match &cli.credentials {
+        Some(p) => Ok(p.clone()),
+        None => {
+            let path = default_credentials_path()?;
+            client::make_private(&path);
+            Ok(path)
+        }
+    }
+}
+
 /// Runs one parsed command.
 pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
-    let creds_path = cli
-        .credentials
-        .clone()
-        .unwrap_or_else(default_credentials_path);
     match &cli.command {
-        Command::Login { key } => return login(&cli, key.clone(), creds_path, out).await,
+        Command::Login { key } => {
+            let creds_path = resolve_credentials_path(&cli)?;
+            return login(&cli, key.clone(), creds_path, out).await;
+        }
         Command::Logout => {
+            let creds_path = resolve_credentials_path(&cli)?;
             match std::fs::remove_file(&creds_path) {
                 Ok(()) => writeln!(out, "signed out ({} removed)", creds_path.display())?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -222,7 +277,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
         }
         _ => {}
     }
-    let mut c = client_for(&cli, creds_path)?;
+    let mut c = client_for(&cli)?;
     if cli.token.is_some() && cli.tenant.is_none() {
         // A person acts in one space per request: the home space unless --tenant names one.
         let me = c.get("/v1/me", &[]).await?;
@@ -359,20 +414,28 @@ pub fn exit_code(e: &anyhow::Error) -> u8 {
     1
 }
 
-fn client_for(cli: &Cli, creds_path: PathBuf) -> Result<Client> {
-    let mut c = client_without_tenant(cli, creds_path)?;
+fn client_for(cli: &Cli) -> Result<Client> {
+    let mut c = client_without_tenant(cli)?;
     c.set_tenant(cli.tenant.clone());
     Ok(c)
 }
 
-fn client_without_tenant(cli: &Cli, creds_path: PathBuf) -> Result<Client> {
+fn client_without_tenant(cli: &Cli) -> Result<Client> {
     if let Some(token) = &cli.token {
         // A person's token is sent only to the URL given here, or to the default.
         let url = cli.url.clone().unwrap_or_else(|| DEFAULT_URL.into());
         return Client::with_user_token(&url, token);
     }
     if let Some(key) = &cli.api_key {
-        let saved = Credentials::load(&creds_path).ok().flatten();
+        let saved = cli
+            .url
+            .is_none()
+            .then(|| {
+                resolve_credentials_path(cli)
+                    .ok()
+                    .and_then(|p| Credentials::load(&p).ok().flatten())
+            })
+            .flatten();
         let url = cli
             .url
             .clone()
@@ -380,6 +443,7 @@ fn client_without_tenant(cli: &Cli, creds_path: PathBuf) -> Result<Client> {
             .unwrap_or_else(|| DEFAULT_URL.into());
         return Client::new(&url, key, None);
     }
+    let creds_path = resolve_credentials_path(cli)?;
     let Some(creds) = Credentials::load(&creds_path)? else {
         return Err(ExitError::not_signed_in(
             "not signed in\nhint: run `ruum login --key ruum_agent_...`, or set RUUM_API_KEY",
@@ -444,12 +508,110 @@ fn describe_me(me: &Value) -> String {
     }
 }
 
-/// The parts of a path from the root: no empty names, no `.`.
-pub fn split_path(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .map(str::to_string)
-        .collect()
+/// The parts of a path from the root: no empty names, no `.`, and `..` is refused.
+pub fn split_path(path: &str) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(
+                ExitError::usage(format!("{path}: `..` is not allowed in a remote path")).into(),
+            );
+        }
+        parts.push(seg.to_string());
+    }
+    Ok(parts)
+}
+
+/// Checks that a name from the server is the name of one file here: on every system not empty, not
+/// `.` or `..`, no `/` and no control characters. On Windows also no `\\` or `:`, no dot or space
+/// at the end, and no name of a device.
+fn check_download_name(name: &str, platform: Platform) -> Result<()> {
+    let everywhere =
+        !matches!(name, "" | "." | "..") && !name.chars().any(|c| c == '/' || c.is_control());
+    let ok = everywhere
+        && match platform {
+            Platform::Unix => true,
+            Platform::Windows => {
+                !name.contains(['\\', ':'])
+                    && !name.ends_with(['.', ' '])
+                    && !is_windows_device(name)
+            }
+        };
+    if !ok {
+        bail!(
+            "the remote file name {name:?} cannot be used as a local file name\nhint: pass an explicit local file path as the second argument"
+        );
+    }
+    Ok(())
+}
+
+/// True for a name that Windows gives to a device, with or without an extension (`NUL`,
+/// `com1.txt`).
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let number = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    number.is_some_and(|n| {
+        let mut chars = n.chars();
+        matches!(
+            (chars.next(), chars.next()),
+            (Some('0'..='9' | '¹' | '²' | '³'), None)
+        )
+    })
+}
+
+/// Where a download goes: `None` is stdout, only for `-` given as `local`. Without `local`, and
+/// for a folder, the file gets the name that the server gives.
+fn download_destination(local: Option<&str>, remote_name: &str) -> Result<Option<PathBuf>> {
+    let path = match local {
+        Some("-") => return Ok(None),
+        Some(target) => PathBuf::from(target),
+        None => {
+            check_download_name(remote_name, Platform::current())?;
+            PathBuf::from(remote_name)
+        }
+    };
+    if path.is_dir() {
+        check_download_name(remote_name, Platform::current())?;
+        return Ok(Some(path.join(remote_name)));
+    }
+    Ok(Some(path))
+}
+
+/// Builds a unique temporary file path in the same directory as `path`.
+fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem: String = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .chars()
+        .take(32)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches('.');
+    let stem = if stem.is_empty() { "file" } else { stem };
+    dir.join(format!(".{stem}.{}.{suffix}", uuid::Uuid::now_v7()))
 }
 
 fn is_not_found(e: &anyhow::Error) -> bool {
@@ -495,7 +657,7 @@ impl Ctx<'_> {
 
     /// The node at `path` (the root for an empty path).
     async fn resolve(&mut self, path: &str) -> Result<Value> {
-        let parts = split_path(path);
+        let parts = split_path(path)?;
         if parts.is_empty() {
             return self.c.get("/v1/nodes/root", &[]).await;
         }
@@ -514,7 +676,7 @@ impl Ctx<'_> {
 
     /// The node at `path`, or `None` when it does not exist.
     async fn try_resolve(&mut self, path: &str) -> Result<Option<Value>> {
-        let parts = split_path(path);
+        let parts = split_path(path)?;
         if parts.is_empty() {
             return self.c.get("/v1/nodes/root", &[]).await.map(Some);
         }
@@ -608,7 +770,7 @@ impl Ctx<'_> {
     }
 
     async fn mkdir(&mut self, path: &str, parents: bool) -> Result<()> {
-        let parts = split_path(path);
+        let parts = split_path(path)?;
         let Some((last, dirs)) = parts.split_last() else {
             bail!("mkdir: give a folder path, for example /Projects/Garden");
         };
@@ -660,7 +822,7 @@ impl Ctx<'_> {
             }),
             Some(_) => bail!("{remote}: cannot upload onto a link or typed node"),
             None => {
-                let mut parts = split_path(remote);
+                let mut parts = split_path(remote)?;
                 let name = parts.pop().unwrap_or(local_name);
                 let parent = self.resolve(&parts.join("/")).await?;
                 if parent["kind"] != "folder" {
@@ -699,6 +861,8 @@ impl Ctx<'_> {
         if node["kind"] != "file" {
             bail!("{remote}: not a file");
         }
+        let name = s(&node, "name");
+        let dest = download_destination(local, &name)?;
         let id = s(&node, "id");
         let mut query = Vec::new();
         if let Some(v) = version {
@@ -714,32 +878,30 @@ impl Ctx<'_> {
                 &[],
             )
             .await?;
-        let name = s(&node, "name");
-        let target = local.unwrap_or(&name);
-        let mut total = 0u64;
-        if target == "-" {
-            while let Some(chunk) = res.chunk().await? {
-                self.out.write_all(&chunk)?;
-                total += chunk.len() as u64;
+        let Some(path) = dest else {
+            while let Some(chunk) = self.c.next_chunk(&mut res).await? {
+                self.out.write_all(chunk.as_ref())?;
             }
-            let _ = total;
             return Ok(());
-        }
-        let mut path = PathBuf::from(target);
-        if path.is_dir() {
-            path = path.join(&name);
-        }
-        let tmp = path.with_extension("ruum-part");
+        };
+        let tmp = temp_sibling_path(&path, "ruum-part");
+        let mut cleanup = RemoveOnDrop::none();
+        let mut total = 0u64;
         {
-            let mut f =
-                std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-            while let Some(chunk) = res.chunk().await? {
-                f.write_all(&chunk)?;
-                total += chunk.len() as u64;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .with_context(|| format!("create {}", tmp.display()))?;
+            cleanup.arm(tmp.clone());
+            while let Some(chunk) = self.c.next_chunk(&mut res).await? {
+                f.write_all(chunk.as_ref())?;
+                total += chunk.as_ref().len() as u64;
             }
             f.flush()?;
         }
         std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
+        cleanup.disarm();
         if self.json {
             return self.print_json(&json!({"path": path, "size": total, "node": node}));
         }
@@ -769,7 +931,7 @@ impl Ctx<'_> {
             }
             Some(_) => bail!("{to} already exists"),
             None => {
-                let mut parts = split_path(to);
+                let mut parts = split_path(to)?;
                 let Some(name) = parts.pop() else {
                     bail!("mv: give a target path");
                 };
@@ -931,6 +1093,12 @@ impl Ctx<'_> {
 
     async fn changes(&mut self, cursor: Option<String>, limit: u32, follow: bool) -> Result<()> {
         let mut cursor = cursor;
+        let mut seen = HashSet::new();
+        if let Some(c) = &cursor {
+            seen.insert(c.clone());
+        }
+        // A feed of any length is printed; only pages without entries count towards the limit.
+        let mut empty_pages = 0usize;
         loop {
             let mut q = vec![("limit", limit.to_string())];
             if let Some(c) = &cursor {
@@ -961,15 +1129,33 @@ impl Ctx<'_> {
             }
             cursor = page["next_cursor"].as_str().map(str::to_string);
             let more = page["has_more"].as_bool().unwrap_or(false);
-            if !follow && !more {
-                if !self.json {
-                    writeln!(
-                        self.out,
-                        "next cursor: {}",
-                        cursor.as_deref().unwrap_or("-")
-                    )?;
+            if !follow {
+                if !more {
+                    if !self.json {
+                        writeln!(
+                            self.out,
+                            "next cursor: {}",
+                            cursor.as_deref().unwrap_or("-")
+                        )?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let entries = |k: &str| page[k].as_array().is_some_and(|a| !a.is_empty());
+                empty_pages = match entries("items") || entries("resync") {
+                    true => 0,
+                    false => empty_pages + 1,
+                };
+                if empty_pages >= client::MAX_PAGES {
+                    bail!("stopped after {empty_pages} pages without a change");
+                }
+                match cursor.as_deref() {
+                    Some(c) if !c.is_empty() => {
+                        if !seen.insert(c.to_string()) {
+                            bail!("the server repeated changes cursor {c:?}");
+                        }
+                    }
+                    _ => bail!("the server reported more changes without a next cursor"),
+                }
             }
             self.out.flush()?;
         }
@@ -1009,9 +1195,116 @@ mod tests {
 
     #[test]
     fn paths_split_from_the_root() {
-        assert!(split_path("/").is_empty());
-        assert!(split_path("").is_empty());
-        assert_eq!(split_path("/a//b/./c/"), vec!["a", "b", "c"]);
+        assert!(split_path("/").unwrap().is_empty());
+        assert!(split_path("").unwrap().is_empty());
+        assert_eq!(split_path("/a//b/./c/").unwrap(), vec!["a", "b", "c"]);
+        for bad in ["..", "/..", "/a/../b", "/../../v1/agents"] {
+            let err = split_path(bad).unwrap_err();
+            assert_eq!(exit_code(&err), 2, "{bad}");
+        }
+    }
+
+    #[test]
+    fn download_names_follow_the_rules_of_each_system() {
+        use Platform::{Unix, Windows};
+        for ok in [
+            "plan.md",
+            "-",
+            ".env.example",
+            "file (2).txt",
+            "a..b",
+            "äöü.pdf",
+            "console.log",
+            "com10",
+        ] {
+            for p in [Unix, Windows] {
+                check_download_name(ok, p).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+            }
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.txt",
+            "a/b",
+            "/tmp/outside.txt",
+            "a\0b",
+            "a\nb",
+            "a\x1bb",
+        ] {
+            for p in [Unix, Windows] {
+                assert!(check_download_name(bad, p).is_err(), "{p:?} {bad:?}");
+            }
+        }
+        for windows_only in [
+            r"..\outside.txt",
+            r"C:\dir\file.bat",
+            r"C:file.txt",
+            r"\\server\share\file.txt",
+            "Meeting 10:30.md",
+            ".. ",
+            "...",
+            "plan.md.",
+            "nul",
+            "Aux.txt",
+            "COM1.tar.gz",
+            "LPT¹",
+        ] {
+            assert!(
+                check_download_name(windows_only, Windows).is_err(),
+                "{windows_only:?}"
+            );
+            check_download_name(windows_only, Unix)
+                .unwrap_or_else(|e| panic!("{windows_only}: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn only_a_dash_from_the_person_means_stdout() {
+        assert_eq!(download_destination(Some("-"), "plan.md").unwrap(), None);
+        assert_eq!(download_destination(Some("-"), "../a").unwrap(), None);
+        assert_eq!(
+            download_destination(None, "-").unwrap(),
+            Some(PathBuf::from("-"))
+        );
+        assert!(download_destination(None, "../outside.txt").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        assert!(download_destination(Some(d), "../outside.txt").is_err());
+        assert_eq!(
+            download_destination(Some(d), "a.txt").unwrap(),
+            Some(dir.path().join("a.txt"))
+        );
+        // A name given by the person needs no check of the server's name.
+        let named = dir.path().join("mine.txt");
+        assert_eq!(
+            download_destination(named.to_str(), "../outside.txt").unwrap(),
+            Some(named)
+        );
+    }
+
+    #[test]
+    fn temp_sibling_paths_are_unique_and_distinct_from_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("report.pdf");
+        let txt = dir.path().join("report.txt");
+        let a = temp_sibling_path(&pdf, "ruum-part");
+        let b = temp_sibling_path(&txt, "ruum-part");
+        let c = temp_sibling_path(&pdf, "ruum-part");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.parent(), Some(dir.path()));
+
+        let part = dir.path().join("foo.ruum-part");
+        assert_ne!(temp_sibling_path(&part, "ruum-part"), part);
+
+        let dash = temp_sibling_path(Path::new("-"), "ruum-part");
+        assert_eq!(dash.parent(), Some(Path::new(".")));
+        assert_ne!(dash.file_name().unwrap(), "-");
+
+        let long_name = format!("{}.bin", "a".repeat(240));
+        let long_tmp = temp_sibling_path(&dir.path().join(long_name), "ruum-part");
+        assert!(long_tmp.file_name().unwrap().len() < 200);
     }
 
     #[test]
