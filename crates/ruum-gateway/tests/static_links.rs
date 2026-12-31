@@ -445,4 +445,11 @@ async fn a_usage_cap_stops_static_files() {
     // TRASHSTOP).
     let over = core(w.internal).link(&q).await.unwrap();
     assert_eq!(over, LinkAnswer::Unavailable);
+    // Only the level: the state of the app is put back, so the cap of the second core alone answers.
+    let usage = &w.state.services.usage;
+    usage.enforce(ruum_core::now()).await.unwrap();
+    let open = core(w.internal).link(&q).await.unwrap();
+    assert!(matches!(open, LinkAnswer::File(_)));
+    let over = core(addr).link(&q).await.unwrap();
+    assert_eq!(over, LinkAnswer::Unavailable);
 }
