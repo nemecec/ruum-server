@@ -628,3 +628,407 @@ async fn plain_http_is_refused_for_hosts_that_are_not_local() {
         ruum_cli::client::check_url(url).unwrap_or_else(|e| panic!("{url}: {e:#}"));
     }
 }
+
+#[tokio::test]
+async fn download_takes_only_names_of_one_file() {
+    let e = env().await;
+    let out_dir = e.dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let out_dir_s = out_dir.display().to_string();
+
+    let bad_names = ["../../outside.txt", "/tmp/outside.txt", "..", "a\nb"];
+    for (i, bad) in bad_names.iter().enumerate() {
+        let id = format!("00000000-0000-7000-8000-0000000001{i:02}");
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/nodes/by-path/Projects/case-{i}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(node(
+                &id,
+                Some(PROJECTS),
+                bad,
+                "file",
+            )))
+            .mount(&e.server)
+            .await;
+        let err = e
+            .ruum(&["download", &format!("/Projects/case-{i}"), &out_dir_s])
+            .await
+            .unwrap_err();
+        assert!(
+            ruum_cli::report(&err).contains("explicit local file path"),
+            "{bad}: {err:#}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(&out_dir).unwrap().count(),
+        0,
+        "no file may be created for a rejected remote name"
+    );
+
+    // A remote file named `-` writes to `<dir>/-`, not stdout, unless `-` is passed explicitly.
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/by-path/Projects/-"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(node(
+            NEW,
+            Some(PROJECTS),
+            "-",
+            "file",
+        )))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/nodes/{NEW}/content")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"dash-body".to_vec()))
+        .mount(&e.server)
+        .await;
+
+    let out = e
+        .ruum(&["download", "/Projects/-", &out_dir_s])
+        .await
+        .unwrap();
+    assert!(
+        !out.contains("dash-body"),
+        "must not stream to stdout: {out}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("-")).unwrap(), b"dash-body");
+
+    let stdout = e.ruum(&["download", "/Projects/-", "-"]).await.unwrap();
+    assert_eq!(stdout, "dash-body");
+}
+
+#[tokio::test]
+async fn download_preserves_existing_ruum_part_and_cleans_up_on_stream_error() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn read_req(sock: &mut tokio::net::TcpStream) -> String {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&req).into_owned()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node_body = node(PLAN, Some(PROJECTS), "plan.md", "file").to_string();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let req = read_req(&mut sock).await;
+            if req.starts_with("GET /v1/nodes/by-path/Projects/plan.md ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    node_body.len(),
+                    node_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                // Advertise 1000 bytes but close after 10 bytes to force a mid-stream error.
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789",
+                    )
+                    .await;
+            }
+            let _ = sock.flush().await;
+        }
+    });
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let target = out_dir.path().join("foo.ruum-part");
+    std::fs::write(&target, b"original content").unwrap();
+
+    let url = format!("http://{addr}");
+    let mut out = Vec::new();
+    let err = ruum_cli::run_args(
+        [
+            "--url",
+            &url,
+            "--token",
+            "tok",
+            "--tenant",
+            "00000000-0000-7000-8000-0000000000aa",
+            "download",
+            "/Projects/plan.md",
+            &target.display().to_string(),
+        ],
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    srv.await.unwrap();
+    assert!(!ruum_cli::report(&err).is_empty());
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"original content",
+        "existing target file must stay untouched on stream failure"
+    );
+    let entries: Vec<_> = std::fs::read_dir(out_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no temporary .ruum-part file may remain after error: {entries:?}"
+    );
+
+    // A symbolic link at `plan.ruum-part` stays as it is, and so does its target.
+    #[cfg(unix)]
+    {
+        let e = env().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/nodes/{PLAN}/content")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fresh data".to_vec()))
+            .mount(&e.server)
+            .await;
+        let dl_dir = e.dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let outside = e.dir.path().join("keep.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, dl_dir.join("plan.ruum-part")).unwrap();
+        let dest = dl_dir.join("plan.md");
+        e.ruum(&["download", "/Projects/plan.md", &dest.display().to_string()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"fresh data");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    }
+}
+
+#[tokio::test]
+async fn http_redirects_are_not_followed_on_token_exchange_or_requests() {
+    let server_a = MockServer::start().await;
+    let server_b = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let creds = dir.path().join("creds.json").display().to_string();
+    let url_a = server_a.uri();
+
+    for status in [307u16, 308u16] {
+        server_a.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Location", format!("{}/other", server_b.uri())),
+            )
+            .mount(&server_a)
+            .await;
+        let mut out = Vec::new();
+        let err = ruum_cli::run_args(
+            [
+                "--credentials",
+                &creds,
+                "--url",
+                &url_a,
+                "--api-key",
+                KEY,
+                "whoami",
+            ],
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ruum_cli::report(&err).contains(&format!("http_{status}")),
+            "{err:#}"
+        );
+        assert!(
+            server_b.received_requests().await.unwrap().is_empty(),
+            "redirect target must receive 0 requests on {status}"
+        );
+    }
+
+    // Redirect on an authenticated GET request is also refused.
+    server_a.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok", "token_type": "Bearer", "expires_in": 900
+        })))
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/root"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/other", server_b.uri())),
+        )
+        .mount(&server_a)
+        .await;
+    let mut out = Vec::new();
+    let err = ruum_cli::run_args(
+        [
+            "--credentials",
+            &creds,
+            "--url",
+            &url_a,
+            "--api-key",
+            KEY,
+            "ls",
+        ],
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(ruum_cli::report(&err).contains("http_302"), "{err:#}");
+    assert!(
+        server_b.received_requests().await.unwrap().is_empty(),
+        "redirect target must receive 0 requests on GET 302"
+    );
+}
+
+#[tokio::test]
+async fn dot_segments_in_paths_and_ids_never_hit_other_endpoints() {
+    let e = env().await;
+    let app_id = "00000000-0000-7000-8000-000000000005";
+
+    Mock::given(method("GET"))
+        .and(path("/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": []})))
+        .expect(0)
+        .mount(&e.server)
+        .await;
+    let err = e.ruum(&["ls", "/../../../../v1/agents"]).await.unwrap_err();
+    assert_eq!(ruum_cli::exit_code(&err), 2);
+    assert!(e.requests("GET", "/v1/agents").await.is_empty());
+
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/by-path/Projects/garden"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": NEW, "name": "garden", "kind": "typed", "type": "database"
+        })))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/databases/{NEW}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&e.server)
+        .await;
+    let err = e
+        .ruum(&["db", "revoke", "/Projects/garden", ".."])
+        .await
+        .unwrap_err();
+    assert_eq!(ruum_cli::exit_code(&err), 2);
+    assert!(
+        e.requests("DELETE", &format!("/v1/databases/{NEW}"))
+            .await
+            .is_empty()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/by-path/Projects/planner"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": app_id, "name": "planner", "kind": "typed", "type": "webapp"
+        })))
+        .mount(&e.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/apps/{app_id}/publish")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&e.server)
+        .await;
+    let err = e
+        .ruum(&["app", "publish", "/Projects/planner", ".."])
+        .await
+        .unwrap_err();
+    assert_eq!(ruum_cli::exit_code(&err), 2);
+    assert!(
+        e.requests("POST", &format!("/v1/apps/{app_id}/publish"))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pagination_stops_on_repeating_cursor_and_page_cap() {
+    let e = env().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/nodes/{PROJECTS}/children")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [], "next_cursor": "repeat"
+        })))
+        .mount(&e.server)
+        .await;
+    let err = e.ruum(&["ls", "/Projects"]).await.unwrap_err();
+    assert!(ruum_cli::report(&err).contains("repeated"), "{err:#}");
+    assert_eq!(
+        e.requests("GET", &format!("/v1/nodes/{PROJECTS}/children"))
+            .await
+            .len(),
+        2
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/v1/changes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [], "has_more": true, "next_cursor": "repeat"
+        })))
+        .mount(&e.server)
+        .await;
+    let err = e.ruum(&["changes"]).await.unwrap_err();
+    assert!(ruum_cli::report(&err).contains("repeated"), "{err:#}");
+    assert_eq!(e.requests("GET", "/v1/changes").await.len(), 2);
+
+    // Distinct cursors stop at the configured page cap.
+    let capped_srv = MockServer::start().await;
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter_clone = counter.clone();
+    Mock::given(method("GET"))
+        .and(path("/v1/items"))
+        .respond_with(move |_r: &Request| {
+            let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "items": [], "next_cursor": format!("c{n}")
+            }))
+        })
+        .mount(&capped_srv)
+        .await;
+    let mut client = ruum_cli::client::Client::with_user_token(&capped_srv.uri(), "tok").unwrap();
+    let err = client
+        .all_pages_capped("/v1/items", &[], 3)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("3 pages"), "{err:#}");
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn upload_refuses_out_of_bounds_chunking_params() {
+    let e = env().await;
+    let local = e.dir.path().join("doc.txt");
+    std::fs::write(&local, b"hello world").unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v1/nodes/by-path/Projects/doc.txt"))
+        .respond_with(not_found())
+        .mount(&e.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/uploads/params"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "fastcdc-2020-bad",
+            "algorithm": "fastcdc-2020",
+            "min_size": 0,
+            "avg_size": 32768,
+            "max_size": 65536
+        })))
+        .mount(&e.server)
+        .await;
+
+    let err = e
+        .ruum(&["upload", &local.display().to_string(), "/Projects"])
+        .await
+        .unwrap_err();
+    assert!(
+        ruum_cli::report(&err).contains("unsupported chunking sizes"),
+        "{err:#}"
+    );
+}
