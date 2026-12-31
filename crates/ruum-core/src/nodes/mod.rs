@@ -14,6 +14,8 @@
 //!   member link is made, or moved into another folder. A copy of a member link by a caller
 //!   without `share` on the target becomes a shortcut. Trash deletes the tuple; restore brings
 //!   it back; purge of the link or of the target deletes it.
+//! - Large moves, restores and copies have a limit: how many run at once for one person and in one
+//!   space ([`large`]).
 //! - Trash (section 5.2): members with `manage` see and restore a trashed root for the plan's
 //!   `trash_days`; tenant admins until `admin_restore_days`. Purge needs `manage`, and on plans
 //!   where `admin_restore_days > trash_days` (team plans) also the tenant role `admin`.
@@ -35,6 +37,7 @@
 //!   [`NodeStore::set_typed_hooks`]; without hooks it writes no delivery and refuses to copy a
 //!   typed node.
 
+pub mod large;
 pub mod memory;
 pub mod postgres;
 pub mod repair;
@@ -62,6 +65,7 @@ use crate::paging::{Page, PageRequest};
 use crate::providers::HookKind;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use time::OffsetDateTime;
 
 /// The longest allowed node name, in characters (Unicode code points) after NFC. The same unit
@@ -391,6 +395,15 @@ pub trait TypedHooks: Send + Sync {
     }
 }
 
+/// What [`NodeStore::admit`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeWork {
+    /// A move to another folder.
+    Move,
+    /// A copy.
+    Copy,
+}
+
 /// The node tree. Every method filters by `ctx.tenant` and checks permissions through
 /// [`crate::authz::Authz`].
 #[async_trait]
@@ -505,6 +518,37 @@ pub trait NodeStore: Send + Sync {
     async fn move_node(&self, ctx: &Context, id: NodeId, req: MoveRequest)
     -> Result<Written<Node>>;
     async fn copy(&self, ctx: &Context, id: NodeId, req: CopyRequest) -> Result<Written<Node>>;
+    /// Asks for the place of a move of `id` to another folder, or of a copy of it ([`large`]),
+    /// before work of several steps changes anything: `429` when a large one has no place now.
+    /// Needs the right on `id` that the operation needs (a move also of a node in the trash: the
+    /// work may restore it first). The holder keeps the answer until the work ends, and gives it to
+    /// [`Self::move_admitted`] or [`Self::copy_admitted`]. A store without the limit admits all.
+    async fn admit(&self, ctx: &Context, id: NodeId, work: LargeWork) -> Result<large::Admission> {
+        let _ = (id, work);
+        Ok(large::Admission::small(ctx))
+    }
+    /// [`Self::move_node`]; with `held` as a step of admitted work ([`large::Admission`]).
+    async fn move_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: MoveRequest,
+        held: Option<&large::Admission>,
+    ) -> Result<Written<Node>> {
+        let _ = held;
+        self.move_node(ctx, id, req).await
+    }
+    /// [`Self::copy`]; with `held` as a step of admitted work ([`large::Admission`]).
+    async fn copy_admitted(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&large::Admission>,
+    ) -> Result<Written<Node>> {
+        let _ = held;
+        self.copy(ctx, id, req).await
+    }
     /// Moves a node (and its subtree) to the trash. `if_revision` is the `If-Match` revision.
     async fn trash(
         &self,
@@ -565,6 +609,23 @@ pub trait NodeStore: Send + Sync {
     /// The ancestors of a node, root first, without the node. No permission check: for
     /// [`crate::authz::require`] (scope subtrees) and the changes feed.
     async fn ancestors(&self, ctx: &Context, id: NodeId) -> Result<Vec<NodeId>>;
+    /// Which of `ids` are `root` or below it, live or in the trash. An ID that is not in the
+    /// tenant is not. No permission check: for [`crate::authz::in_scope_subtree_bulk`]. The
+    /// Postgres store answers with one query for all IDs; the default asks for each.
+    async fn inside(&self, ctx: &Context, root: NodeId, ids: &[NodeId]) -> Result<HashSet<NodeId>> {
+        let mut inside = HashSet::new();
+        for id in ids {
+            let below = match self.ancestors(ctx, *id).await {
+                Ok(up) => *id == root || up.contains(&root),
+                Err(e) if rules::is_not_found(&e) => false,
+                Err(e) => return Err(e),
+            };
+            if below {
+                inside.insert(*id);
+            }
+        }
+        Ok(inside)
+    }
     /// Whether a node of the context's tenant is in the trash (its own `trashed_at`; a trash
     /// marks the whole subtree). No permission check: for the runtime API's check that an app
     /// still serves (card R-3). `not_found` when the node does not exist in the tenant. Stores

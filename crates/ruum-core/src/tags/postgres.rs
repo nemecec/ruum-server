@@ -76,6 +76,26 @@ async fn live_pairs(
         .collect())
 }
 
+/// The nodes with the tag, live and in the trash, without the hidden tombstones of purged typed
+/// nodes (their trash root is the root of the tenant).
+async fn tagged_nodes(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    tag: TagId,
+) -> Result<Vec<NodeId>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "select n.id from node_tags nt \
+         join nodes n on n.tenant_id = nt.tenant_id and n.id = nt.node_id \
+         where nt.tenant_id = $1 and nt.tag_id = $2 and n.trash_root is distinct from ( \
+             select r.id from nodes r where r.tenant_id = $1 and r.parent_id is null)",
+    )
+    .bind(tenant.0)
+    .bind(tag.0)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(NodeId).collect())
+}
+
 /// The Postgres store.
 pub struct PgTagStore {
     pool: PgPool,
@@ -152,15 +172,22 @@ impl PgTagStore {
         let pairs = live_pairs(&mut c, ctx.tenant, Some(id)).await?;
         c.commit().await?;
         let caller = self.caller(ctx).await?;
-        if !caller.sees_all
-            && !(to_link && caller.links_unseen(ctx, &tag))
-            && !rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs)
+        if caller.sees_all
+            || rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs)
                 .await?
                 .contains(&id)
         {
-            return Err(rules::tag_not_found());
+            return Ok((tag, caller));
         }
-        Ok((tag, caller))
+        if to_link && caller.links_unseen(ctx, &tag) {
+            let mut c = begin_tenant(&self.pool, ctx.tenant).await?;
+            let items = tagged_nodes(&mut c, ctx.tenant, id).await?;
+            c.commit().await?;
+            if rules::sees_every(&*self.authz, &*self.nodes, ctx, &items).await? {
+                return Ok((tag, caller));
+            }
+        }
+        Err(rules::tag_not_found())
     }
 
     /// Attaches or detaches in one transaction; `None` when nothing changed.

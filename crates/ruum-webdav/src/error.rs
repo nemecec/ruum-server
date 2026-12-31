@@ -43,7 +43,12 @@ pub(crate) fn response(e: &Error) -> Response<Body> {
             StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
         }
     };
-    json(status, &api)
+    let mut res = json(status, &api);
+    if let Some(secs) = api.retry_after {
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    }
+    res
 }
 
 /// An answer with a status and the JSON error body.
@@ -63,4 +68,21 @@ pub(crate) fn status(status: StatusCode) -> Response<Body> {
     let mut res = Response::new(Body::empty());
     *res.status_mut() = status;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruum_core::ApiError;
+
+    /// An answer that says "not now" says when to come back, as the API does.
+    #[test]
+    fn a_limit_answers_429_with_retry_after() {
+        let limit = ApiError::new(ErrorCode::RateLimited, "x").with_retry_after(5);
+        let res = response(&Error::Api(limit));
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "5");
+        let res = response(&Error::permission_denied());
+        assert!(!res.headers().contains_key(header::RETRY_AFTER));
+    }
 }

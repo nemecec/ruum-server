@@ -437,6 +437,84 @@ async fn a_wildcard_on_an_app_shows_the_node_to_nobody() {
     assert!(!own_view(&w.authz, &subject, app).await.unwrap());
 }
 
+/// An engine that answers bulk checks with `more` answers more (or less) than it was asked for.
+struct Miscounts<'a> {
+    inner: &'a MemoryAuthz,
+    more: isize,
+}
+
+#[async_trait]
+impl Authz for Miscounts<'_> {
+    async fn check(
+        &self,
+        s: &SubjectRef,
+        p: &str,
+        o: &ObjectRef,
+        at: Option<&ConsistencyToken>,
+    ) -> Result<bool> {
+        self.inner.check(s, p, o, at).await
+    }
+    async fn check_bulk(&self, s: &SubjectRef, p: &str, o: &[ObjectRef]) -> Result<Vec<bool>> {
+        let mut answers = self.inner.check_bulk(s, p, o).await?;
+        answers.resize(answers.len().saturating_add_signed(self.more), true);
+        Ok(answers)
+    }
+    async fn write(&self, u: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
+        self.inner.write(u).await
+    }
+    async fn read(&self, o: &ObjectRef) -> Result<Vec<Relationship>> {
+        self.inner.read(o).await
+    }
+    async fn find(
+        &self,
+        object_type: &str,
+        object_id: Option<&str>,
+        relation: &str,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<Relationship>> {
+        self.inner
+            .find(object_type, object_id, relation, subject, limit)
+            .await
+    }
+}
+
+/// Card HEAVYMOVE: a bulk check answers every question. Another number of answers is an error of
+/// the server, never a check that is left out.
+#[tokio::test]
+async fn a_bulk_check_answers_every_question() {
+    use crate::nodes::rules::{caller_view, require_share_targets};
+    let w = world(true).await;
+    // The member may share the first two; `private` is the last one, and the guest may not see it.
+    let ids = [w.projects, w.plan, w.private];
+    let objects = ids.map(ObjectRef::node);
+    let guest = user_ctx(&w, w.guest_manage);
+    let member = user_ctx(&w, w.member);
+    for more in [-1, 0, 1] {
+        let engine = Miscounts {
+            inner: &w.authz,
+            more,
+        };
+        let wrong = |r: Result<()>| match r {
+            Err(Error::Internal(_)) => true,
+            Ok(()) => false,
+            Err(e) => panic!("{e:?}"),
+        };
+        let subject = subject_of(&member);
+        let each = check_each(&engine, &subject, "share", &objects).await;
+        assert_eq!(wrong(each.map(drop)), more != 0);
+        let own = own_view_bulk(&engine, &subject, &objects).await;
+        assert_eq!(wrong(own.map(drop)), more != 0);
+        let views = caller_view(&engine, &w.nodes, &member, &ids).await;
+        assert_eq!(wrong(views.map(drop)), more != 0);
+        let may = require_share_targets(&engine, &w.nodes, &member, &ids).await;
+        assert_eq!(wrong(may), more != 0);
+        // The target that is refused stays refused, also when its answer is the missing one.
+        let may = require_share_targets(&engine, &w.nodes, &guest, &ids).await;
+        assert!(may.is_err());
+    }
+}
+
 /// Counts the calls and the tuples that [`own_view_bulk`] costs. `read` must not be called: it has
 /// no limit.
 struct Costs<'a> {

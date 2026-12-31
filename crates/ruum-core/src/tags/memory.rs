@@ -106,6 +106,21 @@ impl MemoryTagStore {
             .collect()
     }
 
+    /// The nodes with the tag, live and in the trash.
+    fn tagged_nodes(&self, tenant: TenantId, tag: TagId) -> Vec<NodeId> {
+        let links: Vec<NodeId> = self
+            .st()
+            .links
+            .iter()
+            .filter(|(t, g, _)| *t == tenant && *g == tag)
+            .map(|(_, _, n)| *n)
+            .collect();
+        links
+            .into_iter()
+            .filter(|n| self.nodes.has_node(tenant, *n))
+            .collect()
+    }
+
     /// The tag, if the caller sees it.
     async fn visible(&self, ctx: &Context, id: TagId) -> Result<(Tag, TagCaller)> {
         self.find(ctx, id, false).await
@@ -125,18 +140,25 @@ impl MemoryTagStore {
             .cloned()
             .ok_or_else(rules::tag_not_found)?;
         let caller = self.caller(ctx).await?;
-        if !caller.sees_all && !(to_link && caller.links_unseen(ctx, &tag)) {
-            let pairs: Vec<(TagId, NodeId)> = self
-                .live_pairs(ctx.tenant)
-                .into_iter()
-                .filter(|(g, _)| *g == id)
-                .collect();
-            let seen = rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs).await?;
-            if !seen.contains(&id) {
-                return Err(rules::tag_not_found());
+        if caller.sees_all {
+            return Ok((tag, caller));
+        }
+        let pairs: Vec<(TagId, NodeId)> = self
+            .live_pairs(ctx.tenant)
+            .into_iter()
+            .filter(|(g, _)| *g == id)
+            .collect();
+        let seen = rules::visible_tags(&*self.authz, &*self.nodes, ctx, &pairs).await?;
+        if seen.contains(&id) {
+            return Ok((tag, caller));
+        }
+        if to_link && caller.links_unseen(ctx, &tag) {
+            let items = self.tagged_nodes(ctx.tenant, id);
+            if rules::sees_every(&*self.authz, &*self.nodes, ctx, &items).await? {
+                return Ok((tag, caller));
             }
         }
-        Ok((tag, caller))
+        Err(rules::tag_not_found())
     }
 
     fn append(

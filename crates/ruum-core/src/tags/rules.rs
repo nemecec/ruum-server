@@ -117,9 +117,11 @@ impl TagCaller {
         check_scope_write(ctx)
     }
 
-    /// Whether the caller may attach and detach `tag` without seeing it on a node: this same actor
-    /// made the tag and may still write tags. A new tag is on no node yet, so a limited caller
-    /// could else never use a tag that it made.
+    /// Whether the caller may attach and detach `tag` without seeing it on a live node: this same
+    /// actor made the tag and may still write tags. A new tag is on no node yet, so a limited
+    /// caller could else never use a tag that it made. The stores also ask [`sees_every`]: when the
+    /// tag is on an item that the caller does not see, somebody else uses it, and it is hidden like
+    /// any other tag.
     ///
     /// The actor is the same principal acting for the same user. An agent does not get this for
     /// the tags of its user or of the user's other agents: its scope hides those from it.
@@ -184,6 +186,18 @@ pub async fn visible_tags(
         .filter(|(_, n)| seen.contains(n))
         .map(|(t, _)| *t)
         .collect())
+}
+
+/// Whether the caller sees every one of `items`, the nodes with a tag, live and in the trash (true
+/// for none).
+pub async fn sees_every(
+    authz: &dyn Authz,
+    nodes: &dyn NodeStore,
+    ctx: &Context,
+    items: &[NodeId],
+) -> Result<bool> {
+    let views = node_rules::caller_view(authz, nodes, ctx, items).await?;
+    Ok(views.iter().all(|v| v.role.is_some()))
 }
 
 /// The data of `tag.attached` and `tag.detached`.

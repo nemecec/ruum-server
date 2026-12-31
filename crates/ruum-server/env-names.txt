@@ -172,7 +172,9 @@ RUUM_KUBE_START_DEADLINE_SECS optional
 RUUM_DBENGINE_REQUIRE_POSTGRES test
 RUUM_SUITE_RLS test
 RUUM_TEST_LOG_CHILD test
+RUUM_MEASURE_COPIES test
 RUUM_MEASURE_FILES test
+RUUM_MEASURE_LINKS test
 
 # The telemetry role (card O-1b; crates/ruum-server/src/telemetry.rs). Off unless RUUM_TELEMETRY=on.
 RUUM_TELEMETRY optional

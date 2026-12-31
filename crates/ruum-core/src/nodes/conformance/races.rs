@@ -17,6 +17,8 @@ struct Gate {
     at: Mutex<Option<(&'static str, ObjectRef)>>,
     entered: Notify,
     release: Notify,
+    /// The permission of the bulk check to stop; taken by that call.
+    bulk: Mutex<Option<&'static str>>,
     /// The engine refuses a touch whose text has this word.
     refuse: Mutex<Option<&'static str>>,
 }
@@ -26,6 +28,7 @@ impl Gate {
         Arc::new(Self {
             inner: w.authz.clone(),
             at: Mutex::new(None),
+            bulk: Mutex::new(None),
             entered: Notify::new(),
             release: Notify::new(),
             refuse: Mutex::new(None),
@@ -84,6 +87,16 @@ impl Authz for Gate {
         permission: &str,
         objects: &[ObjectRef],
     ) -> Result<Vec<bool>> {
+        let stop = self
+            .bulk
+            .lock()
+            .unwrap()
+            .take_if(|p| *p == permission)
+            .is_some();
+        if stop {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         self.inner.check_bulk(subject, permission, objects).await
     }
     async fn write(&self, updates: Vec<RelationshipUpdate>) -> Result<ConsistencyToken> {
@@ -103,6 +116,9 @@ impl Authz for Gate {
     }
 }
 
+/// An operation of these tests with more items than this is large (`large`).
+const LARGE: usize = 20;
+
 async fn memory_world() -> (World, Arc<Gate>, Arc<dyn NodeStore>) {
     let w = World::new();
     w.seed().await;
@@ -111,6 +127,7 @@ async fn memory_world() -> (World, Arc<Gate>, Arc<dyn NodeStore>) {
     nodes.set_tenants(w.tenants.clone());
     nodes.root_created(&tenant(w.a, w.root), w.owner);
     nodes.root_created(&tenant(w.b, w.root_b), w.owner_b);
+    nodes.large_turns().set_from(LARGE);
     (w, gate, Arc::new(nodes))
 }
 
@@ -120,6 +137,7 @@ async fn postgres_world(pool: &PgPool) -> (World, Arc<Gate>, Arc<dyn NodeStore>)
     seed_pg(pool, &w).await;
     let gate = Gate::new(&w);
     let nodes = postgres::PgNodeStore::new(pool.clone(), gate.clone());
+    nodes.large_turns().set_from(LARGE);
     (w, gate, Arc::new(nodes))
 }
 
@@ -230,6 +248,87 @@ async fn a_purge_spares_a_restored_item(
         assert_eq!(code(restored), "404");
         assert_eq!(code(s.get(&m, n).await), "404");
     }
+}
+
+/// A large move, restore or copy holds its place from before the checks of its targets until it
+/// ends, also when its request is dropped in the middle.
+async fn a_large_operation_holds_its_place(w: World, gate: Arc<Gate>, s: Arc<dyn NodeStore>) {
+    let m = w.user(w.member);
+    let from = make(&s, &m, folder(w.root, "From")).await;
+    let dest = make(&s, &m, folder(w.root, "To")).await;
+    let target = make(&s, &m, folder(w.root, "Targets")).await;
+    let mut large = Vec::new();
+    for name in ["A", "B"] {
+        let f = make(&s, &m, folder(from, name)).await;
+        for i in 0..=LARGE {
+            let t = make(&s, &m, file(target, &format!("{name}{i}"))).await;
+            make(&s, &m, link(f, &format!("l{i}"), LinkKind::Member, t)).await;
+        }
+        large.push(f);
+    }
+    let (a, b) = (large[0], large[1]);
+    let run = |what: &'static str, id: NodeId| {
+        let (s, m) = (s.clone(), m.clone());
+        async move {
+            let on_conflict = OnConflict::Rename;
+            let name = None;
+            let parent_id = dest;
+            code(match what {
+                "move" => s.move_node(&m, id, to(dest, None)).await,
+                "copy" => {
+                    let req = CopyRequest {
+                        parent_id,
+                        name,
+                        on_conflict,
+                    };
+                    s.copy(&m, id, req).await
+                }
+                _ => {
+                    let req = RestoreRequest {
+                        parent_id: Some(dest),
+                        on_conflict,
+                        if_revision: None,
+                    };
+                    s.restore(&m, id, req).await
+                }
+            })
+        }
+    };
+    for what in ["copy", "move", "restore"] {
+        if what == "restore" {
+            s.move_node(&m, a, to(from, None)).await.unwrap();
+            s.trash(&m, a, None).await.unwrap();
+        }
+        // Dropped in the middle: nothing is changed, and the place is free again.
+        for dropped in [true, false] {
+            *gate.bulk.lock().unwrap() = Some("share");
+            let task = tokio::spawn(run(what, a));
+            tokio::time::timeout(Duration::from_secs(30), gate.entered.notified())
+                .await
+                .expect("the operation checks its targets in bulk");
+            assert_eq!(run("copy", b).await, "429", "{what}");
+            if dropped {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                gate.release.notify_one();
+                assert_eq!(task.await.unwrap(), "ok", "{what}");
+            }
+        }
+        assert_eq!(run("copy", b).await, "ok", "after the {what}");
+    }
+}
+
+#[tokio::test]
+async fn memory_a_large_operation_holds_its_place() {
+    let (w, gate, s) = memory_world().await;
+    a_large_operation_holds_its_place(w, gate, s).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_large_operation_holds_its_place(pool: PgPool) {
+    let (w, gate, s) = postgres_world(&pool).await;
+    a_large_operation_holds_its_place(w, gate, s).await;
 }
 
 #[tokio::test]

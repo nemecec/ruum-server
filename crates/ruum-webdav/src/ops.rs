@@ -13,8 +13,9 @@ use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::authz::{self, Permission};
 use ruum_core::error::{Error, ErrorCode};
+use ruum_core::nodes::large::Admission;
 use ruum_core::nodes::{
-    CopyRequest, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
+    CopyRequest, LargeWork, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,7 +99,8 @@ async fn delete(
 ///   tags. MOVE then trashes the source (`manage` on it). This is how editors save: they write
 ///   a temporary file and move it over the original.
 /// - Any other existing destination (a folder, or a file and a folder) is moved to the trash
-///   first (`manage` on it), and restored if the operation then fails.
+///   first (`manage` on it), and restored if the operation then fails. A large operation without a
+///   place (`ruum_core::nodes::large`) is refused before that.
 /// - With `Overwrite: F` an existing destination gives `412`.
 async fn copy_or_move(
     s: &Services,
@@ -164,15 +166,32 @@ async fn copy_or_move(
     // nothing.
     check_rights(s, ctx, &node, &parent, is_move).await?;
     let mut trashed = None;
+    let mut held = None;
     if let Some(old) = &existing {
         require(s, ctx, old, Permission::Manage).await?;
         // The old destination must not hold the source (MOVE /a/b/c onto /a/b).
         if s.nodes.ancestors(ctx, node.id).await?.contains(&old.id) {
             return Ok(status(StatusCode::FORBIDDEN));
         }
+        // The place of a large move or copy, before the trash and until the end, so the limit
+        // refuses it before anything changes.
+        let work = match is_move {
+            true if node.parent_id == Some(parent.id) => None,
+            true => Some(LargeWork::Move),
+            false if depth_zero && node.kind == NodeKind::Folder => None,
+            false => Some(LargeWork::Copy),
+        };
+        if let Some(work) = work {
+            held = Some(s.nodes.admit(ctx, node.id, work).await?);
+        }
         trashed = Some(s.nodes.trash(ctx, old.id, Some(old.revision)).await?.value);
     }
-    let result = run(s, ctx, &node, &parent, name, is_move, depth_zero).await;
+    let to = Target {
+        parent: &parent,
+        name,
+        held: held.as_ref(),
+    };
+    let result = run(s, ctx, &node, to, is_move, depth_zero).await;
     if let Err(e) = result {
         if let Some(old) = trashed {
             // Put the old destination back, so a failed overwrite deletes nothing.
@@ -201,16 +220,23 @@ async fn copy_or_move(
     }))
 }
 
-/// The node operation of MOVE or COPY to `parent`/`name`, once the destination is free.
+/// Where MOVE or COPY puts the node, and the place that it holds when it freed the destination.
+struct Target<'a> {
+    parent: &'a Node,
+    name: String,
+    held: Option<&'a Admission>,
+}
+
+/// The node operation of MOVE or COPY, once the destination is free.
 async fn run(
     s: &Services,
     ctx: &Context,
     node: &Node,
-    parent: &Node,
-    name: String,
+    to: Target<'_>,
     is_move: bool,
     depth_zero: bool,
 ) -> ruum_core::Result<()> {
+    let Target { parent, name, held } = to;
     let new_name = (name != node.name).then_some(name.clone());
     if is_move {
         if node.parent_id == Some(parent.id) {
@@ -221,7 +247,7 @@ async fn run(
             }
         } else {
             s.nodes
-                .move_node(
+                .move_admitted(
                     ctx,
                     node.id,
                     MoveRequest {
@@ -230,6 +256,7 @@ async fn run(
                         on_conflict: OnConflict::Fail,
                         if_revision: Some(node.revision),
                     },
+                    held,
                 )
                 .await?;
         }
@@ -249,7 +276,7 @@ async fn run(
             .await?;
     } else {
         s.nodes
-            .copy(
+            .copy_admitted(
                 ctx,
                 node.id,
                 CopyRequest {
@@ -257,6 +284,7 @@ async fn run(
                     name: Some(name),
                     on_conflict: OnConflict::Fail,
                 },
+                held,
             )
             .await?;
     }
