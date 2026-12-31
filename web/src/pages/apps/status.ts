@@ -2,7 +2,7 @@
 // APP-13). People see steps, previews, versions and "Live"; never stages, deployments or
 // environments.
 
-import type { BadgeTone } from '../../ui'
+import { shownName, type BadgeTone } from '../../ui'
 import { currentIntl, t, type MessageKey } from '../../i18n'
 import type { App, Deployment, LogRecord, Stage } from './api'
 import { stepWaitingFor } from './stepErrors'
@@ -23,7 +23,7 @@ const stepKeys: Record<string, MessageKey> = {
 
 export function stepName(name: string): string {
   const key = stepKeys[name]
-  return key ? t(key) : name
+  return key ? t(key) : shownName(name)
 }
 
 /**
@@ -80,7 +80,7 @@ export function deploymentBadge(d: Deployment): { tone: BadgeTone; text: string 
     case 'superseded':
       return d.environment === 'preview' ? { tone: 'neutral', text: t('apps.badge.ended') } : null
     default:
-      return { tone: 'neutral', text: d.state }
+      return { tone: 'neutral', text: shownName(d.state) }
   }
 }
 
@@ -100,7 +100,7 @@ export function appBadge(app: App): { tone: BadgeTone; text: string } {
     case 'failed':
       return { tone: 'danger', text: t('apps.status.failed') }
     default:
-      return { tone: 'neutral', text: app.status.state }
+      return { tone: 'neutral', text: shownName(app.status.state) }
   }
 }
 
@@ -113,9 +113,10 @@ export function versionNumbers(live: Deployment[]): Map<string, number> {
   return new Map(ordered.map((d, i) => [d.id, i + 1]))
 }
 
-/** The name of a preview: its label, else "Preview of 14:05" (names table). */
+/** The name of a preview as shown: its label with hidden characters marked, else "Preview of 14:05". */
 export function previewName(d: Deployment, time: (iso: string) => string): string {
-  return d.label?.trim() || t('apps.preview.unnamed', { time: time(d.created_at) })
+  const label = d.label?.trim()
+  return label ? shownName(label) : t('apps.preview.unnamed', { time: time(d.created_at) })
 }
 
 // Step progress (card UX-4, docs/ux/apps/components.md 4.30, rule R5): numbers, times, the summary

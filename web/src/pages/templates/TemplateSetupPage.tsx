@@ -21,7 +21,9 @@ import {
   ListRow,
   Note,
   PageBody,
+  revealHidden,
   Row,
+  shownName,
   Skeleton,
   Stack,
   Step,
@@ -45,7 +47,7 @@ const stateTone: Record<TemplateSetup['state'], BadgeTone> = {
 }
 
 function stepLabel(step: TemplateSetupStep): string {
-  return t('templates.setup.step', { kind: step.kind, name: step.name })
+  return t('templates.setup.step', { kind: step.kind, name: shownName(step.name) })
 }
 
 function useLiveSetup(setupId: string, initial: TemplateSetup | undefined) {
@@ -92,8 +94,8 @@ export function TemplateSetupPage() {
   const live = useLiveSetup(setupId, initial)
   const setup = live.setup
 
-  const projectName = passed?.projectName ?? setup?.steps.find((s) => s.kind === 'folder')?.name ?? t('templates.setup.defaultProject')
-  const templateLabel = passed?.templateName ?? setup?.template_id ?? ''
+  const projectName = shownName(passed?.projectName ?? setup?.steps.find((s) => s.kind === 'folder')?.name ?? t('templates.setup.defaultProject'))
+  const templateLabel = shownName(passed?.templateName ?? setup?.template_id ?? '')
 
   if (!setup && live.error) {
     return (
@@ -142,7 +144,7 @@ export function TemplateSetupPage() {
         </Toolbar>
 
         <Text tone="muted" size="sm">
-          {t('templates.setup.subtitle', { template: templateLabel, version: shownTemplateVersion(setup.template_version) })}
+          {t('templates.setup.subtitle', { template: templateLabel, version: shownName(shownTemplateVersion(setup.template_version)) })}
         </Text>
 
         <ErrorNote error={live.pollError} />
@@ -161,7 +163,7 @@ export function TemplateSetupPage() {
                   current={step.state === 'running'}
                 >
                   {step.message && (
-                    <Note tone={step.state === 'failed' ? 'danger' : 'info'}>{step.message}</Note>
+                    <Note tone={step.state === 'failed' ? 'danger' : 'info'}>{revealHidden(step.message)}</Note>
                   )}
                 </Step>
               ))}
@@ -182,7 +184,7 @@ export function TemplateSetupPage() {
                       <List aria-label={t('templates.setup.openPlaceholdersLabel')}>
                         {setup.open_placeholders.map((role) => (
                           <ListRow key={role}>
-                            <Text as="span">{t('templates.setup.openPlaceholder', { role })}</Text>
+                            <Text as="span">{t('templates.setup.openPlaceholder', { role: shownName(role) })}</Text>
                           </ListRow>
                         ))}
                       </List>

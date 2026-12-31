@@ -119,11 +119,11 @@ function AppView({ data, tab, approvalId, tenantId, reload }: { data: AppData; t
         <Crumb>
           <Link to={tenantPath(tenantId, 'apps')}>{t('apps.title')}</Link>
         </Crumb>
-        <CurrentCrumb>{app.node.name}</CurrentCrumb>
+        <CurrentCrumb>{shownName(app.node.name)}</CurrentCrumb>
       </Breadcrumbs>
       <Toolbar>
         <Row gap={3}>
-          <h1>{app.node.name}</h1>
+          <h1>{shownName(app.node.name)}</h1>
           <span role="status">
             <Badge tone={badge.tone}>{badge.text}</Badge>
           </span>
@@ -234,7 +234,7 @@ function OverviewTab(props: {
       <AppApprovalsInbox app={app} approvals={pendingApprovals} onReview={props.onReviewApproval} />
       {!live && (
         <Note>
-          {t('apps.notLive', { name: app.node.name })}
+          {t('apps.notLive', { name: shownName(app.node.name) })}
           {props.onDeploy && previews.length === 0 && !searching(older) && (
             <>
               {' '}
@@ -245,7 +245,7 @@ function OverviewTab(props: {
           )}
         </Note>
       )}
-      {app.status.state === 'updating' && <Note role="status">{t('apps.publishing', { name: app.node.name })}</Note>}
+      {app.status.state === 'updating' && <Note role="status">{t('apps.publishing', { name: shownName(app.node.name) })}</Note>}
       <ManifestAccessOfSpace app={app} onChanged={props.onChanged} />
       <Facts>
         <Fact label={t('apps.fact.live')}>
@@ -287,7 +287,7 @@ function OverviewTab(props: {
                 <ListRow key={issue.node.id}>
                   <Row gap={2}>
                     <IssueStatusBadges issue={issue} />
-                    <Link to={issuePath(tenantId, issue.node.id)}>{issue.content.title}</Link>
+                    <Link to={issuePath(tenantId, issue.node.id)}>{shownName(issue.content.title)}</Link>
                   </Row>
                   {issue.counts && (
                     <Text as="span" tone="muted" size="sm" numeric>
@@ -428,7 +428,7 @@ function DeploymentList(props: { items: Deployment[]; numbers: Map<string, numbe
               <DeploymentActions d={d} app={app} numbers={numbers} onChanged={props.onChanged} />
             </Row>
             <Text tone="muted" size="sm">
-              {d.environment === 'live' && d.label ? `${d.label} · ` : ''}
+              {d.environment === 'live' && d.label ? `${shownName(d.label)} · ` : ''}
               <span title={formatDate(d.published_at ?? d.created_at)}>
                 {d.environment === 'live' && d.published_at ? t('apps.fact.published', { when: formatWhen(d.published_at) }) : formatWhen(d.created_at)}
               </span>
@@ -517,7 +517,7 @@ export function PublishDialog(props: {
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
   // The new live deployment is a new version of the app node: the next number.
   const next = Math.max(0, ...numbers.values()) + 1
-  const name = shownName(deploymentTitle(d, numbers))
+  const name = deploymentTitle(d, numbers)
   const appName = shownName(app.node.name)
   const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
 
@@ -684,9 +684,9 @@ export function PublishDialog(props: {
             <Stack gap={2}>
               <Text>{t('apps.publish.publicNotYet', { app: appName })}</Text>
               {blockedReason === 'not_approved' ? (
-                <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
+                <Text>{t('apps.error.publicNotApproved', { space: shownName(tenant.name) })}</Text>
               ) : blockedReason === 'not_admin' ? (
-                <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
+                <Text>{t('apps.error.publicNotOwner', { space: shownName(tenant.name) })}</Text>
               ) : blockedReason === 'no_manage' ? (
                 <Text>{t('apps.changes.publicNoManage')}</Text>
               ) : blockedReason === 'by_agent' ? (
@@ -722,7 +722,7 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
   const last = deployments[0]
   const fromFolder = last ? (last.source.kind === 'folder' ? last.source.node_id : null) : (app.node.parent_id ?? null)
   return (
-    <Dialog title={t('apps.preview.make.title', { name: app.node.name })} open onClose={() => !busy && onClose()}>
+    <Dialog title={t('apps.preview.make.title', { name: shownName(app.node.name) })} open onClose={() => !busy && onClose()}>
       <Stack
         as="form"
         gap={4}

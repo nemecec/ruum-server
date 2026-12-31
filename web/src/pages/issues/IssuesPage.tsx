@@ -5,7 +5,7 @@ import { Link, useSearchParams } from 'react-router'
 import { useApi } from '../../api/useApi'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { t } from '../../i18n'
-import { Breadcrumbs, Crumb, CurrentCrumb, Stack } from '../../ui'
+import { Breadcrumbs, Crumb, CurrentCrumb, shownName, Stack } from '../../ui'
 import { loadAncestors } from '../files/api'
 import { loadTargetFolder } from './api'
 import { canFileInFolder } from './helpers'
@@ -41,7 +41,7 @@ export function IssuesPage() {
       {ancestors.length > 0 && (
         <Breadcrumbs>
           {ancestors.map((a) => {
-            const label = a.parent_id ? a.name : t('shell.nav.files')
+            const label = a.parent_id ? shownName(a.name) : t('shell.nav.files')
             return (
               <Crumb key={a.id}>
                 <Link to={a.parent_id ? tenantPath(tenant.id, 'files', a.id) : tenantPath(tenant.id, 'files')}>{label}</Link>
@@ -51,7 +51,7 @@ export function IssuesPage() {
           <CurrentCrumb>{t('issues.title')}</CurrentCrumb>
         </Breadcrumbs>
       )}
-      <h1>{within && folder?.parent_id ? t('issues.folderTitle', { folder: folder.name }) : t('issues.title')}</h1>
+      <h1>{within && folder?.parent_id ? t('issues.folderTitle', { folder: shownName(folder.name) }) : t('issues.title')}</h1>
       <IssuesView
         tenantId={tenant.id}
         within={within}

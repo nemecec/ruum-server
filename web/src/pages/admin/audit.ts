@@ -1,6 +1,7 @@
 import type { Schemas } from '../../api/client'
 import { formatDay, memberRoleLabels } from '../../components/format'
 import { t, type MessageKey } from '../../i18n'
+import { shownName } from '../../ui'
 
 /** Readable names of the activity log's actions (ia.md: "Activity log"; never the dotted name). */
 const actions: Record<string, MessageKey> = {
@@ -68,7 +69,7 @@ const str = (v: unknown) => (typeof v === 'string' && v ? v : null)
 /** The strings of a list in an entry's data ("planner, orchard"), or `null` when it has none. */
 const strList = (v: unknown) => {
   const items = Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []
-  return items.length ? items.join(', ') : null
+  return items.length ? items.map(shownName).join(', ') : null
 }
 
 /**
@@ -76,7 +77,10 @@ const strList = (v: unknown) => {
  * (`data.slug`), or the moved pages added and removed (`data.added`, `data.removed`).
  */
 function addressObject(a: Schemas['AuditEntry'], d: Record<string, unknown>): string | null {
-  if (a.action === 'app.address_reused') return str(d.slug)
+  if (a.action === 'app.address_reused') {
+    const slug = str(d.slug)
+    return slug ? shownName(slug) : null
+  }
   if (a.action !== 'app.address_moved') return null
   const added = strList(d.added)
   const removed = strList(d.removed)
@@ -115,16 +119,15 @@ function planText(after: string, keptUntil: string | null): string {
 /** "moved Plan.pdf", "invited ann@example.com": the action and its object in plain words. */
 export function auditText(a: Schemas['AuditEntry']): string {
   const key = actions[a.action]
-  const verb = key ? t(key) : a.action.replace(/[._]/g, ' ')
+  const verb = key ? t(key) : shownName(a.action.replace(/[._]/g, ' '))
   const d = a.data ?? {}
   // A Ruum admin's plan change (card PLAN-ADMIN): the new plan by its name, and the day until
   // which older versions stay when the plan keeps fewer (card PLAN-2, T-316: the notice before
   // versions are deleted).
   const plan = a.action === 'platform.plan_changed' && str(d.after) ? planText(str(d.after)!, str(d.versions_kept_until)) : null
-  const object =
-    plan ??
-    addressObject(a, d as Record<string, unknown>) ??
+  const rawObject =
     str(d.name) ?? str(d.new_name) ?? str(d.node_name) ?? str(d.email) ?? str(d.agent_name) ?? str(d.tag_name) ?? str(d.label) ?? null
+  const object = plan ?? addressObject(a, d as Record<string, unknown>) ?? (rawObject ? shownName(rawObject) : null)
   const joins = joined.has(a.action)
   if (object) return t(joins ? 'audit.text.joined' : 'audit.text.colon', { verb, object })
   if (a.target_type === 'node') return t(joins ? 'audit.text.joined' : 'audit.text.colon', { verb, object: t('audit.anItem') })
@@ -156,12 +159,16 @@ function granteeText(g: unknown, ctx: AuditContext): string | null {
   if (!g || typeof g !== 'object') return null
   const x = g as Record<string, unknown>
   switch (x.type) {
-    case 'user':
-      return (typeof x.id === 'string' ? ctx.person(x.id) : undefined) ?? str(x.display_name) ?? str(x.email) ?? t('audit.aPerson')
-    case 'email':
-      return str(x.email)
+    case 'user': {
+      const raw = (typeof x.id === 'string' ? ctx.person(x.id) : undefined) ?? str(x.display_name) ?? str(x.email)
+      return raw ? shownName(raw) : t('audit.aPerson')
+    }
+    case 'email': {
+      const raw = str(x.email)
+      return raw ? shownName(raw) : null
+    }
     case 'tenant_members':
-      return t('audit.everyone', { space: ctx.spaceName })
+      return t('audit.everyone', { space: shownName(ctx.spaceName) })
     default:
       return null
   }
@@ -190,19 +197,19 @@ function granteeKind(g: unknown, ctx: AuditContext): string {
 export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditDetail | null {
   const d = (a.data ?? {}) as Record<string, unknown>
   const item = a.target_id ?? ''
-  const role = (v: unknown) => (typeof v === 'string' ? (roleWords[v] ? t(roleWords[v]) : v) : t('audit.role.some'))
+  const role = (v: unknown) => (typeof v === 'string' ? (roleWords[v] ? t(roleWords[v]) : shownName(v)) : t('audit.role.some'))
   // The role code (view, comment, edit, manage; `other` when unknown) beside the label, so a
   // translation can inflect the role itself (et "muutmise õiguse"); English uses the label.
   const code = (v: unknown) => (typeof v === 'string' && roleWords[v] ? v : 'other')
   // `whoKind` beside the name, so a translation can put the right case word before it.
   const whoValues = (g: unknown, who: string) => ({ who, whoKind: granteeKind(g, ctx) })
   const memberRole = (v: unknown) =>
-    typeof v === 'string' ? ((memberRoleLabels as Record<string, string>)[v] ?? v) : null
+    typeof v === 'string' ? ((memberRoleLabels as Record<string, string>)[v] ?? shownName(v)) : null
   switch (a.action) {
     case 'auth.login':
       // The first use of a session in a team space (decision 0003-4), or a sign-in at home.
       return d.via === 'session_first_use'
-        ? { key: 'audit.auth.firstUse', values: { space: ctx.spaceName }, item: null }
+        ? { key: 'audit.auth.firstUse', values: { space: shownName(ctx.spaceName) }, item: null }
         : { key: 'audit.auth.login', values: {}, item: null }
     case 'auth.logout':
       return { key: 'audit.auth.logout', values: {}, item: null }
@@ -215,15 +222,15 @@ export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditD
     case 'auth.app_password_used': {
       const name = (a.target_id && ctx.appPassword?.(a.target_id)) || null
       return name
-        ? { key: 'audit.appPassword.used', values: { name }, item: null }
+        ? { key: 'audit.appPassword.used', values: { name: shownName(name) }, item: null }
         : { key: 'audit.appPassword.used.unknown', values: {}, item: null }
     }
     case 'member.added': {
       if (d.via !== 'email_grant') return null
       const by = Array.isArray(d.granted_by) ? d.granted_by : []
       const first = by[0] as Record<string, unknown> | undefined
-      const who =
-        (first && typeof first.id === 'string' ? ctx.person(first.id) : undefined) ?? str(first?.display_name) ?? t('audit.aPerson')
+      const rawWho = (first && typeof first.id === 'string' ? ctx.person(first.id) : undefined) ?? str(first?.display_name)
+      const who = rawWho ? shownName(rawWho) : t('audit.aPerson')
       return { key: 'audit.member.viaEmailGrant', values: { who, more: Math.max(0, by.length - 1) }, item: null }
     }
     case 'grant.added': {
@@ -251,7 +258,8 @@ export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditD
         item,
       }
     case 'member.role_changed': {
-      const who = (a.target_id && ctx.person(a.target_id)) ?? t('audit.aMember')
+      const rawWho = a.target_id ? ctx.person(a.target_id) : undefined
+      const who = rawWho ? shownName(rawWho) : t('audit.aMember')
       const from = memberRole(d.old_role)
       const to = memberRole(d.new_role)
       return from && to
@@ -260,7 +268,7 @@ export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditD
     }
     case 'member.removed': {
       const who = a.target_id ? ctx.person(a.target_id) : undefined
-      return who ? { key: 'audit.member.removed', values: { who }, item: null } : null
+      return who ? { key: 'audit.member.removed', values: { who: shownName(who) }, item: null } : null
     }
     case 'share_link.created':
     case 'share_link.revoked':
@@ -299,12 +307,13 @@ export function shortUserAgent(ua: string | null | undefined): string | null {
             : null
   if (browser && system) return t('audit.client.browserOn', { browser, system })
   if (browser) return browser
-  return ua.length > 60 ? `${ua.slice(0, 57)}...` : ua
+  return shownName(ua.length > 60 ? `${ua.slice(0, 57)}...` : ua)
 }
 
 /** The second line of an entry: where it came from ("192.0.2.1 · Firefox on macOS"); nothing without an IP or agent. */
 export function auditClient(a: Schemas['AuditEntry']): string | null {
+  const ip = a.ip ? shownName(a.ip) : null
   const ua = shortUserAgent(a.user_agent)
-  if (a.ip && ua) return t('audit.client', { ip: a.ip, agent: ua })
-  return a.ip ?? ua ?? null
+  if (ip && ua) return t('audit.client', { ip, agent: ua })
+  return ip ?? ua ?? null
 }

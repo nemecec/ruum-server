@@ -82,7 +82,7 @@ export function SearchPage() {
         <Loaded state={results}>
           {({ items }) =>
             items.length === 0 ? (
-              <EmptyState icon="search" title={t('search.none', { q })} />
+              <EmptyState icon="search" title={t('search.none', { q: shownName(q) })} />
             ) : (
               <>
                 <Text role="status" tone="muted">

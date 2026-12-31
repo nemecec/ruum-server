@@ -65,6 +65,7 @@
 
 import { t, type MessageKey } from '../../i18n'
 import { imageErrorKey } from '../../api/errors'
+import { shownName } from '../../ui'
 import type { Stage } from './api'
 
 /** The plain message of a failed step, and whether the page knew the error. */
@@ -154,10 +155,10 @@ export function stepProblem(s: Stage): StepProblem {
   const key = stepProblemKey(s)
   if (key === 'apps.error.secretMissing') {
     const name = detail(s, 'secret')
-    if (typeof name === 'string' && name) return { text: t('apps.error.secretMissingNamed', { name }), known: true }
+    if (typeof name === 'string' && name) return { text: t('apps.error.secretMissingNamed', { name: shownName(name) }), known: true }
   }
   if (key) return { text: t(key), known: true }
-  return { text: t('apps.stepError.unknown', { code: s.error?.code || s.name }), known: false }
+  return { text: t('apps.stepError.unknown', { code: shownName(s.error?.code || s.name) }), known: false }
 }
 
 /**

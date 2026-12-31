@@ -28,6 +28,7 @@ import {
   Row,
   SecretBox,
   Select,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -68,7 +69,7 @@ function externalPartnerApis(app: App): ExternalApiSpec[] {
 export function AppApiKeysTab({ app }: { app: App }) {
   const canManage = Boolean(app.my_permissions?.configure)
   if (!canManage) {
-    return <Note>{t('apps.apiKeys.noPermission', { app: app.node.name })}</Note>
+    return <Note>{t('apps.apiKeys.noPermission', { app: shownName(app.node.name) })}</Note>
   }
   return <ApiKeysManager app={app} />
 }
@@ -104,7 +105,7 @@ function ApiKeysManager({ app }: { app: App }) {
                     apiKey={k}
                     onRevoke={async () => {
                       await revokeAppApiKey(app.node.id, k.id)
-                      toast(t('apps.apiKeys.revoked', { name: k.name }))
+                      toast(t('apps.apiKeys.revoked', { name: shownName(k.name) }))
                       keys.reload()
                     }}
                   />
@@ -130,14 +131,15 @@ function ApiKeysManager({ app }: { app: App }) {
 function ApiKeyRow({ apiKey, onRevoke }: { apiKey: AppApiKey; onRevoke: () => Promise<void> }) {
   const revoked = Boolean(apiKey.revoked_at)
   const expired = !revoked && Date.parse(apiKey.expires_at) <= Date.now()
+  const keyName = shownName(apiKey.name)
   return (
     <ListRow block undone={revoked}>
       <Row justify="between">
         <Row gap={2}>
           <Text as="span" weight="strong">
-            {apiKey.name}
+            {keyName}
           </Text>
-          <Code>{apiKey.prefix}</Code>
+          <Code>{shownName(apiKey.prefix)}</Code>
           {revoked ? (
             <Badge tone="neutral">{t('apps.apiKeys.status.revoked')}</Badge>
           ) : expired ? (
@@ -150,8 +152,8 @@ function ApiKeyRow({ apiKey, onRevoke }: { apiKey: AppApiKey; onRevoke: () => Pr
           <ConfirmButton
             size="sm"
             label={t('apps.apiKeys.revoke')}
-            ariaLabel={t('apps.apiKeys.revoke.named', { name: apiKey.name })}
-            title={t('apps.apiKeys.revoke.title', { name: apiKey.name })}
+            ariaLabel={t('apps.apiKeys.revoke.named', { name: keyName })}
+            title={t('apps.apiKeys.revoke.title', { name: keyName })}
             message={t('apps.apiKeys.revoke.text')}
             confirmLabel={t('apps.apiKeys.revoke.confirm')}
             danger
@@ -161,8 +163,8 @@ function ApiKeyRow({ apiKey, onRevoke }: { apiKey: AppApiKey; onRevoke: () => Pr
       </Row>
       <Text tone="muted" size="sm">
         {t('apps.apiKeys.meta', {
-          api: apiKey.api,
-          scopes: apiKey.scopes.join(', '),
+          api: shownName(apiKey.api),
+          scopes: apiKey.scopes.map(shownName).join(', '),
           rate: formatNumber(apiKey.rate_limit_per_minute),
         })}
       </Text>
@@ -280,7 +282,7 @@ function CreateApiKeyDialog({
             <Select value={currentApi?.name ?? ''} onChange={(e) => onApiChange(e.target.value)}>
               {apis.map((a) => (
                 <option key={a.name} value={a.name}>
-                  {a.name}
+                  {shownName(a.name)}
                 </option>
               ))}
             </Select>
@@ -290,7 +292,7 @@ function CreateApiKeyDialog({
               {(currentApi?.scopes ?? []).map((scope) => (
                 <Checkbox
                   key={scope}
-                  label={scope}
+                  label={shownName(scope)}
                   checked={selectedScopes.includes(scope)}
                   onChange={(e) => toggleScope(scope, e.target.checked)}
                 />

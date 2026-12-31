@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import spec from '../../../contracts/openapi.yaml?raw'
 import { appErrorText } from '../pages/apps/AppError'
+import { stepProblem } from '../pages/apps/stepErrors'
 import { RuumApiError } from '../api/client'
 import { errorCopy, errorDetails, errorReference, errorText } from '../api/errors'
 
@@ -155,5 +156,32 @@ describe('error copy (copy.md section 4)', () => {
     const u = new RuumApiError(502, { code: 'upstream_broke' as never, message: 'the upstream at 10.0.0.1 broke' })
     expect(errorText(u)).not.toMatch(/upstream|10\.0/)
     expect(errorDetails(u)).toBe('Code: upstream_broke (502)')
+  })
+
+  it("shows Ruum's own message as it is, with the space that groups digits", () => {
+    const own = new Error('Kuni 10\u00A0000 faili')
+    expect(errorText(own)).toBe(own.message)
+    expect(errorDetails(own)).toBe(own.message)
+  })
+
+  it('marks hidden and direction characters in app error text, step errors and error details', () => {
+    const raw = 'x\u202Egnp.exe'
+    const shown = 'x⟨U+202E⟩gnp.exe'
+    expect(appErrorText(new RuumApiError(403, { code: 'permission_denied', message: 'no', hint: 'public_apps_not_allowed' }), raw)).toContain(shown)
+    expect(appErrorText(new RuumApiError(409, { code: 'conflict', message: 'no', hint: 'secret_missing', details: { secret: raw } }), '')).toContain(shown)
+    expect(appErrorText(new RuumApiError(422, { code: 'validation_failed', message: 'no', hint: 'manifest_missing' }), '', true, raw)).toContain(shown)
+    expect(
+      stepProblem({
+        name: 'start',
+        state: 'failed',
+        message: null,
+        error: { code: 'conflict', hint: 'secret_missing', details: { secret: raw } },
+        started_at: null,
+        finished_at: null,
+      }).text,
+    ).toContain(shown)
+    expect(errorDetails(new RuumApiError(400, { code: 'bad_request', message: `bad ${raw}`, hint: `try ${raw}` }))).toBe(
+      `Code: bad_request (400)\nbad ${shown}\ntry ${shown}`,
+    )
   })
 })
