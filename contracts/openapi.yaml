@@ -5620,6 +5620,11 @@ paths:
         and publish it); when the registry does not answer, `registry_unavailable` (with
         `Retry-After`). Nothing changes in either case. Static deployments are not affected.
 
+        A space has a limit of always-on apps (`resources.min_instances` above 0 in app.yaml). A
+        publish or a rollback that adds one too many is `403 plan_limit_reached`
+        (`error.details.limit` `always_on_apps`, with the number in `max`), also for an agent before a
+        person is asked. An app whose live version is always on already does not add one.
+
         A rollback to a published `node22` version whose image is lost does not need a new
         preview (card APP-HEAL): the platform rebuilds the image from the stored source of the
         version, and the answer meanwhile is `409 conflict` with `error.details.reason`
@@ -11368,7 +11373,7 @@ components:
           $ref: '#/components/schemas/AppState'
         reason:
           type: [string, 'null']
-          description: A snake_case reason, for example `no_deployment`, `error_rate_high`, `blocked_by_admin`.
+          description: A snake_case reason, for example `no_deployment`, `error_rate_high`, `blocked_by_admin`; `always_on_waiting` and `always_on_backoff` say why an always-on app (`resources.min_instances` in app.yaml) does not run now.
         message:
           type: [string, 'null']
           description: A short text for people. It never holds log lines.
