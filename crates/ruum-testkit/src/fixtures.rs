@@ -703,6 +703,18 @@ pub async fn seed_bridge(state: &AppState, w: &mut World) -> bool {
     }
 }
 
+pub use seed::upload;
+
+/// A text marker for an isolated account. Letters survive telemetry's identifier scrubber.
+pub fn account_marker(user: UserId) -> String {
+    let mut marker = String::from("fixture_");
+    for byte in user.0.as_bytes() {
+        marker.push(char::from(b'a' + (byte >> 4)));
+        marker.push(char::from(b'a' + (byte & 15)));
+    }
+    marker
+}
+
 mod seed {
     //! The steps of [`super::seed`].
 
@@ -755,7 +767,7 @@ mod seed {
     }
 
     /// Uploads `data` as a new file or a new version and returns the node and version IDs.
-    async fn upload(
+    pub async fn upload(
         s: &Services,
         c: &Context,
         target: UploadTarget,

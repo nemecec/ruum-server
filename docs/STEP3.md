@@ -4221,6 +4221,33 @@ Milestones after run 54: as after run 53; of the rollback rule W-3d and W-3p are
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
+## Classifying a schema change
+
+[The account inventory](account-inventory.json) lists every table and column in `migrations/`
+under `"tables"`, with a column class and a proposed account-deletion disposition. The classes
+and dispositions are a design proposal only; the owner has not yet decided on them (open
+questions 43 to 47), and nothing in the inventory is a promise or implemented deletion behavior.
+
+Update [the account inventory](account-inventory.json) in the same change as any migration that
+adds, renames, or removes a table or column. Give each table a proposed disposition describing
+how account closure would treat its rows, including shared data and dependent copies. Put each
+column in exactly one class:
+
+| Class | What the column stores |
+| --- | --- |
+| `direct` | A personal detail such as an email address, display name, or client IP. |
+| `id` | A person, owned agent, or linkable subject identifier, including a visit pseudonym. |
+| `embedded` | Content that can name someone, including text, JSON, arrays, and encoded payloads. |
+| `none` | No person in the value itself. Ordinary object references still matter when purging their parent. |
+
+Set each table's summary `"class"` to the first applicable class in the table above (`direct`,
+then `id`, then `embedded`, then `none`). Inspect the writer and reader of an opaque field to
+classify its contents. Rename or remove an inventory entry when its column changes. Add a marker
+and control read in `crates/ruum-testkit/tests/account_inventory` when a migration introduces a
+new store or encoding. With the test database configured, run
+`cargo test -p ruum-testkit --test account_inventory` to check the migrated catalog and fixture;
+any missing or stale table or column fails the test with the exact entry to update.
+
 ## Open questions
 
 All 24 questions of `ruum-server-wt/panel/step3-open.md` have a provisional answer in
