@@ -1059,7 +1059,8 @@ pub(crate) fn always_on_apps_sql(after: bool) -> String {
          join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
           and a.live_deployment_id = d.id \
          where d.environment = 'live' and d.state = 'live' and d.manifest->>'runtime' <> 'static' \
-         and d.manifest#>'{{resources,min_instances}}' > '0'::jsonb {cursor}\
+         and d.manifest#>'{{resources,min_instances}}' > '0'::jsonb \
+         and jsonb_typeof(d.manifest#>'{{resources,min_instances}}') = 'number' {cursor}\
          order by d.tenant_id, d.app_node_id limit $1"
     )
 }

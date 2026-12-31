@@ -4475,7 +4475,7 @@ async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
         let c = ctx(t, u);
         tenants.push(t);
         let mut apps = Vec::new();
-        for i in 0..7 {
+        for i in 0..9 {
             let node = h.app_node(t, u).await;
             s.insert_app(&c, app(node, &unique(&format!("always{i}"))))
                 .await
@@ -4519,6 +4519,14 @@ async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
         let mut null = min(1);
         null["resources"]["min_instances"] = Value::Null;
         s.insert_deployment(&c, live(apps[6], null)).await.unwrap();
+        // The schema takes 1.0 for an integer. Postgres sorts `true` above every number.
+        let mut float = min(1);
+        float["resources"]["min_instances"] = serde_json::json!(1.0);
+        let float = s.insert_deployment(&c, live(apps[7], float)).await.unwrap();
+        want.push((t, apps[7], float.id));
+        let mut yes = min(1);
+        yes["resources"]["min_instances"] = true.into();
+        s.insert_deployment(&c, live(apps[8], yes)).await.unwrap();
     }
     want.sort();
     let mut got = Vec::new();

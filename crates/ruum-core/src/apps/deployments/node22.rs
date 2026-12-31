@@ -52,6 +52,7 @@
 //! until a stop reaches it).
 
 use super::super::AppService;
+use super::super::keeper::min_instances_above_zero;
 use super::super::plan::AppPlanLimits;
 use super::super::store::DeploymentRow;
 use super::{StageError, not_ready};
@@ -200,10 +201,7 @@ pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
     // Always on: an instance that never scales to zero would outlive its deployment until a
     // stop reaches it (Kimi I6-13, 1); the sandbox directory's sweep and the idle timeout bound
     // a retired instance only when it scales to zero.
-    if m.pointer("/resources/min_instances")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n > 0)
-    {
+    if min_instances_above_zero(m) {
         return Err(not_ready(
             "always-on instances (resources.min_instances)",
             "runtime_not_ready",

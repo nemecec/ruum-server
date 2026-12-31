@@ -3391,6 +3391,10 @@ mod node22_pipeline {
                 "/resources/min_instances",
             ),
             (
+                serde_json::json!({"runtime": "node22", "start": "x", "resources": {"min_instances": 1.0}}),
+                "/resources/min_instances",
+            ),
+            (
                 serde_json::json!({"runtime": "node22", "start": "x", "egress": {"allow": []}}),
                 "/egress/allow",
             ),

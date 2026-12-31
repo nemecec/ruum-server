@@ -1207,7 +1207,13 @@ number until card LR-5b, so today no app is kept.
   same times in its process. An instance that is unhealthy for 5 minutes is replaced, with the same waits.
 - When the store or the runtime does not answer, nothing changes in that round.
 - **A lost node:** its pod counts as running until Kubernetes deletes it (about 5 minutes) and one minute more.
-  Then the app starts elsewhere.
+  Then the app starts elsewhere. When many nodes do not answer, Kubernetes deletes later. Then the replacement
+  after 5 unhealthy minutes can come first, and the old process can still write until it is cut off or ends.
+  Card LR-5b tests this on staging before the setting goes on.
+- **Limits, for card LR-5b:** the waits after a failed start or an unhealthy instance are kept per process and per
+  version, so a publish or a restart of the server begins them again. A replacement whose start also fails counts
+  twice. A start that does not get healthy holds one of the 5 turns for up to 65 s, so many such apps delay the
+  starts of the others. In a workspace with more than 100 always-on apps the later ones are not kept.
 - **The cost:** the log line `an always-on app started` names each start and wake. A summary comes every hour.
 
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs

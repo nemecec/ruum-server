@@ -1272,7 +1272,14 @@ impl SandboxDirectory {
             _ => return Ok(Seen::Down),
         };
         let st = match inner.driver.status(q.tenant_id, id).await {
-            Ok(st) if !same_identity(&st, q) => return Ok(Seen::Down),
+            Ok(st) if !same_identity(&st, q) => {
+                tracing::warn!(
+                    target: "ruum::security",
+                    event = "sandbox.identity_mismatch",
+                    "the instance of a sandbox slot does not belong to its deployment"
+                );
+                return Ok(Seen::Down);
+            }
             Ok(st) => st,
             Err(RuntimeError::NotFound { .. }) => return Ok(Seen::Down),
             Err(e) => return Err(Error::Internal(format!("runtime: {}", e.code()))),

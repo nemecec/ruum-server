@@ -56,11 +56,17 @@ pub type PlanAllows = Arc<dyn Fn(TenantId) -> BoxFuture<'static, Result<bool>> +
 /// Whether a manifest asks that an instance always runs: a server app with
 /// `resources.min_instances` above 0.
 pub fn asks_always_on(manifest: Option<&Value>) -> bool {
-    is_sandbox(manifest)
-        && manifest
-            .and_then(|m| m.pointer("/resources/min_instances"))
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
+    is_sandbox(manifest) && manifest.is_some_and(min_instances_above_zero)
+}
+
+/// Whether `resources.min_instances` is above 0: the one reading of it, as the statement of
+/// [`AppStore::always_on_apps`] reads it. The schema takes `1.0` for an integer, so it is not read with
+/// `as_u64`.
+pub(crate) fn min_instances_above_zero(manifest: &Value) -> bool {
+    manifest
+        .pointer("/resources/min_instances")
+        .and_then(Value::as_f64)
+        .is_some_and(|n| n > 0.0)
 }
 
 /// The numbers of the keeper (provisional, not measured).
@@ -259,7 +265,18 @@ impl Inner {
     }
 
     async fn keep(self: &Arc<Self>, app: AlwaysOn) -> Result<()> {
-        match self.directory.look(&live(app)).await? {
+        let seen = self.directory.look(&live(app)).await?;
+        if !matches!(
+            seen,
+            Seen::Running {
+                unhealthy: true,
+                ..
+            }
+        ) {
+            // The same instance can sleep and wake: its time begins again.
+            self.with(app, |m| m.unhealthy = None);
+        }
+        match seen {
             Seen::MayNotRun | Seen::Starting => Ok(()),
             Seen::Running {
                 id,
@@ -289,9 +306,11 @@ impl Inner {
 
     /// Notes that `id` is unhealthy now. Whether it is so for [`KeeperSettings::unhealthy_for`].
     ///
-    /// The time is not shorter than the 5 minutes that Kubernetes gives a node that does not answer.
-    /// The pod of a lost node is being deleted then, which is not "unhealthy", so the rule of the
-    /// driver for lost nodes comes first.
+    /// The time is not shorter than the 5 minutes that Kubernetes normally gives a node that does not
+    /// answer. Then the pod is being deleted, which is not "unhealthy", and the rule of the driver for
+    /// lost nodes decides. That is not sure: Kubernetes deletes later, or not at all, while many nodes do
+    /// not answer. Then the keeper replaces the instance first, and an old process that is only cut off
+    /// can still write to its database for a while.
     fn unhealthy_too_long(&self, app: AlwaysOn, id: InstanceId) -> bool {
         self.with(app, |m| {
             let now = Instant::now();
@@ -308,7 +327,7 @@ impl Inner {
     /// open connection does. An instance without a place is not touched.
     async fn touch(&self, app: AlwaysOn) -> Result<()> {
         let due = self.with(app, |m| {
-            (m.unhealthy, m.failures, m.not_before) = (None, 0, None);
+            (m.failures, m.not_before) = (0, None);
             m.touched
                 .is_none_or(|t| t.elapsed() >= self.settings.touch_every)
         });
@@ -397,7 +416,7 @@ impl Inner {
             m.not_before = Some(Instant::now() + wait);
             (m.failures, wait)
         });
-        tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, failures, wait_s = wait.as_secs(), "an always-on app does not run; its next start waits");
+        tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, failures, wait_s = wait.as_secs(), "an always-on app did not come up in time, or was unhealthy; its next start waits");
     }
 }
 
@@ -449,6 +468,18 @@ mod tests {
                 false,
             ),
             (json!({ "resources": { "min_instances": 1 } }), false),
+            (
+                json!({ "runtime": "node22", "resources": { "min_instances": 1.0 } }),
+                true,
+            ),
+            (
+                json!({ "runtime": "node22", "resources": { "min_instances": 0.0 } }),
+                false,
+            ),
+            (
+                json!({ "runtime": "node22", "resources": { "min_instances": true } }),
+                false,
+            ),
         ] {
             assert_eq!(asks_always_on(Some(&manifest)), asks, "{manifest}");
         }

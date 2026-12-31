@@ -516,6 +516,31 @@ async fn an_app_that_stays_unhealthy_is_replaced() {
     assert_eq!(t.r.starts(), 2);
 }
 
+/// The time in which an instance is unhealthy begins again when it slept.
+#[tokio::test]
+async fn an_unhealthy_instance_that_slept_gets_its_whole_time_again() {
+    let t = in_memory().await;
+    let row = t.r.always_on(None).await;
+    let k = Keeper::new(
+        t.r.replica_of(0, node22(&["unhealthy"])),
+        plan(true).1,
+        KeeperSettings {
+            unhealthy_for: Duration::from_millis(800),
+            ..settings()
+        },
+    );
+    let id = runs(&t, &k, &row, None).await;
+    rounds(&[&k], Duration::from_millis(100)).await;
+    // Nobody touches an unhealthy instance. It sleeps for longer than the time that is left.
+    sleeps(&t.r, id).await;
+    assert_eq!(runs(&t, &k, &row, None).await, id);
+    rounds(&[&k], Duration::from_millis(150)).await;
+    assert_eq!(t.r.state(id).await, InstanceState::Running);
+    assert_eq!(t.r.starts(), 1);
+    runs(&t, &k, &row, Some(id)).await;
+    assert_eq!(t.r.starts(), 2);
+}
+
 /// While the store does not answer, nothing starts and nothing stops.
 #[tokio::test]
 async fn a_store_that_does_not_answer_changes_nothing() {

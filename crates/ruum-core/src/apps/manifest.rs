@@ -109,9 +109,10 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
             "the runtime python3.13 is not available yet; use static or node22",
         ));
     }
-    let resources = obj("resources");
-    if let Some(mb) = resources.get("memory_mb").and_then(Value::as_u64)
-        && mb > u64::from(plan.memory_mb)
+    // As a float: the schema takes `1.0` for an integer, and `as_u64` does not read it.
+    let resource = |key: &str| obj("resources").get(key).and_then(Value::as_f64);
+    if let Some(mb) = resource("memory_mb")
+        && mb > f64::from(plan.memory_mb)
     {
         problems.push(problem(
             "/resources/memory_mb",
@@ -119,8 +120,8 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
             format!("the plan allows at most {} MB per instance", plan.memory_mb),
         ));
     }
-    if let Some(n) = resources.get("max_instances").and_then(Value::as_u64)
-        && n > u64::from(plan.max_instances)
+    if let Some(n) = resource("max_instances")
+        && n > f64::from(plan.max_instances)
     {
         problems.push(problem(
             "/resources/max_instances",
@@ -128,20 +129,15 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
             format!("the plan allows at most {} instances", plan.max_instances),
         ));
     }
-    if !plan.always_on
-        && resources
-            .get("min_instances")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
-    {
+    if !plan.always_on && super::keeper::min_instances_above_zero(m) {
         problems.push(problem(
             "/resources/min_instances",
             "plan_limit",
             "the plan scales apps to zero; min_instances above 0 (always on) needs the team plan",
         ));
     }
-    if let Some(n) = resources.get("min_instances").and_then(Value::as_u64)
-        && let Some(max) = resources.get("max_instances").and_then(Value::as_u64)
+    if let Some(n) = resource("min_instances")
+        && let Some(max) = resource("max_instances")
         && n > max
     {
         problems.push(problem(
@@ -418,6 +414,25 @@ mod tests {
             assert_eq!(p, ["/resources/min_instances"], "{plan:?}");
         }
         assert!(validate(&always_on, &team()).valid);
+        // The schema takes a float without a fraction for an integer: the same rules hold.
+        let floats = json!({ "runtime": "node22", "start": "node s.js",
+            "resources": { "memory_mb": 2048.0, "min_instances": 1.0, "max_instances": 20.0 } });
+        let p: Vec<_> = validate(&floats, &free)
+            .problems
+            .into_iter()
+            .map(|p| p.pointer)
+            .collect();
+        assert_eq!(
+            p,
+            [
+                "/resources/memory_mb",
+                "/resources/max_instances",
+                "/resources/min_instances"
+            ]
+        );
+        let one = json!({ "runtime": "node22", "start": "node s.js",
+            "resources": { "min_instances": 1.0 } });
+        assert!(validate(&one, &team()).valid);
     }
 
     fn with_api(api: Value) -> Value {

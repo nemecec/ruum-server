@@ -14,4 +14,5 @@
 -- purpose: that would accept the invalid index, which the planner ignores.
 create index concurrently app_deployments_always_on_idx on app_deployments (tenant_id, app_node_id)
     where environment = 'live' and state = 'live' and manifest->>'runtime' <> 'static'
-        and manifest#>'{resources,min_instances}' > '0'::jsonb;
+        and manifest#>'{resources,min_instances}' > '0'::jsonb
+        and jsonb_typeof(manifest#>'{resources,min_instances}') = 'number';
