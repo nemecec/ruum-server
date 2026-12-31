@@ -25,6 +25,18 @@ export function confirmable(f: TelemetryField): readonly DataClass[] {
   return ['normal', 'personal', 'secret']
 }
 
+/**
+ * True when a suggestion that came after the confirmation may be the class that counts: a stricter
+ * suggestion counts at once, and the answer does not name the class that the person confirmed.
+ * A confirmation clears the suggestion, and Normal is never stricter. When the class of now is the
+ * only one that a person can confirm, the person confirmed that class.
+ */
+export function suggestionCounts(f: TelemetryField): boolean {
+  if (!f.confirmed || !f.suggested_class || f.suggested_class === 'normal' || f.suggested_class !== f.class) return false
+  const ok = confirmable(f)
+  return !(ok.length === 1 && ok[0] === f.class)
+}
+
 /** What a field starts with: the suggestion when the server takes it, never a guess of Normal. */
 export function firstChoice(f: TelemetryField): FieldChoice {
   const ok = confirmable(f)
@@ -49,7 +61,7 @@ export function TelemetryFieldChoice(props: {
       <ClassChoice
         legend={field}
         name={props.name}
-        subject={field}
+        warnings={{ normal: t('apps.fields.warnNormal', { field }), personal: t('apps.fields.warnPersonal', { field }) }}
         suggested={f.suggested_class}
         reason={f.suggestion_reason}
         confirmed={f.confirmed}
@@ -91,7 +103,7 @@ export function TelemetryFieldChoice(props: {
           {f.suggestion_reason ? ` ${shownName(f.suggestion_reason)}` : ''}
         </Text>
       )}
-      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: field })}</Note>}
+      {value === 'normal' && <Note tone="warning">{t('apps.fields.warnNormal', { field })}</Note>}
     </Fieldset>
   )
 }

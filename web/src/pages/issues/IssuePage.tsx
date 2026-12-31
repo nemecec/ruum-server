@@ -565,7 +565,7 @@ function EditIssueCard(props: {
                   <option value="">{t('issues.create.selectNone')}</option>
                   {f.options.map((opt) => (
                     <option key={opt} value={opt}>
-                      {shownName(fieldOptionLabel(f.key, opt))}
+                      {fieldOptionLabel(f.key, opt) ?? shownName(opt)}
                     </option>
                   ))}
                 </Select>
@@ -700,7 +700,7 @@ function IssueReportCard({
               {report.choices.map((c) => (
                 <ListRow key={c.field}>
                   <Code>{shownName(c.field)}</Code>
-                  <Badge tone="neutral">{t('issues.report.choice', { choice: c.choice })}</Badge>
+                  <Badge tone="neutral">{t('issues.report.choice', { choice: shownName(c.choice) })}</Badge>
                 </ListRow>
               ))}
             </List>

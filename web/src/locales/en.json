@@ -1447,7 +1447,9 @@
     "share.add.emailHelp": "They sign in with this address to open it.",
     "share.add.guest": "{name} (guest)",
     "share.add.guestsOff": "{personal, select, yes {{email} isn't in your personal space, and guests are turned off in its sharing rules. Change the rules, or use a link.} other {{email} isn't in {space}, and guests are turned off in the sharing rules of {space}. Ask an admin, or use a link.}}",
-    "share.add.inSpace": "{name} is in {space}. They find {itemKind, select, file {{item}} folder {{item}} other {{item}}} under Shared with me; Ruum sends no email for this.",
+    "share.add.inSpace": "{name} is in {space}. They find {itemKind, select, file {{item}} folder {{item}} other {{item}}} under Shared with me.{notify, select, yes { Ruum emails them too.} other { Ruum sends no email.}}",
+    "share.add.listChanged": "The list of people changed. Choose again.",
+    "share.add.mixedAlphabets": "{name} (mixed alphabets)",
     "share.add.outside": "{email} isn't in {personal, select, yes {your personal space} other {{space}}}. To open {itemKind, select, file {{item}} folder {{item}} other {{item}}}, they join it as a guest.",
     "share.add.roleWins.access": "{name} already has \"{access}\" everywhere in {space} from their role there. A share can't give them less. To let them see only some folders, make them a guest{admin, select, yes { under <link>Members</link>} other { (ask an admin)}}.",
     "share.add.useLink": "Rather not have them create an account? <button>Use a link instead</button> and send it to them yourself: anyone with the link can open {itemKind, select, file {{item}} folder {{item}} other {{item}}} without signing in.",
@@ -2094,6 +2096,9 @@
     "apps.fields.confirmShort": "Confirm",
     "apps.fields.change": "Change {name}",
     "apps.fields.saved": "Confirmed the class for {name}.",
+    "apps.fields.suggestionCounts": "As suggested",
+    "apps.fields.warnNormal": "People and agents with log access will see the real values of {field}.",
+    "apps.fields.warnPersonal": "Ruum will record stand-ins for {field}. People and agents with log access will see them.",
     "error.versionReclaimed": "Ruum removed this version to free up space. Choose another version or make a new preview.",
     "error.versionFilesGone": "Files for this version are missing. Choose another version or make a new preview."
   }

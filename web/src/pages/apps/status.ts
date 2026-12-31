@@ -115,8 +115,8 @@ export function versionNumbers(live: Deployment[]): Map<string, number> {
 
 /** The name of a preview as shown: its label with hidden characters marked, else "Preview of 14:05". */
 export function previewName(d: Deployment, time: (iso: string) => string): string {
-  const label = d.label?.trim()
-  return label ? shownName(label) : t('apps.preview.unnamed', { time: time(d.created_at) })
+  // Marked as it is, never trimmed first: two labels that differ only at an end look different.
+  return d.label?.trim() ? shownName(d.label) : t('apps.preview.unnamed', { time: time(d.created_at) })
 }
 
 // Step progress (card UX-4, docs/ux/apps/components.md 4.30, rule R5): numbers, times, the summary

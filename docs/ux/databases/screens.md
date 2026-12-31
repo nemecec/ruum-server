@@ -179,9 +179,9 @@ Files > Projects > Garden planner > garden
 | stand-in. Secret: only people who can manage see it.       |
 |                                                            |
 | customers.name    text   ( ) Normal (o) Personal ( ) Secret|
-|   Suggested by Claude Desktop: a person's name             |
+|   Suggested class: Personal. a person's name               |
 | customers.email   text   ( ) Normal (o) Personal ( ) Secret|
-|   Suggested by Claude Desktop: an email address            |
+|   Suggested class: Personal. an email address              |
 | customers.phone   text   (o) Normal ( ) Personal ( ) Secret|
 |   (!) Agents will see the real values of phone.            |
 | customers.since   date   (o) Normal ( ) Personal ( ) Secret|
@@ -314,7 +314,7 @@ Every screen has the common states. Screen-specific ones:
 | S1 | Plan full (C-21 or after the click); guest without the policy (the menu item is disabled, the dialog never opens). |
 | S2 | Setting up, Updating, Restoring, Needs attention, Paused (trash / over limit), Didn't start; branch banner; nothing waiting (section hidden). |
 | S3 | No tables; running; no rows; cut result; write mode; masked branch note; secret chips for people without Can manage. |
-| S4 | All confirmed ("All columns are confirmed."); not confirmed after a rename; a suggestion from an agent vs. from the rules ("Suggested by Ruum: the name looks like an email column"). |
+| S4 | All confirmed ("All columns are confirmed."); not confirmed after a rename; a suggestion with its reason ("Suggested class: Personal. the name looks like an email column"); the page names no author. |
 | S5 | Ended, already decided, read-only for people who may not decide; migration with no new columns; two-step confirm (DB-10). |
 | S6 | No grants; no agents; agent paused or Can view only; link for another person's agent; a link asking over the limit (capped). |
 | S7 | Too large for a branch; full copy disabled; time outside the window. |

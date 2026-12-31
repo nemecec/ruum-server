@@ -78,7 +78,7 @@ Added for step 2 (`databases/README.md`). The same rules apply: one word per con
 | column | **column** | field, attribute | |
 | data class | **privacy class**; values **Normal**, **Personal**, **Secret** | data class, sensitivity, label | Column header "Privacy". |
 | unconfirmed column | **not confirmed** ("Personal until you confirm") | unclassified, pending | |
-| class suggestion | **suggested** ("Suggested by *Agent* for *Person*: looks like an email address") | proposal, recommendation | |
+| class suggestion | **suggested** ("Suggested class: Personal. *looks like an email address*"; no author, because the API does not say who suggested it) | proposal, recommendation | |
 | pseudonym | **stand-in**; chip "person 8f3a91" | pseudonym, hash, token, anonymised | Running text: "Agents see a stand-in, the same for the same value." |
 | hidden-value marker | **hidden**; chip "hidden: secret" | masked, redacted, `****` | |
 | `DataCopy` `masked` / `schema_only` / `full` | **masked copy** / **tables only** / **full copy** | anonymised copy, empty copy | "Masked copy: personal values become stand-ins, secrets are removed." |

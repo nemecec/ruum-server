@@ -40,7 +40,7 @@ export function IssueFieldValue({ value, fieldKey, unwrapped }: { value: unknown
     )
   }
   if (typeof value === 'string') {
-    return <span>{revealHidden(fieldKey ? fieldOptionLabel(fieldKey, value) : value)}</span>
+    return <span>{(fieldKey && fieldOptionLabel(fieldKey, value)) || revealHidden(value)}</span>
   }
   if (typeof value === 'number' || typeof value === 'boolean') {
     return <span>{String(value)}</span>

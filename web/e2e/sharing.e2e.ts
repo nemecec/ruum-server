@@ -129,7 +129,7 @@ test('Ann shares a folder with Ben, who gets a mail, opens its link and sees the
   // The row's role menu ends with "Remove access" (design-system 4.8).
   await share.getByRole('button', { name: `Can view Access of ${users.ben.displayName}` }).click()
   await ann.getByRole('menuitem', { name: 'Remove access' }).click()
-  await expect(share.getByRole('status').filter({ hasText: `Removed access for ${users.ben.displayName}.` })).toBeVisible()
+  await expect(share.getByRole('status').filter({ hasText: `Removed access for ${users.ben.displayName} (guest).` })).toBeVisible()
   await expect.poll(async () => (await api(ben, 'GET', `/v1/nodes/${folderId}`, { tenant })).status, { timeout: 15_000 }).toBe(404)
 
   // Ben is a guest of the space now. A new share to his email goes to his account at once (the
@@ -140,7 +140,7 @@ test('Ann shares a folder with Ben, who gets a mail, opens its link and sees the
   await form.getByRole('button', { name: 'Share' }).click()
   // A second mail for the same item within 10 minutes is not sent, and the dialog says so.
   await expect(
-    share.getByRole('status').filter({ hasText: `Shared with ${users.ben.displayName}. Ruum didn't email them this time. They'll find it under Shared with me.` }),
+    share.getByRole('status').filter({ hasText: `Shared with ${users.ben.displayName} (guest). Ruum didn't email them this time. They'll find it under Shared with me.` }),
   ).toBeVisible()
   await expect(people).toContainText(users.ben.displayName)
   await expect(people).not.toContainText('Invited, not joined yet')
