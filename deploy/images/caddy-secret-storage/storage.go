@@ -492,6 +492,11 @@ func (s *Storage) Lock(ctx context.Context, name string) error {
 	for {
 		got, err := s.tryAcquire(ctx, name, held.lease, held.token)
 		if err != nil {
+			// Without an answer the API server can still have made the Lease: it would hold up the
+			// other pods until it expires.
+			if rerr := s.release(ctx, held, renewTimeout); rerr != nil {
+				s.logger.Warn("a storage lock that failed may stay until it expires", zap.String("lease", held.lease), zap.Error(rerr))
+			}
 			s.free(name, held)
 			return fmt.Errorf("lock %q: %w", name, err)
 		}
@@ -604,7 +609,15 @@ func (s *Storage) Unlock(ctx context.Context, name string) error {
 	defer s.free(name, held)
 	stop()
 	<-held.done
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apiTimeout)
+	if err := s.release(ctx, held, apiTimeout); err != nil {
+		return fmt.Errorf("unlock %q: %w", name, err)
+	}
+	return nil
+}
+
+// release deletes the Lease of held when held is still its holder, also when ctx has ended.
+func (s *Storage) release(ctx context.Context, held *heldLock, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	leases := s.client.CoordinationV1().Leases(s.Namespace)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -620,10 +633,10 @@ func (s *Storage) Unlock(ctx context.Context, name string) error {
 			Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version},
 		})
 	})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("unlock %q: %w", name, err)
+	if apierrors.IsNotFound(err) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 // Interface guards.

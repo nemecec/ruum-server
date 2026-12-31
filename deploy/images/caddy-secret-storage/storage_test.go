@@ -537,3 +537,44 @@ func TestUnlockAfterAChangeAndAfterTheContextEnded(t *testing.T) {
 		t.Fatalf("the lease is still there (%v)", err)
 	}
 }
+
+// The API server can make or take over the Lease and its answer gets lost: Lock fails, and the
+// Lease does not hold up the other pods until it expires. Another holder's Lease stays.
+func TestALockWhoseAnswerWasLostLeavesNoLease(t *testing.T) {
+	ctx := context.Background()
+	resource := coordinationv1.SchemeGroupVersion.WithResource("leases")
+	for _, verb := range []string{"create", "update"} {
+		s := newStorage(t)
+		client := s.client.(*fake.Clientset)
+		if verb == "update" { // an expired Lease is taken over
+			if err := s.Lock(ctx, "x"); err != nil {
+				t.Fatal(err)
+			}
+			expire(t, s, "x")
+			other := &Storage{Namespace: "edge", client: s.client, holder: "edge-other"}
+			if err := other.setup(); err != nil {
+				t.Fatal(err)
+			}
+			s = other
+		}
+		client.PrependReactor(verb, "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			object := a.(k8stesting.CreateAction).GetObject()
+			var err error
+			if verb == "create" {
+				err = client.Tracker().Create(resource, object, "edge")
+			} else {
+				err = client.Tracker().Update(resource, object, "edge")
+			}
+			if err != nil {
+				return true, nil, err
+			}
+			return true, nil, errors.New("no answer")
+		})
+		if err := s.Lock(ctx, "x"); err == nil {
+			t.Fatalf("%s: no error", verb)
+		}
+		if _, err := client.CoordinationV1().Leases("edge").Get(ctx, leaseName("x"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("%s: the lease is still there (%v)", verb, err)
+		}
+	}
+}
