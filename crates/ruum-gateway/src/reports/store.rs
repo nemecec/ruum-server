@@ -1851,3 +1851,6 @@ mod tests {
         assert!(s2.open(Kind::Session, &k, t, &sealed).is_none());
     }
 }
+
+#[cfg(test)]
+mod account_inventory;
