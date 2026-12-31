@@ -219,7 +219,7 @@ case "$all" in
   *"ruum.env=preview"*) printf '%b' "${PREVIEW_PODS-preview-1\n}" ;;
   *"exec live-1"*"/state"*) echo "${LIVE_STATE:-{\"rows\":20,\"pseudonyms\":0,\"clear\":20,\"sslmode\":\"verify-full\",\"ca\":true\}}" ;;
   *"exec live-1"*"/delete"*) echo '{"rows":0,"pseudonyms":0,"clear":0,"sslmode":"verify-full","ca":true}' ;;
-  *"exec live-1"*"/isolation"*) jq -cn --argjson n "$([[ "$all" == *other=d_* ]] && echo 9 || echo 8)" --argjson c "$([[ "$all" == *cluster=1* ]] && echo true || echo false)" --arg o "${LEAK:-}" '[range($n) | {key: "thing \(.)", value: "refused"}] | from_entries | if $c then .["Postgres without the pooler"] = "refused" else . end | if $o != "" then .[$o] = "OPEN" else . end' ;;
+  *"exec live-1"*"/isolation"*) jq -cn --argjson n "$([[ "$all" == *other=d_* ]] && echo 9 || echo 8)" --argjson c "$([[ "$all" == *cluster=1* ]] && echo true || echo false)" --arg o "${LEAK:-}" '[range($n) | {key: "thing \(.)", value: "refused"}] | from_entries | if $c then .["Postgres without the pooler"] = "refused" else . end | if $o != "" then del(.["thing 0"]) | .[$o] = $w else . end' --arg w "${LEAK_AS:-OPEN}" ;;
   *"exec live-1"*"/memory"*) echo "{\"query\":\"${MEMORY:-refused}\"}" ;;
   *"exec preview-1"*"/state"*) echo "${PREVIEW_STATE:-{\"rows\":20,\"pseudonyms\":20,\"clear\":0\}}" ;;
   *pg_postmaster_start_time*) if [[ -n "${RESTARTS:-}" ]]; then date +%N; else echo then; fi ;;
@@ -257,6 +257,8 @@ for v in "LIVE_PODS=" 'LIVE_PODS=live-1\nlive-2\n' 'LIVE_STATE={"error":"ECONNRE
   run data-app-check.sh "$v" --app "$APP"
   [[ $RC == 1 && "$OUT" == *FAIL* ]] && ok "the test app's check fails with ${v:0:60}" || bad "the test app's check passes with $v: $OUT"
 done
+run data-app-check.sh "LEAK=the list of passwords" "LEAK_AS=failed (42P01)" --app "$APP"
+[[ $RC == 1 && "$OUT" == *"FAIL not checked, the try ended with another error: 42P01 the list of passwords"* && "$OUT" != *"the app reaches"* ]] && ok "a try that failed for another reason is not checked, not reached" || bad "a try that failed for another reason: exit $RC, $OUT"
 run data-app-check.sh PREVIEW_PODS= --app "$APP"; [[ $RC == 3 ]] && has "BLOCKED no preview" "no preview is BLOCKED, not a pass" || bad "no preview: exit $RC"
 run data-app-check.sh OTHER_DB= --app "$APP"; [[ $RC == 3 ]] && ok "no second database is BLOCKED" || bad "no second database: exit $RC"
 run data-app-check.sh --app "$APP" --delete-rows; [[ $RC == 0 ]] && has "with --expect-rows 20" "the restore test says how many rows must come back" || bad "--delete-rows: $OUT"

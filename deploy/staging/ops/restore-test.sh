@@ -52,13 +52,19 @@ cleanup() {
 }
 trap cleanup EXIT
 # One run at a time: two would share the marker and the name pg-restore. `create` fails when the object is
-# there, `apply` would take the other run's.
-k create -f - >/dev/null <<YAML || die "cannot take the Lease pg-restore-test (held since $(k get lease pg-restore-test --ignore-not-found -o 'jsonpath={.spec.acquireTime}' 2>/dev/null || true)): another run is active, or one was killed. When no run is active: kubectl -n data delete lease pg-restore-test"
+# there, `apply` would take the other run's. Only that error means another run.
+taken=0
+said="$(k create -f - 2>&1 >/dev/null <<YAML
 apiVersion: coordination.k8s.io/v1
 kind: Lease
 metadata: { name: pg-restore-test, namespace: data, labels: { ruum.space/restore-run: "$run" } }
 spec: { holderIdentity: "$run", acquireTime: "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)" }
 YAML
+)" || taken=1
+if [[ $taken != 0 ]]; then
+  [[ "$said" == *"(AlreadyExists)"* ]] || die "cannot take the Lease pg-restore-test: $(tail -n 1 <<<"$said" | head -c 300)"
+  die "cannot take the Lease pg-restore-test (held since $(k get lease pg-restore-test --ignore-not-found -o 'jsonpath={.spec.acquireTime}' 2>/dev/null || true)): another run is active, or one was killed. When no run is active: kubectl -n data delete lease pg-restore-test"
+fi
 left="$(k get cluster pg-restore --ignore-not-found -o name)" || die "cannot look for an older pg-restore"
 [[ -z "$left" ]] || die "a cluster pg-restore exists (another run, or one that was killed). When no run is active: kubectl -n data delete cluster pg-restore"
 

@@ -109,6 +109,20 @@ done
 [[ "$(grep -c 'uses: Swatinem/rust-cache@' "$WF/ci.yml")" == "$(grep -cF "save-if: \${{ github.event_name != 'pull_request' }}" "$WF/ci.yml")" ]] &&
   ! grep -qE '^ *cache: npm' "$WF/ci.yml" && ! grep -qE 'uses: actions/cache@' "$WF"/*.yml && ok "ci.yml: a pull request saves no cache" || bad "ci.yml: a pull request saves a cache"
 
+# An action can use the cache of GitHub inside, by default. step ACTION <FILE: the steps with this action, one
+# line each. uncached ACTION INPUT FILE: there is such a step, and each one has INPUT: "false".
+step() { awk -v a="uses: $1@" 'function out() { if (index(s, a)) print s; s = "" } /^ *#/ { next } /^      - / || /^  [a-z]/ { out() } { s = s " " $0 } END { out() }'; }
+uncached() { local s; s="$(step "$1" <"$3")"; [[ -n "$s" ]] && ! grep -qvE "[[:space:]]$2: \"false\"([[:space:]]|\$)" <<<"$s"; }
+for a in "aquasecurity/trivy-action cache" "docker/setup-buildx-action cache-binary"; do
+  uncached "${a% *}" "${a#* }" "$im" && ok "images.yml: ${a% *} uses no shared cache" || bad "images.yml: ${a% *} takes its program from a cache that ci.yml can write"
+  # The same file without the setting, and with one more step that lacks it.
+  grep -vE "^ *${a#* }: \"false\"" "$im" >"$TMP/cached.yml"
+  { cat "$im"; printf '      - uses: %s@0\n        with:\n          x: "1"\n' "${a% *}"; } >"$TMP/second.yml"
+  uncached "${a% *}" "${a#* }" "$TMP/cached.yml" || uncached "${a% *}" "${a#* }" "$TMP/second.yml" && bad "the check of the cache of ${a% *} accepts a step without the setting" || ok "the check refuses ${a% *} without the setting"
+done
+others="$(for f in "$WF"/*.yml; do [[ "$f" == "$im" ]] || grep -HE '^[^#]*uses: (aquasecurity/|docker/)' "$f"; done)"
+[[ -z "$others" ]] && ok "no other workflow scans or builds images" || bad "another workflow uses an action with a cache inside: $others"
+
 echo "== ci.yml and nightly.yml"
 grep -qxF '      - run: npm test' <<<"$(job "$WF/ci.yml" web)" && ok "ci.yml runs every web test" || bad "ci.yml does not run the web tests"
 grep -qiE 'placeholder|continue-on-error' <<<"$(grep -hvE '^ *#' "$WF"/*.yml)" && bad "a job reports a check that does not run, or hides a failure" || ok "no job stands for a check that does not exist"
