@@ -12,7 +12,8 @@ postgres:
   instances: 2
   size: 10Gi
   storageClass: local-path
-  # Sizing rule (review 2 U-2): the sum of requests fits on N-1 nodes. See README "Capacity".
+  # Sizing rules (review 2 U-2, card CAPACITY): the sum of requests fits on N-1 nodes, and a build fits
+  # next to four awake apps (tests/capacity.sh). What each number was measured from: README "Room for a build".
   resources:
     requests: { cpu: 100m, memory: 512Mi }
     limits: { memory: 768Mi }
@@ -25,7 +26,7 @@ backup:
 spicedb:
   image: authzed/spicedb:v1.56.2
   resources:
-    requests: { cpu: 50m, memory: 128Mi }
+    requests: { cpu: 20m, memory: 128Mi }
     limits: { memory: 256Mi }
 
 mailpit:

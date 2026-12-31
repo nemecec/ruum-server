@@ -50,6 +50,20 @@ apiVersion: v1alpha1
 kind: KubeFlannelCNIConfig
 extraArgs:
   - --iface-can-reach=10.20.0.1
+# The requests of flannel and kube-proxy (card CAPACITY): Talos asks 100m CPU for each on every node, and
+# they use about 1m. A request is a share, not a limit. Like the argument above, a change reaches the
+# running DaemonSets only with ops/upgrade-k8s.sh: README "Room for a build", the hand steps.
+resources:
+  requests:
+    cpu: 10m
+    memory: 50Mi
+---
+apiVersion: v1alpha1
+kind: KubeProxyConfig
+resources:
+  requests:
+    cpu: 20m
+    memory: 50Mi
 ---
 apiVersion: v1alpha1
 kind: TimeSyncConfig

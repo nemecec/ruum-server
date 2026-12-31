@@ -1,0 +1,7 @@
+{{- $out := list }}
+{{- range regexSplit "(?m)^---.*$" .Values.text -1 }}
+{{- $d := fromYaml . }}
+{{- if hasKey $d "Error" }}{{ fail (printf "not YAML: %v" $d.Error) }}{{ end }}
+{{- if $d }}{{ $out = append $out $d }}{{ end }}
+{{- end }}
+{{ dict "docs" $out | toJson }}

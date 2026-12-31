@@ -172,6 +172,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `tool.sh bash deploy/staging/ops/upgrade-talos.sh [--check]`, `... ops/upgrade-k8s.sh` | Upgrades, one node at a time, after a version or schematic change in `versions.env`; `--check` only reports each node's version, schematic and extensions. |
 | `tool.sh bash deploy/staging/ops/restore-test.sh` | Monthly restore test into a temporary cluster: a marker of this run, the migrations, exact row counts, the content of the journal, and five chunks of the blob copy are compared with the live data ("Restore test"). `status.sh` shows its last passed run, or `NOT TESTED`. |
 | `tool.sh bash deploy/staging/ops/check-capacity.sh` | The N-1 sizing rule (below). |
+| `deploy/staging/tests/capacity.sh` | Offline, from the charts: a build fits next to four awake apps ("Room for a build"). |
 | `tool.sh bash deploy/staging/ops/restore-test-data.sh` | Monthly restore test of the data cluster ("The data cluster"). |
 | `tool.sh bash deploy/staging/ops/image-gc-check.sh` | Before the kubelets clean images earlier (card OPS-12): every image on every node, except the pinned one, can be pulled again from where it came. Read-only, about 5 minutes; exit 1 on a FAIL, 2 when something could not be read. "Room on the nodes' disks". |
 | `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85), the point at which each kubelet starts to clean images (a NOTE while it is not the committed one) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
@@ -736,14 +737,144 @@ commit still needs it. After that, delete the line by hand.
 ## Capacity (N-1)
 
 The sum of the memory requests must fit on two nodes, or a node upgrade hangs. Requests in the
-charts: Postgres 2 x 512 MiB, Zitadel 384 MiB, ruum-server 2 x 200 MiB, SpiceDB 128 MiB,
-operators about 300 MiB, edge 3 x 64 MiB, deploy controller 64 MiB, Mailpit 32 MiB,
-the app gateway 2 x 64 MiB and the egress proxy 32 MiB (card I-6): about 2.8 GiB plus the system
+charts: Postgres 2 x 512 MiB, Zitadel 192 MiB, ruum-server 2 x 128 MiB, SpiceDB 128 MiB, the registry 128 MiB,
+operators about 210 MiB, edge 3 x 64 MiB, deploy controller 64 MiB, Mailpit 32 MiB, the app gateway 2 x 32 MiB,
+the runtime API 2 x 32 MiB and the egress proxy 32 MiB: about 2.3 GiB plus the system
 pods (sandboxes come on top, each with the runtime class overhead of 64 MiB),
 against about 6.2 GiB allocatable on two cx23. `ops/check-capacity.sh` measures it on the live
 cluster, for each node in turn: the pods that stay with the node (DaemonSets, static pods, pods with
 data on its disk) do not need a place elsewhere. If it does not fit, set `NODE_COUNT=4` before the next
 upgrade.
+
+## Room for a build (card CAPACITY)
+
+A build needs 550m CPU and 832 MiB free on one server (500m and 768 MiB, plus gVisor), an awake app takes 300m and
+320 MiB. On 2026-12-31, with three apps awake, no server had both: stg-3 missed 6 MiB, stg-1 missed 90m.
+The servers were not busy: each used about 0.4 to 0.6 of its 2 CPUs and had 1500 to 2100 MiB of memory available. The room was only reserved.
+
+**The rule, and its test.** `tests/capacity.sh` (in CI) renders the charts, adds up all requests and proves:
+
+- While nothing rolls out, one build fits next to four awake apps, wherever the pods and the apps are.
+- While one Helm release rolls out, with all its extra pods at once, a build fits while no server has more than two
+  of the four awake apps. With three on one server it can wait for the end of the rollout; a build waits 2 minutes.
+
+Not in the sum: the short pods of the release checks and of the restore tests, and a server that is down. When you raise
+a request, run the test. With `DATA_CLUSTER=on` it fails: that needs larger servers first.
+
+**What was measured** (read only, 2026-12-31). "Peak" is the kernel's highest memory of the container since it started,
+page cache included; "over" is that time. "CPU" is the mean over the same time, then the highest value between two readings about
+20 seconds apart in a sample of 70 minutes.
+
+What this does not show: the sample had one or two awake apps and no build, so there is no highest CPU of a build or a release.
+The peaks and the means do include a build that passed at 18:52 and the three awake apps of that hour. The containers of
+the last release were only 3 hours old and Zitadel 13, not a day; so they keep the larger margins. A request is a share and no
+limit: with a free CPU, each of them can use more.
+
+| Container | Over | CPU: mean, highest | Memory now, peak | Request before | Request now |
+|---|---|---|---|---|---|
+| flannel (each server) | 37 days | 0.1m, 1m | 14, 56 MiB | 100m, 50 MiB | **10m**, 50 MiB |
+| kube-proxy (each server) | 37 days | 0.2m, 4m | 23, 90 MiB | 100m, 50 MiB | **20m**, 50 MiB |
+| coredns (2) | 37 days | 1.6m, 3m | 24, 70 MiB | 100m, 70 MiB | **20m**, 70 MiB |
+| CNPG operator | 8 days | 3.9m, 5m | 34, 47 MiB | 50m, 128 MiB | **20m, 64 MiB** |
+| Barman Cloud plugin | 37 days | 1.1m, 2m | 18, 26 MiB | 10m, 48 MiB | 10m, **32 MiB** |
+| cert-manager cainjector | 37 days | 0.9m, 2m | 21, 27 MiB | 10m, 48 MiB | 10m, **40 MiB** |
+| Zitadel | 13 hours | 9.8m, 14m | 84, 106 MiB | 100m, 384 MiB | **50m, 192 MiB** |
+| SpiceDB | 8 days | 1.1m, 6m | 60, 123 MiB | 50m, 128 MiB | **20m**, 128 MiB |
+| ruum-server (2) | 3 hours | 6.7m, 19m | 18, 21 MiB | 100m, 200 MiB | **50m, 128 MiB** |
+| app gateway (2) | 3 hours | 0.3m, 2m | 4, 5 MiB | 50m, 64 MiB | **20m, 32 MiB** |
+| runtime API (2) | 3 hours | 0.2m, under 1m | 3, 4 MiB | 50m, 64 MiB | **20m, 32 MiB** |
+
+ruum-server keeps 107 MiB above its peak because it holds the output of a build (up to 64 MiB) until the push.
+
+These keep their requests, and why:
+
+- **The network policy agent** uses 45 to 53m all the time, and it drops new connections when it is late (`--fail-open=false`).
+- **Postgres, the API server, etcd.** The API server uses more memory than the 512 MiB it asks for (554 to 749 MiB, peak
+  1395 MiB).
+- **The controller manager** (256 MiB; the active one has a peak of 190 MiB, the other two 75 MiB): what the two do not use
+  covers the API server beside them.
+- **SpiceDB's memory** (peak 123 of 128 MiB), **the registry** (peak 353 MiB, highest CPU 36m), **the deploy controller** (peak 108 MiB),
+  **the edge** (mean 44m, highest 56m of 50m CPU, so it has no spare).
+
+No limit changed.
+
+**The hand steps** (the orchestrator, once, after the release with the new charts is live). Not during a release and
+not while a build runs. They were not tried on a live cluster yet (read from the code of Talos v1.14.5; the config passes
+`talosctl validate`). Until step 6 is done, flannel, kube-proxy and coredns still ask for 100m, and the rule above does not hold in full.
+
+1. For stg-3 (`10.20.1.13`), look at the change without applying it. It must show only the requests of the two documents, and
+   it must not ask for a reboot:
+
+   ```sh
+   F='{"apiVersion":"v1alpha1","kind":"KubeFlannelCNIConfig","resources":{"requests":{"cpu":"10m","memory":"50Mi"}}}'
+   K='{"apiVersion":"v1alpha1","kind":"KubeProxyConfig","resources":{"requests":{"cpu":"20m","memory":"50Mi"}}}'
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 patch mc --patch "$F" --patch "$K" --mode=no-reboot --dry-run
+   ```
+
+2. Apply it. No pod restarts: Talos does not update a DaemonSet that exists by itself. Check that the server is `Ready`:
+
+   ```sh
+   deploy/staging/tool.sh talosctl -n 10.20.1.13 patch mc --patch "$F" --patch "$K" --mode=no-reboot
+   deploy/staging/tool.sh kubectl get nodes
+   ```
+
+3. Do steps 1 and 2 for stg-2 (`10.20.1.12`), then for stg-1 (`10.20.1.11`).
+4. See what the sync of Talos's manifests would change, with the Kubernetes version of `versions.env` (the same one that runs).
+   It must name only the DaemonSets `kube-flannel` and `kube-proxy`, with only their requests. **Stop when it names
+   anything else, or a deletion**:
+
+   ```sh
+   deploy/staging/tool.sh talosctl -n 10.20.1.11 upgrade-k8s --to 1.37.2 --dry-run
+   ```
+
+5. Do it. The version is the same, so no other part restarts. Each DaemonSet replaces its pod on one server and goes on when
+   that pod is ready. Open connections stay: the routes and the rules are in the kernel.
+
+   ```sh
+   deploy/staging/tool.sh bash deploy/staging/ops/upgrade-k8s.sh
+   deploy/staging/tool.sh kubectl -n kube-system rollout status ds/kube-flannel
+   deploy/staging/tool.sh kubectl -n kube-system rollout status ds/kube-proxy
+   ```
+
+6. coredns. Talos has no setting for its requests, so this is a change of the Deployment. **Every later
+   `ops/upgrade-k8s.sh` puts the 100m back: do this step again after it.**
+
+   ```sh
+   deploy/staging/tool.sh kubectl -n kube-system set resources deployment/coredns --requests=cpu=20m,memory=70Mi
+   deploy/staging/tool.sh kubectl -n kube-system rollout status deployment/coredns
+   ```
+
+7. Check: `deploy/staging/tool.sh kubectl describe nodes` ("Allocated resources") shows the 10m and 20m, and
+   `status.sh --checks` passes.
+8. Bring the OpenTofu state to the same config. The plan must show an update in place of the three machine configs
+   and nothing else:
+
+   ```sh
+   deploy/staging/up.sh
+   RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply --infra-only
+   ```
+
+**The way back.** Steps 1 to 5 with the requests of before (`"cpu":"100m","memory":"50Mi"` in both patches): one server after the
+other, then the sync, which also gives coredns its 100m again. Then revert the lines in `talos/patches/cluster.yaml` on main
+and do step 8. For the charts: the values of before, and a release.
+
+**An open question for the owner (nothing of it is built).** When no server has room, may Ruum put a preview of the same
+space to sleep? Today the build waits 2 minutes (`KUBE_SCHEDULE_WAIT`) and ends with "not enough resources, try again in
+a few minutes". An app sleeps 15 minutes after its last use, so "a few minutes" is often too early.
+
+- **What it would do.** After 20 seconds without room, Ruum picks a preview of the same space that nobody used for 2
+  minutes: no open request, no WebSocket, no job, no change of its database. The one with the oldest use goes first. It
+  goes to sleep on the normal way and wakes at its next request. At most two for one build.
+- **What it would never do.** Touch a live app, an app of another space, or a preview that somebody has open.
+- **What the person sees.** While waiting: "Waiting for room to build." After it: "The preview of <app> went to sleep to make
+  room. It wakes when somebody opens it." When it did not help: "There is no room to build now. Apps that nobody uses
+  go to sleep after 15 minutes; try again then."
+- **What it costs.** What a preview keeps only in memory is lost, as with every sleep. A person can see by the message
+  that a preview exists; so the name appears only for those who may see that app.
+- **To decide.** (1) May Ruum do this at all? Recommended: yes, for previews only. (2) Also for a preview of another person in the
+  same space? Recommended: yes, with the message. (3) The waiting time: recommended 5 minutes in place of 2, because a
+  rollout and an app that ends both give room in that time; the build slot is taken for as long.
+- On servers with more memory (question 69) this is needed less often, but the rule stays useful.
 
 ## The data cluster (card DATA-STG): customer databases
 
@@ -782,7 +913,8 @@ customer's import could fill it and stop the platform. So customer data needs a 
 - A fourth node instead: a cx23 (EUR 7.43 with its address) could not be ordered on 2026-12-23 (Hetzner's price page
   showed every cost-optimized type as unavailable). A cpx22 is EUR 24.79 and breaks the budget.
 
-With the data cluster on stg-3 a node22 build (832 MiB) fits on stg-1 only. A second instance (a replica) needs a
+With the data cluster on stg-3 a node22 build (832 MiB) does not always find room next to four awake apps, also after
+card CAPACITY: `tests/capacity.sh` then fails ("Room for a build"). So larger servers come first (question 69). A second instance (a replica) needs a
 second volume and more memory than the nodes have: while stg-3 is down, the databases are down.
 
 ### Turning it on (the orchestrator, after the owner's yes to the volume)
@@ -1319,7 +1451,7 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   a cx23 node has 1950m and 3190 MiB allocatable, and 910 to 1000m and 1716 to 2142 MiB were
   requested on 2026-12-01, so the first build at 1000m stayed Pending. A build pod that no node
   can take for 2 minutes fails the stage `build` with "not enough capacity to build" (the
-  server log has the scheduler's message). Check the room with
+  server log has the scheduler's message). What keeps that room free: "Room for a build". Check the room with
   `deploy/staging/tool.sh kubectl describe nodes` ("Allocated resources") before a change.
 - **The internet of builds**: "Internet for apps and builds" below. While it is off, only apps whose
   `package-lock.json` has no dependency build (`testapps/node22-smoke`).

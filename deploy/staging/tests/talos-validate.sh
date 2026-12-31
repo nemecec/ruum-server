@@ -75,6 +75,13 @@ for n in $(jq -r 'keys[]' mc.json); do
   need "^hostname: $n\$" "static hostname $n"
   need '^kind: UnattendedInstallConfig$' "install document"
   need '^ *- --iface-can-reach=10\.20\.0\.1$' "Flannel VXLAN on the private network"
+  # The requests of flannel and kube-proxy (card CAPACITY): Talos's own 100m would take the room of a build.
+  for k in KubeFlannelCNIConfig:10m KubeProxyConfig:20m; do
+    got="$(awk -v k="kind: ${k%:*}" '/^---$/ { if (f) exit; d = ""; next } { d = d $0 "\n" } $0 == k { f = 1 } END { if (f) printf "%s", d }' "$n.yaml" |
+      sed -nE 's/^ +cpu: "?([0-9]+m)"?$/\1/p')"
+    [[ "$got" == "${k#*:}" ]] && echo "ok   $n: ${k%:*} asks for ${k#*:} CPU" ||
+      { echo "FAIL $n: ${k%:*} asks for '$got' CPU, not ${k#*:}"; failed=1; }
+  done
   # local-path-provisioner's host path (talos/patches/local-path-volume.yaml): a user volume on
   # the system disk, and a capped EPHEMERAL so that the disk has room for it.
   # doc KIND NAME: the rendered document of that kind and name (documents split at "---").
