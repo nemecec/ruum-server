@@ -61,6 +61,9 @@ There are two kinds of link. The difference is the permission rule:
 
 To make a `member` link, you need the `share` permission on the target. So nobody can leak a file
 that they cannot share.
+The same holds when a folder that contains `member` links moves to another folder, or comes back from the
+trash to another folder: you need `share` on every target, also for links that are in the trash. One step takes at
+most 10,000 such links.
 
 **Albums are folders of `member` links.** The
 photo stays in its original folder (one copy, one version history). An album can hold photos from
@@ -70,8 +73,8 @@ removes that access. Deleting the photo leaves a broken link, which the UI hides
 ### 2.4 Tags and properties
 
 - **Tags** belong to the tenant: `tags(id, tenant_id, name, color)` and `node_tags(node_id, tag_id)`.
-  A user sees the tags of the nodes that the user can see. Personal labels ("favourite") are a
-  separate per-user table.
+  A user sees the tags of the nodes that the user can see, and attaches only a tag that they see. An agent also
+  attaches a tag that it made itself. Personal labels ("favourite") are a separate per-user table.
 - **Properties** are typed metadata in namespaces: `photo.exif`, `photo.place`, `kadakas.project`.
   Stored as JSONB with a few promoted columns (taken time, GPS point with PostGIS).
 - A **smart folder** (a saved search, for example "tag = garden and taken in 2026") is a typed node

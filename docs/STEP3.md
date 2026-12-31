@@ -4206,6 +4206,18 @@ Choices of run 53 (SMALL-50, EVTB1, DB-GATE-2; provisional, `docs/digests/2027-0
 
 Milestones after run 53: as after run 51; of R-6 the contract and the store are built (R-6a1, R-6a2, R-6b1).
 
+Choices of run 54 (ID-RULE, W-3d, LR-4, HUNT-FIX, API-RULES, SHARE-ADDR, SHARE-RULES; provisional, `docs/digests/2027-01-07-run54.md`):
+
+- **Migration 0103** (LR-4): an index on the slots that name an instance, made while the table is in use. The release before (run 53) ignores it.
+- **W-3d**: "Automatic rollback as built" above has the rule. After this release each app needs one clean watch before it can go back by itself (P-300). While servers of run 53 still run, they decide by the old rule.
+- **LR-4**: "The old instance at a release" above has the times (P-301).
+- **HUNT-FIX**: every token that Ruum signed is refused outside its one place in a header; a static file above 64 KiB is checked again while it downloads; the counts of the gateway have a share for each space (P-302).
+- **API-RULES**: one table for counts per time window, where an IPv6 /64 is one client; four password checks of share links at once; an upload by WebDAV above 1536 MiB is refused (P-303).
+- **SHARE-ADDR**: the server resolves a typed address, and mail goes to the address that the person holds now (P-304).
+- **SHARE-RULES**: a sharing write compares the rights again under its lock; a folder with links to items that the caller may not share does not go to another folder; the cursors of lists are sealed (P-305).
+
+Milestones after run 54: as after run 53; of the rollback rule W-3d and W-3p are built, and of the long-running apps LR-1 to LR-4.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
