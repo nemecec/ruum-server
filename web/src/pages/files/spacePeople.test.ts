@@ -26,4 +26,12 @@ describe('names that mix alphabets in a word', () => {
   ])('does not find %s', (name) => {
     expect(mixesAlphabets(name)).toBe(false)
   })
+
+  it('looks at each letter of a long name once', () => {
+    const start = performance.now()
+    expect(mixesAlphabets('A' + '\u4e00'.repeat(100_000))).toBe(false)
+    expect(mixesAlphabets('a'.repeat(100_000))).toBe(false)
+    // One pass takes some tens of milliseconds; a search from each letter took minutes.
+    expect(performance.now() - start).toBeLessThan(5_000)
+  })
 })
