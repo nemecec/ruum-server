@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { RuumApiError } from '../../api/client'
-import { formatDay, formatWhen } from '../../components/format'
+import { formatDay, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -309,7 +309,7 @@ function ReceiptView({
             {receipt.reveal_requests.map((req) => (
               <Stack key={req.id} gap={3}>
                 <Text size="sm" tone="muted">
-                  {t('receipt.requests.asked', { when: formatWhen(req.created_at) })}
+                  {t('receipt.requests.asked', { when: formatWhenInline(req.created_at) })}
                 </Text>
                 <Stack gap={1}>
                   <Text size="sm" weight="strong">

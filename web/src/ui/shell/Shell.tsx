@@ -14,6 +14,7 @@ import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
 import { NOTICE_MS, useDocumentHidden } from '../toast/timing'
+import { useKeepFocus } from './keepFocus'
 import { wordmark, type BrandShape } from '../../design/generated/brand'
 import './shell.css'
 import { t } from '../../i18n'
@@ -161,10 +162,15 @@ export function NavButton({ onClick, children }: { onClick: () => void; children
   )
 }
 
-/** The main region; the new page moves focus here (`tabIndex=-1`). */
+/**
+ * The main region; the new page moves focus here (`tabIndex=-1`). A control that goes away with its
+ * own action gives the focus to the one that took its place (`useKeepFocus`).
+ */
 export function AppMain({ id = 'main', children }: { id?: string; children: ReactNode }) {
+  const ref = useRef<HTMLElement>(null)
+  useKeepFocus(ref)
   return (
-    <main id={id} className="ui-main" tabIndex={-1}>
+    <main ref={ref} id={id} className="ui-main" tabIndex={-1}>
       {children}
     </main>
   )
@@ -193,7 +199,8 @@ export function useNarrow(): boolean {
  * A list and the details of one item beside it (design-system 4.7). On the phone the details
  * panel is a modal sheet over the list: the list is `inert` while the sheet is open, so the focus
  * never goes under the sheet (WCAG 2.4.11), and Escape closes it (`onCloseAside`). When the panel
- * closes, the focus goes back to where it was when the panel opened (the row).
+ * closes, the focus goes back to where it was when the panel opened (the row), or to the main area
+ * when the page opened with the panel.
  */
 export function SplitView({
   children,
@@ -219,7 +226,10 @@ export function SplitView({
       const back = opener.current
       // Only when the focus was in the panel or got lost with it.
       const active = document.activeElement
-      if (back && back.isConnected && (!active || active === document.body || !active.isConnected)) back.focus()
+      if (active && active !== document.body && active.isConnected) return
+      // A link opened the panel with the page: there is no opener, so the focus goes to the main area.
+      if (back?.isConnected) back.focus()
+      else document.querySelector<HTMLElement>('main')?.focus({ preventScroll: true })
     }
   }, [open])
 

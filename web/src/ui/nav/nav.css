@@ -11,7 +11,7 @@
 
 .ui-breadcrumbs li {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
 }
 
 .ui-breadcrumbs li + li::before {
@@ -62,4 +62,9 @@
 
 .ui-tabs a {
   white-space: nowrap;
+}
+
+/* The strip scrolls, so it cuts what leaves it: the ring stands inside the tab. */
+.ui-tabs a:focus-visible {
+  outline-offset: calc(var(--border-width-thick) * -1);
 }

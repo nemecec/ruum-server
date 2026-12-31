@@ -1,6 +1,8 @@
 .ui-dialog {
   width: min(var(--size-dialog-sm), calc(100vw - var(--space-6)));
   max-height: calc(100dvh - var(--space-6));
+  /* The head stays at the top: a control that gets the focus scrolls to below it (WCAG 2.4.11). */
+  scroll-padding-top: calc(var(--size-control) + var(--space-5) * 2);
   padding: 0;
   border: var(--border-width-thin) solid var(--color-border);
   border-radius: var(--radius-lg);

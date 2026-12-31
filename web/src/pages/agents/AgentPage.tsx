@@ -514,10 +514,10 @@ function ActivitySection({ agent }: { agent: Schemas['Agent'] }) {
                 const openSeqs = run.filter((e) => !undone.includes(e.seq)).map((e) => e.seq)
                 const last = run[0]
                 return (
-                  <Stack as="section" key={last.seq} gap={2} aria-label={t('activity.run', { when: formatWhen(run[run.length - 1].at), n: run.length })}>
+                  <Stack as="section" key={last.seq} gap={2} aria-label={t('activity.run', { when: formatWhenInline(run[run.length - 1].at), n: run.length })}>
                     <Toolbar>
                       <Text as="h3" size="sm" tone="muted">
-                        {t('activity.run', { when: formatWhen(run[run.length - 1].at), n: run.length })}
+                        {t('activity.run', { when: formatWhenInline(run[run.length - 1].at), n: run.length })}
                       </Text>
                       {openSeqs.length > 0 && (
                         <Button size="sm" onClick={() => dryRun(openSeqs)}>

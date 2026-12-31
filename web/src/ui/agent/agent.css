@@ -7,7 +7,6 @@
 .ui-agent-name {
   display: inline;
   color: var(--color-agent);
-  overflow-wrap: break-word;
 }
 
 .ui-agent-lead {

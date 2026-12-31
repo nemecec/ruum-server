@@ -189,7 +189,10 @@ These hold for every component below.
    keyboard trap except inside an open dialog (which closes with Escape).
 2. **Focus visible** (2.4.7, 2.4.11): a 2 px `--color-focus` outline with 2 px offset on every
    focusable element; the focused element is never hidden under the top bar, the upload panel or
-   a toast (2.4.11 Focus Not Obscured).
+   a toast (2.4.11 Focus Not Obscured). When a control goes away with its own action (a restored
+   row, a removed tag, "Change" that opens a form), the focus goes to the control that took its
+   place, else to the main region (2.4.3). `AppMain` does this for every page; a component that
+   knows a better place sets the focus itself.
 3. **Target size** (2.5.8): at least 24 x 24 px; our standard is 44 x 44 px on touch and 36 px
    high on desktop.
 4. **Names.** Every control has a visible label or, for icon buttons, an `aria-label` that starts
@@ -249,6 +252,19 @@ effect, and it names the effect.
   the action bar (copy.md section 5).
 - The hidden file inputs keep their own accessible names ("Upload files", "Upload a folder").
 
+**Everything stays in the window** (card UXWALK; measured by `web/e2e/fits.visual.e2e.ts` at
+360, 768 and 1280 px).
+- A name can be 200 characters without a space. It wraps; it never makes the page or a table wider
+  and never pushes a button out of view. Mark a table cell that holds a name with `Td name`. An
+  ordinary word never breaks in a cell.
+- A table narrower than 610 px (a phone, or a page where the navigation or the details panel takes
+  the room) uses its phone form: the extra columns go away and their facts stand under the name.
+- An open menu stands over the page (`Menu`), at most 360 px wide, below its button or above it
+  when there is no room below. All its items are inside the window; a menu longer than the window
+  scrolls.
+- Tabs that do not fit scroll sideways, and the current one is in view when the page opens.
+- The label of a button stays on one line; one that holds a long name ("Move to “...”") wraps.
+
 ### 4.1 App shell
 
 **Anatomy.** Top bar (`--color-sunken`, 56 px): logo "Ruum" (wordmark, links to Files), space
@@ -296,7 +312,8 @@ not text.
 "Shared" mark icon and the tag dots), Changed (relative time and who: "2 hours ago, Claude Desktop (agent of Liis Tamm)"
 with the agent mark), Size (files only), a "Details" button ("Details of *name*") that opens the
 details panel, where the actions are (the main ones as buttons, the rest in its "More" menu). On
-the phone the Changed column moves under the name as a second line, with the agent mark. Folders
+the phone the Changed column moves under the name as a second line, with the agent mark, and the
+"Details" button is only in the row menu, whose first item it is, so the name has room. Folders
 first. Column headers are sort buttons. Above the list: the selection bar when something is
 selected ("3 selected", Move, Download, Move to trash, Clear), and filter chips ("Changed by
 agents"). The page header holds the action bar of 4.0 (R1, R3): [New ▾] [New folder] [Upload ▾] on

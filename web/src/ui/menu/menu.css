@@ -81,16 +81,18 @@
   width: 100%;
 }
 
-.ui-menu-fill .ui-menu-list {
-  right: 0;
-}
-
+/* The component places the menu (Menu.tsx): at its button, or at the pointer for a right click on a
+   row. `fixed`, so no box that scrolls (a table, a dialog, a sheet) cuts it. */
 .ui-menu-list {
-  position: absolute;
-  top: calc(100% + var(--space-1));
-  left: 0;
+  position: fixed;
+  top: var(--menu-y, 0);
+  left: var(--menu-x, 0);
   z-index: var(--z-toast);
+  width: var(--menu-width, auto);
   min-width: var(--size-field-sm);
+  max-width: min(var(--size-panel), calc(100vw - var(--space-2) * 2));
+  max-height: calc(100dvh - var(--space-2) * 2);
+  overflow-y: auto;
   margin: 0;
   padding: var(--space-1);
   border: var(--border-width-thin) solid var(--color-border);
@@ -98,20 +100,6 @@
   background: var(--color-surface);
   box-shadow: var(--shadow-2);
   list-style: none;
-}
-
-.ui-menu-end {
-  right: 0;
-  left: auto;
-}
-
-/* A context menu (a right click on a row) at the pointer, and the menu of a table row at its
-   button: placed by the component, over the table that would cut it. */
-.ui-menu-list.ui-menu-at {
-  position: fixed;
-  top: var(--menu-y, 0);
-  right: auto;
-  left: var(--menu-x, 0);
 }
 
 .ui-menu-item {
@@ -150,6 +138,7 @@
 .ui-menu-text {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .ui-menu-hint {

@@ -110,11 +110,8 @@ export function AppsPage() {
       <Loaded state={apps} skeleton={3}>
         {({ items }) =>
           items.length === 0 && inTrash.length === 0 ? (
-            <EmptyState title={t('apps.empty.title')} text={t('apps.empty.text')}>
-              <Button variant="primary" onClick={() => setCreating(true)}>
-                {t('apps.new')}
-              </Button>
-            </EmptyState>
+            // No button: "New app" is in the action bar (design-system 4.0, R1).
+            <EmptyState title={t('apps.empty.title')} text={t('apps.empty.text')} />
           ) : (
             <Table caption={t('apps.table.caption')}>
               <THead>
@@ -139,12 +136,12 @@ export function AppsPage() {
                         <Link to={tenantPath(tenant.id, 'apps', node.id)}>{shownName(node.name)}</Link>
                       </NameCell>
                     </Th>
-                    <Td hideNarrow>
+                    <Td hideNarrow name>
                       <Text as="span" tone="muted" size="sm">
                         {parentPath(path)}
                       </Text>
                     </Td>
-                    <Td hideNarrow>
+                    <Td hideNarrow name>
                       <span title={formatDate(node.updated_at)}>{formatWhen(node.updated_at)}</span>
                       <Text as="span" tone="muted" size="sm" block>
                         <Actor pair={node.updated_by} />
@@ -206,7 +203,7 @@ function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge
           {appLabel} <Badge>{t('apps.trash.badge')}</Badge>
         </NameCell>
       </Th>
-      <Td hideNarrow>
+      <Td hideNarrow name>
         <Text as="span" size="sm">
           {where ?? '-'}
         </Text>

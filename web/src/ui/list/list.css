@@ -34,7 +34,13 @@
 .ui-list-row-main {
   flex: 1 1 var(--size-field-sm);
   min-width: 0;
-  overflow-wrap: break-word;
+}
+
+/* A row with a checkbox on the phone: the text stands beside the box, and the rest goes below. */
+@media (max-width: 640px) {
+  .ui-list-row > .ui-check-cell-label + .ui-list-row-main {
+    flex-basis: calc(100% - var(--size-touch) - var(--space-3));
+  }
 }
 
 .ui-list-row-undone .ui-list-row-main {
@@ -64,7 +70,6 @@
 
 .ui-facts dd {
   margin: 0;
-  overflow-wrap: break-word;
 }
 
 @media (max-width: 640px) {

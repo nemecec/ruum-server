@@ -289,7 +289,7 @@ export function FolderPicker(props: {
             <>
               {i.hasManifest && <Badge tone="success">{t('picker.badge.manifest', { file: 'app.yaml' })}</Badge>}
               {i.apps.map((a) => (
-                <Badge key={a.id}>{t('picker.badge.app', { name: shownName(a.name) })}</Badge>
+                <Badge key={a.id} name>{t('picker.badge.app', { name: shownName(a.name) })}</Badge>
               ))}
             </>
           ) : undefined

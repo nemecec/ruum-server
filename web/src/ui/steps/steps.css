@@ -111,7 +111,6 @@
 
 .ui-step-name {
   min-width: 0;
-  overflow-wrap: break-word;
 }
 
 .ui-step-running .ui-step-name,

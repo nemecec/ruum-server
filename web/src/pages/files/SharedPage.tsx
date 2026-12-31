@@ -111,9 +111,9 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
                     </Link>
                   </NameCell>
                 </Th>
-                {showSpace && <Td hideNarrow>{spaceName(item)}</Td>}
+                {showSpace && <Td hideNarrow name>{spaceName(item)}</Td>}
                 <Td hideNarrow>{roleLabels[role]}</Td>
-                <Td hideNarrow>{sharer}</Td>
+                <Td hideNarrow name>{sharer}</Td>
                 <Td hideNarrow>
                   <span title={formatDate(shared_at)}>{formatWhen(shared_at)}</span>
                 </Td>

@@ -59,8 +59,6 @@ export function Menu(props: {
   const [active, setActive] = useState(0)
   /** Where a context menu opened (`contextAt`); `null` when the button opened it. */
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
-  /** The menu stands in a table, which scrolls sideways and so cuts what leaves it. */
-  const [inTable, setInTable] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLUListElement>(null)
   const root = useRef<HTMLDivElement>(null)
@@ -85,17 +83,22 @@ export function Menu(props: {
     el.style.setProperty('--menu-y', `${y}px`)
   }, [open, at])
 
-  // The menu of a table row stands over the table, not in it: below its button, or above it when
-  // there is no room below. It follows the button when something scrolls.
+  // The menu stands over the page, not in the box of its button: a table, a dialog or a sheet that
+  // scrolls would cut it. It is below its button, or above it when there is no room below, and
+  // always inside the window. It follows the button when something scrolls.
   const end = props.align === 'end'
+  const { fill } = props
   useLayoutEffect(() => {
     const el = list.current
     const from = button.current
-    if (!open || at || !inTable || !el || !from) return
-    const place = () => {
+    if (!open || at || !el || !from) return
+    const place = (e?: Event) => {
+      // The menu itself scrolls when it is longer than the window: it stays where it is.
+      if (e?.target instanceof Node && el.contains(e.target)) return
       const margin = 8
       const gap = 4
       const b = from.getBoundingClientRect()
+      if (fill) el.style.setProperty('--menu-width', `${b.width}px`)
       const x = end ? b.right - el.offsetWidth : b.left
       const below = b.bottom + gap
       const fits = below + el.offsetHeight + margin <= window.innerHeight
@@ -110,7 +113,7 @@ export function Menu(props: {
       window.removeEventListener('scroll', place, true)
       window.removeEventListener('resize', place)
     }
-  }, [open, at, inTable, end])
+  }, [open, at, end, fill])
 
   useEffect(() => {
     if (!open) return
@@ -154,7 +157,6 @@ export function Menu(props: {
 
   function openAt(i: number) {
     setAt(null)
-    setInTable(Boolean(root.current?.closest('.ui-table-wrap')))
     setActive(i)
     setOpen(true)
   }
@@ -235,7 +237,7 @@ export function Menu(props: {
           id={id}
           role="menu"
           aria-labelledby={buttonId}
-          className={cx('ui-menu-list', props.align === 'end' && 'ui-menu-end', (at || inTable) && 'ui-menu-at')}
+          className="ui-menu-list"
           onKeyDown={onKey}
         >
           {items.map((item, i) => (

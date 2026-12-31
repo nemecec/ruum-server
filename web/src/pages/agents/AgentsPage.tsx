@@ -55,11 +55,8 @@ export function AgentsPage() {
       <Loaded state={agents}>
         {({ items }) =>
           items.length === 0 ? (
-            <EmptyState title={t('agents.none.title')} text={t('agents.none.text')}>
-              <Button variant="primary" onClick={connect}>
-                {t('files.welcome.connect')}
-              </Button>
-            </EmptyState>
+            // No button: "Connect an agent" is in the action bar (design-system 4.0, R1).
+            <EmptyState title={t('agents.none.title')} text={t('agents.none.text')} />
           ) : (
             <Table caption={t('shell.nav.agents')}>
               <THead>
@@ -87,7 +84,7 @@ export function AgentsPage() {
                     <Td>{agentStatus(a)}</Td>
                     <Td hideNarrow>{roleLabels[a.scope.max_role]}</Td>
                     {isAdmin && (
-                      <Td hideNarrow>{names.person(a.owner_id)?.name ? shownName(names.person(a.owner_id)!.name) : t('actor.someone')}</Td>
+                      <Td hideNarrow name>{names.person(a.owner_id)?.name ? shownName(names.person(a.owner_id)!.name) : t('actor.someone')}</Td>
                     )}
                   </Tr>
                 ))}

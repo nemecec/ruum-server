@@ -95,6 +95,13 @@ ol.ui-stack {
   gap: var(--space-2) var(--space-4);
 }
 
+/* On the phone the action bar is under the title and aligns to the start (design-system 4.0, R1). */
+@media (max-width: 640px) {
+  .ui-toolbar > .ui-actions {
+    justify-content: flex-start;
+  }
+}
+
 .ui-columns {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(var(--size-card-min), 100%), 1fr));

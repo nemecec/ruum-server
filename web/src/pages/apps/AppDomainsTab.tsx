@@ -6,7 +6,7 @@
 import { useState, type FormEvent } from 'react'
 import { useApi } from '../../api/useApi'
 import { useTenant } from '../../app/tenant'
-import { formatDate, formatWhen } from '../../components/format'
+import { formatDate, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -191,7 +191,7 @@ function DomainRow({ domain, canRemove, onRemove }: { domain: AppDomain; canRemo
         )}
       </Row>
       <Text tone="muted" size="sm" title={formatDate(domain.created_at)}>
-        {t('apps.domains.addedWhen', { when: formatWhen(domain.created_at) })}
+        {t('apps.domains.addedWhen', { when: formatWhenInline(domain.created_at) })}
       </Text>
       {domain.error && <Note tone="danger">{revealHidden(domain.error)}</Note>}
       {domain.dns_records.length > 0 && (

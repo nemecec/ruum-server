@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react'
-import { NavLink } from 'react-router'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
+import { NavLink, useLocation } from 'react-router'
 import './nav.css'
 import { t } from '../../i18n'
 
@@ -28,11 +28,34 @@ export function CurrentCrumb({ children, current = 'page' }: { children: ReactNo
   )
 }
 
-/** Sub-pages as tabs of links (Space settings). The active one has `aria-current="page"`. */
+/**
+ * Sub-pages as tabs of links (Space settings). The active one has `aria-current="page"`. Where the
+ * tabs do not fit (a phone), the strip scrolls sideways, and the active tab is in view on load.
+ */
 export function Tabs({ label, items }: { label: string; items: { to: string; label: string; end?: boolean }[] }) {
+  const strip = useRef<HTMLUListElement>(null)
+  const { pathname } = useLocation()
+  useLayoutEffect(() => {
+    const ul = strip.current
+    if (!ul) return
+    const show = () => {
+      const active = ul.querySelector('[aria-current=page]')
+      if (!active) return
+      const box = ul.getBoundingClientRect()
+      const tab = active.getBoundingClientRect()
+      if (tab.right > box.right) ul.scrollLeft += Math.ceil(tab.right - box.right)
+      else if (tab.left < box.left) ul.scrollLeft -= Math.ceil(box.left - tab.left)
+    }
+    show()
+    // The tabs get wider when the font loads and when a count comes ("Issues (2)").
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(show)
+    for (const li of Array.from(ul.children)) ro.observe(li)
+    return () => ro.disconnect()
+  }, [pathname])
   return (
     <nav aria-label={label} className="ui-tabs">
-      <ul>
+      <ul ref={strip}>
         {items.map((i) => (
           <li key={i.to}>
             <NavLink to={i.to} end={i.end}>

@@ -2,7 +2,7 @@ import { Link } from 'react-router'
 import type { PagedState } from '../../api/usePagedApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { tenantPath } from '../../app/tenant'
-import { formatDate, formatTime, formatWhen } from '../../components/format'
+import { formatDate, formatTime, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   AgentName,
@@ -220,7 +220,7 @@ export function AgentAccess(props: {
                         {a.decided_at
                           ? t('database.decided.by', {
                               name: a.decided_by_display_name ?? t('actor.someone'),
-                              time: formatWhen(a.decided_at),
+                              time: formatWhenInline(a.decided_at),
                             })
                           : formatDate(a.expires_at)}
                       </Text>

@@ -146,7 +146,7 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
                             <Text as="span" weight="strong">
                               {b.target_name ? shownName(b.target_name) : t('apps.access.hiddenTarget')}
                             </Text>
-                            {b.api && <Badge>{shownName(b.api)}</Badge>}
+                            {b.api && <Badge name>{shownName(b.api)}</Badge>}
                           </Row>
                           <Text as="span" tone="muted" size="sm" block>
                             {t('apps.access.scopesLine', { scopes: b.scopes.map(shownName).join(', ') })}

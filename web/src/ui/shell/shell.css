@@ -121,7 +121,6 @@
   text-align: start;
   text-decoration: none;
   cursor: pointer;
-  overflow-wrap: break-word;
 }
 
 .ui-nav-item:hover {

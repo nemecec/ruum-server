@@ -32,13 +32,15 @@
   color: var(--color-primary);
 }
 
+/* A block, not a flex column: a sentence with a link or a name in it stays one paragraph, and a
+   button under the text keeps its own width. */
 .ui-note-body {
-  display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: var(--space-2);
   min-width: 0;
-  overflow-wrap: break-word;
+}
+
+.ui-note-body > :is(p, div, ul, ol, details, button, .ui-button) + :is(p, div, ul, ol, details, button, .ui-button) {
+  margin-top: var(--space-2);
 }
 
 .ui-note-action {

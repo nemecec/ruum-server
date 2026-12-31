@@ -4055,7 +4055,7 @@
       "maxLength": 165
     },
     "database.grant.endNamed": {
-      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of End now. {kind} is Change data or See personal data.",
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of the button End now: it starts with the same words as the button (WCAG 2.5.3). {kind} is Change data or See personal data.",
       "tone": "calm",
       "maxLength": 64
     },

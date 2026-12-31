@@ -12,7 +12,7 @@ import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
-import { formatDate, formatDay, formatNumber, formatShortDate, formatWhen } from '../../components/format'
+import { formatDate, formatDay, formatNumber, formatShortDate, formatWhen, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -461,7 +461,7 @@ function IssueCountsCard({ counts }: { counts: NonNullable<Issue['counts']> }) {
           occurrences: counts.occurrences,
           users: counts.users,
           first: formatShortDate(counts.first_seen_at),
-          last: formatWhen(counts.last_seen_at),
+          last: formatWhenInline(counts.last_seen_at),
         })}
       </Text>
       {trend.length > 0 && (
@@ -700,7 +700,7 @@ function IssueReportCard({
               {report.choices.map((c) => (
                 <ListRow key={c.field}>
                   <Code>{shownName(c.field)}</Code>
-                  <Badge tone="neutral">{t('issues.report.choice', { choice: shownName(c.choice) })}</Badge>
+                  <Badge tone="neutral" name>{t('issues.report.choice', { choice: shownName(c.choice) })}</Badge>
                 </ListRow>
               ))}
             </List>
