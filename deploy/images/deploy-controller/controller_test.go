@@ -114,6 +114,7 @@ func newController(s *memStore, d *fakeDeployer) *Controller {
 	return &Controller{
 		Store: s, Checker: world(), Deployer: d, Me: "deploy-controller-abc",
 		MaxAge: 5 * time.Minute, Keep: 7 * 24 * time.Hour, Timeout: time.Hour, LogLines: 50, ProgressEvery: time.Millisecond,
+		FinishFor: 5 * time.Second, RetryPause: time.Millisecond,
 		Now: func() time.Time { return t0 }, Log: io.Discard,
 	}
 }
@@ -334,10 +335,13 @@ func TestControllerDeletesOldFinishedRequests(t *testing.T) {
 
 func TestRedact(t *testing.T) {
 	for in, want := range map[string]string{
-		"dsn postgres://ruum:pw@pg:5432/ruum ok": "dsn postgres://[redacted]@pg:5432/ruum ok",
-		"https://user@example.com/x":             "https://[redacted]@example.com/x",
-		"https://example.com/a@b":                "https://example.com/a@b",
-		"no url here":                            "no url here",
+		"dsn postgres://ruum:pw@pg:5432/ruum ok":  "dsn postgres://[redacted]@pg:5432/ruum ok",
+		"https://user@example.com/x":              "https://[redacted]@example.com/x",
+		"https://example.com/a@b":                 "https://example.com/a@b",
+		"postgres://ruum:p/a@s/s@pg:5432/ruum ok": "postgres://[redacted]@pg:5432/ruum ok",
+		"redis://:p/w@cache ok a@b":               "redis://[redacted]@cache ok a@b",
+		"https://example.com:8080/a ok":           "https://example.com:8080/a ok",
+		"no url here":                             "no url here",
 	} {
 		if got := redact(in); got != want {
 			t.Errorf("redact(%q) = %q, want %q", in, got, want)
@@ -567,6 +571,16 @@ func TestRedactSecrets(t *testing.T) {
 		`secret: {"a": "b c"}`:                       `secret: [redacted]`,
 		"monkey=banana keyboard=us":                  "monkey=banana keyboard=us",
 		"xpassword=visible":                          "xpassword=visible",
+		"PGPASSWORD=hunter2 psql":                    "PGPASSWORD=[redacted] psql",
+		"KEY1=hunter2 next":                          "KEY1=[redacted] next",
+		"token2: hunter2":                            "token2: [redacted]",
+		"clientsecret=hunter2":                       "clientsecret=[redacted]",
+		"sslpassword=hunter2 sslmode=require":        "sslpassword=[redacted] sslmode=require",
+		"sslkey=hunter2 sslcert=hunter3":             "sslkey=[redacted] sslcert=[redacted]",
+		"sent Basic dXNlcjpwYXNz upstream":           "sent Basic [redacted] upstream",
+		"curl: basic dXNlcjpwYQ== refused":           "curl: basic [redacted] refused",
+		"the basic check of sha256 failed":           "the basic check of sha256 failed",
+		"postgres://ruum:p@ssword@pg:5432/ruum":      "postgres://[redacted]@pg:5432/ruum",
 		"url https://h/?api_key=abc&x=1 ok":          "url https://h/?api_key=[redacted] ok",
 		"postgres://ruum:pw@pg:5432/ruum":            "postgres://[redacted]@pg:5432/ruum",
 		"image x@sha256:" + strings.Repeat("ab", 32): "image x@sha256:" + strings.Repeat("ab", 32),
@@ -623,6 +637,173 @@ func TestAFailedHelmUpgradeMasksSecretsInTheRequest(t *testing.T) {
 	for _, secret := range []string{"tok-visible", "pw-visible", "key visible", "visible 3", "AAAAAAAAAABBBBBBBBBB", "bearer-visible"} {
 		if strings.Contains(all, secret) {
 			t.Fatalf("%q reached the request: %q", secret, all)
+		}
+	}
+}
+
+// The kubelet restarts a container in its pod: the name of the pod stays, the deploy is gone.
+func TestControllerFailsRequestsOfItsOwnEarlierProcess(t *testing.T) {
+	s, d := newStore(), &fakeDeployer{}
+	c := newController(s, d)
+	s.add("x", t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+	cm, _ := s.Get(context.Background(), "x")
+	cm.Metadata.Annotations = map[string]string{annPhase: PhaseRunning, annClaimedBy: c.Me}
+	if _, err := s.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RecoverInterrupted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.phase("x"); p != PhaseFailed {
+		t.Fatalf("phase %q, want Failed", p)
+	}
+}
+
+// flakyStore fails the writes of an outcome (a finished annotation) of one request: the first
+// `times` ones, with err. Its reads fail before the first write as often.
+type flakyStore struct {
+	*memStore
+	name  string
+	err   error
+	times int
+	reads int
+	tries int
+}
+
+func (s *flakyStore) Get(ctx context.Context, name string) (ConfigMap, error) {
+	if name == s.name && s.reads > 0 {
+		s.reads--
+		return ConfigMap{}, s.err
+	}
+	return s.memStore.Get(ctx, name)
+}
+
+func (s *flakyStore) Update(ctx context.Context, cm ConfigMap) (ConfigMap, error) {
+	if cm.Metadata.Name == s.name && cm.Metadata.Annotations[annFinished] != "" {
+		s.tries++
+		if s.tries <= s.times {
+			return ConfigMap{}, s.err
+		}
+	}
+	return s.memStore.Update(ctx, cm)
+}
+
+// The outcome of a deploy is written again while the API server does not answer; a write that it
+// refuses is not repeated, and an end of the time ends the tries.
+func TestControllerWritesTheOutcomeAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err   error
+		times int
+		phase string
+		tries int
+	}{
+		"no answer":     {errors.New("dial tcp: i/o timeout"), 6, PhaseSucceeded, 7},
+		"server error":  {&StatusError{Code: 503, Text: "HTTP 503"}, 2, PhaseSucceeded, 3},
+		"conflict":      {ErrConflict, 6, PhaseSucceeded, 7},
+		"refused write": {&StatusError{Code: 422, Text: "HTTP 422"}, 99, PhaseRunning, 1},
+	} {
+		s := newStore()
+		s.add("x", t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+		f := &flakyStore{memStore: s, name: "x", err: tc.err, times: tc.times}
+		c := newController(s, &fakeDeployer{})
+		c.Store = f
+		if err := c.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if p := s.phase("x"); p != tc.phase || f.tries != tc.tries {
+			t.Errorf("%s: phase %q after %d tries, want %q after %d", name, p, f.tries, tc.phase, tc.tries)
+		}
+	}
+	s := newStore()
+	s.add("x", t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+	c := newController(s, &fakeDeployer{})
+	c.FinishFor = 50 * time.Millisecond
+	c.Store = &flakyStore{memStore: s, name: "x", err: errors.New("no route to host"), times: 1 << 30}
+	start := time.Now()
+	_ = c.Reconcile(context.Background())
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the tries went on for %s", took)
+	}
+	// The reads fail too.
+	f := &flakyStore{memStore: s, name: "x", err: errors.New("i/o timeout"), reads: 3}
+	c.Store, c.FinishFor = f, 5*time.Second
+	c.finishByName(context.Background(), "x", PhaseFailed, "", nil)
+	if p := s.phase("x"); p != PhaseFailed {
+		t.Fatalf("phase %q after reads that failed", p)
+	}
+}
+
+// At the start, an API server that does not answer means: again. A request that it refuses to
+// change (immutable) is skipped, and the others are settled.
+func TestRecoverInterruptedTriesAgainAndSkipsWhatCannotChange(t *testing.T) {
+	s := newStore()
+	for _, name := range []string{"a", "b"} {
+		s.add(name, t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+		cm, _ := s.Get(context.Background(), name)
+		cm.Metadata.Annotations = map[string]string{annPhase: PhaseRunning, annClaimedBy: "old"}
+		if _, err := s.Update(context.Background(), cm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := newController(s, &fakeDeployer{})
+	f := &flakyStore{memStore: s, name: "a", err: &StatusError{Code: 500, Text: "HTTP 500"}, times: 1}
+	c.Store = f
+	if err := c.RecoverInterrupted(context.Background()); err == nil {
+		t.Fatal("a write that failed was taken as done")
+	}
+	if s.phase("a") != PhaseRunning || s.phase("b") != PhaseFailed {
+		t.Fatalf("phases %q, %q", s.phase("a"), s.phase("b"))
+	}
+	f.err, f.times = &StatusError{Code: 422, Text: "HTTP 422: immutable"}, 99
+	if err := c.RecoverInterrupted(context.Background()); err != nil {
+		t.Fatalf("a request that cannot change blocks the start: %v", err)
+	}
+	f.times = 0
+	if err := c.RecoverInterrupted(context.Background()); err != nil || s.phase("a") != PhaseFailed {
+		t.Fatalf("%v, phase %q", err, s.phase("a"))
+	}
+}
+
+// fakePods answers for each pod: it runs, it is gone, or the error.
+type fakePods map[string]any
+
+func (p fakePods) Runs(_ context.Context, name string) (bool, error) {
+	switch v := p[name].(type) {
+	case error:
+		return false, v
+	case bool:
+		return v, nil
+	}
+	return false, nil
+}
+
+// While the pod of an earlier process still works on its request (a node drain), the request stays
+// and the caller waits; it is Failed only when that pod is gone.
+func TestRecoverInterruptedWaitsForAPodThatStillRuns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pod   any
+		by    string
+		phase string
+	}{
+		"runs":             {true, "deploy-controller-old", PhaseRunning},
+		"no answer":        {errors.New("i/o timeout"), "deploy-controller-old", PhaseRunning},
+		"gone":             {false, "deploy-controller-old", PhaseFailed},
+		"read refused":     {&StatusError{Code: 403, Text: "HTTP 403"}, "deploy-controller-old", PhaseFailed},
+		"the same pod":     {true, "deploy-controller-me", PhaseFailed},
+		"no name of a pod": {true, "../configmaps/x", PhaseFailed},
+	} {
+		s := newStore()
+		s.add("x", t0.Add(-time.Minute), data(req(cNew, cLive, "")))
+		cm, _ := s.Get(context.Background(), "x")
+		cm.Metadata.Annotations = map[string]string{annPhase: PhaseRunning, annClaimedBy: tc.by}
+		if _, err := s.Update(context.Background(), cm); err != nil {
+			t.Fatal(err)
+		}
+		c := newController(s, &fakeDeployer{})
+		c.Me, c.Pods = "deploy-controller-me", fakePods{tc.by: tc.pod}
+		err := c.RecoverInterrupted(context.Background())
+		if p := s.phase("x"); p != tc.phase || (err != nil) != (tc.phase == PhaseRunning) {
+			t.Errorf("%s: phase %q, error %v; want %q", name, p, err, tc.phase)
 		}
 	}
 }

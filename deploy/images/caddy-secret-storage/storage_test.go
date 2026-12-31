@@ -4,20 +4,32 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	coordinationclient "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newStorage(t *testing.T) *Storage {
 	t.Helper()
 	leaseDuration, renewEvery, lockPoll = 2*time.Second, 200*time.Millisecond, 50*time.Millisecond
+	renewTimeout, apiTimeout = 300*time.Millisecond, 2*time.Second
 	s := &Storage{Namespace: "edge", client: fake.NewClientset(), holder: "edge-test"}
 	if err := s.setup(); err != nil {
 		t.Fatal(err)
@@ -263,5 +275,306 @@ func TestCaddyfile(t *testing.T) {
 	bad := &Storage{Namespace: "Edge_1", client: fake.NewClientset(), holder: "x"}
 	if err := bad.setup(); err == nil {
 		t.Error("accepted a namespace that is not a DNS label")
+	}
+}
+
+// expire makes a Lease look as if nobody renewed it for a long time.
+func expire(t *testing.T, s *Storage, lock string) {
+	t.Helper()
+	leases := s.client.CoordinationV1().Leases("edge")
+	lease, err := leases.Get(context.Background(), leaseName(lock), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := metav1.NewMicroTime(time.Now().Add(-10 * time.Minute))
+	lease.Spec.RenewTime = &old
+	if _, err := leases.Update(context.Background(), lease, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two callers of one pod never hold a lock at the same time, also when the Lease of the first
+// expired while it worked, and the Unlock of the first never releases the second.
+func TestALockHasOneHolderInThePodUntilItsUnlock(t *testing.T) {
+	ctx := context.Background()
+	s := newStorage(t)
+	renewEvery = time.Hour // as when the API server does not answer the renewals
+	if err := s.Lock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	expire(t, s, "x")
+	second := make(chan error, 1)
+	go func() { second <- s.Lock(ctx, "x") }()
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	if err := s.Lock(short, "x"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a third Lock: %v, want DeadlineExceeded", err)
+	}
+	select {
+	case err := <-second:
+		t.Fatalf("a second caller got the lock while the first works (%v)", err)
+	default:
+	}
+	if err := s.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second caller did not get the lock after the Unlock")
+	}
+	if _, err := s.client.CoordinationV1().Leases("edge").Get(ctx, leaseName("x"), metav1.GetOptions{}); err != nil {
+		t.Fatal("the second caller has no lease:", err)
+	}
+	if err := s.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.locks) != 0 {
+		t.Fatalf("names left: %v", s.locks)
+	}
+}
+
+// A Lock that fails, or whose context ends, leaves the name free for the next caller, and there is
+// nothing to unlock while a caller still waits.
+func TestALockThatFailedLeavesTheNameFree(t *testing.T) {
+	ctx := context.Background()
+	s := newStorage(t)
+	client := s.client.(*fake.Clientset)
+	fail := atomic.Bool{}
+	fail.Store(true)
+	client.PrependReactor("create", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return fail.Load(), nil, errors.New("no answer")
+	})
+	if err := s.Lock(ctx, "x"); err == nil {
+		t.Fatal("no error")
+	}
+	fail.Store(false)
+	other := &Storage{Namespace: "edge", client: s.client, holder: "edge-other"}
+	if err := other.setup(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Lock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	waits := make(chan error, 1)
+	go func() { waits <- s.Lock(short, "x") }()
+	time.Sleep(100 * time.Millisecond)
+	if err := s.Unlock(ctx, "x"); err == nil {
+		t.Fatal("unlocked a lock that this pod waits for")
+	}
+	if err := <-waits; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Lock: %v, want DeadlineExceeded", err)
+	}
+	if err := other.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Lock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hangingLeases is a client whose first Get of a Lease hangs until its context ends.
+type hangingLeases struct {
+	kubernetes.Interface
+	gets *atomic.Int32
+}
+
+func (h hangingLeases) CoordinationV1() coordinationclient.CoordinationV1Interface {
+	return hangingV1{h.Interface.CoordinationV1(), h.gets}
+}
+
+type hangingV1 struct {
+	coordinationclient.CoordinationV1Interface
+	gets *atomic.Int32
+}
+
+func (h hangingV1) Leases(ns string) coordinationclient.LeaseInterface {
+	return hangingLease{h.CoordinationV1Interface.Leases(ns), h.gets}
+}
+
+type hangingLease struct {
+	coordinationclient.LeaseInterface
+	gets *atomic.Int32
+}
+
+func (h hangingLease) Get(ctx context.Context, name string, o metav1.GetOptions) (*coordinationv1.Lease, error) {
+	if h.gets.Add(1) == 1 {
+		<-ctx.Done()
+	}
+	if ctx.Err() != nil { // as a real client answers; the fake one ignores the context
+		return nil, ctx.Err()
+	}
+	return h.LeaseInterface.Get(ctx, name, o)
+}
+
+// A renewal that hangs ends in time for the next one: the Lease stays held.
+func TestARenewalThatHangsDoesNotLoseTheLock(t *testing.T) {
+	ctx := context.Background()
+	s := newStorage(t)
+	real := s.client
+	gets := &atomic.Int32{}
+	s.client = hangingLeases{real, gets}
+	if err := s.Lock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	other := &Storage{Namespace: "edge", client: real, holder: "edge-other"}
+	if err := other.setup(); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 2*leaseDuration)
+	defer cancel()
+	if err := other.Lock(short, "x"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("another pod got the lock: %v", err)
+	}
+	if gets.Load() < 2 {
+		t.Fatalf("%d renewals", gets.Load())
+	}
+	if err := s.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every call to the API server ends, also when the server never answers.
+func TestTheClientHasATimeout(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer srv.Close()
+	defer close(stop)
+	s := newStorage(t)
+	apiTimeout = 200 * time.Millisecond
+	client, err := newClient(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.client = client
+	done := make(chan error, 1)
+	go func() { _, err := s.Load(context.Background(), "k"); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Load = %v, want a timeout", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call did not end")
+	}
+}
+
+// Another pod deletes the Secret after the Create found it: Store creates it again. A Secret that
+// lost its label is listed again after a Store.
+func TestStoreNextToADelete(t *testing.T) {
+	ctx := context.Background()
+	s := newStorage(t)
+	client := s.client.(*fake.Clientset)
+	if err := s.Store(ctx, "a/b", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	secrets := client.CoreV1().Secrets("edge")
+	deleted := false
+	client.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !deleted {
+			deleted = true
+			if err := client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("secrets"), "edge", secretName("a/b")); err != nil {
+				t.Error(err)
+			}
+		}
+		return false, nil, nil
+	})
+	if err := s.Store(ctx, "a/b", []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Load(ctx, "a/b"); err != nil || string(got) != "two" {
+		t.Fatalf("Load = %q, %v", got, err)
+	}
+	secret, err := secrets.Get(ctx, secretName("a/b"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret.Labels = nil
+	if _, err := secrets.Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store(ctx, "a/b", []byte("three")); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := s.List(ctx, "a", true); err != nil || len(keys) != 1 {
+		t.Fatalf("List = %v, %v", keys, err)
+	}
+}
+
+// The Lease goes also when it changed right before the delete, and when the caller's context has
+// ended.
+func TestUnlockAfterAChangeAndAfterTheContextEnded(t *testing.T) {
+	s := newStorage(t)
+	client := s.client.(*fake.Clientset)
+	gets := &atomic.Int32{}
+	gets.Store(1) // no Get hangs
+	s.client = hangingLeases{client, gets}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.Lock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	conflicts := 0
+	client.PrependReactor("delete", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicts == 0 {
+			conflicts++
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "leases"}, "x", errors.New("changed"))
+		}
+		return false, nil, nil
+	})
+	cancel()
+	if err := s.Unlock(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoordinationV1().Leases("edge").Get(context.Background(), leaseName("x"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the lease is still there (%v)", err)
+	}
+}
+
+// The API server can make or take over the Lease and its answer gets lost: Lock fails, and the
+// Lease does not hold up the other pods until it expires. Another holder's Lease stays.
+func TestALockWhoseAnswerWasLostLeavesNoLease(t *testing.T) {
+	ctx := context.Background()
+	resource := coordinationv1.SchemeGroupVersion.WithResource("leases")
+	for _, verb := range []string{"create", "update"} {
+		s := newStorage(t)
+		client := s.client.(*fake.Clientset)
+		if verb == "update" { // an expired Lease is taken over
+			if err := s.Lock(ctx, "x"); err != nil {
+				t.Fatal(err)
+			}
+			expire(t, s, "x")
+			other := &Storage{Namespace: "edge", client: s.client, holder: "edge-other"}
+			if err := other.setup(); err != nil {
+				t.Fatal(err)
+			}
+			s = other
+		}
+		client.PrependReactor(verb, "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			object := a.(k8stesting.CreateAction).GetObject()
+			var err error
+			if verb == "create" {
+				err = client.Tracker().Create(resource, object, "edge")
+			} else {
+				err = client.Tracker().Update(resource, object, "edge")
+			}
+			if err != nil {
+				return true, nil, err
+			}
+			return true, nil, errors.New("no answer")
+		})
+		if err := s.Lock(ctx, "x"); err == nil {
+			t.Fatalf("%s: no error", verb)
+		}
+		if _, err := client.CoordinationV1().Leases("edge").Get(ctx, leaseName("x"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("%s: the lease is still there (%v)", verb, err)
+		}
 	}
 }

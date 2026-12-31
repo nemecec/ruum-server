@@ -64,6 +64,7 @@ func run(ctx context.Context) error {
 	web := &http.Client{Timeout: 60 * time.Second}
 	c := &Controller{
 		Store: Requests{Kube: kube, Namespace: env("RUUM_REQUEST_NAMESPACE", "ruum-deploy")},
+		Pods:  Requests{Kube: kube, Namespace: env("RUUM_REQUEST_NAMESPACE", "ruum-deploy")},
 		Checker: Checker{
 			Registry:   GHCR{Base: "https://ghcr.io", HTTP: web},
 			Provenance: Cosign{Path: env("RUUM_COSIGN", "cosign")},
@@ -72,6 +73,11 @@ func run(ctx context.Context) error {
 		Deployer: Script{
 			Path: env("RUUM_DEPLOY_SCRIPT", "/opt/ruum/deploy/staging/ops/deploy-chart.sh"),
 			Env:  []string{"RUUM_DEPLOY_IN_CLUSTER=1"},
+			// The pod's terminationGracePeriodSeconds (charts/platform) is longer than the checks,
+			// Timeout, StopGrace and FinishFor together, with some minutes to spare for the calls
+			// between them (tests/platform-safe.sh compares them). k8s/apply.sh and ops/release-request.sh wait for
+			// that time and MaxAge.
+			StopGrace: 3 * time.Minute,
 		},
 		Me:            env("POD_NAME", "deploy-controller"),
 		MaxAge:        5 * time.Minute,
@@ -79,6 +85,8 @@ func run(ctx context.Context) error {
 		KeepCount:     50,
 		Commit:        commitEnv(),
 		Timeout:       55 * time.Minute,
+		FinishFor:     5 * time.Minute,
+		RetryPause:    time.Second,
 		LogLines:      300,
 		ProgressEvery: 10 * time.Second,
 		Now:           time.Now,
@@ -89,11 +97,16 @@ func run(ctx context.Context) error {
 		<-ctx.Done()
 		c.logf("stop requested: no new request is taken; a running deploy finishes first")
 	}()
+	said := ""
 	for {
-		if err := c.RecoverInterrupted(ctx); err == nil {
+		err := c.RecoverInterrupted(ctx)
+		if err == nil {
 			break
-		} else {
-			c.logf("cannot list the requests yet: %v", err)
+		}
+		// It can take as long as a deploy, so the same reason is said once.
+		if err.Error() != said {
+			said = err.Error()
+			c.logf("no request is taken before those of an earlier process are settled: %v", err)
 		}
 		select {
 		case <-ctx.Done():

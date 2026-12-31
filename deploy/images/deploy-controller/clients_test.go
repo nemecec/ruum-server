@@ -5,13 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func digestOf(b []byte) string {
@@ -208,5 +211,166 @@ func TestRequestsListPages(t *testing.T) {
 	}
 	if len(items) != 3 || items[0].Metadata.Name != "a" || items[2].Metadata.Name != "c" || len(queries) != 2 {
 		t.Fatalf("items %v, queries %v", items, queries)
+	}
+}
+
+// childPID waits for the process ID that a test script writes.
+func childPID(t *testing.T, file string) int {
+	t.Helper()
+	for range 500 {
+		b, _ := os.ReadFile(file)
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && strings.HasSuffix(string(b), "\n") {
+			return pid
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the script did not start its child")
+	return 0
+}
+
+// ended waits a moment until the process is gone (its new parent may still have to reap it).
+func ended(pid int) bool {
+	for range 200 {
+		if syscall.Kill(pid, 0) != nil {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// A deploy that runs out of time stops with all that it started: first with SIGTERM, so that helm
+// can go back, then, after the grace, with SIGKILL.
+func TestScriptRunStopsWhatTheScriptStarted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		child string
+		grace time.Duration
+		says  string
+	}{
+		"stops on SIGTERM":    {`trap 'sleep 0.3; echo went back; exit 1' TERM; echo $$ >"$PIDFILE"; while :; do sleep 0.05; done`, 20 * time.Second, "went back"},
+		"does not on SIGTERM": {`trap '' TERM; echo $$ >"$PIDFILE"; while :; do sleep 0.05; done`, 200 * time.Millisecond, ""},
+	} {
+		pidFile := filepath.Join(t.TempDir(), "pid")
+		child := writeScript(t, tc.child+"\n")
+		p := writeScript(t, child+"\necho not reached\n")
+		ctx, cancel := context.WithCancel(context.Background())
+		var lines []string
+		done := make(chan error, 1)
+		go func() {
+			done <- Script{Path: p, Env: []string{"PIDFILE=" + pidFile}, StopGrace: tc.grace}.Run(ctx, nil, func(l string) { lines = append(lines, l) })
+		}()
+		pid := childPID(t, pidFile)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s: error %v", name, err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("%s: Run did not return", name)
+		}
+		if !ended(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("%s: the child goes on after Run returned", name)
+		}
+		if got := strings.Join(lines, "|"); !strings.Contains(got, tc.says) || strings.Contains(got, "not reached") {
+			t.Errorf("%s: lines %q", name, got)
+		}
+	}
+}
+
+// What the script leaves in the background ends with it, also when it holds the output open.
+func TestScriptRunLeavesNothingInTheBackground(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	p := writeScript(t, "sleep 60 &\necho $! >\"$PIDFILE\"\necho done\n")
+	start := time.Now()
+	var lines []string
+	err := Script{Path: p, Env: []string{"PIDFILE=" + pidFile}}.Run(context.Background(), nil, func(l string) { lines = append(lines, l) })
+	if err != nil || strings.Join(lines, "|") != "done" || time.Since(start) > 8*time.Second {
+		t.Fatalf("%v, lines %q after %s", err, lines, time.Since(start))
+	}
+	if pid := childPID(t, pidFile); !ended(pid) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatal("the background process goes on")
+	}
+}
+
+func TestScriptRunWithoutAScriptIsAnError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (Script{Path: writeScript(t, "echo x\n")}).Run(ctx, nil, func(string) { t.Error("it ran") }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := (Script{Path: "x"}).Run(context.Background(), nil, func(string) {}); err == nil {
+		t.Fatal("no error without bash")
+	}
+}
+
+// A line that is too long is cut at a word, and the lines after it still come.
+func TestReadLinesGoesOnAfterALongLine(t *testing.T) {
+	long := strings.Repeat("word ", maxLine/5) + "postgres://ruum:hunter2" + strings.Repeat("x", maxLine/2) + "@pg/ruum"
+	var lines []string
+	readLines(strings.NewReader("first\n"+long+"\n\nfinal error\r\n"+strings.Repeat("y", maxLine+1)+"\nno newline"), func(l string) { lines = append(lines, l) })
+	if len(lines) != 6 || lines[0] != "first" || lines[2] != "" || lines[3] != "final error" || lines[4] != "[cut]" || lines[5] != "no newline" {
+		t.Fatalf("%d lines", len(lines))
+	}
+	if !strings.HasSuffix(lines[1], "word [cut]") || strings.Contains(lines[1], "postgres") || len(lines[1]) > maxLine+10 {
+		t.Fatalf("the long line ends with %q", lines[1][len(lines[1])-40:])
+	}
+}
+
+func TestKubeAnswersThatPassAndThatStay(t *testing.T) {
+	code := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "x", code) }))
+	r := Requests{Kube: &Kube{Base: srv.URL, HTTP: srv.Client()}, Namespace: "ruum-deploy"}
+	for c, want := range map[int]bool{401: true, 403: false, 404: false, 409: true, 422: false, 429: true, 500: true, 503: true} {
+		code = c
+		if _, err := r.Get(context.Background(), "a"); err == nil || passing(err) != want {
+			t.Errorf("HTTP %d: passing(%v), want %v", c, err, want)
+		}
+	}
+	srv.Close()
+	if _, err := r.Get(context.Background(), "a"); !passing(err) {
+		t.Errorf("no answer: %v", err)
+	}
+}
+
+// A pod runs until its end, or until its time to stop has ended (a dead node never says so).
+func TestPodRuns(t *testing.T) {
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+	body, code := "", 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/ruum-deploy/pods/p" {
+			http.Error(w, "bad path", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	r := Requests{Kube: &Kube{Base: srv.URL, HTTP: srv.Client()}, Namespace: "ruum-deploy"}
+	for name, tc := range map[string]struct {
+		body string
+		want bool
+	}{
+		"running":               {`{"metadata":{},"status":{"phase":"Running"}}`, true},
+		"stopping":              {`{"metadata":{"deletionTimestamp":"` + at(time.Hour) + `"},"status":{"phase":"Running"}}`, true},
+		"its time has ended":    {`{"metadata":{"deletionTimestamp":"` + at(-2*time.Minute) + `"},"status":{"phase":"Running"}}`, false},
+		"evicted":               {`{"metadata":{},"status":{"phase":"Failed"}}`, false},
+		"ended without a fault": {`{"metadata":{},"status":{"phase":"Succeeded"}}`, false},
+	} {
+		body = tc.body
+		if got, err := r.Runs(context.Background(), "p"); err != nil || got != tc.want {
+			t.Errorf("%s: %v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	code, body = 404, ""
+	if got, err := r.Runs(context.Background(), "p"); err != nil || got {
+		t.Errorf("no such pod: %v, %v", got, err)
+	}
+	code = 503
+	if _, err := r.Runs(context.Background(), "p"); err == nil {
+		t.Error("an error of the server was taken as an answer")
 	}
 }
