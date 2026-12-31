@@ -23,10 +23,14 @@
 //!   bindings and lives 300 s; the core signs it with the workload key.
 //! - `readBoundContent`, `listBoundChildren`: the core's checks (bound content only, the
 //!   user's right for a delegated token); streamed with `Content-Length`, under the byte rates.
-//! - `publishAppEvent`: the topic pattern; `403` unless the live manifest declares the topic;
-//!   the body read with its cap (`413` past 256 KiB, before any parsing); a JSON object of at
-//!   most 200 properties; then `501 not_implemented`, hint `event_delivery_not_ready`, until
-//!   card R-6 delivers events (never a `202` for an event nobody delivers).
+//! - `publishAppEvent` (card R-6b3), with the switch [`crate::Config::app_events`]: a workload or a
+//!   delegated token; a preview is `403`; then the rate, which counts every call, also a refused one
+//!   ([`crate::limits::Limiter::count_event`]); the topic pattern and the `Idempotency-Key`; the body
+//!   read with its cap (`413` past 256 KiB, before any parsing); a JSON object of at most 200
+//!   properties; then the core publishes in one transaction, and `202` comes after its commit. The
+//!   core takes the app, its live version and the person from the token, and the topic from the live
+//!   manifest. Without the switch: only a workload token, and `501 not_implemented`, hint
+//!   `event_delivery_not_ready`, for a good event with a declared topic.
 
 use crate::RuntimeApi;
 use crate::core_api::CoreContent;
@@ -39,9 +43,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruum_core::TenantId;
+use ruum_core::apps::events::{check_event, is_trace};
 use ruum_core::apps::runtime_api::wire::{
-    AppSelf, BindingTokenAnswer, BindingTokenQuery, Caller, ExchangeAnswer, ExchangeQuery,
-    HoldersAnswer, HoldersQuery, PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
+    AppSelf, BindingTokenAnswer, BindingTokenQuery, Caller, EventAnswer, EventQuery,
+    ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PrincipalAnswer, ReadQuery,
+    Refusal, TopicAnswer, TopicQuery,
 };
 use ruum_core::identity::app_sign_in::AppEnv;
 use serde::Deserialize;
@@ -53,9 +59,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// The largest event body (the contract: 256 KiB).
-pub const MAX_EVENT_BYTES: usize = 256 * 1024;
-/// The most properties of an event (the contract's `maxProperties`).
-pub const MAX_EVENT_PROPERTIES: usize = 200;
+pub const MAX_EVENT_BYTES: usize = ruum_core::apps::events::MAX_CONTENT;
 /// The largest body of an exchange request.
 pub const MAX_EXCHANGE_BYTES: usize = 16 * 1024;
 /// The longest cursor the runtime API passes on.
@@ -831,7 +835,11 @@ pub async fn publish_app_event(
     req: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    let a = authenticate(&rt, &parts.headers, peer, false).await?;
+    let on = rt.config.app_events;
+    let a = authenticate(&rt, &parts.headers, peer, on).await?;
+    if on {
+        return publish(&rt, &a, topic, &parts.headers, body).await;
+    }
     if !valid_topic(&topic) {
         return Err(bad_request(
             "the topic does not match ^[a-z][a-z0-9_.]{0,99}$",
@@ -861,23 +869,122 @@ pub async fn publish_app_event(
         return Err(too_large(MAX_EVENT_BYTES));
     }
     let bytes = capped_body(body, MAX_EVENT_BYTES, rt.config.caps.body_timeout).await?;
-    let v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| bad_request("the event is not JSON"))?;
-    let Some(o) = v.as_object() else {
-        return Err(bad_request("the event is a JSON object"));
-    };
-    if o.len() > MAX_EVENT_PROPERTIES {
-        return Err(bad_request("the event has more than 200 properties"));
-    }
+    check_event(&bytes, None).map_err(bad_request)?;
     if a.caller.environment != AppEnv::Live {
         return Err(denied("a preview publishes no events"));
     }
-    Err(ApiError::new(
+    Err(events_not_ready())
+}
+
+fn events_not_ready() -> ApiError {
+    ApiError::new(
         StatusCode::NOT_IMPLEMENTED,
         "not_implemented",
         "event delivery comes with a later release",
     )
-    .hint("event_delivery_not_ready"))
+    .hint("event_delivery_not_ready")
+}
+
+fn too_many_events(seconds: u64) -> ApiError {
+    let mut e = ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "too many events; try again later",
+    );
+    e.retry_after = Some(seconds);
+    e
+}
+
+/// The one `Idempotency-Key` of a request, if any. What it may be: [`check_event`].
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let mut all = headers.get_all("idempotency-key").iter();
+    match (all.next(), all.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) => match v.to_str() {
+            Ok(v) => Ok(Some(v.to_owned())),
+            Err(_) => Err(bad_request("the Idempotency-Key is not visible ASCII")),
+        },
+        _ => Err(bad_request("send one Idempotency-Key")),
+    }
+}
+
+/// `publishAppEvent` with the switch of events on (see the module docs).
+async fn publish(
+    rt: &RuntimeApi,
+    a: &Authed,
+    topic: String,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    if a.caller.environment != AppEnv::Live {
+        return Err(denied("a preview publishes no events"));
+    }
+    let (tenant, app) = (a.caller.tenant_id, a.caller.app_id);
+    if let Some(seconds) = rt.limiter.count_event(tenant, app, Instant::now()) {
+        return Err(too_many_events(seconds));
+    }
+    if !valid_topic(&topic) {
+        return Err(bad_request(
+            "the topic does not match ^[a-z][a-z0-9_.]{0,99}$",
+        ));
+    }
+    let key = idempotency_key(headers)?;
+    if content_length_over(headers, MAX_EVENT_BYTES) {
+        return Err(too_large(MAX_EVENT_BYTES));
+    }
+    let bytes = capped_body(body, MAX_EVENT_BYTES, rt.config.caps.body_timeout).await?;
+    check_event(&bytes, key.as_deref()).map_err(bad_request)?;
+    let content =
+        String::from_utf8(Vec::from(bytes)).map_err(|_| bad_request("the event is not JSON"))?;
+    let trace = headers.get("traceparent").and_then(|v| v.to_str().ok());
+    let q = EventQuery {
+        caller: a.caller.clone(),
+        topic,
+        content,
+        idempotency_key: key,
+        trace: trace.filter(|t| is_trace(t)).map(str::to_owned),
+        delegation: a.delegation(),
+    };
+    published(rt.core.event(&a.token, &q).await.map_err(core_failed)?)
+}
+
+/// The answer to the app for an answer of the core.
+fn published(answer: EventAnswer) -> Result<Response, ApiError> {
+    let conflict = |code, message: &str| ApiError::new(StatusCode::CONFLICT, code, message);
+    Err(match answer {
+        EventAnswer::Accepted {
+            event_id,
+            subscribers,
+        } => {
+            let body = json!({ "event_id": event_id, "subscribers": subscribers });
+            return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
+        }
+        EventAnswer::Off => events_not_ready(),
+        EventAnswer::Undeclared => denied("the topic is not declared by this app's live manifest"),
+        EventAnswer::Gone => refused("the principal no longer serves"),
+        EventAnswer::Invalid => bad_request("the event or its Idempotency-Key is not valid"),
+        EventAnswer::KeyReused => conflict(
+            "idempotency_key_reused",
+            "the Idempotency-Key was used for another event",
+        ),
+        EventAnswer::TooManySubscribers => conflict(
+            "conflict",
+            "too many subscriptions match this topic; the event was not stored",
+        )
+        .hint("too_many_subscriptions"),
+        EventAnswer::RateLimited { retry_after } => too_many_events(retry_after),
+        EventAnswer::StorageFull { retry_after } => {
+            let mut e = too_many_events(retry_after).hint("event_storage_full");
+            e.message = "the space has no room for more events".into();
+            e
+        }
+        EventAnswer::MakingRoom { retry_after } => {
+            let mut e = unavailable().hint("event_not_stored");
+            e.message = "old events are being removed; the event was not stored".into();
+            e.retry_after = Some(retry_after);
+            e
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1113,6 +1220,78 @@ mod tests {
             "the positive control reached the core only {max} at once"
         );
         assert_eq!(limited, 0);
+    }
+
+    /// Each answer of the core as the app sees it. Only an accepted event is a `2xx`.
+    #[test]
+    fn answers_of_a_publish() {
+        let ok = published(EventAnswer::Accepted {
+            event_id: Uuid::now_v7(),
+            subscribers: 0,
+        });
+        assert_eq!(ok.unwrap().status(), StatusCode::ACCEPTED);
+        let retry_after = 7;
+        for (answer, status, code, hint, retry) in [
+            (
+                EventAnswer::Off,
+                501,
+                "not_implemented",
+                Some("event_delivery_not_ready"),
+                None,
+            ),
+            (
+                EventAnswer::Undeclared,
+                403,
+                "permission_denied",
+                None,
+                None,
+            ),
+            (EventAnswer::Invalid, 400, "bad_request", None, None),
+            (
+                EventAnswer::KeyReused,
+                409,
+                "idempotency_key_reused",
+                None,
+                None,
+            ),
+            (
+                EventAnswer::TooManySubscribers,
+                409,
+                "conflict",
+                Some("too_many_subscriptions"),
+                None,
+            ),
+            (
+                EventAnswer::RateLimited { retry_after },
+                429,
+                "rate_limited",
+                None,
+                Some(7),
+            ),
+            (
+                EventAnswer::StorageFull { retry_after },
+                429,
+                "rate_limited",
+                Some("event_storage_full"),
+                Some(7),
+            ),
+            (
+                EventAnswer::MakingRoom { retry_after },
+                503,
+                "unavailable",
+                Some("event_not_stored"),
+                Some(7),
+            ),
+        ] {
+            let what = format!("{answer:?}");
+            let e = published(answer).unwrap_err();
+            let got = (e.status.as_u16(), e.code, e.hint, e.retry_after);
+            assert_eq!(got, (status, code, hint, retry), "{what}");
+        }
+        assert_eq!(
+            published(EventAnswer::Gone).unwrap_err().status.as_u16(),
+            401
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store) **and card R-6b2** (the subscriptions). Sections 14, 15 and 16 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions) **and card R-6b3** (publishing; the switch is off). Sections 14 to 17 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -507,7 +507,7 @@ authenticated connection to the sandbox). A receiver can store and pass on what 
 1. First release: tables, routes and code, with `RUUM_APP_EVENTS` off. Manifests with events stay refused, as today.
 2. Next release: on. Turn it on in the core and the runtime API together. A core of the first release that takes part in the rollout
    knows the tables, so no delivery is lost.
-3. Off again: publish answers `503`, nothing is claimed, stored events wait.
+3. Off again: publish answers `503` (built: `501`, see section 17), nothing is claimed, stored events wait.
 4. New alarms: age of the oldest due delivery, stored bytes, leases that ran out, paused subscriptions.
 
 ## 10. Cards
@@ -853,3 +853,24 @@ Nothing publishes or delivers yet, and no server turns the switch on. With the s
 | "The deploy record shows it" (3.2) | a subscription that starts late | Not built. The log says it. R-6d1 can compare the live manifest with the rows |
 | A trash whose hook has not run | not named | The subscription is still active for a moment, so an event of that moment is kept. It is delivered only after a restore and a new publish, within 7 days. **R-6b3 may** ask the run gate for the receiver if that is not wanted |
 | The switch | a setting (section 9) | Still only `set_events_enabled` in tests. R-6b3 adds the setting |
+
+## 17. As built: R-6b3 (publishing; card EVTB3)
+
+Code: `RuntimeApiService::publish_event` in `crates/ruum-core/src/apps/runtime_api.rs` (the core's internal route `POST /event`),
+`AppEvents::publish`, and `publish` in `crates/ruum-runtime-api/src/api.rs`. No migration. **Nothing delivers yet** (R-6c):
+where the switch is on, an event is accepted and waits, and no app gets it.
+
+| Subject | This page | Built |
+|---|---|---|
+| The switch | `RUUM_APP_EVENTS` | Two, both off by default: `RUUM_APP_EVENTS` of the core and `RUUM_RUNTIME_APP_EVENTS` of the runtime API. One chart value, `apps.events.enabled`, sets both |
+| Off, or off again | `503` | Every answer as before this card: `501` (`event_delivery_not_ready`), and a delegated token gets `401`. Nothing was stored, so "unknown" (`503`) would be wrong. `503` comes only when the core does not know the route yet |
+| The publisher | the token | The app, the deployment and the person come from the verified token, in the core. The deployment must be the live one. A preview gets `403` and stores nothing, also no count |
+| The topic | the live manifest | Only the list `topics` counts. A version without the list has no topics |
+| The person of a delegated token | `on_behalf_of` | The person must still be in the workspace, else `401`. One audit entry (`app.event_published`: app, person, event, topic, number of subscribers) in the transaction of the event. A repeat, and an event without subscribers, write none |
+| The limiter of the runtime API | comes first | 600 a minute per app and 1,200 per tenant in each process. It counts every publish of a live app, also a refused one, before the body is read. The rate of the core, which holds over all servers, counts accepted events |
+| Room | `MakingRoom` | Tried at most 4 times and for 2 s, then `503`, hint `event_not_stored`, `Retry-After: 1`. `StorageFull` is `429` with `Retry-After: 60` |
+| Subscriptions that match one event | 20 at the deploy, "a few more do no harm" | One publish goes to at most 50. With more nobody gets it: `409`, hint `too_many_subscriptions` |
+| The warning at 80 % | a warning | One log line of the core (target `ruum::app_events`, with the tenant) each time the storage of a tenant passes 80 %. Nobody in the workspace sees it yet: R-6d2 or R-6f1 |
+| Erasure without Postgres | R-6b3 must call `erase_person` | The memory store of members calls it when a member is removed. The upkeep also runs there |
+| A receiver in the trash whose hook has not run | R-6b3 may ask | Not asked: the event waits, and is delivered only after a restore and a new publish within 7 days |
+| `traceparent` | the trace context | Kept with the event when it is a whole one of version 00; else left out |

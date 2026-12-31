@@ -91,6 +91,10 @@ spec:
             - { name: RUUM_RUNTIME_USER_JWKS_FILE, value: /keys/user.json }
             # Card RT-GATE: never another value here (tests/runtime-network.sh).
             - { name: RUUM_RUNTIME_CALLER_NETWORK, value: core }
+            {{- if .Values.apps.events.enabled }}
+            # Events between apps (card R-6b3), always together with ruum-server's switch.
+            - { name: RUUM_RUNTIME_APP_EVENTS, value: "on" }
+            {{- end }}
             {{- if include "ruum.jobsScheduler" . }}
             # The scheduled jobs of apps (card JOBS-1): the same file as ruum-server's.
             - { name: RUUM_RUNTIME_JOBS_TOKEN_FILE, value: /jobs/token }

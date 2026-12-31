@@ -285,8 +285,9 @@ paths:
       operationId: publishAppEvent
       summary: Publish an event to the apps that subscribe
       description: |
-        Design 9.10. **Not built yet: every call that passes the checks answers `501`**, and
-        nothing is kept.
+        Design 9.10. **Off by default.** While events are off, every call that passes the checks
+        answers `501` and nothing is kept, and a delegated token gets `401`. Where they are on, events are
+        stored, **but nothing delivers them yet**: they wait, and end after 7 days.
 
         The topic must be in `topics` of an `events` API of the live manifest. Only the live app
         publishes; a preview gets `403`. Ruum adds the source, `actor`, `on_behalf_of` and the trace
@@ -302,7 +303,8 @@ paths:
         database. To lose nothing, write the event to a table of the app in that transaction,
         publish it from there, and use the ID of the row as the key.
 
-        The content is never in Ruum's logs, lists, errors or audit log.
+        An event that is stored for a person writes one entry in the audit log of the workspace: the app,
+        the person and the topic. The content is never in Ruum's logs, lists, errors or audit log.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -339,7 +341,9 @@ paths:
         '403':
           description: The topic is not declared by this app's live manifest, or the caller is a preview.
         '409':
-          description: The `Idempotency-Key` was used for another event.
+          description: |
+            The `Idempotency-Key` was used for another event (`idempotency_key_reused`), or more than 50
+            subscriptions match the topic (`conflict`, `hint` is `too_many_subscriptions`). Nothing was stored.
         '413':
           description: The event is larger than 256 KiB.
         '429':
@@ -349,7 +353,10 @@ paths:
         '501':
           description: Events are not available yet (`not_implemented`, `hint` is `event_delivery_not_ready`). Nothing was stored.
         '503':
-          description: Ruum cannot answer now, and it is unknown whether the event was accepted. Try again with the same `Idempotency-Key`.
+          description: |
+            Ruum cannot answer now, and it is unknown whether the event was accepted. Try again with the same `Idempotency-Key`.
+            With the `hint` `event_not_stored` it is known: Ruum still removes old events to make room, and this one was
+            surely not stored. Try again after `Retry-After` (a second).
 components:
   securitySchemes:
     workloadToken:

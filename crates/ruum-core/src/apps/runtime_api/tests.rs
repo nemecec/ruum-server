@@ -47,6 +47,61 @@ fn a_topic_is_declared_by_an_events_api() {
     assert!(!topic_declared(&serde_json::json!({}), "orders"));
 }
 
+/// Card R-6b3: only the list counts, and the scope is the topic's own.
+#[test]
+fn a_topic_has_its_scope_only_from_the_list() {
+    let api = |topics: Value| {
+        serde_json::json!({ "apis": {
+            "orders": { "protocol": "events", "scopes": ["read", "books"], "topics": topics },
+            "rest": { "protocol": "http", "topics": { "rest.made": { "scope": "read" } } },
+            "old": { "protocol": "events", "scopes": ["read"] }
+        } })
+    };
+    let m = api(serde_json::json!({
+        "orders.created": { "scope": "read" },
+        "orders.closed": { "scope": "books" },
+        "other.made": { "scope": "read" }
+    }));
+    assert_eq!(topic_scope(&m, "orders.created"), Some("read"));
+    assert_eq!(topic_scope(&m, "orders.closed"), Some("books"));
+    for t in [
+        "orders",
+        "orders.paid",
+        "rest.made",
+        "other.made",
+        "old",
+        "old.made",
+        "",
+    ] {
+        assert_eq!(topic_scope(&m, t), None, "{t}");
+    }
+    assert_eq!(topic_scope(&serde_json::json!({}), "orders.created"), None);
+}
+
+/// What the runtime API sends to the core shows neither the content nor the key.
+#[test]
+fn an_event_on_its_way_is_not_printed() {
+    let q = EventQuery {
+        caller: Caller {
+            tenant_id: TenantId(Uuid::now_v7()),
+            app_id: NodeId(Uuid::now_v7()),
+            principal: Uuid::now_v7(),
+            deployment_id: Uuid::now_v7(),
+            environment: AppEnv::Live,
+        },
+        topic: "orders.created".into(),
+        content: "{\"a\":\"marker\"}".into(),
+        idempotency_key: Some("marker".into()),
+        trace: None,
+        delegation: None,
+    };
+    let text = format!("{q:?}");
+    assert!(
+        text.contains("orders.created") && !text.contains("marker"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_subject_cache_is_bounded_per_tenant() {
     let mut s = Subjects::default();

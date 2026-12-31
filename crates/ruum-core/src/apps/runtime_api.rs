@@ -67,6 +67,7 @@
 use crate::Services;
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::apps::AppService;
+use crate::apps::events::{self, AppEvents, EventLimits, PlainEvent, Published};
 use crate::apps::run_gate::Refusal as NotServing;
 use crate::apps::runtime_tokens::{Credential, Workload};
 use crate::apps::store::Environment as RecordEnv;
@@ -106,6 +107,13 @@ pub const SUBJECT_TTL: Duration = Duration::from_secs(600);
 pub const SUBJECTS_PER_TENANT: usize = 4096;
 /// Kept subjects in all; over it, the tenant with the most entries loses its oldest first.
 pub const SUBJECTS_MAX: usize = 100_000;
+
+/// The `Retry-After` of a publish into a full space, in seconds. Room comes when a receiver takes an
+/// event, or when events grow old, so an earlier try would only cost.
+const FULL_RETRY_AFTER: u64 = 60;
+/// The `Retry-After` of a publish while the core still removes old events, in seconds: each try
+/// removes about 4,000 rows.
+const ROOM_RETRY_AFTER: u64 = 1;
 
 /// The wire types of the core's internal routes for the runtime API.
 pub mod wire {
@@ -516,6 +524,66 @@ pub mod wire {
         Undeclared,
         Gone,
     }
+
+    /// `POST /event` (card R-6b3): publishes an event. The caller and the delegation come only from
+    /// the token.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EventQuery {
+        pub caller: Caller,
+        pub topic: String,
+        /// The JSON object as the app sent it.
+        pub content: String,
+        #[serde(default)]
+        pub idempotency_key: Option<String>,
+        /// The app's `traceparent`.
+        #[serde(default)]
+        pub trace: Option<String>,
+        #[serde(default)]
+        pub delegation: Option<Delegation>,
+    }
+
+    /// Without the content and the key.
+    impl std::fmt::Debug for EventQuery {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("EventQuery")
+                .field("caller", &self.caller)
+                .field("topic", &self.topic)
+                .field("len", &self.content.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// The answer of `POST /event`. Only `Accepted` stored something.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum EventAnswer {
+        /// Stored for each subscriber, or with none of them only counted.
+        Accepted {
+            event_id: Uuid,
+            subscribers: u32,
+        },
+        /// The core's switch of events is off.
+        Off,
+        /// The live manifest does not name the topic, or the caller is a preview.
+        Undeclared,
+        Gone,
+        /// The content or the key is not what the contract allows.
+        Invalid,
+        KeyReused,
+        /// More subscriptions match than one event may go to.
+        TooManySubscribers,
+        RateLimited {
+            retry_after: u64,
+        },
+        /// The space has no room for more events.
+        StorageFull {
+            retry_after: u64,
+        },
+        /// The core still removes old events: the same publish again goes on with it.
+        MakingRoom {
+            retry_after: u64,
+        },
+    }
 }
 
 // ------------------------------------------------------------------------------- sealing
@@ -718,9 +786,21 @@ pub(crate) fn topic_of_api(api: &str, topic: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-/// Whether `topic` belongs to an `events` API of `manifest` ([`topic_of_api`]). Card R-6b3, which
-/// builds the publish, asks the list `topics` of the API here: a live version from before card
-/// EVT-A has no list, and until then a declared topic only gets `501`.
+/// The scope of `topic` in the list `topics` of an `events` API of `manifest`, or `None` when no API
+/// names the topic. An API without a list (a version from before card EVT-A) has no topics.
+fn topic_scope<'a>(manifest: &'a Value, topic: &str) -> Option<&'a str> {
+    let apis = manifest.get("apis")?.as_object()?;
+    apis.iter()
+        .filter(|(name, api)| {
+            api.get("protocol").and_then(Value::as_str) == Some("events")
+                && topic_of_api(name, topic)
+        })
+        .find_map(|(_, api)| api.get("topics")?.get(topic)?.get("scope")?.as_str())
+}
+
+/// Whether `topic` belongs to an `events` API of `manifest` ([`topic_of_api`]), for a runtime API
+/// whose switch of events is off: it answers `501` for such a topic and publishes nothing. The
+/// publish itself asks the list `topics` (`topic_scope`).
 pub fn topic_declared(manifest: &Value, topic: &str) -> bool {
     manifest
         .get("apis")
@@ -1555,8 +1635,86 @@ impl RuntimeApiService {
         }))
     }
 
-    /// `publishAppEvent` (`POST /topic`): whether the live manifest declares the topic. A
-    /// preview publishes nothing in step 3.
+    /// `publishAppEvent` (`POST /event`, card R-6b3): publishes an event of the live app of the
+    /// token.
+    ///
+    /// The publisher is the app of the verified token, and only while its deployment is the live one;
+    /// the topic and its scope come from the manifest of that deployment. A preview publishes nothing.
+    /// With a delegated token the event names the person: it says who caused the event and gives the
+    /// receiver no right. A person who is not in the space any more is refused (`Gone`). The content
+    /// and the key are in no error and no log line.
+    pub async fn publish_event(&self, q: &EventQuery) -> Result<EventAnswer> {
+        let apps = self.apps();
+        if !apps.events_enabled() {
+            return Ok(EventAnswer::Off);
+        }
+        let c = &q.caller;
+        self.fresh(c.tenant_id).await?;
+        let Some((_, dep)) = self.serving(c).await? else {
+            return Ok(EventAnswer::Gone);
+        };
+        if c.environment != AppEnv::Live {
+            return Ok(EventAnswer::Undeclared);
+        }
+        let manifest = dep.manifest.as_ref();
+        let Some(scope) = manifest.and_then(|m| topic_scope(m, &q.topic)) else {
+            return Ok(EventAnswer::Undeclared);
+        };
+        let (content, key) = (q.content.as_bytes(), q.idempotency_key.as_deref());
+        if content.len() > events::MAX_CONTENT || events::check_event(content, key).is_err() {
+            return Ok(EventAnswer::Invalid);
+        }
+        let person = match &q.delegation {
+            None => None,
+            Some(d) => {
+                let Some(ctx) = self.delegated_ctx(c, d).await? else {
+                    return Ok(EventAnswer::Gone);
+                };
+                let actor = ctx.actor;
+                let person = actor.on_behalf_of.unwrap_or(UserId(actor.actor.id.0));
+                if self.s.tenants.role_of(c.tenant_id, person).await?.is_none() {
+                    return Ok(EventAnswer::Gone);
+                }
+                Some(person)
+            }
+        };
+        let limits = EventLimits::of(self.s.tenants.find(c.tenant_id).await?.plan);
+        let event = PlainEvent {
+            tenant: c.tenant_id,
+            app: c.app_id,
+            topic: &q.topic,
+            scope,
+            content,
+            idempotency_key: key,
+            on_behalf_of: person,
+            trace: q.trace.as_deref().filter(|t| events::is_trace(t)),
+        };
+        let store = apps.deps().events.clone();
+        let publisher = AppEvents::new(store, self.s.tenant_keys.clone());
+        Ok(match publisher.publish(event, &limits).await? {
+            Published::Accepted {
+                event, subscribers, ..
+            } => EventAnswer::Accepted {
+                event_id: event,
+                subscribers,
+            },
+            Published::NoApp => EventAnswer::Gone,
+            Published::KeyReused => EventAnswer::KeyReused,
+            Published::TooManySubscribers => EventAnswer::TooManySubscribers,
+            Published::RateLimited(wait) => EventAnswer::RateLimited {
+                retry_after: wait.as_secs_f64().ceil() as u64,
+            },
+            Published::StorageFull => EventAnswer::StorageFull {
+                retry_after: FULL_RETRY_AFTER,
+            },
+            Published::MakingRoom => EventAnswer::MakingRoom {
+                retry_after: ROOM_RETRY_AFTER,
+            },
+        })
+    }
+
+    /// `POST /topic`: whether the live manifest declares the topic, for a runtime API whose switch
+    /// of events is off ([`topic_declared`]). A preview publishes nothing.
     pub async fn topic(&self, q: &TopicQuery) -> Result<TopicAnswer> {
         let c = &q.caller;
         self.fresh(c.tenant_id).await?;

@@ -33,6 +33,9 @@
 //!   the call, and the core writes the call's telemetry row then (card G-3c). Set `false` only
 //!   while a core of a release before G-3c still runs (that core has no `call-done` route). Any
 //!   other value stops the start.
+//! - `RUUM_RUNTIME_APP_EVENTS` (card R-6b3): `on` or `off` (the default). With `on`,
+//!   `publishAppEvent` publishes events through the core, which needs its own switch on too
+//!   (`RUUM_APP_EVENTS`). Nothing delivers events yet (card R-6c). Any other value stops the start.
 //!
 //! - `RUUM_RUNTIME_JOBS_TOKEN_FILE` (card R-5): the credential of the job scheduler at the core
 //!   (the same file as the core's setting of this name; at least 32 bytes). Without it this
@@ -80,6 +83,14 @@ async fn run() -> Result<(), String> {
         tracing::warn!(
             target: "ruum::runtime_api",
             "internal gateway calls write their telemetry row before the call, without a status"
+        );
+    }
+    config.app_events = ruum_runtime_api::app_events_setting(var("APP_EVENTS").as_deref())
+        .map_err(|e| format!("{}: {e}", setting("APP_EVENTS")))?;
+    if config.app_events {
+        tracing::warn!(
+            target: "ruum::runtime_api",
+            "events between apps are on: apps can publish, and nothing delivers yet"
         );
     }
     // Both files are read again while the process runs (card RT-SEC, backlog T-276): a new key

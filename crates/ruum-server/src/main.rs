@@ -419,6 +419,12 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
 
+    if sweep_pool.is_none() {
+        // The events in memory need the same clean-up (card R-6b3).
+        let events = services.apps.deps().events.clone();
+        tokio::spawn(ruum_core::apps::events::upkeep::run(events));
+    }
+
     let platform = app::platform(state.clone(), config.request_timeout);
     let dav = app::dav(&state, config.request_timeout);
 

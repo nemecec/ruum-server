@@ -21,6 +21,7 @@ use uuid::Uuid;
 pub struct MemoryTenantStore {
     area: Arc<MemoryArea>,
     raw_cleanup: Arc<std::sync::RwLock<Option<Arc<dyn MemberCleanup>>>>,
+    event_cleanup: Arc<std::sync::RwLock<Option<Arc<dyn MemberCleanup>>>>,
     /// Serializes plan changes (`set_plan_audited`): the change and its audit entry are one
     /// unit, as the Postgres transaction is (Kimi review of PLAN-ADMIN, finding 4).
     plan_changes: Arc<tokio::sync::Mutex<()>>,
@@ -31,6 +32,7 @@ impl MemoryTenantStore {
         Self {
             area,
             raw_cleanup: Default::default(),
+            event_cleanup: Default::default(),
             plan_changes: Default::default(),
         }
     }
@@ -55,6 +57,10 @@ impl MemoryTenantStore {
 impl TenantStore for MemoryTenantStore {
     fn set_raw_copy_cleanup(&self, hook: Arc<dyn MemberCleanup>) {
         *self.raw_cleanup.write().expect("raw cleanup") = Some(hook);
+    }
+
+    fn set_event_cleanup(&self, hook: Arc<dyn MemberCleanup>) {
+        *self.event_cleanup.write().expect("event cleanup") = Some(hook);
     }
 
     fn set_app_role_cleanup(&self, hook: Arc<dyn MemberCleanup>) {
@@ -604,6 +610,10 @@ impl TenantStore for MemoryTenantStore {
         let cleanup = self.raw_cleanup.read().expect("raw cleanup").clone();
         if let Some(cleanup) = cleanup {
             cleanup.member_removed(ctx, user).await?;
+        }
+        let events = self.event_cleanup.read().expect("event cleanup").clone();
+        if let Some(events) = events {
+            events.member_removed(ctx, user).await?;
         }
         // And what waits for the person's verified address, or a later sign-in lets them in
         // again as a guest (card PEOPLE).

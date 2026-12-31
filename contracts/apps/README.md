@@ -107,7 +107,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
 - **"A file was added" is three topics**: `node.created` (a new file), `node.copied` and `node.moved`. A
   change of a folder is one event for the folder, not one for each file in it.
 - **A publisher sends an `Idempotency-Key`.** After a `503`, or when no answer came, it is unknown whether Ruum
-  has the event: send it again with the same key. After a restore of Ruum's database from a backup, the
+  has the event: send it again with the same key. Only a `503` with the hint `event_not_stored` says that
+  Ruum does not have it; the repeat is the same. After a restore of Ruum's database from a backup, the
   events that were accepted after the backup are lost.
 - **App tokens never work against the REST API** (another `aud` and `typ`), and API tokens never
   work against the runtime API.

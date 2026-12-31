@@ -137,6 +137,7 @@ impl Rows {
 #[derive(Default)]
 pub struct MemoryEventStore {
     tenants: Mutex<BTreeMap<TenantId, Rows>>,
+    audit: std::sync::RwLock<Option<Arc<dyn AuditLog>>>,
     /// How many of the next calls of [`EventStore::set_subscriptions`] fail.
     #[cfg(test)]
     pub(crate) fail_sets: std::sync::atomic::AtomicU32,
@@ -150,10 +151,183 @@ impl MemoryEventStore {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, Rows>> {
         self.tenants.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// [`EventStore::publish`], and whom a stored event for a person names (`None` inside: erased).
+    fn accept(&self, e: &NewEvent, limits: &EventLimits) -> (Published, Option<Option<UserId>>) {
+        let mut all = self.lock();
+        let cap = limits.bytes(all.values().map(Rows::stored).sum());
+        let rows = all.entry(e.tenant).or_default();
+        if rows.purged.contains(&e.app) {
+            return (Published::NoApp, None);
+        }
+        let before = rows.stored();
+        let now = crate::now();
+        let never = (OffsetDateTime::UNIX_EPOCH, 0);
+        let window = count(rows.window.unwrap_or(never), limits.tenant_rate, now);
+        let old = rows.rates.get(&e.app).copied().unwrap_or(never);
+        let (window, rate) = match (window, count(old, limits.app_rate, now)) {
+            (Ok(w), Ok(r)) => (w, r),
+            (a, b) => {
+                let wait = a.err().unwrap_or_default().max(b.err().unwrap_or_default());
+                return (Published::RateLimited(wait), None);
+            }
+        };
+        let same = |o: &&Event| e.key_hash.is_some() && o.key_hash == e.key_hash;
+        let mut old_key = None;
+        if let Some(old) = rows
+            .events
+            .values()
+            .filter(|o| o.row.app == e.app)
+            .find(same)
+        {
+            if old.row.published_at + KEY_KEPT <= now {
+                old_key = Some(old.row.id);
+            } else if old.content_hash != e.content_hash {
+                return (Published::KeyReused, None);
+            } else {
+                let answer = Published::Accepted {
+                    event: old.row.id,
+                    subscribers: old.subscribers,
+                    repeated: true,
+                };
+                rows.window = Some(window);
+                rows.rates.insert(e.app, rate);
+                return (answer, None);
+            }
+        }
+        let subs: Vec<Uuid> = rows
+            .subs
+            .iter()
+            .filter(|(_, s)| {
+                s.ended_at.is_none()
+                    && matches(&s.wanted.topic, &e.topic)
+                    && matches!(&s.wanted.source, EventSource::App { app, scopes, .. }
+                        if *app == e.app && scopes.contains(&e.scope))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if subs.len() > limits.fanout as usize {
+            return (Published::TooManySubscribers, None);
+        }
+        let mut stored_for = None;
+        if !subs.is_empty() {
+            let cost = e.content.len() as i64 + ROW_BYTES * (1 + subs.len() as i64);
+            let need = before + cost - cap;
+            let (mut freed, mut touched, mut more) = (0, 0, false);
+            // Choose first: a refused publish changes nothing.
+            let mut gone = Vec::new();
+            let settled = if need > 0 { rows.settled() } else { Vec::new() };
+            for id in settled {
+                let old = &rows.events[&id];
+                if old.emptied {
+                    continue;
+                }
+                if freed >= need {
+                    break;
+                }
+                if touched >= BATCH as usize {
+                    more = true;
+                    break;
+                }
+                let deliveries = rows.deliveries.values().filter(|d| d.event == id).count();
+                let keep = old.key_hash.is_some() && old.row.published_at + KEY_KEPT > now;
+                let rows_gone = deliveries as i64 + i64::from(!keep);
+                freed += old.row.content.len() as i64 + ROW_BYTES * rows_gone;
+                touched += deliveries + 1;
+                gone.push((id, keep));
+            }
+            let room = room(need, cost, freed, more);
+            if room == Room::Full {
+                return (Published::StorageFull, None);
+            }
+            for (id, keep) in gone {
+                rows.remove_deliveries_of(id);
+                if !keep {
+                    rows.events.remove(&id);
+                } else if let Some(old) = rows.events.get_mut(&id) {
+                    old.row.content = Vec::new();
+                    old.emptied = true;
+                }
+            }
+            if room == Room::MakeMore {
+                return (Published::MakingRoom, None);
+            }
+            if let Some(old) = old_key.and_then(|id| rows.events.get_mut(&id)) {
+                old.key_hash = None;
+            }
+            let person = e
+                .on_behalf_of
+                .filter(|p| rows.erased.get(p).is_none_or(|at| *at + ERASED_KEPT <= now));
+            stored_for = e.on_behalf_of.map(|_| person);
+            let row = StoredEvent {
+                id: e.id,
+                app: e.app,
+                topic: e.topic.clone(),
+                scope: e.scope.clone(),
+                on_behalf_of: person,
+                trace: e.trace.clone(),
+                published_at: now,
+                content: e.content.clone(),
+            };
+            let event = Event {
+                row,
+                emptied: false,
+                key_hash: e.key_hash,
+                content_hash: e.content_hash,
+                subscribers: subs.len() as u32,
+            };
+            rows.events.insert(e.id, event);
+            for id in &subs {
+                let Some(s) = rows.subs.get_mut(id) else {
+                    continue;
+                };
+                let full = s.waiting >= limits.waiting;
+                let mut state = Try {
+                    event: e.id,
+                    state: DeliveryState::Waiting,
+                    attempts: 0,
+                    trial: false,
+                    next_try: now,
+                    last_try: None,
+                    status: None,
+                    reason: None,
+                    finished_at: None,
+                };
+                if full {
+                    state.finish(DeliveryState::Dead, Some("backlog_full"), now);
+                } else {
+                    s.waiting += 1;
+                }
+                let delivery = Delivery {
+                    sub: *id,
+                    event: e.id,
+                    state,
+                    replay: false,
+                    claim: None,
+                    started: false,
+                    queued_at: now,
+                };
+                rows.deliveries.insert(Uuid::now_v7(), delivery);
+            }
+        }
+        rows.window = Some(window);
+        rows.rates.insert(e.app, rate);
+        warn_when_filling(e.tenant, before, rows.stored(), cap);
+        let answer = Published::Accepted {
+            event: e.id,
+            subscribers: subs.len() as u32,
+            repeated: false,
+        };
+        (answer, stored_for)
+    }
 }
 
 #[async_trait]
 impl EventStore for MemoryEventStore {
+    fn set_audit(&self, log: Arc<dyn AuditLog>) {
+        *self.audit.write().unwrap_or_else(|e| e.into_inner()) = Some(log);
+    }
+
     async fn set_subscriptions(
         &self,
         tenant: TenantId,
@@ -287,163 +461,15 @@ impl EventStore for MemoryEventStore {
     }
 
     async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
-        let mut all = self.lock();
-        let total = all.values().map(Rows::stored).sum();
-        let rows = all.entry(e.tenant).or_default();
-        if rows.purged.contains(&e.app) {
-            return Ok(Published::NoApp);
-        }
-        let now = crate::now();
-        let never = (OffsetDateTime::UNIX_EPOCH, 0);
-        let window = count(rows.window.unwrap_or(never), limits.tenant_rate, now);
-        let old = rows.rates.get(&e.app).copied().unwrap_or(never);
-        let (window, rate) = match (window, count(old, limits.app_rate, now)) {
-            (Ok(w), Ok(r)) => (w, r),
-            (a, b) => {
-                let wait = a.err().unwrap_or_default().max(b.err().unwrap_or_default());
-                return Ok(Published::RateLimited(wait));
-            }
-        };
-        let same = |o: &&Event| e.key_hash.is_some() && o.key_hash == e.key_hash;
-        let mut old_key = None;
-        if let Some(old) = rows
-            .events
-            .values()
-            .filter(|o| o.row.app == e.app)
-            .find(same)
+        let (answer, stored_for) = self.accept(e, limits);
+        let log = self.audit.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let (Published::Accepted { subscribers, .. }, Some(person), Some(log)) =
+            (answer, stored_for, log)
         {
-            if old.row.published_at + KEY_KEPT <= now {
-                old_key = Some(old.row.id);
-            } else if old.content_hash != e.content_hash {
-                return Ok(Published::KeyReused);
-            } else {
-                let answer = Published::Accepted {
-                    event: old.row.id,
-                    subscribers: old.subscribers,
-                    repeated: true,
-                };
-                rows.window = Some(window);
-                rows.rates.insert(e.app, rate);
-                return Ok(answer);
-            }
+            let (ctx, entry) = audit_entry(e, person, subscribers);
+            log.record(&ctx, entry).await?;
         }
-        let subs: Vec<Uuid> = rows
-            .subs
-            .iter()
-            .filter(|(_, s)| {
-                s.ended_at.is_none()
-                    && matches(&s.wanted.topic, &e.topic)
-                    && matches!(&s.wanted.source, EventSource::App { app, scopes, .. }
-                        if *app == e.app && scopes.contains(&e.scope))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        if !subs.is_empty() {
-            let cost = e.content.len() as i64 + ROW_BYTES * (1 + subs.len() as i64);
-            let need = rows.stored() + cost - limits.bytes(total);
-            let (mut freed, mut touched, mut more) = (0, 0, false);
-            // Choose first: a refused publish changes nothing.
-            let mut gone = Vec::new();
-            let settled = if need > 0 { rows.settled() } else { Vec::new() };
-            for id in settled {
-                let old = &rows.events[&id];
-                if old.emptied {
-                    continue;
-                }
-                if freed >= need {
-                    break;
-                }
-                if touched >= BATCH as usize {
-                    more = true;
-                    break;
-                }
-                let deliveries = rows.deliveries.values().filter(|d| d.event == id).count();
-                let keep = old.key_hash.is_some() && old.row.published_at + KEY_KEPT > now;
-                let rows_gone = deliveries as i64 + i64::from(!keep);
-                freed += old.row.content.len() as i64 + ROW_BYTES * rows_gone;
-                touched += deliveries + 1;
-                gone.push((id, keep));
-            }
-            let room = room(need, cost, freed, more);
-            if room == Room::Full {
-                return Ok(Published::StorageFull);
-            }
-            for (id, keep) in gone {
-                rows.remove_deliveries_of(id);
-                if !keep {
-                    rows.events.remove(&id);
-                } else if let Some(old) = rows.events.get_mut(&id) {
-                    old.row.content = Vec::new();
-                    old.emptied = true;
-                }
-            }
-            if room == Room::MakeMore {
-                return Ok(Published::MakingRoom);
-            }
-            if let Some(old) = old_key.and_then(|id| rows.events.get_mut(&id)) {
-                old.key_hash = None;
-            }
-            let person = e
-                .on_behalf_of
-                .filter(|p| rows.erased.get(p).is_none_or(|at| *at + ERASED_KEPT <= now));
-            let row = StoredEvent {
-                id: e.id,
-                app: e.app,
-                topic: e.topic.clone(),
-                scope: e.scope.clone(),
-                on_behalf_of: person,
-                trace: e.trace.clone(),
-                published_at: now,
-                content: e.content.clone(),
-            };
-            let event = Event {
-                row,
-                emptied: false,
-                key_hash: e.key_hash,
-                content_hash: e.content_hash,
-                subscribers: subs.len() as u32,
-            };
-            rows.events.insert(e.id, event);
-            for id in &subs {
-                let Some(s) = rows.subs.get_mut(id) else {
-                    continue;
-                };
-                let full = s.waiting >= limits.waiting;
-                let mut state = Try {
-                    event: e.id,
-                    state: DeliveryState::Waiting,
-                    attempts: 0,
-                    trial: false,
-                    next_try: now,
-                    last_try: None,
-                    status: None,
-                    reason: None,
-                    finished_at: None,
-                };
-                if full {
-                    state.finish(DeliveryState::Dead, Some("backlog_full"), now);
-                } else {
-                    s.waiting += 1;
-                }
-                let delivery = Delivery {
-                    sub: *id,
-                    event: e.id,
-                    state,
-                    replay: false,
-                    claim: None,
-                    started: false,
-                    queued_at: now,
-                };
-                rows.deliveries.insert(Uuid::now_v7(), delivery);
-            }
-        }
-        rows.window = Some(window);
-        rows.rates.insert(e.app, rate);
-        Ok(Published::Accepted {
-            event: e.id,
-            subscribers: subs.len() as u32,
-            repeated: false,
-        })
+        Ok(answer)
     }
 
     async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)> {

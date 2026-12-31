@@ -1664,6 +1664,11 @@ YAML
   iss_rt="$(grep -oE 'name: RUUM_RUNTIME_ISSUER, value: "[^"]*"' "$TMP/rt.yaml" | sed -E 's/.*value: "([^"]*)"/\1/; s:/$::')"
   [[ -n "$iss_core" && "$iss_core" == "$iss_gw" && "$iss_core" == "$iss_rt" ]] &&
     ok "one issuer: the core's iss, RUUM_GATEWAY_ISSUER and RUUM_RUNTIME_ISSUER are $iss_core" || bad "the issuers differ: core '$iss_core', gateway '$iss_gw', runtime API '$iss_rt'"
+  # Events between apps (card R-6b3): off unless apps.events.enabled is true, and then on both sides.
+  ! grep -q 'APP_EVENTS' "$TMP/ruum-rt.yaml" && helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set apps.events.enabled=true >"$TMP/events.yaml" &&
+    [[ "$(grep -c 'APP_EVENTS' "$TMP/events.yaml")" == 2 ]] && grep -qF '{ name: RUUM_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-server) &&
+    grep -qF '{ name: RUUM_RUNTIME_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-runtime-api) &&
+    ok "events between apps are off by default, and one setting turns them on in ruum-server and the runtime API" || bad "events between apps are on by default, or on in one of the two only"
   # Card JOBS-1: its one Secret is the job scheduler's credential.
   ! grep -qE 'secretKeyRef:|envFrom:' "$TMP/rt.yaml" && [[ "$(grep -oE 'secretName: [a-z-]+' "$TMP/rt.yaml")" == "secretName: ruum-runtime-jobs" ]] && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
     ok "the runtime API holds one Secret, the job scheduler's credential, and no service account token (public key sets from a ConfigMap)" || bad "the runtime API mounts another Secret or a token"
