@@ -283,6 +283,51 @@ fn one(proxy: &Arc<FakeEgress>) -> Arc<Proxies> {
     Arc::new(Proxies(vec![proxy.clone()]))
 }
 
+/// Only proxies that stop.
+struct Ending(Arc<FakeEgress>);
+
+#[async_trait]
+impl EgressProxies for Ending {
+    async fn proxies(&self) -> Result<Vec<Arc<dyn EgressUsage>>> {
+        Ok(Vec::new())
+    }
+
+    async fn stopping(&self) -> Result<Vec<Arc<dyn EgressUsage>>> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+/// The counters of a proxy that stops do not wait for the next pass.
+#[tokio::test]
+async fn a_proxy_that_stops_is_counted_at_once() {
+    let w = world(Arc::new(MemoryUsageStore::default()));
+    let proxy = Arc::new(FakeEgress(std::sync::Mutex::new(Some(EgressBatch {
+        id: Uuid::now_v7(),
+        made_at: crate::now(),
+        hours: vec![EgressHour {
+            identity: WorkloadIdentity {
+                tenant: TenantId::new(),
+                app: NodeId::new(),
+                deployment: Uuid::now_v7(),
+                environment: crate::runtime::Environment::Live,
+            },
+            hour: crate::now(),
+            bytes: 1,
+        }],
+    }))));
+    let ends = Arc::new(Ending(proxy.clone()));
+    let usage = Arc::new(w.replica().with_egress(ends));
+    let run = tokio::spawn(usage.run_stopping_egress(Duration::from_millis(10)));
+    for _ in 0..500 {
+        if proxy.0.lock().unwrap().is_none() {
+            run.abort();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nobody took the last batch");
+}
+
 /// A live workload is charged to the app, a preview and a build to the deployer: an agent with
 /// its user.
 async fn workloads_are_charged(store: Arc<dyn UsageStore>) {

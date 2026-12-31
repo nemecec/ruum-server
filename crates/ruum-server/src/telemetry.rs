@@ -912,23 +912,59 @@ pub async fn serve_http(
 /// The local listener's name. App-network listeners (cards I-4, I-6) get their own names.
 pub const LOCAL_LISTENER: &str = "local";
 
-/// Builds and runs the role: the receiver on both listeners and the shipper, with the real
-/// store, until `stop` resolves.
-pub async fn run(
-    settings: &TelemetrySettings,
-    services: &ruum_core::Services,
-    stop: crate::shutdown::Stop,
-) -> anyhow::Result<()> {
-    let grpc = tokio::net::TcpListener::bind(&settings.grpc_listen)
-        .await
-        .with_context(|| format!("bind {} (RUUM_TELEMETRY_GRPC_LISTEN)", settings.grpc_listen))?;
-    let http = tokio::net::TcpListener::bind(&settings.http_listen)
-        .await
-        .with_context(|| format!("bind {} (RUUM_TELEMETRY_HTTP_LISTEN)", settings.http_listen))?;
-    run_on(settings, services, stop, grpc, http).await
+/// The bound listeners of the role.
+pub struct Listeners {
+    grpc: tokio::net::TcpListener,
+    http: tokio::net::TcpListener,
 }
 
-/// [`run`] on listeners that are already bound (the tests bind port 0).
+/// Binds the listeners of the role, before the process starts any work.
+pub async fn bind(settings: &TelemetrySettings) -> anyhow::Result<Listeners> {
+    Ok(Listeners {
+        grpc: tokio::net::TcpListener::bind(&settings.grpc_listen)
+            .await
+            .context("bind the address of RUUM_TELEMETRY_GRPC_LISTEN")?,
+        http: tokio::net::TcpListener::bind(&settings.http_listen)
+            .await
+            .context("bind the address of RUUM_TELEMETRY_HTTP_LISTEN")?,
+    })
+}
+
+/// How long the last logs of a process that stops may take to ship.
+const LAST_LOGS: Duration = Duration::from_secs(3);
+
+/// The log shipper of the role. It has a stop of its own, because it ends last: what the other
+/// parts log while they stop is shipped too.
+pub struct Shipping {
+    shipper: Arc<ruum_core::telemetry::processor::LogShipper>,
+    stop: crate::shutdown::StopHandle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Shipping {
+    /// Ends the shipper with one last batch, within [`LAST_LOGS`]. The positions are saved after
+    /// each batch, so the next process goes on where this one ended.
+    pub async fn finish(mut self) {
+        self.stop.stop();
+        let last = async {
+            let _ = (&mut self.task).await;
+            self.shipper.tick().await
+        };
+        match tokio::time::timeout(LAST_LOGS, last).await {
+            Ok(r) => tracing::info!(lines = r.lines, "the last logs are shipped"),
+            Err(_) => {
+                self.task.abort();
+                tracing::warn!("the last logs took too long; the next process ships them");
+            }
+        }
+    }
+}
+
+/// The receiver of the role: ends once `stop` resolved and the open requests ended.
+pub type Receivers = futures::future::BoxFuture<'static, std::io::Result<()>>;
+
+/// Runs the role on `listeners` until `stop` resolves (the tests).
+#[cfg(test)]
 pub async fn run_on(
     settings: &TelemetrySettings,
     services: &ruum_core::Services,
@@ -936,6 +972,20 @@ pub async fn run_on(
     grpc: tokio::net::TcpListener,
     http: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
+    let (receivers, shipping) = start(settings, services, stop, Listeners { grpc, http }).await?;
+    let ended = receivers.await;
+    shipping.finish().await;
+    Ok(ended?)
+}
+
+/// Builds the role with the real store and starts its shipper: the receiver on both listeners,
+/// which the caller runs with its other servers, and the shipper, which the caller ends last.
+pub async fn start(
+    settings: &TelemetrySettings,
+    services: &ruum_core::Services,
+    stop: crate::shutdown::Stop,
+    Listeners { grpc, http }: Listeners,
+) -> anyhow::Result<(Receivers, Shipping)> {
     use ruum_core::telemetry::TelemetryStore;
     use ruum_core::telemetry::lgtm::{LgtmConfig, LgtmStore};
     use ruum_core::telemetry::processor::{
@@ -946,12 +996,7 @@ pub async fn run_on(
 
     let token = match &settings.collector_token_file {
         Some(path) => std::fs::read_to_string(path)
-            .with_context(|| {
-                format!(
-                    "read RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE ({})",
-                    path.display()
-                )
-            })?
+            .context("read the file of RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE")?
             .trim()
             .to_owned(),
         None => {
@@ -1006,13 +1051,20 @@ pub async fn run_on(
         "telemetry receiver listening"
     );
     let name = ListenerId::new(LOCAL_LISTENER);
-    let shipper_task = tokio::spawn(shipper.run(stop.clone().stopped()));
-    let r = tokio::try_join!(
-        serve_grpc(receiver.clone(), name.clone(), grpc, stop.clone().stopped()),
-        serve_http(receiver, name, http, stop.stopped()),
-    );
-    shipper_task.abort();
-    r.map(|_| ())
+    let (ship_stop, ship_stopped) = crate::shutdown::stop_pair();
+    let shipping = Shipping {
+        shipper: shipper.clone(),
+        stop: ship_stop,
+        task: tokio::spawn(shipper.run(ship_stopped.stopped())),
+    };
+    let grpc = serve_grpc(receiver.clone(), name.clone(), grpc, stop.clone().stopped());
+    let http = serve_http(receiver, name, http, stop.stopped());
+    let receivers = Box::pin(async move {
+        tokio::try_join!(grpc, http)
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))
+    });
+    Ok((receivers, shipping))
 }
 
 #[cfg(test)]

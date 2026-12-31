@@ -2224,6 +2224,7 @@ pub async fn memory_harness(setup: Setup) -> Box<dyn Harness> {
         token: ControlToken::new(TOKEN).unwrap(),
         instance: uuid::Uuid::now_v7(),
         pods: false,
+        stop: Arc::default(),
     });
     let state = Arc::new(ProxyState {
         policy,
@@ -2235,6 +2236,7 @@ pub async fn memory_harness(setup: Setup) -> Box<dyn Harness> {
         unknown: ProxyState::unknown_slots(),
         unknown_rate: ProxyState::unknown_rate(),
         lookups: Arc::new(tokio::sync::Semaphore::new(MAX_LOOKUPS)),
+        stop: Arc::default(),
     });
     Box::new(MemoryHarness {
         state,
@@ -2324,6 +2326,7 @@ pub async fn binary_harness(setup: Setup) -> Box<dyn Harness> {
         Options {
             resolver: setup.resolver,
             log: setup.log,
+            drain: crate::proxy::TUNNEL_DRAIN,
             test_public: Some(setup.test_public),
         },
     )

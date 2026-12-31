@@ -38,6 +38,7 @@ use caller::CallerNetwork;
 use core_api::{CoreApi, PrincipalCache};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use limits::{Caps, Limiter};
+use ruum_core::process::Stop;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -219,9 +220,25 @@ impl<K: std::hash::Hash + Eq + Copy> Drop for Slot<K> {
 /// [`Caps::connections`] open connections and [`Caps::connections_per_peer`] per peer address,
 /// and with a caller network lookup [`Caps::connections_per_tenant`] per tenant (the peers the
 /// lookup does not know share one such share); a connection over a cap is closed at once (who is
-/// refused first: `crate::limits`). The TCP peer of each request goes to [`caller`]. Runs until
-/// the listener fails.
+/// refused first: `crate::limits`). The TCP peer of each request goes to [`caller`].
 pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> std::io::Result<()> {
+    serve_until(listener, rt, Stop::never(), STOP_DRAIN)
+        .await
+        .map(|_| ())
+}
+
+/// How long the open requests and the runs of jobs get after the stop signal. The pod's grace time
+/// is longer (the chart; `deploy/staging/tests/run.sh` checks it).
+pub const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// [`serve`] until `stop`: then it takes no new connection, an unused one closes, and an open
+/// request may go on for `drain`. Returns how many connections were still open after that.
+pub async fn serve_until(
+    listener: tokio::net::TcpListener,
+    rt: Arc<RuntimeApi>,
+    stop: Stop,
+    drain: std::time::Duration,
+) -> std::io::Result<usize> {
     use tower::ServiceExt as _;
     let caps = rt.config.caps;
     let network = rt.network.clone();
@@ -229,8 +246,15 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
     let all = Arc::new(tokio::sync::Semaphore::new(caps.connections));
     let peers: Arc<Slots<IpAddr>> = Slots::new();
     let tenants: Arc<Slots<Option<ruum_core::TenantId>>> = Slots::new();
+    let stopped = stop.clone().stopped();
+    tokio::pin!(stopped);
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut stopped => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!(target: "ruum::runtime_api", error = %e, "accept failed");
@@ -249,6 +273,7 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
         let app = app.clone();
         let network = network.clone();
         let tenants = tenants.clone();
+        let stop = stop.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _slot = slot;
@@ -285,9 +310,26 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
             let mut b = hyper::server::conn::http1::Builder::new();
             b.timer(TokioTimer::new())
                 .header_read_timeout(caps.header_timeout);
-            let _ = b.serve_connection(TokioIo::new(stream), service).await;
+            let connection = b.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                () = stop.stopped() => {}
+            }
+            // The answer that runs is the last one of this connection.
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
         });
     }
+    drop(listener);
+    let open = || caps.connections - all.available_permits();
+    let _ = tokio::time::timeout(drain, async {
+        while open() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    Ok(open())
 }
 
 #[cfg(test)]

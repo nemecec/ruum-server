@@ -110,6 +110,7 @@ fn var(name: &str) -> Option<String> {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
+        crate::settings::check(|name| std::env::var_os(name))?;
         let public_url = normalize_public_url(
             &var("RUUM_PUBLIC_URL").unwrap_or_else(|| "https://ruum.localhost".into()),
         );
@@ -150,13 +151,18 @@ impl Config {
                     .map(|v| v.parse::<u64>())
                     .transpose()
                     .context("RUUM_REQUEST_TIMEOUT_SECONDS must be a number")?
-                    .unwrap_or(120)
-                    .max(31),
+                    .map_or(Ok(120), |s| {
+                        anyhow::ensure!(
+                            s > 30,
+                            "RUUM_REQUEST_TIMEOUT_SECONDS must be above 30, the longest long poll"
+                        );
+                        Ok(s)
+                    })?,
             ),
             internal_bind: var("RUUM_INTERNAL_BIND"),
             peer_tenant_bind: var("RUUM_PEER_TENANT_BIND"),
-            peer_tenant_also_internal: var("RUUM_PEER_TENANT_ALSO_INTERNAL").as_deref()
-                == Some("true"),
+            peer_tenant_also_internal: var("RUUM_PEER_TENANT_ALSO_INTERNAL")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
             tls_ask_new_hosts_per_hour: var("RUUM_TLS_ASK_NEW_HOSTS_PER_HOUR")
                 .map(|v| v.parse::<usize>())
                 .transpose()
@@ -168,9 +174,12 @@ impl Config {
                 .context("RUUM_SHUTDOWN_GRACE_SECONDS must be a number")?
                 .map(std::time::Duration::from_secs)
                 .unwrap_or(crate::shutdown::DEFAULT_GRACE),
+            // As they are: a list that is set but empty lets nobody in.
             signup: ruum_api::signup::EmailAllowList::from_settings(
-                var("RUUM_SIGNUP_ALLOWED_EMAILS").as_deref(),
-                var("RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS").as_deref(),
+                std::env::var("RUUM_SIGNUP_ALLOWED_EMAILS").ok().as_deref(),
+                std::env::var("RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS")
+                    .ok()
+                    .as_deref(),
             ),
             platform_admins: ruum_core::admin::PlatformAdmins::parse(
                 var("RUUM_PLATFORM_ADMINS").as_deref(),
@@ -425,7 +434,7 @@ fn build_settings(
     match get("RUUM_BUILDER").as_deref() {
         None | Some("off") => return Ok(None),
         Some("kubernetes") => {}
-        Some(other) => anyhow::bail!("RUUM_BUILDER must be kubernetes or off, not {other:?}"),
+        Some(_) => anyhow::bail!("RUUM_BUILDER must be kubernetes or off"),
     }
     let need = |name: &str| {
         get(name).with_context(|| format!("{name} is required with RUUM_BUILDER=kubernetes"))
@@ -534,7 +543,7 @@ fn overhead(v: &str) -> anyhow::Result<std::collections::BTreeMap<String, String
         );
         anyhow::ensure!(
             out.insert(k.to_owned(), q.to_owned()).is_none(),
-            "RUUM_KUBE_RUNTIME_CLASS_OVERHEAD names {k} twice"
+            "RUUM_KUBE_RUNTIME_CLASS_OVERHEAD names a resource twice"
         );
     }
     Ok(out)
@@ -567,8 +576,8 @@ impl RuntimeSettings {
                 return Ok(Self::Memory);
             }
             Some("kubernetes") => {}
-            Some(other) => anyhow::bail!(
-                "RUUM_RUNTIME_DRIVER must be memory or kubernetes, not {other:?} (the Docker driver is wired by card I-4)"
+            Some(_) => anyhow::bail!(
+                "RUUM_RUNTIME_DRIVER must be memory or kubernetes (the Docker driver is wired by card I-4)"
             ),
         }
         let service_at = |name: &str| -> anyhow::Result<Option<(String, u16)>> {
@@ -624,16 +633,12 @@ impl RuntimeSettings {
         let split_log_streams = match get("RUUM_KUBE_SPLIT_LOG_STREAMS").as_deref() {
             None | Some("off") => false,
             Some("on") => true,
-            Some(other) => {
-                anyhow::bail!("RUUM_KUBE_SPLIT_LOG_STREAMS must be on or off, not {other:?}")
-            }
+            Some(_) => anyhow::bail!("RUUM_KUBE_SPLIT_LOG_STREAMS must be on or off"),
         };
         let ephemeral_storage = match get("RUUM_KUBE_EPHEMERAL_STORAGE").as_deref() {
             None | Some("off") => false,
             Some("on") => true,
-            Some(other) => {
-                anyhow::bail!("RUUM_KUBE_EPHEMERAL_STORAGE must be on or off, not {other:?}")
-            }
+            Some(_) => anyhow::bail!("RUUM_KUBE_EPHEMERAL_STORAGE must be on or off"),
         };
         // The sandbox supervisor (I6-20, S-89): no Kubernetes driver without it.
         let need = |name: &str| {

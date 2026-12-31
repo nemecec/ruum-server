@@ -128,6 +128,12 @@ pub trait EgressUsage: Send + Sync {
 #[async_trait]
 pub trait EgressProxies: Send + Sync {
     async fn proxies(&self) -> Result<Vec<Arc<dyn EgressUsage>>>;
+
+    /// Those that say that they stop: what they count from now on is lost unless somebody takes
+    /// it before they end.
+    async fn stopping(&self) -> Result<Vec<Arc<dyn EgressUsage>>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The [`RuntimeUsageSink`] of a server process.

@@ -46,6 +46,8 @@ const LEASE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 pub struct Options {
     pub resolver: Arc<dyn Resolver>,
     pub log: Arc<dyn LogSink>,
+    /// How long the open tunnels may go on after [`Running::stop`].
+    pub drain: std::time::Duration,
     /// Test builds only: one loopback socket address treated as public.
     #[cfg(feature = "test-hooks")]
     pub test_public: Option<SocketAddr>,
@@ -56,6 +58,7 @@ impl Options {
         Options {
             resolver,
             log,
+            drain: proxy::TUNNEL_DRAIN,
             #[cfg(feature = "test-hooks")]
             test_public: None,
         }
@@ -73,9 +76,28 @@ pub struct Running {
     pub control_task: JoinHandle<()>,
     /// Ends the registrations whose lease ran out.
     pub lease_task: JoinHandle<()>,
+    pub stopping: Arc<proxy::Stopping>,
 }
 
+/// How long a proxy that stops waits for ruum-server to take the last byte counters. The server
+/// asks every three seconds whether a proxy stops (`UsageService::run_stopping_egress`).
+pub const COLLECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 impl Running {
+    /// Takes no new connection, lets the open tunnels go on for their time and closes the rest.
+    /// The control listener still answers, so the last counters are taken: at most `collect`
+    /// more. Returns whether they were.
+    pub async fn stop(&mut self, collect: std::time::Duration) -> bool {
+        self.stopping.stop();
+        let _ = (&mut self.proxy_task).await;
+        let taken = tokio::time::timeout(collect, async {
+            while !self.usage.is_collected() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        taken.await.is_ok()
+    }
+
     pub fn abort(&self) {
         self.proxy_task.abort();
         self.control_task.abort();
@@ -99,6 +121,7 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         policy.set_test_public(a);
     }
     let usage = Arc::new(Usage::new());
+    let stopping = Arc::new(proxy::Stopping::with_drain(opts.drain));
 
     let control_state = ControlState {
         policy: policy.clone(),
@@ -106,6 +129,7 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         token: config.token.clone(),
         instance: uuid::Uuid::now_v7(),
         pods: matches!(config.control, ControlAddr::Tls(_)),
+        stop: stopping.clone(),
     };
     let app = control::router(control_state);
     let mut control = config.control.clone();
@@ -162,6 +186,7 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         unknown: ProxyState::unknown_slots(),
         unknown_rate: ProxyState::unknown_rate(),
         lookups: Arc::new(Semaphore::new(config.max_lookups)),
+        stop: stopping.clone(),
     });
     let max = config.max_connections;
     let proxy_task = tokio::spawn(proxy::serve(listener, state, max));
@@ -194,5 +219,6 @@ pub async fn start(config: Config, opts: Options) -> std::io::Result<Running> {
         proxy_task,
         control_task,
         lease_task,
+        stopping,
     })
 }

@@ -231,7 +231,7 @@ Errors use the API's form: `{"error": {"code": "...", "message": "...", "hint": 
 | `RUUM_EGRESS_CONTROL_TOKEN_FILE` | required | The file with the control token (32 bytes or more). |
 | `RUUM_EGRESS_PORTS` | `443` | The ports a `CONNECT` may name, separated by commas. |
 | `EGRESS_DENY` | required, unless dev mode | The platform ranges and the host's public addresses: addresses or CIDR prefixes, separated by commas or spaces. An entry that does not parse stops the start. |
-| `RUUM_EGRESS_DEV` | unset | `1` allows an empty `EGRESS_DENY` (the start log says dev mode). |
+| `RUUM_EGRESS_DEV` | unset | `1` allows an empty `EGRESS_DENY` (the start log says dev mode); `0` is the same as unset. Another value stops the start. |
 | `RUUM_EGRESS_MAX_TUNNELS` | `64` | Open tunnels per identity at once. |
 | `RUUM_EGRESS_PER_MINUTE` | `120` | New client connections per identity per minute (token bucket refill), refused requests included. |
 | `RUUM_EGRESS_BURST` | `30` | New client connections per identity at once (token bucket size). |
@@ -245,7 +245,18 @@ Errors use the API's form: `{"error": {"code": "...", "message": "...", "hint": 
 | `RUUM_EGRESS_MAX_TENANT_LOOKUPS` | an eighth of the line above | Name lookups at once of one tenant. |
 | `RUUM_EGRESS_LOG` | `info` | The log filter (`tracing` syntax). |
 
+A setting that is set but empty, or wrong, stops the start; the error names the setting, never its
+value.
+
 The request head must arrive within 10 seconds and be at most 8 KiB.
+
+## Stopping
+
+At SIGTERM the proxy takes no new connection. The open tunnels may go on for 15 seconds, then they
+are closed. The control listener still answers, and `GET /v1/status` says `"stopping": true`:
+ruum-server asks every 3 seconds and takes the last byte counters (`POST /v1/usage/batches`). The
+proxy ends when every batch is confirmed, or after 8 seconds with a line in its log that says that
+its last counters are not counted. The exit code is 0.
 
 ## Logs
 

@@ -169,13 +169,70 @@ pub struct Gateway {
     pub feed_metrics: invalidations::FeedMetrics,
     /// The deployments whose open connections move data (card LR-2).
     pub activity: Arc<activity::Activity>,
+    /// The end of this process ([`serve`]).
+    pub stop: ruum_core::process::Stop,
+    pub stop_times: StopTimes,
     upstream_http: connections::Client,
     /// Non-pooling client for the single fresh-connection retry of a safe, idempotent bodyless
     /// request after a kept connection closes before the app answers (backlog T-101).
     upstream_http_fresh: connections::Client,
 }
 
+/// How long a gateway that stops takes. Both together are the grace time that the pod needs after
+/// its pause before the stop (the chart; `deploy/staging/tests/run.sh` checks it).
+#[derive(Clone, Copy, Debug)]
+pub struct StopTimes {
+    /// Until the open answers end. A download or a stream that takes longer is cut.
+    pub drain: std::time::Duration,
+    /// The WebSockets close with `1012` (service restart) within this time, each at a random
+    /// moment, so their clients do not all come back at once.
+    pub ws_spread: std::time::Duration,
+    /// Until the last counts and visits are written.
+    pub last_writes: std::time::Duration,
+}
+
+impl Default for StopTimes {
+    fn default() -> Self {
+        Self {
+            drain: std::time::Duration::from_secs(20),
+            ws_spread: std::time::Duration::from_secs(10),
+            last_writes: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
 impl Gateway {
+    /// The gateway stops at `stop` within `times` ([`serve`]).
+    pub fn with_stop(mut self, stop: ruum_core::process::Stop, times: StopTimes) -> Self {
+        self.stop = stop;
+        self.stop_times = times;
+        self
+    }
+
+    /// What this process alone knows goes to the core and the visit store now: the request counts,
+    /// the activity of open connections, and the visits.
+    async fn last_writes(&self) {
+        let all = async {
+            tokio::join!(
+                self.flush_metrics(),
+                self.report_activity(),
+                self.shared_visits.flush(&self.visits),
+            )
+        };
+        let Ok((counts, activity, visits)) =
+            tokio::time::timeout(self.stop_times.last_writes, all).await
+        else {
+            tracing::warn!(target: "ruum::gateway", "the last counts and visits took too long; what is not written is lost");
+            return;
+        };
+        for e in [counts.err(), activity.err()].into_iter().flatten() {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the last counts of this gateway did not reach the core");
+        }
+        if let Err(e) = visits {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the last visits are not written");
+        }
+    }
+
     pub fn new(
         config: Config,
         hosts: Arc<dyn host::HostLookup>,
@@ -204,6 +261,8 @@ impl Gateway {
             metrics: metrics::DeploymentMetrics::new(),
             feed_metrics: invalidations::FeedMetrics::default(),
             activity: Arc::default(),
+            stop: ruum_core::process::Stop::never(),
+            stop_times: StopTimes::default(),
             upstream_http: proxy::client(&proxy),
             upstream_http_fresh: proxy::fresh_client(&proxy),
             proxy,
@@ -1203,9 +1262,22 @@ pub(crate) async fn still_allowed(
 /// [`connections::ConnectionConfig`] (card GW-2). Every request knows the peer address of its
 /// connection (`ConnectInfo`): the report limits count an anonymous visitor by its client address
 /// (card REPORT-LIM, backlog T-233).
+///
+/// At the stop signal ([`Gateway::with_stop`]) it takes no new connection, and what is open ends
+/// within [`StopTimes`]. Then it writes the last counts and returns.
 pub async fn serve(listener: tokio::net::TcpListener, gw: Arc<Gateway>) -> std::io::Result<()> {
     let config = gw.connections;
-    connections::serve(listener, router(gw), config).await
+    let open = connections::serve(
+        listener,
+        router(gw.clone()),
+        config,
+        gw.stop.clone(),
+        gw.stop_times.drain,
+    )
+    .await?;
+    gw.last_writes().await;
+    tracing::info!(target: "ruum::gateway", cut = open, "the app gateway stops; the connections still open are cut");
+    Ok(())
 }
 
 #[cfg(test)]

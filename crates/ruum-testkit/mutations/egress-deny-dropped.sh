@@ -2,6 +2,6 @@
 # without the host or platform address the operator meant to deny.
 DESCRIPTION="the egress proxy drops a bad EGRESS_DENY entry silently"
 FILE="crates/ruum-egress/src/addr.rs"
-PERL='s/Err\(e\) => return Err\(format!\("EGRESS_DENY entry: \{e\}"\)\),/Err(_e) => continue,/'
+PERL='s/Err\(_\) => return Err\(bad\(\)\),/Err(_) => { let _ = bad; }/'
 TESTS="-p ruum-egress"
 PLACEHOLDER=0

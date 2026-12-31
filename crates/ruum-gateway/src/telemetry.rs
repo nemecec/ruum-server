@@ -112,8 +112,7 @@ impl HttpTelemetrySink {
     pub fn from_token_file(base: &str, path: &std::path::Path) -> CoreResult<Self> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             CoreError(format!(
-                "cannot read the browser telemetry token file {}: {}",
-                path.display(),
+                "cannot read the browser telemetry token file: {}",
                 e.kind()
             ))
         })?;

@@ -1,6 +1,10 @@
 //! The `ruum-gateway` binary: the app gateway on its own listener (decision 0006-1).
 //!
-//! Settings (the gateway's own; `ruum-server` reads none of them):
+//! At SIGTERM it takes no new connection; open answers get 20 s, WebSockets close with `1012` within
+//! 10 s, and the last counts are written in 5 s more (`ruum_gateway::StopTimes`).
+//!
+//! Settings (the gateway's own; `ruum-server` reads none of them). One that is set but empty or
+//! wrong stops the start with its name:
 //!
 //! - `RUUM_GATEWAY_BIND` (required): the one address and port it listens on. It opens no other
 //!   listener and forwards nothing between networks.
@@ -79,25 +83,23 @@ use ruum_gateway::static_files::HttpSiteFiles;
 use ruum_gateway::telemetry::{HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink};
 use ruum_gateway::token::UserTokenSigner;
 use ruum_gateway::visit_store::{FLUSH_EVERY, PgVisitStore};
-use ruum_gateway::{Config, Gateway};
+use ruum_gateway::{Config, Gateway, StopTimes};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn var(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+/// A setting; one that is set but empty, or no text, stops the start with its name.
+fn var(name: &str) -> Result<Option<String>, String> {
+    ruum_core::process::setting(name)
 }
 
 fn required(name: &str) -> Result<String, String> {
-    var(name).ok_or_else(|| format!("{name} is not set"))
+    var(name)?.ok_or_else(|| format!("{name} is not set"))
 }
 
 /// A whole number above zero, or `default` when the setting is not there.
 fn count(name: &str, default: u64) -> Result<u64, String> {
-    match var(name) {
+    match var(name)? {
         None => Ok(default),
         Some(v) => v
             .parse::<u64>()
@@ -143,7 +145,7 @@ fn connection_config() -> Result<ConnectionConfig, String> {
 }
 
 fn switch(name: &str, default: bool) -> Result<bool, String> {
-    match var(name) {
+    match var(name)? {
         None => Ok(default),
         Some(v) => match v.to_ascii_lowercase().as_str() {
             "on" | "true" | "1" => Ok(true),
@@ -166,19 +168,26 @@ fn proxy_config() -> Result<ProxyConfig, String> {
 }
 
 async fn run() -> Result<(), String> {
+    // First: a first process of a container ignores a signal that has no handler.
+    let stop = ruum_core::process::stop_on_signal();
     let bind = required("RUUM_GATEWAY_BIND")?;
     let issuer = required("RUUM_GATEWAY_ISSUER")?;
-    let platform_url = var("RUUM_GATEWAY_PLATFORM_URL").unwrap_or_else(|| issuer.clone());
+    let platform_url = var("RUUM_GATEWAY_PLATFORM_URL")?.unwrap_or_else(|| issuer.clone());
     let config = Config {
-        apps_domain: var("RUUM_APPS_DOMAIN").unwrap_or_else(|| "ruumapps.localhost".into()),
-        ui_origin: var("RUUM_GATEWAY_UI_ORIGIN").unwrap_or_else(|| platform_url.clone()),
+        apps_domain: var("RUUM_APPS_DOMAIN")?.unwrap_or_else(|| "ruumapps.localhost".into()),
+        ui_origin: var("RUUM_GATEWAY_UI_ORIGIN")?.unwrap_or_else(|| platform_url.clone()),
         platform_url,
     };
     let key_file = PathBuf::from(required("RUUM_GATEWAY_TOKEN_KEY_FILE")?);
     let tokens = UserTokenSigner::from_key_file(&issuer, &key_file).map_err(|e| e.to_string())?;
-    if let Some(out) = var("RUUM_GATEWAY_JWKS_FILE") {
+    if let Some(out) = var("RUUM_GATEWAY_JWKS_FILE")? {
         let jwks = serde_json::to_vec_pretty(&tokens.jwks()).map_err(|e| e.to_string())?;
-        std::fs::write(&out, jwks).map_err(|e| format!("cannot write {out}: {}", e.kind()))?;
+        std::fs::write(&out, jwks).map_err(|e| {
+            format!(
+                "cannot write the file of RUUM_GATEWAY_JWKS_FILE: {}",
+                e.kind()
+            )
+        })?;
     }
     let database_url = required("RUUM_GATEWAY_DATABASE_URL")?;
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -193,19 +202,23 @@ async fn run() -> Result<(), String> {
     let internal = required("RUUM_GATEWAY_INTERNAL_URL")?;
     let sandboxes = HttpSandboxes::new(&internal).map_err(|e| e.to_string())?;
     let sites = HttpSiteFiles::new(&internal).map_err(|e| e.to_string())?;
-    let telemetry_sink: Arc<dyn TelemetrySink> = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+    let telemetry_sink: Arc<dyn TelemetrySink> = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE")? {
         Some(path) => Arc::new(
             HttpTelemetrySink::from_token_file(&internal, std::path::Path::new(&path))
                 .map_err(|e| e.to_string())?,
         ),
         None => Arc::new(NoTelemetrySink),
     };
-    let gateway_token = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+    let gateway_token = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE")? {
         Some(path) => {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("cannot read {path}: {}", e.kind()))?;
-            let t = raw.trim();
-            (!t.is_empty()).then(|| ruum_core::runtime::SecretValue::new(t.to_owned()))
+            // `from_token_file` above refused a missing and an empty file.
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!(
+                    "cannot read the file of RUUM_GATEWAY_TELEMETRY_TOKEN_FILE: {}",
+                    e.kind()
+                )
+            })?;
+            Some(ruum_core::runtime::SecretValue::new(raw.trim().to_owned()))
         }
         None => None,
     };
@@ -222,9 +235,9 @@ async fn run() -> Result<(), String> {
     let invalidation_feed =
         HttpFeed::new(&internal, gateway_token.clone()).map_err(|e| e.to_string())?;
     let report_origin =
-        var("RUUM_GATEWAY_REPORT_ORIGIN").unwrap_or_else(|| config.platform_url.clone());
+        var("RUUM_GATEWAY_REPORT_ORIGIN")?.unwrap_or_else(|| config.platform_url.clone());
     let report_config = ReportConfig::of_platform_url(&report_origin)
-        .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
+        .ok_or("RUUM_GATEWAY_REPORT_ORIGIN (or the platform URL without it) is not a URL")?;
     let report_core = HttpReportCore::new(&internal, gateway_token).map_err(|e| e.to_string())?;
     // The shared visit map has a pool of its own (one connection, bounded waits), so its
     // flushes, sweeps and reads never take the report state's connections (Kimi's final
@@ -257,11 +270,12 @@ async fn run() -> Result<(), String> {
             .with_telemetry(telemetry_sink, telemetry_config)
             .with_reports(report_config, Arc::new(report_core))
             .with_report_store(report_store)
-            .with_visit_store(visit_store),
+            .with_visit_store(visit_store)
+            .with_stop(stop, StopTimes::default()),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
-        .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
+        .map_err(|e| format!("cannot listen on the address of RUUM_GATEWAY_BIND: {e}"))?;
     ruum_gateway::spawn_metrics_flusher(gw.clone(), Duration::from_secs(5));
     ruum_gateway::spawn_activity_reporter(gw.clone());
     ruum_gateway::reports::spawn_report_sweeper(gw.clone(), Duration::from_secs(60));

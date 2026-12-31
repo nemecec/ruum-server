@@ -28,6 +28,7 @@ use futures::task::AtomicWaker;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{self, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use ruum_core::process::Stop;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -352,15 +353,34 @@ impl Warning {
     }
 }
 
-/// Serves `app` on `listener` (HTTP/1.1, with upgrades) within `config`.
-pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig) -> io::Result<()> {
+/// How long the connections that are cut get to close.
+const CUT_LIMIT: Duration = Duration::from_millis(500);
+
+/// Serves `app` on `listener` (HTTP/1.1, with upgrades) within `config`, until `stop`: then it takes
+/// no new connection, an unused one closes, and an answer that runs, also an upgraded connection,
+/// may go on for `drain`. What is open after that is cut. Returns how many.
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    config: ConnectionConfig,
+    stop: Stop,
+    drain: Duration,
+) -> io::Result<usize> {
     // Accepted sockets inherit both.
     let socket = socket2::SockRef::from(&listener);
     socket.set_send_buffer_size(SOCKET_BUFFER)?;
     socket.set_recv_buffer_size(SOCKET_BUFFER)?;
     let places = Arc::new(tokio::sync::Semaphore::new(config.most));
+    let (cut_now, cut) = ruum_core::process::stop_pair();
+    let stopped = stop.clone().stopped();
+    tokio::pin!(stopped);
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut stopped => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
             Ok(x) => x,
             // The client went away before the accept: nothing is wrong here, the next one waits.
             Err(e) if client_gone(&e) => continue,
@@ -377,7 +397,7 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
             }
             continue;
         };
-        let app = app.clone();
+        let (app, stop, cut) = (app.clone(), stop.clone(), cut.clone());
         tokio::spawn(async move {
             let current = Current::default();
             let io = Stalling {
@@ -404,15 +424,39 @@ pub async fn serve(listener: TcpListener, app: Router, config: ConnectionConfig)
                     }
                 },
             );
-            let _ = hyper::server::conn::http1::Builder::new()
+            let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .max_buf_size(HTTP_BUFFER)
                 .header_read_timeout(config.idle)
                 .serve_connection(TokioIo::new(io), service)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                () = stop.stopped() => {}
+            }
+            // The answer that runs is the last one of this connection.
+            connection.as_mut().graceful_shutdown();
+            tokio::select! {
+                _ = connection => {}
+                () = cut.stopped() => {}
+            }
         });
     }
+    drop(listener);
+    // Every connection holds its place until its socket is closed, an upgraded one too.
+    let open = || config.most - places.available_permits();
+    let ended = async || {
+        while open() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let _ = tokio::time::timeout(drain, ended()).await;
+    let left = open();
+    // The requests end here, so their counts are there for the last write.
+    cut_now.stop();
+    let _ = tokio::time::timeout(CUT_LIMIT, ended()).await;
+    Ok(left)
 }
 
 /// Ends the connection of one request when its visitor does not read (an extension of the request).

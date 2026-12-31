@@ -878,6 +878,21 @@ impl KubeDriver {
         usage: Arc<dyn RuntimeUsageSink>,
         ledger: Arc<dyn SealLedger>,
     ) -> Result<Self, RuntimeError> {
+        let mut driver = Self::unswept(cfg, egress, usage, ledger)?;
+        driver.sweeper = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|h| h.spawn(driver.sweeps()));
+        Ok(driver)
+    }
+
+    /// [`KubeDriver::with_ledger`] without the sweep task: the caller runs [`Self::sweeps`], or a
+    /// process that lives for one command never sweeps.
+    pub fn unswept(
+        cfg: KubeConfig,
+        egress: Arc<dyn EgressRegistry>,
+        usage: Arc<dyn RuntimeUsageSink>,
+        ledger: Arc<dyn SealLedger>,
+    ) -> Result<Self, RuntimeError> {
         cfg.check()?;
         let api = Api::new(
             &cfg.api_url,
@@ -933,10 +948,15 @@ impl KubeDriver {
             mint_after: Mutex::new(HashMap::new()),
             renewal_lock_waits: std::sync::atomic::AtomicUsize::new(0),
         });
-        let sweeper = tokio::runtime::Handle::try_current()
-            .ok()
-            .map(|h| h.spawn(sweep_loop(Arc::downgrade(&inner))));
-        Ok(Self { inner, sweeper })
+        Ok(Self {
+            inner,
+            sweeper: None,
+        })
+    }
+
+    /// The sweeps of this driver, one every `sweep_every`, until the driver is dropped.
+    pub fn sweeps(&self) -> impl Future<Output = ()> + Send + use<> {
+        sweep_loop(Arc::downgrade(&self.inner))
     }
 
     /// Where the gateway reaches a running instance: the pod's address and the service port

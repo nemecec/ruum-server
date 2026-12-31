@@ -30,6 +30,7 @@ mod config;
 mod migrate;
 mod seal_ledger;
 mod seed;
+mod settings;
 mod shutdown;
 mod supervisor;
 mod telemetry;
@@ -115,6 +116,15 @@ async fn main() -> anyhow::Result<()> {
         return wiring::build_check().await;
     }
 
+    // The signal has a handler from here on: a first process of a container ignores a signal
+    // without one, and the stop of a pod that still starts would wait for its whole grace time.
+    let serving = args.is_empty() || telemetry_only;
+    let stop = if serving {
+        shutdown::stop_on_signal()
+    } else {
+        shutdown::Stop::never()
+    };
+
     // RUUM_MIGRATE=false without DATABASE_URL refuses to start (Kimi review of O-25, finding 6).
     let plan = migrate::plan(config.database_url.is_some(), migrate_only, config.migrate)?;
     let pool = if let Some(url) = &config.database_url {
@@ -180,7 +190,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let sweep_pool = pool.clone();
-    let services = wiring::services(&config.public_url, pool).await?;
+    let role = match (telemetry_only, serving) {
+        (true, _) => wiring::Role::Telemetry,
+        (_, true) => wiring::Role::Serve,
+        _ => wiring::Role::Command,
+    };
+    let (services, workers) = wiring::services(&config.public_url, pool, role).await?;
     if let Some((tenant, app, manager, subject)) = erasure {
         anyhow::ensure!(
             sweep_pool.is_some(),
@@ -218,7 +233,12 @@ async fn main() -> anyhow::Result<()> {
             );
             return Ok(());
         }
-        return match services.apps.heal_live_image_now(tenant, app).await? {
+        // The build pod reaches this process, not the server beside it.
+        let healed =
+            wiring::with_build_channel(services.apps.heal_live_image_now(tenant, app)).await;
+        // The meters of the build (card I-8).
+        services.usage.stop().await;
+        return match healed?? {
             Ok(ruum_core::apps::image_heal::HealOutcome::Done { digest }) => {
                 println!("rebuilt: the live deployment now names {digest}");
                 Ok(())
@@ -268,15 +288,22 @@ async fn main() -> anyhow::Result<()> {
     }
     if telemetry_only {
         // The telemetry role alone (card O-1b): the receiver, the shipper and the real store.
-        let (stop_handle, stop) = shutdown::stop_pair();
-        tokio::spawn(async move {
-            shutdown::signal().await;
-            stop_handle.stop();
-        });
-        let ended = telemetry::run(&config.telemetry, &services, stop).await;
-        // The meters since the last pass (card I-8).
+        let listeners = telemetry::bind(&config.telemetry).await?;
+        let (receivers, shipping) =
+            telemetry::start(&config.telemetry, &services, stop.clone(), listeners).await?;
+        workers.start_own();
+        tokio::spawn(
+            services
+                .usage
+                .clone()
+                .run_flusher(ruum_core::usage::service::PASS_EVERY),
+        );
+        let drained = shutdown::drain(receivers, async {}, stop, config.shutdown_grace).await;
+        // The meters since the last pass (card I-8), then the last logs.
         services.usage.stop().await;
-        return ended;
+        shipping.finish().await;
+        log_drained(&drained?, config.shutdown_grace);
+        return Ok(());
     }
     // A wrong object storage setting stops a serving process here, not at the first upload
     // (card S3-EP).
@@ -284,40 +311,47 @@ async fn main() -> anyhow::Result<()> {
     let orphans = ruum_core::databases::provider::Orphans::setting(
         std::env::var("RUUM_DATABASE_ORPHANS").ok().as_deref(),
     )?;
-    // The delivery worker and the reconciler of typed nodes (card D-1).
-    wiring::start_typed_node_tasks(&services);
-    wiring::start_job_records_task(&services);
-    // The scheduled catalog sync of the column classes (card K-1).
-    tokio::spawn(ruum_core::databases::classes::run_scheduled_sync(
-        services.databases.clone(),
-        ruum_core::databases::classes::SYNC_EVERY,
-    ));
-    tokio::spawn(ruum_core::databases::access::grants::run_sweeper(
-        services.databases.clone(),
-    ));
-    tokio::spawn(ruum_core::databases::backups::run_sweeper(
-        services.databases.clone(),
-    ));
-    // The lens rebuild after a migration whose catalog sync failed (card D-2).
-    tokio::spawn(ruum_core::databases::migrations::run_lens_sweeper(
-        services.databases.clone(),
-    ));
-    // Database creates, branches and copies that no server works on any more, and the engine
-    // databases that nobody knows (card DBCOPY).
-    tokio::spawn(ruum_core::databases::provider::run_copy_sweeper(
-        services.databases.clone(),
-        orphans,
-    ));
-    // Template setups without a runner (a restart) end as failed (card L-2).
-    tokio::spawn(ruum_core::templates::setup::run_sweeper(
-        services.template_setups.clone(),
-    ));
-    // Issue reports: deletes `reporter_email` 30 days after close, clears ended holds and
-    // retries failed hold releases (card X-2).
-    tokio::spawn(ruum_core::issues::reports::run_sweeper(
-        services.clone(),
-        ruum_core::issues::reports::SWEEP_EVERY,
-    ));
+    // Everything that can fail comes before the first piece of work: a start that fails leaves
+    // nothing half done and ends the process with an error. The listeners stand from here; their
+    // connections wait until the servers run.
+    let bind = async |addr: &str, name: &str| {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind the address of {name}"))?;
+        tracing::info!(addr = %addr, "listening ({name})");
+        anyhow::Ok(listener)
+    };
+    let listener = bind(&config.bind, "RUUM_BIND").await?;
+    let dav_listener = bind(&config.dav_bind, "RUUM_DAV_BIND").await?;
+    // The internal listener (the edge's on-demand TLS `ask`, review 1 B-6), when configured.
+    let internal_listener = match &config.internal_bind {
+        Some(a) => Some(bind(a, "RUUM_INTERNAL_BIND").await?),
+        None => None,
+    };
+    // The listener of `peer/tenant` alone (card RT-SEC, backlog T-275), when configured: the
+    // network policy lets only the runtime API reach it.
+    let peer_tenant_listener = match &config.peer_tenant_bind {
+        Some(a) => Some(bind(a, "RUUM_PEER_TENANT_BIND").await?),
+        None => None,
+    };
+    // The supervisor listener of the Kubernetes driver (backlog S-89), with the driver.
+    let supervisor_listener = match wiring::SUPERVISOR.get() {
+        Some(s) => Some((
+            s,
+            bind(&s.listen.to_string(), "RUUM_KUBE_SUPERVISOR_LISTEN").await?,
+        )),
+        None => None,
+    };
+    // The build channel of the Kubernetes builder (card I6-13), TLS with the pinned key.
+    let build_listener = match wiring::BUILDER.get() {
+        Some(b) => Some((
+            b,
+            bind(&b.listen.to_string(), "RUUM_BUILD_CHANNEL_LISTEN").await?,
+        )),
+        None => None,
+    };
+    let identity = ruum_core::identity::setup::IdentitySettings::from_env(&config.public_url)?;
+    let mailer = ruum_core::identity::setup::mailer(&identity)?;
     // The usage of apps: the hard caps (known before the first request) and the storage snapshot
     // (card I-8).
     services
@@ -325,24 +359,6 @@ async fn main() -> anyhow::Result<()> {
         .first_check()
         .await
         .context("read the spaces that a usage cap stopped")?;
-    tokio::spawn(
-        services
-            .usage
-            .clone()
-            .run(ruum_core::usage::service::PASS_EVERY),
-    );
-    // Automatic rollback after a publish on server-side signals (card W-3c).
-    tokio::spawn(ruum_core::apps::rollback::run_watcher(
-        services.clone(),
-        ruum_core::apps::rollback::WATCH_EVERY,
-    ));
-    // The changes that every gateway has heard of (card GW-FEED).
-    tokio::spawn(
-        services
-            .gateway_feed
-            .clone()
-            .run_sweeper(ruum_core::gateway_invalidations::SWEEP_EVERY),
-    );
     let state = AppState::new(
         services.clone(),
         ApiConfig {
@@ -382,6 +398,88 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("sign-up is open (RUUM_SIGNUP_ALLOWED_EMAILS is not set)"),
     }
 
+    // The telemetry role next to the API, only with RUUM_TELEMETRY=on (card O-1b). Its receiver is
+    // one of the servers: when it fails, the process ends.
+    let (receivers, shipping) = if telemetry::starts_with_server(&config.telemetry) {
+        let listeners = telemetry::bind(&config.telemetry).await?;
+        let (receivers, shipping) =
+            telemetry::start(&config.telemetry, &services, stop.clone(), listeners).await?;
+        (Some(receivers), Some(shipping))
+    } else {
+        (None, None)
+    };
+    let grace = config.shutdown_grace;
+    // The rounds of the apps end at the signal: they do not begin again while the open requests
+    // take their time.
+    let (rounds, stopped) = (services.apps.clone(), stop.clone());
+    tokio::spawn(async move {
+        stopped.stopped().await;
+        tracing::info!(
+            grace_seconds = grace.as_secs(),
+            "shutting down: no new connections; open requests may finish"
+        );
+        rounds.stop_rounds();
+    });
+    // From here on the server works.
+    workers.start();
+    // The delivery worker and the reconciler of typed nodes (card D-1).
+    wiring::start_typed_node_tasks(&services);
+    wiring::start_job_records_task(&services);
+    // The scheduled catalog sync of the column classes (card K-1).
+    tokio::spawn(ruum_core::databases::classes::run_scheduled_sync(
+        services.databases.clone(),
+        ruum_core::databases::classes::SYNC_EVERY,
+    ));
+    tokio::spawn(ruum_core::databases::access::grants::run_sweeper(
+        services.databases.clone(),
+    ));
+    tokio::spawn(ruum_core::databases::backups::run_sweeper(
+        services.databases.clone(),
+    ));
+    // The lens rebuild after a migration whose catalog sync failed (card D-2).
+    tokio::spawn(ruum_core::databases::migrations::run_lens_sweeper(
+        services.databases.clone(),
+    ));
+    // Database creates, branches and copies that no server works on any more, and the engine
+    // databases that nobody knows (card DBCOPY).
+    tokio::spawn(ruum_core::databases::provider::run_copy_sweeper(
+        services.databases.clone(),
+        orphans,
+    ));
+    // Template setups without a runner (a restart) end as failed (card L-2).
+    tokio::spawn(ruum_core::templates::setup::run_sweeper(
+        services.template_setups.clone(),
+    ));
+    // Issue reports: deletes `reporter_email` 30 days after close, clears ended holds and
+    // retries failed hold releases (card X-2).
+    tokio::spawn(ruum_core::issues::reports::run_sweeper(
+        services.clone(),
+        ruum_core::issues::reports::SWEEP_EVERY,
+    ));
+    tokio::spawn(
+        services
+            .usage
+            .clone()
+            .run(ruum_core::usage::service::PASS_EVERY),
+    );
+    tokio::spawn(
+        services
+            .usage
+            .clone()
+            .run_stopping_egress(ruum_core::usage::service::STOPPING_EGRESS_EVERY),
+    );
+    // Automatic rollback after a publish on server-side signals (card W-3c).
+    tokio::spawn(ruum_core::apps::rollback::run_watcher(
+        services.clone(),
+        ruum_core::apps::rollback::WATCH_EVERY,
+    ));
+    // The changes that every gateway has heard of (card GW-FEED).
+    tokio::spawn(
+        services
+            .gateway_feed
+            .clone()
+            .run_sweeper(ruum_core::gateway_invalidations::SWEEP_EVERY),
+    );
     tokio::spawn(ruum_core::telemetry::erasure::run(
         sweep_pool.clone(),
         services.tenants.clone(),
@@ -409,47 +507,16 @@ async fn main() -> anyhow::Result<()> {
             events,
         )));
         // The mail outbox worker: share and invitation emails (decision 0003-3).
-        let settings = ruum_core::identity::setup::IdentitySettings::from_env(&config.public_url)?;
-        let mailer = ruum_core::identity::setup::mailer(&settings)?;
         tokio::spawn(ruum_core::mailing::outbox::run_worker(
             pool.clone(),
             mailer,
-            settings.public_url.clone(),
+            identity.public_url.clone(),
             MAIL_EVERY,
         ));
     }
-
     let platform = app::platform(state.clone(), config.request_timeout);
     let dav = app::dav(&state, config.request_timeout);
 
-    let listener = tokio::net::TcpListener::bind(&config.bind)
-        .await
-        .with_context(|| format!("bind {}", config.bind))?;
-    let dav_listener = tokio::net::TcpListener::bind(&config.dav_bind)
-        .await
-        .with_context(|| format!("bind {} (RUUM_DAV_BIND)", config.dav_bind))?;
-    tracing::info!(addr = %config.bind, "ruum-server listening");
-    tracing::info!(addr = %config.dav_bind, url = %config.dav_url, "WebDAV host listening");
-    // One stop signal for every listener (SIGTERM from Kubernetes, or Ctrl-C).
-    let (stop_handle, stop) = shutdown::stop_pair();
-    // The telemetry role next to the API, only with RUUM_TELEMETRY=on (card O-1b).
-    if telemetry::starts_with_server(&config.telemetry) {
-        let (settings, services, stop) = (config.telemetry.clone(), services.clone(), stop.clone());
-        tokio::spawn(async move {
-            if let Err(e) = telemetry::run(&settings, &services, stop).await {
-                tracing::error!(error = %e, "the telemetry role stopped");
-            }
-        });
-    }
-    let grace = config.shutdown_grace;
-    tokio::spawn(async move {
-        shutdown::signal().await;
-        tracing::info!(
-            grace_seconds = grace.as_secs(),
-            "shutting down: no new connections; open requests may finish"
-        );
-        stop_handle.stop();
-    });
     // The peer address is the key of the rate limits (`ruum_api::limits`).
     let platform = axum::serve(
         listener,
@@ -458,13 +525,8 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(stop.clone().stopped());
     let dav = axum::serve(dav_listener, dav.into_make_service())
         .with_graceful_shutdown(stop.clone().stopped());
-    // The internal listener (the edge's on-demand TLS `ask`, review 1 B-6), when configured.
-    let internal = match &config.internal_bind {
-        Some(bind) => {
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("bind {bind} (RUUM_INTERNAL_BIND)"))?;
-            tracing::info!(addr = %bind, "internal listener (edge only) listening");
+    let internal = match internal_listener {
+        Some(listener) => {
             // App hosts of the apps domain get certificates too (card I-6): the same domain as
             // the server's app addresses (RUUM_APPS_DOMAIN), plus verified custom domains when
             // RUUM_APPS_CUSTOM_DOMAINS is on (card W-5).
@@ -495,82 +557,68 @@ async fn main() -> anyhow::Result<()> {
             None => Ok(()),
         }
     };
-    // The listener of `peer/tenant` alone (card RT-SEC, backlog T-275), when configured: the
-    // network policy lets only the runtime API reach it.
-    let peer_tenant = match &config.peer_tenant_bind {
-        Some(bind) => {
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("bind {bind} (RUUM_PEER_TENANT_BIND)"))?;
-            tracing::info!(addr = %bind, "peer tenant listener (runtime API only) listening");
-            Some(
-                axum::serve(
-                    listener,
-                    ruum_api::internal::peer_tenant_router(state.clone()).into_make_service(),
-                )
-                .with_graceful_shutdown(stop.clone().stopped()),
-            )
-        }
-        None => None,
-    };
+    let peer_tenant = peer_tenant_listener.map(|listener| {
+        axum::serve(
+            listener,
+            ruum_api::internal::peer_tenant_router(state.clone()).into_make_service(),
+        )
+        .with_graceful_shutdown(stop.clone().stopped())
+    });
     let peer_tenant = async move {
         match peer_tenant {
             Some(serve) => serve.await,
             None => Ok(()),
         }
     };
-    // The supervisor listener of the Kubernetes driver (backlog S-89), with the driver.
-    let supervisor = match wiring::SUPERVISOR.get() {
-        Some(sup) => {
-            let bind = sup.listen;
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("bind {bind} (RUUM_KUBE_SUPERVISOR_LISTEN)"))?;
-            tracing::info!(addr = %bind, tls = sup.tls.is_some(), "supervisor listener (sandboxes only) listening");
-            // Its own connection caps: the callers run untrusted code (Kimi re-check of I6-20
-            // in run 16, defect 4). TLS with the pinned key (backlog I620-2) when set.
-            Some(supervisor::serve(
-                listener,
-                supervisor::router(sup.driver.clone()),
-                supervisor::Caps::default(),
-                sup.tls.clone(),
-                stop.clone().stopped(),
-            ))
-        }
-        None => None,
-    };
+    // Its own connection caps: the callers run untrusted code (Kimi re-check of I6-20 in run 16,
+    // defect 4). TLS with the pinned key (backlog I620-2) when set.
+    let supervisor = supervisor_listener.map(|(sup, listener)| {
+        supervisor::serve(
+            listener,
+            supervisor::router(sup.driver.clone()),
+            supervisor::Caps::default(),
+            sup.tls.clone(),
+            stop.clone().stopped(),
+        )
+    });
     let supervisor = async move {
         match supervisor {
             Some(serve) => serve.await,
             None => Ok(()),
         }
     };
-    // The build channel of the Kubernetes builder (card I6-13), TLS with the pinned key.
-    let builds = match wiring::BUILDER.get() {
-        Some(b) => {
-            let bind = b.listen;
-            let listener = tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("bind {bind} (RUUM_BUILD_CHANNEL_LISTEN)"))?;
-            tracing::info!(addr = %bind, "build channel (build pods only) listening");
-            Some(supervisor::serve(
-                listener,
-                build_channel::router(b.builder.clone()),
-                build_channel::caps(),
-                Some(b.tls.clone()),
-                stop.clone().stopped(),
-            ))
-        }
-        None => None,
-    };
+    let builds = build_listener.map(|(b, listener)| {
+        supervisor::serve(
+            listener,
+            build_channel::router(b.builder.clone()),
+            build_channel::caps(),
+            Some(b.tls.clone()),
+            stop.clone().stopped(),
+        )
+    });
     let builds = async move {
         match builds {
             Some(serve) => serve.await,
             None => Ok(()),
         }
     };
+    let telemetry = async move {
+        match receivers {
+            Some(serve) => serve.await,
+            None => Ok(()),
+        }
+    };
     let servers = async move {
-        tokio::try_join!(platform, dav, internal, peer_tenant, supervisor, builds).map(|_| ())
+        tokio::try_join!(
+            platform,
+            dav,
+            internal,
+            peer_tenant,
+            supervisor,
+            builds,
+            telemetry
+        )
+        .map(|_| ())
     };
     // What goes on without its request: the writes whose clients went away (card IDEMP-1), then the
     // publishes and the stages of previews (card PUBLISH-2), which such a write can still start.
@@ -581,9 +629,17 @@ async fn main() -> anyhow::Result<()> {
         apps.background_idle().await
     };
     let drained = shutdown::drain(servers, work, stop, grace).await;
-    // The meters since the last pass (card I-8).
+    // The meters since the last pass (card I-8), then the last logs.
     services.usage.stop().await;
-    match drained? {
+    if let Some(shipping) = shipping {
+        shipping.finish().await;
+    }
+    log_drained(&drained?, grace);
+    Ok(())
+}
+
+fn log_drained(drained: &shutdown::Drained, grace: Duration) {
+    match drained {
         shutdown::Drained::Ended | shutdown::Drained::Clean => {
             tracing::info!("every connection is closed and no publish runs; bye")
         }
@@ -592,5 +648,4 @@ async fn main() -> anyhow::Result<()> {
             "connections, writes or publishes still open at the end of the grace time; closing them"
         ),
     }
-    Ok(())
 }

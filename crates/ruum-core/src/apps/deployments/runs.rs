@@ -96,8 +96,53 @@ const PER_ROUND: u32 = 500;
 /// The work of the apps area that goes on without its request.
 pub(crate) struct Background {
     count: tokio::sync::watch::Sender<usize>,
-    /// The server stops: no new round of the sweeper or of the automatic rollback begins.
+    /// The server stops: no new round of a loop of the apps area begins ([`Rounds`]).
     closed: std::sync::atomic::AtomicBool,
+    /// Tells the loops that `closed` is set.
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+/// The rounds of the loops of the apps area: the sweepers, the automatic rollback and the keeper of
+/// always-on apps. After [`AppService::stop_rounds`] none begins any more.
+#[derive(Clone, Default)]
+pub struct Rounds(Arc<Background>);
+
+impl Rounds {
+    /// A round, counted until the result drops; `None` once the server stops.
+    pub(crate) fn begin(&self) -> Option<Working> {
+        self.0.begin_round()
+    }
+
+    /// Runs `round` to its end; `None` without running it once the server stops.
+    pub(crate) async fn whole<T>(&self, round: impl Future<Output = T>) -> Option<T> {
+        let _working = self.begin()?;
+        Some(round.await)
+    }
+
+    /// Runs `round`, and drops it when the server stops: for a long collection that goes on where
+    /// it was in a later round, on any server. `None` when it did not end.
+    pub(crate) async fn cut<T>(&self, round: impl Future<Output = T>) -> Option<T> {
+        let _working = self.begin()?;
+        tokio::select! {
+            biased;
+            () = self.0.closed() => None,
+            r = round => Some(r),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
+        self.0.close();
+    }
+
+    /// Waits for `time`; `false` when the server stops first.
+    pub(crate) async fn pause(&self, time: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.0.closed() => false,
+            () = tokio::time::sleep(time) => true,
+        }
+    }
 }
 
 impl Default for Background {
@@ -105,6 +150,7 @@ impl Default for Background {
         Self {
             count: tokio::sync::watch::channel(0).0,
             closed: Default::default(),
+            ended: tokio::sync::watch::channel(false).0,
         }
     }
 }
@@ -124,6 +170,17 @@ impl Background {
         let working = self.begin();
         let closed = self.closed.load(std::sync::atomic::Ordering::SeqCst);
         (!closed).then_some(working)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ended.send_replace(true);
+    }
+
+    /// Resolves once the server stops.
+    async fn closed(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.ended.subscribe().wait_for(|c| *c).await;
     }
 
     async fn idle(&self) {
@@ -327,12 +384,15 @@ impl AppService {
             .map_err(|e| Error::Internal(format!("a publish stopped: {e}")))?
     }
 
-    /// The server stops: no further round of the preview sweeper (which repairs cut releases) and of
-    /// the automatic rollback begins in this process. Call it before [`Self::background_idle`].
+    /// The server stops: no further round of a loop of this area begins in this process ([`Rounds`]).
+    /// Call it at the stop signal, before the listeners drain, and before [`Self::background_idle`].
     pub fn stop_rounds(&self) {
-        self.background
-            .closed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.background.close();
+    }
+
+    /// The rounds of this area, for a loop that is not in this service (the keeper).
+    pub fn rounds(&self) -> Rounds {
+        Rounds(self.background.clone())
     }
 
     /// Resolves once no publish, no stages of a preview and no round run in this process. The server
@@ -955,10 +1015,44 @@ mod tests {
         b.idle().await;
         // A server that stops waits for the round that runs, and no other one begins.
         let round = b.begin_round().unwrap();
-        b.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        b.close();
         assert!(b.begin_round().is_none());
         assert_eq!(*b.count.borrow(), 1);
         drop(round);
         b.idle().await;
+    }
+
+    /// The stop ends a pause and a long collection at once, lets a round that must be whole go to
+    /// its end, and nothing begins after it.
+    #[tokio::test]
+    async fn the_stop_ends_the_rounds() {
+        let rounds = Rounds::default();
+        assert!(rounds.pause(Duration::ZERO).await);
+        assert_eq!(rounds.cut(async { 1 }).await, Some(1));
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let whole = tokio::spawn({
+            let r = rounds.clone();
+            async move { r.whole(wait).await }
+        });
+        let ends = tokio::spawn({
+            let r = rounds.clone();
+            async move {
+                let long = r.cut(std::future::pending::<()>());
+                tokio::join!(long, r.pause(Duration::from_secs(3600)))
+            }
+        });
+        while *rounds.0.count.borrow() < 2 {
+            tokio::task::yield_now().await;
+        }
+        rounds.stop();
+        assert_eq!(ends.await.unwrap(), (None, false));
+        assert_eq!(*rounds.0.count.borrow(), 1, "the whole round still runs");
+        go.send(()).unwrap();
+        assert_eq!(whole.await.unwrap(), Some(Ok(())));
+        rounds.0.idle().await;
+        assert!(rounds.begin().is_none());
+        assert_eq!(rounds.whole(async { 1 }).await, None);
+        assert_eq!(rounds.cut(async { 1 }).await, None);
+        assert!(!rounds.pause(Duration::ZERO).await);
     }
 }

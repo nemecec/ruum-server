@@ -21,11 +21,15 @@
 //!   is replaced because it stays unhealthy, waits the same times in this process.
 //! - **At most [`KeeperSettings::starts`] starts at a time in a process.** The others wait in turn, and
 //!   each asks again whether it is still wanted when its turn comes.
+//! - **The end of the server** ([`Rounds`]): no round and no start begins after the stop signal, also no
+//!   start that waited for its turn. A start that runs may end within the grace time. The keeper of another
+//!   server, or of the next one, goes on.
 //! - **An error of the store or the runtime** decides nothing for that workspace in this round.
 //!
 //! A pod on a lost node counts as running until Kubernetes deletes it and its time has passed; then the
 //! driver reports it as ended (card SANDBOX-2), and the keeper starts a new one.
 
+use super::deployments::runs::Rounds;
 use super::sandboxes::{SandboxDirectory, Seen, is_sandbox};
 use super::store::{AlwaysOn, AppStore, Environment};
 use crate::identity::app_sign_in::AppEnv;
@@ -117,6 +121,7 @@ struct Inner {
     plan: PlanAllows,
     settings: KeeperSettings,
     starts: Semaphore,
+    rounds: Rounds,
     apps: Mutex<HashMap<AlwaysOn, Memory>>,
 }
 
@@ -127,29 +132,39 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    pub fn new(directory: SandboxDirectory, plan: PlanAllows, settings: KeeperSettings) -> Self {
+    /// `rounds`: of the server that it runs in ([`crate::apps::AppService::rounds`]).
+    pub fn new(
+        directory: SandboxDirectory,
+        plan: PlanAllows,
+        settings: KeeperSettings,
+        rounds: Rounds,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 directory,
                 plan,
                 starts: Semaphore::new(settings.starts),
                 settings,
+                rounds,
                 apps: Mutex::default(),
             }),
         }
     }
 
-    /// Runs [`Self::round`] until the process ends. The first one comes after a random part of the time
+    /// Runs [`Self::round`] until the server stops. The first one comes after a random part of the time
     /// between two rounds, so the servers do not all ask at the same moment.
     pub async fn run(self) {
         let every = self.inner.settings.every;
-        tokio::time::sleep(every.mul_f64(rand::random::<f64>())).await;
-        let mut tick = tokio::time::interval(every);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let rounds = &self.inner.rounds;
+        let mut wait = every.mul_f64(rand::random::<f64>());
         let mut reported = Instant::now();
-        loop {
-            tick.tick().await;
-            let kept = self.round().await;
+        while rounds.pause(wait).await {
+            let began = Instant::now();
+            // A round only looks and touches; its starts are counted by themselves.
+            let Some(kept) = rounds.cut(self.round()).await else {
+                return;
+            };
+            wait = every.saturating_sub(began.elapsed());
             if reported.elapsed() >= REPORT_EVERY {
                 reported = Instant::now();
                 let runs = self.inner.directory.always_on_runs();
@@ -361,6 +376,10 @@ impl Inner {
         tokio::spawn(async move {
             let me = &turn.0;
             let _permit = me.starts.acquire().await.expect("never closed");
+            // Counted from here: the server waits for a start that runs, not for one in the queue.
+            let Some(_working) = me.rounds.begin() else {
+                return;
+            };
             if let Err(e) = me.start(app).await {
                 tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, error = %e, "an always-on app cannot be started now; the next round tries again");
             }
@@ -534,6 +553,7 @@ mod tests {
             directory,
             Arc::new(|_| Box::pin(async { Ok(true) })),
             KeeperSettings::for_idle(Duration::from_secs(900)),
+            Rounds::default(),
         );
         assert_eq!(keeper.inner.choose(&apps).await.unwrap(), apps[..1]);
     }

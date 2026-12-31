@@ -36,21 +36,21 @@ impl ControlTls {
     /// Reads PEM files: the listener's certificate and key, and the certificate authority that a
     /// client's certificate must come from. An error names the file and the kind of failure.
     pub fn load(cert: &Path, key: &Path, client_ca: &Path) -> Result<ControlTls, String> {
-        let certs = |p: &Path| {
+        // The errors name the setting, not the path.
+        let certs = |p: &Path, name: &str| {
             CertificateDer::pem_file_iter(p)
                 .and_then(Iterator::collect::<Result<Vec<_>, _>>)
                 .ok()
                 .filter(|c| !c.is_empty())
-                .ok_or_else(|| format!("{} holds no PEM certificate", p.display()))
+                .ok_or_else(|| format!("the file of {name} holds no PEM certificate"))
         };
-        let chain = certs(cert)?;
+        let chain = certs(cert, "RUUM_EGRESS_CONTROL_CERT_FILE")?;
         let key = PrivateKeyDer::from_pem_file(key)
-            .map_err(|_| format!("{} holds no PEM private key", key.display()))?;
+            .map_err(|_| "the file of RUUM_EGRESS_CONTROL_KEY_FILE holds no PEM private key")?;
         let mut roots = RootCertStore::empty();
-        for c in certs(client_ca)? {
-            roots
-                .add(c)
-                .map_err(|e| format!("{}: {e}", client_ca.display()))?;
+        let ca = "RUUM_EGRESS_CONTROL_CLIENT_CA_FILE";
+        for c in certs(client_ca, ca)? {
+            roots.add(c).map_err(|e| format!("the file of {ca}: {e}"))?;
         }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let clients =

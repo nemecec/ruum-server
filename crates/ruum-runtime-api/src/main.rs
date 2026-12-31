@@ -1,6 +1,10 @@
 //! The `ruum-runtime-api` binary: the runtime API at `ruum.internal` (card R-3).
 //!
-//! Settings (its own; `ruum-server` reads none of them):
+//! At SIGTERM it takes no new connection and claims no job; open requests and the runs of jobs get
+//! 25 s (`ruum_runtime_api::STOP_DRAIN`).
+//!
+//! Settings (its own; `ruum-server` reads none of them). One that is set but empty or wrong stops
+//! the start with its name:
 //!
 //! - `RUUM_RUNTIME_BIND` (required): the one address and port it listens on (on each app
 //!   network, only this service port; it forwards nothing between networks).
@@ -45,7 +49,7 @@ use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
 use ruum_runtime_api::keys::{self, KeyFile};
 use ruum_runtime_api::scheduler::{HttpJobCore, Scheduler, Settings};
-use ruum_runtime_api::{Config, RuntimeApi};
+use ruum_runtime_api::{Config, RuntimeApi, STOP_DRAIN};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -57,24 +61,24 @@ fn setting(name: &str) -> String {
     format!("RUUM_RUNTIME_{name}")
 }
 
-fn var(name: &str) -> Option<String> {
-    std::env::var(setting(name))
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+/// A setting; one that is set but empty, or no text, stops the start with its name.
+fn var(name: &str) -> Result<Option<String>, String> {
+    ruum_core::process::setting(&setting(name))
 }
 
 fn required(name: &str) -> Result<String, String> {
-    var(name).ok_or_else(|| format!("{} is not set", setting(name)))
+    var(name)?.ok_or_else(|| format!("{} is not set", setting(name)))
 }
 
 async fn run() -> Result<(), String> {
+    // First: a first process of a container ignores a signal that has no handler.
+    let stop = ruum_core::process::stop_on_signal();
     let bind = required("BIND")?;
     let issuer = required("ISSUER")?;
-    let host = var("INTERNAL_HOST").unwrap_or_else(|| "ruum.internal".into());
+    let host = var("INTERNAL_HOST")?.unwrap_or_else(|| "ruum.internal".into());
     let mut config = Config::new(&issuer, &host);
     config.call_status_after =
-        ruum_runtime_api::call_status_after_setting(var("CALL_STATUS_AFTER").as_deref())
+        ruum_runtime_api::call_status_after_setting(var("CALL_STATUS_AFTER")?.as_deref())
             .map_err(|e| format!("{}: {e}", setting("CALL_STATUS_AFTER")))?;
     if !config.call_status_after {
         tracing::warn!(
@@ -89,10 +93,10 @@ async fn run() -> Result<(), String> {
     let workload = workload_file.load()?;
     let user = user_file.load()?;
     // Fail closed (card RT-GATE): no start without a caller network check.
-    let network = caller::network_setting(var("CALLER_NETWORK").as_deref())?;
+    let network = caller::network_setting(var("CALLER_NETWORK")?.as_deref())?;
     let mut http_core = HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?;
     // Card RT-SEC (backlog T-275): the core's listener of `peer/tenant` alone, when it has one.
-    if let Some(url) = var("PEER_TENANT_URL") {
+    if let Some(url) = var("PEER_TENANT_URL")? {
         http_core = http_core.with_peer_tenant_url(&url);
     }
     let core: Arc<dyn CoreApi> = Arc::new(http_core);
@@ -121,28 +125,59 @@ async fn run() -> Result<(), String> {
         user_file,
         keys::RELOAD_EVERY,
     );
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
-    tracing::info!(addr = %bind, "the runtime API listens");
-    match var("JOBS_TOKEN_FILE") {
+    let scheduler = match var("JOBS_TOKEN_FILE")? {
         Some(path) => {
             let token = ruum_core::apps::jobs::token_from_file(&PathBuf::from(path))
                 .map_err(|e| format!("{}: {e}", setting("JOBS_TOKEN_FILE")))?;
             let core =
                 HttpJobCore::new(&required("INTERNAL_URL")?, token).map_err(|e| e.to_string())?;
-            let scheduler = Scheduler::new(rt.clone(), Arc::new(core), Settings::default());
-            tokio::spawn(scheduler.run());
-            tracing::info!(target: "ruum::jobs", "the job scheduler runs");
+            Some(Scheduler::with_stop(
+                rt.clone(),
+                Arc::new(core),
+                Settings::default(),
+                stop.clone(),
+            ))
         }
-        None => tracing::warn!(
-            target: "ruum::jobs",
-            "no scheduler credential: this process starts no scheduled jobs"
-        ),
-    }
-    ruum_runtime_api::serve(listener, rt)
+        None => None,
+    };
+    let listener = tokio::net::TcpListener::bind(&bind)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("cannot listen on the address of {}: {e}", setting("BIND")))?;
+    tracing::info!(addr = %bind, "the runtime API listens");
+    // The runs of jobs get the same time as the open requests.
+    let jobs = match scheduler {
+        Some(scheduler) => {
+            tokio::spawn(scheduler.clone().run());
+            tracing::info!(target: "ruum::jobs", "the job scheduler runs");
+            Some(scheduler)
+        }
+        None => {
+            tracing::warn!(
+                target: "ruum::jobs",
+                "no scheduler credential: this process starts no scheduled jobs"
+            );
+            None
+        }
+    };
+    let stopped = stop.clone();
+    let jobs = async move {
+        stopped.stopped().await;
+        match jobs {
+            Some(s) => tokio::time::timeout(STOP_DRAIN, s.idle()).await.is_ok(),
+            None => true,
+        }
+    };
+    let serve = async {
+        let open = ruum_runtime_api::serve_until(listener, rt, stop, STOP_DRAIN).await;
+        open.map_err(|e| e.to_string())
+    };
+    let (open, jobs_ended) = tokio::try_join!(serve, async { Ok::<_, String>(jobs.await) })?;
+    tracing::info!(
+        cut = open,
+        jobs_ended,
+        "the runtime API stops; the requests and runs still open are cut"
+    );
+    Ok(())
 }
 
 #[tokio::main]

@@ -2409,8 +2409,10 @@ impl AppService {
     /// Runs [`AppService::sweep_previews`] now and then every `every` (for the server). It
     /// also starts the garbage collection of static sites
     /// ([`AppService::run_static_gc`], backlog W2S-1) in a task of its own, so a long
-    /// collection never holds up the expiry of previews.
+    /// collection never holds up the expiry of previews. Every loop ends when the server stops
+    /// ([`runs::Rounds`]).
     pub async fn run_sweeper(self: Arc<Self>, every: std::time::Duration) {
+        let rounds = self.rounds();
         tokio::spawn(self.clone().run_static_gc());
         // The sweep of app images (card REG-CAP) lists the registry: a task of its own too.
         tokio::spawn(self.clone().run_image_sweep());
@@ -2422,20 +2424,24 @@ impl AppService {
                 tracing::warn!(error = %e, "the preview sweeper failed");
             }
             // Scheduled rotations of generated secrets (card W-4).
-            match self.rotate_due_secrets().await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(rotated = n, "app secrets rotated on schedule"),
-                Err(e) => tracing::warn!(error = %e, "the rotation of app secrets failed"),
+            match rounds.whole(self.rotate_due_secrets()).await {
+                None | Some(Ok(0)) => {}
+                Some(Ok(n)) => tracing::info!(rotated = n, "app secrets rotated on schedule"),
+                Some(Err(e)) => tracing::warn!(error = %e, "the rotation of app secrets failed"),
             }
             // Static objects that a server of an earlier release wrote into the blob bucket
             // (decision 0008-4) are copied; deletion stays off by default behind
             // `RUUM_STATIC_DELETE_LEGACY` (card IMAGE-LIFE, backlog I6-3D-3).
             if self.deps.sites.has_legacy()
-                && let Err(e) = self.migrate_legacy_sites(self.delete_legacy_static()).await
+                && let Some(Err(e)) = rounds
+                    .cut(self.migrate_legacy_sites(self.delete_legacy_static()))
+                    .await
             {
                 tracing::warn!(error = %e, "the move of static sites out of the blob bucket failed");
             }
-            tokio::time::sleep(every).await;
+            if !rounds.pause(every).await {
+                return;
+            }
         }
     }
 }

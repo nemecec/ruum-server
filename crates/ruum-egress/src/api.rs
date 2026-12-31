@@ -105,6 +105,9 @@ pub struct ProxyStatus {
     pub instance: Uuid,
     /// The registrations it holds.
     pub networks: usize,
+    /// It takes no new connection and ends soon: whoever stores its counters takes them now.
+    #[serde(default)]
+    pub stopping: bool,
 }
 
 /// Per-identity limits. Every field is optional; an absent field keeps the proxy's default.

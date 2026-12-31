@@ -1391,15 +1391,14 @@ impl AppService {
     /// every [`IMAGE_SWEEP_EVERY`] (a task of the preview sweeper). Without an image registry it
     /// only waits.
     pub async fn run_image_sweep(self: Arc<Self>) {
-        tokio::time::sleep(IMAGE_SWEEP_FIRST_DELAY).await;
-        loop {
-            if let Err(e) = self
-                .sweep_images_all_scheduled(IMAGE_SWEEP_LEASE, IMAGE_SWEEP_COOLDOWN)
-                .await
-            {
+        let rounds = self.rounds();
+        let mut wait = IMAGE_SWEEP_FIRST_DELAY;
+        while rounds.pause(wait).await {
+            let round = self.sweep_images_all_scheduled(IMAGE_SWEEP_LEASE, IMAGE_SWEEP_COOLDOWN);
+            if let Some(Err(e)) = rounds.cut(round).await {
                 tracing::warn!(error = %e, "the sweep of app images failed");
             }
-            tokio::time::sleep(IMAGE_SWEEP_EVERY).await;
+            wait = IMAGE_SWEEP_EVERY;
         }
     }
 

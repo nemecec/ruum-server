@@ -46,6 +46,9 @@ use uuid::Uuid;
 /// How often a server process writes its meters and checks the caps. A process that dies loses
 /// at most this much.
 pub const PASS_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often a serving process asks for egress proxies that stop: a proxy waits eight seconds for
+/// its last counters (`ruum_egress::COLLECT_LIMIT`).
+pub const STOPPING_EGRESS_EVERY: Duration = Duration::from_secs(3);
 /// How long a process that stops waits for its last flush.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// The reason of an app that a cap suspended.
@@ -508,7 +511,11 @@ impl UsageService {
         let Some(egress) = &self.egress else {
             return Ok(());
         };
-        let proxies = egress.proxies().await?;
+        self.count_proxies(egress.proxies().await?, now).await;
+        Ok(())
+    }
+
+    async fn count_proxies(&self, proxies: Vec<Arc<dyn EgressUsage>>, now: OffsetDateTime) {
         let counted = proxies.iter().map(|p| self.count_proxy(p.as_ref(), now));
         for failed in futures::future::join_all(counted).await {
             if let Err(e) = failed {
@@ -516,7 +523,21 @@ impl UsageService {
                     "could not count the egress of a proxy; it keeps it for the next flush");
             }
         }
-        Ok(())
+    }
+
+    /// Takes the counters of the proxies that stop, every `every` (a serving process). A proxy
+    /// that stops waits a few seconds for this; the pass alone would come too late.
+    pub async fn run_stopping_egress(self: Arc<Self>, every: Duration) {
+        let Some(egress) = self.egress.clone() else {
+            return;
+        };
+        loop {
+            tokio::time::sleep(every).await;
+            // A proxy that cannot be asked is the pass's to report.
+            if let Ok(proxies) = egress.stopping().await {
+                self.count_proxies(proxies, crate::now()).await;
+            }
+        }
     }
 
     /// Stores the batches of one egress proxy, and confirms each one after every space's part

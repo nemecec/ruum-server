@@ -10,63 +10,19 @@
 //! Work that goes on without its request (a publish, the stages of a preview; card PUBLISH-2)
 //! gets the same grace time ([`drain`]). What does not end in it is put right by the
 //! preview sweeper of another server.
+//!
+//! The rounds of the loops of apps end at the signal itself, not after the drain of the listeners
+//! (`AppService::stop_rounds`). After the drain the meters are written, and the log shipper ends
+//! last (`telemetry::Shipping`).
 
 use std::future::Future;
 use std::time::Duration;
-use tokio::sync::watch;
+
+pub use ruum_core::process::{Stop, StopHandle, stop_on_signal, stop_pair};
 
 /// The default grace time. The chart's `terminationGracePeriodSeconds` must be longer than the
 /// `preStop` pause plus this time.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(35);
-
-/// A stop signal that many listeners can wait on.
-#[derive(Clone)]
-pub struct Stop(watch::Receiver<bool>);
-
-/// The sending side of [`Stop`].
-pub struct StopHandle(watch::Sender<bool>);
-
-pub fn stop_pair() -> (StopHandle, Stop) {
-    let (tx, rx) = watch::channel(false);
-    (StopHandle(tx), Stop(rx))
-}
-
-impl StopHandle {
-    pub fn stop(&self) {
-        let _ = self.0.send(true);
-    }
-}
-
-impl Stop {
-    /// Resolves once [`StopHandle::stop`] was called (or the handle is gone).
-    pub async fn stopped(mut self) {
-        let _ = self.0.wait_for(|stopped| *stopped).await;
-    }
-}
-
-/// Resolves on SIGTERM or SIGINT (Ctrl-C).
-pub async fn signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no SIGTERM handler; only Ctrl-C stops the server");
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
 
 /// How the servers ended.
 #[derive(Debug, PartialEq, Eq)]

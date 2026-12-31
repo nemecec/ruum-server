@@ -196,9 +196,12 @@ impl DenyList {
                 );
             }
             for tok in part.split_whitespace() {
+                // The error has the place of the entry, not its text: it goes to the log.
+                let place = out.len() + 1;
+                let bad = || format!("EGRESS_DENY: entry {place} is no IP address or CIDR prefix");
                 match Cidr::parse(tok) {
                     Ok(c) => out.push(c),
-                    Err(e) => return Err(format!("EGRESS_DENY entry: {e}")),
+                    Err(_) => return Err(bad()),
                 }
             }
         }

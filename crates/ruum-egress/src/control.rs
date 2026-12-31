@@ -67,6 +67,7 @@ pub struct ControlState {
     /// The TLS control listener serves pods, whose addresses go from one to the next: every
     /// registration needs a credential and a lease, and every removal names its tenant.
     pub pods: bool,
+    pub stop: Arc<crate::proxy::Stopping>,
 }
 
 /// The query of `DELETE /v1/networks/{id}`.
@@ -217,6 +218,7 @@ async fn get_status(State(s): State<ControlState>) -> Response {
     Json(ProxyStatus {
         instance: s.instance,
         networks: s.policy.registered(),
+        stopping: s.stop.is_stopping(),
     })
     .into_response()
 }
