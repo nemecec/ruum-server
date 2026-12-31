@@ -251,6 +251,144 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
             .await
             .is_err()
     );
+    // The records of a visit (`read_visit_logs`): each with the ID of its own raw copy, also when
+    // two have the same time, without the private attributes, and only by the attributes of the
+    // visit and the trace: text that names them makes no record one of the visit.
+    {
+        let same_time = crate::now();
+        let rec_id = Uuid::now_v7();
+        let trace_id = format!("{:032x}", Uuid::now_v7().as_u128());
+        let visit_hash = format!("v_{}", Uuid::now_v7().simple());
+        let base_attrs = || {
+            vec![
+                StoredAttribute::text(ATTR_TENANT, t.0.hyphenated().to_string()),
+                StoredAttribute::text(ATTR_APP, a.as_uuid().hyphenated().to_string()),
+                StoredAttribute::text(ATTR_DEPLOYMENT, src.deployment.hyphenated().to_string()),
+                StoredAttribute::text(ATTR_ENVIRONMENT, src.environment.as_str()),
+            ]
+        };
+        let mut no_raw_attrs = base_attrs();
+        no_raw_attrs.push(StoredAttribute::text(ATTR_SOURCE, "browser"));
+        no_raw_attrs.push(StoredAttribute::text(ATTR_VISIT, visit_hash.as_str()));
+        no_raw_attrs.push(StoredAttribute::text(ATTR_USER, subject.as_str()));
+        let mut with_raw_attrs = no_raw_attrs.clone();
+        with_raw_attrs.push(StoredAttribute::text(raw_copy::RECORD, rec_id.to_string()));
+        with_raw_attrs.push(StoredAttribute::text(raw_copy::RAW, "visit-raw-envelope"));
+        let mut backend_attrs = base_attrs();
+        backend_attrs.push(StoredAttribute::text(LOG_TRACE_ID, trace_id.as_str()));
+        // A record of another visit and trace whose text, field and attribute name this one's.
+        let as_stored = format!(
+            r#"{trace_id} {visit_hash} "k":"trace_id","v":{{"s":"{trace_id}"}} "k":"ruum.visit","v":{{"s":"{visit_hash}"}}"#
+        );
+        let mut other_browser = base_attrs();
+        other_browser.push(StoredAttribute::text(ATTR_SOURCE, "browser"));
+        other_browser.push(StoredAttribute::text(ATTR_VISIT, "v_other"));
+        other_browser.push(StoredAttribute::text(LOG_TRACE_ID, trace_id.as_str()));
+        other_browser.push(StoredAttribute::text("note", as_stored.as_str()));
+        let mut other_backend = base_attrs();
+        other_backend.push(StoredAttribute::text(LOG_TRACE_ID, "f".repeat(32)));
+        other_backend.push(StoredAttribute::text("note", as_stored.as_str()));
+        let other = |attributes: Vec<StoredAttribute>| StoredLog {
+            source: src,
+            time: same_time,
+            severity: Severity::Info,
+            template: Some("of another visit".into()),
+            text: Some(as_stored.clone()),
+            fields: vec![StoredAttribute::text(LOG_TRACE_ID, trace_id.as_str())],
+            attributes,
+        };
+        f.store
+            .write(
+                &src,
+                ClassifiedBatch {
+                    logs: vec![
+                        other(other_browser),
+                        other(other_backend),
+                        StoredLog {
+                            source: src,
+                            time: same_time,
+                            severity: Severity::Info,
+                            template: Some("plain breadcrumb".into()),
+                            text: None,
+                            fields: vec![],
+                            attributes: no_raw_attrs,
+                        },
+                        StoredLog {
+                            source: src,
+                            time: same_time,
+                            severity: Severity::Error,
+                            template: Some("error with raw copy".into()),
+                            text: None,
+                            fields: vec![],
+                            attributes: with_raw_attrs,
+                        },
+                        StoredLog {
+                            source: src,
+                            time: same_time + Duration::milliseconds(1),
+                            severity: Severity::Error,
+                            template: Some("backend trace log".into()),
+                            text: None,
+                            fields: vec![],
+                            attributes: backend_attrs,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let vq = VisitLogsQuery {
+            app: a,
+            environment: src.environment,
+            from: same_time - Duration::minutes(5),
+            to: same_time + Duration::minutes(5),
+            visit: visit_hash,
+            trace_ids: vec![trace_id],
+            limit: 50,
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let visit_logs = loop {
+            let got = f.store.read_visit_logs(t, &vq).await.unwrap();
+            if got.logs.len() >= 3 {
+                assert!(got.complete);
+                break got.logs;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "visit logs did not reach store"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        };
+        assert_eq!(visit_logs.len(), 3, "{visit_logs:?}");
+        let newest = VisitLogsQuery { limit: 1, ..vq };
+        let newest = f.store.read_visit_logs(t, &newest).await.unwrap();
+        assert!(!newest.complete, "the visit has more than one record");
+        assert_eq!(
+            newest.logs[0].log.template.as_deref(),
+            Some("backend trace log")
+        );
+        let plain = visit_logs
+            .iter()
+            .find(|v| v.log.template.as_deref() == Some("plain breadcrumb"))
+            .expect("plain breadcrumb");
+        let with_raw = visit_logs
+            .iter()
+            .find(|v| v.log.template.as_deref() == Some("error with raw copy"))
+            .expect("error with raw copy");
+        let backend = visit_logs
+            .iter()
+            .find(|v| v.log.template.as_deref() == Some("backend trace log"))
+            .expect("backend trace log");
+        assert_eq!(plain.raw_record_id, None);
+        assert_eq!(with_raw.raw_record_id, Some(rec_id));
+        assert_eq!(backend.raw_record_id, None);
+        let shown =
+            serde_json::to_string(&visit_logs.iter().map(|v| &v.log).collect::<Vec<_>>()).unwrap();
+        assert!(!shown.contains(raw_copy::RAW), "{shown}");
+        assert!(!shown.contains(raw_copy::RECORD), "{shown}");
+        assert!(!shown.contains(&rec_id.to_string()), "{shown}");
+        assert!(!shown.contains("visit-raw-envelope"), "{shown}");
+    }
     // Card X-2: the issue border (`telemetry/issue_reveal.rs`) asks each record only for the
     // fields it carries, gives the pseudonym that the stored record shows, and says "gone" for
     // another subject.

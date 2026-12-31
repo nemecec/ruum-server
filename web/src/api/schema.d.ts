@@ -7396,14 +7396,15 @@ export interface components {
             version_id: components["schemas"]["Uuid"] | null;
             label: string | null;
             draft: string | null;
-            /** @description The code of this deployment. Step 4 adds the commit of a build. */
+            /** @description The code of this deployment. A caller without `edit` on the app gets only `kind`; `node_id` and `version_id` are `null` and `files` is absent. Step 4 adds the commit of a build. */
             source: {
                 /** @description `file`, `folder` (`build` in step 4). An open set. */
                 kind: string;
-                node_id: components["schemas"]["Uuid"];
-                /** @description The file version used (`file`); `null` for a folder. */
+                /** @description The file or folder; `null` for a caller without `edit` on the app. */
+                node_id: components["schemas"]["Uuid"] | null;
+                /** @description The file version used (`file`); `null` for a folder and for a caller without `edit` on the app. */
                 version_id: components["schemas"]["Uuid"] | null;
-                /** @description `folder` only: the file versions that were packed. */
+                /** @description `folder` only: the file versions that were packed. Absent for a caller without `edit` on the app. */
                 files?: {
                     node_id: components["schemas"]["Uuid"];
                     version_id: components["schemas"]["Uuid"];

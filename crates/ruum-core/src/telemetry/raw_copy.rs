@@ -521,14 +521,22 @@ pub(super) fn private_filter(f: &TelemetryFilter) -> bool {
     f.fields.iter().any(|eq| eq.key == RAW || eq.key == RECORD)
 }
 
+pub(super) fn record_id_of(log: &StoredLog) -> Option<Uuid> {
+    attr(&log.attributes, RECORD)
+        .and_then(StoredValue::as_text)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+pub(super) fn strip_log(log: &mut StoredLog) {
+    log.attributes.retain(|a| a.key != RAW && a.key != RECORD);
+}
+
 pub(super) fn strip(batch: &mut ClassifiedBatch) {
-    for attrs in batch
-        .logs
-        .iter_mut()
-        .map(|r| &mut r.attributes)
-        .chain(batch.spans.iter_mut().map(|r| &mut r.attributes))
-    {
-        attrs.retain(|a| a.key != RAW && a.key != RECORD);
+    for log in &mut batch.logs {
+        strip_log(log);
+    }
+    for span in &mut batch.spans {
+        span.attributes.retain(|a| a.key != RAW && a.key != RECORD);
     }
 }
 

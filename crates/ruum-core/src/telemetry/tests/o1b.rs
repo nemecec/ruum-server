@@ -1932,6 +1932,169 @@ async fn store_answers_over_the_read_cap_are_refused() {
     assert!(roomy.read(tenant, &f).await.unwrap().is_empty());
 }
 
+/// The records of a visit take one Loki read for its browser and one for all its traces, each of
+/// at most `VISIT_LOKI_PAGES` pages; a read that stops there says that it is not complete.
+#[tokio::test]
+async fn lgtm_visit_logs_batches_traces_bounds_pages_and_matches_raw_ids() {
+    let src = identity(Environment::Live);
+    let now = crate::now();
+    let rec_id = Uuid::now_v7();
+    let trace_ids: Vec<String> = (1..=MAX_VISIT_TRACES)
+        .map(|i| format!("{i:032x}"))
+        .collect();
+    let make_browser = |template: &str, raw: Option<Uuid>| {
+        let mut attributes = vec![
+            StoredAttribute::text(ATTR_TENANT, src.tenant.0.hyphenated().to_string()),
+            StoredAttribute::text(ATTR_APP, src.app.as_uuid().hyphenated().to_string()),
+            StoredAttribute::text(ATTR_DEPLOYMENT, src.deployment.hyphenated().to_string()),
+            StoredAttribute::text(ATTR_ENVIRONMENT, src.environment.as_str()),
+            StoredAttribute::text(ATTR_SOURCE, "browser"),
+            StoredAttribute::text(ATTR_VISIT, "v_lgtm"),
+            StoredAttribute::text(ATTR_USER, "pairwise:abcdefghijklmnopqrstuv"),
+        ];
+        if let Some(id) = raw {
+            attributes.push(StoredAttribute::text(raw_copy::RECORD, id.to_string()));
+            attributes.push(StoredAttribute::text(raw_copy::RAW, "sealed-envelope"));
+        }
+        StoredLog {
+            source: src,
+            time: now,
+            severity: Severity::Info,
+            template: Some(template.into()),
+            text: None,
+            fields: vec![],
+            attributes,
+        }
+    };
+    let b1 = crate::telemetry::lgtm::wire_log_line(&make_browser("clicked save", None));
+    let b2 = crate::telemetry::lgtm::wire_log_line(&make_browser("failed order", Some(rec_id)));
+    let backend_log = StoredLog {
+        source: src,
+        time: now + time::Duration::seconds(1),
+        severity: Severity::Error,
+        template: Some("backend failure".into()),
+        text: None,
+        fields: vec![],
+        attributes: vec![
+            StoredAttribute::text(ATTR_TENANT, src.tenant.0.hyphenated().to_string()),
+            StoredAttribute::text(ATTR_APP, src.app.as_uuid().hyphenated().to_string()),
+            StoredAttribute::text(ATTR_DEPLOYMENT, src.deployment.hyphenated().to_string()),
+            StoredAttribute::text(ATTR_ENVIRONMENT, src.environment.as_str()),
+            StoredAttribute::text(LOG_TRACE_ID, trace_ids[0].clone()),
+        ],
+    };
+    let b3 = crate::telemetry::lgtm::wire_log_line(&backend_log);
+    // A record of another trace that names this one in its text and in a field: the check of the
+    // decoded record leaves it out, whatever the store answers.
+    let mut of_another_trace = backend_log.clone();
+    of_another_trace.text = Some(trace_ids[0].clone());
+    of_another_trace.fields = vec![StoredAttribute::text(LOG_TRACE_ID, trace_ids[0].clone())];
+    of_another_trace.attributes.pop();
+    of_another_trace
+        .attributes
+        .push(StoredAttribute::text(LOG_TRACE_ID, "f".repeat(32)));
+    let b4 = crate::telemetry::lgtm::wire_log_line(&of_another_trace);
+    let ts_browser = now.unix_timestamp_nanos().to_string();
+    let ts_backend = backend_log.time.unix_timestamp_nanos().to_string();
+    let browser_body = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": { "resultType": "streams", "result": [{ "stream": {}, "values": [
+            [ts_browser, b1],
+            [ts_browser, b2],
+        ] }] }
+    }))
+    .unwrap();
+    let backend_body = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": { "resultType": "streams", "result": [{ "stream": {}, "values": [
+            [ts_backend, b3],
+            [ts_backend, b4],
+        ] }] }
+    }))
+    .unwrap();
+    let (url, calls) = fake_store(move |path| {
+        if path.contains("ruum.visit") {
+            (200, FakeBody::Full(browser_body.clone()))
+        } else {
+            (200, FakeBody::Full(backend_body.clone()))
+        }
+    })
+    .await;
+    let store = fake_lgtm(&url, Duration::from_secs(5));
+    let query = VisitLogsQuery {
+        app: src.app,
+        environment: Environment::Live,
+        from: now - time::Duration::hours(1),
+        to: now + time::Duration::minutes(5),
+        visit: "v_lgtm".into(),
+        trace_ids,
+        limit: 200,
+    };
+    let got = store.read_visit_logs(src.tenant, &query).await.unwrap();
+    assert!(got.complete);
+    let got = got.logs;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "64 trace IDs must be read in one batched Loki query plus one browser query"
+    );
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0].log.template.as_deref(), Some("clicked save"));
+    assert_eq!(got[0].raw_record_id, None);
+    assert_eq!(got[1].log.template.as_deref(), Some("failed order"));
+    assert_eq!(got[1].raw_record_id, Some(rec_id));
+    assert_eq!(got[2].log.template.as_deref(), Some("backend failure"));
+    assert_eq!(got[2].raw_record_id, None);
+    let logs_json = serde_json::to_string(&got.iter().map(|v| &v.log).collect::<Vec<_>>()).unwrap();
+    assert!(!logs_json.contains(raw_copy::RAW), "{logs_json}");
+    assert!(!logs_json.contains(raw_copy::RECORD), "{logs_json}");
+    assert!(!logs_json.contains(&rec_id.to_string()), "{logs_json}");
+    assert!(!logs_json.contains("sealed-envelope"), "{logs_json}");
+
+    // The limit leaves the newest record, and the answer says that there are more.
+    let one = VisitLogsQuery {
+        limit: 1,
+        ..query.clone()
+    };
+    let newest = store.read_visit_logs(src.tenant, &one).await.unwrap();
+    assert!(!newest.complete);
+    assert_eq!(newest.logs.len(), 1);
+    assert_eq!(
+        newest.logs[0].log.template.as_deref(),
+        Some("backend failure")
+    );
+
+    // Full pages without a record of the visit: the read stops at its last page and says so.
+    let page_values: Vec<serde_json::Value> = (0..5000i128)
+        .map(|i| {
+            let ts = (now.unix_timestamp_nanos() - i * 1_000_000).to_string();
+            serde_json::json!([ts, "{}"])
+        })
+        .collect();
+    let full_page = serde_json::to_vec(&serde_json::json!({
+        "status": "success",
+        "data": { "resultType": "streams", "result": [{ "stream": {}, "values": page_values }] }
+    }))
+    .unwrap();
+    let (paged_url, paged_calls) =
+        fake_store(move |_| (200, FakeBody::Full(full_page.clone()))).await;
+    let paged_store = fake_lgtm(&paged_url, Duration::from_secs(5));
+    let browser_only = VisitLogsQuery {
+        trace_ids: vec![],
+        ..query
+    };
+    let stopped = paged_store
+        .read_visit_logs(src.tenant, &browser_only)
+        .await
+        .unwrap();
+    assert!(stopped.logs.is_empty());
+    assert!(!stopped.complete);
+    assert_eq!(
+        paged_calls.load(std::sync::atomic::Ordering::SeqCst),
+        crate::telemetry::lgtm::VISIT_LOKI_PAGES
+    );
+}
+
 /// Kimi run 13 finding 2: a Tempo trace answer over the trace cap is skipped without being
 /// read whole: one that declares a huge length, and one that never ends. Without the cap the
 /// read would wait for the body until the timeout and fail.

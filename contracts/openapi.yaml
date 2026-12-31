@@ -11574,22 +11574,25 @@ components:
           type: [string, 'null']
         source:
           type: object
-          description: The code of this deployment. Step 4 adds the commit of a build.
+          description: The code of this deployment. A caller without `edit` on the app gets only `kind`; `node_id` and `version_id` are `null` and `files` is absent. Step 4 adds the commit of a build.
           required: [kind, node_id, version_id]
           properties:
             kind:
               type: string
               description: '`file`, `folder` (`build` in step 4). An open set.'
             node_id:
-              $ref: '#/components/schemas/Uuid'
+              description: The file or folder; `null` for a caller without `edit` on the app.
+              oneOf:
+                - $ref: '#/components/schemas/Uuid'
+                - type: 'null'
             version_id:
-              description: The file version used (`file`); `null` for a folder.
+              description: The file version used (`file`); `null` for a folder and for a caller without `edit` on the app.
               oneOf:
                 - $ref: '#/components/schemas/Uuid'
                 - type: 'null'
             files:
               type: array
-              description: '`folder` only: the file versions that were packed.'
+              description: '`folder` only: the file versions that were packed. Absent for a caller without `edit` on the app.'
               items:
                 type: object
                 required: [node_id, version_id, path]

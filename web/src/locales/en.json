@@ -2012,6 +2012,7 @@
     "report.records.forAllMixed": "Different choices per field",
     "report.records.label": "Records of this visit",
     "report.records.loading": "Checking records of your visit",
+    "report.records.mayHaveMore": "This visit can have more records. Ruum shows, counts and attaches only the newest ones.",
     "report.records.noPersonal": "Ruum found {total, plural, one {# record} other {# records}} of your visit. None of them has a field or free text that Ruum treats as personal.",
     "report.records.none": "Ruum found no records of this visit.",
     "report.records.notKeptReason": "{app} doesn't keep original values, so Ruum can only use a stand-in or remove them.",

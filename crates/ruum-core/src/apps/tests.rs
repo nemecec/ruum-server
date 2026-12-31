@@ -888,6 +888,15 @@ async fn deployments_are_read_with_view_and_details_with_edit() {
     for d in page.items.iter().chain([&d]).chain(&v.live_deployment) {
         assert_eq!(d.migrations[0]["name"], "0001_init");
         assert!(d.migrations[0].get("closed_to_public").is_none());
+        // Without `edit`, only `source.kind` is returned (node_id and version_id are null, files is absent).
+        assert_eq!(d.source.kind, "file");
+        assert!(d.source.node_id.is_none());
+        assert!(d.source.version_id.is_none());
+        assert!(d.source.files.is_none());
+        assert_eq!(
+            serde_json::to_value(&d.source).unwrap(),
+            json!({ "kind": "file", "node_id": null, "version_id": null })
+        );
     }
     assert!(v.previews.is_empty(), "previews only for edit");
     let full =
@@ -900,6 +909,82 @@ async fn deployments_are_read_with_view_and_details_with_edit() {
         full.migrations[0]["closed_to_public"],
         json!(["table public.patients"])
     );
+    assert!(full.source.node_id.is_some());
+    assert!(full.source.version_id.is_some());
+    // A folder deployment with packed files: `view` gets only its kind, `edit` gets
+    // `node_id` and `files`.
+    let folder_dep =
+        w.s.apps
+            .store()
+            .insert_deployment(
+                &w.m(),
+                NewDeployment {
+                    image_digest: None,
+                    id: Uuid::now_v7(),
+                    app_node_id: id,
+                    environment: Environment::Preview,
+                    state: DeploymentState::Ready,
+                    short_id: slugs::short_id(),
+                    label: Some("from folder".into()),
+                    draft: None,
+                    source: DeploymentSource {
+                        kind: "folder".into(),
+                        node_id: Some(NodeId::new()),
+                        version_id: None,
+                        files: Some(vec![store::SourceFile {
+                            node_id: NodeId::new(),
+                            version_id: VersionId::new(),
+                            path: "docs/private-notes.md".into(),
+                        }]),
+                    },
+                    archive: Archive {
+                        content_hash: [2; 32],
+                        size: 3,
+                        chunks: vec![2],
+                    },
+                    manifest: Some(json!({ "runtime": "static" })),
+                    stages: json!([]),
+                    migrations: json!([]),
+                    published_from: None,
+                    new_chunks: Vec::new(),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+    let v_folder =
+        w.s.apps
+            .get_deployment(&viewer, id, folder_dep.id, Duration::ZERO)
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&v_folder.source).unwrap(),
+        json!({ "kind": "folder", "node_id": null, "version_id": null })
+    );
+    assert!(v_folder.source.node_id.is_none());
+    assert!(v_folder.source.version_id.is_none());
+    assert!(v_folder.source.files.is_none());
+    let v_list =
+        w.s.apps
+            .list_deployments(&viewer, id, None, PageRequest::default())
+            .await
+            .unwrap();
+    let listed_folder = v_list
+        .items
+        .iter()
+        .find(|x| x.id == folder_dep.id)
+        .expect("folder deployment listed");
+    assert_eq!(
+        serde_json::to_value(&listed_folder.source).unwrap(),
+        json!({ "kind": "folder", "node_id": null, "version_id": null })
+    );
+    let e_folder =
+        w.s.apps
+            .get_deployment(&w.m(), id, folder_dep.id, Duration::ZERO)
+            .await
+            .unwrap();
+    assert!(e_folder.source.node_id.is_some());
+    assert_eq!(e_folder.source.files.as_ref().map(Vec::len), Some(1));
     // Another app's deployment is not found under this app.
     let other = w.create(&w.m(), "Other", json!(null)).await.unwrap();
     assert_eq!(

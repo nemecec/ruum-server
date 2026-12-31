@@ -128,7 +128,7 @@ pub struct ReadBudget {
 pub struct ReadPermit {
     state: Arc<Mutex<BudgetState>>,
     tenant: TenantId,
-    principal: Uuid,
+    principal: Option<Uuid>,
 }
 
 impl Drop for ReadPermit {
@@ -138,7 +138,9 @@ impl Drop for ReadPermit {
         if let Some(c) = st.tenants.get_mut(&self.tenant) {
             c.running = c.running.saturating_sub(1);
         }
-        if let Some(c) = st.principals.get_mut(&(self.tenant, self.principal)) {
+        if let Some(principal) = self.principal
+            && let Some(c) = st.principals.get_mut(&(self.tenant, principal))
+        {
             c.running = c.running.saturating_sub(1);
         }
     }
@@ -147,6 +149,14 @@ impl Drop for ReadPermit {
 fn rate_limited(what: &str, retry: u64) -> Error {
     Error::Api(
         ApiError::new(ErrorCode::RateLimited, format!("too many {what}"))
+            .with_hint("wait and try again")
+            .with_retry_after(retry),
+    )
+}
+
+fn budget_unavailable(what: &str, retry: u64) -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Unavailable, format!("too many {what}"))
             .with_hint("wait and try again")
             .with_retry_after(retry),
     )
@@ -209,7 +219,43 @@ impl ReadBudget {
         Ok(ReadPermit {
             state: self.state.clone(),
             tenant,
-            principal,
+            principal: Some(principal),
+        })
+    }
+
+    /// Takes a place for a read that is not of a principal (the records of a visit, for a
+    /// report); `503 unavailable` when the tenant or the process has no place left.
+    pub fn acquire_tenant(&self, tenant: TenantId) -> Result<ReadPermit> {
+        let l = self.limits;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if st.tenants.len() > 10_000 {
+            st.tenants.retain(|_, c| !c.idle(now));
+        }
+        if st.running >= l.global_concurrent {
+            return Err(budget_unavailable("telemetry reads at once", 1));
+        }
+        let t = st.tenants.entry(tenant).or_default();
+        t.roll(now);
+        if t.running >= l.tenant_concurrent {
+            return Err(budget_unavailable(
+                "telemetry reads of this tenant at once",
+                1,
+            ));
+        }
+        if t.in_window >= l.tenant_per_minute {
+            return Err(budget_unavailable(
+                "telemetry reads of this tenant in a minute",
+                60,
+            ));
+        }
+        t.running += 1;
+        t.in_window += 1;
+        st.running += 1;
+        Ok(ReadPermit {
+            state: self.state.clone(),
+            tenant,
+            principal: None,
         })
     }
 }
@@ -1567,6 +1613,12 @@ impl TelemetryService {
         self.budget.acquire(ctx.tenant, ctx.actor.actor.id.0)
     }
 
+    /// A place in the read budget of `tenant` for the records of a visit
+    /// ([`ReadBudget::acquire_tenant`]).
+    pub fn permit_visit(&self, tenant: TenantId) -> Result<ReadPermit> {
+        self.budget.acquire_tenant(tenant)
+    }
+
     // ------------------------------------------------------------------------ fields
 
     /// `listAppTelemetryFields` (`edit`).
@@ -2255,6 +2307,44 @@ mod tests {
             b.acquire(t1, p1).is_err(),
             "three reads a minute for one principal"
         );
+    }
+
+    #[test]
+    fn the_budget_shares_tenant_and_global_slots_with_visit_reads() {
+        let b = ReadBudget::new(BudgetLimits {
+            global_concurrent: 3,
+            tenant_concurrent: 2,
+            principal_concurrent: 2,
+            tenant_per_minute: 4,
+            principal_per_minute: 4,
+        });
+        let (t1, t2) = (TenantId::new(), TenantId::new());
+        let p1 = Uuid::now_v7();
+        let a = b.acquire(t1, p1).unwrap();
+        let v1 = b.acquire_tenant(t1).unwrap();
+        // Tenant t1 now holds both concurrent slots (1 principal + 1 visit).
+        let busy = b.acquire_tenant(t1).err().expect("tenant share is full");
+        assert!(
+            matches!(busy, Error::Api(ref x) if x.code == ErrorCode::Unavailable && x.retry_after.is_some())
+        );
+        // Global pool fills with t2's visit read.
+        let v2 = b.acquire_tenant(t2).unwrap();
+        let global = b
+            .acquire_tenant(TenantId::new())
+            .err()
+            .expect("global pool is full");
+        assert!(matches!(global, Error::Api(ref x) if x.code == ErrorCode::Unavailable));
+        // Dropping a visit permit frees both the tenant and global slots.
+        drop((v1, v2));
+        let v3 = b.acquire_tenant(t1).unwrap();
+        drop((a, v3));
+        // Per-minute tenant cap applies to visit reads too (4 calls in window: a, v1, v3, +1).
+        drop(b.acquire_tenant(t1).unwrap());
+        let rpm = b
+            .acquire_tenant(t1)
+            .err()
+            .expect("tenant per-minute cap reached");
+        assert!(matches!(rpm, Error::Api(ref x) if x.code == ErrorCode::Unavailable));
     }
 
     #[test]

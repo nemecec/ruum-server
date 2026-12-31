@@ -195,17 +195,17 @@ export function currentFolderOf(app: App, newest: Deployment | null | undefined)
 }
 
 /**
- * True when the page can make a new preview from the source of `d`: a folder or an archive file.
- * Answers may carry kinds that this client does not know (`build` in step 4); those are never
- * sent back as another kind.
+ * True when the page can make a new preview from the source of `d`: a folder or an archive file
+ * that this person may know (`node_id` is null without `edit`). Answers may carry kinds that this
+ * client does not know (`build` in step 4); those are never sent back as another kind.
  */
 export function canDeployAgain(d: Deployment): boolean {
-  return d.source.kind === 'file' || d.source.kind === 'folder'
+  return (d.source.kind === 'file' || d.source.kind === 'folder') && Boolean(d.source.node_id)
 }
 
 /** A new preview from the same source as an older deployment (the same folder or archive file, its head version). */
 export function deployAgain(appId: string, from: Deployment, label?: string) {
-  if (!canDeployAgain(from)) throw new Error(`unknown source kind ${from.source.kind}`)
+  if (!canDeployAgain(from) || !from.source.node_id) throw new Error(`unknown source kind ${from.source.kind}`)
   const kind = from.source.kind as 'file' | 'folder'
   return unwrap(
     client.POST('/v1/apps/{node_id}/deployments', {
@@ -333,7 +333,7 @@ export async function manifestByPerson(d: Deployment): Promise<boolean> {
   const src = d.source
   const start =
     src.kind === 'file'
-      ? src.version_id
+      ? src.node_id && src.version_id
         ? { node: src.node_id, version: src.version_id }
         : null
       : src.kind === 'folder'

@@ -420,16 +420,27 @@ async fn a_folder_copy_with_content_and_an_app(s: Services) {
 /// the database area builds the provider registry and gives the node store its hooks, then the
 /// apps area registers its provider.
 pub(crate) fn pg_services(pool: sqlx::PgPool) -> Services {
-    pg_services_with(pool, None)
+    pg_services_over(pool, Arc::new(crate::authz::memory::MemoryAuthz::default()))
+}
+
+/// [`pg_services`] over another authz engine.
+pub(crate) fn pg_services_over(
+    pool: sqlx::PgPool,
+    authz: Arc<dyn crate::authz::Authz>,
+) -> Services {
+    pg_services_with(pool, authz, None)
 }
 
 /// [`pg_services`] whose node store takes `hooks` (they must hand on to the registry's hooks
 /// of the services, [`HooksAfter`]).
-fn pg_services_with(pool: sqlx::PgPool, hooks: Option<Arc<HooksAfter>>) -> Services {
+fn pg_services_with(
+    pool: sqlx::PgPool,
+    authz: Arc<dyn crate::authz::Authz>,
+    hooks: Option<Arc<HooksAfter>>,
+) -> Services {
     use crate::databases::{self, DatabaseParts, PgDatabaseStore};
     use crate::privacy::keys::{PgTenantKeyStore, TenantKeys};
     let mut s = Services::in_memory();
-    let authz = Arc::new(crate::authz::memory::MemoryAuthz::default());
     s.authz = authz.clone();
     s.freshness = Arc::new(crate::authz::outbox::PgFreshness::new(pool.clone()));
     s.journal = Arc::new(crate::journal::postgres::PgJournal::new(pool.clone()));
@@ -566,7 +577,11 @@ async fn a_copy_whose_limit_lock_ended_does_not_commit(pool: sqlx::PgPool) {
         inner: std::sync::OnceLock::new(),
         pool: pool.clone(),
     });
-    let s = pg_services_with(pool.clone(), Some(hooks));
+    let s = pg_services_with(
+        pool.clone(),
+        Arc::new(crate::authz::memory::MemoryAuthz::default()),
+        Some(hooks),
+    );
     let space = Space::new(&s, "ended").await;
     let app = space.app(&s, space.root, "Lonely").await;
     match space.copy(&s, app, "Lonely copy").await {

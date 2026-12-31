@@ -747,6 +747,9 @@ components:
           description: The app keeps a raw copy, so `include` is possible.
         records_without_personal_fields:
           type: integer
+        may_have_more:
+          type: boolean
+          description: The visit can have more records than this preview shows and counts; the report attaches only these. Absent when the preview has them all.
         records:
           type: array
           maxItems: 200

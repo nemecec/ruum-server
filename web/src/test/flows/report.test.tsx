@@ -188,6 +188,15 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(screen.getByText('7K3Q9M2X4B')).toBeInTheDocument()
   })
 
+  it('says when the visit can have more records than the page shows', async () => {
+    db.signedIn = false
+    mockReportState().preview.may_have_more = true
+    setStateCookie()
+    renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    await screen.findByText(/Ruum found 13 records/)
+    expect(screen.getByText(/This visit can have more records/)).toBeInTheDocument()
+  })
+
   it('lets the reporter remove Details and Records, and disables Share as it is when raw_copy is false', async () => {
     db.signedIn = false
     const st = mockReportState()
