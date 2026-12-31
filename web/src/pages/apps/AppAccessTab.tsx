@@ -25,6 +25,7 @@ import {
   Note,
   Radio,
   Row,
+  shownName,
   Stack,
   Text,
   TextInput,
@@ -88,7 +89,7 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
           </Toolbar>
 
           <Text tone="muted" size="sm">
-            {t('apps.access.intro', { app: app.node.name })}
+            {t('apps.access.intro', { app: shownName(app.node.name) })}
           </Text>
 
           {changingPreview && (
@@ -101,7 +102,7 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
           )}
 
           {bindings.length === 0 ? (
-            <Text tone="muted">{t('apps.access.empty', { app: app.node.name })}</Text>
+            <Text tone="muted">{t('apps.access.empty', { app: shownName(app.node.name) })}</Text>
           ) : (
             <Stack gap={4}>
               {nodeBindings.length > 0 && (
@@ -112,9 +113,9 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
                       <ListRow key={b.name}>
                         <Grow>
                           <Row gap={2}>
-                            <Code>{b.name}</Code>
+                            <Code>{shownName(b.name)}</Code>
                             {b.target_name ? (
-                              <Link to={tenantPath(tenantId, 'item', b.target_node_id)}>{b.target_name}</Link>
+                              <Link to={tenantPath(tenantId, 'item', b.target_node_id)}>{shownName(b.target_name)}</Link>
                             ) : (
                               <Text as="span" tone="muted">
                                 {t('apps.access.hiddenTarget')}
@@ -141,14 +142,14 @@ export function AppAccessTab({ app, deployments, tenantId }: { app: App; deploym
                       <ListRow key={b.name}>
                         <Grow>
                           <Row gap={2}>
-                            <Code>{b.name}</Code>
+                            <Code>{shownName(b.name)}</Code>
                             <Text as="span" weight="strong">
-                              {b.target_name ?? t('apps.access.hiddenTarget')}
+                              {b.target_name ? shownName(b.target_name) : t('apps.access.hiddenTarget')}
                             </Text>
-                            {b.api && <Badge>{b.api}</Badge>}
+                            {b.api && <Badge>{shownName(b.api)}</Badge>}
                           </Row>
                           <Text as="span" tone="muted" size="sm" block>
-                            {t('apps.access.scopesLine', { scopes: b.scopes.join(', ') })}
+                            {t('apps.access.scopesLine', { scopes: b.scopes.map(shownName).join(', ') })}
                             {' · '}
                             {t('apps.access.givenBy')}{' '}
                             <Actor pair={b.granted_by} />
@@ -217,7 +218,7 @@ function GiveAppAccessDialog({ app, onClose }: { app: App; onClose: () => void }
       : bindingYaml({ name: cleanName, node: cleanTarget, role: effectiveRole })
 
   return (
-    <Dialog title={t('apps.access.dialogTitle', { app: app.node.name })} open size="md" onClose={onClose}>
+    <Dialog title={t('apps.access.dialogTitle', { app: shownName(app.node.name) })} open size="md" onClose={onClose}>
       <Stack gap={4}>
         <Text tone="muted" size="sm">
           {t('apps.access.dialogIntro')}

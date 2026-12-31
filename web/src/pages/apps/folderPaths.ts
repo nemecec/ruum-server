@@ -2,6 +2,7 @@
 // in a component file breaks React fast refresh (react-refresh/only-export-components).
 import { useApi } from '../../api/useApi'
 import { client, unwrap } from '../../api/client'
+import { shownName } from '../../ui'
 import { loadAncestors, type Node } from '../files/api'
 
 /**
@@ -16,7 +17,7 @@ export function useFolderPaths(ids: string[]): Map<string, string> {
     await Promise.all(
       (key ? key.split(',') : []).map(async (id) => {
         try {
-          out.set(id, '/' + (await folderChain(id)).filter((n) => n.parent_id).map((n) => n.name).join('/'))
+          out.set(id, '/' + (await folderChain(id)).filter((n) => n.parent_id).map((n) => shownName(n.name)).join('/'))
         } catch {
           // No access or gone: the row shows no folder.
         }

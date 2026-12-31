@@ -5,7 +5,7 @@ import { forgetInvitationToken, keepInvitationToken, keptInvitationToken } from 
 import { tenantPath } from '../app/tenant'
 import { useSession } from '../app/useSession'
 import { formatDay } from '../components/format'
-import { Actions, Button, ButtonLink, ErrorNote, Loading, Note, Page, Stack, Text, useToast } from '../ui'
+import { Actions, Button, ButtonLink, ErrorNote, Loading, Note, Page, shownName, Stack, Text, useToast } from '../ui'
 import { t, tr } from '../i18n'
 import { addressToken, maskEmail, useInvitationPreview, type InvitationPreview } from './invitationPreview'
 
@@ -63,7 +63,7 @@ function Invitation({ token }: { token: string }) {
       const tenants = await reloadTenants()
       const joined = tenants.find((m) => m.tenant.id === member.tenant_id)?.tenant
       navigate(tenantPath(member.tenant_id, 'files'), { replace: true })
-      toast(joined ? t('invitation.joined', { space: joined.name, personal: yesNo(joined.kind === 'personal') }) : t('invitation.joined.unnamed'))
+      toast(joined ? t('invitation.joined', { space: shownName(joined.name), personal: yesNo(joined.kind === 'personal') }) : t('invitation.joined.unnamed'))
     } catch (e) {
       // The session ended on this page: the token waits again while the person signs in.
       if (e instanceof RuumApiError && e.status === 401) keepInvitationToken(token)
@@ -85,10 +85,10 @@ function Invitation({ token }: { token: string }) {
   if (p?.state === 'expired') {
     return (
       <Ended
-        title={p.tenant_name ? t('invitation.expired.title', { space: p.tenant_name, personal: personalOf(p) }) : t('invitation.ended.title')}
+        title={p.tenant_name ? t('invitation.expired.title', { space: shownName(p.tenant_name), personal: personalOf(p) }) : t('invitation.ended.title')}
         body={
           p.inviter_display_name
-            ? t('invitation.expired.body', { date: p.expires_at ? formatDay(p.expires_at) : '-', inviter: p.inviter_display_name })
+            ? t('invitation.expired.body', { date: p.expires_at ? formatDay(p.expires_at) : '-', inviter: shownName(p.inviter_display_name) })
             : t('invitation.ended.body')
         }
       />
@@ -111,18 +111,18 @@ function Invitation({ token }: { token: string }) {
       ) : null}
       <p>
         {p
-          ? tr('invitation.preview.as', { name: me.user.display_name, email: me.user.email, b: (c) => <strong>{c}</strong> })
-          : tr('invitation.body', { name: me.user.display_name, email: me.user.email, b: (c) => <strong>{c}</strong> })}
+          ? tr('invitation.preview.as', { name: shownName(me.user.display_name), email: shownName(me.user.email), b: (c) => <strong>{c}</strong> })
+          : tr('invitation.body', { name: shownName(me.user.display_name), email: shownName(me.user.email), b: (c) => <strong>{c}</strong> })}
       </p>
       {otherAddress && (
         <Note tone="warning" role="note">
-          {t('invitation.preview.otherAddress', { email: p.email_masked ?? '' })}
+          {t('invitation.preview.otherAddress', { email: shownName(p.email_masked ?? '') })}
         </Note>
       )}
       <ErrorNote error={error} context={{ limit: 'members' }} />
       <Actions align="start">
         <Button variant="primary" disabled={busy} busy={busy} onClick={join}>
-          {p?.tenant_name ? t('invitation.join.named', { space: p.tenant_name, personal: personalOf(p) }) : t('invitation.join')}
+          {p?.tenant_name ? t('invitation.join.named', { space: shownName(p.tenant_name), personal: personalOf(p) }) : t('invitation.join')}
         </Button>
         <ButtonLink to="/">{t('common.notNow')}</ButtonLink>
       </Actions>
@@ -145,15 +145,15 @@ function personalOf(p: InvitationPreview): 'yes' | 'other' {
 /** "Charles Babbage invited you to Lovelace Lab", or without the inviter's name. */
 function title(p: InvitationPreview): string {
   const space = p.tenant_name ?? ''
-  if (!p.inviter_display_name) return t('invitation.preview.title.noInviter', { space, personal: personalOf(p) })
+  if (!p.inviter_display_name) return t('invitation.preview.title.noInviter', { space: shownName(space), personal: personalOf(p) })
   // "Mari Tamm invited you to their personal space" when the space has the inviter's name.
   const personal = p.tenant_kind === 'personal' && space === p.inviter_display_name ? 'own' : personalOf(p)
-  return t('invitation.preview.title', { inviter: p.inviter_display_name, space, personal })
+  return t('invitation.preview.title', { inviter: shownName(p.inviter_display_name), space: shownName(space), personal })
 }
 
 /** What the role of the invitation lets the person do in the space. */
 function roleText(p: InvitationPreview): string {
-  const space = p.tenant_name ?? ''
+  const space = shownName(p.tenant_name ?? '')
   switch (p.role) {
     case 'guest':
       return t('invitation.preview.guest', { space, personal: personalOf(p) })

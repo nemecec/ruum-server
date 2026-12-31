@@ -70,17 +70,22 @@ type Described = { key: MessageKey; name: string | null; values: Record<string, 
 function describe(e: Entry | Schemas['UndoItem'], info: Record<string, NodeInfo>): Described {
   const data = 'data' in e ? e.data : {}
   const node = e.node_id ? info[e.node_id] : undefined
-  const name = node?.name ?? str(data.name) ?? str(data.new_name) ?? null
+  const rawName = node?.name ?? str(data.name) ?? str(data.new_name) ?? null
+  const name = rawName ? shownName(rawName) : null
   const parent = (id: unknown) => (typeof id === 'string' ? (info[id]?.name ?? null) : null)
   const where = (id: unknown) => {
     const w = parent(id)
-    return { hasWhere: w ? 'yes' : 'no', where: w ?? '' }
+    return { hasWhere: w ? 'yes' : 'no', where: w ? shownName(w) : '' }
+  }
+  const shown = (v: unknown) => {
+    const s = str(v)
+    return s ? shownName(s) : ''
   }
   switch (e.type) {
     case 'node.created':
       return { key: 'activity.created', name, values: where(data.parent_id) }
     case 'node.renamed':
-      return { key: 'activity.renamed', name: str(data.new_name) ?? name, values: { old: str(data.old_name) ?? '' } }
+      return { key: 'activity.renamed', name: str(data.new_name) ? shownName(str(data.new_name)!) : name, values: { old: shown(data.old_name) } }
     case 'node.moved':
       return { key: 'activity.moved', name, values: where(data.new_parent_id) }
     case 'node.copied':
@@ -96,9 +101,9 @@ function describe(e: Entry | Schemas['UndoItem'], info: Record<string, NodeInfo>
     case 'version.restored':
       return { key: 'activity.versionRestored', name, values: {} }
     case 'tag.attached':
-      return { key: 'activity.tagAttached', name, values: { tag: str(data.tag_name) ?? '' } }
+      return { key: 'activity.tagAttached', name, values: { tag: shown(data.tag_name) } }
     case 'tag.detached':
-      return { key: 'activity.tagDetached', name, values: { tag: str(data.tag_name) ?? '' } }
+      return { key: 'activity.tagDetached', name, values: { tag: shown(data.tag_name) } }
     case 'grant.added':
       return { key: 'activity.grantAdded', name, values: {} }
     case 'grant.removed':
@@ -326,7 +331,7 @@ function KeysSection({ agent }: { agent: Schemas['Agent'] }) {
               {live.map((k) => (
                 <ListRow key={k.id}>
                   <Grow>
-                    {k.name || t('agent.key')} <code>{k.prefix}...</code>
+                    {k.name ? shownName(k.name) : t('agent.key')} <code>{shownName(k.prefix)}...</code>
                     <Text as="span" tone="muted" size="sm" block>
                       {k.last_used_at
                         ? t('agent.key.facts', { ends: formatDate(k.expires_at), used: formatWhenInline(k.last_used_at) })
@@ -335,7 +340,7 @@ function KeysSection({ agent }: { agent: Schemas['Agent'] }) {
                   </Grow>
                   <ConfirmButton
                     label={t('account.appPassword.off')}
-                    ariaLabel={t('agent.key.off.label', { prefix: k.prefix })}
+                    ariaLabel={t('agent.key.off.label', { prefix: shownName(k.prefix) })}
                     title={t('agent.key.off.title')}
                     message={t('agent.key.off.message')}
                     confirmLabel={t('agent.key.off.confirm')}

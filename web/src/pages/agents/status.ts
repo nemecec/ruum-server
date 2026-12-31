@@ -1,6 +1,7 @@
 import type { Schemas } from '../../api/client'
 import { formatDay, formatWhenInline, roleLabels } from '../../components/format'
 import { t } from '../../i18n'
+import { shownName } from '../../ui'
 
 /** The status of an agent in plain words (copy.md 3.5). */
 export function agentStatus(a: Schemas['Agent']): string {
@@ -22,8 +23,8 @@ export function accessSummary(scope: Schemas['AgentScope'], folderName: string |
   return t('agent.summary', {
     role: roleLabels[scope.max_role],
     where: scope.subtree ? (folderName ? 'folder' : 'someFolder') : spaceName ? 'everywhere' : 'everywhereHere',
-    folder: folderName ?? '',
-    space: spaceName ?? '',
+    folder: folderName ? shownName(folderName) : '',
+    space: spaceName ? shownName(spaceName) : '',
     hasEnd: scope.expires_at ? 'yes' : 'no',
     date: scope.expires_at ? formatDay(scope.expires_at) : '',
     hasBudget: scope.budget?.max_writes_per_hour ? 'yes' : 'no',

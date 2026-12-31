@@ -30,6 +30,7 @@ import {
   Menu,
   Row,
   Select,
+  shownName,
   Stack,
   Text,
   Toolbar,
@@ -133,7 +134,7 @@ export function IssuesView(props: {
     setMoveError(undefined)
     try {
       await updateIssue(issue.node.id, { status: nextStatus }, issue.node.revision)
-      toast(t('issues.statusChanged', { title: issue.content.title, status: statusLabel(nextStatus) }))
+      toast(t('issues.statusChanged', { title: shownName(issue.content.title), status: statusLabel(nextStatus) }))
       paged.reload()
       props.onChanged?.()
     } catch (err) {
@@ -185,9 +186,9 @@ export function IssuesView(props: {
                 <option key={opt.id} value={opt.id}>
                   {opt.kind === 'agent'
                     ? opt.ownerName
-                      ? t('actor.agentOf', { name: opt.name, person: opt.ownerName })
-                      : opt.name
-                    : opt.name}
+                      ? t('actor.agentOf', { name: shownName(opt.name), person: shownName(opt.ownerName) })
+                      : shownName(opt.name)
+                    : shownName(opt.name)}
                 </option>
               ))}
             </Select>
@@ -318,7 +319,7 @@ function IssueListRow({ issue, tenantId, appName }: { issue: Issue; tenantId: st
       <Row justify="between" gap={2}>
         <Row gap={2}>
           <IssueStatusBadges issue={issue} />
-          <Link to={issuePath(tenantId, issue.node.id)}>{issue.content.title}</Link>
+          <Link to={issuePath(tenantId, issue.node.id)}>{shownName(issue.content.title)}</Link>
           <Badge tone="neutral">{kindLabel(kind)}</Badge>
         </Row>
         {counts && (
@@ -367,7 +368,7 @@ function BoardCardRow(props: {
       <Row justify="between" gap={2}>
         <Grow>
           <Stack gap={1}>
-            <Link to={issuePath(tenantId, issue.node.id)}>{issue.content.title}</Link>
+            <Link to={issuePath(tenantId, issue.node.id)}>{shownName(issue.content.title)}</Link>
             <Row gap={1}>
               {issue.content.status === 'regressed' && <Badge tone="warning">{statusLabel('regressed')}</Badge>}
               <Badge tone="neutral">{kindLabel(kind)}</Badge>
@@ -377,7 +378,7 @@ function BoardCardRow(props: {
         {editable && (
           <Menu
             icon="more"
-            ariaLabel={t('issues.board.moveMenu', { title: issue.content.title })}
+            ariaLabel={t('issues.board.moveMenu', { title: shownName(issue.content.title) })}
             quiet
             size="sm"
             align="end"

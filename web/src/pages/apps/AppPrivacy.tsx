@@ -6,7 +6,7 @@ import { useState, type FormEvent } from 'react'
 import { client, unwrap } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { useTenant } from '../../app/tenant'
-import { Actions, Button, Card, CopyField, Field, Fieldset, Loading, Note, Radio, Select, Stack, Text, useToast } from '../../ui'
+import { Actions, Button, Card, CopyField, Field, Fieldset, Loading, Note, Radio, Select, shownName, Stack, Text, useToast } from '../../ui'
 import { t } from '../../i18n'
 import { updateSettings, type App } from './api'
 import { AppErrorNote } from './AppError'
@@ -151,7 +151,7 @@ export function PrivacyCard({ app, onChanged }: { app: App; onChanged: () => voi
         <Note>{t('apps.privacy.ownCookies')}</Note>
         {!canChange && (
           <Text tone="muted" size="sm">
-            {t('apps.settings.readOnly', { app: app.node.name })}
+            {t('apps.settings.readOnly', { app: shownName(app.node.name) })}
           </Text>
         )}
         <AppErrorNote error={error} space={tenant.name} />

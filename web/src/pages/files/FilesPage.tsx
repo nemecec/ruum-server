@@ -548,7 +548,7 @@ export function FilesPage() {
                 {newIssue && (
                   <CreateIssueDialog
                     parentId={folder.id}
-                    folderName={shownName(folderLabel(folder))}
+                    folderName={folderLabel(folder)}
                     folderRole={folder.my_role}
                     onClose={() => setNewIssue(false)}
                     onCreated={(issue) => navigate(issuePath(tenant.id, issue.node.id))}
@@ -637,7 +637,7 @@ function WelcomeCard(props: { empty: boolean | undefined; onConnect: () => void 
   const narrow = useNarrow()
   const asked = params.get('welcome') === '1'
   if (closed || !(asked || props.empty)) return null
-  const first = me.user.display_name.split(/\s+/)[0]
+  const first = shownName(me.user.display_name.split(/\s+/)[0])
   function close() {
     try {
       localStorage.setItem(`${WELCOME_KEY}.${me.user.id}`, '1')

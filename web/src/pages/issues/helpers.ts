@@ -3,7 +3,7 @@
 
 import { RuumApiError, type Schemas } from '../../api/client'
 import { t, type MessageKey } from '../../i18n'
-import type { BadgeTone } from '../../ui'
+import { shownName, type BadgeTone } from '../../ui'
 import type { Issue, IssueStatus, Template } from './api'
 
 /** Built-in issue kinds, plus `custom` for tenant-defined templates. */
@@ -345,9 +345,9 @@ const KNOWN_FIELD_LABELS: Record<string, MessageKey> = {
 
 export function fieldLabel(key: string, def?: TemplateFieldDef): string {
   if (def?.labelKey) return t(def.labelKey)
-  if (def?.label) return def.label
+  if (def?.label) return shownName(def.label)
   const known = Object.hasOwn(KNOWN_FIELD_LABELS, key) ? KNOWN_FIELD_LABELS[key] : undefined
-  return known ? t(known) : key
+  return known ? t(known) : shownName(key)
 }
 
 /** Display label for known enum field values (`severity`, `environment`), else the raw text. */

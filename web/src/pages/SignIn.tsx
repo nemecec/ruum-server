@@ -1,6 +1,6 @@
 import { useSearchParams } from 'react-router'
 import { INVITATION_PATH, keptInvitationToken, loginLanguage, loginUrl, safeReturnTo, type Idp } from '../app/auth'
-import { ButtonAnchor, Note, Page, Stack, Text } from '../ui'
+import { ButtonAnchor, Note, Page, shownName, Stack, Text } from '../ui'
 import { t, useLocale, type MessageKey } from '../i18n'
 import { addressToken, useInvitationPreview, type PreviewState } from './invitationPreview'
 
@@ -19,7 +19,13 @@ const errorTexts: Record<string, MessageKey> = {
 /** The invitation line: names the space and the address while the invitation is open. */
 function invitedText(preview: PreviewState): string {
   const p = preview.kind === 'found' ? preview.preview : null
-  if (p?.state === 'pending' && p.tenant_name && p.email_masked) return t('signIn.invitedTo', { space: p.tenant_name, email: p.email_masked, personal: p.tenant_kind === 'personal' ? 'yes' : 'other' })
+  if (p?.state === 'pending' && p.tenant_name && p.email_masked) {
+    return t('signIn.invitedTo', {
+      space: shownName(p.tenant_name),
+      email: shownName(p.email_masked),
+      personal: p.tenant_kind === 'personal' ? 'yes' : 'other',
+    })
+  }
   return t('signIn.invited')
 }
 
@@ -52,7 +58,7 @@ export function SignInPage() {
       )}
       {error && (
         <Note tone="danger" role="alert">
-          {errorTexts[error] ? t(errorTexts[error]) : t('signIn.error.failed', { error })}
+          {errorTexts[error] ? t(errorTexts[error]) : t('signIn.error.failed', { error: shownName(error) })}
         </Note>
       )}
       <Stack as="ul" gap={2}>

@@ -69,7 +69,6 @@ export function OAuthConsentPage() {
   const ownName = oauthClient.data?.client_name ?? t('actor.app')
   const appName = shownName(ownName)
   const rawSpaceName = tenants.find((m) => m.tenant.id === tenantId)?.tenant.name
-  const spaceName = rawSpaceName ? shownName(rawSpaceName) : null
   const folderMissing = mode === 'new' && scope.subtree === ''
 
   async function answer(approve: boolean) {
@@ -120,27 +119,28 @@ export function OAuthConsentPage() {
             )
           }
           const from = hostOf(c.client_uri)
+          const shownFrom = from ? shownName(from) : null
           const href = c.client_uri ? safeHref(c.client_uri) : undefined
           // The redirect of this request when the UI can read it; otherwise the registered ones.
           const back = requestRedirect ? [hostOf(requestRedirect)] : c.redirect_uris.map((u) => hostOf(u))
           const good = back.filter((h): h is string => Boolean(h))
           const bad = good.length < back.length ? 'yes' : 'no'
-          const backText = currentIntl().formatList(good, { type: 'unit' })
+          const backText = currentIntl().formatList(good.map(shownName), { type: 'unit' })
           return (
             <Stack>
               <Note tone="warning" role="note">
                 {t('consent.unchecked')}
               </Note>
               <Text tone="muted">
-                {from ? (
+                {shownFrom ? (
                   <>
                     {tr('consent.from', {
                       from: href ? (
                         <a href={href} rel="noreferrer noopener">
-                          {from}
+                          {shownFrom}
                         </a>
                       ) : (
-                        from
+                        shownFrom
                       ),
                     })}{' '}
                   </>
@@ -153,7 +153,7 @@ export function OAuthConsentPage() {
           )
         }}
       </Loaded>
-      <p>{tr('consent.acts', { name: me.user.display_name, b: (chunks) => <strong>{chunks}</strong> })}</p>
+      <p>{tr('consent.acts', { name: shownName(me.user.display_name), b: (chunks) => <strong>{chunks}</strong> })}</p>
       <Stack as="form" onSubmit={submit}>
         <Field label={t('shell.space')}>
           <Select
@@ -179,8 +179,8 @@ export function OAuthConsentPage() {
               <Field label={t('consent.agent.name')}>
                 <TextInput value={agentName} placeholder={appName} onChange={(e) => setAgentName(e.target.value)} />
               </Field>
-              <ScopeFields tenantId={tenantId} spaceName={spaceName ?? undefined} scope={scope} onChange={setScope} idPrefix="consent" />
-              {!folderMissing && <Note>{t('consent.summary', { summary: accessSummary(scope, null, spaceName) })}</Note>}
+              <ScopeFields tenantId={tenantId} spaceName={rawSpaceName} scope={scope} onChange={setScope} idPrefix="consent" />
+              {!folderMissing && <Note>{t('consent.summary', { summary: accessSummary(scope, null, rawSpaceName ?? null) })}</Note>}
             </Indent>
           )}
           <Radio

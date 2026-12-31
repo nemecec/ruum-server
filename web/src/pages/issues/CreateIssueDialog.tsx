@@ -8,7 +8,7 @@ import { useApi } from '../../api/useApi'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
 import { t } from '../../i18n'
-import { Actions, Button, Dialog, ErrorNote, Field, Note, Select, Stack, Text, TextArea, TextInput, useToast } from '../../ui'
+import { Actions, Button, Dialog, ErrorNote, Field, Note, Select, shownName, Stack, Text, TextArea, TextInput, useToast } from '../../ui'
 import { createIssue, listIssueTemplates, loadAssignees, type Issue } from './api'
 import {
   availableTemplates,
@@ -64,7 +64,7 @@ export function CreateIssueDialog(props: {
   }
 
   function templateTitle(tpl: IssueTemplateDef): string {
-    return tpl.nameKey ? t(tpl.nameKey) : (tpl.name ?? tpl.id)
+    return tpl.nameKey ? t(tpl.nameKey) : shownName(tpl.name ?? tpl.id)
   }
 
   function changeTemplate(nextId: string) {
@@ -111,7 +111,7 @@ export function CreateIssueDialog(props: {
         ...(canSetAdvanced && assignee ? { assignee } : {}),
         ...(canSetAdvanced && props.appId ? { app_id: props.appId } : {}),
       })
-      toast(t('issues.create.done', { title: res.issue.content.title }))
+      toast(t('issues.create.done', { title: shownName(res.issue.content.title) }))
       props.onClose()
       props.onCreated(res.issue)
     } catch (err) {
@@ -125,12 +125,12 @@ export function CreateIssueDialog(props: {
       <Stack as="form" gap={4} onSubmit={(e) => void submit(e)}>
         {props.folderName && (
           <Text tone="muted" size="sm">
-            {t('issues.create.inFolder', { folder: props.folderName })}
+            {t('issues.create.inFolder', { folder: shownName(props.folderName) })}
           </Text>
         )}
         {canSetAdvanced && props.appName && (
           <Text tone="muted" size="sm">
-            {t('issues.create.linkedApp', { app: props.appName })}
+            {t('issues.create.linkedApp', { app: shownName(props.appName) })}
           </Text>
         )}
         {!canSetAdvanced && <Note>{t('issues.create.commenterNote')}</Note>}
@@ -183,7 +183,7 @@ export function CreateIssueDialog(props: {
                   <option value="">{t('issues.create.selectNone')}</option>
                   {f.options.map((opt) => (
                     <option key={opt} value={opt}>
-                      {fieldOptionLabel(f.key, opt)}
+                      {shownName(fieldOptionLabel(f.key, opt))}
                     </option>
                   ))}
                 </Select>
@@ -227,9 +227,9 @@ export function CreateIssueDialog(props: {
                 <option key={opt.id} value={opt.id}>
                   {opt.kind === 'agent'
                     ? opt.ownerName
-                      ? t('actor.agentOf', { name: opt.name, person: opt.ownerName })
-                      : opt.name
-                    : opt.name}
+                      ? t('actor.agentOf', { name: shownName(opt.name), person: shownName(opt.ownerName) })
+                      : shownName(opt.name)
+                    : shownName(opt.name)}
                 </option>
               ))}
             </Select>
