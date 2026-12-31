@@ -867,8 +867,9 @@ mod tests {
     #[test]
     fn debug_shows_no_content() {
         let e = StoredEvent {
-            id: Uuid::now_v7(),
-            app: NodeId::new(),
+            // Fixed: a random ID can hold the digits that must not be there.
+            id: Uuid::nil(),
+            app: NodeId(Uuid::nil()),
             topic: "orders.created".into(),
             scope: "orders.read".into(),
             on_behalf_of: None,

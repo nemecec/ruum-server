@@ -487,8 +487,17 @@ fn only_on_deletes() {
     }
 }
 
+/// How long the migration of a test waits for a lock.
+enum Patience {
+    /// As the file says.
+    AsWritten,
+    /// A test of the order of the locks: on a slow machine the limit of the file can end before
+    /// the test looks.
+    Long,
+}
+
 /// Migration `..._provider_deliveries_without_journal_fk`, by its content: its number may change.
-async fn drop_the_delivery_key(pool: PgPool) -> sqlx::Result<()> {
+async fn drop_the_delivery_key(pool: PgPool, patience: Patience) -> sqlx::Result<()> {
     let migrator = sqlx::migrate!("../../migrations");
     let step = migrator
         .iter()
@@ -497,8 +506,16 @@ async fn drop_the_delivery_key(pool: PgPool) -> sqlx::Result<()> {
             sql.contains("drop constraint provider_deliveries_tenant_id_seq_fkey")
         })
         .expect("the migration");
+    let mut sql = step.sql.as_str().to_owned();
+    if let Patience::Long = patience {
+        let short = "set local lock_timeout = '5s';";
+        assert!(sql.contains(short), "the migration has another limit");
+        sql = sql.replace(short, "set local lock_timeout = '120s';");
+    }
     let mut tx = pool.begin().await?;
-    sqlx::raw_sql(step.sql.clone()).execute(&mut *tx).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await
 }
 
@@ -538,7 +555,7 @@ async fn the_migration_waits_for_a_change_of_a_typed_node(pool: PgPool) {
         data: json!({}),
     };
     let seq = postgres::append(&mut write, &ctx, entry).await.unwrap().seq;
-    let step = tokio::spawn(drop_the_delivery_key(pool.clone()));
+    let step = tokio::spawn(drop_the_delivery_key(pool.clone(), Patience::Long));
     loop {
         let waits: i64 = sqlx::query_scalar(
             "select count(*) from pg_stat_activity \
@@ -550,7 +567,9 @@ async fn the_migration_waits_for_a_change_of_a_typed_node(pool: PgPool) {
         if waits > 0 {
             break;
         }
-        assert!(!step.is_finished(), "the migration did not wait");
+        if step.is_finished() {
+            panic!("the migration did not wait: {:?}", step.await);
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     sqlx::query(DELIVERY)
@@ -584,12 +603,15 @@ async fn the_migration_gives_up_behind_a_long_delivery(pool: PgPool) {
         .execute(&mut *worker)
         .await
         .unwrap();
-    let step = tokio::time::timeout(Duration::from_secs(60), drop_the_delivery_key(pool.clone()))
+    let step = drop_the_delivery_key(pool.clone(), Patience::AsWritten);
+    let step = tokio::time::timeout(Duration::from_secs(60), step)
         .await
         .expect("the migration has a limit for its wait");
     let e = step.unwrap_err();
     let code = e.as_database_error().and_then(|e| e.code());
     assert_eq!(code.as_deref(), Some("55P03"), "{e}");
     worker.commit().await.unwrap();
-    drop_the_delivery_key(pool).await.unwrap();
+    drop_the_delivery_key(pool, Patience::AsWritten)
+        .await
+        .unwrap();
 }
