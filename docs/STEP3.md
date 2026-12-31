@@ -4291,6 +4291,20 @@ Choices of run 55 (ADDSIGNIN, HEAVYMOVE, CHANGESUM, TRASHSTOP, WEBSAFE; provisio
 
 Milestones after run 55: as after run 54.
 
+Choices of run 56 (FILESAFE2, APPREAD, CLISAFE, NAMESHOW, PROVSAFE, WEBSMALL, DBSAFE, SDKSAFE, ERASE-2a; provisional, `docs/digests/2027-01-09-run56.md`):
+
+- **Migration 0105** (DBSAFE): `databases.lens_pending`, a column with a constant default. The release before ignores it. The next free number is 0106.
+- **FILESAFE2**: a new name refuses the characters that change the direction of the text (P-310). A name that is stored already stays valid.
+- **APPREAD**: a source folder has bounds for its folders, its other items and the time of its reading (P-311).
+- **CLISAFE**: without a home folder the command line asks where the credentials are.
+- **NAMESHOW, WEBSMALL**: names and texts of others are shown through `shownName`; `web/scripts/check-shown-names.mjs` runs with the lint.
+- **PROVSAFE**: "The state of apps and issues, and their hooks", "Limits of the reveal requests" and "The audit export" above have the rules and numbers (P-312).
+- **ERASE-2a**: "Classifying a schema change" below: a migration that adds a column adds its class to the inventory (P-313).
+- **DBSAFE**: `databases.lens_pending` marks masking views that are not built, on every way that drops them; the sweep of any server builds them. `ready` is read from the store and the migration lock, never from the memory of one server. An engine answers `CatalogSync` for every failure after a stored change, and `NotReady` only when nothing changed. An export ends after 60 seconds without progress (P-314). It is live before the data cluster goes on; T-741 is a step of that switch.
+- **SDKSAFE**: the key set of the kit has a greatest age of 5 minutes and 10 more when it cannot be read (P-315); `sdk/node/README.md` has the rules.
+
+Milestones after run 56: as after run 54.
+
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
 
