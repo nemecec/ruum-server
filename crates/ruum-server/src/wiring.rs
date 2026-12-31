@@ -1520,43 +1520,50 @@ mod tests {
         }
     }
 
+    /// Runs [`only_a_serving_process_starts_the_workers`] in a process with settings of its own
+    /// (a key file, and the database `db`), so the settings of this one do not count.
+    fn workers_of_a_process(db: Option<&str>) {
+        let kek = std::env::temp_dir().join(format!("ruum-kek-{}", uuid::Uuid::now_v7()));
+        ruum_core::privacy::keys::LocalKekWrapper::create_file(&kek).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let test = "wiring::tests::only_a_serving_process_starts_the_workers";
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, db.unwrap_or_default())
+            .env("RUUM_LOCAL_KEK_FILE", &kek);
+        for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "DATABASE_URL"] {
+            if let Some(v) = std::env::var_os(name) {
+                child.env(name, v);
+            }
+        }
+        let out = child.output().unwrap();
+        let _ = std::fs::remove_file(&kek);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    /// In the child of [`workers_of_a_process`]: the name of the database, or empty.
+    const CHILD: &str = "WIRING_TEST_CHILD";
+
     /// Making the services starts nothing in the background: a one-shot command never calls
     /// [`Workers::start`], so it does no work of the server.
     #[tokio::test]
     async fn only_a_serving_process_starts_the_workers() {
-        let identity = || IdentitySettings {
-            public_url: URL.into(),
-            token_signing_key: None,
-            oidc: None,
-            smtp_url: None,
-            mail_from: None,
-            plan_limits: None,
-            plan_downgrades: None,
+        let Ok(db) = std::env::var(CHILD) else {
+            return workers_of_a_process(None);
         };
-        let running = || {
-            tokio::runtime::Handle::current()
-                .metrics()
-                .num_alive_tasks()
+        let pool = if db.is_empty() {
+            None
+        } else {
+            let url = std::env::var("DATABASE_URL").unwrap();
+            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+            let pool = sqlx::PgPool::connect_with(options.database(&db)).await;
+            Some(pool.unwrap())
         };
-        // The connection pool of the data cluster keeps a task of its own; it does no work.
-        let pool = usize::from(std::env::var_os("RUUM_DBHOST_URL").is_some());
-        let before = running();
-        let command = services_with(None, &identity(), Role::Command)
-            .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(running(), before + pool, "a command");
-        let (served, workers) = services_with(None, &identity(), Role::Serve).await.unwrap();
-        let before = before + 2 * pool;
-        assert_eq!(running(), before, "the listeners are not bound yet");
-        workers.start();
-        assert!(running() > before, "a server");
-        drop((command, served));
-    }
-
-    /// The same with the database, where most of the workers are.
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn a_command_leaves_the_queues_of_the_server_alone(pool: sqlx::PgPool) {
         let identity = IdentitySettings {
             public_url: URL.into(),
             token_signing_key: Some(ruum_core::identity::secret::random_secret("")),
@@ -1566,17 +1573,30 @@ mod tests {
             plan_limits: None,
             plan_downgrades: None,
         };
-        let made = services_with(Some(pool), &identity, Role::Command).await;
         let running = || {
             tokio::runtime::Handle::current()
                 .metrics()
                 .num_alive_tasks()
         };
-        let (_services, workers) = made.unwrap();
-        let (held, before) = (workers.server.len(), running());
-        assert!(held >= 1);
+        let before = running();
+        let command = services_with(pool.clone(), &identity, Role::Command);
+        let command = command.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(running(), before, "a command");
+        let (served, workers) = services_with(pool, &identity, Role::Serve).await.unwrap();
+        assert_eq!(running(), before, "the listeners are not bound yet");
+        let held = workers.own.len() + workers.server.len();
+        assert!(held > 0);
         workers.start();
-        assert!(running() >= before + held, "none of them ran before");
+        assert!(running() >= before + held, "a server");
+        drop((command, served));
+    }
+
+    /// The same with the database, where most of the workers are.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_command_leaves_the_queues_of_the_server_alone(pool: sqlx::PgPool) {
+        let options = pool.connect_options();
+        workers_of_a_process(options.get_database());
     }
 
     fn no_kek() -> ruum_core::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>> {
