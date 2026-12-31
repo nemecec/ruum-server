@@ -43,6 +43,22 @@ Then in the app's `package.json`:
 
 Copy only `package.json` and `dist/src/` (the tests in `dist/test/` are not needed).
 
+### After an update of the copies
+
+An app goes on working without a change of its code. The author can see these differences:
+
+- **Anonymous visitors:** a token with `actor: anonymous` is anonymous whatever its `sub` is, so an
+  app without `allowAnonymous` answers `401`. `ruum-dev-token mint --actor anonymous` makes such a
+  visitor.
+- **Key set from the URL** (an app with `RUUM_APP_JWKS_FILE` sees no change): the app fetches it
+  again every 5 minutes, and refuses tokens after 15 minutes without a good fetch. The fetch sends
+  the credentials of `HTTPS_PROXY` to the proxy.
+- **Configuration:** a negative or not finite `minRefreshMs` is a start-up error.
+- **Logs:** a `Buffer` or a typed array is `[binary]`, and a very long template that is not a string
+  is `[too long]`. A nested object given to `child()` is copied: a later change of it is not logged.
+- **Lint:** the rule finds more forms, so `eslint` can report lines that passed before. It reports
+  every `RUUM_BINDING_*`, also one without a password: log the name of the binding instead.
+
 ## The environment
 
 The Ruum runtime sets these variables in the app's sandbox:
@@ -187,7 +203,7 @@ never holds the token, a key or a claim value.
 | Header: strict JSON, no duplicate key | `bad_header` | |
 | `alg` is exactly `EdDSA` | `alg_not_allowed` | `none`, `HS256` (the public key used as an HMAC secret), `RS256` and a missing `alg` are refused. |
 | No `jku`, `jwk`, `x5u`, `x5c`, `crit` in the header; `typ`, if present, is `JWT`; a `kid` | `bad_header` | A token never chooses its own key. These members are never followed. |
-| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s); a URL key set also refreshes after 5 min (`maxAgeMs`). |
+| The `kid` is in the key set | `unknown_kid` | An unknown `kid` refreshes the key set at most once per 30 s (a file: 5 s); so a flood of made-up `kid`s cannot make the app fetch in a loop. A URL key set also refreshes after 5 min (`maxAgeMs`). |
 | The Ed25519 signature | `bad_signature` | Also refuses claims swapped from another token. |
 | Claims: strict JSON, no duplicate key | `duplicate_claim` | `"aud"` twice could mean one thing to `JSON.parse` (the last) and another to a different reader. The SDK refuses; it never picks one. |
 | `iss` = `RUUM_ISSUER` | `wrong_issuer` | |
@@ -226,7 +242,7 @@ also refreshes cached keys when the last successful fetch is 5 minutes old (`max
 `maxAgeMs` (`staleGraceMs`, default `DEFAULT_STALE_GRACE_MS`; 15 minutes total from the last good
 fetch) while retries continue at most every 30 s, so a short network failure does not sign visitors
 out. Past that grace period, or if the first fetch fails, every token is refused (`unknown_kid`)
-until a later refresh succeeds: the SDK fails closed.
+until a later refresh succeeds: the SDK fails closed. The two times are provisional.
 
 The proxy support is made for the Ruum egress proxy: the SDK does not read `NO_PROXY`, and sends
 `Proxy-Authorization: Basic` when the `HTTPS_PROXY` URL holds credentials.
@@ -279,8 +295,9 @@ One line per call:
   `fatal` 21. The minimum level is `LOG_LEVEL` (default `info`).
 - A field whose name is on the platform deny-list (`password`, `token`, `apiKey`, `cookie`,
   `session`, ... from `crates/ruum-core/src/telemetry/denylist.rs`) is written as
-  `<hidden secret>`, at any depth, without invoking getters on denied keys (also in `createLogger`
-  and `child()`). The platform's processor still decides; this is defence in depth. A test checks
+  `<hidden secret>`, at any depth. Its value is never read, also in `createLogger` and `child()`.
+  `child()` takes the values of its fields when it is called; the fields of `createLogger` are read
+  for each line. The platform's processor still decides; this is defence in depth. A test checks
   that the SDK's list equals the platform's.
 - A string (including a non-string template or `bigint`) longer than 8192 characters is written as
   `[too long]` (`TOO_LONG`), never cut, so the platform redactor always sees whole values. Object
@@ -310,16 +327,17 @@ and `child`, including chained calls such as `createLogger().info(...)`) or `con
 
 It follows spread objects, computed keys that are string literals or plain template literals,
 template literals, `+`, `JSON.stringify(...)`, `Buffer.from(...)`, optional chaining (`?.`),
-TypeScript assertions (`!`, `as`, `satisfies`), local variables, and destructuring from
-`process.env` (including renamed properties, defaults and `...rest`). Options:
+TypeScript assertions (`!`, `as`, `satisfies`), local variables, destructuring from `process.env`
+(including renamed properties, defaults and `...rest`), `const { env } = process` and
+`import { env } from "node:process"`. Options:
 `{ secrets: ["EXTRA_NAME"], manifest: false }` (`manifest: false` turns off the `app.yaml` lookup).
 
 **What the rule cannot find:** static single-file analysis does not track values across modules,
-function parameters, return values, reassigned `let` variables, dynamic keys (`process.env[name]`,
-`{ [key]: value }`), loggers passed as arguments or wrapped by helper functions, or secret values
+function parameters, return values, values assigned after the declaration, nested destructuring
+(`const { env: { KEY } } = process`), dynamic keys (`process.env[name]`, `{ [key]: value }`), loggers passed as arguments or wrapped by helper functions, or secret values
 logged under unrelated field names without a local `process.env` link. `manifest` parsing reads
-standard block and flow YAML under `secrets:` and does not resolve YAML anchors, multi-document
-streams or tab indentation. `@ruum/log` and the platform log redactor cover runtime output.
+standard block and flow YAML under `secrets:` and does not resolve YAML anchors, a quoted
+`"secrets"` key, multi-document streams or tab indentation. `@ruum/log` and the platform log redactor cover runtime output.
 
 ## Dev mode
 

@@ -39,6 +39,7 @@ tester.run("no-secret-log-fields", rule, {
     // Optional chaining and destructuring of non-secret env vars are allowed.
     { code: `${IMPORT}const { NODE_ENV, PORT = "8080" } = process.env; log.info("x", { e: process.env?.NODE_ENV?.trim(), NODE_ENV, PORT });` },
     { code: `import { createLogger } from "@ruum/log";\ncreateLogger().info("x", { orderId: 1 });` },
+    { code: `import { env } from "./settings.js";\nconst { env: other } = settings;\nconsole.log(env, other, env.STRIPE_KEY);`, options: [{ secrets: ["STRIPE_KEY"], manifest: false }] },
   ],
   invalid: [
     {
@@ -153,6 +154,17 @@ tester.run("no-secret-log-fields", rule, {
     {
       code: `const env = process.env; const { RUUM_BINDING_DB: db } = env;\nconsole.log(db);`,
       errors: [{ messageId: "envSecret", data: { name: "RUUM_BINDING_DB" } }],
+    },
+    {
+      // `env` taken from the process module.
+      code: `import { env } from "node:process";\nconst { STRIPE_KEY: k } = env;\nconsole.log(env.STRIPE_KEY, k, env);`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret" }, { messageId: "envSecret" }, { messageId: "processEnv" }],
+    },
+    {
+      code: `const { env: e } = process;\nconsole.log(e.STRIPE_KEY);`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret" }],
     },
     {
       // Direct chained createLogger() calls.

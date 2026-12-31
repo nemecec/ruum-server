@@ -224,3 +224,40 @@ test("binary values become [binary] and oversized bigints or keys are bounded", 
   });
   assert.deepEqual(b?.["fields"], {});
 });
+
+test("fields of createLogger are read for each line, child() takes its fields when it is called", () => {
+  const c = capture();
+  let n = 0;
+  const log = createLogger({
+    sink: c.sink,
+    now: fixed,
+    fields: {
+      get line() {
+        return ++n;
+      },
+    },
+  });
+  log.info("a");
+  log.info("b");
+  const own = { step: "one" };
+  const child = log.child(own);
+  own.step = "two";
+  child.info("c");
+  child.info("d");
+  assert.deepEqual(
+    c.lines().map((l) => l["fields"]),
+    [{ line: 1 }, { line: 2 }, { line: 3, step: "one" }, { line: 3, step: "one" }],
+  );
+});
+
+test("fields of the logger do not push out the fields of the call, and a chain of children stays bounded", () => {
+  const c = capture();
+  const many = (prefix: string, count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`${prefix}${i}`, i]));
+  let log = createLogger({ sink: c.sink, now: fixed, fields: many("a", 90) });
+  log.info("x", many("b", 90));
+  log.info("y", ["first"] as unknown as Record<string, unknown>);
+  for (let i = 0; i < 10; i++) log = log.child(many(`c${i}_`, 50));
+  log.info("z");
+  const counts = c.lines().map((l) => Object.keys(l["fields"] as object).length);
+  assert.deepEqual(counts, [180, 91, 100]);
+});

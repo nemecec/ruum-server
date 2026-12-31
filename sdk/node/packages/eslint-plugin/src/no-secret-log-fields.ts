@@ -12,12 +12,13 @@
  * template literals, string concatenation, `JSON.stringify(...)`, `Buffer.from(...)`, optional
  * chaining (`?.`), TypeScript type assertions (`!`, `as`, `satisfies`), local variables and
  * destructuring from `process.env` (also `const env = process.env; const { STRIPE_KEY } = env`),
+ * `const { env } = process` and `import { env } from "node:process"`,
  * method chains on a value (`process.env.STRIPE_KEY?.trim()`), aliased/namespace imports,
  * `createLogger(...)` and `.child(...)` (also chained directly).
  *
  * Limits (what static single-file analysis cannot find): values crossing module boundaries,
- * function parameters, return values, reassigned `let` bindings, dynamic keys (`process.env[k]`,
- * `{ [k]: v }`), loggers passed as arguments or wrapped by helper functions, and secret values
+ * function parameters, return values, values assigned after the declaration, nested destructuring
+ * (`const { env: { KEY } } = process`), dynamic keys (`process.env[k]`, `{ [k]: v }`), loggers passed as arguments or wrapped by helper functions, and secret values
  * stored under unrelated names without a local `process.env` origin. `@ruum/log` and the platform
  * log redactor cover runtime output.
  */
@@ -156,20 +157,22 @@ const rule: Rule.RuleModule = {
       return false;
     };
 
-    const varDefOf = (id: ESTree.Identifier): ESTree.VariableDeclarator | null => {
+    /** The definition of a name, if it has exactly one. */
+    const defOf = (id: ESTree.Identifier): Scope.Definition | null => {
       let scope: Scope.Scope | null = context.sourceCode.getScope(id);
       while (scope) {
         const v = scope.set.get(id.name);
         if (v) {
-          const def = v.defs[0];
-          if (v.defs.length === 1 && def && def.type === "Variable") {
-            return def.node;
-          }
-          return null;
+          return v.defs.length === 1 ? (v.defs[0] ?? null) : null;
         }
         scope = scope.upper;
       }
       return null;
+    };
+
+    const varDefOf = (id: ESTree.Identifier): ESTree.VariableDeclarator | null => {
+      const def = defOf(id);
+      return def?.type === "Variable" ? def.node : null;
     };
 
     /** The value a local variable was given, if it has one simple definition with an initial value. */
@@ -204,6 +207,25 @@ const rule: Rule.RuleModule = {
       return null;
     };
 
+    /** Whether `id` is `env` of the process module: `import { env } from "node:process"` or `const { env } = process`. */
+    const isProcessEnvName = (id: ESTree.Identifier): boolean => {
+      const def = defOf(id);
+      if (def?.type === "ImportBinding") {
+        const from = def.parent.source.value;
+        const spec = def.node;
+        return (
+          (from === "node:process" || from === "process") &&
+          spec.type === "ImportSpecifier" &&
+          (spec.imported.type === "Identifier" ? spec.imported.name : spec.imported.value) === "env"
+        );
+      }
+      if (def?.type !== "Variable" || !def.node.init || def.node.id.type !== "ObjectPattern") return false;
+      if (!isIdent(unwrap(def.node.init), "process")) return false;
+      return def.node.id.properties.some(
+        (p) => p.type === "Property" && propName(p.key, p.computed) === "env" && isIdent(p.value, id.name),
+      );
+    };
+
     /** `process.env`, or a local variable (or rest destructuring) holding it. */
     const isEnvObject = (raw: ESTree.Node, depth = 0): boolean => {
       if (depth > MAX_DEPTH) return false;
@@ -213,6 +235,7 @@ const rule: Rule.RuleModule = {
         return isEnvObject(node.left, depth + 1);
       }
       if (node.type === "Identifier") {
+        if (isProcessEnvName(node)) return true;
         const init = initOf(node);
         if (init !== null) return isEnvObject(init, depth + 1);
         return destructuredEnvOf(node, depth + 1)?.kind === "env";
@@ -262,6 +285,10 @@ const rule: Rule.RuleModule = {
           return;
         }
         case "Identifier": {
+          if (isProcessEnvName(node)) {
+            context.report({ node, messageId: "processEnv" });
+            return;
+          }
           const init = initOf(node);
           if (init) {
             check(init, depth + 1);

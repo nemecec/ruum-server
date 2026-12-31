@@ -138,13 +138,17 @@ export class UserTokenVerifier {
             }
             url = `${issuer}/.well-known/app-jwks.json`;
         }
+        const nowFn = config.now;
         try {
             this.keys = new KeySet({
                 ...(config.jwks ? { jwks: config.jwks } : {}),
                 file: config.jwksFile,
                 url,
                 ...(config.minRefreshMs !== undefined ? { minRefreshMs: config.minRefreshMs } : {}),
+                ...(config.maxAgeMs !== undefined ? { maxAgeMs: config.maxAgeMs } : {}),
+                ...(config.staleGraceMs !== undefined ? { staleGraceMs: config.staleGraceMs } : {}),
                 ...(config.fetchText ? { fetchText: config.fetchText } : {}),
+                ...(nowFn ? { nowMs: () => nowFn() * 1000 } : {}),
                 allowDevKeys: isDevIssuer(issuer),
             });
         }
@@ -154,7 +158,7 @@ export class UserTokenVerifier {
             }
             throw new RuumConfigError(`the key set cannot be loaded (${e instanceof Error ? e.name : "error"})`);
         }
-        this.now = config.now ?? (() => Math.floor(Date.now() / 1000));
+        this.now = nowFn ?? (() => Math.floor(Date.now() / 1000));
         this.issuer = issuer;
         this.audience = config.audience;
         this.env = config.env;
@@ -295,7 +299,7 @@ export class UserTokenVerifier {
             node_roles: nr,
             actor,
             actorKnown: KNOWN_ACTORS.includes(actor),
-            anonymous: sub.startsWith("anonymous:"),
+            anonymous: actor === "anonymous" || sub.startsWith("anonymous:"),
             claims: Object.freeze({ ...c }),
         };
         if (isString(c["name"]))

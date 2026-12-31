@@ -145,6 +145,51 @@ test("a non-JWKS response keeps the cached URL key set during grace, while an em
   assert.equal(await ks.get(kid), undefined);
 });
 
+test("a maxAgeMs shorter than minRefreshMs refreshes in time and never drops good keys", async () => {
+  for (const maxAgeMs of [0, 1_000]) {
+    let fetches = 0;
+    let clock = 1_000_000;
+    let fail = false;
+    const kid = publicJwk(key)["kid"] as string;
+    const ks = new KeySet({
+      url: "https://ruum.example/.well-known/app-jwks.json",
+      maxAgeMs,
+      staleGraceMs: 0,
+      nowMs: () => clock,
+      fetchText: async () => {
+        fetches++;
+        if (fail) throw new Error("network down");
+        return JSON.stringify(jwksOf(key));
+      },
+    });
+    assert.ok(await ks.get(kid));
+    clock += 1_000;
+    assert.ok(await ks.get(kid), `maxAgeMs ${maxAgeMs}`);
+    assert.equal(fetches, 2);
+    // Without grace a failed refresh refuses at once, and the retries keep the rate limit.
+    fail = true;
+    clock += 1_000;
+    assert.equal(await ks.get(kid), undefined);
+    assert.equal(await ks.get(kid), undefined);
+    assert.equal(fetches, 3);
+  }
+});
+
+test("a clock that is set back does not keep a removed key", async () => {
+  let clock = 10_000_000;
+  let current = jwksOf(key);
+  const kid = publicJwk(key)["kid"] as string;
+  const ks = new KeySet({
+    url: "https://ruum.example/.well-known/app-jwks.json",
+    nowMs: () => clock,
+    fetchText: async () => JSON.stringify(current),
+  });
+  assert.ok(await ks.get(kid));
+  current = jwksOf(otherKey);
+  clock -= 5_000_000;
+  assert.equal(await ks.get(kid), undefined);
+});
+
 test("KeySet and UserTokenVerifier refuse invalid timing options", () => {
   for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => new KeySet({ url: "https://ruum.example/jwks.json", minRefreshMs: bad }));

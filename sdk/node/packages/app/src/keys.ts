@@ -71,7 +71,10 @@ export interface KeySetOptions {
   url?: string | undefined;
   /** The shortest time between two refreshes, in milliseconds. Default 30 s; 5 s for a file. */
   minRefreshMs?: number;
-  /** How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds. Default 5 min. */
+  /**
+   * How long a fetched URL key set stays fresh before a lookup refreshes it, in milliseconds.
+   * Default 5 min. With 0 every lookup fetches.
+   */
   maxAgeMs?: number;
   /**
    * Extra time past `maxAgeMs` that a previously fetched URL key set stays usable while refreshes
@@ -201,9 +204,8 @@ export class KeySet {
    * has no usable key changes nothing: the last good set stays.
    */
   private rereadFile(file: string): void {
-    const now = this.nowMs();
-    if (now - this.lastRefreshMs < this.minRefreshMs) return;
-    this.lastRefreshMs = now;
+    if (this.refreshedLately()) return;
+    this.lastRefreshMs = this.nowMs();
     try {
       const keys = keysFromJwks(this.readFile(file), this.allowDev);
       if (keys.size > 0) this.keys = keys;
@@ -212,13 +214,27 @@ export class KeySet {
     }
   }
 
-  /** Refreshes now unless the last refresh was less than `minRefreshMs` ago. */
+  /** Whether the last refresh was less than `minRefreshMs` ago. A clock that was set back says no. */
+  private refreshedLately(): boolean {
+    const since = this.nowMs() - this.lastRefreshMs;
+    return since >= 0 && since < this.minRefreshMs;
+  }
+
+  /** Whether the last good fetch is less than `maxAgeMs` old. A clock that was set back says no. */
+  private isFresh(): boolean {
+    const age = this.nowMs() - this.lastSuccessMs;
+    return age >= 0 && age < this.maxAgeMs;
+  }
+
+  /**
+   * Refreshes now unless the last refresh was less than `minRefreshMs` ago. A set that only got
+   * too old (its last refresh worked) does not wait: `maxAgeMs` itself limits those fetches.
+   */
   private refresh(): Promise<void> {
-    if (this.options.jwks) return Promise.resolve();
     if (this.inflight) return this.inflight;
-    const now = this.nowMs();
-    if (now - this.lastRefreshMs < this.minRefreshMs) return Promise.resolve();
-    this.lastRefreshMs = now;
+    const tooOld = this.lastRefreshOk && !this.isFresh();
+    if (!tooOld && this.refreshedLately()) return Promise.resolve();
+    this.lastRefreshMs = this.nowMs();
     this.inflight = this.load()
       .catch(() => {
         this.lastRefreshOk = false;
@@ -230,11 +246,11 @@ export class KeySet {
     return this.inflight;
   }
 
+  /** Whether the refreshes fail and the last good fetch is too old to be used any more. */
   private isExpired(): boolean {
-    if (this.lastSuccessMs === Number.NEGATIVE_INFINITY) return true;
-    const limit = this.maxAgeMs + this.staleGraceMs;
-    if (limit === 0) return !this.lastRefreshOk;
-    return this.nowMs() - this.lastSuccessMs >= limit;
+    if (this.lastRefreshOk) return false;
+    const age = this.nowMs() - this.lastSuccessMs;
+    return age < 0 || age >= this.maxAgeMs + this.staleGraceMs;
   }
 
   /**
@@ -248,9 +264,8 @@ export class KeySet {
       this.rereadFile(this.options.file);
       return this.keys.get(kid);
     }
-    const fresh = this.lastSuccessMs !== Number.NEGATIVE_INFINITY && this.nowMs() - this.lastSuccessMs < this.maxAgeMs;
     const k = this.keys.get(kid);
-    if (k && fresh) return k;
+    if (k && this.isFresh()) return k;
     await this.refresh();
     if (this.isExpired()) {
       this.keys.clear();

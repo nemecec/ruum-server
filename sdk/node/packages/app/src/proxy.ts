@@ -129,13 +129,12 @@ export function httpsGet(url: string, options: HttpsGetOptions): Promise<string>
       agent: false,
     });
     cleanups.push(() => connect.destroy());
-    connect.on("connect", (res, socket, head) => {
+    connect.on("connect", (res, socket) => {
       if (res.statusCode !== 200) {
         socket.destroy();
         finish(new Error(`the proxy refused the tunnel (status ${res.statusCode})`));
         return;
       }
-      if (head.length > 0) socket.unshift(head);
       cleanups.push(() => socket.destroy());
       request(() =>
         tls.connect({

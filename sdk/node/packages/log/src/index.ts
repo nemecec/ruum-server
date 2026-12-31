@@ -45,7 +45,7 @@ export interface LoggerOptions {
   level?: Level;
   /** Where lines go. Default: `process.stdout`. */
   sink?: Sink;
-  /** Fields added to every line (for example `{ component: "billing" }`). */
+  /** Fields added to every line (for example `{ component: "billing" }`). Read again for each line. */
   fields?: Fields;
   /** The clock (tests). Default: `() => new Date()`. */
   now?: () => Date;
@@ -59,7 +59,7 @@ export interface Logger {
   warn(template: string, fields?: Fields): void;
   error(template: string, fields?: Fields): void;
   fatal(template: string, fields?: Fields): void;
-  /** A logger that adds `fields` to every line of this logger. */
+  /** A logger that adds `fields`, as they are now, to every line of this logger. */
   child(fields: Fields): Logger;
 }
 
@@ -163,7 +163,7 @@ function clean(value: unknown, depth: number, seen: Set<object>): unknown {
 }
 
 function cleanFields(fields: unknown, depth: number, seen: Set<object>): Record<string, unknown> {
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields) || isBinary(fields)) {
+  if (typeof fields !== "object" || fields === null || isBinary(fields)) {
     return {};
   }
   const obj = fields as Record<string, unknown>;
@@ -190,21 +190,7 @@ function cleanFields(fields: unknown, depth: number, seen: Set<object>): Record<
   return out;
 }
 
-function mergeFields(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  let n = 0;
-  for (const src of [a, b]) {
-    for (const [k, v] of Object.entries(src)) {
-      const exists = Object.prototype.hasOwnProperty.call(out, k);
-      if (!exists && n >= MAX_KEYS) continue;
-      if (!exists) n++;
-      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
-    }
-  }
-  return out;
-}
-
-function makeLogger(level: Level, sink: Sink, now: () => Date, base: Record<string, unknown>): Logger {
+function makeLogger(level: Level, sink: Sink, now: () => Date, base: () => Record<string, unknown>): Logger {
   const min = LEVELS[level];
 
   const write = (lvl: Level, template: string, fields?: Fields): void => {
@@ -214,7 +200,8 @@ function makeLogger(level: Level, sink: Sink, now: () => Date, base: Record<stri
       severity_number: LEVELS[lvl],
       severity_text: lvl.toUpperCase(),
       template: cleanTemplate(template),
-      fields: fields !== undefined ? mergeFields(base, cleanFields(fields, 1, new Set())) : base,
+      // Each object is cleaned on its own: a spread would call the getter of a denied key.
+      fields: { ...base(), ...cleanFields(fields, 1, new Set()) },
     };
     let line: string;
     try {
@@ -232,8 +219,12 @@ function makeLogger(level: Level, sink: Sink, now: () => Date, base: Record<stri
     warn: (t, f) => write("warn", t, f),
     error: (t, f) => write("error", t, f),
     fatal: (t, f) => write("fatal", t, f),
-    // Clean child fields at creation: a spread would call getters on denied keys and retain raw values.
-    child: (fields) => makeLogger(level, sink, now, mergeFields(base, cleanFields(fields, 1, new Set()))),
+    // Cleaned now, each object on its own, so that no denied getter runs and the child keeps no
+    // hidden value. The outer call bounds the number of fields of a long chain of children.
+    child: (fields) => {
+      const own = cleanFields({ ...base(), ...cleanFields(fields, 1, new Set()) }, 1, new Set());
+      return makeLogger(level, sink, now, () => own);
+    },
   };
 }
 
@@ -250,8 +241,8 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   const level: Level = isLevel(options.level) ? options.level : isLevel(envLevel) ? envLevel : "info";
   const sink: Sink = options.sink ?? process.stdout;
   const now = options.now ?? (() => new Date());
-  const base = options.fields !== undefined ? cleanFields(options.fields, 1, new Set()) : {};
-  return makeLogger(level, sink, now, base);
+  const fields = options.fields;
+  return makeLogger(level, sink, now, () => cleanFields(fields, 1, new Set()));
 }
 
 /**
