@@ -165,6 +165,8 @@ yes "the process is called postgres (CloudNativePG looks for it)" postgres "$(do
 dbhost -d "$DB" >/dev/null <<SQL || fail "the table of the test app"
 $(grep -v '^--' "$ROOT/deploy/staging/testapps/node22-db/migrations/0001_people.sql")
 revoke all on schema public from public; grant usage on schema public to $APP; grant select, insert, update, delete on people to $APP;
+-- As the engine makes it in every database: no app has a right on it.
+create schema ruum_mask;
 SQL
 docker run -d --name "$id-app" --network "$id" --tmpfs /tmp:exec -v "$ROOT/deploy/staging/testapps/node22-db:/src:ro" -v "$T/ca.crt:/var/run/ruum/db-ca.crt:ro" \
   -e "RUUM_BINDING_DB=postgres://$APP:$APP_PW@$APP_HOST:5432/$DB?sslmode=verify-full&sslrootcert=/var/run/ruum/db-ca.crt" -e npm_config_cache=/tmp/npm \
@@ -178,7 +180,10 @@ cluster="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$id\").IPAddr
 out="$(ask GET "/isolation?other=$OTHER&cluster=$cluster")"
 # Here no network policy keeps the app from Postgres: that one line is open, and shows that the test sees it.
 yes "the test app's isolation: nothing but the open network of this check" "Postgres without the pooler" "$(grep -oE '"[^"]+":"OPEN"' <<<"$out" | sed 's/":"OPEN"//; s/^"//')"
-yes "and it tried everything" 10 "$(grep -oE '"(refused|OPEN)"' <<<"$out" | grep -c .)"
+yes "and it tried everything, and only a refusal counts as one" 10 "$(grep -oE '"(refused|OPEN)"' <<<"$out" | grep -c .)"
+docker pause "$id-pooler" >/dev/null
+yes "without the pooler the test app says that it could not try" '{"error":"the own connection does not work"}' "$(ask GET /isolation)"
+docker unpause "$id-pooler" >/dev/null
 yes "the test app's query over the memory limit" '{"query":"refused"}' "$(ask GET /memory)"
 yes "the test app deletes its rows" '{"rows":0,"pseudonyms":0,"clear":0,"sslmode":"verify-full","ca":true}' "$(ask POST /delete)"
 
