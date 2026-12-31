@@ -174,7 +174,7 @@ async fn token_world() -> (World, Arc<TokenGated>) {
         driver
             .source
             .set(Arc::new(ServingRunTokens::new(
-                store.clone(),
+                w.s.run_gate(),
                 issuer.clone()
             )))
             .is_ok()

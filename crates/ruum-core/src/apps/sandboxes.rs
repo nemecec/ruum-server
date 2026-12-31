@@ -93,12 +93,22 @@
 //!   anything. The report can reach any replica, so the shared slot names the instance, not this
 //!   process's map; the map then learns it, so this replica's sweep sees it too.
 //!
+//! - **Whether an app may run is asked of [`RunGate`]** (card TRASHSTOP): the trash, the state of the
+//!   app and the usage caps, with the record above. A request asks before anything else, a start asks
+//!   again right before the instance is made and once more after it, and the sweep asks for every
+//!   instance. So an app in the trash gets no request and no instance, and what a start made while the
+//!   app went to the trash stops at once. The sweep also reads the slots of apps in the trash from the
+//!   store, so it stops what a server process left that is gone. While the store does not answer, a
+//!   request goes on to the running instance for [`KNOWN_FOR`] after the last "yes"; nothing starts,
+//!   nothing wakes and nothing stops.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
 
 use crate::apps::renewal::{HoldsPassword, MAX_PER_SWEEP, RenewalAges};
 use crate::apps::rollback::is_app_crash;
+use crate::apps::run_gate::{KNOWN_FOR, Refusal, RunGate};
 use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{
     AppRow, AppStore, DeploymentRow, DeploymentState, RestartPolicy, RetiredSandboxSlot,
@@ -138,6 +148,9 @@ pub const RETIRED_PAGE: u32 = 100;
 /// same time, and a flight that reaches [`FLIGHT_LIMIT`] loses its started instance. The next
 /// request goes on waiting, until the driver has a result.
 const HEALTH_UNTIL: Duration = Duration::from_secs(FLIGHT_LIMIT.as_secs() - 5);
+/// How long a request waits for the records of an app that it may use as last known (card
+/// TRASHSTOP): a store that hangs must not take the whole time that the gateway waits.
+const KNOWN_WAIT: Duration = Duration::from_secs(2);
 /// How often a starting instance is polled.
 const POLL: Duration = Duration::from_millis(50);
 /// How long a replica's start holds the shared slot (card I6-15) before another replica may
@@ -242,10 +255,6 @@ pub type SpecMaker =
 /// error), the sweep decides nothing.
 pub type SecretChanges =
     Arc<dyn Fn(TenantId, crate::ids::NodeId) -> BoxFuture<'static, Option<i64>> + Send + Sync>;
-
-/// Whether a usage cap stops the deployments of an environment of a space now (card I-8,
-/// [`crate::usage::UsageService::stops`]).
-pub type CapCheck = Arc<dyn Fn(TenantId, RecordEnv) -> bool + Send + Sync>;
 
 /// Called when a start of a deployment failed with `image_not_found` (card APP-HEAL,
 /// [`crate::apps::AppService::image_lost_hook`]).
@@ -544,6 +553,17 @@ struct Slot {
     renew_tried: Option<(InstanceId, tokio::time::Instant)>,
     /// When the sweep first saw that a release replaced the deployment (card LR-4).
     drains_since: Option<tokio::time::Instant>,
+    /// The record of the deployment and when the gate last let a request through ([`KNOWN_FOR`],
+    /// card TRASHSTOP).
+    known: Option<(Arc<DeploymentRow>, tokio::time::Instant)>,
+}
+
+/// What the records say of a request ([`SandboxDirectory::record`]).
+enum Record {
+    Serves(Arc<DeploymentRow>),
+    NotRunning,
+    /// A usage cap stops the deployment.
+    OverLimit,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -560,6 +580,8 @@ enum Action {
 
 struct Inner {
     store: Arc<dyn AppStore>,
+    /// Whether an app may run now (card TRASHSTOP).
+    gate: RunGate,
     driver: Arc<dyn RuntimeDriver>,
     locator: Locator,
     spec: Option<SpecMaker>,
@@ -568,8 +590,6 @@ struct Inner {
     lease: Duration,
     /// The workspace limit (card LIM-1); `None`: no limit (tests, a server without it).
     limit: Option<SandboxLimit>,
-    /// Asked before a start that no request made (card LR-4); `None`: no caps (tests).
-    cap: Option<CapCheck>,
     /// The rebuild of a lost image (card APP-HEAL); `None`: a lost image is `not_running`.
     image_lost: Option<ImageLost>,
     /// When an instance that ended by itself is replaced (card SANDBOX-2).
@@ -590,11 +610,12 @@ pub struct SandboxDirectory {
 }
 
 impl SandboxDirectory {
-    /// A directory over the app records of `store` and the instances of `driver`.
-    pub fn new(store: Arc<dyn AppStore>, driver: Arc<dyn RuntimeDriver>, locator: Locator) -> Self {
+    /// A directory over the app records of the store of `gate` and the instances of `driver`.
+    pub fn new(gate: RunGate, driver: Arc<dyn RuntimeDriver>, locator: Locator) -> Self {
         Self {
             inner: Arc::new(Inner {
-                store,
+                store: gate.store().clone(),
+                gate,
                 driver,
                 locator,
                 spec: None,
@@ -602,7 +623,6 @@ impl SandboxDirectory {
                 wait: WAKE_WAIT,
                 lease: SLOT_LEASE,
                 limit: None,
-                cap: None,
                 image_lost: None,
                 restarts: RestartPolicy::default(),
                 renewal: None,
@@ -647,12 +667,6 @@ impl SandboxDirectory {
     /// Applies the workspace limit on running sandboxes (card LIM-1; see the module docs).
     pub fn with_limit(self, limit: SandboxLimit) -> Self {
         self.rebuild(|i| i.limit = Some(limit))
-    }
-
-    /// Starts nothing after a release in a space that `cap` stops (card LR-4). Only for the starts
-    /// that the directory makes itself: who brings a request asks the cap before.
-    pub fn with_cap(self, cap: CapCheck) -> Self {
-        self.rebuild(|i| i.cap = Some(cap))
     }
 
     /// Asks `lost` to rebuild the image of a deployment whose start failed with
@@ -735,7 +749,9 @@ impl SandboxDirectory {
     /// started or took from the shared slot) and, for each, the live instances whose ID the
     /// slot replaced, and every live instance of a deployment that no longer serves (card
     /// I6-15). First it takes up to [`RETIRED_PAGE`] slots of retired deployments from the store
-    /// (card LR-4), so the instances of a server process that is gone stop too.
+    /// (card LR-4) and of apps in the trash (card TRASHSTOP), so the instances of a server process
+    /// that is gone stop too. What the gate refuses ([`RunGate`]: the trash, the state of the app, a
+    /// usage cap) stops as well; an error of the gate stops nothing.
     ///
     /// The instance of a deployment that a release replaced stops only when the new one is healthy
     /// or [`RELEASE_DRAIN`] passed ([`Inner::draining`]). After an automatic rollback it stops at
@@ -811,10 +827,12 @@ impl SandboxDirectory {
                 (Ok(Some(a)), Ok(Some(d))) => {
                     let now = crate::now();
                     let env_matches = d.environment == record_env_of(env);
-                    // A preview whose start is checked runs too, but serves nothing yet.
+                    // A preview whose start is checked runs too, but serves nothing yet. An error of
+                    // the gate decides nothing.
                     let keep = env_matches
-                        && (may_run(&a, &d, now) || self.inner.draining_for(&a, &d, now).await);
-                    serves = (env_matches && serving(&a, &d, now)).then_some(d);
+                        && (may_run(&a, &d, now) || self.inner.draining_for(&a, &d, now).await)
+                        && !self.inner.refused_now(tenant, app, env).await;
+                    serves = (keep && serving(&a, &d, now)).then_some(d);
                     keep
                 }
                 (Ok(_), Ok(_)) => false,
@@ -904,24 +922,66 @@ impl SandboxDirectory {
             .and_then(|s| s.instance)
     }
 
-    /// The deployment record of a query when it may have a sandbox (see the module docs).
-    async fn record(&self, q: &UpstreamQuery) -> Result<Option<DeploymentRow>> {
+    /// The deployment record of a query when it may have a sandbox and may run now (see the module
+    /// docs).
+    async fn record(&self, q: &UpstreamQuery) -> Result<Record> {
         let store = &self.inner.store;
         let Some(app) = store.get_app(q.tenant_id, q.app_id).await? else {
-            return Ok(None);
+            return Ok(Record::NotRunning);
         };
         let Some(dep) = store
             .get_deployment(q.tenant_id, q.app_id, q.deployment_id)
             .await?
         else {
-            return Ok(None);
+            return Ok(Record::NotRunning);
         };
         let ok = dep.tenant_id == q.tenant_id
             && dep.app_node_id == q.app_id
             && dep.environment == record_env(q.environment)
-            && serving(&app, &dep, crate::now())
             && is_sandbox(dep.manifest.as_ref());
-        Ok(ok.then_some(dep))
+        if !ok {
+            return Ok(Record::NotRunning);
+        }
+        Ok(match self.inner.gate.serves(&app, &dep).await? {
+            Ok(()) => Record::Serves(Arc::new(dep)),
+            Err(Refusal::OverLimit) => Record::OverLimit,
+            Err(Refusal::Trashed | Refusal::Stopped) => Record::NotRunning,
+        })
+    }
+
+    /// The answer for `q` while the store does not answer (`fault`): the running instance of the
+    /// record that was known a moment ago, else the fault. It starts, wakes and writes nothing.
+    async fn as_last_known(
+        &self,
+        q: &UpstreamQuery,
+        row: &DeploymentRow,
+        fault: Error,
+    ) -> Result<UpstreamAnswer> {
+        let inner = &self.inner;
+        // The caps are in memory, and the end of a preview is in the record.
+        if inner.gate.capped(q.tenant_id, record_env(q.environment)) {
+            return Ok(UpstreamAnswer::OverLimit);
+        }
+        if row.expires_at.is_some_and(|t| t <= crate::now()) {
+            return Ok(UpstreamAnswer::NotRunning);
+        }
+        let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        let Some(id) = inner.current(&key).0 else {
+            return Err(fault);
+        };
+        match inner.driver.status(q.tenant_id, id).await {
+            Ok(st)
+                if same_identity(&st, q)
+                    && st.state == InstanceState::Running
+                    && !st.warming
+                    && !inner.past_last_age(&key, id, row).await =>
+            {
+                tracing::warn!(target: "ruum::apps", tenant = %key.0, deployment = %key.1, error = %fault, "the records of an app cannot be read; its running instance goes on as last known");
+                inner.touch(q.tenant_id, id).await;
+                Ok(inner.address(&st))
+            }
+            _ => Err(fault),
+        }
     }
 
     /// The gateway saw data on an open connection of `q` (card LR-2, see the module docs): its
@@ -931,9 +991,9 @@ impl SandboxDirectory {
     /// or its place ran out and the workspace is full: this starts and wakes nothing. An error
     /// means that the store or the runtime did not answer, so the caller tries again.
     ///
-    /// The caller checks what this directory does not know: the trash and the usage caps.
+    /// Nor does it keep an app awake that may not run now ([`RunGate`]).
     pub async fn active(&self, q: &UpstreamQuery) -> Result<bool> {
-        let Some(row) = self.record(q).await? else {
+        let Record::Serves(row) = self.record(q).await? else {
             return Ok(false);
         };
         let inner = &self.inner;
@@ -1019,10 +1079,33 @@ impl SandboxDirectory {
 
     /// Where the gateway sends a request of `q` (see the module docs).
     pub async fn upstream(&self, q: &UpstreamQuery) -> Result<UpstreamAnswer> {
-        let Some(row) = self.record(q).await? else {
-            return Ok(UpstreamAnswer::NotRunning);
-        };
         let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
+        let known = self.inner.known(&key, q.app_id);
+        let record = match known {
+            Some(_) => tokio::time::timeout(KNOWN_WAIT, self.record(q))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::Internal(
+                        "the app store does not answer in time".into(),
+                    ))
+                }),
+            None => self.record(q).await,
+        };
+        let row = match (record, known) {
+            (Ok(Record::Serves(row)), _) => {
+                self.inner.know(&key, Some(row.clone()));
+                row
+            }
+            (Ok(refused), _) => {
+                self.inner.know(&key, None);
+                return Ok(match refused {
+                    Record::OverLimit => UpstreamAnswer::OverLimit,
+                    _ => UpstreamAnswer::NotRunning,
+                });
+            }
+            (Err(e @ Error::Api(_)), _) | (Err(e), None) => return Err(e),
+            (Err(e), Some(row)) => return self.as_last_known(q, &row, e).await,
+        };
         let deadline = tokio::time::Instant::now() + self.inner.wait;
         // At most a few rounds: a round repeats only when a wake or a start ended between the
         // read of the slot and the decision, or gave an instance that is too old.
@@ -1541,12 +1624,11 @@ impl Inner {
             Ok(Some(a)) if a.live_deployment_id == Some(row.id) => {}
             _ => return None,
         }
-        // The space can reach its cap after the check of the publish.
-        if self
-            .cap
-            .as_ref()
-            .is_some_and(|stops| stops(row.tenant_id, RecordEnv::Live))
-        {
+        // The space can reach its cap after the check of the publish, and the app can go to the trash.
+        let ask = self
+            .gate
+            .ask(row.tenant_id, row.app_node_id, RecordEnv::Live);
+        if !matches!(ask.await, Ok(Ok(()))) {
             return None;
         }
         let key: Key = (row.tenant_id, row.id, Environment::Live);
@@ -1866,11 +1948,19 @@ impl Inner {
 
     /// A running instance: touched, then located.
     async fn ready(&self, q: &UpstreamQuery, st: &InstanceStatus) -> UpstreamAnswer {
-        if let Err(e) = self.driver.touch(q.tenant_id, st.id).await {
-            tracing::debug!(target: "ruum::apps", code = e.code(), "a sandbox touch failed");
-        }
+        self.touch(q.tenant_id, st.id).await;
         let key = (q.tenant_id, q.deployment_id, runtime_env(q.environment));
         self.mark_requested(&key, st.id).await;
+        self.address(st)
+    }
+
+    async fn touch(&self, tenant: TenantId, id: InstanceId) {
+        if let Err(e) = self.driver.touch(tenant, id).await {
+            tracing::debug!(target: "ruum::apps", code = e.code(), "a sandbox touch failed");
+        }
+    }
+
+    fn address(&self, st: &InstanceStatus) -> UpstreamAnswer {
         match (self.locator)(st) {
             Some(u) => UpstreamAnswer::Ready { url: u.url() },
             None => {
@@ -2188,13 +2278,50 @@ impl Inner {
     /// Whether the deployment of `row` still serves; not when the store does not answer.
     async fn still_serves(&self, row: &DeploymentRow) -> bool {
         let (tenant, app) = (row.tenant_id, row.app_node_id);
+        match (
+            self.store.get_app(tenant, app).await,
+            self.store.get_deployment(tenant, app, row.id).await,
+        ) {
+            (Ok(Some(a)), Ok(Some(d))) => matches!(self.gate.serves(&a, &d).await, Ok(Ok(()))),
+            _ => false,
+        }
+    }
+
+    /// Whether the gate says now that `app` may not run in `env`. Not when the store does not answer:
+    /// a fault stops nothing.
+    async fn refused_now(
+        &self,
+        tenant: TenantId,
+        app: crate::ids::NodeId,
+        env: Environment,
+    ) -> bool {
         matches!(
-            (
-                self.store.get_app(tenant, app).await,
-                self.store.get_deployment(tenant, app, row.id).await,
-            ),
-            (Ok(Some(a)), Ok(Some(d))) if serving(&a, &d, crate::now())
+            self.gate.ask(tenant, app, record_env_of(env)).await,
+            Ok(Err(_))
         )
+    }
+
+    /// The record of the key's deployment when the gate let a request of `app` through within
+    /// [`KNOWN_FOR`].
+    fn known(&self, key: &Key, app: crate::ids::NodeId) -> Option<Arc<DeploymentRow>> {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        let (row, at) = slots.get(key)?.known.as_ref()?;
+        (row.app_node_id == app && at.elapsed() < KNOWN_FOR).then(|| row.clone())
+    }
+
+    /// Keeps the "yes" of the gate for [`Self::known`], or drops it after a "no".
+    fn know(&self, key: &Key, row: Option<Arc<DeploymentRow>>) {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        match row {
+            Some(row) => {
+                slots.entry(*key).or_default().known = Some((row, tokio::time::Instant::now()));
+            }
+            None => {
+                if let Some(slot) = slots.get_mut(key) {
+                    slot.known = None;
+                }
+            }
+        }
     }
 
     /// Stops an instance that scaled to zero and whose image the registry lost (card APP-HEAL):
@@ -2390,6 +2517,18 @@ impl Inner {
         {
             Ok(true) => {
                 guard.armed = false;
+                // The app can go to the trash, or its space reach a cap, while the instance starts:
+                // whoever stopped its instances did not see this one (card TRASHSTOP). When the store
+                // does not answer, the sweep asks.
+                if self.refused_now(tenant, row.app_node_id, env).await {
+                    tracing::info!(target: "ruum::apps", %tenant, %deployment, "an app that may not run any more started; its instance stops");
+                    if let Err(e) = self.driver.stop(tenant, started).await {
+                        tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance; the next sweep tries again");
+                        return (Flight::NotRunning, Some((started, rev)));
+                    }
+                    self.clear_shared(&key, started).await;
+                    return (Flight::NotRunning, None);
+                }
                 (self.settle(tenant, st, warm_by).await, Some((started, rev)))
             }
             Ok(false) => {
@@ -2433,23 +2572,39 @@ impl crate::apps::deployments::SandboxReleaseNotice for SandboxDirectory {
 /// a token only as the start before a release in progress, while the release's record of that
 /// start is open (card RT-SEC, backlog T-307; [`AppStore::open_release_start`]). For any other
 /// identity (a failed, superseded, expired or retired deployment, a deployment of another app,
-/// an unknown one) the answer is `Ok(None)`: no token. A store error is an error, so the driver
-/// decides nothing on it.
+/// an unknown one) the answer is `Ok(None)`: no token. The same for an app that may not run now
+/// ([`RunGate`], card TRASHSTOP), also for the start before a release. A store error is an error, so
+/// the driver decides nothing on it: the token that the run has holds on.
 pub struct ServingRunTokens {
+    gate: RunGate,
     store: Arc<dyn AppStore>,
     issuer: Arc<crate::apps::workload_tokens::WorkloadTokenIssuer>,
 }
 
 impl ServingRunTokens {
     pub fn new(
-        store: Arc<dyn AppStore>,
+        gate: RunGate,
         issuer: Arc<crate::apps::workload_tokens::WorkloadTokenIssuer>,
     ) -> Self {
-        Self { store, issuer }
+        Self {
+            store: gate.store().clone(),
+            gate,
+            issuer,
+        }
     }
 
     /// Whether the deployment of `identity` may run now (see the type docs).
     async fn serves(&self, identity: &crate::runtime::WorkloadIdentity) -> Result<bool> {
+        if !self.recorded(identity).await? {
+            return Ok(false);
+        }
+        let env = record_env_of(identity.environment);
+        let verdict = self.gate.ask(identity.tenant, identity.app, env).await?;
+        Ok(verdict.is_ok())
+    }
+
+    /// Whether the records name the deployment of `identity` as one that runs.
+    async fn recorded(&self, identity: &crate::runtime::WorkloadIdentity) -> Result<bool> {
         let Some(app) = self.store.get_app(identity.tenant, identity.app).await? else {
             return Ok(false);
         };
@@ -2517,6 +2672,10 @@ mod tests {
     use super::*;
     use crate::Services;
     use crate::actor::{Actor, Context};
+    use crate::apps::run_gate::CapCheck;
+
+    mod trash;
+
     use crate::apps::store::{
         Archive, DeploymentSource, NewDeployment, Release, ReleaseKind, RollbackDetails,
         RollbackReason,
@@ -2556,6 +2715,8 @@ mod tests {
         silent_warming: std::sync::atomic::AtomicBool,
         /// So does a stop of each of these.
         failing_stops: Mutex<Vec<InstanceId>>,
+        /// No stop gets an answer (card TRASHSTOP).
+        hanging_stops: std::sync::atomic::AtomicBool,
         /// This instance reads as starting this many times more.
         starting: Mutex<Option<(InstanceId, u32)>>,
         /// The instances of this deployment read as starting: their pods wait for room (card LR-4).
@@ -2583,6 +2744,7 @@ mod tests {
                 slow_since: Mutex::new(None),
                 silent_warming: std::sync::atomic::AtomicBool::new(false),
                 failing_stops: Mutex::new(Vec::new()),
+                hanging_stops: std::sync::atomic::AtomicBool::new(false),
                 starting: Mutex::new(None),
                 no_room: Mutex::new(None),
                 after_status: Mutex::new(None),
@@ -2667,6 +2829,9 @@ mod tests {
             Ok(st)
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
+            if self.hanging_stops.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if *self.failing_stop.lock().unwrap() == Some(i)
                 || self.failing_stops.lock().unwrap().contains(&i)
             {
@@ -2912,9 +3077,8 @@ mod tests {
                     port: 3000,
                 })
             });
-            let d =
-                SandboxDirectory::new(self.s.apps.store().clone(), self.driver.clone(), locator)
-                    .with_wait(Duration::from_secs(2));
+            let d = SandboxDirectory::new(self.s.run_gate(), self.driver.clone(), locator)
+                .with_wait(Duration::from_secs(2));
             match spec {
                 Some(s) => d.with_spec_maker(s),
                 None => d,
@@ -4080,6 +4244,8 @@ mod tests {
         tenant: TenantId,
         user: UserId,
         app: NodeId,
+        /// The usage caps that every directory of [`Self::replica`] asks; `None`: no caps.
+        caps: Arc<Mutex<Option<CapCheck>>>,
     }
 
     impl Replicas {
@@ -4109,6 +4275,7 @@ mod tests {
                 tenant,
                 user,
                 app,
+                caps: Arc::default(),
             }
         }
 
@@ -4189,6 +4356,18 @@ mod tests {
             self.replica_of(n, spec)
         }
 
+        /// The gate of replica `n`, with the caps of the test.
+        fn gate(&self, n: usize) -> RunGate {
+            let caps = self.caps.clone();
+            RunGate::new(
+                self.stores[n % self.stores.len()].clone(),
+                Arc::new(move |tenant, env| {
+                    let caps = caps.lock().unwrap();
+                    caps.as_ref().is_some_and(|c| c(tenant, env))
+                }),
+            )
+        }
+
         /// Replica `n` that starts what `spec` makes.
         fn replica_of(&self, n: usize, spec: SpecMaker) -> SandboxDirectory {
             let locator: Locator = Arc::new(|st: &InstanceStatus| {
@@ -4197,13 +4376,9 @@ mod tests {
                     port: 3000,
                 })
             });
-            SandboxDirectory::new(
-                self.stores[n % self.stores.len()].clone(),
-                self.driver.clone(),
-                locator,
-            )
-            .with_wait(Duration::from_secs(10))
-            .with_spec_maker(spec)
+            SandboxDirectory::new(self.gate(n), self.driver.clone(), locator)
+                .with_wait(Duration::from_secs(10))
+                .with_spec_maker(spec)
         }
 
         fn starts(&self) -> usize {
@@ -5682,7 +5857,7 @@ mod tests {
         let (a, owner) = w.tenant_app("acme").await;
         let (b, _) = w.tenant_app("beta").await;
         let issuer = Arc::new(WorkloadTokenIssuer::generate("https://ruum.test"));
-        let tokens = ServingRunTokens::new(w.s.apps.store().clone(), issuer.clone());
+        let tokens = ServingRunTokens::new(w.s.run_gate(), issuer.clone());
         let ready = w
             .deployment(
                 &a,
@@ -6265,22 +6440,25 @@ mod tests {
             let v1 = r.release(live, ReleaseKind::Publish, None).await;
             // The cap stops the space from the question number `free` on.
             let asked = Arc::new(AtomicUsize::new(0));
+            // It counts only from the release on: the requests before it ask too.
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cap: CapCheck = {
-                let (asked, tenant) = (asked.clone(), r.tenant);
+                let (asked, armed, tenant) = (asked.clone(), armed.clone(), r.tenant);
                 Arc::new(move |of, env| {
                     assert_eq!((of, env), (tenant, RecordEnv::Live));
-                    asked.fetch_add(1, Ordering::SeqCst) >= free
+                    armed.load(Ordering::SeqCst) && asked.fetch_add(1, Ordering::SeqCst) >= free
                 })
             };
+            *r.caps.lock().unwrap() = Some(cap);
             let drain = Duration::from_secs(1);
             let d = r
                 .replica(0, None)
                 .with_limit(SandboxLimit::new(1, Duration::from_secs(600)))
-                .with_release_drain(drain, drain)
-                .with_cap(cap);
+                .with_release_drain(drain, drain);
             let old = r.serve(&d, &v1).await;
             let starts = r.starts();
             let v2 = r.publish(&v1).await;
+            armed.store(true, Ordering::SeqCst);
             d.released(v1.id, v2.clone());
             r.stopped_after(old).await;
             tokio::time::sleep(Duration::from_millis(500)).await;

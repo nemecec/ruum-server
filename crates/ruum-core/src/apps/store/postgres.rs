@@ -1033,9 +1033,10 @@ pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
          s.secrets_rev from sandbox_slots s \
          join app_deployments d on d.tenant_id = s.tenant_id and d.id = s.deployment_id \
          join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+         join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
          where (s.instance_id is not null or s.pending_id is not null) {cursor}\
          and (s.instance_id is not null or s.lease_until is null or s.lease_until <= now()) \
-         and not (s.environment = d.environment and case d.environment \
+         and not (n.trashed_at is null and s.environment = d.environment and case d.environment \
           when 'live' then d.state = 'live' and a.live_deployment_id is not distinct from d.id \
           else d.state in ('pending', 'running', 'ready') \
            and (d.expires_at is null or d.expires_at > $1) end) \
@@ -2308,6 +2309,72 @@ impl AppStore for PgAppStore {
                     instance_id: r.try_get("instance_id")?,
                     pending: r.try_get("pending")?,
                     secrets_rev: r.try_get("secrets_rev")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn standing(&self, tenant: TenantId, app: NodeId) -> Result<AppStanding> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(
+            "select n.trashed_at is not null as trashed, t.state::text as state, t.state_reason \
+             from nodes n left join typed_nodes t \
+              on t.tenant_id = n.tenant_id and t.node_id = n.id \
+             where n.tenant_id = $1 and n.id = $2",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(AppStanding {
+                trashed: true,
+                state: None,
+            });
+        };
+        let state: Option<String> = row.try_get("state")?;
+        let reason: Option<String> = row.try_get("state_reason")?;
+        Ok(AppStanding {
+            trashed: row.try_get("trashed")?,
+            state: match state {
+                Some(s) => Some((crate::providers::store::parse_state(&s)?, reason)),
+                None => None,
+            },
+        })
+    }
+
+    async fn app_sandboxes(&self, tenant: TenantId, app: NodeId) -> Result<Vec<AppSandbox>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select d.id, coalesce(s.environment, d.environment)::text as environment, \
+             s.instance_id, s.pending_id, \
+             coalesce(s.pending_id is not null and s.lease_until > now(), false) as lease_live \
+             from app_deployments d \
+             join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+             left join sandbox_slots s on s.tenant_id = d.tenant_id and s.deployment_id = d.id \
+             where d.tenant_id = $1 and d.app_node_id = $2 \
+             and (s.instance_id is not null or s.pending_id is not null \
+              or (d.manifest->>'runtime' <> 'static' \
+               and (d.id = a.live_deployment_id or (d.environment = 'preview' \
+                and d.state in ('pending', 'running', 'ready'))))) \
+             order by d.id",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                let env: String = r.try_get("environment")?;
+                Ok(AppSandbox {
+                    deployment_id: r.try_get("id")?,
+                    environment: Environment::parse(&env)
+                        .ok_or_else(|| Error::Internal(format!("unknown environment {env}")))?,
+                    instance: r.try_get("instance_id")?,
+                    pending: r.try_get("pending_id")?,
+                    lease_live: r.try_get("lease_live")?,
                 })
             })
             .collect()

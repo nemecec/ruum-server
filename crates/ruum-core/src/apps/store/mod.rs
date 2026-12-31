@@ -282,6 +282,28 @@ pub struct LiveJobs {
     pub deployment_id: Uuid,
 }
 
+/// What the tree and the platform say of an app ([`AppStore::standing`], card TRASHSTOP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppStanding {
+    /// Its node is in the trash (also inside a folder that is), purged, or gone.
+    pub trashed: bool,
+    /// The state of the typed node and its reason; `None`: no such row.
+    pub state: Option<(crate::providers::ProviderState, Option<String>)>,
+}
+
+/// A deployment of an app that may have an instance ([`AppStore::app_sandboxes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSandbox {
+    pub deployment_id: Uuid,
+    pub environment: Environment,
+    /// The instance that its slot names.
+    pub instance: Option<Uuid>,
+    /// The instance of a start that has not ended.
+    pub pending: Option<Uuid>,
+    /// The lease of that start runs.
+    pub lease_live: bool,
+}
+
 /// A sandbox slot that names an instance of a deployment that no longer serves
 /// ([`AppStore::retired_sandbox_slots`], card LR-4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1890,13 +1912,31 @@ pub trait AppStore: Send + Sync {
     /// The next `limit` slots of all tenants, in the order of their keys after `after` (`None`:
     /// from the first), that name an instance and whose deployment no longer serves: not the live
     /// one of its app, and no preview that is ready or still runs its stages before its expiry
-    /// (card LR-4). For the sweep of the platform, not for a tenant's call.
+    /// (card LR-4), or whose app is in the trash (card TRASHSTOP). For the sweep of the platform,
+    /// not for a tenant's call.
     async fn retired_sandbox_slots(
         &self,
         after: Option<(TenantId, Uuid)>,
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RetiredSandboxSlot>>;
+
+    /// The trash and the state of an app, in one read: for [`super::run_gate::RunGate`] only, which
+    /// says whether the app may run. An app that does not exist counts as trashed.
+    async fn standing(&self, tenant: TenantId, app: NodeId) -> Result<AppStanding>;
+
+    /// The deployments of `app` that may have an instance: every one whose slot names an instance or
+    /// a start, the live one and every open preview (card TRASHSTOP). Not one that runs no sandbox.
+    async fn app_sandboxes(&self, tenant: TenantId, app: NodeId) -> Result<Vec<AppSandbox>>;
+
+    /// Gives a store that does not hold the tree its nodes and typed nodes, for
+    /// [`Self::standing`]. The Postgres store reads the tables.
+    fn set_tree(
+        &self,
+        _nodes: std::sync::Arc<dyn crate::nodes::NodeStore>,
+        _typed: std::sync::Arc<dyn crate::providers::store::TypedNodeStore>,
+    ) {
+    }
 
     /// Whether the slot's instance `ended`, which ended by itself, may be replaced now (card
     /// SANDBOX-2, RUNTIME-2; `crash`: the app caused the end). True records the restart by

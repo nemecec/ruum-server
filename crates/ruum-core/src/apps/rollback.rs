@@ -479,15 +479,6 @@ pub fn rollback_fingerprint(deployment: Uuid) -> String {
     format!("d{}", &digest.as_str()[..31])
 }
 
-async fn app_in_trash(services: &Services, tenant: TenantId, app: NodeId) -> Result<bool> {
-    let ctx = app_actor_context(tenant, app);
-    match services.nodes.is_trashed(&ctx, app).await {
-        Ok(t) => Ok(t),
-        Err(Error::Api(a)) if a.code == crate::error::ErrorCode::NotFound => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
 /// A runtime read that failed: the watch is tried again later and never passes on it
 /// (Kimi finding 5). The text holds only the error's code.
 fn runtime_unreadable(code: &str) -> Error {
@@ -896,7 +887,7 @@ async fn decide(
         return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     };
     if app_row.live_deployment_id != Some(watch.deployment_id)
-        || app_in_trash(services, tenant, app).await?
+        || services.run_gate().in_trash(tenant, app).await?
     {
         return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     }

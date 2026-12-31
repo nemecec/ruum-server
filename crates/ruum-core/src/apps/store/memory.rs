@@ -86,6 +86,10 @@ pub(crate) struct Faults {
     pub(crate) switch_taken: std::sync::atomic::AtomicBool,
     /// Reads of apps and of retired slots fail while this is set (card LR-4).
     pub(crate) sandbox_reads: std::sync::atomic::AtomicBool,
+    /// Every app is in the trash while this is set (for a store without a tree).
+    pub(crate) trashed: std::sync::atomic::AtomicBool,
+    /// How many reads of an app, a deployment and a standing came (the cost of a request).
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -132,7 +136,59 @@ impl MemoryAppStore {
     }
 }
 
+/// The stores that [`AppStore::set_tree`] gives.
+type Tree = (
+    Arc<dyn crate::nodes::NodeStore>,
+    Arc<dyn crate::providers::store::TypedNodeStore>,
+);
+
 impl Inner {
+    /// The slots after `after` that name an instance or an abandoned start, and whether the
+    /// deployment of each is the live one or an open preview.
+    fn retired_candidates(
+        &self,
+        after: Option<(TenantId, Uuid)>,
+        now: OffsetDateTime,
+    ) -> Vec<(RetiredSandboxSlot, bool)> {
+        self.sandbox_slots
+            .iter()
+            .filter_map(|((tenant, deployment, env), slot)| {
+                let lease_live = slot.lease_live(std::time::Instant::now());
+                let instance_id = slot.instance.or(slot.pending.filter(|_| !lease_live))?;
+                if !after.is_none_or(|cur| (*tenant, *deployment) > cur) {
+                    return None;
+                }
+                let dep = self.deployments.get(&(*tenant, *deployment))?;
+                let app = self.apps.get(&(*tenant, dep.app_node_id))?;
+                let active = *env == dep.environment
+                    && match dep.environment {
+                        Environment::Live => {
+                            dep.state == DeploymentState::Live
+                                && app.live_deployment_id == Some(dep.id)
+                        }
+                        Environment::Preview => {
+                            matches!(
+                                dep.state,
+                                DeploymentState::Pending
+                                    | DeploymentState::Running
+                                    | DeploymentState::Ready
+                            ) && dep.expires_at.is_none_or(|t| t > now)
+                        }
+                    };
+                let slot = RetiredSandboxSlot {
+                    tenant_id: *tenant,
+                    app_node_id: dep.app_node_id,
+                    deployment_id: *deployment,
+                    environment: *env,
+                    instance_id,
+                    pending: slot.instance.is_none(),
+                    secrets_rev: slot.secrets_rev,
+                };
+                Some((slot, active))
+            })
+            .collect()
+    }
+
     fn insert_release_run(&mut self, ctx: &Context, run: NewReleaseRun, owner: Uuid) -> Result<()> {
         if !self.apps.contains_key(&(ctx.tenant, run.app_node_id)) {
             return Err(Error::not_found("app"));
@@ -434,6 +490,8 @@ pub struct MemoryAppStore {
     /// What one deployment row costs a read of the static sites' rows (tests: a store with a
     /// long history; zero by default).
     row_read_delay: Mutex<std::time::Duration>,
+    /// The nodes and the typed nodes ([`AppStore::set_tree`]).
+    tree: std::sync::OnceLock<Tree>,
     /// How many of the next calls of [`AppStore::revoke_bindings`] with this reason fail
     /// before they change anything (tests: a database error in a revocation; none by default).
     failing_revokes: Mutex<Option<(RevokeReason, u32)>>,
@@ -474,6 +532,7 @@ impl MemoryAppStore {
             inner,
             raw_retention: Mutex::new(None),
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
+            tree: std::sync::OnceLock::new(),
             failing_revokes: Mutex::new(None),
             failing_start_ends: Mutex::new(0),
             marked_chunks: Mutex::new(Vec::new()),
@@ -1091,6 +1150,10 @@ impl AppStore for MemoryAppStore {
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {
         #[cfg(test)]
+        self.faults
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
         if self
             .faults
             .sandbox_reads
@@ -1307,6 +1370,10 @@ impl AppStore for MemoryAppStore {
         node: NodeId,
         id: Uuid,
     ) -> Result<Option<DeploymentRow>> {
+        #[cfg(test)]
+        self.faults
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .st()
             .deployments
@@ -1650,50 +1717,103 @@ impl AppStore for MemoryAppStore {
         {
             return Err(Error::Internal("the store failed (test)".into()));
         }
-        let st = self.st();
-        let mut out: Vec<RetiredSandboxSlot> = st
-            .sandbox_slots
-            .iter()
-            .filter_map(|((tenant, deployment, env), slot)| {
-                let lease_live = slot.lease_live(std::time::Instant::now());
-                let instance_id = slot.instance.or(slot.pending.filter(|_| !lease_live))?;
-                if !after.is_none_or(|cur| (*tenant, *deployment) > cur) {
-                    return None;
-                }
-                let dep = st.deployments.get(&(*tenant, *deployment))?;
-                let app = st.apps.get(&(*tenant, dep.app_node_id))?;
-                let active = *env == dep.environment
-                    && match dep.environment {
-                        Environment::Live => {
-                            dep.state == DeploymentState::Live
-                                && app.live_deployment_id == Some(dep.id)
-                        }
-                        Environment::Preview => {
-                            matches!(
-                                dep.state,
-                                DeploymentState::Pending
-                                    | DeploymentState::Running
-                                    | DeploymentState::Ready
-                            ) && dep.expires_at.is_none_or(|t| t > now)
-                        }
-                    };
-                if active {
-                    return None;
-                }
-                Some(RetiredSandboxSlot {
-                    tenant_id: *tenant,
-                    app_node_id: dep.app_node_id,
-                    deployment_id: *deployment,
-                    environment: *env,
-                    instance_id,
-                    pending: slot.instance.is_none(),
-                    secrets_rev: slot.secrets_rev,
-                })
-            })
-            .collect();
-        out.sort_by_key(RetiredSandboxSlot::key);
-        out.truncate(limit as usize);
+        // The slots in order, each with whether its deployment serves; then the trash of those that
+        // do, without the lock.
+        let mut all: Vec<(RetiredSandboxSlot, bool)> = self.st().retired_candidates(after, now);
+        all.sort_by_key(|(s, _)| s.key());
+        let mut out = Vec::new();
+        for (slot, active) in all {
+            if out.len() >= limit as usize {
+                break;
+            }
+            if !active
+                || self
+                    .standing(slot.tenant_id, slot.app_node_id)
+                    .await?
+                    .trashed
+            {
+                out.push(slot);
+            }
+        }
         Ok(out)
+    }
+
+    async fn standing(&self, tenant: TenantId, app: NodeId) -> Result<AppStanding> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.faults.reads.fetch_add(1, SeqCst);
+            if self.faults.sandbox_reads.load(SeqCst) {
+                return Err(Error::Internal("the store failed (test)".into()));
+            }
+            if self.faults.trashed.load(SeqCst) {
+                return Ok(AppStanding {
+                    trashed: true,
+                    state: None,
+                });
+            }
+        }
+        let Some((nodes, typed)) = self.tree.get() else {
+            return Ok(AppStanding {
+                trashed: false,
+                state: None,
+            });
+        };
+        let ctx = crate::apps::bindings::app_ctx(tenant, app);
+        let trashed = match nodes.is_trashed(&ctx, app).await {
+            Ok(t) => t,
+            Err(e) if crate::nodes::rules::is_not_found(&e) => true,
+            Err(e) => return Err(e),
+        };
+        let state = typed.get(tenant, app).await?.map(|t| (t.state, t.reason));
+        Ok(AppStanding { trashed, state })
+    }
+
+    async fn app_sandboxes(&self, tenant: TenantId, app: NodeId) -> Result<Vec<AppSandbox>> {
+        let st = self.st();
+        let now = std::time::Instant::now();
+        let live = st
+            .apps
+            .get(&(tenant, app))
+            .and_then(|a| a.live_deployment_id);
+        let mut out = Vec::new();
+        for d in st.deployments.values() {
+            if d.tenant_id != tenant || d.app_node_id != app {
+                continue;
+            }
+            let slot = [Environment::Live, Environment::Preview]
+                .into_iter()
+                .find_map(|e| st.sandbox_slots.get(&(tenant, d.id, e)).map(|s| (e, s)));
+            let (instance, pending) = slot.map_or((None, None), |(_, s)| (s.instance, s.pending));
+            let open = crate::apps::sandboxes::is_sandbox(d.manifest.as_ref())
+                && (live == Some(d.id)
+                    || (d.environment == Environment::Preview
+                        && matches!(
+                            d.state,
+                            DeploymentState::Pending
+                                | DeploymentState::Running
+                                | DeploymentState::Ready
+                        )));
+            if instance.is_some() || pending.is_some() || open {
+                out.push(AppSandbox {
+                    deployment_id: d.id,
+                    environment: slot.map_or(d.environment, |(e, _)| e),
+                    instance,
+                    pending,
+                    lease_live: pending.is_some() && slot.is_some_and(|(_, s)| s.lease_live(now)),
+                });
+            }
+        }
+        out.sort_by_key(|s| s.deployment_id);
+        Ok(out)
+    }
+
+    fn set_tree(
+        &self,
+        nodes: Arc<dyn crate::nodes::NodeStore>,
+        typed: Arc<dyn crate::providers::store::TypedNodeStore>,
+    ) {
+        let _ = self.tree.set((nodes, typed));
     }
 
     async fn admit_sandbox_restart(

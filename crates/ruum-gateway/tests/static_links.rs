@@ -403,6 +403,9 @@ async fn a_usage_cap_stops_static_files() {
     let w = World::new().await.unwrap();
     let (app, d, _) = public_site(&w, &[("a.txt", b"aaa")]).await;
     let q = query(&app, &d, "a.txt");
+    let core = |a: std::net::SocketAddr| HttpSiteFiles::new(&format!("http://{a}")).unwrap();
+    let open = core(w.internal).link(&q).await.unwrap();
+    assert!(matches!(open, LinkAnswer::File(_)));
     let mut state = w.state.clone();
     let event = UsageEvent {
         tenant: q.tenant_id,
@@ -436,9 +439,10 @@ async fn a_usage_cap_stops_static_files() {
     tokio::spawn(async move {
         let _ = axum::serve(l, router.into_make_service()).await;
     });
-    let core = |a: std::net::SocketAddr| HttpSiteFiles::new(&format!("http://{a}")).unwrap();
-    let open = core(w.internal).link(&q).await.unwrap();
-    assert!(matches!(open, LinkAnswer::File(_)));
     let over = core(addr).link(&q).await.unwrap();
+    assert_eq!(over, LinkAnswer::Unavailable);
+    // The first core, which has no cap of its own, follows the stored state of the app (card
+    // TRASHSTOP).
+    let over = core(w.internal).link(&q).await.unwrap();
     assert_eq!(over, LinkAnswer::Unavailable);
 }

@@ -1156,6 +1156,30 @@ and the old one goes on with the calls that it has.
   0 to 30 s and its start (measured with the Kubernetes driver and a test API server: 15.1 to 15.3 s now,
   0.1 to 30.1 s before).
 
+**Whether an app may run now (card TRASHSTOP).** One rule, `ruum_core::apps::run_gate`, looks at the trash
+(also of a folder above the app), the state of the app, the usage caps, and whether the deployment serves.
+Every way asks it: a request, a start, the sweep, a new workload token, the runtime API, a call between apps, a
+binding token, the scheduled jobs, and the gateway's questions about a deployment, an agent and a report.
+
+| The app | What happens |
+|---|---|
+| goes to the trash | its instances (live and previews) stop at once; no request, start or token from that moment |
+| is restored | it starts at the next visit |
+| is purged | the purge first stops every instance, and deletes the rows only after that |
+| is in a space over the cap for previews | its previews stop, the live version goes on |
+| is in a space over the cap of the space | everything stops, also an app that has only previews or that is restored then |
+
+- The slots in the database say what runs, so a server that started later stops it too. When a stop fails, the
+  sweep of every server (every 30 s) tries again.
+- **A purge waits for the runtime.** While it does not answer, or a start is under way, the purge fails and the
+  platform delivers it again (after 10 s, later up to an hour). The rows are the note of what still runs. The app
+  is gone for everybody during that time, and it serves nothing.
+- **When the database does not answer**, an instance that runs still gets requests for 30 s after the last
+  answer. Nothing starts, wakes or stops, and a token renewal is tried again while the old token holds. Every
+  other way refuses with an error.
+- The cost: a warm request through the gateway makes three small reads, as before. A token renewal makes three
+  instead of two, once in five minutes for each instance.
+
 **Two versions of an app at a release.** Postgres keeps one password per role. So each password belongs
 to a deployment, and a binding has a second role that is made when a new version starts while the
 password of the old one still works. The start of the new version leaves the old one its password; when

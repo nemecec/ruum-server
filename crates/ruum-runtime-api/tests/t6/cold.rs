@@ -313,7 +313,7 @@ async fn cold_world_with(caps: Caps, core_wait: Duration) -> Cold {
         });
         let driver: Arc<dyn RuntimeDriver> = d.clone();
         s.sandboxes = Some(Arc::new(
-            SandboxDirectory::new(s.apps.store().clone(), driver, locator)
+            SandboxDirectory::new(s.run_gate(), driver, locator)
                 .with_spec_maker(spec)
                 .with_wait(core_wait),
         ));
@@ -989,6 +989,8 @@ async fn a_usage_cap_stops_calls_between_apps() {
     let core = RuntimeApiService::new(&services);
     let a = core.call_api(&question).await.unwrap();
     assert!(matches!(a, ApiCallAnswer::OverLimit), "{a:?}");
+    // Nor does the calling app serve: it gets no token for its binding (card TRASHSTOP).
+    assert!(core.serving(&question.caller).await.unwrap().is_none());
     services.usage = open;
     let core = RuntimeApiService::new(&services);
     let a = core.call_api(&question).await.unwrap();

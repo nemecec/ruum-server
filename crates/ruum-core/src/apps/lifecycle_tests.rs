@@ -39,6 +39,7 @@ const URL: &str = "https://ruum.test";
 struct World {
     s: Services,
     team: Tenant,
+    owner: UserId,
     member: UserId,
     folder: NodeId,
 }
@@ -107,6 +108,7 @@ async fn world() -> World {
     World {
         s,
         team,
+        owner: owner.id,
         member: member.id,
         folder,
     }
@@ -1408,4 +1410,107 @@ async fn a_sweep_without_its_lease_deletes_nothing() {
         .await
         .unwrap();
     assert_eq!((sites.indexes_deleted, sites.files_deleted), (1, 1));
+}
+
+/// Card TRASHSTOP: the hooks are in place. The delivery of a trash stops the live instance and the
+/// preview, and a purge deletes the rows of the app only when nothing runs or starts any more.
+#[tokio::test]
+async fn the_trash_and_a_purge_stop_the_instances_of_an_app() {
+    use super::store::{Environment as RecordEnv, SlotClaim};
+    use crate::providers::deliveries::{Backoff, DeliveryWorker};
+    use crate::runtime::{
+        Environment, ImageRef, InstanceId, Limits, SecretValue, ServiceSpec, WorkloadKind,
+        WorkloadSpec,
+    };
+    let (w, _registry) = image_world(roomy()).await;
+    let (t, store) = (w.team.id, w.s.apps.store().clone());
+    let driver = w.s.apps.deps().runtime.clone();
+    let app = w.app("Stops").await;
+    let preview = w.server_preview(app, "stops").await;
+    let image = w.digest(app, preview.id).await;
+    let live = w.publish_live(app, preview.id).await;
+    let preview = w.server_preview(app, "next").await;
+    let identity = |deployment, environment| WorkloadIdentity {
+        tenant: t,
+        app,
+        deployment,
+        environment,
+    };
+    let both = [
+        identity(live.id, Environment::Live),
+        identity(preview.id, Environment::Preview),
+    ];
+    let start = async |identity: WorkloadIdentity| {
+        let image = match identity.environment {
+            Environment::Live => image.clone(),
+            Environment::Preview => w.digest(app, preview.id).await,
+        };
+        let spec = WorkloadSpec {
+            identity,
+            kind: WorkloadKind::Service(ServiceSpec {
+                port: 3000,
+                health: None,
+                idle_timeout: None,
+            }),
+            image: ImageRef::Oci(image),
+            command: Vec::new(),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: SecretValue::new("stops"),
+            limits: Limits {
+                cpu_millis: 100,
+                memory_bytes: 1 << 26,
+                disk_bytes: 1 << 26,
+            },
+            routes: Vec::new(),
+            egress_allow: None,
+        };
+        driver.start(spec).await.unwrap().id
+    };
+    let running = async || {
+        let mut n = 0;
+        for i in &both {
+            n += driver.instances_of(i).await.unwrap().len();
+        }
+        n
+    };
+    // At once: a delivery that failed comes again in the next round.
+    let deliver = async || {
+        let backoff = Backoff {
+            first: Duration::ZERO,
+            max: Duration::ZERO,
+        };
+        DeliveryWorker::new(w.s.typed_nodes.clone(), w.s.providers.clone(), backoff)
+            .run_once(100)
+            .await
+            .unwrap();
+    };
+    deliver().await;
+    for i in both {
+        start(i).await;
+    }
+    assert!(running().await >= 2);
+    w.s.nodes.trash(&w.m(), app, None).await.unwrap();
+    deliver().await;
+    assert_eq!(running().await, 0);
+
+    // The purge: one instance runs, and a start is under way.
+    let left = start(both[0]).await;
+    let claim = SlotClaim {
+        pending: InstanceId::new().0,
+        token: Uuid::now_v7(),
+        lease: Duration::from_secs(600),
+        replaces: None,
+        abandoned: None,
+    };
+    let claimed = store.claim_sandbox_slot(t, preview.id, RecordEnv::Preview, claim);
+    assert!(claimed.await.unwrap().is_none());
+    w.s.nodes.purge(&ctx(t, w.owner), app).await.unwrap();
+    deliver().await;
+    assert_eq!(running().await, 0, "{left:?}");
+    assert!(store.get_app(t, app).await.unwrap().is_some());
+    let ended = store.abandon_sandbox_start(t, preview.id, RecordEnv::Preview, claim.token);
+    ended.await.unwrap();
+    deliver().await;
+    assert!(store.get_app(t, app).await.unwrap().is_none());
 }

@@ -392,9 +392,16 @@ impl Provider for WebAppProvider {
                 if let Some(node) = hook.node_id
                     && self.store.get_app(tenant, node).await?.is_some()
                 {
-                    // The bindings end first: a trashed app keeps no grant (card B-1).
+                    // The instances stop (card TRASHSTOP) and the bindings end first: a trashed app
+                    // keeps no grant (card B-1). One hook that fails does not hold back the next.
+                    let mut failed = None;
                     for h in self.lifecycle_hooks() {
-                        h.app_trashed(tenant, node).await?;
+                        if let Err(e) = h.app_trashed(tenant, node).await {
+                            failed.get_or_insert(e);
+                        }
+                    }
+                    if let Some(e) = failed {
+                        return Err(e);
                     }
                     let observed = self.desired(tenant, node).await?;
                     self.report(

@@ -5698,7 +5698,7 @@ impl SmallNode {
             Box::pin(async move { Some(spec) })
         });
         SandboxDirectory::new(
-            self.store.clone(),
+            ruum_core::apps::run_gate::RunGate::uncapped(self.store.clone()),
             self.w.driver(Arc::new(MemoryUsage::new())),
             Arc::new(|_| {
                 Some(Upstream {
