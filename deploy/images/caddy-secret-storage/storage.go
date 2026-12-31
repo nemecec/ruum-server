@@ -10,7 +10,8 @@
 //     rules and two keys never share a name; the key itself is in an annotation;
 //   - errors are returned, never dropped; a missing key is fs.ErrNotExist, as certmagic wants;
 //   - a lock is a Lease with a holder token per Lock call, renewed while held, taken over only
-//     when it expired, with optimistic concurrency (resourceVersion) on every update.
+//     when it expired, with optimistic concurrency (resourceVersion) on every update. Inside one
+//     pod a lock has one holder until its Unlock, also when its Lease expired in between.
 //
 // Caddyfile:
 //
@@ -67,6 +68,10 @@ var (
 	leaseDuration = 60 * time.Second
 	renewEvery    = 20 * time.Second
 	lockPoll      = 2 * time.Second
+	// renewTimeout ends one try to renew a Lease, so that a connection that hangs leaves time for
+	// more tries before the Lease expires. apiTimeout ends every other call.
+	renewTimeout = 10 * time.Second
+	apiTimeout   = 15 * time.Second
 )
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
@@ -88,11 +93,15 @@ type Storage struct {
 	locks map[string]*heldLock
 }
 
+// heldLock is a lock name that one caller in this pod has: first while it waits for the Lease,
+// then while it holds it. released is closed when the name is free again in this pod.
 type heldLock struct {
-	lease string
-	token string
-	stop  context.CancelFunc
-	done  chan struct{}
+	lease    string
+	token    string
+	released chan struct{}
+	// Set once the Lease is held.
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 // CaddyModule returns the module information.
@@ -111,13 +120,18 @@ func (s *Storage) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("kubernetes_secret storage: no in-cluster config: %w", err)
 		}
-		client, err := kubernetes.NewForConfig(config)
-		if err != nil {
+		if s.client, err = newClient(config); err != nil {
 			return fmt.Errorf("kubernetes_secret storage: client: %w", err)
 		}
-		s.client = client
 	}
 	return s.setup()
+}
+
+// newClient makes the client of the Kubernetes API. Without a timeout, a call over a connection
+// that hangs would hold a certificate order for ever.
+func newClient(config *rest.Config) (kubernetes.Interface, error) {
+	config.Timeout = apiTimeout
+	return kubernetes.NewForConfig(config)
 }
 
 // setup fills the defaults that need no API call.
@@ -202,10 +216,23 @@ func (s *Storage) Store(ctx context.Context, key string, value []byte) error {
 		Data: map[string][]byte{dataKey: value},
 	}
 	secrets := s.client.CoreV1().Secrets(s.Namespace)
-	_, err := secrets.Create(ctx, secret, metav1.CreateOptions{})
-	if err == nil || !apierrors.IsAlreadyExists(err) {
-		return err
+	// Another pod can delete the Secret between the Create and the Update: then create it again.
+	var err error
+	for range 5 {
+		_, err = secrets.Create(ctx, secret, metav1.CreateOptions{})
+		if err == nil || !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		if err = s.replace(ctx, secret); !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
+	return err
+}
+
+// replace writes the value and the marks of secret into the Secret of that name.
+func (s *Storage) replace(ctx context.Context, secret *corev1.Secret) error {
+	secrets := s.client.CoreV1().Secrets(s.Namespace)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := secrets.Get(ctx, secret.Name, metav1.GetOptions{})
 		if err != nil {
@@ -214,9 +241,13 @@ func (s *Storage) Store(ctx context.Context, key string, value []byte) error {
 		if current.Annotations == nil {
 			current.Annotations = map[string]string{}
 		}
-		current.Annotations[keyAnnotation] = key
-		current.Annotations[modifiedAnnotation] = now
-		current.Data = map[string][]byte{dataKey: value}
+		if current.Labels == nil {
+			current.Labels = map[string]string{}
+		}
+		current.Labels[managedLabel] = managedValue
+		current.Annotations[keyAnnotation] = secret.Annotations[keyAnnotation]
+		current.Annotations[modifiedAnnotation] = secret.Annotations[modifiedAnnotation]
+		current.Data = secret.Data
 		_, err = secrets.Update(ctx, current, metav1.UpdateOptions{})
 		return err
 	})
@@ -454,93 +485,140 @@ func (s *Storage) tryAcquire(ctx context.Context, lock, name, token string) (boo
 // Lock blocks until it holds the lock name, or ctx ends.
 func (s *Storage) Lock(ctx context.Context, name string) error {
 	name = cleanKey(name)
-	lease := leaseName(name)
-	token := s.holder + "/" + randomToken()
+	held, err := s.reserve(ctx, name)
+	if err != nil {
+		return err
+	}
 	for {
-		got, err := s.tryAcquire(ctx, name, lease, token)
+		got, err := s.tryAcquire(ctx, name, held.lease, held.token)
 		if err != nil {
+			s.free(name, held)
 			return fmt.Errorf("lock %q: %w", name, err)
 		}
 		if got {
 			renewCtx, stop := context.WithCancel(context.Background())
-			held := &heldLock{lease: lease, token: token, stop: stop, done: make(chan struct{})}
-			go s.renew(renewCtx, held)
 			s.mu.Lock()
-			s.locks[name] = held
+			held.stop, held.done = stop, make(chan struct{})
 			s.mu.Unlock()
+			go s.renew(renewCtx, held, renewEvery, lockPoll, renewTimeout)
 			return nil
 		}
 		select {
 		case <-ctx.Done():
+			s.free(name, held)
 			return ctx.Err()
 		case <-time.After(lockPoll):
 		}
 	}
 }
 
-// renew keeps a held Lease fresh until Unlock, and stops when another holder took it.
-func (s *Storage) renew(ctx context.Context, held *heldLock) {
+// reserve waits until no other caller in this pod has the lock name, and takes it. A caller whose
+// Lease expired still works until its Unlock; a second one here must not start next to it, and
+// Unlock has only the name to tell them apart.
+func (s *Storage) reserve(ctx context.Context, name string) (*heldLock, error) {
+	for {
+		s.mu.Lock()
+		other := s.locks[name]
+		if other == nil {
+			held := &heldLock{lease: leaseName(name), token: s.holder + "/" + randomToken(), released: make(chan struct{})}
+			s.locks[name] = held
+			s.mu.Unlock()
+			return held, nil
+		}
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-other.released:
+		}
+	}
+}
+
+// free lets the next caller in this pod take the lock name.
+func (s *Storage) free(name string, held *heldLock) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.locks, name)
+	close(held.released)
+}
+
+// renew keeps a held Lease fresh until Unlock, and stops when another holder took it. A try that
+// failed is repeated after retry: the Lease ends leaseDuration after the last good one. One try
+// takes at most timeout.
+func (s *Storage) renew(ctx context.Context, held *heldLock, every, retry, timeout time.Duration) {
 	defer close(held.done)
-	leases := s.client.CoordinationV1().Leases(s.Namespace)
-	ticker := time.NewTicker(renewEvery)
-	defer ticker.Stop()
+	wait := every
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(wait):
 		}
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			current, err := leases.Get(ctx, held.lease, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != held.token {
-				return errLost
-			}
-			now := metav1.NowMicro()
-			current.Spec.RenewTime = &now
-			_, err = leases.Update(ctx, current, metav1.UpdateOptions{})
-			return err
-		})
+		err := s.renewOnce(ctx, held, timeout)
 		if errors.Is(err, errLost) || apierrors.IsNotFound(err) {
 			s.logger.Warn("a storage lock was lost", zap.String("lease", held.lease))
 			return
 		}
+		wait = every
 		if err != nil && ctx.Err() == nil {
+			wait = retry
 			s.logger.Warn("renewing a storage lock failed", zap.String("lease", held.lease), zap.Error(err))
 		}
 	}
 }
 
+func (s *Storage) renewOnce(ctx context.Context, held *heldLock, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	leases := s.client.CoordinationV1().Leases(s.Namespace)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := leases.Get(ctx, held.lease, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != held.token {
+			return errLost
+		}
+		now := metav1.NowMicro()
+		current.Spec.RenewTime = &now
+		_, err = leases.Update(ctx, current, metav1.UpdateOptions{})
+		return err
+	})
+}
+
 var errLost = errors.New("lock held by another holder")
 
-// Unlock releases the lock name if this storage holds it.
+// Unlock releases the lock name if this storage holds it. It also works when ctx has ended: a
+// Lease that stays would hold up every other pod until it expires.
 func (s *Storage) Unlock(ctx context.Context, name string) error {
 	name = cleanKey(name)
 	s.mu.Lock()
-	held, ok := s.locks[name]
-	delete(s.locks, name)
-	s.mu.Unlock()
-	if !ok {
+	held := s.locks[name]
+	if held == nil || held.stop == nil {
+		s.mu.Unlock()
 		return fmt.Errorf("unlock %q: not held here", name)
 	}
-	held.stop()
+	stop := held.stop
+	held.stop = nil // a second Unlock finds nothing to release
+	s.mu.Unlock()
+	defer s.free(name, held)
+	stop()
 	<-held.done
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apiTimeout)
+	defer cancel()
 	leases := s.client.CoordinationV1().Leases(s.Namespace)
-	current, err := leases.Get(ctx, held.lease, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("unlock %q: %w", name, err)
-	}
-	if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != held.token {
-		return nil // expired and taken over: not ours to delete
-	}
-	uid, version := current.UID, current.ResourceVersion
-	err = leases.Delete(ctx, held.lease, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version},
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := leases.Get(ctx, held.lease, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != held.token {
+			return nil // expired and taken over: not ours to delete
+		}
+		uid, version := current.UID, current.ResourceVersion
+		return leases.Delete(ctx, held.lease, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version},
+		})
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("unlock %q: %w", name, err)
