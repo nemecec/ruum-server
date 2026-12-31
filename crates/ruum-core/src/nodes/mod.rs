@@ -549,6 +549,20 @@ pub trait NodeStore: Send + Sync {
         let _ = held;
         self.copy(ctx, id, req).await
     }
+    /// [`Self::copy_admitted`] with an atomic source revision check (`if_revision`), checked in
+    /// the same lock or transaction as the copy. Fails with `precondition_failed` (`412`) when
+    /// the source changed meanwhile.
+    async fn copy_admitted_if_revision(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&large::Admission>,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
+        let _ = if_revision;
+        self.copy_admitted(ctx, id, req, held).await
+    }
     /// Moves a node (and its subtree) to the trash. `if_revision` is the `If-Match` revision.
     async fn trash(
         &self,

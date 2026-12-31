@@ -389,8 +389,26 @@ impl MemoryNodeStore {
         head: Option<VersionId>,
         size: i64,
     ) -> Result<Node> {
+        self.set_head_if_revision(ctx, id, head, size, None)
+    }
+
+    /// [`Self::set_head`] checked atomically against `if_revision` under the store lock.
+    pub fn set_head_if_revision(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        head: Option<VersionId>,
+        size: i64,
+        if_revision: Option<i64>,
+    ) -> Result<Node> {
         let mut st = self.st();
         let row = st.row_mut(ctx.tenant, id)?;
+        if if_revision.is_some() {
+            if row.node.trashed_at.is_some() {
+                return Err(Error::not_found("node"));
+            }
+            rules::check_revision(&row.node, if_revision)?;
+        }
         if row.node.kind != NodeKind::File && row.node.kind != NodeKind::Typed {
             return Err(rules::invalid("only files and typed nodes have content"));
         }
@@ -813,6 +831,24 @@ impl crate::versions::HeadUpdate for MemoryNodeStore {
         size_bytes: i64,
     ) -> Result<Node> {
         MemoryNodeStore::set_head(self, ctx, node, Some(version), size_bytes)
+    }
+
+    async fn set_head_if_revision(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: VersionId,
+        size_bytes: i64,
+        if_revision: Option<i64>,
+    ) -> Result<Node> {
+        MemoryNodeStore::set_head_if_revision(
+            self,
+            ctx,
+            node,
+            Some(version),
+            size_bytes,
+            if_revision,
+        )
     }
 }
 
@@ -1486,9 +1522,22 @@ impl NodeStore for MemoryNodeStore {
         req: CopyRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
+        self.copy_admitted_if_revision(ctx, id, req, held, None)
+            .await
+    }
+
+    async fn copy_admitted_if_revision(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&Admission>,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        self.live(ctx.tenant, id)?;
+        let src0 = self.live(ctx.tenant, id)?;
+        rules::check_revision(&src0.node, if_revision)?;
         self.require(ctx, id, Role::View).await?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx.tenant, req.parent_id)?;
@@ -1568,6 +1617,10 @@ impl NodeStore for MemoryNodeStore {
         let mut made: Vec<(Node, NodeId)> = Vec::new();
         {
             let mut st = self.st();
+            if if_revision.is_some() {
+                let src = st.live(ctx.tenant, id)?;
+                rules::check_revision(&src.node, if_revision)?;
+            }
             st.live(ctx.tenant, req.parent_id)?;
             let taken = st.taken(ctx.tenant, req.parent_id, None);
             let root_name = rules::pick_name(

@@ -5,6 +5,7 @@
 
 use crate::error::fs_error;
 use crate::fs::Meta;
+use axum::http::StatusCode;
 use bytes::{Buf, Bytes};
 use dav_server::fs::{DavFile, DavMetaData, FsError, FsFuture, FsResult};
 use futures::stream::BoxStream;
@@ -12,6 +13,7 @@ use futures::{FutureExt, StreamExt};
 use ruum_core::Services;
 use ruum_core::actor::Context;
 use ruum_core::blobs::{ByteRange, ChunkRef, ChunkingParams, Hash, NewUpload, UploadTarget};
+use ruum_core::error::ErrorCode;
 use ruum_core::ids::TenantId;
 use ruum_core::nodes::{Node, OnConflict};
 use ruum_core::tenants::Plan;
@@ -19,6 +21,7 @@ use ruum_core::tenants::limits::{plan_limits, tenant_limits};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
@@ -413,6 +416,14 @@ pub(crate) struct Writer {
     spool_dir: Option<PathBuf>,
     /// Reservation against the shared WebDAV spool budget.
     spool_guard: Option<SpoolGuard>,
+    /// Atomic node revision precondition enforced at commit time.
+    if_revision: Option<i64>,
+    /// True when conditional headers required the target to exist (`If-Match`).
+    require_exists: bool,
+    /// True when conditional headers required the target not to exist (`If-None-Match`).
+    require_absent: bool,
+    /// Shared status override for reporting `412 Precondition Failed` out of `dav-server`.
+    override_status: Option<Arc<AtomicU16>>,
     spool: Option<tokio::fs::File>,
     written: u64,
     done: Option<Node>,
@@ -436,6 +447,10 @@ pub(crate) struct WriteOpts {
     pub max_quota: Option<u64>,
     pub spool_dir: Option<PathBuf>,
     pub spool_guard: Option<SpoolGuard>,
+    pub if_revision: Option<i64>,
+    pub require_exists: bool,
+    pub require_absent: bool,
+    pub override_status: Option<Arc<AtomicU16>>,
 }
 
 impl Writer {
@@ -466,6 +481,10 @@ impl Writer {
                 max_quota: Some(0),
                 spool_dir: None,
                 spool_guard: None,
+                if_revision: None,
+                require_exists: false,
+                require_absent: false,
+                override_status: None,
             },
         );
         w.done = Some(node);
@@ -483,10 +502,20 @@ impl Writer {
             may_join: true,
             spool_dir: opts.spool_dir,
             spool_guard: opts.spool_guard,
+            if_revision: opts.if_revision,
+            require_exists: opts.require_exists,
+            require_absent: opts.require_absent,
+            override_status: opts.override_status,
             spool: None,
             written: 0,
             done: None,
             started: SystemTime::now(),
+        }
+    }
+
+    fn record_precondition_failed(&self) {
+        if let Some(slot) = &self.override_status {
+            slot.store(StatusCode::PRECONDITION_FAILED.as_u16(), Ordering::Release);
         }
     }
 
@@ -629,16 +658,31 @@ impl Writer {
                         .map_err(|e| fs_error(&e))?;
                 }
             }
-            // `dav-server` checks `If-Match` before the body is read. A save that came meanwhile
-            // must stay in the history, so this one does not join it (card FILES-SAFE, FILES-5).
-            // The revision changes with every save, also a joined one.
+            // Check `if_revision` atomically in the commit step when conditional headers constrain
+            // the target, and pass `seen` so an unconditional concurrent save stays in the history
+            // (card FILES-SAFE, FILES-5).
             let seen = match &self.target {
                 Target::Existing(n) => Some(n.revision),
                 Target::New { .. } => None,
             };
-            t.complete_upload_since(&self.ctx, upload.id, seen)
+            t.complete_upload_checked(&self.ctx, upload.id, seen, self.if_revision)
                 .await
-                .map_err(|e| fs_error(&e))
+                .map_err(|e| {
+                    let is_precondition = matches!(
+                        &e,
+                        ruum_core::Error::Api(api)
+                            if matches!(
+                                api.code,
+                                ErrorCode::PreconditionFailed | ErrorCode::VersionMismatch
+                            ) || (api.code == ErrorCode::NameTaken && self.require_absent)
+                                || (api.code == ErrorCode::NotFound
+                                    && (self.require_exists || self.if_revision.is_some()))
+                    );
+                    if is_precondition {
+                        self.record_precondition_failed();
+                    }
+                    fs_error(&e)
+                })
         }
         .await;
         // The temporary spool file has been closed; release the spool budget now.
@@ -794,6 +838,7 @@ pub(crate) async fn copy_content(
     from: &Node,
     to: Node,
     opts: WriteOpts,
+    if_src_revision: Option<i64>,
 ) -> FsResult<Node> {
     let mut w = Writer::existing(s.clone(), ctx.clone(), to, opts);
     w.may_join = false;
@@ -809,6 +854,18 @@ pub(crate) async fn copy_content(
         }
     } else {
         w.expected = Some(0);
+    }
+    if let Some(expected_rev) = if_src_revision {
+        let current = s.nodes.get(ctx, from.id).await.map_err(|e| {
+            if matches!(&e, ruum_core::Error::Api(api) if api.code == ErrorCode::NotFound) {
+                w.record_precondition_failed();
+            }
+            fs_error(&e)
+        })?;
+        if current.revision != expected_rev {
+            w.record_precondition_failed();
+            return Err(FsError::GeneralFailure);
+        }
     }
     w.commit().await?;
     w.into_node().ok_or(FsError::GeneralFailure)
@@ -984,6 +1041,10 @@ mod tests {
                 max_quota: Some(16),
                 spool_dir: None,
                 spool_guard: Some(guard),
+                if_revision: None,
+                require_exists: false,
+                require_absent: false,
+                override_status: None,
             },
         );
         assert!(writer.write(&[b'a'; 10]).await.is_ok());

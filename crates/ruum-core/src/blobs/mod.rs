@@ -483,6 +483,20 @@ pub trait Transfers: Send + Sync {
         id: UploadId,
         seen: Option<i64>,
     ) -> Result<crate::journal::Written<(Node, Version)>>;
+    /// [`Self::complete_upload_since`] with an atomic node revision precondition (`if_revision`):
+    /// checked in the same step as committing the new version. When `if_revision` is `Some(r)`
+    /// and the file's revision is no longer `r`, fails with `precondition_failed` (`412`) and
+    /// writes nothing.
+    async fn complete_upload_checked(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+        if_revision: Option<i64>,
+    ) -> Result<crate::journal::Written<(Node, Version)>> {
+        let _ = if_revision;
+        self.complete_upload_since(ctx, id, seen).await
+    }
     async fn abort_upload(&self, ctx: &Context, id: UploadId) -> Result<()>;
     /// Opens a version (the head version when `version` is `None`) for reading. Needs `view`.
     /// A range past the end fails with `range_not_satisfiable`; an end past the end is cut.

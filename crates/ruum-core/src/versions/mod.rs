@@ -99,6 +99,21 @@ pub trait HeadUpdate: Send + Sync {
         version: VersionId,
         size_bytes: i64,
     ) -> Result<Node>;
+
+    /// [`Self::set_head`] checked atomically against the node's current revision. When
+    /// `if_revision` is `Some(r)` and the live node's revision is not `r`, fails with
+    /// `precondition_failed` (`412`) and changes nothing.
+    async fn set_head_if_revision(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: VersionId,
+        size_bytes: i64,
+        if_revision: Option<i64>,
+    ) -> Result<Node> {
+        let _ = if_revision;
+        self.set_head(ctx, node, version, size_bytes).await
+    }
 }
 
 /// Version history of nodes.

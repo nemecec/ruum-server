@@ -53,6 +53,17 @@ pub struct ToolSpec {
     /// offer the tool (decision 0004-22).
     #[serde(default)]
     pub planned: bool,
+    /// Whether the answer can carry text written by another person or system.
+    #[serde(default)]
+    pub untrusted_output: bool,
+    /// Behavior hints from `contracts/mcp/tools.yaml`. Non-GET tools default to destructive and
+    /// non-idempotent unless the contract states otherwise.
+    #[serde(default)]
+    pub destructive: Option<bool>,
+    #[serde(default)]
+    pub idempotent: Option<bool>,
+    #[serde(default)]
+    pub open_world: Option<bool>,
     pub description: String,
     pub notes: Option<String>,
     /// Upper case: `GET`, `POST`, ...
@@ -72,15 +83,26 @@ impl ToolSpec {
             None => self.description.clone(),
         };
         let read_only = self.method == "GET";
-        let destructive = matches!(
-            self.name.as_str(),
-            "purge_node" | "empty_trash" | "delete_tag" | "remove_grant" | "revoke_share_link"
-        ) || self.method == "DELETE";
+        let destructive = if read_only {
+            false
+        } else {
+            self.destructive.unwrap_or(true)
+        };
+        let idempotent = if read_only {
+            true
+        } else {
+            self.idempotent.unwrap_or(self.method == "DELETE")
+        };
+        let open_world = if read_only {
+            false
+        } else {
+            self.open_world.unwrap_or(false)
+        };
         let annotations = ToolAnnotations::new()
             .read_only(read_only)
-            .destructive(!read_only && destructive)
-            .idempotent(matches!(self.method.as_str(), "GET" | "PUT" | "DELETE"))
-            .open_world(false);
+            .destructive(destructive)
+            .idempotent(idempotent)
+            .open_world(open_world);
         Tool::new(
             self.name.clone(),
             description,

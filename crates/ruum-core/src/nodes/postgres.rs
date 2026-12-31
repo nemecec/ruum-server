@@ -1878,9 +1878,22 @@ impl NodeStore for PgNodeStore {
         req: CopyRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
+        self.copy_admitted_if_revision(ctx, id, req, held, None)
+            .await
+    }
+
+    async fn copy_admitted_if_revision(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: CopyRequest,
+        held: Option<&Admission>,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
         let wanted = req.name.as_deref().map(validate_name).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        self.live(ctx, id).await?;
+        let src0 = self.live(ctx, id).await?;
+        rules::check_revision(&src0.node, if_revision)?;
         self.require(ctx, id, Role::View).await?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx, req.parent_id).await?;
@@ -1948,6 +1961,10 @@ impl NodeStore for PgNodeStore {
             t
         };
         load_live(&mut t.tx, ctx.tenant, req.parent_id).await?;
+        if if_revision.is_some() {
+            let src = load_live(&mut t.tx, ctx.tenant, id).await?;
+            rules::check_revision(&src.node, if_revision)?;
+        }
         let root_name = pick_name(
             &mut t.tx,
             ctx.tenant,

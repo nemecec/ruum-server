@@ -20,6 +20,8 @@ use tower::ServiceExt as _;
 
 /// The largest file that `read_file` returns inline (bytes before base64).
 pub const MAX_INLINE_READ: usize = 4 * 1024 * 1024;
+/// The largest base64 string that can decode to [`ruum_core::blobs::MAX_PUT_CONTENT_BYTES`].
+pub const MAX_BASE64_WRITE: usize = ruum_core::blobs::MAX_PUT_CONTENT_BYTES.div_ceil(3) * 4;
 /// The largest JSON answer a tool takes from the API.
 const MAX_JSON_ANSWER: usize = 16 * 1024 * 1024;
 
@@ -41,7 +43,11 @@ pub async fn call(
 ) -> CallToolResult {
     let req = match build_request(caller, spec, args) {
         Ok(r) => r,
-        Err(e) => return error_result(&e, StatusCode::BAD_REQUEST),
+        Err(e) => {
+            let status =
+                StatusCode::from_u16(e.code.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+            return error_result(&e, status);
+        }
     };
     let res = match api.clone().oneshot(req).await {
         Ok(r) => r,
@@ -71,6 +77,16 @@ pub fn build_request(
         let text = scalar(&p.prop, &value)?;
         match p.location {
             ParamIn::Path => {
+                let is_uuid = spec
+                    .input_schema
+                    .get("properties")
+                    .and_then(|props| props.get(&p.prop))
+                    .and_then(|s| s.get("format"))
+                    .and_then(Value::as_str)
+                    == Some("uuid");
+                if is_uuid && uuid::Uuid::parse_str(&text).is_err() {
+                    return Err(invalid(&p.prop, "must be a UUID"));
+                }
                 let encoded = if p.name == "path" {
                     // A node path spans segments: encode each name, keep the slashes.
                     text.trim_matches('/')
@@ -139,10 +155,23 @@ pub fn build_request(
                 Some(_) => return Err(invalid("encoding", "must be utf8 or base64")),
             };
             let bytes = match encoding.as_str() {
-                "utf8" => content.into_bytes(),
-                "base64" => BASE64
-                    .decode(content.trim())
-                    .map_err(|_| invalid("content", "is not valid base64"))?,
+                "utf8" => {
+                    if content.len() > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
+                        return Err(write_too_large());
+                    }
+                    content.into_bytes()
+                }
+                "base64" => {
+                    let trimmed = content.trim();
+                    check_base64_size(trimmed)?;
+                    let decoded = BASE64
+                        .decode(trimmed)
+                        .map_err(|_| invalid("content", "is not valid base64"))?;
+                    if decoded.len() > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
+                        return Err(write_too_large());
+                    }
+                    decoded
+                }
                 _ => return Err(invalid("encoding", "must be utf8 or base64")),
             };
             if !headers.iter().any(|(n, _)| n == header::CONTENT_TYPE) {
@@ -201,6 +230,36 @@ fn invalid(prop: &str, what: &str) -> ApiError {
         format!("argument `{prop}` {what}"),
     )
     .with_hint("see the input schema of the tool in tools/list")
+}
+
+fn write_too_large() -> ApiError {
+    ApiError::new(
+        ErrorCode::PayloadTooLarge,
+        format!(
+            "the content is larger than {} bytes",
+            ruum_core::blobs::MAX_PUT_CONTENT_BYTES
+        ),
+    )
+    .with_hint("for larger files use the REST upload operations or the ruum CLI")
+}
+
+/// Refuses base64 content whose decoded size exceeds [`ruum_core::blobs::MAX_PUT_CONTENT_BYTES`]
+/// before decoding.
+fn check_base64_size(trimmed: &str) -> Result<(), ApiError> {
+    if trimmed.len() > MAX_BASE64_WRITE {
+        return Err(write_too_large());
+    }
+    let pad = trimmed
+        .bytes()
+        .rev()
+        .take(2)
+        .take_while(|&b| b == b'=')
+        .count();
+    let est = (trimmed.len() / 4) * 3;
+    if est.saturating_sub(pad) > ruum_core::blobs::MAX_PUT_CONTENT_BYTES {
+        return Err(write_too_large());
+    }
+    Ok(())
 }
 
 /// A path, query or header value as text.
@@ -290,11 +349,25 @@ async fn to_result(spec: &ToolSpec, res: axum::response::Response) -> CallToolRe
         return success(v);
     }
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(v) => success(v),
-        Err(_) => success(json!({
-            "status": status.as_u16(),
-            "text": String::from_utf8_lossy(&bytes),
-        })),
+        Ok(mut v) => {
+            if spec.untrusted_output
+                && let Value::Object(ref mut map) = v
+            {
+                map.entry("content_trust".to_string())
+                    .or_insert_with(|| Value::String("untrusted".to_string()));
+            }
+            success(v)
+        }
+        Err(_) => {
+            let mut v = json!({
+                "status": status.as_u16(),
+                "text": String::from_utf8_lossy(&bytes),
+            });
+            if spec.untrusted_output {
+                v["content_trust"] = json!("untrusted");
+            }
+            success(v)
+        }
     }
 }
 
@@ -321,6 +394,7 @@ fn file_result(
         None => ("base64", BASE64.encode(bytes)),
     };
     let meta = json!({
+        "content_trust": "untrusted",
         "encoding": encoding,
         "size": bytes.len(),
         "version": h("ruum-version"),
@@ -361,7 +435,11 @@ fn error_result_with(
     retry_after: Option<u64>,
     reference: Option<&str>,
 ) -> CallToolResult {
-    let mut body = json!({ "error": e, "status": status.as_u16() });
+    let mut body = json!({
+        "error": e,
+        "status": status.as_u16(),
+        "content_trust": "untrusted",
+    });
     let mut text = format!("{}: {}", e.code.as_str(), e.message);
     if let Some(h) = &e.hint {
         text.push_str(&format!("\nhint: {h}"));
@@ -425,15 +503,16 @@ mod tests {
     #[test]
     fn path_query_and_headers_go_to_their_places() {
         let c = Catalog::load();
+        let id = uuid::Uuid::now_v7().to_string();
         let spec = c.get("rename_node").unwrap();
         let req = build_request(
             &caller(),
             spec,
-            args(json!({"node_id": "a b", "if_match": "\"3\"", "body": {"name": "x"}})),
+            args(json!({"node_id": id, "if_match": "\"3\"", "body": {"name": "x"}})),
         )
         .unwrap();
         assert_eq!(req.method(), Method::POST);
-        assert_eq!(req.uri().path(), "/v1/nodes/a%20b/rename");
+        assert_eq!(req.uri().path(), format!("/v1/nodes/{id}/rename"));
         assert_eq!(req.headers()["if-match"], "\"3\"");
         assert_eq!(req.headers()["authorization"], "Bearer tok");
         assert!(
@@ -443,6 +522,18 @@ mod tests {
                 .starts_with("mcp-")
         );
         assert_eq!(req.headers()["content-type"], "application/json");
+
+        let spec = c.get("rotate_app_secret").unwrap();
+        let req = build_request(
+            &caller(),
+            spec,
+            args(json!({"node_id": id, "secret_name": "a b"})),
+        )
+        .unwrap();
+        assert_eq!(
+            req.uri().path(),
+            format!("/v1/apps/{id}/secrets/a%20b/rotate")
+        );
 
         let spec = c.get("search_nodes").unwrap();
         let req =
@@ -456,11 +547,16 @@ mod tests {
     fn a_read_query_has_no_idempotency_key() {
         let c = Catalog::load();
         let spec = c.get("query_database").unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
         let has_key = |body: Value| {
-            build_request(&caller(), spec, args(json!({"node_id": "n", "body": body})))
-                .unwrap()
-                .headers()
-                .contains_key(ruum_api::IDEMPOTENCY_HEADER)
+            build_request(
+                &caller(),
+                spec,
+                args(json!({"node_id": id, "body": body})),
+            )
+            .unwrap()
+            .headers()
+            .contains_key(ruum_api::IDEMPOTENCY_HEADER)
         };
         assert!(!has_key(json!({"sql": "select 1"})));
         assert!(!has_key(json!({"sql": "select 1", "mode": "read"})));
@@ -489,10 +585,11 @@ mod tests {
     fn write_file_sends_raw_bytes() {
         let c = Catalog::load();
         let spec = c.get("write_file").unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
         let req = build_request(
             &caller(),
             spec,
-            args(json!({"node_id": "n", "content": "AAEC", "encoding": "base64"})),
+            args(json!({"node_id": id, "content": "AAEC", "encoding": "base64"})),
         )
         .unwrap();
         assert_eq!(req.method(), Method::PUT);
@@ -500,10 +597,68 @@ mod tests {
         let err = build_request(
             &caller(),
             spec,
-            args(json!({"node_id": "n", "content": "%%%", "encoding": "base64"})),
+            args(json!({"node_id": id, "content": "%%%", "encoding": "base64"})),
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+
+    /// Rule: `write_file` checks the content size before decoding base64 or accepting UTF-8.
+    #[test]
+    fn write_file_checks_size_before_decoding() {
+        let c = Catalog::load();
+        let spec = c.get("write_file").unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        // Oversized invalid base64: fails with PayloadTooLarge rather than ValidationFailed,
+        // confirming the size check runs before base64 decoding.
+        let over_b64 = "!".repeat(MAX_BASE64_WRITE + 4);
+        let err = build_request(
+            &caller(),
+            spec,
+            args(json!({"node_id": id, "content": over_b64, "encoding": "base64"})),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+
+        // Exact boundary + 1 byte decoded (same encoded length as max, without `=` padding).
+        let boundary_over = "A".repeat(MAX_BASE64_WRITE);
+        let err = build_request(
+            &caller(),
+            spec,
+            args(json!({"node_id": id, "content": boundary_over, "encoding": "base64"})),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+
+        // Oversized UTF-8 content.
+        let over_utf8 = "a".repeat(ruum_core::blobs::MAX_PUT_CONTENT_BYTES + 1);
+        let err = build_request(
+            &caller(),
+            spec,
+            args(json!({"node_id": id, "content": over_utf8, "encoding": "utf8"})),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+    }
+
+    /// Rule: UUID path parameters are validated before URI substitution.
+    #[test]
+    fn uuid_path_parameters_reject_non_uuids() {
+        let c = Catalog::load();
+        let spec = c.get("get_node").unwrap();
+        let err = build_request(&caller(), spec, args(json!({"node_id": "root"}))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+
+    /// Rule: `read_file` marks its answer with `content_trust: untrusted`.
+    #[test]
+    fn read_file_marks_content_trust_untrusted() {
+        let headers = axum::http::HeaderMap::new();
+        let res = file_result(StatusCode::OK, &headers, b"hello");
+        let structured = res.structured_content.as_ref().expect("structured content");
+        assert_eq!(structured["content_trust"], "untrusted");
+        let text = format!("{:?}", res.content);
+        assert!(text.contains("\"content_trust\":\"untrusted\""), "{text}");
     }
 
     #[test]
@@ -512,8 +667,12 @@ mod tests {
         let spec = c.get("get_node").unwrap();
         let e = build_request(&caller(), spec, args(json!({}))).unwrap_err();
         assert_eq!(e.code, ErrorCode::ValidationFailed);
-        let e =
-            build_request(&caller(), spec, args(json!({"node_id": "x", "zzz": 1}))).unwrap_err();
+        let e = build_request(
+            &caller(),
+            spec,
+            args(json!({"node_id": uuid::Uuid::now_v7().to_string(), "zzz": 1})),
+        )
+        .unwrap_err();
         assert!(e.hint.unwrap().contains("node_id"));
         let e = build_request(&caller(), spec, args(json!({"node_id": {"a": 1}}))).unwrap_err();
         assert_eq!(e.code, ErrorCode::ValidationFailed);

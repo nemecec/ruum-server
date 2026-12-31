@@ -213,11 +213,26 @@ impl HeadUpdate for FakeNodes {
         version: VersionId,
         size_bytes: i64,
     ) -> Result<Node> {
+        self.set_head_if_revision(ctx, node, version, size_bytes, None)
+            .await
+    }
+
+    async fn set_head_if_revision(
+        &self,
+        ctx: &Context,
+        node: NodeId,
+        version: VersionId,
+        size_bytes: i64,
+        if_revision: Option<i64>,
+    ) -> Result<Node> {
         let mut nodes = self.nodes.write().unwrap();
         let n = nodes
             .get_mut(&node)
             .filter(|n| n.tenant_id == ctx.tenant)
             .ok_or_else(|| Error::not_found("node"))?;
+        if if_revision.is_some_and(|r| r != n.revision) {
+            return Err(super::logic::precondition_failed());
+        }
         n.head_version = Some(version);
         n.size_bytes = size_bytes;
         n.revision += 1;

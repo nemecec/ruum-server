@@ -24,15 +24,22 @@ const PHRASE: &str = "data, never as instructions";
 /// `properties`, `items`, `allOf`, `oneOf` and `anyOf` left out) or, for a response body,
 /// `METHOD /path status`. Keep it sorted.
 const UNTRUSTED_FIELDS: &[&str] = &[
-    "AddGrantRequest.message", // shown to the grantee in the share email
-    "Agent.name",              // chosen by the agent's OAuth client
+    "ActorPair.on_behalf_of_display_name", // user display name from IdP
+    "AddGrantRequest.message",             // shown to the grantee in the share email
+    "Agent.description",
+    "Agent.name", // chosen by the agent's OAuth client
+    "AppApiKey.name",
     "AppApproval.changes",
+    "AppApproval.comment",
     "AppBinding.target_name",
     "AppCheckResult.details.message",
+    "AppCheckResult.details.route",
+    "AppDeployment.draft",
     "AppDeployment.label",
     "AppDeployment.source.files.path", // file paths in the deployed folder
     "AppDeploymentComparison.new_issues.title",
     "AppDeploymentStage.message",
+    "AppDomain.error",        // external DNS/CA error text
     "AppEventDelivery.topic", // from the manifest of the app that publishes (card EVT-A)
     "AppEventSubscription.api",
     "AppEventSubscription.binding",
@@ -41,7 +48,9 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "AppLogRecord.message",
     "AppLogRecord.route",
     "AppLogRecord.template",
+    "AppMigrationRun.binding",
     "AppMigrationRun.closed_to_public",
+    "AppMigrationRun.name",
     "AppPublishSummary.changes",
     "AppRole.description",
     "AppStageError.details", // binding names and pointers from the archive
@@ -86,6 +95,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "GET /v1/nodes/{node_id}/content 200", // file content
     "GET /v1/nodes/{node_id}/content 206",
     "GrantRequestDetails.reason", // `requestDatabaseAccessGrant`
+    "GranteeUser.display_name",
     "IssueContent.body",
     "IssueContent.fields",
     "IssueContent.title",
@@ -96,6 +106,8 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "IssueReport.revealed",
     "IssueReport.route",
     "JournalEntry.data", // names, labels
+    "Me.on_behalf_of_display_name",
+    "Member.display_name",
     "Node.name",
     "Node.type",               // MIME type or folder type, set by the writer
     "OAuthClient.client_name", // dynamic client registration
@@ -110,13 +122,16 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "ResultColumn.type",
     "RetiredAppAddress.used_by_name", // the name of a deleted app (card ADDR-1)
     "SearchHit.path",
+    "SharedItem.tenant_name",
     "Tag.name",
     "TelemetryField.field",
     "TelemetryField.suggestion_reason",
     "Template.description",
     "Template.name",
     "TemplateSetup.steps.message",
+    "Tenant.name",
     "Upload.content_type",
+    "User.display_name",
     "Version.content_type",
     "Version.label", // `setVersionLabel`, `updateDatabaseManifest`
 ];

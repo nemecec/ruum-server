@@ -762,6 +762,17 @@ impl Transfers for SaveBeforeOpen {
     ) -> Result<Written<(Node, Version)>> {
         self.inner.complete_upload_since(ctx, id, seen).await
     }
+    async fn complete_upload_checked(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+        if_revision: Option<i64>,
+    ) -> Result<Written<(Node, Version)>> {
+        self.inner
+            .complete_upload_checked(ctx, id, seen, if_revision)
+            .await
+    }
     async fn abort_upload(&self, ctx: &Context, id: UploadId) -> Result<()> {
         self.inner.abort_upload(ctx, id).await
     }
@@ -1716,4 +1727,446 @@ async fn files_are_served_as_sandboxed_attachments() {
     assert_eq!(r.status, StatusCode::MULTI_STATUS);
     assert!(r.header("content-security-policy").starts_with("sandbox"));
     assert_eq!(r.header("x-content-type-options"), "nosniff");
+}
+
+// ------------------------------------------------------------ conditions, self-ops, partial PUT
+
+/// Rule: conditional headers (`If`, `If-Match`, `If-None-Match`, `If-Unmodified-Since`) hold on
+/// DELETE, MOVE and COPY, with strong comparison for `If-Match` and `If`.
+#[tokio::test]
+async fn conditional_headers_hold_on_delete_move_and_copy() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let r = put(&t.app, "/Projects/cond.txt", &auth, b"original").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let etag = r.header("etag");
+    let weak = format!("W/{etag}");
+
+    let failing = [
+        ("if", "([\"wrong-etag\"])"),
+        ("if", "(<DAV:no-lock>)"),
+        ("if", &format!("([{weak}])")),
+        ("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT"),
+        ("if-none-match", "*"),
+        ("if-none-match", &etag),
+        ("if-match", &weak),
+    ];
+
+    for (hdr, val) in failing {
+        let r = send(
+            &t.app,
+            "DELETE",
+            "/Projects/cond.txt",
+            &auth,
+            &[(hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "DELETE with {hdr}: {val}"
+        );
+
+        let r = send(
+            &t.app,
+            "MOVE",
+            "/Projects/cond.txt",
+            &auth,
+            &[("destination", "/Projects/cond-moved.txt"), (hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "MOVE with {hdr}: {val}"
+        );
+
+        let r = send(
+            &t.app,
+            "COPY",
+            "/Projects/cond.txt",
+            &auth,
+            &[("destination", "/Projects/cond-copied.txt"), (hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "COPY with {hdr}: {val}"
+        );
+    }
+
+    // Malformed `If` header returns 400 and changes nothing.
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond.txt",
+        &auth,
+        &[("if", "not-valid-if")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get(&t.app, "/Projects/cond.txt", &auth).await.body,
+        b"original"
+    );
+    assert_eq!(
+        get(&t.app, "/Projects/cond-moved.txt", &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&t.app, "/Projects/cond-copied.txt", &auth).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Matching strong `If-Match` and `If` succeed.
+    let r = send(
+        &t.app,
+        "COPY",
+        "/Projects/cond.txt",
+        &auth,
+        &[
+            ("destination", "/Projects/cond-copied.txt"),
+            ("if-match", &etag),
+        ],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond-copied.txt",
+        &auth,
+        &[("if", "(Not <DAV:no-lock>)")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/cond.txt",
+        &auth,
+        &[("if", &format!("([{etag}])"))],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+}
+
+/// Rule: conditional headers also hold on MKCOL and LOCK (which can create an empty file).
+#[tokio::test]
+async fn conditional_headers_hold_on_mkcol_and_lock() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+    let lock_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>
+<D:locktype><D:write/></D:locktype><D:owner><D:href>client</D:href></D:owner></D:lockinfo>"#;
+
+    for (hdr, val) in [("if-match", "*"), ("if", "(<DAV:no-lock>)")] {
+        let r = send(
+            &t.app,
+            "MKCOL",
+            "/Projects/CondDir",
+            &auth,
+            &[(hdr, val)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "MKCOL with {hdr}: {val}"
+        );
+        assert!(t.h.tree.child(a.projects, "CondDir").is_none());
+
+        let r = send(
+            &t.app,
+            "LOCK",
+            "/Projects/cond-lock.docx",
+            &auth,
+            &[
+                ("timeout", "Second-600"),
+                ("content-type", "text/xml"),
+                (hdr, val),
+            ],
+            Body::from(lock_body),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::PRECONDITION_FAILED,
+            "LOCK with {hdr}: {val}"
+        );
+        assert!(t.h.tree.child(a.projects, "cond-lock.docx").is_none());
+    }
+}
+
+/// Rule: conditional `PUT` checks its precondition in the same step as the commit, so a concurrent
+/// save (even a coalesced one by the same user) causes `412` and is not overwritten.
+#[tokio::test]
+async fn put_if_match_is_checked_atomically_at_commit() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    let r = put(&t.app, "/Projects/race.txt", &auth, b"first").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let etag1 = r.header("etag");
+
+    // Weak ETag and `<DAV:no-lock>` are refused on PUT.
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[
+            ("if-match", &format!("W/{etag1}")),
+            ("content-length", "3"),
+        ],
+        Body::from("bad"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[("if", "(<DAV:no-lock>)"), ("content-length", "3")],
+        Body::from("bad"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    // Interleave a second PUT while an `If-Match` PUT is streaming its body.
+    let (app, other) = (t.app.clone(), auth.clone());
+    let parts = futures::StreamExt::then(futures::stream::iter(0..2), move |part| {
+        let (app, other) = (app.clone(), other.clone());
+        async move {
+            if part == 0 {
+                return Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"slow "));
+            }
+            let r = put(&app, "/Projects/race.txt", &other, b"meanwhile").await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            Ok(bytes::Bytes::from_static(b"put"))
+        }
+    });
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/race.txt",
+        &auth,
+        &[("if-match", &etag1), ("x-expected-entity-length", "8")],
+        Body::from_stream(parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(
+        get(&t.app, "/Projects/race.txt", &auth).await.body,
+        b"meanwhile"
+    );
+
+    // Interleave file creation while a `PUT` with `If-None-Match: *` is streaming its body.
+    let (app, other) = (t.app.clone(), auth.clone());
+    let parts = futures::StreamExt::then(futures::stream::iter(0..2), move |part| {
+        let (app, other) = (app.clone(), other.clone());
+        async move {
+            if part == 0 {
+                return Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"late "));
+            }
+            let r = put(&app, "/Projects/new-race.txt", &other, b"winner").await;
+            assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+            Ok(bytes::Bytes::from_static(b"put"))
+        }
+    });
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/new-race.txt",
+        &auth,
+        &[("if-none-match", "*"), ("x-expected-entity-length", "8")],
+        Body::from_stream(parts),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(
+        get(&t.app, "/Projects/new-race.txt", &auth).await.body,
+        b"winner"
+    );
+}
+
+/// Rule: unsupported WebDAV requests are refused and change nothing.
+#[tokio::test]
+async fn unsupported_requests_are_refused_and_change_nothing() {
+    let t = setup().await;
+    let a = &t.w.a;
+    let auth = member_basic(a);
+
+    // Partial PUT (`Content-Range`) on a missing path returns 501 and creates no file.
+    let r = send(
+        &t.app,
+        "PUT",
+        "/Projects/new-partial.txt",
+        &auth,
+        &[("content-range", "bytes 0-4/10"), ("content-length", "5")],
+        Body::from("hello"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{}", r.text());
+    assert!(t.h.tree.child(a.projects, "new-partial.txt").is_none());
+
+    // Extended MKCOL with a body returns 415 and creates no folder.
+    let r = send(
+        &t.app,
+        "MKCOL",
+        "/Projects/BodyDir",
+        &auth,
+        &[("content-type", "application/xml")],
+        Body::from("<D:mkcol xmlns:D=\"DAV:\"/>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", r.text());
+    assert!(t.h.tree.child(a.projects, "BodyDir").is_none());
+
+    // Invalid `Overwrite` values return 400 and do not overwrite an existing destination.
+    assert_eq!(
+        put(&t.app, "/Projects/src.txt", &auth, b"src").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(&t.app, "/Projects/dst.txt", &auth, b"dst").await.status,
+        StatusCode::CREATED
+    );
+    for bad in ["false", "0", "yes", ""] {
+        for method in ["COPY", "MOVE"] {
+            let r = send(
+                &t.app,
+                method,
+                "/Projects/src.txt",
+                &auth,
+                &[("destination", "/Projects/dst.txt"), ("overwrite", bad)],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{method} Overwrite: {bad:?}"
+            );
+        }
+    }
+    assert_eq!(get(&t.app, "/Projects/dst.txt", &auth).await.body, b"dst");
+    assert_eq!(get(&t.app, "/Projects/src.txt", &auth).await.body, b"src");
+
+    // DELETE with `Depth: 0` returns 400 and changes nothing.
+    let r = send(
+        &t.app,
+        "DELETE",
+        "/Projects/dst.txt",
+        &auth,
+        &[("depth", "0")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(get(&t.app, "/Projects/dst.txt", &auth).await.body, b"dst");
+}
+
+/// Rule: a move or copy onto itself is refused with 403 Forbidden (case-only rename still works).
+#[tokio::test]
+async fn self_move_and_self_copy_are_refused() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    assert_eq!(
+        put(&t.app, "/Projects/self.txt", &auth, b"keep")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        mkcol(&t.app, "/Projects/SelfDir", &auth).await.status,
+        StatusCode::CREATED
+    );
+
+    // Exact self-MOVE (with default Overwrite and Overwrite: F) -> 403.
+    let r = mv(
+        &t.app,
+        "MOVE",
+        "/Projects/self.txt",
+        "/Projects/self.txt",
+        &auth,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(
+        &t.app,
+        "MOVE",
+        "/Projects/self.txt",
+        &auth,
+        &[("destination", "/Projects/self.txt"), ("overwrite", "F")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+
+    // Self-COPY (exact and case-folded) -> 403.
+    for dest in ["/Projects/self.txt", "/Projects/SELF.TXT"] {
+        let r = mv(&t.app, "COPY", "/Projects/self.txt", dest, &auth).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "COPY -> {dest}");
+    }
+
+    // Folder self-MOVE and self-COPY -> 403.
+    for method in ["MOVE", "COPY"] {
+        let r = mv(
+            &t.app,
+            method,
+            "/Projects/SelfDir",
+            "/Projects/SelfDir",
+            &auth,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} SelfDir");
+    }
+    assert_eq!(get(&t.app, "/Projects/self.txt", &auth).await.body, b"keep");
+}
+
+/// Multi-range `206 Partial Content` keeps its `multipart/byteranges; boundary=...` content type
+/// while preserving `sandbox`, `nosniff` and `attachment`.
+#[tokio::test]
+async fn multi_range_get_preserves_multipart_byteranges_content_type() {
+    let t = setup().await;
+    let auth = member_basic(&t.w.a);
+    assert_eq!(
+        put(&t.app, "/Projects/ranges.txt", &auth, b"0123456789")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let r = send(
+        &t.app,
+        "GET",
+        "/Projects/ranges.txt",
+        &auth,
+        &[("range", "bytes=0-1, 3-4")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT, "{}", r.text());
+    let ct = r.header("content-type");
+    assert!(
+        ct.to_ascii_lowercase()
+            .starts_with("multipart/byteranges; boundary="),
+        "expected multipart/byteranges with boundary, got {ct:?}"
+    );
+    assert!(r.header("content-security-policy").starts_with("sandbox"));
+    assert_eq!(r.header("x-content-type-options"), "nosniff");
+    assert!(r.header("content-disposition").starts_with("attachment;"));
 }

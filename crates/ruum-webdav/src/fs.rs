@@ -6,6 +6,7 @@
 
 use crate::error::fs_error;
 use crate::file::{Reader, SpoolBudget, UploadLimits, WriteOpts, Writer, upload_limits};
+use axum::http::StatusCode;
 use dav_server::davpath::DavPath;
 use dav_server::fs::{
     DavDirEntry, DavFile, DavMetaData, FsError, FsFuture, FsResult, FsStream, GuardedFileSystem,
@@ -17,17 +18,44 @@ use ruum_core::actor::Context;
 use ruum_core::authz::{self, Permission};
 use ruum_core::blobs::{Hash, NewUpload, SMALL_CHUNKING, UploadTarget};
 use ruum_core::error::ErrorCode;
-use ruum_core::ids::TenantId;
 use ruum_core::nodes::{ChildOrder, NewNode, Node, NodeKind, OnConflict};
 use ruum_core::paging::PageRequest;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::SystemTime;
 
-/// The credentials of one request: the context of the signed-in principal in its tenant.
+/// The credentials of one request: the context of the signed-in principal in its tenant,
+/// together with any atomic precondition constraints carried from conditional request headers.
 #[derive(Clone)]
 pub struct Creds {
     pub ctx: Context,
+    /// Expected node revision checked atomically when committing a conditional `PUT`.
+    pub(crate) if_revision: Option<i64>,
+    /// True when conditional headers required the target to exist (`If-Match`).
+    pub(crate) require_exists: bool,
+    /// True when conditional headers required the target not to exist (`If-None-Match`).
+    pub(crate) require_absent: bool,
+    /// HTTP status recorded when an atomic precondition fails inside `RuumFs`/`Writer`, so
+    /// `dispatch` returns `412 Precondition Failed` rather than `dav-server`'s `500`.
+    pub(crate) override_status: Arc<AtomicU16>,
+}
+
+impl Creds {
+    pub(crate) fn new(ctx: Context) -> Self {
+        Self {
+            ctx,
+            if_revision: None,
+            require_exists: false,
+            require_absent: false,
+            override_status: Arc::new(AtomicU16::new(0)),
+        }
+    }
+
+    pub(crate) fn record_precondition_failed(&self) {
+        self.override_status
+            .store(StatusCode::PRECONDITION_FAILED.as_u16(), Ordering::Release);
+    }
 }
 
 /// The file system over the core services.
@@ -205,18 +233,22 @@ impl RuumFs {
 
     fn write_opts(
         &self,
-        tenant: TenantId,
+        creds: &Creds,
         expected: Option<u64>,
         old_size: u64,
         limits: &UploadLimits,
     ) -> FsResult<WriteOpts> {
-        let guard = self.spool.acquire(tenant, expected)?;
+        let guard = self.spool.acquire(creds.ctx.tenant, expected)?;
         Ok(WriteOpts {
             expected,
             max_file: limits.max_file,
             max_quota: limits.quota_cap(old_size),
             spool_dir: self.spool_dir.clone(),
             spool_guard: Some(guard),
+            if_revision: creds.if_revision,
+            require_exists: creds.require_exists,
+            require_absent: creds.require_absent,
+            override_status: Some(Arc::clone(&creds.override_status)),
         })
     }
 
@@ -224,8 +256,9 @@ impl RuumFs {
         &self,
         path: &DavPath,
         options: OpenOptions,
-        ctx: &Context,
+        creds: &Creds,
     ) -> FsResult<Box<dyn DavFile>> {
+        let ctx = &creds.ctx;
         // Partial writes (Content-Range, PATCH) are not supported: every PUT is a whole version.
         // `write` + `create` without `truncate` is LOCK on a name (handled below).
         if options.append {
@@ -245,6 +278,10 @@ impl RuumFs {
             Some(node) if node.kind != NodeKind::File => return Err(FsError::Forbidden),
             Some(_) if !options.truncate => return Err(FsError::NotImplemented),
             Some(node) => {
+                if creds.require_absent || creds.if_revision.is_some_and(|r| r != node.revision) {
+                    creds.record_precondition_failed();
+                    return Err(FsError::GeneralFailure);
+                }
                 authz::require(
                     &*self.s.authz,
                     &*self.s.nodes,
@@ -259,11 +296,15 @@ impl RuumFs {
                 if let Some(size) = options.size {
                     limits.check(size, old_size)?;
                 }
-                let opts = self.write_opts(ctx.tenant, options.size, old_size, &limits)?;
+                let opts = self.write_opts(creds, options.size, old_size, &limits)?;
                 Writer::existing(self.s.clone(), ctx.clone(), node, opts)
             }
             None if !options.create => return Err(FsError::NotFound),
             None => {
+                if creds.require_exists || creds.if_revision.is_some() {
+                    creds.record_precondition_failed();
+                    return Err(FsError::GeneralFailure);
+                }
                 authz::require(
                     &*self.s.authz,
                     &*self.s.nodes,
@@ -276,14 +317,14 @@ impl RuumFs {
                 if !options.truncate {
                     // LOCK on a name that does not exist yet (Windows, Office): make an empty
                     // file now, so the name is taken and the PUT that follows is a new version.
-                    let node = self.create_empty(ctx, &parent, name).await?;
+                    let node = self.create_empty(creds, &parent, name).await?;
                     return Ok(Box::new(Writer::stored(self.s.clone(), ctx.clone(), node)));
                 }
                 let limits = upload_limits(&self.s, ctx).await;
                 if let Some(size) = options.size {
                     limits.check(size, 0)?;
                 }
-                let opts = self.write_opts(ctx.tenant, options.size, 0, &limits)?;
+                let opts = self.write_opts(creds, options.size, 0, &limits)?;
                 Writer::new_file(self.s.clone(), ctx.clone(), parent, name, opts)
             }
         };
@@ -291,7 +332,8 @@ impl RuumFs {
     }
 
     /// Makes an empty file through the upload flow (no chunks, the BLAKE3 hash of no bytes).
-    async fn create_empty(&self, ctx: &Context, parent: &Node, name: String) -> FsResult<Node> {
+    async fn create_empty(&self, creds: &Creds, parent: &Node, name: String) -> FsResult<Node> {
+        let ctx = &creds.ctx;
         let t = &self.s.transfers;
         let content_type = crate::file::content_type(&name);
         let upload = t
@@ -315,6 +357,11 @@ impl RuumFs {
         match t.complete_upload(ctx, upload.id).await {
             Ok(w) => Ok(w.value.0),
             Err(e) => {
+                if creds.require_absent
+                    && matches!(&e, ruum_core::Error::Api(api) if api.code == ErrorCode::NameTaken)
+                {
+                    creds.record_precondition_failed();
+                }
                 if let Err(abort) = t.abort_upload(ctx, upload.id).await {
                     tracing::warn!(error = %abort, "webdav: cannot abort an upload");
                 }
@@ -333,7 +380,7 @@ impl GuardedFileSystem<Creds> for RuumFs {
     ) -> FsFuture<'a, Box<dyn DavFile>> {
         async move {
             if options.write || options.append || options.create || options.create_new {
-                return self.open_write(path, options, &c.ctx).await;
+                return self.open_write(path, options, c).await;
             }
             let node = self.node(path, &c.ctx).await?;
             if node.kind != NodeKind::File {
@@ -385,6 +432,10 @@ impl GuardedFileSystem<Creds> for RuumFs {
 
     fn create_dir<'a>(&'a self, path: &'a DavPath, c: &'a Creds) -> FsFuture<'a, ()> {
         async move {
+            if c.require_exists || c.if_revision.is_some() {
+                c.record_precondition_failed();
+                return Err(FsError::GeneralFailure);
+            }
             let p = path_str(path)?;
             let (parent, name) = resolve_parent(&self.s, &c.ctx, &p)
                 .await
@@ -412,7 +463,14 @@ impl GuardedFileSystem<Creds> for RuumFs {
                     },
                 )
                 .await
-                .map_err(|e| fs_error(&e))?;
+                .map_err(|e| {
+                    if c.require_absent
+                        && matches!(&e, ruum_core::Error::Api(api) if api.code == ErrorCode::NameTaken)
+                    {
+                        c.record_precondition_failed();
+                    }
+                    fs_error(&e)
+                })?;
             Ok(())
         }
         .boxed()

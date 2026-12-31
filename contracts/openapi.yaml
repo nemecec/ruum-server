@@ -7784,6 +7784,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -7872,6 +7873,7 @@ components:
             True when a trusted provider verified the email. Only a verified email is unique
             among users, and only a verified email claims email grants and invitations.
         display_name:
+          x-ruum-content-trust: untrusted
           type: string
         avatar_url:
           type: [string, 'null']
@@ -7889,6 +7891,7 @@ components:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
         on_behalf_of_display_name:
+          x-ruum-content-trust: untrusted
           description: >-
             The current name of the `on_behalf_of` user, filled in responses when known (C-7,
             decision 0003-5). Absent when `on_behalf_of` is `null` or the name is not known.
@@ -8131,6 +8134,7 @@ components:
         id:
           $ref: '#/components/schemas/Uuid'
         name:
+          x-ruum-content-trust: untrusted
           type: string
         kind:
           $ref: '#/components/schemas/TenantKind'
@@ -8203,6 +8207,7 @@ components:
         email:
           type: string
         display_name:
+          x-ruum-content-trust: untrusted
           type: string
         role:
           $ref: '#/components/schemas/MemberRole'
@@ -8498,6 +8503,7 @@ components:
           x-ruum-content-trust: untrusted
           type: string
         description:
+          x-ruum-content-trust: untrusted
           type: [string, 'null']
         scope:
           $ref: '#/components/schemas/AgentScope'
@@ -9575,6 +9581,7 @@ components:
         id:
           $ref: '#/components/schemas/Uuid'
         display_name:
+          x-ruum-content-trust: untrusted
           type: string
           description: The name of the user, filled in responses (as `PrincipalRef.display_name`).
         email:
@@ -9805,6 +9812,7 @@ components:
         node:
           $ref: '#/components/schemas/Node'
         tenant_name:
+          x-ruum-content-trust: untrusted
           type: string
           description: >-
             The name of the space (tenant) that holds the item, `node.tenant_id` (C-10, decision
@@ -11756,6 +11764,7 @@ components:
             required: [route, kind, message]
             properties:
               route:
+                x-ruum-content-trust: untrusted
                 type: string
               kind:
                 type: string
@@ -11768,10 +11777,12 @@ components:
       required: [binding, database_id, name, status]
       properties:
         binding:
+          x-ruum-content-trust: untrusted
           type: string
         database_id:
           $ref: '#/components/schemas/Uuid'
         name:
+          x-ruum-content-trust: untrusted
           type: string
           pattern: '^[0-9]{4}_[a-z0-9_]{1,80}$'
         status:
@@ -11812,6 +11823,7 @@ components:
           x-ruum-content-trust: untrusted
           type: [string, 'null']
         draft:
+          x-ruum-content-trust: untrusted
           type: [string, 'null']
         source:
           type: object
@@ -12246,6 +12258,7 @@ components:
             - $ref: '#/components/schemas/Timestamp'
             - type: 'null'
         comment:
+          x-ruum-content-trust: untrusted
           type: [string, 'null']
         review_url:
           type: string
@@ -12505,6 +12518,7 @@ components:
               value:
                 type: string
         error:
+          x-ruum-content-trust: untrusted
           type: [string, 'null']
         created_at:
           $ref: '#/components/schemas/Timestamp'
@@ -12602,6 +12616,7 @@ components:
         id:
           $ref: '#/components/schemas/Uuid'
         name:
+          x-ruum-content-trust: untrusted
           type: string
           description: The consumer, for example the partner's name.
         prefix:

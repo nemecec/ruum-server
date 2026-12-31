@@ -2,6 +2,7 @@
 //! or copied as one node: one journal entry, one item in the trash, shared chunks for a copy.
 //! (`dav-server` would walk the tree and change each node on its own.)
 
+use crate::cond::{CondError, Conditions};
 use crate::error::{response, status};
 use crate::file::{SpoolBudget, WriteOpts, copy_content, upload_limits};
 use crate::fs::{resolve, resolve_parent};
@@ -16,9 +17,11 @@ use ruum_core::error::{Error, ErrorCode};
 use ruum_core::nodes::large::Admission;
 use ruum_core::nodes::{
     CopyRequest, LargeWork, MoveRequest, NewNode, Node, NodeKind, OnConflict, RestoreRequest,
+    validate_name,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 /// Handles DELETE, MOVE or COPY on `uri`.
 pub(crate) async fn handle(
@@ -76,14 +79,30 @@ async fn delete(
     path: &str,
     headers: &HeaderMap,
 ) -> ruum_core::Result<Response<Body>> {
+    // RFC 4918 section 9.6.1: DELETE accepts only `Depth: infinity` (or no Depth header).
+    if let Some(d) = headers.get("depth")
+        && !d
+            .to_str()
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("infinity"))
+    {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    }
+    let cond = match Conditions::parse(headers) {
+        Ok(c) => c,
+        Err(code) => return Ok(status(code)),
+    };
     if is_root(path) {
         return Ok(status(StatusCode::FORBIDDEN));
     }
     let node = resolve(s, ctx, path).await?;
-    if !if_match(headers, &node) {
-        return Ok(status(StatusCode::PRECONDITION_FAILED));
-    }
     require(s, ctx, &node, Permission::Manage).await?;
+    if let Err(err) = cond.evaluate(s, ctx, path, Some(&node)).await {
+        return match err {
+            CondError::Status(code) => Ok(status(code)),
+            CondError::Core(e) => Err(e),
+        };
+    }
     s.nodes.trash(ctx, node.id, Some(node.revision)).await?;
     Ok(status(StatusCode::NO_CONTENT))
 }
@@ -114,15 +133,26 @@ async fn copy_or_move(
     let Some(dest) = destination(headers) else {
         return Ok(status(StatusCode::BAD_REQUEST));
     };
-    let overwrite = headers
-        .get("overwrite")
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("f"));
-    let depth_zero = match headers.get("depth").and_then(|v| v.to_str().ok()) {
+    // RFC 4918 section 10.6: Overwrite accepts only `T` or `F` (default `T`).
+    let overwrite = match headers.get("overwrite") {
+        None => true,
+        Some(v) => match v.to_str().ok().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("t") => true,
+            Some(s) if s.eq_ignore_ascii_case("f") => false,
+            _ => return Ok(status(StatusCode::BAD_REQUEST)),
+        },
+    };
+    let depth_zero = match headers.get("depth") {
         None => false,
-        Some(d) if d.trim().eq_ignore_ascii_case("infinity") => false,
-        Some(d) if d.trim() == "0" && !is_move => true,
-        Some(_) => return Ok(status(StatusCode::BAD_REQUEST)),
+        Some(v) => match v.to_str().ok().map(str::trim) {
+            Some(d) if d.eq_ignore_ascii_case("infinity") => false,
+            Some("0") if !is_move => true,
+            _ => return Ok(status(StatusCode::BAD_REQUEST)),
+        },
+    };
+    let cond = match Conditions::parse(headers) {
+        Ok(c) => c,
+        Err(code) => return Ok(status(code)),
     };
     if is_root(path) && is_move {
         return Ok(status(StatusCode::FORBIDDEN));
@@ -131,25 +161,24 @@ async fn copy_or_move(
         return Ok(status(StatusCode::FORBIDDEN));
     }
     let node = resolve(s, ctx, path).await?;
-    if !if_match(headers, &node) {
-        return Ok(status(StatusCode::PRECONDITION_FAILED));
-    }
-    let (parent, name) = match resolve_parent(s, ctx, &dest).await {
+    let (parent, raw_name) = match resolve_parent(s, ctx, &dest).await {
         Ok(v) => v,
         // The parent of the destination does not exist (RFC 4918: 409).
         Err(e) if not_found(&e) => return Ok(status(StatusCode::CONFLICT)),
         Err(e) => return Err(e),
     };
+    let name = validate_name(&raw_name)?;
     let existing = match resolve(s, ctx, &dest).await {
         Ok(n) => Some(n),
         Err(e) if not_found(&e) => None,
         Err(e) => return Err(e),
     };
-    // Names are unique without regard to case, so `a.txt` -> `A.txt` finds the node itself.
-    let existing = existing.filter(|n| n.id != node.id);
-    if existing.is_some() && !overwrite {
-        return Ok(status(StatusCode::PRECONDITION_FAILED));
+    // RFC 4918 sections 9.8.5 and 9.9.4: refuse COPY onto itself and exact-name MOVE onto itself.
+    // A case-only rename (`a.txt` -> `A.txt`) keeps `existing.id == node.id` with a different name.
+    if existing.as_ref().is_some_and(|n| n.id == node.id) && (!is_move || name == node.name) {
+        return Ok(status(StatusCode::FORBIDDEN));
     }
+    let existing = existing.filter(|n| n.id != node.id);
     // Not into itself or its own subtree (checked before anything changes).
     if node.id == parent.id || s.nodes.ancestors(ctx, parent.id).await?.contains(&node.id) {
         return Ok(status(StatusCode::FORBIDDEN));
@@ -159,12 +188,53 @@ async fn copy_or_move(
         .as_ref()
         .filter(|o| o.kind == NodeKind::File && node.kind == NodeKind::File)
     {
-        return file_over_file(s, ctx, spool_dir, spool, &node, old.clone(), is_move).await;
+        require(s, ctx, old, Permission::Edit).await?;
+        if is_move {
+            require(s, ctx, &node, Permission::Manage).await?;
+        }
+        if let Err(err) = cond.evaluate(s, ctx, path, Some(&node)).await {
+            return match err {
+                CondError::Status(code) => Ok(status(code)),
+                CondError::Core(e) => Err(e),
+            };
+        }
+        if !overwrite {
+            return Ok(status(StatusCode::PRECONDITION_FAILED));
+        }
+        let if_dest_rev = cond
+            .requires_unchanged_revision(path, &dest)
+            .then_some(old.revision);
+        let if_src_rev = (is_move || cond.requires_unchanged_revision(path, path))
+            .then_some(node.revision);
+        return file_over_file(
+            s,
+            ctx,
+            spool_dir,
+            spool,
+            &node,
+            old.clone(),
+            is_move,
+            if_src_rev,
+            if_dest_rev,
+        )
+        .await;
     }
 
     // Check every right and every precondition before the trash, so a refused request changes
     // nothing.
     check_rights(s, ctx, &node, &parent, is_move).await?;
+    if let Err(err) = cond.evaluate(s, ctx, path, Some(&node)).await {
+        return match err {
+            CondError::Status(code) => Ok(status(code)),
+            CondError::Core(e) => Err(e),
+        };
+    }
+    if existing.is_some() && !overwrite {
+        return Ok(status(StatusCode::PRECONDITION_FAILED));
+    }
+    let if_src_rev = cond
+        .requires_unchanged_revision(path, path)
+        .then_some(node.revision);
     let mut trashed = None;
     let mut held = None;
     if let Some(old) = &existing {
@@ -190,6 +260,7 @@ async fn copy_or_move(
         parent: &parent,
         name,
         held: held.as_ref(),
+        if_src_rev,
     };
     let result = run(s, ctx, &node, to, is_move, depth_zero).await;
     if let Err(e) = result {
@@ -211,6 +282,9 @@ async fn copy_or_move(
                 tracing::error!(error = %r, node = %old.id, "webdav: cannot restore an overwritten node");
             }
         }
+        if !overwrite && matches!(&e, Error::Api(api) if api.code == ErrorCode::NameTaken) {
+            return Ok(status(StatusCode::PRECONDITION_FAILED));
+        }
         return Err(e);
     }
     Ok(status(if existing.is_some() {
@@ -225,6 +299,7 @@ struct Target<'a> {
     parent: &'a Node,
     name: String,
     held: Option<&'a Admission>,
+    if_src_rev: Option<i64>,
 }
 
 /// The node operation of MOVE or COPY, once the destination is free.
@@ -236,7 +311,12 @@ async fn run(
     is_move: bool,
     depth_zero: bool,
 ) -> ruum_core::Result<()> {
-    let Target { parent, name, held } = to;
+    let Target {
+        parent,
+        name,
+        held,
+        if_src_rev,
+    } = to;
     let new_name = (name != node.name).then_some(name.clone());
     if is_move {
         if node.parent_id == Some(parent.id) {
@@ -261,6 +341,15 @@ async fn run(
                 .await?;
         }
     } else if depth_zero && node.kind == NodeKind::Folder {
+        if let Some(rev) = if_src_rev {
+            let cur = s.nodes.get(ctx, node.id).await?;
+            if cur.revision != rev {
+                return Err(Error::Api(ruum_core::ApiError::new(
+                    ErrorCode::PreconditionFailed,
+                    "the source folder changed",
+                )));
+            }
+        }
         s.nodes
             .create(
                 ctx,
@@ -276,7 +365,7 @@ async fn run(
             .await?;
     } else {
         s.nodes
-            .copy_admitted(
+            .copy_admitted_if_revision(
                 ctx,
                 node.id,
                 CopyRequest {
@@ -285,6 +374,7 @@ async fn run(
                     on_conflict: OnConflict::Fail,
                 },
                 held,
+                if_src_rev,
             )
             .await?;
     }
@@ -293,6 +383,7 @@ async fn run(
 
 /// MOVE or COPY of the file `node` onto the existing file `old`: the content of `node` becomes
 /// a new head version of `old`; MOVE then trashes `node`.
+#[allow(clippy::too_many_arguments)]
 async fn file_over_file(
     s: &Services,
     ctx: &Context,
@@ -301,15 +392,13 @@ async fn file_over_file(
     node: &Node,
     old: Node,
     is_move: bool,
+    if_src_rev: Option<i64>,
+    if_dest_rev: Option<i64>,
 ) -> ruum_core::Result<Response<Body>> {
-    // `view` on the source is checked by `resolve`.
-    require(s, ctx, &old, Permission::Edit).await?;
-    if is_move {
-        require(s, ctx, node, Permission::Manage).await?;
-    }
     let limits = upload_limits(s, ctx).await;
     let size = node.size_bytes.max(0) as u64;
     let old_size = old.size_bytes.max(0) as u64;
+    let override_status = Arc::new(AtomicU16::new(0));
     let checked = match limits
         .check(size, old_size)
         .and_then(|()| spool.acquire(ctx.tenant, Some(size)))
@@ -321,12 +410,22 @@ async fn file_over_file(
                 max_quota: limits.quota_cap(old_size),
                 spool_dir,
                 spool_guard: Some(guard),
+                if_revision: if_dest_rev,
+                require_exists: if_dest_rev.is_some(),
+                require_absent: false,
+                override_status: Some(Arc::clone(&override_status)),
             };
-            copy_content(s, ctx, node, old, opts).await
+            copy_content(s, ctx, node, old, opts, if_src_rev).await
         }
         Err(e) => Err(e),
     };
     if let Err(e) = checked {
+        let code = override_status.load(Ordering::Acquire);
+        if code != 0
+            && let Ok(st) = StatusCode::from_u16(code)
+        {
+            return Ok(status(st));
+        }
         return Ok(status(fs_status(e)));
     }
     if is_move {
@@ -364,18 +463,6 @@ async fn check_rights(
         require(s, ctx, node, Permission::Manage).await?;
         require(s, ctx, parent, Permission::Edit).await
     }
-}
-
-/// The `If-Match` precondition against the node's entity tag (`*` matches any node).
-fn if_match(headers: &HeaderMap, node: &Node) -> bool {
-    let Some(v) = headers.get("if-match").and_then(|v| v.to_str().ok()) else {
-        return true;
-    };
-    let tag = crate::fs::etag(node);
-    v.split(',').any(|t| {
-        let t = t.trim();
-        t == "*" || t.trim_start_matches("W/").trim_matches('"') == tag
-    })
 }
 
 #[cfg(test)]

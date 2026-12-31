@@ -328,8 +328,37 @@ impl MemoryContentStore {
         coalesce: bool,
         expected: Option<Expected>,
     ) -> Result<ContentWritten> {
+        self.commit_with_revision(
+            ctx,
+            node,
+            manifest,
+            content_type,
+            restored_from,
+            coalesce,
+            expected,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::commit`] with an atomic node revision check (`if_revision`). When `if_revision` is
+    /// `Some(r)`, coalescing is disabled and the node's revision must still equal `r` when the head
+    /// is updated; otherwise the tentative version is removed and `precondition_failed` is returned.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_revision(
+        &self,
+        ctx: &Context,
+        node: Node,
+        manifest: Manifest,
+        content_type: Option<String>,
+        restored_from: Option<VersionId>,
+        coalesce: bool,
+        expected: Option<Expected>,
+        if_revision: Option<i64>,
+    ) -> Result<ContentWritten> {
         let policy = self.policy(ctx.tenant).await;
         let now = crate::now();
+        let coalesce = coalesce && if_revision.is_none();
         let (version, previous, coalesced) = {
             let mut st = self.lock();
             let ids = st.by_node.get(&node.id).cloned().unwrap_or_default();
@@ -391,14 +420,40 @@ impl MemoryContentStore {
                 }
             }
         };
-        crate::identity::idempotency::store_committed();
         let node = match &self.deps.heads {
             Some(h) => {
-                h.set_head(ctx, node.id, version.id, version.size_bytes)
-                    .await?
+                match h
+                    .set_head_if_revision(ctx, node.id, version.id, version.size_bytes, if_revision)
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if !coalesced {
+                            let mut st = self.lock();
+                            st.versions.remove(&version.id);
+                            if let Some(ids) = st.by_node.get_mut(&node.id) {
+                                ids.retain(|id| *id != version.id);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             }
-            None => self.patched(node),
+            None => {
+                if if_revision.is_some_and(|r| r != node.revision) {
+                    if !coalesced {
+                        let mut st = self.lock();
+                        st.versions.remove(&version.id);
+                        if let Some(ids) = st.by_node.get_mut(&node.id) {
+                            ids.retain(|id| *id != version.id);
+                        }
+                    }
+                    return Err(logic::precondition_failed());
+                }
+                self.patched(node)
+            }
         };
+        crate::identity::idempotency::store_committed();
         let (event, data) = match restored_from {
             Some(_) => (
                 EventType::VersionRestored,
@@ -771,6 +826,16 @@ impl Transfers for MemoryContentStore {
         id: UploadId,
         seen: Option<i64>,
     ) -> Result<ContentWritten> {
+        self.complete_upload_checked(ctx, id, seen, None).await
+    }
+
+    async fn complete_upload_checked(
+        &self,
+        ctx: &Context,
+        id: UploadId,
+        seen: Option<i64>,
+        if_revision: Option<i64>,
+    ) -> Result<ContentWritten> {
         check_link_may_write(ctx)?;
         let u = self.own_upload(ctx, id)?;
         if u.status != UploadStatus::Open {
@@ -804,18 +869,24 @@ impl Transfers for MemoryContentStore {
                 coalesce,
             } => {
                 let node = self.file(ctx, *node_id, Role::Edit).await?;
+                if if_revision.is_some_and(|r| r != node.revision) {
+                    return Err(logic::precondition_failed());
+                }
                 let unchanged = seen.is_none_or(|r| r == node.revision);
-                self.commit(
+                self.commit_with_revision(
                     ctx,
                     node,
                     manifest,
                     u.content_type.clone(),
                     None,
-                    logic::may_join_head(*coalesce, *base_version) && unchanged,
+                    if_revision.is_none()
+                        && logic::may_join_head(*coalesce, *base_version)
+                        && unchanged,
                     base_version.map(|version| Expected {
                         version,
                         refused: logic::version_mismatch,
                     }),
+                    if_revision,
                 )
                 .await?
             }

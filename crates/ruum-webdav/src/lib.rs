@@ -38,6 +38,7 @@
 //!   properties, links and typed nodes (they are not listed).
 
 mod auth;
+mod cond;
 mod error;
 mod file;
 mod fs;
@@ -52,10 +53,13 @@ use axum::routing::any;
 use dav_server::fakels::FakeLs;
 use dav_server::{DavHandler, DavMethod, DavMethodSet};
 use ruum_core::Services;
+use ruum_core::authz::Permission;
 use ruum_core::blobs::Disposition;
 use ruum_core::blobs::signed::{CONTENT_CSP, disposition_header, passive_content_type};
+use ruum_core::error::ErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub use auth::REALM;
 pub use file::{
@@ -168,11 +172,20 @@ fn content_safety(method: &Method, path: &str, res: &mut Response) {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let safe = passive_content_type(&ct);
-    if safe != ct
-        && let Ok(v) = HeaderValue::from_str(safe)
-    {
-        h.insert(header::CONTENT_TYPE, v);
+    // Multi-range 206 responses carry a boundary in `multipart/byteranges`; keep it intact so
+    // clients can parse the parts while CSP, nosniff and attachment still protect browsers.
+    let keep_byteranges = res.status() == StatusCode::PARTIAL_CONTENT
+        && ct
+            .split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("multipart/byteranges"));
+    if !keep_byteranges {
+        let safe = passive_content_type(&ct);
+        if safe != ct
+            && let Ok(v) = HeaderValue::from_str(safe)
+        {
+            h.insert(header::CONTENT_TYPE, v);
+        }
     }
     let name = ops::dav_path(path)
         .and_then(|p| fs::names(&p).last().map(|n| n.to_string()))
@@ -187,7 +200,8 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
         Ok(ctx) => ctx,
         Err(res) => return *res,
     };
-    match req.method().as_str() {
+    let method = req.method().clone();
+    match method.as_str() {
         "DELETE" | "MOVE" | "COPY" => {
             let spool_dir = st.spool_dir.clone();
             let spool = Arc::clone(&st.spool);
@@ -196,18 +210,101 @@ async fn dispatch(st: &DavState, req: Request) -> Response {
                 &ctx,
                 spool_dir,
                 spool,
-                req.method(),
+                &method,
                 req.uri(),
                 req.headers(),
             )
             .await
         }
         _ => {
+            // Partial PUT (`Content-Range`) is not supported: refuse before `dav-server` can
+            // open or create any file.
+            if method == Method::PUT && req.headers().contains_key(header::CONTENT_RANGE) {
+                return error::status(StatusCode::NOT_IMPLEMENTED);
+            }
+            // RFC 4918 section 9.3.1: MKCOL with an unsupported request body fails with 415 and
+            // creates nothing.
+            let req = if method.as_str() == "MKCOL" {
+                let (parts, body) = req.into_parts();
+                match axum::body::to_bytes(body, 1).await {
+                    Ok(b) if b.is_empty() => Request::from_parts(parts, Body::empty()),
+                    _ => return error::status(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                }
+            } else {
+                req
+            };
+            let mut creds = Creds::new(ctx.clone());
+            if matches!(method.as_str(), "PUT" | "MKCOL" | "LOCK") {
+                let cond = match cond::Conditions::parse(req.headers()) {
+                    Ok(c) => c,
+                    Err(code) => return error::status(code),
+                };
+                if !cond.is_empty() {
+                    let Some(path) = ops::dav_path(req.uri().path()) else {
+                        return error::status(StatusCode::BAD_REQUEST);
+                    };
+                    let target = match fs::resolve(&st.services, &ctx, &path).await {
+                        Ok(n) => Some(n),
+                        Err(ruum_core::Error::Api(e)) if e.code == ErrorCode::NotFound => None,
+                        Err(e) => return error::response(&e),
+                    };
+                    if let Some(ref node) = target {
+                        if let Err(e) = ruum_core::authz::require(
+                            &*st.services.authz,
+                            &*st.services.nodes,
+                            &ctx,
+                            node.id,
+                            Permission::Edit,
+                        )
+                        .await
+                        {
+                            return error::response(&e);
+                        }
+                    } else if let Ok((parent, _)) =
+                        fs::resolve_parent(&st.services, &ctx, &path).await
+                        && let Err(e) = ruum_core::authz::require(
+                            &*st.services.authz,
+                            &*st.services.nodes,
+                            &ctx,
+                            parent.id,
+                            Permission::Edit,
+                        )
+                        .await
+                    {
+                        return error::response(&e);
+                    }
+                    if let Err(err) = cond
+                        .evaluate(&st.services, &ctx, &path, target.as_ref())
+                        .await
+                    {
+                        return match err {
+                            cond::CondError::Status(code) => error::status(code),
+                            cond::CondError::Core(e) => error::response(&e),
+                        };
+                    }
+                    if let Some(ref node) = target
+                        && cond.requires_unchanged_revision(&path, &path)
+                    {
+                        creds.if_revision = Some(node.revision);
+                    }
+                    creds.require_exists = cond.requires_exists();
+                    creds.require_absent = cond.requires_absent();
+                }
+            }
+            let override_status = Arc::clone(&creds.override_status);
             let principal = ctx.actor.actor.id.0.to_string();
-            st.dav
-                .handle_guarded(req, principal, Creds { ctx })
+            let res = st
+                .dav
+                .handle_guarded(req, principal, creds)
                 .await
-                .map(Body::new)
+                .map(Body::new);
+            let code = override_status.load(Ordering::Acquire);
+            if code != 0
+                && let Ok(status) = StatusCode::from_u16(code)
+            {
+                return error::status(status);
+            }
+            res
         }
     }
 }

@@ -84,6 +84,9 @@ struct Entry {
     description: Option<String>,
     input: Option<String>,
     reason: Option<String>,
+    destructive: Option<bool>,
+    idempotent: Option<bool>,
+    open_world: Option<bool>,
 }
 
 /// The `tools` and `not_exposed` lists of `tools.yaml`.
@@ -135,6 +138,14 @@ fn unquote(v: &str) -> String {
     }
 }
 
+fn parse_bool(k: &str, v: &str) -> bool {
+    match v {
+        "true" => true,
+        "false" => false,
+        other => panic!("field {k} in tools.yaml must be true or false, got {other}"),
+    }
+}
+
 fn field(e: &mut Entry, kv: &str) {
     let (k, v) = kv.split_once(": ").expect("key: value");
     let v = unquote(v);
@@ -144,6 +155,9 @@ fn field(e: &mut Entry, kv: &str) {
         "description" => e.description = Some(v),
         "input" => e.input = Some(v),
         "reason" => e.reason = Some(v),
+        "destructive" => e.destructive = Some(parse_bool(k, &v)),
+        "idempotent" => e.idempotent = Some(parse_bool(k, &v)),
+        "open_world" => e.open_world = Some(parse_bool(k, &v)),
         "notes" | "note" => {}
         other => panic!("unknown field {other} in tools.yaml"),
     }
@@ -284,5 +298,145 @@ fn tools_json_is_up_to_date() {
                 assert!(required.contains(&p), "{}: {p} is not required", spec.name);
             }
         }
+    }
+    let by_path = catalog
+        .tools
+        .iter()
+        .find(|t| t.name == "get_node_by_path")
+        .expect("get_node_by_path");
+    let path_desc = by_path
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.get("path"))
+        .and_then(|p| p.get("description"))
+        .and_then(|d| d.as_str())
+        .unwrap_or_default();
+    assert!(
+        path_desc.contains("not percent-encoded"),
+        "get_node_by_path path description must tell callers not to percent-encode: {path_desc}"
+    );
+}
+
+/// Every tool's behavior hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+/// `openWorldHint`) match its contract declaration and the real semantics of its operation.
+#[test]
+fn tool_hints_match_their_operations() {
+    let ops = operations();
+    let (entries, _) = tool_lists();
+    let catalog = ruum_mcp::Catalog::load();
+    assert_eq!(catalog.tools.len(), entries.len());
+
+    let mut by_name = BTreeMap::new();
+    for (spec, entry) in catalog.tools.iter().zip(&entries) {
+        let op = &ops[&spec.operation];
+        let tool = serde_json::to_value(spec.tool()).expect("tool serializes");
+        let ann = &tool["annotations"];
+        let read_only = ann["readOnlyHint"].as_bool().expect("readOnlyHint");
+        let destructive = ann["destructiveHint"].as_bool().expect("destructiveHint");
+        let idempotent = ann["idempotentHint"].as_bool().expect("idempotentHint");
+        let open_world = ann["openWorldHint"].as_bool().expect("openWorldHint");
+
+        let is_get = op.method == "get";
+        assert_eq!(read_only, is_get, "{}: readOnlyHint", spec.name);
+        if is_get {
+            assert!(!destructive, "{}: GET tool cannot be destructive", spec.name);
+            assert!(idempotent, "{}: GET tool must be idempotent", spec.name);
+            assert!(!open_world, "{}: GET tool is closed-world", spec.name);
+            assert_ne!(entry.destructive, Some(true), "{}", spec.name);
+            assert_ne!(entry.idempotent, Some(false), "{}", spec.name);
+            assert_ne!(entry.open_world, Some(true), "{}", spec.name);
+        } else {
+            let expected_destructive = entry.destructive.unwrap_or(true);
+            let expected_idempotent = entry.idempotent.unwrap_or(op.method == "delete");
+            let expected_open_world = entry.open_world.unwrap_or(false);
+            assert_eq!(
+                destructive, expected_destructive,
+                "{}: destructiveHint differs from tools.yaml",
+                spec.name
+            );
+            assert_eq!(
+                idempotent, expected_idempotent,
+                "{}: idempotentHint differs from tools.yaml",
+                spec.name
+            );
+            assert_eq!(
+                open_world, expected_open_world,
+                "{}: openWorldHint differs from tools.yaml",
+                spec.name
+            );
+        }
+
+        if op.method == "delete" {
+            assert!(destructive, "{}: DELETE must be destructive", spec.name);
+            assert!(idempotent, "{}: DELETE must be idempotent", spec.name);
+        }
+
+        // Operations whose request body carries `notify` can send external email.
+        let sends_email = spec
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("body"))
+            .and_then(|b| b.get("properties"))
+            .and_then(|bp| bp.get("notify"))
+            .is_some();
+        if sends_email {
+            assert!(
+                open_world,
+                "{}: operation with notify email must set open_world: true",
+                spec.name
+            );
+        }
+
+        // Operations with a `coalesce` option can create a new version on every call and overwrite
+        // within the coalescing window.
+        let has_coalesce = spec
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("coalesce"))
+            .is_some();
+        if has_coalesce {
+            assert!(destructive, "{}: coalesced write is destructive", spec.name);
+            assert!(
+                !idempotent,
+                "{}: coalesced write is not idempotent",
+                spec.name
+            );
+        }
+
+        by_name.insert(
+            spec.name.as_str(),
+            (read_only, destructive, idempotent, open_world),
+        );
+    }
+
+    for name in [
+        "query_database",
+        "apply_database_migration",
+        "rotate_app_secret",
+        "publish_app_deployment",
+        "trash_node",
+        "empty_trash",
+        "write_file",
+    ] {
+        assert!(
+            by_name[name].1,
+            "{name} must advertise destructiveHint: true"
+        );
+    }
+    assert!(
+        !by_name["write_file"].2,
+        "write_file must advertise idempotentHint: false"
+    );
+    for name in ["add_grant", "add_app_role_grant"] {
+        assert!(
+            by_name[name].3,
+            "{name} must advertise openWorldHint: true"
+        );
+    }
+    for name in ["create_node", "copy_node", "create_database", "create_app"] {
+        assert!(
+            !by_name[name].1,
+            "{name} is additive and must advertise destructiveHint: false"
+        );
     }
 }
