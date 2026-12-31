@@ -94,7 +94,7 @@ function Branches({ db, tenantId, version }: { db: Database; tenantId: string; v
             {items.map((b) => (
               <ListRow key={b.node.id}>
                 <Grow>
-                  <Link to={databasePath(tenantId, b.node.id)}>{b.node.name}</Link>
+                  <Link to={databasePath(tenantId, b.node.id)}>{shownName(b.node.name)}</Link>
                   <Text as="span" tone="muted" size="sm" block>
                     {t('database.data', { data: b.branch_data ?? 'masked' })} · <Actor pair={b.node.created_by} /> · {formatBytes(b.size_bytes)}
                   </Text>

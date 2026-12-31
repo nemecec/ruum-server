@@ -3,6 +3,7 @@ import { tenantPath } from '../../app/tenant'
 import { t } from '../../i18n'
 import { ConfirmButton, Note } from '../../ui'
 import { trashNodes, type Node } from '../files/api'
+import { shownName } from './helpers'
 
 /**
  * A database copy that failed. It counts toward the plan until it is deleted for good (T-337), so
@@ -16,7 +17,7 @@ export function FailedCopy({ node }: { node: Node }) {
       action={node.my_role === 'manage' && (
         <ConfirmButton
           label={t('files.toTrash')}
-          title={t('files.trashApp.title', { name: node.name })}
+          title={t('files.trashApp.title', { name: shownName(node.name) })}
           message={t('files.failed.delete')}
           confirmLabel={t('files.toTrash')}
           danger

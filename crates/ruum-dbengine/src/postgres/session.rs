@@ -654,8 +654,11 @@ pub(crate) async fn apply_migration(
     // Without the rebuild the lens stays dropped, and its schemas closed ([`setup::drop_lens`]).
     match (up, synced) {
         (Err(e), _) => Err(EngineError::MigrationFailed(Box::new(e))),
-        // `up` is committed; the database stays `updating`.
-        (Ok(_), Err(e)) => Err(e),
+        // `up` is committed, so every failure of the rebuild has this one kind: the caller keeps
+        // its mark and the database stays `updating`. Another kind (`NotReady`) says that nothing
+        // changed.
+        (Ok(_), Err(e @ EngineError::CatalogSync(_))) => Err(e),
+        (Ok(_), Err(e)) => Err(EngineError::CatalogSync(e.to_string())),
         (Ok((catalog, closed_to_public)), Ok(_)) => Ok(MigrationOutcome {
             catalog,
             closed_to_public,

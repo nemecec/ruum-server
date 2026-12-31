@@ -526,7 +526,8 @@ impl DatabaseEngine for MemoryEngine {
         let synced = Self::sync_and_rebuild(guard, sync).await;
         match (up, synced) {
             (Err(e), _) => Err(EngineError::MigrationFailed(Box::new(e))),
-            (Ok(_), Err(e)) => Err(e),
+            (Ok(_), Err(e @ EngineError::CatalogSync(_))) => Err(e),
+            (Ok(_), Err(e)) => Err(EngineError::CatalogSync(e.to_string())),
             (Ok(catalog), Ok(_)) => Ok(MigrationOutcome {
                 catalog,
                 closed_to_public: Vec::new(),

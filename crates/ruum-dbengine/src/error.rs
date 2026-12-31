@@ -54,7 +54,8 @@ pub enum EngineError {
     /// ran on the unchanged schema (decision 0004-34 f).
     #[error("migration failed: {0}")]
     MigrationFailed(Box<EngineError>),
-    /// The caller's catalog sync failed.
+    /// The caller's catalog sync failed, or the rebuild of the lens views after a committed
+    /// migration (for a dry run: after its rollback).
     #[error("catalog sync failed: {0}")]
     CatalogSync(String),
     /// The engine does not support this (yet). The text says what and which card adds it.

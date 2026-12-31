@@ -1,6 +1,6 @@
 // Static check for untrusted text shown without `shownName` or `revealHidden` (card NAMESHOW).
 //
-// In src/app/, src/pages/ (outside src/pages/databases/) and src/components/, every untrusted
+// In src/app/, src/pages/ and src/components/, every untrusted
 // name, title, address or message that goes onto the screen (JSX children, text attributes,
 // `t()`/`tr()` values, `toast()`, `setNotice()`, `Menu`/`Tabs` item labels, and `document.title`)
 // must pass through `shownName()` or `revealHidden()`. Values sent to the server, edited in form
@@ -253,15 +253,14 @@ export function checkSource(filePath, text) {
   return problems
 }
 
-/** Checks every screen source file under web/src/ (excluding web/src/pages/databases/). */
+/** Checks every screen source file under web/src/. */
 export function checkShownNames(root = web) {
   const rootSrc = path.join(root, 'src')
   const dirs = ['app', 'pages', 'components'].map((d) => path.join(rootSrc, d))
-  const excluded = [path.join(rootSrc, 'pages', 'databases')]
   const problems = []
   for (const f of walkFiles(rootSrc)) {
     if (!/\.tsx?$/.test(f) || /\.(stories|test)\.tsx?$/.test(f) || f.endsWith('.d.ts')) continue
-    if (!inside(f, dirs) || inside(f, excluded)) continue
+    if (!inside(f, dirs)) continue
     const rel = path.relative(root, f)
     problems.push(...checkSource(rel, fs.readFileSync(f, 'utf8')))
   }

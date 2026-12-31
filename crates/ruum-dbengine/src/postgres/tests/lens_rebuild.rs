@@ -554,3 +554,62 @@ async fn masked_reads_answer_not_ready_across_engines_while_views_are_unbuilt() 
         assert!(matches!(&out.rows[0][1], Value::Text(s) if s.starts_with("p_")));
     }
 }
+
+/// A rebuild that finds the database closed after `up` is committed answers `CatalogSync`, never
+/// `NotReady`: that kind says that nothing changed, and the caller would take back its mark (card
+/// DBSAFE).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_that_cannot_connect_after_a_committed_change_says_so() {
+    let Some(engine) = engine().await else { return };
+    if superuser("postgres", "select 1").is_none() {
+        return;
+    }
+    let f = fixture(&engine).await;
+    let name = f.db().engine_name.clone();
+    let request = MigrationRequest {
+        up: "ALTER TABLE people ADD COLUMN late text; SELECT pg_sleep(6)".into(),
+        timeout: Duration::from_secs(20),
+        dry_run: false,
+    };
+    let sync = classes();
+    // Closes the database while `up` sleeps: its own session goes on, a new one is refused. Only
+    // the superuser sees what the session of another role waits for.
+    let sleeping = format!(
+        "select count(*) from pg_stat_activity where datname = '{name}' and wait_event = 'PgSleep'"
+    );
+    let close = async {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            let sql = sleeping.clone();
+            let seen = tokio::task::spawn_blocking(move || superuser("postgres", &sql))
+                .await
+                .unwrap();
+            if seen.as_deref() == Some("1") {
+                copy::set_allow_connections(&engine, &name, false)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the migration never slept");
+    };
+    let (ran, ()) = tokio::join!(
+        engine.apply_migration(f.db(), &f.key, &request, &sync),
+        close
+    );
+    copy::set_allow_connections(&engine, &name, true)
+        .await
+        .unwrap();
+    assert!(matches!(ran, Err(EngineError::CatalogSync(_))), "{ran:?}");
+    // The change is there, and the lens kinds wait for a rebuild.
+    let sql = "SELECT late FROM people";
+    assert_eq!(read(&f, RoleKind::Owner, sql).await.unwrap().rows.len(), 3);
+    let masked = read(&f, RoleKind::MaskedRead, sql).await;
+    assert!(matches!(masked, Err(EngineError::NotReady)), "{masked:?}");
+    engine
+        .sync_lens(f.db(), &f.key, &sync)
+        .await
+        .expect("the rebuild");
+    read(&f, RoleKind::MaskedRead, sql).await.expect("a read");
+}

@@ -16,7 +16,7 @@ import { FailedCopy } from './FailedCopy'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
 import { BackupsTab } from './BackupsTab'
 import { GiveAccessDialog } from './GiveAccessDialog'
-import { databasePath, decidable, readGivePrefill, statusWord, useNow, type AgentContext } from './helpers'
+import { databasePath, decidable, readGivePrefill, shownName, statusWord, useNow, type AgentContext } from './helpers'
 import { Overview } from './Overview'
 import { RequestDialog } from './RequestDialog'
 
@@ -104,7 +104,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
     <>
       <DatabaseCrumbs chain={ancestors.data ?? []} />
       <Toolbar>
-        <h1>{db.node.name}</h1>
+        <h1>{shownName(db.node.name)}</h1>
         <Badge tone={statusTone[db.status.state]}>{statusWord(db.status.state)}</Badge>
       </Toolbar>
       <Text tone="muted">{t('database.engine', { engine: db.manifest.engine, version: db.manifest.version })}</Text>
