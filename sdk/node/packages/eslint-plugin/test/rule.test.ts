@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RuleTester } from "eslint";
 import rule from "../src/no-secret-log-fields.js";
-import plugin, { secretNamesFromManifest } from "../src/index.js";
+import plugin, { findManifestSecrets, secretNamesFromManifest } from "../src/index.js";
 
 // RuleTester reports through the test framework's describe/it.
 (RuleTester as unknown as { describe: unknown; it: unknown; afterAll: unknown }).describe = describe;
@@ -36,6 +36,10 @@ tester.run("no-secret-log-fields", rule, {
       options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
     },
     { code: `${IMPORT}log.info("x", { n: order.items.length, s: status.trim() });` },
+    // Optional chaining and destructuring of non-secret env vars are allowed.
+    { code: `${IMPORT}const { NODE_ENV, PORT = "8080" } = process.env; log.info("x", { e: process.env?.NODE_ENV?.trim(), NODE_ENV, PORT });` },
+    { code: `import { createLogger } from "@ruum/log";\ncreateLogger().info("x", { orderId: 1 });` },
+    { code: `import { env } from "./settings.js";\nconst { env: other } = settings;\nconsole.log(env, other, env.STRIPE_KEY);`, options: [{ secrets: ["STRIPE_KEY"], manifest: false }] },
   ],
   invalid: [
     {
@@ -112,12 +116,82 @@ tester.run("no-secret-log-fields", rule, {
       options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
       errors: [{ messageId: "envSecret" }],
     },
+    {
+      // Optional chaining on process.env and its secret values.
+      code: `${IMPORT}log.info("k", { a: process.env.STRIPE_KEY?.slice(0, 4), b: process.env?.STRIPE_KEY, c: process?.env?.STRIPE_KEY });`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret" }, { messageId: "envSecret" }, { messageId: "envSecret" }],
+    },
+    {
+      code: `console.log(process?.env);`,
+      errors: [{ messageId: "processEnv" }],
+    },
+    {
+      // Binding connection URLs and egress proxy URLs hold credentials.
+      code: `${IMPORT}log.info("db", { url: process.env.RUUM_BINDING_DB, p1: process.env.HTTPS_PROXY, p2: process.env.HTTP_PROXY, p3: process.env.https_proxy });`,
+      errors: [{ messageId: "envSecret" }, { messageId: "envSecret" }, { messageId: "envSecret" }, { messageId: "envSecret" }],
+    },
+    {
+      // Destructuring from process.env (direct, renamed with default, rest, and from alias).
+      code: `${IMPORT}const { STRIPE_KEY } = process.env;\nlog.info("x", { v: STRIPE_KEY });`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret", data: { name: "STRIPE_KEY" } }],
+    },
+    {
+      code: `${IMPORT}const { STRIPE_KEY: key = "" } = process.env;\nlog.info("x", { v: key?.slice(0, 4) });`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret", data: { name: "STRIPE_KEY" } }],
+    },
+    {
+      code: `${IMPORT}const { NODE_ENV, ...rest } = process.env;\nlog.info("x", { r: rest });`,
+      errors: [{ messageId: "processEnv" }],
+    },
+    {
+      code: `${IMPORT}const { NODE_ENV, ...rest } = process.env;\nlog.info("x", { k: rest.STRIPE_KEY });`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret", data: { name: "STRIPE_KEY" } }],
+    },
+    {
+      code: `const env = process.env; const { RUUM_BINDING_DB: db } = env;\nconsole.log(db);`,
+      errors: [{ messageId: "envSecret", data: { name: "RUUM_BINDING_DB" } }],
+    },
+    {
+      // `env` taken from the process module.
+      code: `import { env } from "node:process";\nconst { STRIPE_KEY: k } = env;\nconsole.log(env.STRIPE_KEY, k, env);`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret" }, { messageId: "envSecret" }, { messageId: "processEnv" }],
+    },
+    {
+      code: `const { env: e } = process;\nconsole.log(e.STRIPE_KEY);`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret" }],
+    },
+    {
+      // Direct chained createLogger() calls.
+      code: `import { createLogger } from "@ruum/log";\ncreateLogger().info("x", { password });`,
+      errors: [{ messageId: "deniedField", data: { name: "password" } }],
+    },
+    {
+      code: `import * as rl from "@ruum/log";\nrl.createLogger().info("x", { token });`,
+      errors: [{ messageId: "deniedField", data: { name: "token" } }],
+    },
+    {
+      code: `import { createLogger } from "@ruum/log";\ncreateLogger().child({ a: 1 }).warn("x", { secret });`,
+      errors: [{ messageId: "deniedField", data: { name: "secret" } }],
+    },
+    {
+      code: `console.log(Buffer.from(process.env.STRIPE_KEY));`,
+      options: [{ secrets: ["STRIPE_KEY"], manifest: false }],
+      errors: [{ messageId: "envSecret", data: { name: "STRIPE_KEY" } }],
+    },
   ],
 });
 
 describe("the manifest", () => {
   it("reads the short and the long form of secrets", () => {
     assert.deepEqual(secretNamesFromManifest("name: a\nsecrets:\n  - STRIPE_KEY\n  - 'MAIL_PASS'\nroles: []\n"), ["STRIPE_KEY", "MAIL_PASS"]);
+    assert.deepEqual(secretNamesFromManifest("name: a\nsecrets:\n- STRIPE_KEY\n- 'MAIL_PASS'\nroles: []\n"), ["STRIPE_KEY", "MAIL_PASS"]);
+    assert.deepEqual(secretNamesFromManifest("secrets:\nroles:\n- ADMIN\n"), []);
     assert.deepEqual(
       secretNamesFromManifest("secrets:\n  SESSION_KEY:\n    generate: random-32-bytes\n    rotate: 90d\n  STRIPE_KEY: { entered: true }\nbindings: {}\n"),
       ["SESSION_KEY", "STRIPE_KEY"],
@@ -127,15 +201,33 @@ describe("the manifest", () => {
     assert.deepEqual(secretNamesFromManifest("name: none\n"), []);
   });
 
-  it("reads flow collections that span several lines", () => {
+  it("reads flow collections that span several lines or start on the next line", () => {
     assert.deepEqual(secretNamesFromManifest("secrets: [\n  STRIPE_KEY,\n  \"MAIL_PASS\"  # the mail\n]\nroles: [OTHER_X]\n"), ["STRIPE_KEY", "MAIL_PASS"]);
     assert.deepEqual(secretNamesFromManifest("secrets: [\n  STRIPE_KEY\n]\n"), ["STRIPE_KEY"]);
+    assert.deepEqual(secretNamesFromManifest("secrets:\n  [STRIPE_KEY, MAIL_PASS]\nroles: [OTHER_X]\n"), ["STRIPE_KEY", "MAIL_PASS"]);
+    assert.deepEqual(
+      secretNamesFromManifest("secrets:\n  { X_KEY: { entered: true }, Y_KEY: { entered: true } }\nbindings: {}\n"),
+      ["X_KEY", "Y_KEY"],
+    );
     assert.deepEqual(
       secretNamesFromManifest("secrets: {\n  X_KEY: {generate: random-16-bytes},\n  Y_KEY: {\n    entered: true\n  }\n}\nbindings: {NOT_A_SECRET: 1}\n"),
       ["X_KEY", "Y_KEY"],
     );
     // A bracket inside quotes or a comment does not end the collection.
     assert.deepEqual(secretNamesFromManifest("secrets: [ # a ] comment\n  'A_KEY',\n  B_KEY\n]\n"), ["A_KEY", "B_KEY"]);
+  });
+
+  it("re-reads app.yaml when it is added or modified", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ruum-o5-cache-"));
+    try {
+      assert.deepEqual(findManifestSecrets(dir), []);
+      writeFileSync(join(dir, "app.yaml"), "secrets:\n- FIRST_KEY\n");
+      assert.deepEqual(findManifestSecrets(dir), ["FIRST_KEY"]);
+      writeFileSync(join(dir, "app.yaml"), "secrets:\n- FIRST_KEY\n- SECOND_KEY\n");
+      assert.deepEqual(findManifestSecrets(dir), ["FIRST_KEY", "SECOND_KEY"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
 });

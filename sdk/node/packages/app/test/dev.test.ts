@@ -147,6 +147,15 @@ test("the ruum-dev-token CLI inits and mints", async () => {
   }
 });
 
+test("devClaims aligns sub and actor for anonymous tokens", () => {
+  const byActor = devClaims({ audience: LIVE_A, actor: "anonymous" });
+  assert.equal(byActor["actor"], "anonymous");
+  assert.match(String(byActor["sub"]), /^anonymous:[0-9a-f-]{36}$/);
+  const bySub = devClaims({ audience: LIVE_A, sub: "anonymous:visit1" });
+  assert.equal(bySub["actor"], "anonymous");
+  assert.equal(bySub["sub"], "anonymous:visit1");
+});
+
 // ----------------------------------------------------------------- the gateway's vectors
 
 interface VectorFile {
@@ -156,7 +165,15 @@ interface VectorFile {
   now: number;
   live: { audience: string; env: string };
   preview: { audience: string; env: string };
-  vectors: { name: string; gateway_signs: boolean; claims: Record<string, unknown>; parts: string[]; live: string; preview: string }[];
+  vectors: {
+    name: string;
+    gateway_signs: boolean;
+    claims: Record<string, unknown>;
+    parts: string[];
+    live: string;
+    preview: string;
+    anonymous?: boolean;
+  }[];
 }
 
 function vectorFile(): VectorFile {
@@ -177,9 +194,11 @@ test("the gateway's token vectors (testdata/user-tokens.json) verify as the file
     new UserTokenVerifier({ issuer: file.issuer, audience: file[which].audience, env: file[which].env, jwks: jwksOf(k), now: () => file.now });
   const live = make("live");
   const preview = make("preview");
-  assert.ok(file.vectors.length >= 9);
+  assert.ok(file.vectors.length >= 12);
   const names = file.vectors.map((v) => v.name);
-  for (const n of ["live", "preview", "another app", "expired", "exp - iat = 61", "extra claim"]) assert.ok(names.includes(n), n);
+  for (const n of ["live", "preview", "another app", "expired", "exp - iat = 61", "extra claim", "anonymous", "anonymous actor", "anonymous sub"]) {
+    assert.ok(names.includes(n), n);
+  }
   for (const v of file.vectors) {
     const tok = v.parts.join(".");
     // The payload is exactly the claims of the file.
@@ -192,6 +211,7 @@ test("the gateway's token vectors (testdata/user-tokens.json) verify as the file
       if (expected === "accept") {
         const u = await verifier.verify(tok);
         assert.deepEqual(u.roles, v.claims["roles"], v.name);
+        assert.equal(u.anonymous, v.anonymous ?? false, v.name);
       } else {
         await assert.rejects(verifier.verify(tok), (e) => (e as RuumTokenError).reason === (expected as RefusalReason), `${v.name}: ${expected}`);
       }

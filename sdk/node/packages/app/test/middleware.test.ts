@@ -70,14 +70,22 @@ test("no other header is trusted for identity", async () => {
 });
 
 test("anonymous visitors only for a public app, and the header is still required", async () => {
-  const anon = token(claims({ sub: "anonymous:visit1", actor: "anonymous", roles: [] }));
+  const cases = [
+    ["both", token(claims({ sub: "anonymous:visit1", actor: "anonymous", roles: [] }))],
+    ["actor only", token(claims({ sub: "pairwise:visitor1", actor: "anonymous", roles: [] }))],
+    ["sub only", token(claims({ sub: "anonymous:visit1", actor: "user", roles: [] }))],
+  ] as const;
   const closed = await serve(withRuumUser((_q, res) => res.end("in"), { verifier: verifier() }));
   const open = await serve(withRuumUser((_q, res, u) => res.end(`in ${u.anonymous}`), { verifier: verifier(), allowAnonymous: true }));
   try {
-    assert.equal((await get(closed.url, [["Ruum-User", anon]])).status, 401);
-    const r = await get(open.url, [["Ruum-User", anon]]);
-    assert.equal(r.status, 200);
-    assert.equal(r.body, "in true");
+    for (const [label, tok] of cases) {
+      const denied = await get(closed.url, [["Ruum-User", tok]]);
+      assert.equal(denied.status, 401, label);
+      assert.match(denied.body, /anonymous/, label);
+      const r = await get(open.url, [["Ruum-User", tok]]);
+      assert.equal(r.status, 200, label);
+      assert.equal(r.body, "in true", label);
+    }
     assert.equal((await get(open.url)).status, 401, "no header: 401 even for a public app");
     // Control: a signed-in user is let in at the closed app.
     assert.equal((await get(closed.url, [["Ruum-User", token(claims())]])).status, 200);

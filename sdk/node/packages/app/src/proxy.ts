@@ -107,12 +107,25 @@ export function httpsGet(url: string, options: HttpsGetOptions): Promise<string>
       return;
     }
     const authority = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+    const headers: Record<string, string> = { host: authority };
+    if (p.username !== "" || p.password !== "") {
+      let user: string;
+      let pass: string;
+      try {
+        user = decodeURIComponent(p.username);
+        pass = decodeURIComponent(p.password);
+      } catch {
+        finish(new Error("HTTPS_PROXY has invalid credentials"));
+        return;
+      }
+      headers["proxy-authorization"] = `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+    }
     const connect = http.request({
       host: p.hostname.replace(/^\[|\]$/g, ""),
       port: Number(p.port || 80),
       method: "CONNECT",
       path: authority,
-      headers: { host: authority },
+      headers,
       agent: false,
     });
     cleanups.push(() => connect.destroy());
@@ -126,6 +139,7 @@ export function httpsGet(url: string, options: HttpsGetOptions): Promise<string>
       request(() =>
         tls.connect({
           socket,
+          host,
           servername: net.isIP(host) !== 0 ? undefined : host,
           ...(options.tlsOptions ?? {}),
         } as tls.ConnectionOptions),
