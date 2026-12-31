@@ -5,6 +5,12 @@
 
 use crate::error::{ApiError, Error, ErrorCode, Result};
 
+/// Whether `c` is a Unicode bidirectional embedding, override, or isolate control character
+/// (`U+202A`–`U+202E`, `U+2066`–`U+2069`).
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Checks a free-text field `name` at JSON pointer `pointer`: at most `max_chars` Unicode
 /// scalar values and no NUL (`\0`) character.
 pub fn check_free_text(value: &str, name: &str, pointer: &str, max_chars: usize) -> Result<()> {
@@ -63,5 +69,21 @@ mod tests {
         assert_eq!(api.hint.as_deref(), Some("/comment"));
         assert_eq!(api.details.unwrap()["pointer"], "/comment");
         assert_eq!(api.message, "comment must not contain a NUL character");
+    }
+
+    #[test]
+    fn bidi_controls_match_only_direction_overrides_and_isolates() {
+        for c in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            assert!(is_bidi_control(c), "U+{:04X}", c as u32);
+        }
+        for c in [
+            'a', '\u{2029}', '\u{202F}', '\u{2065}', '\u{206A}', '\u{200E}', '\u{200F}',
+            '\u{061C}', '\u{200B}', '\u{FEFF}',
+        ] {
+            assert!(!is_bidi_control(c), "U+{:04X}", c as u32);
+        }
     }
 }

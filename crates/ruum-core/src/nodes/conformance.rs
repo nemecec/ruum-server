@@ -3373,8 +3373,275 @@ fn names_are_checked_and_normalized() {
     for bad in ["", ".", "..", "a/b", " a", "a ", "a\0", "a\nb"] {
         assert!(validate_name(bad).is_err(), "{bad:?}");
     }
+    for c in [
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ] {
+        let err = validate_name(&format!("a{c}b")).unwrap_err().to_api();
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "U+{:04X}", c as u32);
+        assert!(
+            err.hint.as_deref().is_some_and(|h| h.contains("U+202A")),
+            "{err:?}"
+        );
+    }
+    // Other invisible or directional mark characters stay allowed in names.
+    for c in ['\u{200B}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{FEFF}'] {
+        assert!(
+            validate_name(&format!("a{c}b")).is_ok(),
+            "U+{:04X}",
+            c as u32
+        );
+    }
     assert_eq!(
         split_path("/Projects//Garden/").unwrap(),
         vec!["Projects", "Garden"]
     );
+    // Existing nodes with a bidirectional control character stay reachable by path.
+    assert_eq!(
+        split_path("/Projects/old\u{202E}name.txt").unwrap(),
+        vec!["Projects", "old\u{202E}name.txt"]
+    );
+}
+
+/// Shared check for the bidirectional name rule on both `MemoryNodeStore` and `PgNodeStore`:
+/// new names refuse `U+202A`–`U+202E` and `U+2066`–`U+2069` with a hint, allow other format
+/// characters, and keep existing nodes usable for read, move, copy, share, and rename.
+async fn bidi_name_rule_suite<F, Fut>(w: &World, s: &dyn NodeStore, set_legacy_name: F)
+where
+    F: FnOnce(NodeId, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let m = w.user(w.member);
+    let src = s.create(&m, folder(w.root, "Src")).await.unwrap().value;
+    let dst = s.create(&m, folder(w.root, "Dst")).await.unwrap().value;
+    let plain = s
+        .create(
+            &m,
+            NewNode {
+                parent_id: src.id,
+                name: "plain.txt".into(),
+                kind: NodeKind::File,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // New names with bidirectional controls are refused with a hint on create, rename, move, copy.
+    for c in [
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}',
+    ] {
+        let bad = format!("doc_{c}txt");
+        let err = s
+            .create(&m, folder(src.id, &bad))
+            .await
+            .unwrap_err()
+            .to_api();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("U+202A")));
+    }
+    let bad = "doc_\u{202E}txt".to_string();
+    assert_eq!(
+        s.rename(&m, plain.id, bad.clone(), OnConflict::Fail, None)
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        s.move_node(
+            &m,
+            plain.id,
+            MoveRequest {
+                parent_id: dst.id,
+                name: Some(bad.clone()),
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        s.copy(
+            &m,
+            plain.id,
+            CopyRequest {
+                parent_id: dst.id,
+                name: Some(bad),
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_api()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Other format characters (zero-width and directional marks) remain allowed in new names.
+    for (i, c) in ['\u{200B}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{FEFF}']
+        .into_iter()
+        .enumerate()
+    {
+        s.create(&m, folder(src.id, &format!("ok_{i}{c}x")))
+            .await
+            .unwrap();
+    }
+
+    // An existing node with U+202E stays readable, movable, copyable, shareable, and renamable.
+    let legacy_name = "legacy_\u{202E}name.txt".to_string();
+    set_legacy_name(plain.id, legacy_name.clone()).await;
+
+    let got = s.get(&m, plain.id).await.unwrap();
+    assert_eq!(got.name, legacy_name);
+    let by_path = s
+        .get_by_path(&m, &format!("/Src/{legacy_name}"))
+        .await
+        .unwrap();
+    assert_eq!(by_path.id, plain.id);
+
+    // Move without renaming keeps the existing name.
+    let moved = s
+        .move_node(
+            &m,
+            plain.id,
+            MoveRequest {
+                parent_id: dst.id,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(moved.parent_id, Some(dst.id));
+    assert_eq!(moved.name, legacy_name);
+
+    // Share with a guest and read as the guest.
+    w.grant(plain.id, Role::View, w.guest).await;
+    let shared = s.get(&w.user(w.guest), plain.id).await.unwrap();
+    assert_eq!(shared.name, legacy_name);
+
+    // Copy without renaming keeps the existing name.
+    let copied = s
+        .copy(
+            &m,
+            plain.id,
+            CopyRequest {
+                parent_id: src.id,
+                name: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(copied.name, legacy_name);
+
+    // A client may send the stored name back: with a rename, a move or a copy (WebDAV does).
+    let same = s
+        .rename(&m, plain.id, legacy_name.clone(), OnConflict::Fail, None)
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(same.name, legacy_name);
+    let named_copy = s
+        .copy(
+            &m,
+            plain.id,
+            CopyRequest {
+                parent_id: src.id,
+                name: Some(legacy_name.clone()),
+                on_conflict: OnConflict::Rename,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert!(named_copy.name.contains('\u{202E}'));
+    let named_move = s
+        .move_node(
+            &m,
+            plain.id,
+            MoveRequest {
+                parent_id: w.root,
+                name: Some(legacy_name.clone()),
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(named_move.name, legacy_name);
+    // Another name with such a character is a new name.
+    assert_eq!(
+        s.rename(
+            &m,
+            plain.id,
+            "other_\u{202E}name.txt".into(),
+            OnConflict::Fail,
+            None
+        )
+        .await
+        .unwrap_err()
+        .to_api()
+        .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Rename to a clean name succeeds.
+    let renamed = s
+        .rename(&m, plain.id, "clean.txt".into(), OnConflict::Fail, None)
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(renamed.name, "clean.txt");
+}
+
+#[tokio::test]
+async fn memory_bidi_name_rule() {
+    let w = World::new();
+    w.seed().await;
+    let journal = Arc::new(MemoryJournal::default());
+    let nodes = Arc::new(memory::MemoryNodeStore::new(w.authz.clone(), journal));
+    nodes.set_tenants(w.tenants.clone());
+    nodes.root_created(&tenant(w.a, w.root), w.owner);
+    let nodes_for_seed = nodes.clone();
+    bidi_name_rule_suite(&w, &*nodes, |id, name| async move {
+        nodes_for_seed.set_raw_name(id, name);
+    })
+    .await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_bidi_name_rule(pool: PgPool) {
+    let w = World::new();
+    w.seed().await;
+    seed_pg(&pool, &w).await;
+    let nodes = postgres::PgNodeStore::new(pool.clone(), w.authz.clone());
+    bidi_name_rule_suite(&w, &nodes, |id, name| async move {
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, w.a)
+            .await
+            .unwrap();
+        sqlx::query("update nodes set name = $3 where tenant_id = $1 and id = $2")
+            .bind(w.a.0)
+            .bind(id.0)
+            .bind(&name)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await;
 }

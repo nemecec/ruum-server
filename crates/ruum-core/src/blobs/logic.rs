@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub fn api(code: ErrorCode, message: impl Into<String>, hint: impl Into<String>) -> Error {
@@ -166,26 +166,87 @@ pub fn check_link_may_write(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Checks a new upload and returns its chunking parameters: a published `chunking`, chunk sizes
-/// of 1 byte to [`MAX_CHUNK_BYTES`] (and at most the `max_size` of the set), sizes that add up
-/// to `size`, and the hash of the empty content for an empty file.
+/// The longest accepted `content_type` header value, in ASCII bytes.
+pub const MAX_CONTENT_TYPE_BYTES: usize = 255;
+
+/// Checks an optional `content_type` value: at most [`MAX_CONTENT_TYPE_BYTES`] bytes of printable
+/// ASCII (`0x20`–`0x7E`), with no control characters or NUL.
+pub fn check_content_type(content_type: Option<&str>) -> Result<()> {
+    let Some(ct) = content_type else {
+        return Ok(());
+    };
+    if ct.len() > MAX_CONTENT_TYPE_BYTES || !ct.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return Err(validation(
+            format!(
+                "content_type must be at most {MAX_CONTENT_TYPE_BYTES} printable ASCII characters"
+            ),
+            "send a valid MIME type such as text/plain or application/octet-stream",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a new upload and returns its chunking parameters: a valid `content_type`, a published
+/// `chunking` allowed for `size`, chunk sizes inside the set's bounds (`min_size..=max_size` for
+/// every chunk before the last, `1..=max_size` for the last), consistent sizes for repeated
+/// hashes, sizes that add up to `size`, and the hash of the empty content for an empty file.
 pub fn check_new_upload(req: &NewUpload) -> Result<ChunkingParams> {
+    check_content_type(req.content_type.as_deref())?;
     let params = chunking_by_id(&req.chunking).ok_or_else(|| {
         validation(
             format!("the chunking `{}` is not published", req.chunking),
             "get the parameters from GET /v1/uploads/params and cut the file with them",
         )
     })?;
+    if params.id == super::SMALL_CHUNKING.id && req.size > super::SMALL_TEXT_BYTES {
+        return Err(validation(
+            format!(
+                "the chunking `{}` is only for files up to {} bytes",
+                params.id,
+                super::SMALL_TEXT_BYTES
+            ),
+            "get the parameters for this file size from GET /v1/uploads/params",
+        ));
+    }
     let max = params.max_size.min(MAX_CHUNK_BYTES);
+    let last = req.chunks.len().saturating_sub(1);
+    let mut seen: HashMap<Hash, u32> = HashMap::new();
     let mut total: u64 = 0;
-    for c in &req.chunks {
+    for (i, c) in req.chunks.iter().enumerate() {
         if c.size == 0 || c.size > max {
             return Err(validation(
                 format!("a chunk has {} bytes; chunks have 1 to {max} bytes", c.size),
                 "cut the file with the published chunking parameters",
             ));
         }
-        total += u64::from(c.size);
+        if i < last && c.size < params.min_size {
+            return Err(validation(
+                format!(
+                    "a non-final chunk has {} bytes; chunks have {} to {max} bytes",
+                    c.size, params.min_size
+                ),
+                "cut the file with the published chunking parameters",
+            ));
+        }
+        if let Some(&prev) = seen.get(&c.hash)
+            && prev != c.size
+        {
+            return Err(validation(
+                format!(
+                    "chunk {} is listed with different sizes ({prev} and {} bytes)",
+                    c.hash.to_hex(),
+                    c.size
+                ),
+                "send each chunk with its exact byte length",
+            ));
+        }
+        seen.insert(c.hash, c.size);
+        total = total.checked_add(u64::from(c.size)).ok_or_else(|| {
+            validation(
+                "the chunk sizes overflow the file size",
+                "send every chunk of the file in order",
+            )
+        })?;
     }
     if total != req.size {
         return Err(validation(
@@ -236,20 +297,21 @@ pub fn distinct(chunks: &[ChunkRef]) -> Vec<Hash> {
         .collect()
 }
 
-/// Checks a label: at most [`MAX_LABEL_CHARS`] characters, not empty. Returns it trimmed.
+/// Checks a label: at most [`MAX_LABEL_CHARS`] characters, not empty, and no NUL. Returns it
+/// trimmed.
 pub fn check_label(label: Option<String>) -> Result<Option<String>> {
     match label {
         None => Ok(None),
         Some(l) => {
             let l = l.trim().to_string();
-            if l.is_empty() || l.chars().count() > MAX_LABEL_CHARS {
-                Err(validation(
+            if l.is_empty() {
+                return Err(validation(
                     format!("a label has 1 to {MAX_LABEL_CHARS} characters"),
                     "send a shorter label, or null to remove it",
-                ))
-            } else {
-                Ok(Some(l))
+                ));
             }
+            crate::text::check_free_text(&l, "label", "/label", MAX_LABEL_CHARS)?;
+            Ok(Some(l))
         }
     }
 }
@@ -298,28 +360,44 @@ pub fn stream_chunks(
         let to = (end.min(b) - a) as usize;
         parts.push((c, from, to));
     }
-    stream::iter(parts)
-        .then(move |(c, from, to)| {
+    stream::unfold(
+        (parts.into_iter(), None::<(Hash, Bytes)>),
+        move |(mut iter, mut last)| {
             let blobs = blobs.clone();
             async move {
-                let data = blobs.get_chunk(tenant, c.hash).await?;
+                let (c, from, to) = iter.next()?;
+                let data = match &last {
+                    Some((h, d)) if *h == c.hash => d.clone(),
+                    _ => match blobs.get_chunk(tenant, c.hash).await {
+                        Ok(d) => {
+                            last = Some((c.hash, d.clone()));
+                            d
+                        }
+                        Err(e) => return Some((Err(e), (iter, last))),
+                    },
+                };
                 if data.len() != c.size as usize {
-                    return Err(Error::Internal(format!(
-                        "chunk {} has {} bytes, the manifest says {}",
-                        c.hash.to_hex(),
-                        data.len(),
-                        c.size
-                    )));
+                    return Some((
+                        Err(Error::Internal(format!(
+                            "chunk {} has {} bytes, the manifest says {}",
+                            c.hash.to_hex(),
+                            data.len(),
+                            c.size
+                        ))),
+                        (iter, last),
+                    ));
                 }
-                Ok(data.slice(from..to))
+                Some((Ok(data.slice(from..to)), (iter, last)))
             }
-        })
-        .boxed()
+        },
+    )
+    .boxed()
 }
 
-/// Reads all chunks of the manifest and checks each chunk size and the hash of the whole
-/// content. Chunks that are gone give `chunk_missing` (with the list, for the caller to clean
-/// up its chunk records); another content hash gives `hash_mismatch`.
+/// Reads all chunks of the manifest and checks each chunk hash, each chunk size, and the hash of
+/// the whole content. Missing or damaged stored chunks return their hashes for stale-record
+/// cleanup and mark the refusal with `send_again`. A size mismatch on an intact stored chunk is a
+/// client validation error and returns no hashes to delete.
 // `Error` grew by the boxed `details` of step 3 (card W-2s); this pair is on the slow path only.
 #[allow(clippy::result_large_err)]
 pub async fn verify_content(
@@ -341,22 +419,44 @@ pub async fn verify_content(
         return Err((chunk_missing(missing.len()), missing));
     }
     let mut hasher = blake3::Hasher::new();
+    let mut last: Option<(Hash, Bytes)> = None;
     for c in &manifest.chunks {
-        let data = match blobs.get_chunk(tenant, c.hash).await {
-            Ok(d) => d,
-            Err(Error::Api(e)) if e.code == ErrorCode::NotFound => {
-                return Err((chunk_missing(1), vec![c.hash]));
+        let data = match &last {
+            Some((h, d)) if *h == c.hash => d.clone(),
+            _ => {
+                let data = match blobs.get_chunk(tenant, c.hash).await {
+                    Ok(d) => d,
+                    Err(Error::Api(e)) if e.code == ErrorCode::NotFound => {
+                        return Err((chunk_missing(1), vec![c.hash]));
+                    }
+                    Err(e) => return Err((e, vec![])),
+                };
+                if Hash::of(&data) != c.hash {
+                    return Err((
+                        send_again(
+                            ErrorCode::HashMismatch,
+                            format!("the stored chunk {} does not match", c.hash.to_hex()),
+                            "upload the chunk again",
+                        ),
+                        vec![c.hash],
+                    ));
+                }
+                last = Some((c.hash, data.clone()));
+                data
             }
-            Err(e) => return Err((e, vec![])),
         };
-        if data.len() != c.size as usize || Hash::of(&data) != c.hash {
+        if data.len() != c.size as usize {
             return Err((
-                send_again(
-                    ErrorCode::HashMismatch,
-                    format!("the stored chunk {} does not match", c.hash.to_hex()),
-                    "upload the chunk again",
+                validation(
+                    format!(
+                        "chunk {} has {} bytes, the upload says {}",
+                        c.hash.to_hex(),
+                        data.len(),
+                        c.size
+                    ),
+                    "send each chunk with its exact byte length",
                 ),
-                vec![c.hash],
+                vec![],
             ));
         }
         hasher.update(&data);
@@ -611,5 +711,329 @@ mod tests {
         let d = distinct_chunks(&[c(b"a"), c(b"b"), c(b"a"), c(b"c")]);
         assert_eq!(d.len(), 3);
         assert!(d.windows(2).all(|w| w[0].hash < w[1].hash));
+    }
+
+    fn upload_req(chunking: &str, size: u64, chunks: Vec<ChunkRef>) -> NewUpload {
+        NewUpload {
+            target: super::super::UploadTarget::NewFile {
+                parent_id: crate::ids::NodeId::new(),
+                name: "f.bin".into(),
+                on_conflict: crate::nodes::OnConflict::Fail,
+            },
+            content_type: Some("text/plain".into()),
+            chunking: chunking.into(),
+            size,
+            content_hash: Hash::of(b"whole"),
+            chunks,
+        }
+    }
+
+    #[test]
+    fn check_new_upload_enforces_chunk_bounds_and_consistency() {
+        let small = super::super::SMALL_CHUNKING.id.as_ref();
+        let default = super::super::DEFAULT_CHUNKING.id.as_ref();
+        let min_small = super::super::SMALL_CHUNKING.min_size;
+        let min_default = super::super::DEFAULT_CHUNKING.min_size;
+        let h1 = Hash::of(b"one");
+        let h2 = Hash::of(b"two");
+
+        // Single short final chunk and [min_size, 1] pass.
+        assert!(
+            check_new_upload(&upload_req(small, 1, vec![ChunkRef { hash: h1, size: 1 }])).is_ok()
+        );
+        assert!(
+            check_new_upload(&upload_req(
+                small,
+                u64::from(min_small) + 1,
+                vec![
+                    ChunkRef {
+                        hash: h1,
+                        size: min_small,
+                    },
+                    ChunkRef { hash: h2, size: 1 },
+                ],
+            ))
+            .is_ok()
+        );
+        // Repeated hash with the same size passes.
+        assert!(
+            check_new_upload(&upload_req(
+                small,
+                u64::from(min_small) * 2,
+                vec![
+                    ChunkRef {
+                        hash: h1,
+                        size: min_small,
+                    },
+                    ChunkRef {
+                        hash: h1,
+                        size: min_small,
+                    },
+                ],
+            ))
+            .is_ok()
+        );
+        // Non-final chunk below min_size is refused for both parameter sets.
+        let err = check_new_upload(&upload_req(
+            small,
+            2,
+            vec![
+                ChunkRef { hash: h1, size: 1 },
+                ChunkRef { hash: h2, size: 1 },
+            ],
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_api().code, ErrorCode::ValidationFailed);
+
+        let err = check_new_upload(&upload_req(
+            default,
+            u64::from(min_default),
+            vec![
+                ChunkRef {
+                    hash: h1,
+                    size: min_default - 1,
+                },
+                ChunkRef { hash: h2, size: 1 },
+            ],
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_api().code, ErrorCode::ValidationFailed);
+
+        assert!(
+            check_new_upload(&upload_req(
+                default,
+                u64::from(min_default) + 1,
+                vec![
+                    ChunkRef {
+                        hash: h1,
+                        size: min_default,
+                    },
+                    ChunkRef { hash: h2, size: 1 },
+                ],
+            ))
+            .is_ok()
+        );
+
+        // SMALL_CHUNKING is refused above SMALL_TEXT_BYTES.
+        let max_small = super::super::SMALL_CHUNKING.max_size;
+        let over_count = (super::super::SMALL_TEXT_BYTES / u64::from(max_small)) as usize + 1;
+        let over_chunks = vec![
+            ChunkRef {
+                hash: h1,
+                size: max_small,
+            };
+            over_count
+        ];
+        let err = check_new_upload(&upload_req(
+            small,
+            over_count as u64 * u64::from(max_small),
+            over_chunks,
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_api().code, ErrorCode::ValidationFailed);
+
+        // Duplicate hash with conflicting sizes is refused.
+        let err = check_new_upload(&upload_req(
+            small,
+            u64::from(min_small) * 2 + 1,
+            vec![
+                ChunkRef {
+                    hash: h1,
+                    size: min_small,
+                },
+                ChunkRef {
+                    hash: h1,
+                    size: min_small + 1,
+                },
+            ],
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_api().code, ErrorCode::ValidationFailed);
+    }
+
+    /// The command line and WebDAV cut with `StreamCDC` and the server itself with [`cut_data`];
+    /// the web page's cutter is tested against the same crate (`web/src/test/upload/vectors.ts`).
+    #[test]
+    fn what_the_clients_cut_passes_check_new_upload() {
+        let random = |n: usize| -> Vec<u8> {
+            let mut s = 0x9e37_79b9_u32;
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    s as u8
+                })
+                .collect()
+        };
+        for p in [super::super::SMALL_CHUNKING, super::super::DEFAULT_CHUNKING] {
+            let (min, max) = (p.min_size as usize, p.max_size as usize);
+            for n in [0, 1, min - 1, min, min + 1, max, max + 1, 2 * max + min + 1] {
+                for data in [random(n), vec![0; n], b"ab\n".repeat(n / 3 + 1)] {
+                    let chunks: Vec<ChunkRef> = fastcdc::v2020::StreamCDC::new(
+                        std::io::Cursor::new(&data),
+                        min,
+                        p.avg_size as usize,
+                        max,
+                    )
+                    .map(|c| c.unwrap())
+                    .map(|c| ChunkRef {
+                        hash: Hash::of(&c.data),
+                        size: c.length as u32,
+                    })
+                    .collect();
+                    let mut req = upload_req(p.id.as_ref(), data.len() as u64, chunks);
+                    req.content_hash = Hash::of(&data);
+                    check_new_upload(&req)
+                        .unwrap_or_else(|e| panic!("{} with {n} bytes: {e:?}", p.id));
+                    let m = cut_data(&Bytes::from(data), None);
+                    let mut req = upload_req(&m.chunking, m.size, m.chunks);
+                    req.content_hash = m.content_hash;
+                    check_new_upload(&req).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_label_and_content_type_validate_input() {
+        assert_eq!(
+            check_label(Some("  v1  ".into())).unwrap().as_deref(),
+            Some("v1")
+        );
+        assert_eq!(check_label(None).unwrap(), None);
+        for bad in ["", "   ", "v1\0bad", &"a".repeat(MAX_LABEL_CHARS + 1)] {
+            assert_eq!(
+                check_label(Some(bad.into())).unwrap_err().to_api().code,
+                ErrorCode::ValidationFailed,
+                "{bad:?}"
+            );
+        }
+
+        assert!(check_content_type(None).is_ok());
+        assert!(check_content_type(Some("text/plain; charset=utf-8")).is_ok());
+        assert!(check_content_type(Some(&"a".repeat(MAX_CONTENT_TYPE_BYTES))).is_ok());
+        for bad in [
+            "text/plain\0",
+            "text/plain\r\nx: 1",
+            "text/plain\tbad",
+            "text/pläin",
+            &"a".repeat(MAX_CONTENT_TYPE_BYTES + 1),
+        ] {
+            assert_eq!(
+                check_content_type(Some(bad)).unwrap_err().to_api().code,
+                ErrorCode::ValidationFailed,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_content_and_stream_chunks_reuse_consecutive_same_hash() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBlobs {
+            inner: super::super::memory::MemoryBlobStore,
+            gets: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for CountingBlobs {
+            async fn put_chunk(&self, t: TenantId, h: Hash, d: Bytes) -> Result<()> {
+                self.inner.put_chunk(t, h, d).await
+            }
+            async fn get_chunk(&self, t: TenantId, h: Hash) -> Result<Bytes> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_chunk(t, h).await
+            }
+            async fn has_chunks(&self, t: TenantId, hs: &[Hash]) -> Result<Vec<bool>> {
+                self.inner.has_chunks(t, hs).await
+            }
+            async fn delete_chunk(&self, t: TenantId, h: Hash) -> Result<()> {
+                self.inner.delete_chunk(t, h).await
+            }
+        }
+
+        let tenant = TenantId::new();
+        let piece = Bytes::from_static(b"repeat");
+        let h = Hash::of(&piece);
+        let blobs = Arc::new(CountingBlobs {
+            inner: super::super::memory::MemoryBlobStore::default(),
+            gets: AtomicUsize::new(0),
+        });
+        blobs.put_chunk(tenant, h, piece.clone()).await.unwrap();
+        let mut full = Vec::new();
+        for _ in 0..5 {
+            full.extend_from_slice(&piece);
+        }
+        let manifest = Manifest {
+            format: super::super::ManifestFormat::ChunksV1,
+            chunking: super::super::SMALL_CHUNKING.id.to_string(),
+            chunks: vec![
+                ChunkRef {
+                    hash: h,
+                    size: piece.len() as u32,
+                };
+                5
+            ],
+            size: full.len() as u64,
+            content_hash: Hash::of(&full),
+        };
+        verify_content(&*blobs, tenant, &manifest).await.unwrap();
+        assert_eq!(blobs.gets.load(Ordering::SeqCst), 1);
+
+        blobs.gets.store(0, Ordering::SeqCst);
+        let mut s = stream_chunks(blobs.clone(), tenant, manifest.chunks, None);
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(out, full);
+        assert_eq!(blobs.gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_content_separates_damaged_chunks_from_size_mismatch() {
+        let tenant = TenantId::new();
+        let data = Bytes::from_static(b"hello");
+        let h = Hash::of(&data);
+        let blobs = super::super::memory::MemoryBlobStore::default();
+        blobs.put_chunk(tenant, h, data).await.unwrap();
+
+        // Intact chunk with wrong declared size: 422 validation_failed, send_again=false, no delete.
+        let wrong_size = Manifest {
+            format: super::super::ManifestFormat::ChunksV1,
+            chunking: super::super::SMALL_CHUNKING.id.to_string(),
+            chunks: vec![ChunkRef { hash: h, size: 6 }],
+            size: 6,
+            content_hash: Hash::of(b"hello!"),
+        };
+        let (err, gone) = verify_content(&blobs, tenant, &wrong_size)
+            .await
+            .unwrap_err();
+        let api = err.to_api();
+        assert_eq!(api.code, ErrorCode::ValidationFailed);
+        assert!(!api.send_again);
+        assert!(gone.is_empty());
+
+        // Damaged stored chunk: HashMismatch, send_again=true, hash returned for cleanup.
+        blobs
+            .put_chunk(tenant, h, Bytes::from_static(b"jello"))
+            .await
+            .unwrap();
+        let ok_manifest = Manifest {
+            format: super::super::ManifestFormat::ChunksV1,
+            chunking: super::super::SMALL_CHUNKING.id.to_string(),
+            chunks: vec![ChunkRef { hash: h, size: 5 }],
+            size: 5,
+            content_hash: h,
+        };
+        let (err, gone) = verify_content(&blobs, tenant, &ok_manifest)
+            .await
+            .unwrap_err();
+        let api = err.to_api();
+        assert_eq!(api.code, ErrorCode::HashMismatch);
+        assert!(api.send_again);
+        assert_eq!(gone, vec![h]);
     }
 }

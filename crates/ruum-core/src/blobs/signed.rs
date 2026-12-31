@@ -176,8 +176,19 @@ pub fn tenant_of_host(host: &str) -> Option<TenantId> {
 pub const CONTENT_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 
 /// The `Content-Disposition` value for a file: `filename*=UTF-8''...` (RFC 6266 / 8187) plus an
-/// ASCII `filename` fallback.
+/// ASCII `filename` fallback. Control characters and Unicode bidirectional text-direction controls
+/// (`U+202A`–`U+202E`, `U+2066`–`U+2069`) are removed from the name before formatting; an empty
+/// result falls back to `download`.
 pub fn disposition_header(kind: Disposition, name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !crate::text::is_bidi_control(*c))
+        .collect();
+    let name = if clean.is_empty() {
+        "download"
+    } else {
+        clean.as_str()
+    };
     let mut encoded = String::new();
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
@@ -338,5 +349,25 @@ mod tests {
             assert!(is_passive_content_type(t), "{t}");
             assert_eq!(passive_content_type(t), t);
         }
+    }
+
+    #[test]
+    fn disposition_strips_bidi_and_control_characters() {
+        for c in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\r', '\n', '\0',
+        ] {
+            let name = format!("report_{c}name.txt");
+            assert_eq!(
+                disposition_header(Disposition::Attachment, &name),
+                "attachment; filename=\"report_name.txt\"; filename*=UTF-8''report_name.txt",
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert_eq!(
+            disposition_header(Disposition::Inline, "\u{202E}\u{2066}"),
+            "inline; filename=\"download\"; filename*=UTF-8''download"
+        );
     }
 }

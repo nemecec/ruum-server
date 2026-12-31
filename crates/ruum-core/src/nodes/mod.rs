@@ -290,10 +290,10 @@ fn invalid_name(message: impl Into<String>) -> crate::error::Error {
     )
 }
 
-/// Normalizes a node name to NFC and checks it: not empty, at most [`MAX_NAME_CHARS`]
-/// characters after NFC, no `/`, no NUL, not `.` or `..`, no leading or trailing spaces.
-/// Returns the normalized name, which is the one to store and to compare.
-pub fn validate_name(name: &str) -> Result<String> {
+/// Normalizes one path segment to NFC and checks the structural name rules: not empty, at most
+/// [`MAX_NAME_CHARS`] characters after NFC, no `/`, no NUL, not `.` or `..`, no leading or
+/// trailing spaces, and no Unicode control characters (`Cc`).
+fn normalize_segment(name: &str) -> Result<String> {
     use unicode_normalization::UnicodeNormalization;
     let nfc: String = name.nfc().collect();
     if nfc.is_empty() {
@@ -319,17 +319,50 @@ pub fn validate_name(name: &str) -> Result<String> {
     Ok(nfc)
 }
 
+/// Normalizes a new node name to NFC and checks it: not empty, at most [`MAX_NAME_CHARS`]
+/// characters after NFC, no `/`, no NUL, not `.` or `..`, no leading or trailing spaces, no
+/// control characters, and no Unicode bidirectional direction-override or isolate characters
+/// (`U+202A`–`U+202E`, `U+2066`–`U+2069`). Returns the normalized name, which is the one to store
+/// and to compare.
+pub fn validate_name(name: &str) -> Result<String> {
+    validate_name_of(name, None)
+}
+
+/// [`validate_name`] for a node that exists or a copy of it: `current` is a name that is stored
+/// already and stays valid, so a client may send it back with a move, a copy or a rename.
+pub(crate) fn validate_name_of(name: &str, current: Option<&str>) -> Result<String> {
+    let nfc = normalize_segment(name)?;
+    if current == Some(nfc.as_str()) {
+        return Ok(nfc);
+    }
+    if nfc.chars().any(crate::text::is_bidi_control) {
+        return Err(crate::error::Error::Api(
+            crate::error::ApiError::new(
+                crate::error::ErrorCode::ValidationFailed,
+                "the name contains a bidirectional text-direction control character",
+            )
+            .with_hint(
+                "remove Unicode bidirectional control characters (U+202A–U+202E, U+2066–U+2069) \
+                 from the name",
+            ),
+        ));
+    }
+    Ok(nfc)
+}
+
 /// The key that makes names unique in a folder: the lower case of the NFC name. The same as
 /// `lower(name)` of the unique index `nodes_live_name_key`.
 pub fn name_key(name: &str) -> String {
     name.to_lowercase()
 }
 
-/// Splits a display path (`Projects/Garden`) into names. Empty segments are ignored.
+/// Splits a display path (`Projects/Garden`) into normalized segments. Empty segments are ignored.
+/// Uses [`normalize_segment`] so nodes stored before the bidirectional name rule stay reachable by
+/// path.
 pub fn split_path(path: &str) -> Result<Vec<String>> {
     path.split('/')
         .filter(|s| !s.is_empty())
-        .map(validate_name)
+        .map(normalize_segment)
         .collect()
 }
 

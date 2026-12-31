@@ -994,6 +994,20 @@ impl PgNodeStore {
         lock_tree(&mut t.tx, ctx.tenant).await?;
         // Nodes that changed meanwhile are read from the engine again, one by one.
         crate::db_pool::hold_while_idle(&mut t.tx).await?;
+        // The root and all below it in one step, in `id` order (`crate::blobs::postgres`, "Lock
+        // order"). The tree lock keeps the list as it is.
+        let below: Vec<Uuid> = subtree(&mut t.tx, ctx.tenant, id, false)
+            .await?
+            .iter()
+            .map(|r| r.node.id.0)
+            .collect();
+        sqlx::query(
+            "select 1 from nodes where tenant_id = $1 and id = any($2) order by id for update",
+        )
+        .bind(ctx.tenant.0)
+        .bind(&below)
+        .execute(&mut *t.tx)
+        .await?;
         let root = load(&mut t.tx, ctx.tenant, id, true).await?;
         if root.trash_root != Some(id) {
             return Err(not_a_root());
@@ -1094,9 +1108,15 @@ impl PgNodeStore {
             "delete from grants where tenant_id = $1 and node_id = any($2)",
             "delete from share_index where tenant_id = $1 and node_id = any($2)",
             "delete from share_links where tenant_id = $1 and node_id = any($2)",
+            // Then uploads, then versions (`crate::blobs::postgres`, "Lock order"); the nodes are
+            // locked above.
+            "select 1 from uploads where tenant_id = $1 and (node_id = any($2) or parent_id = any($2)) \
+             order by id for update",
             "delete from uploads where tenant_id = $1 and (node_id = any($2) or parent_id = any($2))",
             "update nodes set head_version = null where tenant_id = $1 and id = any($2) \
              and not (id = any($3))",
+            "select 1 from versions where tenant_id = $1 and node_id = any($2) \
+             and not (node_id = any($3)) order by id for update",
             "delete from versions where tenant_id = $1 and node_id = any($2) \
              and not (node_id = any($3))",
             "delete from nodes where tenant_id = $1 and id = any($2) and not (id = any($3))",
@@ -1598,9 +1618,10 @@ impl NodeStore for PgNodeStore {
         on_conflict: OnConflict,
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
-        let name = validate_name(&name)?;
-        self.live(ctx, id).await?;
+        let name = normalize_segment(&name)?;
+        let current = self.live(ctx, id).await?.node.name;
         self.require(ctx, id, Role::Edit).await?;
+        let name = validate_name_of(&name, Some(&current))?;
         let mut t = self.begin(ctx).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if row.node.trashed_at.is_some() {
@@ -1686,9 +1707,12 @@ impl NodeStore for PgNodeStore {
         req: MoveRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
-        let wanted = req.name.as_deref().map(validate_name).transpose()?;
+        let wanted = req.name.as_deref().map(normalize_segment).transpose()?;
         let row = self.live(ctx, id).await?;
         self.require(ctx, id, Role::Manage).await?;
+        let wanted = wanted
+            .map(|n| validate_name_of(&n, Some(&row.node.name)))
+            .transpose()?;
         let Some(old_parent) = row.node.parent_id else {
             return Err(rules::invalid("the root folder cannot be moved"));
         };
@@ -1878,10 +1902,13 @@ impl NodeStore for PgNodeStore {
         req: CopyRequest,
         held: Option<&Admission>,
     ) -> Result<Written<Node>> {
-        let wanted = req.name.as_deref().map(validate_name).transpose()?;
+        let wanted = req.name.as_deref().map(normalize_segment).transpose()?;
         let owner = rules::owner_of(ctx)?;
-        self.live(ctx, id).await?;
+        let current = self.live(ctx, id).await?.node.name;
         self.require(ctx, id, Role::View).await?;
+        let wanted = wanted
+            .map(|n| validate_name_of(&n, Some(&current)))
+            .transpose()?;
         self.require(ctx, req.parent_id, Role::Edit).await?;
         let dest = self.live(ctx, req.parent_id).await?;
         typed::check_parent(&dest.node, "the new parent is not a folder")?;

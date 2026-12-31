@@ -7,12 +7,13 @@
 //!
 //! Mail safety (decision 0003-3, v2 3.3):
 //!
-//! - Names that go into the subject or a header (the sharer, the item, the space) lose CR, LF
-//!   and every other control character (Unicode Cc, U+2028, U+2029), and are cut at 100
-//!   characters with an ellipsis ([`header_text`]).
-//! - The personal message keeps only LF of the control characters, has at most 1000
-//!   characters, and goes out as escaped text in both parts: no Markdown, no HTML, no link is
-//!   made from it ([`message_text`]).
+//! - Names that go into the subject or a header (the sharer, the item, the space) lose CR, LF,
+//!   every other control character (Unicode Cc, U+2028, U+2029), and bidirectional text-direction
+//!   controls (U+202A–U+202E, U+2066–U+2069), and are cut at 100 characters with an ellipsis
+//!   ([`header_text`]).
+//! - The personal message keeps only LF of the control characters, drops bidirectional
+//!   text-direction controls, has at most 1000 characters, and goes out as escaped text in both
+//!   parts: no Markdown, no HTML, no link is made from it ([`message_text`]).
 //! - Every value in the HTML part is escaped ([`html_escape`]).
 //! - Addresses with a control character, a space or one of `<>",;` are refused.
 //!
@@ -100,6 +101,7 @@ pub fn check_address(address: &str) -> Result<()> {
         || address.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
+                || crate::text::is_bidi_control(c)
                 || matches!(c, '<' | '>' | '"' | ',' | ';' | '\u{2028}' | '\u{2029}')
         });
     if bad {
@@ -326,12 +328,13 @@ fn is_line_break_like(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}')
 }
 
-/// A name for a subject or header: no control characters (Unicode Cc, U+2028, U+2029), at most
-/// `max` characters, cut with an ellipsis.
+/// A name for a subject or header: no control characters (Unicode Cc, U+2028, U+2029) and no
+/// bidirectional text-direction controls (`U+202A`–`U+202E`, `U+2066`–`U+2069`), at most `max`
+/// characters, cut with an ellipsis.
 pub fn header_text(s: &str, max: usize) -> String {
     let clean: String = s
         .chars()
-        .filter(|c| !c.is_control() && !is_line_break_like(*c))
+        .filter(|c| !c.is_control() && !is_line_break_like(*c) && !crate::text::is_bidi_control(*c))
         .collect();
     let clean = clean.trim();
     if clean.chars().count() <= max {
@@ -342,8 +345,8 @@ pub fn header_text(s: &str, max: usize) -> String {
     cut
 }
 
-/// The personal message: line breaks become LF, other control characters go, at most
-/// [`MAX_MESSAGE`] characters.
+/// The personal message: line breaks become LF, other control characters and bidirectional
+/// text-direction controls go, at most [`MAX_MESSAGE`] characters.
 pub fn message_text(s: &str) -> String {
     s.replace("\r\n", "\n")
         .chars()
@@ -354,7 +357,7 @@ pub fn message_text(s: &str) -> String {
                 c
             }
         })
-        .filter(|c| *c == '\n' || !c.is_control())
+        .filter(|c| (*c == '\n' || !c.is_control()) && !crate::text::is_bidi_control(*c))
         .take(MAX_MESSAGE)
         .collect::<String>()
         .trim()
@@ -950,10 +953,37 @@ mod tests {
             "<a@x.test>",
             "",
             "nobody",
+            "a\u{202E}@x.test",
+            "a\u{2066}@x.test",
         ] {
             assert!(check_address(bad).is_err(), "{bad:?}");
         }
         assert!(check_address("Mari.Maasikas+ruum@example.test").is_ok());
+    }
+
+    #[test]
+    fn bidi_controls_are_stripped_from_headers_and_messages() {
+        for c in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            assert_eq!(header_text(&format!("a{c}b"), 100), "ab");
+            assert_eq!(message_text(&format!("a{c}b")), "ab");
+        }
+        let m = share(
+            "Ann\u{202E}X",
+            "report_\u{202E}name.txt",
+            Some("hi\u{2066}there"),
+        );
+        assert!(!m.subject.chars().any(crate::text::is_bidi_control));
+        assert!(!m.body.chars().any(crate::text::is_bidi_control));
+        assert!(
+            !m.html
+                .as_deref()
+                .unwrap()
+                .chars()
+                .any(crate::text::is_bidi_control)
+        );
     }
 
     #[test]
