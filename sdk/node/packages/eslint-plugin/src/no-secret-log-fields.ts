@@ -18,8 +18,11 @@
  *
  * Limits (what static single-file analysis cannot find): values crossing module boundaries,
  * function parameters, return values, values assigned after the declaration, nested destructuring
- * (`const { env: { KEY } } = process`), dynamic keys (`process.env[k]`, `{ [k]: v }`), loggers passed as arguments or wrapped by helper functions, and secret values
- * stored under unrelated names without a local `process.env` origin. `@ruum/log` and the platform
+ * (`const { env: { KEY } } = process`), dynamic keys (`process.env[k]`, `{ [k]: v }`), loggers passed as arguments or wrapped by helper functions, a method taken
+ * out of a logger (`const { info } = log`), a logger used above the line that makes it, the
+ * environment by another name (`globalThis.process.env`, `import * as p from "node:process"`), a
+ * value inside an object that is read later (`c.k`), a value given to any other function or `new`,
+ * and secret values stored under unrelated names without a local `process.env` origin. `@ruum/log` and the platform
  * log redactor cover runtime output.
  */
 
