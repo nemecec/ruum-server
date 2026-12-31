@@ -126,9 +126,10 @@ install_pg_client() {
 install_browser() {
   log "web dependencies and Playwright Chromium (log: ~/browser-setup.log)"
   (
-    cd "$BASE/web"
-    npm ci --no-audit --no-fund
-    sudo DEBIAN_FRONTEND=noninteractive npx --no-install playwright install-deps chromium
+    # `set -e` does not count on the left of `||`, so each command says it itself.
+    cd "$BASE/web" &&
+    npm ci --no-audit --no-fund &&
+    sudo DEBIAN_FRONTEND=noninteractive npx --no-install playwright install-deps chromium &&
     npx --no-install playwright install chromium
   ) </dev/null >"$HOME/browser-setup.log" 2>&1 || { tail -n 30 "$HOME/browser-setup.log" >&2; die "the browser setup failed (log: ~/browser-setup.log)"; }
 }

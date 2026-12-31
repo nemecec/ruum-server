@@ -46,6 +46,8 @@ def call(method, path, body=None):
 
 def find(kind, name):
     st, d = call('GET', f'/{kind}?name={name}')
+    if st != 200:
+        sys.exit(f'cannot read {kind}: HTTP {st} {d.get("error")}')
     items = d.get(kind, [])
     return items[0] if items else None
 
@@ -68,7 +70,9 @@ def ensure_firewall(allow_ip):
              {'direction': 'in', 'protocol': 'icmp', 'source_ips': src}]
     fw = find('firewalls', NAME)
     if fw:
-        call('POST', f'/firewalls/{fw["id"]}/actions/set_rules', {'rules': rules})
+        st, d = call('POST', f'/firewalls/{fw["id"]}/actions/set_rules', {'rules': rules})
+        if st >= 300:
+            sys.exit(f'firewall rules: HTTP {st} {d.get("error")}')
         return fw['id']
     st, d = call('POST', '/firewalls', {'name': NAME, 'labels': LABELS, 'rules': rules})
     if st >= 300:
@@ -92,9 +96,11 @@ def create(args):
     sid = d['server']['id']
     for _ in range(60):
         st, d = call('GET', f'/servers/{sid}')
-        if d['server']['status'] == 'running':
+        if st == 200 and d['server']['status'] == 'running':
             break
         time.sleep(5)
+    else:
+        sys.exit(f'the server was made (ID {sid}) and costs money, but it does not run after 5 minutes')
     status(args)
 
 
@@ -112,6 +118,8 @@ def delete(args):
     if not s:
         print('no build server'); return
     st, d = call('DELETE', f"/servers/{s['id']}")
+    if st >= 300:
+        sys.exit(f'the server is still there: HTTP {st} {d.get("error")}')
     print(f'delete server: HTTP {st}')
 
 

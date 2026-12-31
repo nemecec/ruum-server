@@ -1191,5 +1191,63 @@ rc=0; out="$(cd "$PP" && bash "$HERE/../pre-push.sh" "$ahead_sha" 2>&1)" || rc=$
 is "$rc" 0 "pre-push.sh does not block when main moved after the last fetch"
 has "$out" "does not contain origin/main" "... and warns"
 
+# --- card CISAFE: what did not work says so ---
+# hcloud.py with an API of its own: ANSWERS is a JSON object "METHOD path" -> [status, body].
+mkdir -p "$TMP/hc/.config/ruum" && echo HCLOUD_TOKEN=x >"$TMP/hc/.config/ruum/secrets.env" && echo key >"$TMP/hc/.config/ruum/buildbox_ed25519.pub"
+hc() { # hc ANSWERS ARGUMENT...
+  rc=0; out="$(HOME="$TMP/hc" ANSWERS="$1" python3 - "$HERE/hcloud.py" "${@:2}" 2>&1 <<'PY2'
+import io, json, os, runpy, sys, time, urllib.error, urllib.request
+answers = json.loads(os.environ['ANSWERS'])
+class Answer(io.BytesIO):
+    status = 200
+def urlopen(req):
+    path = req.full_url.split('/v1', 1)[1].split('?')[0]
+    status, body = answers.get(f'{req.get_method()} {path}', [500, {'error': 'no answer'}])
+    if status >= 400:
+        raise urllib.error.HTTPError(req.full_url, status, '', {}, io.BytesIO(json.dumps(body).encode()))
+    a = Answer(json.dumps(body).encode()); a.status = status
+    return a
+urllib.request.urlopen, time.sleep = urlopen, lambda s: None
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+PY2
+)" || rc=$?
+}
+S='{"id":7,"name":"ruum-buildbox","status":"running","created":"now","server_type":{"name":"t","cores":1,"memory":1},"public_net":{"ipv4":{"ip":"192.0.2.1"}}}'
+hc '{"GET /servers":[401,{"error":"unauthorized"}]}' delete
+is "$rc" 1 "hcloud.py delete fails when it cannot read the servers"
+[[ "$out" != *"no build server"* ]] && ok "... and does not say that there is none" || bad "hcloud.py says there is no server: $out"
+hc '{"GET /servers":[200,{"servers":[]}]}' delete
+is "$rc" 0 "hcloud.py delete without a server is done"
+hc "{\"GET /servers\":[200,{\"servers\":[$S]}],\"DELETE /servers/7\":[423,{\"error\":\"locked\"}]}" delete
+is "$rc" 1 "hcloud.py delete fails when the server stays"
+hc "{\"GET /servers\":[200,{\"servers\":[$S]}],\"DELETE /servers/7\":[200,{}]}" delete
+is "$rc" 0 "hcloud.py delete of a server"
+hc '{"GET /firewalls":[200,{"firewalls":[{"id":3}]}],"POST /firewalls/3/actions/set_rules":[422,{"error":"bad"}]}' create --firewall-only
+is "$rc" 1 "hcloud.py fails when the firewall keeps its old rules"
+new='"GET /ssh_keys":[200,{"ssh_keys":[{"id":1}]}],"GET /firewalls":[200,{"firewalls":[{"id":3}]}],"POST /firewalls/3/actions/set_rules":[201,{}],"GET /servers":[200,{"servers":[]}],"POST /servers":[201,{"server":{"id":7}}]'
+hc "{$new,\"GET /servers/7\":[200,{\"server\":{\"status\":\"starting\"}}]}" create --allow-ip any
+is "$rc" 1 "hcloud.py create fails when the server never runs"
+has "$out" "costs money" "... and says that it exists"
+hc "{$new,\"GET /servers/7\":[200,{\"server\":$S}]}" create --allow-ip any
+is "$rc" 0 "hcloud.py create of a server that runs"
+
+# setup.sh: a step of the browser setup that fails is not hidden by the next one.
+mkdir -p "$TMP/bs/bin" "$TMP/bs/base/web"
+for c in npm npx sudo; do printf '#!/bin/sh\necho "%s $*" >>"$HOME/calls"\n[ "$FAILS" != %s ]\n' $c $c >"$TMP/bs/bin/$c"; done
+chmod +x "$TMP/bs/bin/"*
+browser() { rc=0; : >"$TMP/bs/calls"; out="$(HOME="$TMP/bs" BASE="$TMP/bs/base" FAILS="$1" PATH="$TMP/bs/bin:$PATH" bash -c 'set -euo pipefail; log() { :; }; die() { echo "$*" >&2; exit 1; }
+'"$(sed -n '/^install_browser() {/,/^}/p' "$HERE/setup.sh")"'
+install_browser' 2>&1)" || rc=$?; }
+browser nothing; is "$rc" 0 "setup.sh installs the web dependencies and the browser"
+is "$(grep -c . "$TMP/bs/calls")" 3 "... in three steps"
+for c in npm sudo npx; do browser $c; is "$rc" 1 "setup.sh stops when $c fails"; done
+
+# run.sh: a deleted file at the end of the list of files.
+git init -q "$TMP/del" && touch "$TMP/del/a" "$TMP/del/z" && git -C "$TMP/del" add -A && rm "$TMP/del/z"
+rc=0; out="$(SRC="$TMP/del" LIST="$TMP/del.list" bash -c "set -euo pipefail
+$(sed -n '/^git -C "\$SRC" ls-files/,/^done >"\$LIST"/p' "$HERE/run.sh")" 2>&1)" || rc=$?
+is "$rc:$(tr '\0' ' ' <"$TMP/del.list")" "0:a " "run.sh copies a worktree whose last file is deleted"
+
 [[ $failed == 0 ]] && echo "buildbox: all passed"
 exit "$failed"

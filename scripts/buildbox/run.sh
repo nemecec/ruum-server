@@ -685,7 +685,8 @@ git -C "$SRC" ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; d
     # A nested git repository (or a worktree inside the tree) is listed as `dir/`: not ours.
     */) continue ;;
   esac
-  [[ -e "$SRC/$f" || -L "$SRC/$f" ]] && printf '%s\0' "$f"
+  # `if`, not `&&`: a deleted file at the end of the list would be the exit status of the loop.
+  if [[ -e "$SRC/$f" || -L "$SRC/$f" ]]; then printf '%s\0' "$f"; fi
 done >"$LIST"
 
 remote prune "$NAME" "$TOKEN" <"$LIST" || { rc=$?; die "$NAME: the server did not take the file list (exit $rc)"; }
