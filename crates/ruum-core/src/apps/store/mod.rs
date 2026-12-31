@@ -303,7 +303,8 @@ pub struct AppSandbox {
     /// The lease of that start runs.
     pub lease_live: bool,
     /// It is the start before a release, whose deployment has no row yet
-    /// ([`AppStore::open_release_start`]); `lease_live` is then its record that has not expired.
+    /// ([`AppStore::open_release_start`]). `lease_live` is then true until the lease of a start after
+    /// the end of its record: a start that did not pass can still make its instance.
     pub release_start: bool,
 }
 

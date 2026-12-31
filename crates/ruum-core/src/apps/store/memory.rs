@@ -1813,7 +1813,7 @@ impl AppStore for MemoryAppStore {
                     environment: Environment::Live,
                     instance: None,
                     pending: None,
-                    lease_live: *until > clock,
+                    lease_live: *until + crate::apps::sandboxes::SLOT_LEASE > clock,
                     release_start: true,
                 });
             }

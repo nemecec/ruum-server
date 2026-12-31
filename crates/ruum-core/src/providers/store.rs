@@ -513,6 +513,8 @@ pub fn applied(node: NodeId, version: VersionId, row: Option<&TypedNodeRow>) -> 
     if let Some(row) = row.filter(|r| settled(r)) {
         s.state = row.state;
         s.reason = row.reason.clone();
+        s.message = row.message.clone();
+        s.detail = Some(row.detail.clone());
     }
     s
 }
@@ -2586,9 +2588,14 @@ mod tests {
             let mut r = row().await;
             r.state = state;
             r.reason = Some("trashed".into());
+            r.message = Some("in the trash".into());
+            r.detail = serde_json::Map::from_iter([("copy_of".into(), serde_json::json!(node))]);
             let s = applied(node, v1, Some(&r));
             assert_eq!((s.state, s.generation), (want, r.generation + 1));
-            assert_eq!(s.reason.is_some(), want == ProviderState::Suspended);
+            let kept = want == ProviderState::Suspended;
+            assert_eq!(s.reason.is_some(), kept);
+            assert_eq!(s.message.is_some(), kept);
+            assert_eq!(s.detail, kept.then(|| r.detail.clone()));
         }
 
         // The answer of a create counts for a node without a report only.
