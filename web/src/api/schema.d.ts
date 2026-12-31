@@ -990,6 +990,11 @@ export interface paths {
          *     An entry whose node another actor changed later is skipped with reason
          *     `changed_later` (`changed_by` names the first such change), and an entry whose inverse the caller may not do is skipped with reason
          *     `permission_denied`.
+         *
+         *     When the undo holds a large move (see `moveNode`), it takes one turn for all its moves before
+         *     its first change. It waits up to 10 seconds for it; then the answer is `429 rate_limited`
+         *     with `Retry-After`, and nothing is changed. The caller can try again, also with the same
+         *     `Idempotency-Key`.
          */
         post: operations["undoAgent"];
         delete?: never;
@@ -1201,7 +1206,7 @@ export interface paths {
          *     Not atomic. The items run in order, each on its own, and one item's error does not stop
          *     the others. The answer is `200` with one result per item, in the order of the request:
          *     `status` is the status that `moveNode` would answer for that item (`200`, `403`, `404`,
-         *     `409`, `422`), with `node` and `change` on success or `error` on failure. The
+         *     `409`, `422`, `429`), with `node` and `change` on success or `error` on failure. The
          *     `Idempotency-Key` covers the whole call. A request with 0 or more than 100 items is
          *     `422 validation_failed`.
          */
@@ -1356,6 +1361,11 @@ export interface paths {
          *     allows (`allowed_child_types` in the provider descriptor). A database node accepts only
          *     its own branches, which `createDatabaseBranch` makes. A move into a typed node, and a move of a
          *     database branch away from its source database, fail with `409 conflict`.
+         *
+         *     A large move (a folder with more than 500 links that give access to other items) takes a
+         *     turn: one at a time for a person, all agents of that person included, and two in one
+         *     space, on each server, together with large restores and copies. Without a free turn the
+         *     answer is `429 rate_limited` with `Retry-After`, and nothing is changed.
          */
         post: operations["moveNode"];
         delete?: never;
@@ -1406,6 +1416,9 @@ export interface paths {
          *     database is copied on the same path as a branch (`createDatabaseBranch`: a short pause
          *     of the source while the engine takes the copy). A copy of a branch with `masked` or
          *     `schema_only` data keeps that branch's pseudonym key (decision 0004-25).
+         *
+         *     A large copy (more than 500 items) takes a turn, as a large `moveNode` does: `429
+         *     rate_limited` with `Retry-After` when none is free, and nothing is copied.
          *
          *     Web apps (step 3, planned): a copy of a `webapp` node is a new app in `provisioning`
          *     with the live archive as its first preview, never live by itself; generated secrets get
@@ -1475,6 +1488,10 @@ export interface paths {
          * @description Needs `manage`. Restores into the old parent, or into `parent_id` when given or when the old
          *     parent is gone. Writes `node.restored`. Within the trash period any caller with `manage`
          *     can restore; after it, until `admin_restore_days` (team plans), only tenant admins can.
+         *
+         *     A large restore into another folder than the old parent takes a turn, as a large `moveNode`
+         *     does: `429 rate_limited` with `Retry-After` when none is free, and nothing is changed. A
+         *     restore into the old parent takes none.
          */
         post: operations["restoreNode"];
         delete?: never;
@@ -9930,6 +9947,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
         };
     };
     registerOAuthClient: {
@@ -10444,6 +10462,7 @@ export interface operations {
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
         };
     };
     copyNode: {
@@ -10486,6 +10505,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
         };
     };
     trashNode: {
@@ -10569,6 +10589,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            429: components["responses"]["RateLimited"];
         };
     };
     listTrash: {
