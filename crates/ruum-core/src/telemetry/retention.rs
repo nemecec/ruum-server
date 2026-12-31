@@ -381,6 +381,13 @@ mod tests {
         async fn read(&self, _: TenantId, _: &TelemetryFilter) -> Result<ClassifiedBatch> {
             unreachable!()
         }
+        async fn read_visit_logs(
+            &self,
+            _: TenantId,
+            _: &crate::telemetry::VisitLogsQuery,
+        ) -> Result<crate::telemetry::VisitLogs> {
+            unreachable!()
+        }
         async fn expire_logs(&self, _: TenantId, _: OffsetDateTime) -> Result<()> {
             match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => Err(crate::error::Error::Internal("no store".into())),
@@ -433,6 +440,13 @@ mod tests {
             unreachable!()
         }
         async fn read(&self, _: TenantId, _: &TelemetryFilter) -> Result<ClassifiedBatch> {
+            unreachable!()
+        }
+        async fn read_visit_logs(
+            &self,
+            _: TenantId,
+            _: &crate::telemetry::VisitLogsQuery,
+        ) -> Result<crate::telemetry::VisitLogs> {
             unreachable!()
         }
         async fn expire_logs(&self, tenant: TenantId, before: OffsetDateTime) -> Result<()> {

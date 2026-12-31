@@ -248,6 +248,40 @@ impl TelemetryStore for MemoryTelemetryStore {
         raw_copy::strip(&mut out);
         Ok(out)
     }
+
+    async fn read_visit_logs(&self, tenant: TenantId, q: &VisitLogsQuery) -> Result<VisitLogs> {
+        let traces: HashSet<&str> = q
+            .trace_ids
+            .iter()
+            .map(String::as_str)
+            .take(MAX_VISIT_TRACES)
+            .collect();
+        let tenants = self.tenants.lock().expect("telemetry store lock");
+        let mut found: Vec<&StoredLog> = tenants
+            .get(&tenant)
+            .into_iter()
+            .flat_map(|st| &st.logs)
+            .filter(|r| {
+                r.source.tenant == tenant
+                    && r.source.app == q.app
+                    && r.source.environment == q.environment
+                    && r.time >= q.from
+                    && r.time < q.to
+                    && (is_of_visit(r, &q.visit)
+                        || (!is_browser_log(r)
+                            && log_trace_id(r).is_some_and(|t| traces.contains(t))))
+            })
+            .collect();
+        found.sort_by_key(|r| r.time);
+        let over = found.len().saturating_sub(q.limit);
+        Ok(VisitLogs {
+            logs: found[over..]
+                .iter()
+                .map(|r| VisitLog::of((*r).clone()))
+                .collect(),
+            complete: over == 0,
+        })
+    }
 }
 
 /// The `limit` oldest of `matches` by `time` (or the `limit` newest when `newest`), oldest

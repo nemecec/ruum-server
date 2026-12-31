@@ -82,6 +82,8 @@ pub const DEFAULT_LOOKBACK: time::Duration = time::Duration::hours(71);
 const LOKI_PAGE: usize = 5000;
 /// The pages of one Loki read.
 const LOKI_PAGES: usize = 20;
+/// The pages of each of the two Loki reads of [`TelemetryStore::read_visit_logs`] (provisional).
+pub(crate) const VISIT_LOKI_PAGES: usize = 4;
 /// The traces one Tempo search returns.
 const TEMPO_TRACES: usize = 1000;
 /// The largest store answer read (Loki, Mimir and Tempo search JSON).
@@ -135,7 +137,9 @@ pub const TENANT_HEADER: &str = "X-Scope-OrgID";
 /// escapes, every other control character gets `\xNN` (or `\u{...}` style `\uNNNN` for C1
 /// controls), and every other character stays as it is. Inside the quotes `|`, `}`, `` ` ``,
 /// `{` and regex metacharacters are plain characters; the builders only use `=` matchers and
-/// `|=` line filters, never a regex matcher, so a value is never a pattern.
+/// `|=` line filters, so a value is never a pattern. The one exception is `visit_traces_logql`,
+/// whose `|~` pattern holds only checked trace IDs (32 hex digits). Never put free text into a
+/// pattern: this function does not escape regex metacharacters.
 pub fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -207,6 +211,35 @@ impl WireValue {
 struct WireAttr {
     k: String,
     v: WireValue,
+}
+
+/// A text attribute as a log line holds it: `"k":"<key>","v":{"s":"<text>"}`.
+fn wire_text_attr(key: &str, text: &str) -> String {
+    let attr = WireAttr {
+        k: key.to_owned(),
+        v: WireValue::Text(text.to_owned()),
+    };
+    let json = serde_json::to_string(&attr).expect("an attribute serialises");
+    json[1..json.len() - 1].to_owned()
+}
+
+/// One bounded read of the newest log lines.
+struct NewestLogs {
+    query: String,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    limit: usize,
+    max_pages: usize,
+}
+
+/// The trace IDs that a visit read asks for.
+fn visit_traces(q: &VisitLogsQuery) -> BTreeSet<&str> {
+    q.trace_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|t| is_trace_id(t))
+        .take(MAX_VISIT_TRACES)
+        .collect()
 }
 
 fn wire_attrs(attrs: &[StoredAttribute]) -> Vec<WireAttr> {
@@ -859,6 +892,39 @@ impl LgtmStore {
         q
     }
 
+    /// The LogQL query of the records of a visit's browser (public for its unit tests).
+    pub fn visit_browser_logql(q: &VisitLogsQuery) -> String {
+        Self::visit_logql(
+            q,
+            &format!(" |= {}", quote(&wire_text_attr(ATTR_VISIT, &q.visit))),
+        )
+    }
+
+    /// The LogQL query of the backend records of a visit's traces (public for its unit tests);
+    /// `None` without a trace ID. One regular expression has every trace ID (hex digits only) and
+    /// the attribute around them as the line holds it. Text that a visitor or an app writes has
+    /// its quotes escaped in the line, so it never reads as the attribute. The match itself is
+    /// checked on the decoded record.
+    pub fn visit_traces_logql(q: &VisitLogsQuery) -> Option<String> {
+        let ids: Vec<&str> = visit_traces(q).into_iter().collect();
+        if ids.is_empty() {
+            return None;
+        }
+        // `{` is the only character of the attribute with a meaning in a regular expression.
+        let line = wire_text_attr(LOG_TRACE_ID, "@")
+            .replace('{', "\\{")
+            .replace('@', &format!("(?:{})", ids.join("|")));
+        Some(Self::visit_logql(q, &format!(" |~ {}", quote(&line))))
+    }
+
+    fn visit_logql(q: &VisitLogsQuery, line_filter: &str) -> String {
+        format!(
+            "{{service_name={}}} | ruum_environment={}{line_filter}",
+            quote(&q.app.as_uuid().hyphenated().to_string()),
+            quote(q.environment.as_str())
+        )
+    }
+
     /// The PromQL query of a read (public for its unit tests).
     pub fn promql(f: &TelemetryFilter, range_ms: i64) -> String {
         let mut matchers = Vec::new();
@@ -992,15 +1058,45 @@ impl LgtmStore {
         limit: usize,
     ) -> Result<Vec<StoredLog>> {
         let (from, to) = Self::range(f);
+        let read = NewestLogs {
+            query: Self::logql(f),
+            from,
+            to,
+            limit,
+            max_pages: LOKI_PAGES,
+        };
+        let (logs, _) = self
+            .read_newest(tenant, read, |r| log_matches(r, tenant, f))
+            .await?;
+        Ok(logs)
+    }
+
+    /// The newest records of `read` that `matches` keeps, and whether they are all there are:
+    /// false when the read stopped at its limit or its last page before the start of its time.
+    async fn read_newest(
+        &self,
+        tenant: TenantId,
+        read: NewestLogs,
+        matches: impl Fn(&StoredLog) -> bool,
+    ) -> Result<(Vec<StoredLog>, bool)> {
+        let NewestLogs {
+            query,
+            from,
+            to,
+            limit,
+            max_pages,
+        } = read;
         let url = format!("{}/loki/api/v1/query_range", Self::base(&self.cfg.loki_url));
-        let query = Self::logql(f);
         let start = from.unix_timestamp_nanos();
         let mut end = to.unix_timestamp_nanos();
         let mut seen_before: Option<i128> = None;
         let mut out: Vec<StoredLog> = Vec::new();
         let mut dropped = 0u64;
-        for _ in 0..LOKI_PAGES {
+        let mut complete = false;
+        let mut over = false;
+        for _ in 0..max_pages {
             if start >= end {
+                complete = true;
                 break;
             }
             let body = self
@@ -1032,7 +1128,7 @@ impl LgtmStore {
                         .ok()
                         .and_then(WireLog::into_stored)
                     {
-                        Some(r) if log_matches(&r, tenant, f) => out.push(r),
+                        Some(r) if matches(&r) => out.push(r),
                         Some(r) if r.source.tenant != tenant => dropped += 1,
                         Some(_) => {}
                         None => dropped += 1,
@@ -1042,8 +1138,13 @@ impl LgtmStore {
             if out.len() > limit {
                 out.sort_by_key(|r| std::cmp::Reverse(r.time));
                 out.truncate(limit);
+                over = true;
             }
-            if n < LOKI_PAGE || out.len() >= limit {
+            if n < LOKI_PAGE {
+                complete = true;
+                break;
+            }
+            if out.len() >= limit {
                 break;
             }
             seen_before = Some(first);
@@ -1052,7 +1153,7 @@ impl LgtmStore {
         if dropped > 0 {
             tracing::warn!(tenant = %tenant, dropped, "telemetry store: Loki returned records that are not of this tenant or not of the record encoding; they were dropped");
         }
-        Ok(out)
+        Ok((out, complete && !over))
     }
 
     /// The `limit` oldest points of the filter. Every part of a match but the time is the
@@ -1536,6 +1637,59 @@ impl TelemetryStore for LgtmStore {
         raw_copy::strip(&mut out);
         Ok(out)
     }
+
+    async fn read_visit_logs(&self, tenant: TenantId, q: &VisitLogsQuery) -> Result<VisitLogs> {
+        let limit = q.limit.min(MAX_READ);
+        if limit == 0 || q.from >= q.to {
+            return Ok(VisitLogs::default());
+        }
+        let ours = |r: &StoredLog| {
+            r.source.tenant == tenant
+                && r.source.app == q.app
+                && r.source.environment == q.environment
+                && identity_agrees(&r.attributes, &r.source)
+                && r.time >= q.from
+                && r.time < q.to
+        };
+        let read = |query| NewestLogs {
+            query,
+            from: q.from,
+            to: q.to,
+            limit,
+            max_pages: VISIT_LOKI_PAGES,
+        };
+        let mut logs = Vec::new();
+        let mut complete = true;
+        if !q.visit.is_empty() {
+            let (found, all) = self
+                .read_newest(tenant, read(Self::visit_browser_logql(q)), |r| {
+                    ours(r) && is_of_visit(r, &q.visit)
+                })
+                .await?;
+            logs.extend(found);
+            complete &= all;
+        }
+        if let Some(query) = Self::visit_traces_logql(q) {
+            let traces = visit_traces(q);
+            let (found, all) = self
+                .read_newest(tenant, read(query), |r| {
+                    ours(r)
+                        && !is_browser_log(r)
+                        && !is_of_visit(r, &q.visit)
+                        && log_trace_id(r).is_some_and(|t| traces.contains(t))
+                })
+                .await?;
+            logs.extend(found);
+            complete &= all;
+        }
+        logs.sort_by_key(|r| r.time);
+        complete &= logs.len() <= limit;
+        keep(&mut logs, limit, true);
+        Ok(VisitLogs {
+            logs: logs.into_iter().map(VisitLog::of).collect(),
+            complete,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------- answers
@@ -1980,5 +2134,43 @@ mod o2_read_tests {
             ..Default::default()
         };
         assert_eq!(LgtmStore::logql(&f), head);
+    }
+
+    #[test]
+    fn a_visit_read_asks_for_the_attributes_and_not_for_any_text() {
+        let now = crate::now();
+        let q = |visit: &str, trace_ids: Vec<String>| VisitLogsQuery {
+            app: NodeId::new(),
+            environment: Environment::Live,
+            from: now - time::Duration::hours(1),
+            to: now,
+            visit: visit.into(),
+            trace_ids,
+            limit: 200,
+        };
+        let (t1, t2) = (
+            "0af7651916cd43dd8448eb211c80319c",
+            "1bf7651916cd43dd8448eb211c80319d",
+        );
+        let bad = "\" |~ \".*";
+        let browser = LgtmStore::visit_browser_logql(&q("v_1", vec![]));
+        assert!(
+            browser.ends_with(
+                r#" | ruum_environment="live" |= "\"k\":\"ruum.visit\",\"v\":{\"s\":\"v_1\"}""#
+            ),
+            "{browser}"
+        );
+        // A quote stays inside the literal.
+        let quoted = LgtmStore::visit_browser_logql(&q(bad, vec![]));
+        assert_eq!(quoted.matches(" |= \"").count(), 1, "{quoted}");
+        let traces =
+            LgtmStore::visit_traces_logql(&q("", vec![t1.into(), t2.into(), bad.into()])).unwrap();
+        let want = format!(r#" |~ "\"k\":\"trace_id\",\"v\":\\{{\"s\":\"(?:{t1}|{t2})\"}}""#);
+        assert!(traces.ends_with(&want), "{traces}");
+        assert!(LgtmStore::visit_traces_logql(&q("", vec![bad.into()])).is_none());
+        let many = (0..MAX_VISIT_TRACES + 10).map(|i| format!("{i:032x}"));
+        let traces = LgtmStore::visit_traces_logql(&q("", many.collect())).unwrap();
+        // One `|` before `ruum_environment`, one in `|~`, and one between two IDs.
+        assert_eq!(traces.matches('|').count(), 2 + MAX_VISIT_TRACES - 1);
     }
 }

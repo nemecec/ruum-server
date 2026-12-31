@@ -201,4 +201,21 @@ describe('deployment steps (card UX-4)', () => {
     // The fact "Folder" comes first; the rows of the previews name their folders too (card APP-2).
     expect((await screen.findAllByRole('link', { name: '/Garden site' }))[0]).toHaveAttribute('href', `${team}/files/${appIds.site}`)
   })
+
+  it('renders the deployment, overview and versions pages for a person without edit, who gets no source folder', async () => {
+    const state = appState(appIds.app)
+    state.perms.deploy = false
+    state.perms.publish = false
+    state.perms.read_telemetry = false
+    const { user } = renderApp(`${app}/versions/${appIds.live2}`)
+    expect(await screen.findByText('This version is live: people who use the app get it.')).toBeInTheDocument()
+    expect(screen.getByText('A folder')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '/Garden site' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('link', { name: 'Garden planner' }))
+    expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '/Garden site' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('link', { name: 'Versions' }))
+    expect(await screen.findByRole('heading', { name: 'Live versions' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '/Garden site' })).not.toBeInTheDocument()
+  })
 })

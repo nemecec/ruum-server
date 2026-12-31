@@ -10259,6 +10259,11 @@
       "tone": "calm",
       "maxLength": 45
     },
+    "report.records.mayHaveMore": {
+      "description": "Report page: note shown when the visit has more records than Ruum read, so only the newest are shown, counted and attached.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "report.records.noPersonal": {
       "description": "Report page: summary when {total} visit records were found and none have personal fields.",
       "tone": "calm",

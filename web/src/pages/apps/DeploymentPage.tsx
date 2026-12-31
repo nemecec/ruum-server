@@ -238,7 +238,11 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
       <Facts>
         {d.source.kind === 'folder' ? (
           <Fact label={t('apps.fact.folder')}>
-            <SourceFolder tenantId={tenantId} folderId={d.source.node_id} files={d.source.files?.length} />
+            {d.source.node_id ? (
+              <SourceFolder tenantId={tenantId} folderId={d.source.node_id} files={d.source.files?.length} />
+            ) : (
+              t('apps.fact.code.folder')
+            )}
           </Fact>
         ) : (
           <Fact label={t('apps.fact.code')}>{t('apps.fact.code.file')}</Fact>

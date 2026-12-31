@@ -76,8 +76,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::identity::app_sign_in::wire::{
-    AppReportFiled, AppReportWire, PREFIX, ReportAppInfo, ReportAppQuery, ReportPreviewWire,
-    ReportVisitWire,
+    AppReportFiled, AppReportWire, PREFIX, REPORT_NOT_STORED, ReportAppInfo, ReportAppQuery,
+    ReportPreviewWire, ReportVisitWire,
 };
 use ruum_core::identity::secret::constant_time_eq;
 use ruum_core::runtime::SecretValue;
@@ -138,9 +138,11 @@ const MAX_PARTS: usize = 12;
 pub trait ReportCore: Send + Sync {
     /// The app's name, `None` when it does not serve.
     async fn app(&self, q: &ReportAppQuery) -> CoreResult<Option<ReportAppInfo>>;
-    /// `previewAppReport`; `Err(status)` when the core refuses the visit (`403`, `404`).
+    /// `previewAppReport`; `Err(status)` when the core refuses the visit (`403`, `404`) or is
+    /// busy (`503`).
     async fn preview(&self, v: &ReportVisitWire) -> CoreResult<Result<ReportPreviewWire, u16>>;
-    /// `createAppReport`; `Err((status, error JSON))` when the core refuses it.
+    /// `createAppReport`; `Err((status, error JSON))` when the core refuses it, or was busy
+    /// before it stored anything (`503`, [`REPORT_NOT_STORED`]).
     async fn file(&self, r: &AppReportWire) -> CoreResult<Result<AppReportFiled, (u16, Value)>>;
 }
 
@@ -226,9 +228,9 @@ impl ReportCore for HttpReportCore {
                 .await
                 .map(Ok)
                 .map_err(|e| CoreError(format!("/reports/preview: {}", e.without_url()))),
-            s @ (reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND) => {
-                Ok(Err(s.as_u16()))
-            }
+            s @ (reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE) => Ok(Err(s.as_u16())),
             s => Err(CoreError(format!("/reports/preview: status {s}"))),
         }
     }
@@ -241,6 +243,14 @@ impl ReportCore for HttpReportCore {
                 .await
                 .map(Ok)
                 .map_err(|e| CoreError(format!("/reports/file: {}", e.without_url()))),
+            // Only the core's own word that nothing was stored; any other 503 says nothing.
+            reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                match body.pointer("/error/code").and_then(Value::as_str) {
+                    Some(REPORT_NOT_STORED) => Ok(Err((503, body))),
+                    _ => Err(CoreError("/reports/file: status 503".into())),
+                }
+            }
             s @ (reqwest::StatusCode::FORBIDDEN
             | reqwest::StatusCode::NOT_FOUND
             | reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
@@ -1407,6 +1417,11 @@ async fn preview(gw: &Gateway, headers: &HeaderMap) -> Response {
             StatusCode::OK,
             &serde_json::to_value(&p).unwrap_or(Value::Null),
         ),
+        Ok(Err(503)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Reports are not available now.",
+        ),
         Ok(Err(_)) => unauthenticated(),
         Err(e) => core_failed(e),
     }
@@ -1617,7 +1632,8 @@ async fn file_report(gw: &Gateway, req: Request, client: Option<IpAddr>) -> Resp
         }
     };
     // Limits: per tenant and per app for anonymous visitors of a public app (counted first),
-    // and per visitor; a refused report counts nowhere.
+    // and per visitor; a report that these limits refuse counts nowhere. One that the core refuses
+    // later stays counted: each try costs the core a read, so the limits bound the tries too.
     let limits = gw.reports.limits();
     let scopes = public_buckets(
         &visit,
@@ -1717,6 +1733,15 @@ async fn file_report(gw: &Gateway, req: Request, client: Option<IpAddr>) -> Resp
                 .unwrap_or("The report is not valid.");
             invalid(message)
         }
+        // The core was busy before it stored anything: the reporter may send the report again.
+        Ok(Err((503, _))) => {
+            release().await;
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "Reports are not available now.",
+            )
+        }
         Ok(Err(_)) => {
             release().await;
             unauthenticated()
@@ -1735,6 +1760,40 @@ pub fn app_origin_refusal(site: &Site) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a `503` with the core's own word says that nothing was stored. After any other one
+    /// the report may be stored, so its session stays claimed.
+    #[tokio::test]
+    async fn a_503_without_the_cores_word_is_no_answer() {
+        for (body, not_stored) in [
+            (r#"{"error":{"code":"report_not_stored"}}"#, true),
+            (r#"{"error":{"code":"unavailable"}}"#, false),
+            ("upstream connect error", false),
+            ("", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let router = axum::Router::new()
+                .fallback(move || async move { (StatusCode::SERVICE_UNAVAILABLE, body) });
+            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+            let core = HttpReportCore::new(&base, Some(SecretValue::new("t"))).unwrap();
+            let report: AppReportWire = serde_json::from_value(json!({
+                "description": "x",
+                "visit": {
+                    "tenant_id": TenantId::new(), "app_id": NodeId::new(),
+                    "deployment_id": Uuid::now_v7(), "environment": "live",
+                    "visit": "v_1", "visit_id": Uuid::now_v7(),
+                },
+            }))
+            .unwrap();
+            match core.file(&report).await {
+                Ok(Err((503, _))) => assert!(not_stored, "{body}"),
+                Err(_) => assert!(!not_stored, "{body}"),
+                _ => panic!("not a 503: {body}"),
+            }
+            server.abort();
+        }
+    }
 
     #[test]
     fn a_page_reference_holds_for_its_app_visitor_and_time_only() {

@@ -4436,6 +4436,285 @@ mod report_origin {
         let r = sc.report(visit, &[("order", "show")]);
         assert!(app_reports::file(&sc.w.s, r, &reporter).await.is_err());
     }
+
+    /// Reading a visit's records takes a place in the telemetry read budget and answers 503
+    /// when the share of visit reads is full; the tenant's own reads go on.
+    #[tokio::test]
+    async fn visit_records_respects_telemetry_read_budget() {
+        let sc = scene(0).await;
+        let me = sc.member().await;
+        let visit = sc.visit("v_budget", Uuid::now_v7(), vec![]);
+        let cap = crate::telemetry::query::BudgetLimits::default().visit_concurrent;
+        let mut permits = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            permits.push(sc.w.s.telemetry.permit_visit(sc.id.tenant).unwrap());
+        }
+        let err = app_reports::preview(&sc.w.s, &visit, &me)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, Error::Api(ref a) if a.code == ErrorCode::Unavailable),
+            "expected 503 unavailable on preview, got {err:?}"
+        );
+        let err = app_reports::file(&sc.w.s, sc.report(visit.clone(), &[]), &me)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, Error::Api(ref a) if a.code == ErrorCode::Unavailable),
+            "expected 503 unavailable on file, got {err:?}"
+        );
+        let staff = ctx(sc.id.tenant, sc.w.owner);
+        drop(sc.w.s.telemetry.permit(&staff).unwrap());
+        permits.pop();
+        let ok = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        assert_eq!(ok.records_without_personal_fields, 0);
+        assert!(!ok.may_have_more);
+        drop(permits);
+    }
+
+    /// A preview shows the newest `MAX_RECORDS` records and says that there can be more.
+    #[tokio::test]
+    async fn a_preview_says_when_it_does_not_show_all_records() {
+        let sc = scene(0).await;
+        let me = sc.member().await;
+        let visit = sc.visit("v_long", Uuid::now_v7(), vec![]);
+        let meta = t::BrowserMeta {
+            app_host: None,
+            browser: None,
+            user: me.subject.clone(),
+            visit: "v_long".into(),
+        };
+        let start = crate::now() - time::Duration::minutes(1);
+        for (n, more) in [(app_reports::MAX_RECORDS, false), (1, true)] {
+            for part in (0..n).collect::<Vec<_>>().chunks(50) {
+                let logs = part.iter().map(|i| t::BrowserLogInput {
+                    record: LogRecord {
+                        time: start + time::Duration::milliseconds(*i as i64),
+                        severity: Severity::Info,
+                        body: LogBody::Template {
+                            template: "clicked save".into(),
+                            fields: vec![],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "console_error".into(),
+                    route: None,
+                    trace_id: None,
+                });
+                let batch = t::BrowserBatchInput {
+                    logs: logs.collect(),
+                    ..Default::default()
+                };
+                let (s, none) = (&sc.w.s, Arc::new(vec![]));
+                s.telemetry
+                    .ingest_browser_visit(s, &sc.proof, &sc.id, &meta, batch, none, None)
+                    .await
+                    .unwrap();
+            }
+            let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+            assert_eq!(p.records.len(), 0);
+            assert_eq!(
+                p.records_without_personal_fields,
+                app_reports::MAX_RECORDS as u64
+            );
+            assert_eq!(p.may_have_more, more);
+        }
+    }
+
+    /// The gateway keeps the newest 64 traces of a visit: with so many, there can be records of
+    /// older traces that the preview does not have.
+    #[tokio::test]
+    async fn a_preview_says_when_the_visit_can_have_more_traces() {
+        let sc = scene(0).await;
+        let me = sc.member().await;
+        let mut visit = sc.visit("v_traces", Uuid::now_v7(), vec![]);
+        for (n, more) in [
+            (app_reports::MAX_TRACES - 1, false),
+            (app_reports::MAX_TRACES, true),
+        ] {
+            visit.traces = (1..=n).map(|i| format!("{i:032x}")).collect();
+            let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+            assert_eq!(p.may_have_more, more, "{n} traces");
+        }
+    }
+
+    /// Raw copies are matched to their log records by record ID, never by timestamp:
+    /// two browser events sharing the exact same millisecond never swap or borrow each other's
+    /// raw copies, and the record ID never appears in the preview answer.
+    #[tokio::test]
+    async fn raw_copy_is_matched_by_record_id_on_equal_timestamps() {
+        let sc = scene(7).await;
+        let me = sc.member().await;
+        let vid = Uuid::now_v7();
+        let ts = crate::now();
+        let meta = t::BrowserMeta {
+            app_host: None,
+            browser: None,
+            user: me.subject.clone(),
+            visit: "v_same_ms".into(),
+        };
+        let visit_ctx = Visit::new(sc.id, &me.subject, vid).unwrap();
+        // Two browser events at the exact same timestamp `ts`:
+        // Event 1 has no personal fields; Event 2 has personal field `customer`.
+        let batch_1 = t::BrowserBatchInput {
+            logs: vec![
+                t::BrowserLogInput {
+                    record: LogRecord {
+                        time: ts,
+                        severity: Severity::Info,
+                        body: LogBody::Template {
+                            template: "clicked save".into(),
+                            fields: vec![],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "console_error".into(),
+                    route: None,
+                    trace_id: None,
+                },
+                t::BrowserLogInput {
+                    record: LogRecord {
+                        time: ts,
+                        severity: Severity::Error,
+                        body: LogBody::Template {
+                            template: "Cannot save {customer}".into(),
+                            fields: vec![Attribute::new("customer", "Alice")],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "error".into(),
+                    route: Some("/orders".into()),
+                    trace_id: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let ids_1 =
+            sc.w.s
+                .telemetry
+                .ingest_browser_visit(
+                    &sc.w.s,
+                    &sc.proof,
+                    &sc.id,
+                    &meta,
+                    batch_1,
+                    Arc::new(vec![]),
+                    Some(&visit_ctx),
+                )
+                .await
+                .unwrap()
+                .1;
+        assert_eq!(ids_1.len(), 1, "only Event 2 has a personal field");
+        let visit = sc.visit("v_same_ms", vid, ids_1.clone());
+        let p = app_reports::preview(&sc.w.s, &visit, &me).await.unwrap();
+        assert_eq!(p.records_without_personal_fields, 1);
+        assert_eq!(p.records.len(), 1);
+        assert_eq!(
+            p.records[0].template.as_deref(),
+            Some("Cannot save {customer}")
+        );
+        assert_eq!(p.records[0].personal_fields[0].field, "customer");
+        assert_eq!(
+            p.records[0].personal_fields[0].value.as_deref(),
+            Some("Alice")
+        );
+        let serialized = serde_json::to_string(&p).unwrap();
+        assert!(
+            !serialized.contains(&ids_1[0].id.to_string()),
+            "raw record ID must never leave the core: {serialized}"
+        );
+        assert!(!serialized.contains("ruum.raw_record"), "{serialized}");
+        assert!(!serialized.contains("ruum.raw_copy"), "{serialized}");
+
+        // Two browser events at the exact same timestamp `ts2`, both with personal fields, with
+        // their gateway locators passed in reversed order: neither swaps values and filing keeps
+        // both raw copies.
+        let ts2 = ts + time::Duration::seconds(1);
+        let vid2 = Uuid::now_v7();
+        let meta2 = t::BrowserMeta {
+            app_host: None,
+            browser: None,
+            user: me.subject.clone(),
+            visit: "v_two_same_ms".into(),
+        };
+        let visit_ctx2 = Visit::new(sc.id, &me.subject, vid2).unwrap();
+        let batch_2 = t::BrowserBatchInput {
+            logs: vec![
+                t::BrowserLogInput {
+                    record: LogRecord {
+                        time: ts2,
+                        severity: Severity::Error,
+                        body: LogBody::Template {
+                            template: "First {first_name}".into(),
+                            fields: vec![Attribute::new("first_name", "Kati")],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "error".into(),
+                    route: Some("/orders".into()),
+                    trace_id: None,
+                },
+                t::BrowserLogInput {
+                    record: LogRecord {
+                        time: ts2,
+                        severity: Severity::Error,
+                        body: LogBody::Template {
+                            template: "Second {email}".into(),
+                            fields: vec![Attribute::new("email", "kati@example.test")],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "error".into(),
+                    route: Some("/orders".into()),
+                    trace_id: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut ids_2 =
+            sc.w.s
+                .telemetry
+                .ingest_browser_visit(
+                    &sc.w.s,
+                    &sc.proof,
+                    &sc.id,
+                    &meta2,
+                    batch_2,
+                    Arc::new(vec![]),
+                    Some(&visit_ctx2),
+                )
+                .await
+                .unwrap()
+                .1;
+        assert_eq!(ids_2.len(), 2);
+        ids_2.reverse();
+        let visit2 = sc.visit("v_two_same_ms", vid2, ids_2);
+        let p2 = app_reports::preview(&sc.w.s, &visit2, &me).await.unwrap();
+        assert_eq!(p2.records.len(), 2);
+        let first = p2
+            .records
+            .iter()
+            .find(|r| r.template.as_deref() == Some("First {first_name}"))
+            .expect("first record");
+        let second = p2
+            .records
+            .iter()
+            .find(|r| r.template.as_deref() == Some("Second {email}"))
+            .expect("second record");
+        assert_eq!(first.personal_fields[0].value.as_deref(), Some("Kati"));
+        assert_eq!(
+            second.personal_fields[0].value.as_deref(),
+            Some("kati@example.test")
+        );
+        let mut report = sc.report(visit2, &[("*", "include")]);
+        report.records = Some(p2.records.iter().filter_map(|r| r.id.clone()).collect());
+        let filed = app_reports::file(&sc.w.s, report, &me).await.unwrap();
+        let revealed = sc.row(&filed).await.revealed.to_string();
+        assert!(revealed.contains("Kati"), "{revealed}");
+        assert!(revealed.contains("kati@example.test"), "{revealed}");
+    }
 }
 
 /// Writes `manifest` straight into the store as the head of `id`, as another release would.

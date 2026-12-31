@@ -44,8 +44,8 @@ use crate::telemetry::classify::is_free_text_attribute;
 use crate::telemetry::raw_copy::RecordId;
 use crate::telemetry::scrub::PERSON_MARKER;
 use crate::telemetry::{
-    ATTR_SOURCE, ATTR_USER, ATTR_VISIT, AttrValue, FieldEquals, Signal, StoredLog, StoredValue,
-    TelemetryFilter, attr, is_browser_log, is_trace_id,
+    ATTR_USER, ATTR_VISIT, AttrValue, StoredLog, StoredValue, VisitLogs, VisitLogsQuery, attr,
+    is_browser_log, is_trace_id,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,10 +53,14 @@ use time::Duration;
 
 /// The most records a report offers or attaches (`ReportPreview.records.maxItems`).
 pub const MAX_RECORDS: usize = 200;
-/// The most traces of a visit that a report reads (the gateway keeps 64 per visit).
-pub const MAX_TRACES: usize = 64;
+/// The most traces of a visit that a report reads. The gateway keeps the newest 64 per visit, so a
+/// visit with so many can have had more.
+pub const MAX_TRACES: usize = crate::telemetry::MAX_VISIT_TRACES;
 /// How far back a report reads the records of a visit.
 pub const VISIT_WINDOW: Duration = Duration::hours(24);
+/// The longest read of a visit's records (provisional): shorter than the 10 seconds that the
+/// gateway waits for a preview or a report.
+pub const VISIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest description (`AppReport.description.maxLength`).
 pub const MAX_DESCRIPTION: usize = 5000;
 /// The longest title made from the description.
@@ -236,99 +240,94 @@ fn environment(e: AppEnv) -> Environment {
     }
 }
 
-/// The records of the reporter's own visit (see the module docs), newest last.
+/// The records of a visit, newest last.
+pub struct VisitRecords {
+    pub records: Vec<VisitRecord>,
+    /// False when the visit can have more records than these.
+    pub complete: bool,
+}
+
+/// The records of the reporter's own visit (see the module docs). `503 unavailable` when the
+/// telemetry reads are busy or this one takes too long.
 pub async fn visit_records(
     s: &Services,
     v: &ReportVisitWire,
     reporter: &Reporter,
-) -> Result<Vec<VisitRecord>> {
+) -> Result<VisitRecords> {
+    let _permit = s.telemetry.permit_visit(v.tenant_id)?;
     let store = s.telemetry.store();
     let now = crate::now();
-    let base = TelemetryFilter {
-        signal: Some(Signal::Logs),
-        app: Some(v.app_id),
-        environment: Some(environment(v.environment)),
-        from: Some(now - VISIT_WINDOW),
-        to: Some(now + Duration::minutes(5)),
-        limit: Some(MAX_RECORDS),
-        newest: true,
-        ..Default::default()
-    };
-    // The browser records of the visit, of this reporter only.
-    let mut logs: Vec<StoredLog> = Vec::new();
-    if !v.visit.is_empty() {
-        let f = TelemetryFilter {
-            fields: vec![FieldEquals {
-                key: ATTR_VISIT.into(),
-                value: v.visit.clone(),
-            }],
-            ..base.clone()
-        };
-        logs.extend(
-            store
-                .read(v.tenant_id, &f)
-                .await?
-                .logs
-                .into_iter()
-                .filter(|l| {
-                    attr(&l.attributes, ATTR_USER).and_then(StoredValue::as_text)
-                        == Some(reporter.subject.as_str())
-                }),
-        );
-    }
-    // The backend records of the visit's traces (the browser records are in already).
-    let traces: BTreeSet<&str> = v
+    let traces: Vec<String> = v
         .traces
         .iter()
         .map(String::as_str)
         .filter(|t| is_trace_id(t))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .take(MAX_TRACES)
+        .map(str::to_owned)
         .collect();
-    for t in traces {
-        if logs.len() >= MAX_RECORDS {
-            break;
-        }
-        let f = TelemetryFilter {
-            trace_id: Some(t.to_string()),
-            ..base.clone()
-        };
-        logs.extend(
-            store
-                .read(v.tenant_id, &f)
-                .await?
-                .logs
-                .into_iter()
-                .filter(|l| {
-                    attr(&l.attributes, ATTR_SOURCE).and_then(StoredValue::as_text)
-                        != Some("browser")
-                }),
-        );
-    }
-    logs.sort_by_key(|l| l.time);
-    if logs.len() > MAX_RECORDS {
-        logs.drain(..logs.len() - MAX_RECORDS);
-    }
-    // Raw-copy locators of the gateway's visit map: log records by their exact time. Only a
-    // signed-in reporter has raw copies.
-    let mut unused: Vec<&RecordId> = if reporter.signed_in() {
-        v.records.iter().filter(|r| r.trace_id.is_none()).collect()
+    let query = VisitLogsQuery {
+        app: v.app_id,
+        environment: environment(v.environment),
+        from: now - VISIT_WINDOW,
+        to: now + Duration::minutes(5),
+        visit: v.visit.clone(),
+        trace_ids: traces,
+        limit: MAX_RECORDS,
+    };
+    let VisitLogs { mut logs, complete } = tokio::time::timeout(
+        VISIT_READ_TIMEOUT,
+        store.read_visit_logs(v.tenant_id, &query),
+    )
+    .await
+    .map_err(|_| {
+        Error::Api(
+            ApiError::new(ErrorCode::Unavailable, "reading the visit logs timed out")
+                .with_hint("try again in a moment")
+                .with_retry_after(5),
+        )
+    })??;
+    // The browser records of the visit belong to this reporter only.
+    logs.retain(|entry| {
+        let of_browser =
+            is_browser_log(&entry.log) || attr(&entry.log.attributes, ATTR_VISIT).is_some();
+        !of_browser
+            || attr(&entry.log.attributes, ATTR_USER).and_then(StoredValue::as_text)
+                == Some(reporter.subject.as_str())
+    });
+    // Raw-copy locators of the gateway's visit map, each for the record with its ID (two records
+    // can have the same time). Only a signed-in reporter has raw copies.
+    let mut by_id: BTreeMap<uuid::Uuid, &RecordId> = if reporter.signed_in() {
+        v.records
+            .iter()
+            .filter(|r| r.trace_id.is_none())
+            .map(|r| (r.id, r))
+            .collect()
     } else {
-        Vec::new()
+        BTreeMap::new()
     };
     let mut out = Vec::with_capacity(logs.len());
-    for log in logs {
-        let raw = if is_browser_log(&log) {
-            unused
-                .iter()
-                .position(|r| r.time == log.time)
-                .map(|i| unused.remove(i).clone())
+    for entry in logs {
+        let raw = if is_browser_log(&entry.log) {
+            entry
+                .raw_record_id
+                .and_then(|id| by_id.remove(&id))
+                .cloned()
         } else {
             None
         };
-        let personal = personal_names(&log, raw.as_ref());
-        out.push(VisitRecord { log, raw, personal });
+        let personal = personal_names(&entry.log, raw.as_ref());
+        out.push(VisitRecord {
+            log: entry.log,
+            raw,
+            personal,
+        });
     }
-    Ok(out)
+    Ok(VisitRecords {
+        records: out,
+        complete: complete && v.traces.len() < MAX_TRACES,
+    })
 }
 
 /// Whether the app keeps raw copies (`raw_copy_days` above 0).
@@ -356,7 +355,7 @@ pub async fn preview(
     v: &ReportVisitWire,
     reporter: &Reporter,
 ) -> Result<ReportPreviewWire> {
-    let records = visit_records(s, v, reporter).await?;
+    let VisitRecords { records, complete } = visit_records(s, v, reporter).await?;
     let raw_copy = reporter.signed_in() && keeps_raw_copy(s, v).await?;
     let readable = match raw_copy {
         true => Some(s.telemetry.raw_copies.readable(v.tenant_id).await?),
@@ -364,6 +363,7 @@ pub async fn preview(
     };
     let mut out = ReportPreviewWire {
         raw_copy,
+        may_have_more: !complete,
         ..Default::default()
     };
     for r in records {
@@ -535,7 +535,8 @@ pub async fn sees_issues(
     }
 }
 
-/// `createAppReport`: files the report as an issue of the app (see the module docs).
+/// `createAppReport`: files the report as an issue of the app (see the module docs). An
+/// [`ErrorCode::Unavailable`] says that nothing was stored, so the reporter may send it again.
 pub async fn file(
     s: &Services,
     report: AppReportWire,
@@ -554,7 +555,7 @@ pub async fn file(
         ));
     }
     let records = if report.attach_logs {
-        visit_records(s, v, reporter).await?
+        visit_records(s, v, reporter).await?.records
     } else {
         Vec::new()
     };
@@ -611,7 +612,14 @@ pub async fn file(
                 error_reference: report.error_reference.clone(),
             },
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            // The report may be stored by now.
+            Error::Api(e) if e.code == ErrorCode::Unavailable => {
+                Error::Internal(format!("filing a report: {}", e.message))
+            }
+            e => e,
+        })?;
     Ok(AppReportFiled {
         issue_id: sees.then_some(filed.issue.value.node.id.0),
         receipt_token: filed.receipt_token,

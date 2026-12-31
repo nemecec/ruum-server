@@ -250,7 +250,8 @@ pub mod gateway {
     use ruum_core::apps::store::{Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
-        ACTIVITY_TIMEOUT_SECS, AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
+        ACTIVITY_TIMEOUT_SECS, AppReportWire, REPORT_NOT_STORED, ReportAppInfo, ReportAppQuery,
+        ReportVisitWire,
     };
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingQuery,
@@ -1238,6 +1239,9 @@ pub mod gateway {
         };
         match app_reports::preview(&s.services, &v, &reporter).await {
             Ok(p) => Json(p).into_response(),
+            Err(ruum_core::Error::Api(a)) if a.code == ruum_core::ErrorCode::Unavailable => {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
             Err(e) => failed("report preview", e),
         }
     }
@@ -1259,6 +1263,12 @@ pub mod gateway {
         };
         match app_reports::file(&s.services, r, &reporter).await {
             Ok(filed) => (StatusCode::CREATED, Json(filed)).into_response(),
+            // Nothing was stored. The body says so, because any 503 on the way looks the same.
+            Err(ruum_core::Error::Api(a)) if a.code == ruum_core::ErrorCode::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": { "code": REPORT_NOT_STORED } })),
+            )
+                .into_response(),
             Err(ruum_core::Error::Api(a))
                 if matches!(
                     a.code,
