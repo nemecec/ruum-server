@@ -11,7 +11,7 @@ use ruum_core::databases::{
     backups::CreatePoint,
     engine::{self, RoleKind, RoleRef, StatementMode, StatementRequest},
 };
-use ruum_core::identity::{VerifiedLogin, app_sign_in::pairwise};
+use ruum_core::identity::{NewIdentityLinkFlow, VerifiedLogin, app_sign_in::pairwise};
 use ruum_core::issues::reports::{FieldChoice, FileReport, RawCopy, report_raw_copy};
 use ruum_core::journal::EventType;
 use ruum_core::nodes::OnConflict;
@@ -107,8 +107,15 @@ pub async fn plant(s: &Services, world: &World, queue: &Queue) -> Vec<Person> {
             .await
             .expect("read visitor membership");
         assert_eq!(visited_role.is_some(), team.id == visited.id);
-        let original = s.identity.identities_of(user).await.unwrap();
-        assert_eq!(original.len(), 1);
+        // The seed links a second identity too; the one with an address is the first sign-in.
+        let original = s
+            .identity
+            .identities_of(user)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.email.is_some())
+            .expect("first identity");
         let linked = s
             .identity
             .upsert_from_login(&VerifiedLogin {
@@ -122,6 +129,20 @@ pub async fn plant(s: &Services, world: &World, queue: &Queue) -> Vec<Person> {
             .await
             .expect("link a second verified subject");
         assert_eq!(linked.id, user);
+        // A link that waits for its callback, and an identity that the person removed (card A-34).
+        s.identity
+            .create_identity_link_flow(NewIdentityLinkFlow {
+                user,
+                session: team.session,
+                state: Uuid::new_v4().simple().to_string(),
+                ttl_seconds: 600,
+            })
+            .await
+            .expect("start linking an identity");
+        s.identity
+            .remove_identity(user, team.session, team.identity, &Default::default())
+            .await
+            .expect("remove the seeded second identity");
 
         let home = s
             .tenants
@@ -417,7 +438,7 @@ pub async fn plant(s: &Services, world: &World, queue: &Queue) -> Vec<Person> {
             event,
             visit: visit.clone(),
             shared_chunk: shared.clone(),
-            original_subject: original[0].subject.clone(),
+            original_subject: original.subject.clone(),
             site,
             issue: report.issue.value.node.id,
             node,

@@ -315,6 +315,8 @@ pub async fn scan(pool: &PgPool, p: &Person, team: &TenantFixture, visited: &Ten
             p.original_subject.as_str(),
         ),
         (Some(p.home), "identities.subject", p.text.as_str()),
+        (Some(p.home), "identity_link_flows.user_id", user.as_str()),
+        (Some(p.home), "removed_identities.user_id", user.as_str()),
         (Some(p.home), "mail_outbox.to_email", p.email.as_str()),
         (Some(p.home), "mail_outbox.payload", p.email.as_str()),
         (Some(team.id), "audit.data", p.text.as_str()),

@@ -535,6 +535,14 @@
         "none": ["email_verified", "linked_at", "tenant_id"]
       }
     },
+    "identity_link_flows": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "id": ["session_id", "user_id"],
+        "none": ["created_at", "expires_at", "state_hash", "tenant_id", "used_at"]
+      }
+    },
     "invitation_tokens": {
       "class": "none",
       "disposition": "Revoke invitations involving the person or verified address. Remove dependent mail, tokens and messages.",
@@ -727,6 +735,15 @@
       "columns": {
         "embedded": ["key"],
         "none": ["count", "tenant_id", "window_start"]
+      }
+    },
+    "removed_identities": {
+      "class": "id",
+      "disposition": "Collect verified locators. Invalidate credentials everywhere and delete links, sessions and codes.",
+      "columns": {
+        "embedded": ["issuer"],
+        "id": ["subject_hash", "user_id"],
+        "none": ["removed_at", "tenant_id"]
       }
     },
     "retired_app_slugs": {
