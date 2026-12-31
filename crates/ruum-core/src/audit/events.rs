@@ -70,6 +70,10 @@ pub mod actions {
     /// `api`, `scopes`, `chain`, `via` (`internal_gateway` or `gateway`) and, for the internal
     /// gateway, the call ID (`call`). Never a body, a header or a token.
     pub const APP_API_CALL: &str = "app.api_call";
+    /// An app published an event for a person (a delegated token, card R-6b3): the app is the actor
+    /// and the target, `on_behalf_of` the person, `data` the event ID, the topic and the number of
+    /// subscribers. Never the content.
+    pub const APP_EVENT_PUBLISHED: &str = "app.event_published";
     /// The platform rebuilt the lost image of a release from its stored source, and the release
     /// names the new image (card APP-HEAL): the actor is the app, the target its node. `data`
     /// has `deployment_id`, `rebuild_id`, `old_digest`, `new_digest` and `trigger` (`start`,

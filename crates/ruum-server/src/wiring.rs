@@ -504,6 +504,11 @@ pub fn install_apps(
             "legacy static site deletion from the blob bucket is enabled (RUUM_STATIC_DELETE_LEGACY)"
         );
     }
+    if services.apps.events_enabled() {
+        tracing::warn!(
+            "events between apps are on (RUUM_APP_EVENTS): apps can publish, and nothing delivers yet"
+        );
+    }
     if let Some(k) = kube {
         // node22 deployments (card I6-13): only with the Kubernetes builder, whose images the
         // driver runs from the same registry.

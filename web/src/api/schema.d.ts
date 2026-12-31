@@ -8524,7 +8524,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description A conflict (`conflict`, `name_taken`, `version_mismatch`, `idempotency_key_reused`, `chunk_missing`). */
+        /** @description A conflict (`conflict`, `name_taken`, `version_mismatch`, `idempotency_key_reused`, `chunk_missing`). A deploy that would be the 21st subscription to one topic of an app gets `conflict` with the hint `too_many_subscriptions`. */
         Conflict: {
             headers: {
                 [name: string]: unknown;

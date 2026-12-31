@@ -342,6 +342,9 @@ pub trait TenantStore: Send + Sync {
     /// Memory removes the visitor's day keys in the member-removal path.
     /// PostgreSQL enqueues this work in the membership transaction.
     fn set_raw_copy_cleanup(&self, _hook: std::sync::Arc<dyn MemberCleanup>) {}
+    /// Memory takes a removed member out of the stored app events (card R-6b3). PostgreSQL has a
+    /// trigger on `memberships` for this (migration 0102).
+    fn set_event_cleanup(&self, _hook: std::sync::Arc<dyn MemberCleanup>) {}
 
     /// The tenants where the user is a member or guest, with the user's role.
     async fn list_for_user(&self, user: UserId) -> Result<Vec<(Tenant, MemberRole)>>;

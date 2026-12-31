@@ -166,6 +166,11 @@ reports:
 apps:
   customDomains:
     enabled: false
+  # Events between apps (card R-6b3): off by default, also on staging. On: ruum-server gets
+  # RUUM_APP_EVENTS=on and the runtime API RUUM_RUNTIME_APP_EVENTS=on. Nothing delivers events yet
+  # (card R-6c). Read deploy/staging/README.md "Events between apps" first.
+  events:
+    enabled: false
 
 # The runtime driver of the sandboxes (backlog I6-1, crates/ruum-runtime src/kube): ruum-server
 # makes one pod of the runtime class gvisor per run in ruum-apps, with its ServiceAccount

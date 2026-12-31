@@ -9,9 +9,14 @@
 //! [`subscriptions`] makes the subscriptions of an app follow its live manifest and its bindings
 //! (card R-6b2).
 //!
-//! **Nothing publishes or delivers yet** (cards R-6b3 and R-6c). The server calls only the upkeep
-//! ([`upkeep`]: the clean-up and the erasure of people), the purge of an app, and the sync of
-//! subscriptions, which finds none while the switch of events is off.
+//! `publishAppEvent` ([`crate::apps::runtime_api::RuntimeApiService::publish_event`], card R-6b3)
+//! publishes through [`AppEvents::publish`], only with the switch of events (`RUUM_APP_EVENTS`, off by
+//! default). **Nothing delivers yet** (card R-6c): what is published waits. Without the switch the
+//! server calls only the upkeep ([`upkeep`]: the clean-up and the erasure of people), the purge of an
+//! app, and the sync of subscriptions, which finds none.
+//!
+//! An event that is published for a person writes one entry in the audit log, in the transaction of
+//! the event: the app, the person and the topic, never the content. Other events write none.
 //!
 //! # Order of locks (Postgres)
 //!
@@ -48,15 +53,17 @@ pub mod upkeep;
 #[cfg(test)]
 mod conformance;
 
+use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
+use crate::audit::{AuditLog, NewAuditEntry};
 use crate::error::{Error, ErrorCode, Result};
-use crate::ids::{NodeId, TenantId, UserId};
+use crate::ids::{NodeId, PrincipalId, TenantId, UserId};
 use crate::privacy::keys::{AppEventKeys, TenantKeys};
 use crate::tenants::Plan;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -64,6 +71,15 @@ use uuid::Uuid;
 
 /// The most content of one event (the contract).
 pub const MAX_CONTENT: usize = 256 * 1024;
+/// The most properties of an event (the contract).
+pub const MAX_PROPERTIES: usize = 200;
+/// The longest idempotency key (the contract).
+pub const MAX_KEY: usize = 128;
+/// How often one publish looks for room, at most. Each look removes about [`BATCH`] rows of settled
+/// events, so 4 make room for the largest event also where each old event frees only 100 bytes.
+const ROOM_TRIES: u32 = 4;
+/// No further look for room starts after this time: the runtime API waits 5 s for the answer.
+const ROOM_TIME: Duration = Duration::from_secs(2);
 /// What each event and each delivery counts besides the content.
 pub const ROW_BYTES: i64 = 512;
 /// The window of the publish rates.
@@ -107,6 +123,9 @@ pub struct EventLimits {
     pub tenant_rate: u32,
     /// Deliveries that wait for one subscription. The next one starts as a dead letter.
     pub waiting: u32,
+    /// The most subscriptions that one event goes to. With more the whole publish is refused, so that
+    /// no receiver misses an event without a word.
+    pub fanout: u32,
     /// What the tenant may store.
     pub tenant_bytes: i64,
     /// When all tenants together store this much, a tenant may store only 1/16 of it.
@@ -120,6 +139,9 @@ impl EventLimits {
             app_rate: 600,
             tenant_rate: 1200,
             waiting: 10_000,
+            // A deploy allows 20 for a topic; deploys at the same time can pass that by a few. So 50
+            // is out of reach in normal use, and bounds the rows and locks of one transaction.
+            fanout: 50,
             tenant_bytes: match plan {
                 Plan::Free => 16 * MIB,
                 Plan::Personal => 64 * MIB,
@@ -265,6 +287,8 @@ pub enum Published {
     /// The tenant's storage is full of events that wait or failed for good, and of idempotency keys:
     /// all settled events together do not free enough for this event.
     StorageFull,
+    /// More than [`EventLimits::fanout`] subscriptions match.
+    TooManySubscribers,
     /// The event is not stored. This call removed old settled events, up to its limit, but there are
     /// more, and the event needs more room: try again at once.
     MakingRoom,
@@ -402,6 +426,10 @@ pub struct Done {
 /// The store of app events. Every method but those marked "all tenants" names its tenant.
 #[async_trait]
 pub trait EventStore: Send + Sync {
+    /// Where the audit entries of [`Self::publish`] go. The Postgres store writes them in its own
+    /// transaction and ignores this.
+    fn set_audit(&self, _log: Arc<dyn AuditLog>) {}
+
     /// Makes the active subscriptions of the app exactly `wanted`. One that stays keeps its waiting
     /// deliveries and its position; one that is gone ends; an ended one that comes back starts from
     /// now. One whose publishing app does not exist is left out. No two of `wanted` may have the same
@@ -443,7 +471,8 @@ pub trait EventStore: Send + Sync {
     /// active subscription that matches its topic and scope, in one transaction. One call removes
     /// about [`BATCH`] rows for room. When the cap fell far below what is stored (a smaller plan),
     /// that is not enough: then the event is accepted when it takes no more than the call freed, so
-    /// the storage comes down, or at least does not grow.
+    /// the storage comes down, or at least does not grow. An event for a person that is stored writes
+    /// one audit entry; a repeated one, or one without a subscriber, writes none.
     async fn publish(&self, event: &NewEvent, limits: &EventLimits) -> Result<Published>;
 
     /// Leases due deliveries, at most one of each subscription (all tenants, in turns). Leases that
@@ -481,6 +510,80 @@ pub trait EventStore: Send + Sync {
 }
 
 // -------------------------------------------------------------------------------------- rules
+
+/// Whether `content` and `key` are what the contract allows: a JSON object of at most
+/// [`MAX_PROPERTIES`] properties, and 1 to [`MAX_KEY`] visible ASCII characters. The reason has nothing
+/// of the content.
+pub fn check_event(content: &[u8], key: Option<&str>) -> std::result::Result<(), &'static str> {
+    let content: serde_json::Value =
+        serde_json::from_slice(content).map_err(|_| "the event is not JSON")?;
+    let object = content.as_object().ok_or("the event is a JSON object")?;
+    if object.len() > MAX_PROPERTIES {
+        return Err("the event has more than 200 properties");
+    }
+    let good =
+        |k: &str| (1..=MAX_KEY).contains(&k.len()) && k.bytes().all(|b| (b'!'..=b'~').contains(&b));
+    if !key.is_none_or(good) {
+        return Err("the Idempotency-Key has 1 to 128 visible ASCII characters");
+    }
+    Ok(())
+}
+
+/// Whether `trace` is a `traceparent` of version 00 that names a trace.
+pub fn is_trace(trace: &str) -> bool {
+    let parts: Vec<&str> = trace.split('-').collect();
+    let hex = |s: &str, n: usize| {
+        s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let named = |s: &str| s.bytes().any(|b| b != b'0');
+    matches!(parts[..], ["00", trace, span, flags]
+        if hex(trace, 32) && hex(span, 16) && hex(flags, 2) && named(trace) && named(span))
+}
+
+/// The audit entry of an event for a person: the publishing app is the actor. `person` is `None` when
+/// the person was erased meanwhile.
+fn audit_entry(e: &NewEvent, person: Option<UserId>, subscribers: u32) -> (Context, NewAuditEntry) {
+    let ctx = Context {
+        tenant: e.tenant,
+        actor: Actor {
+            actor: PrincipalRef {
+                kind: PrincipalKind::App,
+                id: PrincipalId(e.app.0),
+            },
+            on_behalf_of: person,
+        },
+        scope: None,
+        idempotency_key: None,
+    };
+    let entry = NewAuditEntry::new(crate::audit::events::actions::APP_EVENT_PUBLISHED)
+        .target("app", e.app)
+        .data(serde_json::json!({
+            "event": e.id,
+            "topic": e.topic,
+            "subscribers": subscribers,
+        }));
+    (ctx, entry)
+}
+
+/// Whether a publish took the storage of a tenant over 80 % of its cap.
+fn fills_up(before: i64, after: i64, cap: i64) -> bool {
+    let limit = cap / 5 * 4;
+    before < limit && after >= limit
+}
+
+/// Says once that the storage of a tenant passed 80 % of its cap, and again when it does so again.
+fn warn_when_filling(tenant: TenantId, before: i64, after: i64, cap: i64) {
+    if fills_up(before, after, cap) {
+        tracing::warn!(
+            target: "ruum::app_events",
+            tenant = %tenant,
+            stored_bytes = after,
+            cap_bytes = cap,
+            "the stored app events of a space passed 80 % of its room; when it is full, its apps \
+             cannot publish"
+        );
+    }
+}
 
 /// What a publish does after it looked for room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,8 +826,9 @@ impl AppEvents {
         Self { store, keys }
     }
 
-    /// Seals the event and publishes it. The checks of the topic, the token and the live app are
-    /// the caller's (card R-6b3).
+    /// Seals the event and publishes it. While the store makes room it is tried again, at most
+    /// `ROOM_TRIES` times. The checks of the topic, the token and the live app are the caller's
+    /// ([`crate::apps::runtime_api::RuntimeApiService::publish_event`]).
     pub async fn publish(&self, e: PlainEvent<'_>, limits: &EventLimits) -> Result<Published> {
         if e.content.len() > MAX_CONTENT {
             return Err(Error::api(
@@ -749,7 +853,18 @@ impl AppEvents {
                 .map(|k| keys.hash("key", &[app.as_bytes(), k.as_bytes()])),
             content_hash: keys.hash("content", &[app.as_bytes(), e.topic.as_bytes(), e.content]),
         };
-        self.store.publish(&sealed, limits).await
+        let began = Instant::now();
+        let mut tries = 1;
+        loop {
+            let answer = self.store.publish(&sealed, limits).await?;
+            let again = answer == Published::MakingRoom
+                && tries < ROOM_TRIES
+                && began.elapsed() < ROOM_TIME;
+            if !again {
+                return Ok(answer);
+            }
+            tries += 1;
+        }
     }
 
     /// The content of a stored event.
@@ -834,9 +949,74 @@ impl super::provider::PurgeHook for EventPurge {
     }
 }
 
+/// Takes a removed member out of the stored events of the tenant, in a server without Postgres.
+pub(crate) struct EventPeople(pub Arc<dyn EventStore>);
+
+#[async_trait]
+impl crate::tenants::MemberCleanup for EventPeople {
+    async fn member_removed(&self, ctx: &Context, user: UserId) -> Result<()> {
+        while self.0.erase_person(ctx.tenant, user, BATCH).await? >= BATCH {}
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_is_a_small_object_with_a_visible_key() {
+        assert_eq!(check_event(b"{\"a\": 1}", None), Ok(()));
+        assert_eq!(check_event(b"{}", Some("order-1!~")), Ok(()));
+        assert_eq!(check_event(b"{}", Some(&"k".repeat(MAX_KEY))), Ok(()));
+        let long = "k".repeat(MAX_KEY + 1);
+        for key in ["", "a b", "\u{e4}", "a\n", long.as_str()] {
+            assert!(check_event(b"{}", Some(key)).is_err(), "{key:?}");
+        }
+        let many = |n: usize| {
+            let all: serde_json::Map<_, _> = (0..n).map(|i| (format!("k{i}"), i.into())).collect();
+            serde_json::Value::Object(all).to_string()
+        };
+        assert_eq!(check_event(many(MAX_PROPERTIES).as_bytes(), None), Ok(()));
+        assert!(check_event(many(MAX_PROPERTIES + 1).as_bytes(), None).is_err());
+        for bad in [
+            &b"marker"[..],
+            b"[1]",
+            b"{\"marker\": }",
+            b"{\"a\": \"\xff\"}",
+            b"",
+        ] {
+            let why = check_event(bad, None).unwrap_err();
+            assert!(!why.contains("marker"));
+        }
+    }
+
+    #[test]
+    fn only_a_whole_trace_is_kept() {
+        let good = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert!(is_trace(good));
+        for bad in [
+            "",
+            "marker",
+            &good.to_uppercase(),
+            &good[..54],
+            &good.replace("00-0", "01-0"),
+            &format!("{good}-00"),
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+        ] {
+            assert!(!is_trace(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_warning_comes_once_at_80_percent() {
+        assert!(!fills_up(0, 79, 100));
+        assert!(fills_up(79, 80, 100));
+        assert!(fills_up(0, 100, 100));
+        assert!(!fills_up(80, 90, 100));
+        assert!(!fills_up(90, 70, 100));
+    }
 
     const NOW: OffsetDateTime = time::macros::datetime!(2026-12-29 10:00 UTC);
     const FAILED: Outcome = Outcome::Failed {

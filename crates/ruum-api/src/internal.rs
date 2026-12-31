@@ -1577,8 +1577,9 @@ pub mod runtime {
     use axum::routing::post;
     use futures::StreamExt;
     use ruum_core::apps::runtime_api::wire::{
-        ApiCallDone, ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery,
-        HoldersQuery, PREFIX, PeerQuery, PeerTenantQuery, ReadQuery, Refusal, TopicQuery,
+        ApiCallDone, ApiCallQuery, BindingTokenQuery, Caller, Delegation, EventQuery,
+        ExchangeQuery, HoldersQuery, PREFIX, PeerQuery, PeerTenantQuery, ReadQuery, Refusal,
+        TopicQuery,
     };
     use ruum_core::apps::runtime_api::{RuntimeApiService, internal_error, same_caller};
 
@@ -1641,6 +1642,7 @@ pub mod runtime {
             .route(&format!("{PREFIX}/content"), post(content))
             .route(&format!("{PREFIX}/children"), post(children))
             .route(&format!("{PREFIX}/topic"), post(topic))
+            .route(&format!("{PREFIX}/event"), post(event))
             .route(&format!("{PREFIX}/call"), post(call))
             .route(&format!("{PREFIX}/call-done"), post(call_done))
             .route(&format!("{PREFIX}/binding-token"), post(binding_token))
@@ -1797,6 +1799,24 @@ pub mod runtime {
         match s.topic(&q).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime topic", &e),
+        }
+    }
+
+    /// `POST /internal/runtime/v1/event` (card R-6b3): publishes an event. The publisher and the
+    /// person come only from the token, whatever the body says.
+    async fn event(
+        State(s): State<RuntimeApiService>,
+        headers: HeaderMap,
+        Json(mut q): Json<EventQuery>,
+    ) -> Response {
+        let Some((c, d)) = authed(&s, &headers, &q.caller, true) else {
+            return unauthenticated();
+        };
+        q.caller = c;
+        q.delegation = d;
+        match s.publish_event(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime event", &e),
         }
     }
 

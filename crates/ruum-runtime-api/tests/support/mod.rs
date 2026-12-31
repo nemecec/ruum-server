@@ -110,6 +110,8 @@ pub struct Opts {
     /// [`RuntimeApiWorld::sandbox_address`] and [`World::source_for`] fill. With `peers`, the
     /// test places the sandboxes itself and requests go from `127.0.0.1`.
     pub peers: Option<Arc<dyn PeerBook>>,
+    /// Events between apps are on, in the core and in the runtime API (card R-6b3).
+    pub events: bool,
 }
 
 /// The default world (no [`Opts::network`], no [`Opts::peers`]) checks every request with the
@@ -249,6 +251,10 @@ impl World {
         config.call_status_after = true;
         if let Some(c) = opts.caps {
             config.caps = c;
+        }
+        config.app_events = opts.events;
+        if opts.events {
+            state.services.apps.set_events_enabled(true);
         }
         let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> = Arc::new(
             HttpCore::new(&format!("http://{internal}"))
@@ -903,7 +909,7 @@ impl World {
             .map_err(|e| failed("a request to the runtime API", e))
     }
 
-    async fn send_to(&self, addr: SocketAddr, req: Req) -> WorldResult<Resp> {
+    pub async fn send_to(&self, addr: SocketAddr, req: Req) -> WorldResult<Resp> {
         let from = req
             .headers
             .iter()

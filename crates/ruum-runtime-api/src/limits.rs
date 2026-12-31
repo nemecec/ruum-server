@@ -48,6 +48,7 @@
 //!   I-4) the listener cannot tell tenants apart: the per-peer cap is the only share, so 16
 //!   peers of one tenant can fill the total (backlog R3-11: I-4 and I-6 wire the lookup).
 
+use ruum_core::apps::call_rates::AppCallLimiter;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -68,6 +69,11 @@ pub struct Caps {
     pub connections_per_peer: usize,
     /// Open connections of one tenant (with a caller network lookup).
     pub connections_per_tenant: usize,
+    /// The calls of `publishAppEvent` of one app in a minute, also those that are refused later
+    /// (card R-6b3).
+    pub events_per_app: u32,
+    /// The same of one tenant.
+    pub events_per_tenant: u32,
     /// How long a client may take to send the request head.
     pub header_timeout: Duration,
     /// How long a client may take to send a whole request body.
@@ -101,6 +107,11 @@ impl Default for Caps {
             connections: 4096,
             connections_per_peer: 256,
             connections_per_tenant: 512,
+            // The rates of the core (`EventLimits`), which counts only accepted events, over all
+            // processes. Here every call counts, in this process, so a flood of refused publishes
+            // does not queue at the core's rows.
+            events_per_app: 600,
+            events_per_tenant: 1200,
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(10),
             call_deadline: crate::internal::CALL_DEADLINE,
@@ -205,6 +216,8 @@ pub struct Limiter {
     buckets: Mutex<Buckets>,
     held: Mutex<Held>,
     held_calls: Mutex<HeldCalls>,
+    app_events: AppCallLimiter,
+    tenant_events: AppCallLimiter,
 }
 
 /// One internal gateway call held while its called app wakes (card INT-COLD); dropping it
@@ -317,7 +330,17 @@ impl Limiter {
             buckets: Mutex::default(),
             held: Mutex::default(),
             held_calls: Mutex::default(),
+            app_events: AppCallLimiter::new(caps.events_per_app),
+            tenant_events: AppCallLimiter::new(caps.events_per_tenant),
         })
+    }
+
+    /// Counts one publish of `app` in `tenant`. `Some(seconds)` until the window ends when the app or
+    /// the tenant is over its rate; an app over its own rate takes nothing from the tenant's.
+    pub fn count_event(&self, tenant: TenantId, app: NodeId, now: Instant) -> Option<u64> {
+        self.app_events
+            .hit_at(tenant, app.0, now)
+            .or_else(|| self.tenant_events.hit_at(tenant, tenant.0, now))
     }
 
     fn lock_held_calls(&self) -> std::sync::MutexGuard<'_, HeldCalls> {
@@ -531,6 +554,29 @@ mod tests {
 
     fn ids() -> (TenantId, NodeId) {
         (TenantId(Uuid::now_v7()), NodeId(Uuid::now_v7()))
+    }
+
+    /// Card R-6b3: a publish counts before the core sees it.
+    #[test]
+    fn events_have_a_rate_of_the_app_and_of_the_tenant() {
+        let l = Limiter::new(Caps {
+            events_per_app: 2,
+            events_per_tenant: 3,
+            ..Caps::default()
+        });
+        let ((t, a), b) = (ids(), NodeId(Uuid::now_v7()));
+        let now = Instant::now();
+        assert_eq!(l.count_event(t, a, now), None);
+        assert_eq!(l.count_event(t, a, now), None);
+        for _ in 0..5 {
+            assert_eq!(l.count_event(t, a, now), Some(60), "the app's rate");
+        }
+        // What the app was refused took nothing from the tenant.
+        assert_eq!(l.count_event(t, b, now), None);
+        assert_eq!(l.count_event(t, b, now), Some(60), "the tenant's rate");
+        let (u, c) = ids();
+        assert_eq!(l.count_event(u, c, now), None, "another tenant");
+        assert_eq!(l.count_event(t, a, now + Duration::from_secs(60)), None);
     }
 
     #[test]

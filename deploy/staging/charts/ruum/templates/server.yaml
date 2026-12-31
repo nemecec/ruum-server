@@ -164,6 +164,10 @@ spec:
             # Custom domains switch (card W-5): on only when apps.customDomains.enabled is true.
             - { name: RUUM_APPS_CUSTOM_DOMAINS, value: "on" }
             {{- end }}
+            {{- if .Values.apps.events.enabled }}
+            # Events between apps (card R-6b3): on only when apps.events.enabled is true.
+            - { name: RUUM_APP_EVENTS, value: "on" }
+            {{- end }}
             - name: RUUM_OIDC_CLIENT_ID
               valueFrom: { secretKeyRef: { name: ruum-oidc, key: client-id } }
             # The Zitadel IdP IDs for /v1/auth/login?idp=google|microsoft (zitadel-bootstrap.sh

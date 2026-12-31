@@ -9,6 +9,7 @@ use ruum_core::apps::store::DeploymentState;
 use ruum_core::authz::Role;
 use ruum_core::nodes::NodeKind;
 use ruum_core::runtime::{InstanceId, MemoryPeerBook, PeerBook, PeerLookup, WorkloadIdentity};
+use ruum_runtime_api::Config;
 use ruum_runtime_api::caller::{MemoryCallerNetwork, NetworkIdentity};
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::{TestSigner, decode_unverified};
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-fn file(name: &str, obo: bool) -> Binding {
+pub(super) fn file(name: &str, obo: bool) -> Binding {
     Binding {
         name: name.into(),
         kind: BindingKind::File(format!("R3-{name}").into_bytes()),
@@ -52,7 +53,7 @@ fn code(r: &Resp) -> String {
 }
 
 /// The runtime API's own refusal: the status and its error code.
-fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
+pub(super) fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
     assert_eq!(r.status, status, "{what}: {}", r.text());
     assert_eq!(code(r), error, "{what}");
 }
@@ -79,7 +80,7 @@ where
 }
 
 /// A delegated token for `user` of `app` (live).
-async fn delegated(
+pub(super) async fn delegated(
     w: &World,
     app: &ruum_testkit::gateway::RtApp,
     user: ruum_core::UserId,
@@ -96,6 +97,56 @@ async fn delegated(
         .as_str()
         .unwrap()
         .to_string()
+}
+
+/// The user token of an agent of `user` (scope up to `manage`) that acts for `user` in the app.
+pub(super) async fn agent_user_token(w: &World, seed: &AppSeed, user: ruum_core::UserId) -> String {
+    use ruum_core::agents::{AgentScope, NewAgent};
+
+    let agent = w
+        .state
+        .services
+        .agents
+        .register(
+            &World::ctx(seed.tenant, user),
+            NewAgent {
+                name: "b3b agent".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let key = w
+        .state
+        .services
+        .tenant_keys
+        .tenant_key(seed.tenant)
+        .await
+        .unwrap();
+    let agent_sub =
+        ruum_core::identity::app_sign_in::pairwise(key.as_bytes(), seed.app, agent.id.0);
+    let claims = w.users.claims(
+        format!("app:{}", seed.app.0),
+        "live",
+        &seed.tenant_slug,
+        &ruum_gateway::token::TokenSubject {
+            sub: agent_sub,
+            actor: "agent",
+            name: None,
+            on_behalf_of: Some(w.subject(seed, user).await.unwrap()),
+            chain: None,
+            roles: vec![],
+            api: None,
+            scopes: None,
+        },
+    );
+    w.users.sign(&claims).unwrap()
 }
 
 /// Decision 0006-10: an API token at the runtime API, a user token as a workload token, a
@@ -1327,6 +1378,7 @@ async fn one_tenant_share(core: bool) {
         }),
         network: (!core).then(|| net.clone() as Arc<dyn ruum_runtime_api::caller::CallerNetwork>),
         peers: core.then(|| book.clone() as Arc<dyn PeerBook>),
+        ..Opts::default()
     })
     .await
     .unwrap();
@@ -1721,7 +1773,8 @@ async fn holders_are_pairwise_and_bounded() {
     );
 }
 
-/// `publishAppEvent`: a declared topic answers `501` (delivery is R-6), an undeclared one
+/// `publishAppEvent` with the switch of events off, as on every server unless somebody turns it on:
+/// a declared topic answers `501`, an undeclared one
 /// `403`, a body past 256 KiB `413` while it is read, more than 200 properties `400`, a preview
 /// `403`, a bad topic `400`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1730,7 +1783,10 @@ async fn events_wait_for_delivery() {
     // Card EVT-A: only with the switch does a manifest with topics go live.
     w.state.services.apps.set_events_enabled(true);
     let extra = "apis:\n  orders:\n    visibility: internal\n    protocol: events\n    spec: events.yaml\n    scopes: [\"read\"]\n    topics:\n      orders.created: { scope: read }\n";
-    let app = w.seed_with("acme", "garden", &[], extra).await.unwrap();
+    let app = w
+        .seed_with("acme", "garden", &[file("doc", true)], extra)
+        .await
+        .unwrap();
     let wt = w.workload_token(&app, Env::Live).await.unwrap();
     let post = |topic: &str, t: &str, body: Vec<u8>| {
         Req::post(INTERNAL_HOST, &format!("/v1/events/{topic}"))
@@ -1784,6 +1840,35 @@ async fn events_wait_for_delivery() {
         .await
         .unwrap();
     refused_with(&r, 403, "permission_denied", "a preview");
+    // Card R-6b3: off, nothing new is looked at. A delegated token is refused, a bad key is not seen,
+    // and many calls in a row have no rate.
+    let v = w.visitor(&w.seed(&app).unwrap()).await.unwrap();
+    let d = delegated(&w, &app, v).await;
+    let r = w
+        .send(post("orders.created", &d, b"{\"x\":1}".to_vec()))
+        .await
+        .unwrap();
+    refused_with(&r, 401, "unauthenticated", "a delegated token");
+    for _ in 0..3 {
+        let r = w
+            .send(
+                post("orders.created", wt.expose(), b"{\"x\":1}".to_vec())
+                    .header("Idempotency-Key", "not a key"),
+            )
+            .await
+            .unwrap();
+        refused_with(&r, 501, "not_implemented", "a key");
+    }
+    // The core has a switch of its own.
+    w.state.services.apps.set_events_enabled(false);
+    let mut config = Config::new(ISSUER, INTERNAL_HOST);
+    config.app_events = true;
+    let on = w.second_runtime_with(config).await.unwrap();
+    let r = w
+        .send_to(on, post("orders.created", wt.expose(), b"{}".to_vec()))
+        .await
+        .unwrap();
+    refused_with(&r, 501, "not_implemented", "only the runtime API is on");
 }
 
 /// A cap answers `429` with `Retry-After`; a host other than `ruum.internal` is `404`; a client
@@ -2207,7 +2292,6 @@ fn api_binding(name: &str, delegate: bool) -> Binding {
 /// the called app. The same user without the agent passes (the control).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
-    use ruum_core::agents::{AgentScope, NewAgent};
     use ruum_testkit::gateway::Echo;
 
     let w = World::new().await.unwrap();
@@ -2260,50 +2344,7 @@ async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
     assert_eq!(ok.status, 200, "{}", ok.text());
     let hits = echo.hits();
 
-    // The user's agent (scope up to manage) acting for the user.
-    let agent = w
-        .state
-        .services
-        .agents
-        .register(
-            &World::ctx(sa.tenant, v),
-            NewAgent {
-                name: "b3b agent".into(),
-                description: None,
-                scope: AgentScope {
-                    subtree: None,
-                    max_role: Role::Manage,
-                    expires_at: None,
-                    budget: Default::default(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let key = w
-        .state
-        .services
-        .tenant_keys
-        .tenant_key(sa.tenant)
-        .await
-        .unwrap();
-    let agent_sub = ruum_core::identity::app_sign_in::pairwise(key.as_bytes(), sa.app, agent.id.0);
-    let claims = w.users.claims(
-        format!("app:{}", sa.app.0),
-        "live",
-        &sa.tenant_slug,
-        &ruum_gateway::token::TokenSubject {
-            sub: agent_sub,
-            actor: "agent",
-            name: None,
-            on_behalf_of: Some(w.subject(&sa, v).await.unwrap()),
-            chain: None,
-            roles: vec![],
-            api: None,
-            scopes: None,
-        },
-    );
-    let agent_ut = w.users.sign(&claims).unwrap();
+    let agent_ut = agent_user_token(&w, &sa, v).await;
     let agent_dt = delegated(agent_ut).await;
     let (_, dclaims) = decode_unverified(&agent_dt).unwrap();
     assert!(

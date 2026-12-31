@@ -59,6 +59,10 @@ pub struct Config {
     /// core writes the row before the call, without a status, as before G-3c. The core keeps
     /// that path for a runtime API of an earlier release.
     pub call_status_after: bool,
+    /// `publishAppEvent` publishes (card R-6b3; `RUUM_RUNTIME_APP_EVENTS`, off by default, see
+    /// [`app_events_setting`]). Off: a declared topic is `501`, as before the card. The core has a
+    /// switch of its own (`RUUM_APP_EVENTS`): with only one of them on, nothing is published.
+    pub app_events: bool,
 }
 
 impl Config {
@@ -68,6 +72,7 @@ impl Config {
             internal_host: internal_host.trim_end_matches('.').to_ascii_lowercase(),
             caps: Caps::default(),
             call_status_after: true,
+            app_events: false,
         }
     }
 }
@@ -82,6 +87,16 @@ pub fn call_status_after_setting(value: Option<&str>) -> Result<bool, String> {
         Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
         Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
         Some(_) => Err("the call status setting must be true or false".into()),
+    }
+}
+
+/// The value of the setting `RUUM_RUNTIME_APP_EVENTS` (card R-6b3): `on` or `off`; unset is off. Any
+/// other value is an error, and the binary does not start.
+pub fn app_events_setting(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("" | "off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err("the setting of app events must be on or off".into()),
     }
 }
 
@@ -293,6 +308,18 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_events_are_off_by_default_and_the_setting_is_strict() {
+        assert!(!Config::new("https://ruum.example", "ruum.internal").app_events);
+        for off in [None, Some(""), Some(" "), Some("off")] {
+            assert_eq!(app_events_setting(off), Ok(false));
+        }
+        assert_eq!(app_events_setting(Some(" on ")), Ok(true));
+        for bad in ["true", "1", "ON", "onn"] {
+            assert!(app_events_setting(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     /// Card G-3d (backlog T-264): status rows are on by default; the setting turns them off,
     /// and a value that is not `true` or `false` stops the start.

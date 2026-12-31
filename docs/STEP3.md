@@ -1899,7 +1899,8 @@ published. The limit of one large cell and the classes of children and partition
   app's node, for example `../../billing/billing`; one `binding_not_allowed` for every cause).
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
-  0011-4; card R-6, not built: `publishAppEvent` answers `501`).
+  0011-4). **Publishing is built, behind a switch that is off; delivery is not (card R-6c)**: with the switch off
+  `publishAppEvent` answers `501`.
   Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
   `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five planned
@@ -1909,13 +1910,16 @@ published. The limit of one large cell and the classes of children and partition
   agent's publish that adds or changes topics or subscriptions is `409 conflict`, hint
   `events_need_a_person`, because the approval does not show them; `transports` other than `http` is `409
   runtime_not_ready` (card G-3f). `BOUND_VERSION` is 4 with that card (5 since DB-GATE-2), so approvals from before are stale.
-  **The switch for topics (`AppService::set_events_enabled`, no server sets it) may go on only in a release after
-  this one, when no server of the release before runs**: such a server publishes a stored preview without a
+  **The switch (`RUUM_APP_EVENTS`, and `RUUM_RUNTIME_APP_EVENTS` of the runtime API; card R-6b3) may go on only in a release after
+  card EVT-A, when no server of the release before runs**: such a server publishes a stored preview without a
   look at its topics, and shows them to nobody. **The subscriptions are built** (card R-6b2, behind that
   switch): they follow the live manifest and the live bindings at each publish, rollback, trash and round
   of upkeep (`apps/events/subscriptions.rs`; section 16 of `docs/design-proposals/2026-12-22-app-events.md`).
   A new `events` API cannot be named `node` or `version`. An event that an app publishes for a person writes one audit
-  entry (provisional; card R-6b3).
+  entry (`app.event_published`; provisional). **`publishAppEvent` is built** (card R-6b3; section 17 of the same page): a `202`
+  comes after the commit, one event goes to at most 50 subscriptions, and a preview gets `403`, as does
+  a delegated token that carries an agent. Who turns the
+  switch on now sees events accepted and never delivered (`deploy/staging/README.md`, "Events between apps").
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
 - Calls between tenants only through external APIs.

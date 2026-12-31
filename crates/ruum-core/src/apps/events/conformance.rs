@@ -4,7 +4,11 @@
 use super::memory::MemoryEventStore;
 use super::postgres::PgEventStore;
 use super::*;
+use crate::actor::Actor as By;
 use crate::apps::roles::conformance::tests::{pg_app, pg_tenant};
+use crate::audit::memory::MemoryAuditLog;
+use crate::audit::postgres::PgAuditLog;
+use crate::audit::{AuditEntry, AuditQuery};
 use crate::privacy::keys::{LocalKekWrapper, MemoryTenantKeyStore, PgTenantKeyStore};
 use std::collections::HashSet;
 
@@ -47,15 +51,19 @@ impl Seen {
 struct Pair {
     a: Arc<dyn EventStore>,
     b: Arc<dyn EventStore>,
+    audit: Arc<dyn AuditLog>,
     memory: Option<Arc<MemoryEventStore>>,
     pool: Option<sqlx::PgPool>,
 }
 
 fn memory() -> Pair {
     let store = Arc::new(MemoryEventStore::default());
+    let audit = Arc::new(MemoryAuditLog::default());
+    store.set_audit(audit.clone());
     Pair {
         a: store.clone(),
         b: store.clone(),
+        audit,
         memory: Some(store),
         pool: None,
     }
@@ -66,6 +74,7 @@ fn postgres(pool: &sqlx::PgPool) -> Pair {
     Pair {
         a: store(),
         b: store(),
+        audit: Arc::new(PgAuditLog::new(pool.clone())),
         memory: None,
         pool: Some(pool.clone()),
     }
@@ -211,6 +220,21 @@ impl Pair {
             let n = self.a.set_subscriptions(t, *app, &wanted).await.unwrap();
             assert_eq!(n, 1);
         }
+    }
+
+    /// The audit entries of published events.
+    async fn audited(&self, t: TenantId) -> Vec<AuditEntry> {
+        let ctx = Context {
+            tenant: t,
+            actor: By::user(UserId::new()),
+            scope: None,
+            idempotency_key: None,
+        };
+        let query = AuditQuery {
+            action: Some("app.event_published".into()),
+            ..AuditQuery::default()
+        };
+        self.audit.list(&ctx, query).await.unwrap().items
     }
 
     async fn claim(&self, tenant_leases: u32) -> Vec<Claimed> {
@@ -1212,6 +1236,111 @@ async fn a_refused_event_keeps_an_old_key(h: &Pair) {
     assert_eq!((seen.events, seen.keys), (2, 1), "the key moved");
 }
 
+/// One event goes to 50 subscriptions and not to more: with one more nobody gets it.
+async fn fan_out(h: &Pair) {
+    let (t, u) = h.tenant().await;
+    let apps: [NodeId; 6] = h.apps(t, u).await;
+    let l = EventLimits {
+        fanout: 4,
+        ..limits()
+    };
+    h.subscribe(t, apps[0], &apps[1..5], TOPIC).await;
+    assert_eq!(
+        subscribers(h.a.publish(&event(t, apps[0]), &l).await.unwrap()),
+        4
+    );
+    h.subscribe(t, apps[0], &apps[5..], "orders.*").await;
+    let seen = h.seen(t).await;
+    let p = h.a.publish(&event(t, apps[0]), &l).await.unwrap();
+    assert_eq!(p, Published::TooManySubscribers);
+    assert_eq!(h.seen(t).await, seen, "a refused event changes nothing");
+    assert_eq!(EventLimits::of(Plan::Team).fanout, 50);
+}
+
+/// Only a stored event of a person is in the audit log, once, and without the content.
+async fn audit(h: &Pair) {
+    let (t, u) = h.tenant().await;
+    let [shop, alone, app] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[app], TOPIC).await;
+    let of_person = NewEvent {
+        on_behalf_of: Some(u),
+        key_hash: Some([7; 32]),
+        content: b"marker-in-content-1234567890".to_vec(),
+        ..event(t, shop)
+    };
+    subscribers(h.a.publish(&event(t, shop), &limits()).await.unwrap());
+    subscribers(h.a.publish(&of_person, &limits()).await.unwrap());
+    // The same key again, refused, and without a subscriber.
+    let again = NewEvent {
+        id: Uuid::now_v7(),
+        ..of_person.clone()
+    };
+    assert_eq!(first_event(h, &again, &limits()).await, of_person.id);
+    let other = NewEvent {
+        content_hash: [2; 32],
+        ..again.clone()
+    };
+    let p = h.a.publish(&other, &limits()).await.unwrap();
+    assert_eq!(p, Published::KeyReused);
+    let unheard = NewEvent {
+        app: alone,
+        ..again
+    };
+    let p = h.a.publish(&unheard, &limits()).await.unwrap();
+    assert_eq!(subscribers(p), 0);
+
+    let entries = h.audited(t).await;
+    assert_eq!(entries.len(), 1);
+    let e = &entries[0];
+    assert_eq!(e.actor.actor.kind, PrincipalKind::App);
+    assert_eq!(
+        (e.actor.actor.id.0, e.actor.on_behalf_of),
+        (shop.0, Some(u))
+    );
+    assert_eq!(e.target_id, Some(shop.to_string()));
+    let data = serde_json::json!({ "event": of_person.id, "topic": TOPIC, "subscribers": 1 });
+    assert_eq!(e.data, data);
+
+    // After the erasure neither the event nor the entry names the person.
+    h.a.erase_person(t, u, BATCH).await.unwrap();
+    let late = NewEvent {
+        id: Uuid::now_v7(),
+        key_hash: None,
+        ..of_person
+    };
+    subscribers(h.a.publish(&late, &limits()).await.unwrap());
+    let entries = h.audited(t).await;
+    let late: Vec<_> = entries
+        .iter()
+        .filter(|e| e.actor.on_behalf_of.is_none())
+        .collect();
+    assert_eq!((entries.len(), late.len()), (2, 1));
+    assert!(h.seen(t).await.people.is_empty());
+}
+
+/// While the store makes room the publish goes on by itself, but not without an end.
+async fn room_is_made_in_one_publish(h: &Pair) {
+    let (t, shop, _) = many_settled(h, 100, true).await;
+    let events = sealed(h.a.clone(), h.pool.as_ref());
+    let l = EventLimits {
+        tenant_bytes: 1_100 * (100 + ROW_BYTES),
+        ..limits()
+    };
+    let content = format!("{{\"x\":\"{}\"}}", "y".repeat(100_000));
+    let plain = PlainEvent {
+        tenant: t,
+        app: shop,
+        topic: TOPIC,
+        scope: SCOPE,
+        content: content.as_bytes(),
+        idempotency_key: None,
+        on_behalf_of: None,
+        trace: None,
+    };
+    // `room_in_steps` shows that one call of the store is not enough.
+    assert_eq!(subscribers(events.publish(plain, &l).await.unwrap()), 1);
+}
+
 /// The cases whose claims must find nothing of another case, so each gets rows of its own.
 macro_rules! suite {
     ($($case:ident),*) => {
@@ -1248,7 +1377,10 @@ suite!(
     a_fallen_cap,
     a_fallen_cap_below_what_waits,
     room_in_steps,
-    a_refused_event_keeps_an_old_key
+    a_refused_event_keeps_an_old_key,
+    fan_out,
+    audit,
+    room_is_made_in_one_publish
 );
 
 // ------------------------------------------------------------------------------- only Postgres
@@ -1338,6 +1470,46 @@ async fn postgres_a_dump_shows_no_content(pool: sqlx::PgPool) {
     got.id = Uuid::now_v7();
     let e = events.open(t, &got).await.unwrap_err();
     assert!(!format!("{e:?}").contains("marker"));
+}
+
+/// What was accepted is there, also when the server stops right after the answer: its connections are
+/// cut at that moment, so whatever it had not committed is lost.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_accepted_event_outlives_its_server(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let (t, u) = h.tenant().await;
+    let [shop, one, two] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[one, two], TOPIC).await;
+    let options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .application_name("evt-killed");
+    for n in 1..=20 {
+        let server = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let store = PgEventStore::new(server);
+        let e = NewEvent {
+            on_behalf_of: Some(u),
+            ..event(t, shop)
+        };
+        let p = store.publish(&e, &limits()).await.unwrap();
+        let cut: i64 = sqlx::query_scalar(
+            "select count(*) filter (where pg_terminate_backend(pid)) from pg_stat_activity \
+             where application_name = 'evt-killed' and datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(cut > 0, "nothing was cut");
+        assert_eq!(subscribers(p), 2);
+        let seen = h.seen(t).await;
+        assert_eq!((seen.events, seen.deliveries.len()), (n, 2 * n));
+        assert_eq!(h.audited(t).await.len(), n);
+    }
 }
 
 /// Publish, claim, start, done, clean-up, erasure and purge at the same time: never a deadlock, and

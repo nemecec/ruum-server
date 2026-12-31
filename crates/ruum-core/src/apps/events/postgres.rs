@@ -1001,17 +1001,21 @@ impl EventStore for PgEventStore {
                    and (topic = $3 or (right(topic, 2) = '.*' \
                         and starts_with($3, left(topic, -1)) \
                         and length($3) >= length(topic))) \
-                 order by id for no key update",
+                 order by id limit $5 for no key update",
             )
             .bind(e.tenant)
             .bind(e.app)
             .bind(&e.topic)
             .bind(&e.scope)
+            .bind(i64::from(limits.fanout) + 1)
             .fetch_all(&mut *tx)
             .await?
         } else {
             Vec::new()
         };
+        if subs.len() > limits.fanout as usize {
+            return Ok(Published::TooManySubscribers);
+        }
         if !subs.is_empty() {
             let cost = e.content.len() as i64 + ROW_BYTES * (1 + subs.len() as i64);
             let need = stored + cost - cap;
@@ -1104,6 +1108,10 @@ impl EventStore for PgEventStore {
             .bind(waits)
             .execute(&mut *tx)
             .await?;
+            if e.on_behalf_of.is_some() {
+                let (ctx, entry) = audit_entry(e, person, subs.len() as u32);
+                crate::audit::postgres::record_in(&mut tx, &ctx, entry).await?;
+            }
             answer = Published::Accepted {
                 event: e.id,
                 subscribers: subs.len() as u32,
@@ -1132,6 +1140,7 @@ impl EventStore for PgEventStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        warn_when_filling(e.tenant, stored, stored + added, cap);
         Ok(answer)
     }
 

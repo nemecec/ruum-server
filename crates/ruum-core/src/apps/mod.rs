@@ -293,6 +293,11 @@ pub struct AppConfig {
     /// (`RUUM_STATIC_DELETE_LEGACY`, default `false`: copies and counts what it would delete
     /// until turned on; card IMAGE-LIFE, backlog I6-3D-3).
     pub delete_legacy_static: bool,
+    /// Take manifests with `topics` and publish events between apps (`RUUM_APP_EVENTS`, default
+    /// `false`; card R-6b3). Nothing delivers events yet (card R-6c). It may be on only when every
+    /// running server is of a later release than card EVT-A: an older one publishes topics that no
+    /// person saw. The runtime API has a switch of its own (`RUUM_RUNTIME_APP_EVENTS`).
+    pub events: bool,
 }
 
 impl Default for AppConfig {
@@ -309,6 +314,7 @@ impl Default for AppConfig {
             reclaim_old_versions: false,
             tombstone_erase: false,
             delete_legacy_static: false,
+            events: false,
         }
     }
 }
@@ -337,6 +343,9 @@ impl AppConfig {
         }
         if let Some(raw) = get("RUUM_STATIC_DELETE_LEGACY") {
             c.delete_legacy_static = domains::parse_switch(&raw);
+        }
+        if let Some(raw) = get("RUUM_APP_EVENTS") {
+            c.events = domains::parse_switch(&raw);
         }
         c
     }
@@ -413,8 +422,7 @@ pub struct AppParts {
     pub secrets: Arc<dyn secrets::SecretStore>,
     /// The store of custom domains (card W-5): Postgres with a pool, memory without.
     pub domains: Arc<dyn domains::DomainStore>,
-    /// The store of events between apps (card R-6b1): Postgres with a pool, memory without. Only the
-    /// purge of an app uses it yet.
+    /// The store of events between apps (card R-6b1): Postgres with a pool, memory without.
     pub events: Arc<dyn events::EventStore>,
 }
 
@@ -511,6 +519,8 @@ pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
     ));
     // The rebuild of a lost image is in the tenant's audit log (card APP-HEAL).
     services.apps.set_heal_audit(services.audit.clone());
+    let events = &services.apps.deps().events;
+    events.set_audit(services.audit.clone());
     Ok(())
 }
 
@@ -636,6 +646,11 @@ pub fn build(
         .deps
         .tenants
         .set_app_role_cleanup(Arc::new(service.role_member_cleanup()));
+    // A server without Postgres has no trigger that takes a removed member out of the events.
+    service
+        .deps
+        .tenants
+        .set_event_cleanup(Arc::new(events::EventPeople(parts.events.clone())));
     // A purge deletes the app's events, subscriptions and deliveries (card R-6b1).
     service
         .deps
@@ -742,7 +757,7 @@ pub struct AppService {
     /// The server runs scheduled jobs (card R-5); without it a manifest with `jobs` is
     /// `runtime_not_ready`.
     jobs_enabled: std::sync::atomic::AtomicBool,
-    /// The server takes manifests with `topics` (card EVT-A); no server sets it yet.
+    /// The server takes manifests with `topics` and publishes events ([`AppConfig::events`]).
     events_enabled: std::sync::atomic::AtomicBool,
     /// The DNS resolver used by the custom-domain verifier (card W-5).
     domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
@@ -852,6 +867,7 @@ impl AppService {
         let tombstone_erase = std::sync::atomic::AtomicBool::new(deps.config.tombstone_erase);
         let delete_legacy_static =
             std::sync::atomic::AtomicBool::new(deps.config.delete_legacy_static);
+        let events_enabled = std::sync::atomic::AtomicBool::new(deps.config.events);
         Self {
             deps,
             changed: tokio::sync::Notify::new(),
@@ -880,7 +896,7 @@ impl AppService {
             tombstone_erase,
             delete_legacy_static,
             jobs_enabled: std::sync::atomic::AtomicBool::new(false),
-            events_enabled: std::sync::atomic::AtomicBool::new(false),
+            events_enabled,
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
             )),
@@ -990,15 +1006,14 @@ impl AppService {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether the server takes manifests whose `events` APIs have `topics` (card EVT-A).
+    /// Whether the server takes manifests whose `events` APIs have `topics` (card EVT-A) and
+    /// publishes events ([`AppConfig::events`]).
     pub fn events_enabled(&self) -> bool {
         self.events_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Takes manifests with `topics`. Only tests call it. The cards R-6 make it a setting of the
-    /// server, which may be on only when every running server is of the release of card EVT-A or later:
-    /// an older one publishes topics that no person saw (`deployments::fail_closed`).
+    /// Turns events on or off (tests; a server has [`AppConfig::events`]).
     pub fn set_events_enabled(&self, enabled: bool) {
         self.events_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);

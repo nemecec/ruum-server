@@ -308,6 +308,7 @@ impl Services {
             parts.keys.clone(),
         ));
         apps.set_heal_audit(audit.clone());
+        apps.deps().events.set_audit(audit.clone());
         // Issues (card X-1): the provider `ruum.issue` next to the others, over the memory
         // node, typed-node and journal stores.
         let issues = crate::issues::build(

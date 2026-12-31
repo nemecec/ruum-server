@@ -14,8 +14,8 @@ use futures::stream::BoxStream;
 use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
     ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, BindingTokenAnswer,
-    BindingTokenQuery, Caller, ChildPage, ExchangeAnswer, ExchangeQuery, HoldersAnswer,
-    HoldersQuery, PREFIX, PeerAnswer, PeerQuery, PeerTenantAnswer, PeerTenantQuery,
+    BindingTokenQuery, Caller, ChildPage, EventAnswer, EventQuery, ExchangeAnswer, ExchangeQuery,
+    HoldersAnswer, HoldersQuery, PREFIX, PeerAnswer, PeerQuery, PeerTenantAnswer, PeerTenantQuery,
     PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
 };
 use ruum_core::identity::app_sign_in::wire::{
@@ -61,6 +61,11 @@ pub trait CoreApi: Send + Sync {
     async fn children(&self, token: &str, q: &ReadQuery) -> CoreResult<Result<ChildPage, Refusal>>;
     async fn topic(&self, token: &str, q: &TopicQuery) -> CoreResult<TopicAnswer>;
     async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer>;
+    /// Publishes an event (card R-6b3). A core client without the route fails closed.
+    async fn event(&self, token: &str, q: &EventQuery) -> CoreResult<EventAnswer> {
+        let _ = (token, q);
+        Err(CoreError("this core client has no event route".into()))
+    }
     /// The final status of an allowed internal gateway call (card G-3c).
     async fn call_done(&self, token: &str, q: &ApiCallDone) -> CoreResult<ApiCallDoneAnswer>;
     async fn binding_token(
@@ -254,6 +259,10 @@ impl CoreApi for HttpCore {
 
     async fn topic(&self, token: &str, q: &TopicQuery) -> CoreResult<TopicAnswer> {
         self.json("/topic", token, q).await
+    }
+
+    async fn event(&self, token: &str, q: &EventQuery) -> CoreResult<EventAnswer> {
+        self.json("/event", token, q).await
     }
 
     async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer> {
