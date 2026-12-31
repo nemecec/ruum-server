@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **and card R-6b1** (the store). Sections 14 and 15 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store) **and card R-6b2** (the subscriptions). Sections 14, 15 and 16 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -830,3 +830,26 @@ and 50,000 events of 1 KiB in 10 tenants, half of them waiting (`postgres_measur
 | a clean-up step of 1,000 rows | 90 ms | 200 ms |
 
 The purge of an app with 100,000 deliveries took 6.5 s in 110 steps.
+
+## 16. As built: R-6b2 (the subscriptions; card EVTB2)
+
+Code: `crates/ruum-core/src/apps/events/subscriptions.rs` (its module docs say who writes the rows), with three new calls of the store. No migration.
+Nothing publishes or delivers yet, and no server turns the switch on. With the switch off a deploy with events is refused as before.
+
+| Subject | This page | Built |
+|---|---|---|
+| When the rows are written | at the end of each `sync_live_bindings`, and in the repair | Also in the repair of a release that was cut off, and when a person publishes the live version again. So a rollback, also the automatic one, takes the subscriptions of its version back. A failed sync keeps the record of the release, and the sweeper tries again |
+| The transaction | one | Each write of the rows is one transaction. The manifest and the bindings are read before it. So the sync reads them again after each write, until what it reads is what is there |
+| The automatic rollback and bindings to an API | not named | It is refused for a version with a binding to an app that the app itself cannot see: the check of the automatic rollback reads the target as the app. This was so before for `http` APIs. So such a subscriber goes back only by a person. A row of its own is needed for this |
+| When a binding ends | the row becomes `ended` | The subscription ends **before** the binding goes, and the look is repeated after it (a sync may have written it again). This step only takes away: it ends rows and removes scopes, and never adds. A failure before the end stops the end; a failure after it is logged, and the round of upkeep repairs it |
+| A release that narrows a binding | not named | The old binding ends before the release commits, and the new one starts after it. So the subscription ends and comes back with a new `active_since`: an event of these seconds is not delivered |
+| The repair | under the live switch | The comparison runs without the switch; only a difference takes it. A round looks at the apps with a binding on the targets of that round, and at 200 apps of each tenant that have a subscription |
+| Scope at the claim and at `start` | checked again (section 7) | Both compare the scope of the event with the scopes in the row, which follow the binding. A claim ends a delivery whose scope the binding lost as a dead letter (`subscription_ended`), at most 20 in one claim. **R-6c must** still ask the binding itself (the tuple, or `view` on the node) before it calls the app |
+| The deploy check | `422` | Also at the publish of a preview, because the other app may have changed since. Not at a rollback: the way back must not depend on another app. An entry that matches nothing then gets nothing. A binding to a database, or to an API without events, is `422` too |
+| 20 subscriptions to one topic | `409` at the 21st | Built, hint `too_many_subscriptions`, for topics of apps. Ruum's own events have no such limit yet: R-6e decides |
+| Names that look like Ruum's own topics | open (section 14) | **Reserved**: a new `events` API may not be named `node` or `version` (`422`, code `api_name_reserved`). A version from before keeps such an API: it has no topics, so it publishes nothing, and a publish of a stored preview and a rollback do not run this check. `http` APIs may have the names, because they make no event |
+| What a person sees before a publish | not named | `getAppDeploymentChanges` has `subscriptions_changed` (binding, topic, and the path before and after). The web page does not show it yet: R-6f2, before the switch |
+| Approvals of agents' publishes | not named | As before: an agent cannot publish a change of subscriptions (`events_need_a_person`). The bound content did not change, so `BOUND_VERSION` stays 5 and requests that wait stay good |
+| "The deploy record shows it" (3.2) | a subscription that starts late | Not built. The log says it. R-6d1 can compare the live manifest with the rows |
+| A trash whose hook has not run | not named | The subscription is still active for a moment, so an event of that moment is kept. It is delivered only after a restore and a new publish, within 7 days. **R-6b3 may** ask the run gate for the receiver if that is not wanted |
+| The switch | a setting (section 9) | Still only `set_events_enabled` in tests. R-6b3 adds the setting |

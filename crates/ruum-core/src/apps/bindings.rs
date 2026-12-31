@@ -53,8 +53,10 @@
 //!   else `403 binding_not_allowed`). A preview's scopes are capped to the API's
 //!   `preview_scopes` ([`preview_scopes`]; a wider request is capped, not refused: decision
 //!   0006-5 "the stage `bindings` warns"). An `http` API binding then gets its row and its
-//!   `app_api_scope` tuples (card B-3b); an `events` API binding answers `409
-//!   bindings_not_ready` until card R-6, with the granted scopes in `error.details.scopes`.
+//!   `app_api_scope` tuples (card B-3b); so does an `events` API binding while the switch of events
+//!   is on ([`AppService::events_enabled`]), else it answers `409 bindings_not_ready` with the granted
+//!   scopes in `error.details.scopes`. The entries of `events.subscribes` are checked with the
+//!   bindings ([`AppService::check_subscriptions`]).
 //!
 //! `createAppDeployment` runs the check before its `202` ([`AppService::check_bindings`]); the
 //! stage `bindings` runs it again with the same deployer, writes the rows and tuples of the
@@ -107,7 +109,10 @@
 //! makes the app roles follow the active rows ([`database::DatabaseBindings::repair_target`]).
 //!
 //! Every end drops the app roles of its database rows before the rows end, and trashes the
-//! preview branches that no active row uses any more ([`Ends`]).
+//! preview branches that no active row uses any more ([`Ends`]). It also ends the event subscriptions
+//! that stood on a live row, before the row ends and once more after it (card R-6b2,
+//! [`super::events::subscriptions`]); each sync of the live rows ends with the sync of the
+//! subscriptions.
 
 use super::store::{
     BindingKind, BindingQuery, BindingRow, Environment, NewBinding, RevokeReason, RunFence,
@@ -339,8 +344,8 @@ pub struct Resolved {
     /// The scopes the principal gets (after the preview cap).
     pub scopes: Vec<String>,
     pub on_behalf_of_user: bool,
-    /// The binding waits for a card: an `events` API binding (card R-6), a database binding while the
-    /// database bindings are off ([`refuse_not_ready`]).
+    /// The binding cannot be given now: an `events` API binding while the switch of events is off, a
+    /// database binding while the database bindings are off ([`refuse_not_ready`]).
     pub pending: bool,
 }
 
@@ -535,13 +540,13 @@ fn binding_invalid(name: &str, pointer: String, code: &str, message: &str) -> Er
 }
 
 /// A JSON pointer token (RFC 6901).
-fn token(s: &str) -> String {
+pub(crate) fn token(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
 
 /// `409 conflict`, hint `bindings_not_ready`, for the first pending binding: `events` API
-/// bindings wait for card R-6, database bindings for a server whose database bindings are on (card B-1d;
-/// fail closed). Node bindings pass.
+/// bindings wait for the switch of events, database bindings for a server whose database bindings
+/// are on (card B-1d; fail closed). Node bindings pass.
 pub fn refuse_not_ready(resolved: &[Resolved]) -> Result<()> {
     for r in resolved {
         if !r.pending {
@@ -587,7 +592,7 @@ pub fn app_ctx(tenant: TenantId, app: NodeId) -> Context {
 
 /// What a live manifest plans for one binding (without target resolution).
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BindingShape {
+pub(crate) enum BindingShape {
     Node {
         role: Option<Role>,
         obo: bool,
@@ -600,11 +605,11 @@ enum BindingShape {
 }
 
 /// The shape of each binding of a live manifest, by name.
-type Shapes = BTreeMap<String, BindingShape>;
+pub(crate) type Shapes = BTreeMap<String, BindingShape>;
 
 /// What a live manifest gives each binding, by name: the shape that an active row of the live
 /// principal must have. The target is not here: it needs the deployer's right to resolve.
-fn live_shapes(m: &Value) -> Shapes {
+pub(crate) fn live_shapes(m: &Value) -> Shapes {
     m.get("bindings")
         .and_then(Value::as_object)
         .map(|o| {
@@ -650,7 +655,7 @@ fn live_shapes(m: &Value) -> Shapes {
 
 /// Whether an active row of the live principal is one that `shapes` (of the live manifest)
 /// still plans.
-fn planned_by(shapes: &Shapes, b: &BindingRow) -> bool {
+pub(crate) fn planned_by(shapes: &Shapes, b: &BindingRow) -> bool {
     match shapes.get(&b.name) {
         Some(BindingShape::Node { role, obo }) => {
             b.kind == BindingKind::Node && b.role == *role && b.on_behalf_of_user == *obo
@@ -807,7 +812,11 @@ impl AppService {
     }
 
     /// The parsed manifest of the live deployment of `app`, if it has one.
-    async fn live_manifest_of(&self, tenant: TenantId, app: NodeId) -> Result<Option<Value>> {
+    pub(crate) async fn live_manifest_of(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<Value>> {
         let store = &self.deps().store;
         let Some(row) = store.get_app(tenant, app).await? else {
             return Ok(None);
@@ -819,6 +828,11 @@ impl AppService {
                 .and_then(|d| d.manifest)),
             None => Ok(None),
         }
+    }
+
+    /// Whether an API of this protocol can be bound: `events` only with the switch of events.
+    fn serves_protocol(&self, protocol: &str) -> bool {
+        protocol == "http" || (protocol == "events" && self.events_enabled())
     }
 
     /// Resolves every binding of `manifest` and runs the deployer check and the role rules of
@@ -1101,8 +1115,8 @@ impl AppService {
             ),
             Environment::Live => requested,
         };
-        // HTTP API bindings (internal and external) are built in card B-3b + G-3; event APIs wait
-        // for card R-6 (`pending: true` -> `409 bindings_not_ready`).
+        // HTTP API bindings (internal and external) are built in card B-3b + G-3; bindings to event
+        // APIs wait for the switch of events (`pending: true` -> `409 bindings_not_ready`).
         let protocol = spec
             .get("protocol")
             .and_then(Value::as_str)
@@ -1116,7 +1130,7 @@ impl AppService {
             api: Some(api.to_string()),
             scopes,
             on_behalf_of_user: delegate,
-            pending: protocol != "http",
+            pending: !self.serves_protocol(protocol),
         })
     }
 
@@ -1172,6 +1186,8 @@ impl AppService {
             .check_bindings(ctx, app, manifest, Environment::Preview, &BTreeMap::new())
             .await?;
         refuse_not_ready(&resolved)?;
+        self.check_subscriptions(ctx.tenant, app, manifest, &resolved)
+            .await?;
         let mut granted = self.grant_preview(ctx, app, deployment, &resolved).await?;
         // The database bindings (card B-1d): a masked branch each, its row and its role. A
         // failure ends what was written (the role before the row, an unused branch trashed).
@@ -1456,7 +1472,9 @@ impl AppService {
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
-                if protocol != "http" || !requested.iter().all(|s| offered.contains(&s.as_str())) {
+                if !self.serves_protocol(protocol)
+                    || !requested.iter().all(|s| offered.contains(&s.as_str()))
+                {
                     return Err(binding_not_allowed(name));
                 }
                 out.push(Resolved {
@@ -1684,6 +1702,8 @@ impl AppService {
                 .revoke_of_run(ctx, &dropped, RevokeReason::Dropped, run)
                 .await?;
         }
+        // Also when no row changed: a release may change only `events.subscribes`.
+        self.sync_event_subscriptions(ctx.tenant, app).await?;
         Ok(())
     }
 
@@ -1744,6 +1764,7 @@ impl AppService {
             store: &*d.store,
             authz: &*d.authz,
             nodes: &*d.nodes,
+            events: &*d.events,
             db: self.db(),
         }
     }
@@ -1775,8 +1796,18 @@ impl AppService {
             .store
             .binding_targets(tenant, after, budget)
             .await?;
+        // The live apps with `events.subscribes` that have a binding on one of these targets.
+        let mut subscribers = std::collections::BTreeSet::new();
         for target in &targets {
             page.add(self.repair_target(tenant, *target).await);
+            page.add(
+                self.subscribers_on(tenant, *target, &mut subscribers)
+                    .await
+                    .map(|()| 0),
+            );
+        }
+        for app in subscribers {
+            page.add(self.repair_subscriptions_of(tenant, app).await);
         }
         if targets.len() as u32 >= budget {
             page.next = targets.last().copied();
@@ -1866,6 +1897,29 @@ impl AppService {
             answer.next = last;
         }
         Ok(answer)
+    }
+
+    /// Adds the live apps with a binding on `target` whose live version has `events.subscribes`.
+    async fn subscribers_on(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+        found: &mut std::collections::BTreeSet<NodeId>,
+    ) -> Result<()> {
+        // No version with `events` is accepted before the switch of events.
+        if !self.events_enabled() {
+            return Ok(());
+        }
+        let rows = self.active_on(tenant, target).await?;
+        for b in rows.iter().filter(|b| b.principal_id == b.app_node_id.0) {
+            if !found.contains(&b.app_node_id)
+                && let Some(m) = self.live_manifest_of(tenant, b.app_node_id).await?
+                && super::events::subscriptions::subscribes(&m)
+            {
+                found.insert(b.app_node_id);
+            }
+        }
+        Ok(())
     }
 
     async fn repair_target(&self, tenant: TenantId, target: NodeId) -> Result<usize> {
@@ -2219,6 +2273,13 @@ impl AppService {
                         tracing::warn!(tenant = %t, error = %e, "the binding repair failed");
                     }
                 }
+                match self.repair_subscribed_apps(*t).await {
+                    Ok(n) => fixed += n,
+                    Err(e) => {
+                        tracing::warn!(tenant = %t, error = %e,
+                            "the repair of event subscriptions failed");
+                    }
+                }
                 let cursor = revoked_cursors().get(t).copied();
                 match self
                     .repair_revoked_page(*t, cursor, REPAIR_REVOKED_TARGETS_PER_TENANT)
@@ -2256,6 +2317,7 @@ impl AppService {
             store: self.deps().store.clone(),
             authz: self.deps().authz.clone(),
             nodes: self.deps().nodes.clone(),
+            events: self.deps().events.clone(),
             db: self.db_bindings.clone(),
             live_locks: self.live_locks.clone(),
             typed: self.deps().typed.clone(),
@@ -2336,10 +2398,18 @@ pub(crate) struct Ends<'a> {
     store: &'a dyn super::store::AppStore,
     authz: &'a dyn authz::Authz,
     nodes: &'a dyn crate::nodes::NodeStore,
+    events: &'a dyn super::events::EventStore,
     db: Option<Arc<database::DatabaseBindings>>,
 }
 
 impl Ends<'_> {
+    fn subscriptions(&self) -> super::events::subscriptions::Subscriptions<'_> {
+        super::events::subscriptions::Subscriptions {
+            events: self.events,
+            store: self.store,
+        }
+    }
+
     /// Ends `rows` (those still active) with `ctx` as the actor. Returns the rows it ended.
     pub(crate) async fn revoke(
         &self,
@@ -2361,6 +2431,7 @@ impl Ends<'_> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        self.subscriptions().end_with(ctx.tenant, rows).await?;
         if let Some(db) = &self.db {
             db.drop_roles(ctx.tenant, rows).await?;
             #[cfg(test)]
@@ -2371,6 +2442,13 @@ impl Ends<'_> {
             .store
             .revoke_bindings_of_run(ctx, self.authz, &ids, reason, run)
             .await?;
+        // Again after the revoke: a sync that read a row as active before it may have written the
+        // subscription again. The rows have ended, so a failure here is logged; the round of upkeep
+        // ends what is left.
+        if let Err(e) = self.subscriptions().end_with(ctx.tenant, rows).await {
+            tracing::warn!(tenant = %ctx.tenant, error = %e,
+                "could not end the event subscriptions of ended bindings again");
+        }
         if let Some(db) = &self.db {
             // Again after the revoke (Kimi run 17 B-1d, finding 2): a repair or a grant that
             // read a row as active before the revoke may have made its role again after the
@@ -2431,6 +2509,7 @@ pub struct BindingHooks {
     store: Arc<dyn super::store::AppStore>,
     authz: Arc<dyn authz::Authz>,
     nodes: Arc<dyn crate::nodes::NodeStore>,
+    events: Arc<dyn super::events::EventStore>,
     db: database::DbSlot,
     live_locks: Arc<super::deployments::LiveLocks>,
     typed: Arc<dyn crate::providers::store::TypedNodeStore>,
@@ -2457,6 +2536,7 @@ impl BindingHooks {
             store: &*self.store,
             authz: &*self.authz,
             nodes: &*self.nodes,
+            events: &*self.events,
             db: self.db.read().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -2528,6 +2608,10 @@ impl BindingHooks {
                 )
                 .await?;
             let Some(last) = rows.last() else {
+                // Also a subscription whose binding ended before, and whose own end failed.
+                let ends = self.ends();
+                let none = Default::default();
+                ends.subscriptions().end_without(tenant, app, &none).await?;
                 return Ok(());
             };
             after = Some(last.id);

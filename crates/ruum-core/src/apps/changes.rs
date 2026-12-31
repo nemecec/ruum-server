@@ -250,6 +250,32 @@ pub(crate) fn jobs_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
+/// The event subscriptions (`events.subscribes`) that the publish adds, changes or ends, by binding
+/// and topic, before and after (`null`: not there). A binding that points somewhere else is in the
+/// changes of the bindings.
+pub(crate) fn subscriptions_changed(new: &Value, live: Option<&Value>) -> Vec<Value> {
+    let subs = |m: Option<&Value>| -> BTreeMap<(String, String), Value> {
+        m.and_then(|m| m.pointer("/events/subscribes"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let text = |k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
+                Some((
+                    (text("binding")?, text("topic")?),
+                    json!({ "path": s.get("path") }),
+                ))
+            })
+            .collect()
+    };
+    let (was, now) = (subs(live), subs(Some(new)));
+    let keys: BTreeSet<&(String, String)> = was.keys().chain(now.keys()).collect();
+    keys.into_iter()
+        .filter(|k| was.get(*k) != now.get(*k))
+        .map(|k| json!({ "binding": k.0, "topic": k.1, "from": was.get(k), "to": now.get(k) }))
+        .collect()
+}
+
 /// The offered APIs of `app.yaml` that the publish adds, changes or removes, by name, before and
 /// after (`null`: not there), with every term that the platform enforces (card APPROVER), read by
 /// the parser that the gateways use ([`super::apis::manifest_apis`]). The audience counts only for
@@ -914,6 +940,9 @@ impl AppService {
                 }
             }
             ChangesMode::Review { .. } => {
+                // Not in an approval: there [`refuse_unshown_events`] refuses such a change.
+                changes["subscriptions_changed"] =
+                    json!(subscriptions_changed(&manifest, live_manifest));
                 changes["bindings_removed_details"] = Value::Array(bindings_removed_details);
                 if let Some(names) = source_names {
                     changes["source_names"] = names;

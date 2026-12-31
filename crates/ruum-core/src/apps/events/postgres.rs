@@ -230,6 +230,24 @@ async fn close_events(tx: &mut Tx, tenant: TenantId, events: Vec<Uuid>) -> Resul
     Ok(())
 }
 
+fn subscription_of(row: &PgRow) -> Result<(NodeId, WantedSubscription)> {
+    let target: NodeId = row.try_get("target_node_id")?;
+    let source = match row.try_get("api")? {
+        Some(api) => EventSource::App {
+            app: target,
+            api,
+            scopes: row.try_get("scopes")?,
+        },
+        None => EventSource::Node(target),
+    };
+    let wanted = WantedSubscription {
+        binding: row.try_get("binding")?,
+        topic: row.try_get("topic")?,
+        source,
+    };
+    Ok((row.try_get("app_node_id")?, wanted))
+}
+
 fn event_of(row: &PgRow) -> Result<StoredEvent> {
     Ok(StoredEvent {
         id: row.try_get("id")?,
@@ -437,31 +455,53 @@ impl PgEventStore {
              and d.subscription_id = $2 and d.state = 'waiting' \
              and d.next_try <= statement_timestamp() order by d.next_try, d.id limit 1"
         };
-        let claim = Uuid::now_v7();
-        let taken = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let take = format!(
             "update app_event_deliveries set state = 'leased', claim_id = $3, trial = $4, \
                     lease_until = clock_timestamp() + make_interval(secs => $5) \
              where tenant_id = $1 and id = ({which} for update skip locked) and state = 'waiting' \
-             returning id, attempts, replay"
-        )))
-        .bind(tenant)
-        .bind(subscription)
-        .bind(claim)
-        .bind(trial)
-        .bind(secs(round.lease))
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(taken) = taken else {
-            return Ok(None);
-        };
-        tx.commit().await?;
-        Ok(Some(Claimed {
-            lease: Lease {
+             returning id, attempts, replay, event_id is null or exists (select 1 \
+                 from app_events e join app_event_subscriptions b on b.tenant_id = $1 and b.id = $2 \
+                 where e.tenant_id = $1 and e.id = event_id and e.scope = any(b.scopes)) as held"
+        );
+        let claim = Uuid::now_v7();
+        let mut lost = 0;
+        let (taken, lease) = loop {
+            let taken = sqlx::query(sqlx::AssertSqlSafe(take.clone()))
+                .bind(tenant)
+                .bind(subscription)
+                .bind(claim)
+                .bind(trial)
+                .bind(secs(round.lease))
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(taken) = taken else {
+                // What the loop ended stays ended.
+                tx.commit().await?;
+                return Ok(None);
+            };
+            let lease = Lease {
                 tenant,
                 subscription,
                 delivery: taken.try_get("id")?,
                 claim,
-            },
+            };
+            if taken.try_get("held")? {
+                break (taken, lease);
+            }
+            // The binding lost the scope of this event.
+            if let Some(mut locked) = lock_subscription(&mut tx, tenant, subscription).await? {
+                let ended = Outcome::SubscriptionEnded;
+                end_try(&mut tx, &lease, &mut locked, ended, false).await?;
+            }
+            lost += 1;
+            if lost >= LOST_PER_CLAIM {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        };
+        tx.commit().await?;
+        Ok(Some(Claimed {
+            lease,
             app: sub.try_get("app_node_id")?,
             binding: sub.try_get("binding")?,
             topic: sub.try_get("topic")?,
@@ -788,6 +828,97 @@ impl EventStore for PgEventStore {
         Ok(active.len() as u32)
     }
 
+    async fn keep_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        held: &[HeldBinding],
+    ) -> Result<u32> {
+        let mut tx = self.tenant(tenant).await?;
+        // In turns with `set_subscriptions`.
+        sqlx::query("select 1 from apps where tenant_id = $1 and node_id = $2 for no key update")
+            .bind(tenant)
+            .bind(app)
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(
+            "select id, app_node_id, binding, topic, target_node_id, api, scopes \
+             from app_event_subscriptions where tenant_id = $1 and app_node_id = $2 \
+               and state = 'active' order by id for no key update",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut changed = 0;
+        for row in &rows {
+            let (_, sub) = subscription_of(row)?;
+            let left = sub.still_held(held);
+            if left.as_deref() == Some(sub.source.scopes()) {
+                continue;
+            }
+            sqlx::query(
+                "update app_event_subscriptions set scopes = coalesce($3, scopes), \
+                        state = case when $3 is null then 'ended' else state end, \
+                        ended_at = case when $3 is null then clock_timestamp() end \
+                 where tenant_id = $1 and id = $2",
+            )
+            .bind(tenant)
+            .bind(row.try_get::<Uuid, _>("id")?)
+            .bind(left)
+            .execute(&mut *tx)
+            .await?;
+            changed += 1;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn subscriptions(
+        &self,
+        tenant: TenantId,
+        of: SubscriptionsOf,
+    ) -> Result<Vec<(NodeId, WantedSubscription)>> {
+        let (receiver, publisher) = match of {
+            SubscriptionsOf::Receiver(app) => (Some(app), None),
+            SubscriptionsOf::Publisher(app) => (None, Some(app)),
+        };
+        let mut tx = self.tenant(tenant).await?;
+        let rows = sqlx::query(
+            "select app_node_id, binding, topic, target_node_id, api, scopes \
+             from app_event_subscriptions s where s.tenant_id = $1 and s.state = 'active' \
+               and (s.app_node_id = $2 or s.target_app_id = $3) order by s.id",
+        )
+        .bind(tenant)
+        .bind(receiver)
+        .bind(publisher)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(subscription_of).collect()
+    }
+
+    async fn subscribed_apps(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>> {
+        let mut tx = self.tenant(tenant).await?;
+        let apps = sqlx::query_scalar(
+            "select distinct app_node_id from app_event_subscriptions \
+             where tenant_id = $1 and ($2::uuid is null or app_node_id > $2) \
+               and state = 'active' order by app_node_id limit $3",
+        )
+        .bind(tenant)
+        .bind(after)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(apps)
+    }
+
     async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
         let cap = limits.bytes(self.total().await?);
         let mut tx = self.tenant(e.tenant).await?;
@@ -1047,6 +1178,9 @@ impl EventStore for PgEventStore {
                and d.lease_until > clock_timestamp() \
                and exists (select 1 from app_event_subscriptions s where s.tenant_id = $1 \
                     and s.id = $3 and s.state = 'active') \
+               and (d.event_id is null or exists (select 1 from app_events e \
+                    join app_event_subscriptions b on b.tenant_id = $1 and b.id = $3 \
+                    where e.tenant_id = $1 and e.id = d.event_id and e.scope = any(b.scopes))) \
              returning d.event_id, d.seq",
         )
         .bind(lease.tenant)

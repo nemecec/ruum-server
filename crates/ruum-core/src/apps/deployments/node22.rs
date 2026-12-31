@@ -147,8 +147,9 @@ pub fn is_server(m: &Value) -> bool {
 }
 
 /// The parts of a node22 manifest whose cards are not built yet (see the module docs), and an
-/// `egress.allow` list on a server whose driver does not keep an app to it.
-pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
+/// `egress.allow` list on a server whose driver does not keep an app to it. `events`: the switch of
+/// events between apps is on (card R-6b2).
+pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool, events: bool) -> Result<()> {
     let present = |k: &str| match m.get(k) {
         Some(Value::Object(o)) => !o.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
@@ -159,12 +160,12 @@ pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
         ("static", "static files next to a node22 server"),
         ("events", "events"),
     ] {
-        if present(key) {
+        if present(key) && !(key == "events" && events) {
             return Err(not_ready(what, "runtime_not_ready", &format!("/{key}")));
         }
     }
     // Card B-3a accepts `external` + `http` APIs; card B-3b + G-3 accepts `internal` + `http`
-    // APIs too. Only `events` APIs still wait for card R-6.
+    // APIs too. `events` APIs wait for the switch.
     if let Some(apis) = m.get("apis").and_then(Value::as_object) {
         let mut names: Vec<&String> = apis.keys().collect();
         names.sort();
@@ -180,7 +181,8 @@ pub(crate) fn refuse_unbuilt(m: &Value, narrows_egress: bool) -> Result<()> {
                     &format!("/apis/{name}/visibility"),
                 ));
             }
-            if api.get("protocol").and_then(Value::as_str) != Some("http") {
+            let protocol = api.get("protocol").and_then(Value::as_str);
+            if protocol != Some("http") && !(events && protocol == Some("events")) {
                 return Err(not_ready(
                     "event app APIs",
                     "runtime_not_ready",

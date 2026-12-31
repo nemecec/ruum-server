@@ -93,8 +93,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   `POST <path>` (`events.subscribes` in `app.yaml`) with the body of `event.schema.json` and a `Ruum-User`
   whose `actor` is `event`. Everybody who may use the app can call the same path with their own token. So
   the app first checks that `actor` is `event` and that `event.id` and `event.topic` in the token are those of
-  the body, and refuses all others. The topic alone does not say who sent the event: an app can have an
-  API with the name `node`. An event of Ruum itself has `sub` `platform:ruum` in the token. An SDK that does not know this `actor` refuses the token.
+  the body, and refuses all others. The topic alone does not say who sent the event, although a new `events`
+  API cannot have the name `node` or `version`, the first words of Ruum's own topics. An event of Ruum itself has `sub` `platform:ruum` in the token. An SDK that does not know this `actor` refuses the token.
 - **An event is information, not a call of an API.** Its token has no `api`, no `scopes` and no role, and
   `sub` is the app that published it (or `platform:ruum`). `on_behalf_of` says who caused the event; it
   gives no right to act for that person, and `exchangeAppUserToken` refuses the token.

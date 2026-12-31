@@ -6,17 +6,21 @@
 //! store, table, log or error can show it. The rules of a delivery's states ([`settle`]) are
 //! plain functions that both stores use.
 //!
-//! **Nothing publishes or delivers yet** (cards R-6b2, R-6b3 and R-6c). The server calls only the
-//! upkeep ([`upkeep`]: the clean-up and the erasure of people) and the purge of an app.
+//! [`subscriptions`] makes the subscriptions of an app follow its live manifest and its bindings
+//! (card R-6b2).
+//!
+//! **Nothing publishes or delivers yet** (cards R-6b3 and R-6c). The server calls only the upkeep
+//! ([`upkeep`]: the clean-up and the erasure of people), the purge of an app, and the sync of
+//! subscriptions, which finds none while the switch of events is off.
 //!
 //! # Order of locks (Postgres)
 //!
 //! Every transaction takes its locks in this order and leaves out what it does not need:
 //!
 //! 1. the claim lock of the tenant (an advisory lock; only `claim`);
-//! 2. rows of `apps`: `for key share`, and `for no key update` only in `set_subscriptions`. Postgres
-//!    lets these two stand together (`for key share` waits only for `for update`), so two apps that
-//!    listen to each other never wait for each other;
+//! 2. rows of `apps`: `for key share`, and `for no key update` only in `set_subscriptions` and
+//!    `keep_subscriptions`. Postgres lets these two stand together (`for key share` waits only for
+//!    `for update`), so two apps that listen to each other never wait for each other;
 //! 3. the tenant's row of `app_event_usage` (by an upsert that changes nothing), then the app's row of
 //!    `app_event_rates`;
 //! 4. subscriptions by ID, `for no key update`: the insert of a delivery takes `for key share` on
@@ -27,8 +31,10 @@
 //! Who changes `stored_bytes`, adds deliveries or removes rows (publish, clean-up, purge, erasure)
 //! holds the usage row first, so of these only one runs in a tenant at a time, and only they lock
 //! more than one delivery or event. Claim, start, done and the release of a lease lock one
-//! subscription, then one of its deliveries, then its event; they never take the usage row. The
-//! claim skips locked subscriptions. Every wait for a lock ends after 900 ms, before Postgres looks
+//! subscription, then one of its deliveries, then its event; they never take the usage row. (A claim
+//! that ends deliveries of a scope that the binding lost does so one after the other: it holds their
+//! subscription, and without it nobody but the holder of the usage row locks them.) The claim skips
+//! locked subscriptions. Every wait for a lock ends after 900 ms, before Postgres looks
 //! for a deadlock (1 s), so it is never the purge of an app that fails.
 //!
 //! The clean-up removes ended subscriptions as its last step, out of the order: it skips those that
@@ -36,6 +42,7 @@
 
 pub mod memory;
 pub mod postgres;
+pub mod subscriptions;
 pub mod upkeep;
 
 #[cfg(test)]
@@ -84,6 +91,8 @@ pub const START_LEASE: Duration = Duration::from_secs(240);
 pub const ERASED_KEPT: Duration = Duration::from_secs(3600);
 /// The rows that one step of the clean-up, the purge or the erasure changes.
 pub const BATCH: u32 = 1000;
+/// The deliveries of a scope that the binding lost which one claim ends before it takes one.
+const LOST_PER_CLAIM: usize = 20;
 
 /// The waits after the first to the ninth failure, in seconds.
 const RETRY_SECS: [u64; MAX_ATTEMPTS as usize - 1] =
@@ -159,6 +168,30 @@ impl EventSource {
             EventSource::Node(_) => None,
         }
     }
+
+    /// The scopes that the binding has; Ruum's own events have none.
+    fn scopes(&self) -> &[String] {
+        match self {
+            EventSource::App { scopes, .. } => scopes,
+            EventSource::Node(_) => &[],
+        }
+    }
+}
+
+/// An active binding of a live app, as the subscriptions need it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBinding {
+    pub name: String,
+    pub source: EventSource,
+}
+
+/// Whose subscriptions [`EventStore::subscriptions`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionsOf {
+    /// What this app receives.
+    Receiver(NodeId),
+    /// Who receives events of this app.
+    Publisher(NodeId),
 }
 
 /// A subscription that a live app should have ([`EventStore::set_subscriptions`]). Its key is all
@@ -175,6 +208,20 @@ impl WantedSubscription {
     fn key(&self) -> (&str, &str, NodeId, Option<&str>) {
         let source = &self.source;
         (&self.binding, &self.topic, source.target(), source.api())
+    }
+
+    /// The scopes of this subscription that one of `held` still has, or `None` when no binding holds
+    /// it any more.
+    fn still_held(&self, held: &[HeldBinding]) -> Option<Vec<String>> {
+        let (binding, _, target, api) = self.key();
+        let same: Vec<&HeldBinding> = held
+            .iter()
+            .filter(|h| h.name == binding && h.source.target() == target && h.source.api() == api)
+            .collect();
+        (!same.is_empty()).then(|| {
+            let has = |s: &&String| same.iter().any(|h| h.source.scopes().contains(s));
+            self.source.scopes().iter().filter(has).cloned().collect()
+        })
     }
 }
 
@@ -366,6 +413,32 @@ pub trait EventStore: Send + Sync {
         wanted: &[WantedSubscription],
     ) -> Result<u32>;
 
+    /// Ends the active subscriptions of the app that none of `held`, its bindings, holds any more,
+    /// and takes the scopes away that their binding lost. It never starts or widens one. How many it
+    /// changed.
+    async fn keep_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        held: &[HeldBinding],
+    ) -> Result<u32>;
+
+    /// The active subscriptions of an app or to an app, each with the receiving app, in the order of
+    /// their IDs.
+    async fn subscriptions(
+        &self,
+        tenant: TenantId,
+        of: SubscriptionsOf,
+    ) -> Result<Vec<(NodeId, WantedSubscription)>>;
+
+    /// The apps after `after` that have an active subscription, in ID order.
+    async fn subscribed_apps(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>>;
+
     /// Accepts an event: counts it, makes room if need be, and stores it with one delivery for each
     /// active subscription that matches its topic and scope, in one transaction. One call removes
     /// about [`BATCH`] rows for room. When the cap fell far below what is stored (a smaller plan),
@@ -374,11 +447,12 @@ pub trait EventStore: Send + Sync {
     async fn publish(&self, event: &NewEvent, limits: &EventLimits) -> Result<Published>;
 
     /// Leases due deliveries, at most one of each subscription (all tenants, in turns). Leases that
-    /// ran out end first. Also where the next round goes on (`None`: at the start).
+    /// ran out end first. Also where the next round goes on (`None`: at the start). A delivery whose
+    /// scope the binding lost is not leased: it ends as a dead letter (`subscription_ended`).
     async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)>;
 
     /// Starts a claimed delivery and extends its lease: once for each claim, and only while the
-    /// subscription is active.
+    /// subscription is active and its binding has the scope of the event.
     async fn start(&self, lease: &Lease, extend: Duration) -> Result<Option<Item>>;
 
     /// Ends a try. `None`: the lease is not the current one any more, and nothing changed. A lease
