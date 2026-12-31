@@ -489,6 +489,12 @@ fn only_on_deletes() {
 
 /// Migration `..._provider_deliveries_without_journal_fk`, by its content: its number may change.
 async fn drop_the_delivery_key(pool: PgPool) -> sqlx::Result<()> {
+    drop_the_delivery_key_within(pool, "5s").await
+}
+
+/// The same step with another limit for its wait: on a slow machine 5 seconds can pass before a test
+/// has looked at the lock.
+async fn drop_the_delivery_key_within(pool: PgPool, limit: &str) -> sqlx::Result<()> {
     let migrator = sqlx::migrate!("../../migrations");
     let step = migrator
         .iter()
@@ -497,8 +503,16 @@ async fn drop_the_delivery_key(pool: PgPool) -> sqlx::Result<()> {
             sql.contains("drop constraint provider_deliveries_tenant_id_seq_fkey")
         })
         .expect("the migration");
+    let of_the_file = "set local lock_timeout = '5s';";
+    assert_eq!(step.sql.as_str().matches(of_the_file).count(), 1);
+    let sql = step
+        .sql
+        .as_str()
+        .replace(of_the_file, &format!("set local lock_timeout = '{limit}';"));
     let mut tx = pool.begin().await?;
-    sqlx::raw_sql(step.sql.clone()).execute(&mut *tx).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await
 }
 
@@ -538,7 +552,7 @@ async fn the_migration_waits_for_a_change_of_a_typed_node(pool: PgPool) {
         data: json!({}),
     };
     let seq = postgres::append(&mut write, &ctx, entry).await.unwrap().seq;
-    let step = tokio::spawn(drop_the_delivery_key(pool.clone()));
+    let step = tokio::spawn(drop_the_delivery_key_within(pool.clone(), "120s"));
     loop {
         let waits: i64 = sqlx::query_scalar(
             "select count(*) from pg_stat_activity \
@@ -550,7 +564,9 @@ async fn the_migration_waits_for_a_change_of_a_typed_node(pool: PgPool) {
         if waits > 0 {
             break;
         }
-        assert!(!step.is_finished(), "the migration did not wait");
+        if step.is_finished() {
+            panic!("the migration did not wait: {:?}", step.await);
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     sqlx::query(DELIVERY)

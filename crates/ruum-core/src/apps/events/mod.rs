@@ -877,6 +877,14 @@ mod tests {
             content: b"marker".to_vec(),
         };
         let text = format!("{:?}", Item::Event(e));
-        assert!(text.contains("len: 6") && !text.contains("109"), "{text}");
+        // The bytes as `Debug` of a list writes them; one number alone can be a part of the ID.
+        let bytes = format!("{:?}", b"marker");
+        let bytes = bytes.trim_matches(['[', ']']);
+        assert_eq!(bytes, "109, 97, 114, 107, 101, 114");
+        assert!(text.contains("len: 6"), "{text}");
+        assert!(
+            !text.contains("109, 97") && !text.contains("marker"),
+            "{text}"
+        );
     }
 }
