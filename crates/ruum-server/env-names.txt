@@ -95,7 +95,8 @@ RUUM_WORKSPACE_MAX_SANDBOXES optional
 RUUM_WORKSPACE_MAX_BUILDS optional
 # Events between apps (card R-6b3; ruum-core apps::events): off by default. On: manifests with topics
 # and subscriptions are taken, and publishAppEvent stores events. Nothing delivers them yet (R-6c). The
-# runtime API has a switch of its own: turn both on together.
+# runtime API has a switch of its own: turn both on together. Write `on` for both: this one also takes true, 1
+# and yes, and reads any other value as off; RUUM_RUNTIME_APP_EVENTS takes only on or off, else it does not start.
 RUUM_APP_EVENTS optional
 # App version lifecycle and new deletion switches (card IMAGE-LIFE; ruum-core apps::AppConfig):
 # all off by default (count-only until enabled).

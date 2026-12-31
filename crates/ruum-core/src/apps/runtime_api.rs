@@ -566,6 +566,8 @@ pub mod wire {
         Off,
         /// The live manifest does not name the topic, or the caller is a preview.
         Undeclared,
+        /// The delegated token carries an agent.
+        AgentDelegation,
         Gone,
         /// The content or the key is not what the contract allows.
         Invalid,
@@ -1641,8 +1643,10 @@ impl RuntimeApiService {
     /// The publisher is the app of the verified token, and only while its deployment is the live one;
     /// the topic and its scope come from the manifest of that deployment. A preview publishes nothing.
     /// With a delegated token the event names the person: it says who caused the event and gives the
-    /// receiver no right. A person who is not in the space any more is refused (`Gone`). The content
-    /// and the key are in no error and no log line.
+    /// receiver no right. A person who is not in the space any more is refused (`Gone`). A delegation
+    /// that carries an agent is refused, as in a call of another app: an event has no place for the agent
+    /// or its scope, so it would name only the person. The content and the key are in no error and no
+    /// log line.
     pub async fn publish_event(&self, q: &EventQuery) -> Result<EventAnswer> {
         let apps = self.apps();
         if !apps.events_enabled() {
@@ -1655,6 +1659,9 @@ impl RuntimeApiService {
         };
         if c.environment != AppEnv::Live {
             return Ok(EventAnswer::Undeclared);
+        }
+        if q.delegation.as_ref().is_some_and(|d| d.agent.is_some()) {
+            return Ok(EventAnswer::AgentDelegation);
         }
         let manifest = dep.manifest.as_ref();
         let Some(scope) = manifest.and_then(|m| topic_scope(m, &q.topic)) else {

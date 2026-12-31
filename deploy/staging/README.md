@@ -1790,6 +1790,7 @@ Off by default (`apps.events.enabled: false`), also on staging. The one setting 
 - **No app ever gets an event.** Events wait and end after 7 days. There is no page that shows them. When the room of a
   space is full (16, 64 or 256 MiB, by plan), its apps get `429` (`event_storage_full`). `ruum-server` logs one warning at 80 %
   (target `ruum::app_events`).
+  One app can fill the room of its space, and it stays full for days: one more reason to wait for R-6c.
 - An event that waits when delivery comes is delivered then, if it is younger than 7 days.
 
 It may be on only when every running `ruum-server`, also after a rollback of one release, is of a later release than card

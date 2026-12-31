@@ -2,7 +2,7 @@
 //! the core with its stores in memory. The stores themselves have a conformance suite
 //! (`ruum_core::apps::events`); with the switch off see `security.rs`.
 
-use super::security::{delegated, file, refused_with};
+use super::security::{agent_user_token, delegated, file, refused_with};
 use super::support::*;
 use ruum_core::NodeId;
 use ruum_core::apps::events::{
@@ -13,6 +13,7 @@ use ruum_core::apps::store::Environment;
 use ruum_core::apps::workload_tokens::principal_of;
 use ruum_core::audit::{AuditEntry, AuditQuery};
 use ruum_runtime_api::limits::Caps;
+use ruum_testkit::gateway::token::decode_unverified;
 use ruum_testkit::gateway::{Env, Req, Resp, RtApp, RuntimeApiWorld};
 use serde_json::{Value, json};
 use std::sync::{Mutex, Once};
@@ -260,6 +261,32 @@ async fn a_delegated_token_names_the_person() {
     let due = s.due().await;
     assert_eq!(due.len(), 1, "{three} has the event");
     assert_eq!(due[0].0.on_behalf_of, None);
+}
+
+/// An event has no place for an agent, so a delegated token that carries one publishes nothing: it would
+/// name only the person. The same person without the agent passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegation_that_carries_an_agent_publishes_nothing() {
+    let s = shop(None).await;
+    s.receiver("one", "orders.created").await;
+    let person = s.seed.owner;
+    let agent = agent_user_token(&s.w, &s.seed, person).await;
+    let ex = s.w.exchange(&s.token, &agent).await.unwrap();
+    assert_eq!(ex.status, 200, "{}", ex.text());
+    let ex = ex.json().unwrap();
+    let token = ex["access_token"].as_str().unwrap();
+    let (_, claims) = decode_unverified(token).unwrap();
+    assert!(claims["agent"].is_string(), "no agent: {claims}");
+    let r = s.send(post("orders.created", token, "{}")).await;
+    refused_with(&r, 403, "permission_denied", "an agent");
+    assert!(r.text().contains("agent"), "{}", r.text());
+    assert!(s.due().await.is_empty());
+    assert!(s.audited().await.is_empty());
+
+    let token = delegated(&s.w, &s.shop, person).await;
+    accepted(&s.send(post("orders.created", &token, "{}")).await);
+    assert_eq!(s.due().await[0].0.on_behalf_of, Some(person));
+    assert_eq!(s.audited().await.len(), 1);
 }
 
 /// The publisher, its version and the person come only from the token, also at the core.

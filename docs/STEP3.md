@@ -1858,7 +1858,8 @@ published. The limit of one large cell and the classes of children and partition
   of upkeep (`apps/events/subscriptions.rs`; section 16 of `docs/design-proposals/2026-12-22-app-events.md`).
   A new `events` API cannot be named `node` or `version`. An event that an app publishes for a person writes one audit
   entry (`app.event_published`; provisional). **`publishAppEvent` is built** (card R-6b3; section 17 of the same page): a `202`
-  comes after the commit, one event goes to at most 50 subscriptions, and a preview gets `403`. Who turns the
+  comes after the commit, one event goes to at most 50 subscriptions, and a preview gets `403`, as does
+  a delegated token that carries an agent. Who turns the
   switch on now sees events accepted and never delivered (`deploy/staging/README.md`, "Events between apps").
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).

@@ -312,7 +312,9 @@ paths:
           description: |
             1 to 128 visible ASCII characters, kept for 24 hours for each app. The same key with
             the same topic and content gives the first answer again; with another topic or content it is
-            `409`. A key is not kept when the event had no subscriber.
+            `409`. A key is not kept when the event had no subscriber. The person of a delegated token does not count: a repeat
+            for another person gives the first event, which names the first person. If each person must have an event, put
+            something of the person in the key.
           schema:
             type: string
             minLength: 1
@@ -339,7 +341,9 @@ paths:
         '401':
           description: No valid workload token or delegated token.
         '403':
-          description: The topic is not declared by this app's live manifest, or the caller is a preview.
+          description: |
+            The topic is not declared by this app's live manifest, or the caller is a preview, or the delegated token carries an
+            agent: an event has no place for the agent, so it would name only the person. Nothing was stored.
         '409':
           description: |
             The `Idempotency-Key` was used for another event (`idempotency_key_reused`), or more than 50

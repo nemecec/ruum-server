@@ -99,6 +99,56 @@ pub(super) async fn delegated(
         .to_string()
 }
 
+/// The user token of an agent of `user` (scope up to `manage`) that acts for `user` in the app.
+pub(super) async fn agent_user_token(w: &World, seed: &AppSeed, user: ruum_core::UserId) -> String {
+    use ruum_core::agents::{AgentScope, NewAgent};
+
+    let agent = w
+        .state
+        .services
+        .agents
+        .register(
+            &World::ctx(seed.tenant, user),
+            NewAgent {
+                name: "b3b agent".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let key = w
+        .state
+        .services
+        .tenant_keys
+        .tenant_key(seed.tenant)
+        .await
+        .unwrap();
+    let agent_sub =
+        ruum_core::identity::app_sign_in::pairwise(key.as_bytes(), seed.app, agent.id.0);
+    let claims = w.users.claims(
+        format!("app:{}", seed.app.0),
+        "live",
+        &seed.tenant_slug,
+        &ruum_gateway::token::TokenSubject {
+            sub: agent_sub,
+            actor: "agent",
+            name: None,
+            on_behalf_of: Some(w.subject(seed, user).await.unwrap()),
+            chain: None,
+            roles: vec![],
+            api: None,
+            scopes: None,
+        },
+    );
+    w.users.sign(&claims).unwrap()
+}
+
 /// Decision 0006-10: an API token at the runtime API, a user token as a workload token, a
 /// delegated token at the exchange and at the workload-only operations, a workload token of a
 /// foreign key, and the delegated token at the REST API: each `401`.
@@ -2242,7 +2292,6 @@ fn api_binding(name: &str, delegate: bool) -> Binding {
 /// the called app. The same user without the agent passes (the control).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
-    use ruum_core::agents::{AgentScope, NewAgent};
     use ruum_testkit::gateway::Echo;
 
     let w = World::new().await.unwrap();
@@ -2295,50 +2344,7 @@ async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
     assert_eq!(ok.status, 200, "{}", ok.text());
     let hits = echo.hits();
 
-    // The user's agent (scope up to manage) acting for the user.
-    let agent = w
-        .state
-        .services
-        .agents
-        .register(
-            &World::ctx(sa.tenant, v),
-            NewAgent {
-                name: "b3b agent".into(),
-                description: None,
-                scope: AgentScope {
-                    subtree: None,
-                    max_role: Role::Manage,
-                    expires_at: None,
-                    budget: Default::default(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let key = w
-        .state
-        .services
-        .tenant_keys
-        .tenant_key(sa.tenant)
-        .await
-        .unwrap();
-    let agent_sub = ruum_core::identity::app_sign_in::pairwise(key.as_bytes(), sa.app, agent.id.0);
-    let claims = w.users.claims(
-        format!("app:{}", sa.app.0),
-        "live",
-        &sa.tenant_slug,
-        &ruum_gateway::token::TokenSubject {
-            sub: agent_sub,
-            actor: "agent",
-            name: None,
-            on_behalf_of: Some(w.subject(&sa, v).await.unwrap()),
-            chain: None,
-            roles: vec![],
-            api: None,
-            scopes: None,
-        },
-    );
-    let agent_ut = w.users.sign(&claims).unwrap();
+    let agent_ut = agent_user_token(&w, &sa, v).await;
     let agent_dt = delegated(agent_ut).await;
     let (_, dclaims) = decode_unverified(&agent_dt).unwrap();
     assert!(

@@ -961,6 +961,9 @@ fn published(answer: EventAnswer) -> Result<Response, ApiError> {
         }
         EventAnswer::Off => events_not_ready(),
         EventAnswer::Undeclared => denied("the topic is not declared by this app's live manifest"),
+        EventAnswer::AgentDelegation => {
+            denied("a delegated token that carries an agent publishes no events")
+        }
         EventAnswer::Gone => refused("the principal no longer serves"),
         EventAnswer::Invalid => bad_request("the event or its Idempotency-Key is not valid"),
         EventAnswer::KeyReused => conflict(
@@ -1241,6 +1244,13 @@ mod tests {
             ),
             (
                 EventAnswer::Undeclared,
+                403,
+                "permission_denied",
+                None,
+                None,
+            ),
+            (
+                EventAnswer::AgentDelegation,
                 403,
                 "permission_denied",
                 None,
