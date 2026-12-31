@@ -401,9 +401,9 @@
       "class": "id",
       "disposition": "Fence changes and compensate incomplete work. Clear matching authors and diagnostics. Review SQL literals and tenant identifiers in retained shared history.",
       "columns": {
-        "embedded": ["engine_names", "message"],
+        "embedded": ["message"],
         "id": ["actor", "on_behalf_of"],
-        "none": ["actor_kind", "attempts", "claim_token", "cluster", "created_at", "data", "delivery_id", "error_reason", "kind", "lease_until", "made_version", "node_id", "source_node_id", "state", "tenant_id", "updated_at", "version_id"]
+        "none": ["actor_kind", "attempts", "claim_token", "cluster", "created_at", "data", "delivery_id", "engine_names", "error_reason", "kind", "lease_until", "made_version", "node_id", "source_node_id", "state", "tenant_id", "updated_at", "version_id"]
       }
     },
     "database_migrations": {
@@ -443,11 +443,10 @@
       }
     },
     "database_roles": {
-      "class": "embedded",
+      "class": "none",
       "disposition": "Purge private engines, branches, copies and roles. Retire affected grants and connections. Keep independently authorised shared services.",
       "columns": {
-        "embedded": ["role_name"],
-        "none": ["binding_id", "can_login", "created_at", "id", "kind", "node_id", "tenant_id"]
+        "none": ["binding_id", "can_login", "created_at", "id", "kind", "node_id", "role_name", "tenant_id"]
       }
     },
     "databases": {
