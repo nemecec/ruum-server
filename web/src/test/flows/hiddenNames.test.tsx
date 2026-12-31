@@ -17,6 +17,8 @@ const SHOWN = 'x⟨U+202E⟩gnp.exe'
 const node = (id: string) => db.nodes.find((n) => n.id === id)!
 const noRaw = () => {
   expect(document.body.textContent).not.toContain('\u202E')
+  // A name marked twice shows the bracket of its first marker as a marker.
+  expect(document.body.innerHTML).not.toContain('⟨U+27E8⟩')
   expect(document.title).not.toContain('\u202E')
   for (const e of Array.from(document.body.querySelectorAll('[aria-label],[title],[placeholder],[alt]'))) {
     expect(
@@ -299,7 +301,10 @@ describe('names with hidden characters', () => {
         HttpResponse.json({
           plugin: 'ruum-text',
           summary: { inserted: 0, deleted: 0, modified: 1, moved: 0 },
-          changes: [{ kind: 'modify', path: 'a/b', label: `Cell ${RAW}`, old: `Old ${RAW}`, new: `New ${RAW}`, change: `Fmt ${RAW}` }],
+          changes: [
+            { kind: 'modify', path: 'a/b', label: `Cell ${RAW}`, old: `Old ${RAW}`, new: `New ${RAW}`, change: `Fmt ${RAW}` },
+            { kind: 'modify', path: `/data/${RAW}` },
+          ],
           truncated: false,
         }),
       ),
@@ -311,6 +316,7 @@ describe('names with hidden characters', () => {
     await user.click((await within(panel).findAllByRole('button', { name: /^Compare version/ }))[2])
     const d = await dialog('Compare versions')
     expect(await within(d).findByText(`Cell ${SHOWN}`)).toBeInTheDocument()
+    expect(d.textContent).toContain(` > data > ${SHOWN}`)
     expect(within(d).getByText(`Old ${SHOWN}`)).toBeInTheDocument()
     expect(within(d).getByText(`New ${SHOWN}`)).toBeInTheDocument()
     expect(within(d).getByText(`Fmt ${SHOWN}`)).toBeInTheDocument()
