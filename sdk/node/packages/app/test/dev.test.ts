@@ -172,6 +172,7 @@ interface VectorFile {
     parts: string[];
     live: string;
     preview: string;
+    event: string;
     anonymous?: boolean;
   }[];
 }
@@ -196,7 +197,7 @@ test("the gateway's token vectors (testdata/user-tokens.json) verify as the file
   const preview = make("preview");
   assert.ok(file.vectors.length >= 12);
   const names = file.vectors.map((v) => v.name);
-  for (const n of ["live", "preview", "another app", "expired", "exp - iat = 61", "extra claim", "anonymous", "anonymous actor", "anonymous sub"]) {
+  for (const n of ["live", "preview", "another app", "expired", "exp - iat = 61", "extra claim", "anonymous", "anonymous actor", "anonymous sub", "event", "event of another issuer", "event for another app", "event for a preview", "expired event", "call of an API", "scheduled job"]) {
     assert.ok(names.includes(n), n);
   }
   for (const v of file.vectors) {
@@ -216,6 +217,13 @@ test("the gateway's token vectors (testdata/user-tokens.json) verify as the file
         await assert.rejects(verifier.verify(tok), (e) => (e as RuumTokenError).reason === (expected as RefusalReason), `${v.name}: ${expected}`);
       }
     }
+    if (v.event === "accept") {
+      const { id, topic, binding } = await live.verifyEvent(tok);
+      assert.deepEqual({ id, topic, binding }, v.claims["event"], v.name);
+    } else {
+      await assert.rejects(live.verifyEvent(tok), (e) => (e as RuumTokenError).reason === v.event, `${v.name}: event ${v.event}`);
+    }
+    await assert.rejects(preview.verifyEvent(tok), (e) => e instanceof RuumTokenError, `${v.name}: a preview gets no event`);
   }
 });
 

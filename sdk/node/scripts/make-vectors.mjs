@@ -37,6 +37,23 @@ function claims(over = {}) {
   return { ...c, ...over };
 }
 
+// The claims of a delivered event, as the core signs them (crates/ruum-core/src/apps/events/delivery.rs;
+// card R-6c). The gateway never signs one: its claim struct has no `event`.
+const PUBLISHER = `app:${OTHER_APP}`;
+const EVENT = { id: "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80", topic: "orders.created", binding: "shop" };
+function event(name, expected, over = {}) {
+  const c = claims({ sub: PUBLISHER, roles: [], node_roles: {}, actor: "event", event: EVENT, jti: `v-${name.replaceAll(" ", "-")}` });
+  return {
+    name,
+    claims: { ...c, ...over },
+    gateway_signs: false,
+    // `verify`, for the other requests of an app, refuses each of them.
+    live: expected === "accept" || expected === "bad_claims" ? "unknown_actor" : expected,
+    preview: over.iss ? "wrong_issuer" : over.env === "preview" && over.aud ? "unknown_actor" : "wrong_audience",
+    event: expected,
+  };
+}
+
 const vectors = [
   { name: "live", claims: claims({ jti: "v-live" }), live: "accept", preview: "wrong_audience" },
   { name: "preview", claims: claims({ aud: preview, env: "preview", jti: "v-preview" }), live: "wrong_audience", preview: "accept" },
@@ -84,6 +101,46 @@ const vectors = [
     preview: "wrong_audience",
     anonymous: true,
   },
+  event("event", "accept"),
+  event("event for a person", "accept", { on_behalf_of: "pairwise:6f2c9a81d4" }),
+  event("event of Ruum itself", "accept", { sub: "platform:ruum", event: { ...EVENT, topic: "node.created", binding: "invoices" } }),
+  event("event of another issuer", "wrong_issuer", { iss: "https://other.example" }),
+  event("event for another app", "wrong_audience", { aud: `app:${OTHER_APP}` }),
+  event("event for a preview", "wrong_audience", { aud: preview, env: "preview" }),
+  event("event with the env preview", "wrong_env", { env: "preview" }),
+  event("event of another type", "wrong_type", { typ: "app_delegated" }),
+  event("expired event", "expired", { iat: NOW - 120, exp: NOW - 60 }),
+  event("event with a long life", "lifetime_too_long", { exp: NOW + 51 }),
+  event("event without the claim event", "bad_claims", { event: undefined }),
+  event("event with a binding that is no name", "bad_claims", { event: { ...EVENT, binding: "Shop!" } }),
+  event("event with an API", "bad_claims", { api: "orders" }),
+  event("event with scopes", "bad_claims", { scopes: ["orders.read"] }),
+  event("event with a chain", "bad_claims", { chain: [PUBLISHER] }),
+  event("event with a role", "bad_claims", { roles: ["member"] }),
+  event("event with a node role", "bad_claims", { node_roles: { db: "edit" } }),
+  event("event from a person", "bad_claims", { sub: "pairwise:6f2c9a81d4" }),
+  {
+    name: "call of an API",
+    claims: (() => {
+      const { iat, exp, jti, ...head } = claims({ sub: PUBLISHER, roles: [], node_roles: {}, actor: "app", jti: "v-api-call" });
+      return { ...head, api: "orders", scopes: ["orders.read"], iat, exp, jti };
+    })(),
+    live: "accept",
+    preview: "wrong_audience",
+  },
+  {
+    name: "scheduled job",
+    claims: claims({ sub: live, roles: [], node_roles: {}, actor: "app", jti: "v-job" }),
+    live: "accept",
+    preview: "wrong_audience",
+  },
+  {
+    name: "visitor with the claim event",
+    claims: { ...claims({ jti: "v-visitor-event" }), event: EVENT },
+    gateway_signs: false,
+    live: "accept",
+    preview: "wrong_audience",
+  },
 ];
 
 const out = {
@@ -98,10 +155,12 @@ const out = {
   vectors: vectors.map((v) => ({
     name: v.name,
     gateway_signs: v.gateway_signs ?? true,
-    claims: v.claims,
+    claims: JSON.parse(JSON.stringify(v.claims)),
     parts: signToken(v.claims, key).split("."),
     live: v.live,
     preview: v.preview,
+    // What `verifyEvent` of the live app says.
+    event: v.event ?? (v.live === "accept" || v.live === "unknown_actor" ? "not_an_event" : v.live),
     ...(v.anonymous !== undefined ? { anonymous: v.anonymous } : {}),
   })),
 };

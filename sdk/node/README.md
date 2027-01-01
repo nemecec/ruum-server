@@ -4,7 +4,7 @@ Three small packages for apps that run on Ruum (card O-5, `docs/STEP3.md`):
 
 | Package | What it does |
 |---|---|
-| `@ruum/app` | Checks the `Ruum-User` token that the gateway sends with every request. Tells a scheduled job from a person (`isOwnJob`). Helpers for Express and `node:http`. Reads the app's workload token for `ruum.internal`. Dev mode and the `ruum-dev-token` CLI. |
+| `@ruum/app` | Checks the `Ruum-User` token that the gateway sends with every request. Tells a scheduled job from a person (`isOwnJob`). Publishes and receives events (`events`, not turned on yet). Helpers for Express and `node:http`. Reads the app's workload token for `ruum.internal`. Dev mode and the `ruum-dev-token` CLI. |
 | `@ruum/log` | Structured logs: message templates with named fields, one JSON object per line on stdout. |
 | `@ruum/eslint-plugin` | The lint rule `ruum/no-secret-log-fields`. |
 
@@ -272,6 +272,131 @@ valid for 9 more minutes or longer. Never keep the token in a variable from the 
 app: after 15 minutes the runtime API refuses it with `401`. Without the SDK, read the file
 (`RUUM_TOKEN_FILE`) for each request, as `readWorkloadToken()` does.
 
+## Events between apps (`@ruum/app`)
+
+> **Events are not turned on yet.** Until then a deploy refuses a manifest with `events`, or with an API of
+> `protocol: events` (`409 runtime_not_ready`), and `events.publish` fails with the status `501`. This section is for
+> people who want to see how the code will look. Everything here can still change.
+
+An app publishes an event to a topic. Ruum keeps it and sends it to each app that subscribes, **at least once** and in no
+promised order. A whole example, with its tables, is in `gallery/reference/events/`.
+
+### Receive
+
+**The path of a subscription is an ordinary path: everybody who may use the app can call it.** So use
+`events.receive`, which accepts only a request with the token that Ruum signs for this one event:
+
+```js
+import http from "node:http";
+import { events, withRuumUser } from "@ruum/app";
+
+const onOrder = events.receive({
+  binding: "shop",            // the same two values as in `events.subscribes` of app.yaml
+  topic: "orders.created",    // or a pattern: "orders.*"
+  handle: async (event) => {
+    await saveOrder(event);   // no error: done
+  },
+  onFailure: ({ status, reason, id }) => log.warn("event {eventId}: {reason} {status}", { eventId: id, reason, status }),
+});
+const app = withRuumUser(handler);
+
+http.createServer((req, res) => (req.url === "/hooks/order" ? onOrder(req, res) : app(req, res))).listen(8080);
+```
+
+- Put it **before** `withRuumUser` or `ruumUser`, which refuse the token of an event. With Express:
+  `expressApp.post("/hooks/order", onOrder)` before `expressApp.use(ruumUser())` and before `express.json()`.
+- Give each subscription a path and a helper of its own.
+- `event` has the fields of `contracts/apps/event.schema.json`. `event.data` comes from another app: check it as you check
+  the input of a person. `event.on_behalf_of` is information. It gives no right to act for that person.
+- To share one key set between the helpers, give each the same `verifier`.
+- Only the live app gets events. So with the settings of "Dev mode", which are those of a preview, every
+  event is refused. Put the work in a function of its own and test that.
+
+The checks, in this order. The body is not read before the first six have passed, and `handle` does not run before all
+have passed.
+
+| Check | Answer | `reason` |
+|---|---|---|
+| The method is `POST` | `405` | `wrong_method` |
+| The token is good ("What the check refuses", above): signature, issuer, this app, `live`, its age | `401` | the reason of that table |
+| `actor` is `event`: no person, no call of an API, no scheduled job | `403` | `not_an_event` |
+| The token has the shape of an event: no API, scopes, roles or chain | `401` | `bad_claims` |
+| The binding and the topic in the token are those of this helper | `403` | `wrong_subscription` |
+| Nothing has read the body before | `500` | `body_already_read` |
+| The size is at most 272 KiB (256 KiB of content, and the fields that Ruum adds) | `413` | `body_too_large` |
+| The body is the event of the token: `id`, `topic`, `binding`, `source` and `on_behalf_of` are the same | `403` | `token_of_another_event` |
+| The body has the form of an event | `400` | `bad_body` |
+
+Then `handle` runs, and how it ends decides what Ruum does:
+
+| `handle` | Answer | What Ruum does |
+|---|---|---|
+| ends, with any value | `204` | **Done.** |
+| throws an error | `500` | **Tries again** after 10 s, 30 s, 2 min and so on. After 10 failures in about 23 hours the event is a dead letter for 14 days, and a person can send it again. |
+| throws `new RetryEventError(seconds)` | `503`, with `Retry-After` | **Tries again** after that time, at most 1 hour. It counts as a failure too. Without `seconds`, as for an error. |
+| throws `new DropEventError()` | `204` | **Never again.** Ruum has no answer for "this can never work": every answer but `2xx` is tried again. So a dropped event counts as delivered. It is no dead letter, and nobody sees it in a list: write a record of your own. |
+| takes longer than 30 s | none | **Tries again**, although your code goes on. |
+
+An answer never has a body, and the SDK writes no log line. `onFailure` hears of each request that did not end as
+"done", after the answer, with your own error in `error`. Its message can hold content or personal data: log its `code`.
+When five different events fail one after the other, Ruum sends only one event at a time until one succeeds.
+
+### Drop a repeat
+
+A repeat is normal. It comes when an answer got lost or came too late, and it can come **while the first request still runs**.
+Let the database decide, with a unique key, in the same transaction as the work:
+
+```sql
+create table received_events (event_id uuid primary key, received_at timestamptz not null default now());
+```
+
+```js
+await client.query("begin");
+const first = await client.query(
+  "insert into received_events (event_id) values ($1) on conflict (event_id) do nothing", [event.id]);
+if (first.rowCount === 1) await doTheWork(client, event);
+await client.query("commit"); // a repeat changes nothing, and ends as "done"
+```
+
+- Do not look with a `select` first: two requests can then both find nothing.
+- Do not use `event.attempt` to find a repeat.
+- For work outside the database (an e-mail, a payment) give `event.id` to the other service as its idempotency key.
+- **Keep the IDs for at least 30 days**, better longer. An event can wait for 7 days, be a dead letter for 14 days, and be
+  tried for days again after a person sent it again.
+
+### Publish
+
+```js
+import { EventPublishError, events } from "@ruum/app";
+
+await events.publish("orders.created", { order: "A-1042" }, { idempotencyKey: row.id });
+// { event_id: "0194...", subscribers: 2 }
+```
+
+The topic is in `apis.<name>.topics` of the live `app.yaml`. An event has at most 256 KiB and 200 properties. For an event that a person
+caused, give the token of `exchangeAppUserToken` as `delegatedToken`.
+
+**Always give an `idempotencyKey`**: the ID of the row that the event is about (1 to 128 visible characters). Ruum keeps
+it for 24 hours, and a repeat with the same key and content gives the first answer again. With a key the SDK sends the call
+again by itself, at most 3 times in all, when no answer came or the server failed. **Without a key it never sends twice**, because that could make
+two events.
+
+Ruum cannot join this call with a transaction in your database. To lose nothing, write the event to a table in the
+transaction of the work and publish it from there (`gallery/reference/events/publisher/outbox.js`).
+
+Every failure is an `EventPublishError` with `status`, `code`, `hint`, `retryAfterSeconds` and `stored`: `no` (Ruum surely does not have the
+event) or `unknown`. It never holds the content, the key or a token.
+
+| `status` | What it means | What to do |
+|---|---|---|
+| `409`, code `idempotency_key_reused` | The key was used for another topic or other content | A fault in your code: two events have one key, or the content of a row changed. Do not send it again with this key. |
+| `409`, hint `too_many_subscriptions` | More than 50 subscriptions match | Nobody got the event. Do not try again by itself; a person must end some subscriptions. |
+| `429` | Too many events in this minute, or with the hint `event_storage_full` no room in the workspace | Keep the event in your table and try again after `retryAfterSeconds`, not in a loop. `event_storage_full` often means that an app that receives events is broken. |
+| `501` | Events are not turned on | Nothing was stored. Keep the event, or do without it. Do not try again in a loop. |
+| `503`, or `null` (no answer) | Unknown, unless `stored` is `no` | Try again later **with the same key**. Without a key, another try can make a second event. |
+
+`400`, `403` and `413` say that the call itself is wrong: another try gives the same answer.
+
 ## Logs (`@ruum/log`)
 
 ```js
@@ -390,6 +515,7 @@ cd sdk/node
 npm ci
 npm test         # tsc -b, then node --test on every package
 npm run vectors  # writes testdata/user-tokens.json again
+npm run vendor   # writes the copies in the gallery again; npm test fails when they are old
 ```
 
 `testdata/user-tokens.json` holds user tokens in the gateway's format, signed with a test key made

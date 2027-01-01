@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://ruum.space/contracts/manifests/app.schema.json
+# Not deployable yet: the deploy refuses a manifest with `events` until events are turned on.
+runtime: node22
+start: node server.js
+access: platform
+health:
+  path: /healthz
+bindings:
+  db:
+    node: ../app-db
+    role: edit
+  shop:
+    node: /Shop/shop
+    api: orders
+    scopes: [orders.read]
+migrations:
+  db: migrations/
+events:
+  subscribes:
+    - binding: shop
+      topic: orders.created
+      path: /hooks/order
+jobs:
+  forget:
+    schedule: "0 3 * * *"
+    path: /jobs/forget

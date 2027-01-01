@@ -33,6 +33,7 @@ export type RefusalReason =
   | "lifetime_too_long"
   | "issued_in_future"
   | "unknown_actor"
+  | "not_an_event"
   | "bad_claims";
 
 /**
@@ -86,8 +87,25 @@ export interface RuumUser {
   claims: Readonly<Record<string, unknown>>;
 }
 
-/** The known values of `actor`. */
+/**
+ * The known values of `actor`. `event` is not one of them on purpose: an event is not a visitor, and only
+ * `events.receive` accepts its token.
+ */
 export const KNOWN_ACTORS: readonly string[] = Object.freeze(["user", "agent", "app", "partner", "anonymous"]);
+
+/** What a verified event token says about the event of its request. */
+export interface EventToken {
+  /** The ID of the event, the same in each try and each replay. */
+  id: string;
+  /** The exact topic. */
+  topic: string;
+  /** The binding of this app that the event came through. */
+  binding: string;
+  /** Who published it: `app:<id>`, or `platform:ruum` for Ruum's own events. */
+  sub: string;
+  /** The person who caused the event. Information only. */
+  on_behalf_of: string | null;
+}
 
 /** What the app expects, and where its keys come from. */
 export interface VerifierConfig {
@@ -184,6 +202,10 @@ const ROLE = /^[a-z][a-z0-9_]{0,31}$/;
 const API_NAME = /^[a-z][a-z0-9_]{0,31}$/;
 const ON_BEHALF_OF = /^pairwise:[A-Za-z0-9_-]{1,64}$/;
 const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
+/** The claims of `actor: event` (`user-token.schema.json`). */
+const EVENT_SUB = /^(app:[0-9a-f-]{36}|platform:ruum)$/;
+const EVENT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const EVENT_TOPIC = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
 const NODE_RIGHTS: readonly string[] = ["view", "comment", "edit", "manage"];
 
@@ -270,6 +292,43 @@ export class UserTokenVerifier {
    * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
    */
   async verify(token: unknown): Promise<RuumUser> {
+    const user = await this.check(token);
+    const { actor } = user;
+    if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor)) throw new RuumTokenError("unknown_actor");
+    return user;
+  }
+
+  /**
+   * Verifies the `Ruum-User` token of a request that delivers an event (`actor: event`): the checks of
+   * {@link verify}, then the claims that only such a token has. Every other token is refused
+   * (`not_an_event`): a person, a call of an API, a scheduled job. `allowUnknownActors` changes nothing here.
+   *
+   * It does not see the body. Use `events.receive`, which also compares the token with the body.
+   */
+  async verifyEvent(token: unknown): Promise<EventToken> {
+    const { claims: c, sub, roles, node_roles, on_behalf_of } = await this.check(token);
+    if (c["actor"] !== "event") throw new RuumTokenError("not_an_event");
+    const e = c["event"];
+    if (
+      c["env"] !== "live" ||
+      !EVENT_SUB.test(sub) ||
+      roles.length > 0 ||
+      Object.keys(node_roles).length > 0 ||
+      ["api", "scopes", "chain"].some((k) => hasOwn(c, k)) ||
+      typeof e !== "object" ||
+      e === null
+    ) {
+      throw new RuumTokenError("bad_claims");
+    }
+    const { id, topic, binding } = e as Record<string, unknown>;
+    if (!isString(id) || !EVENT_ID.test(id)) throw new RuumTokenError("bad_claims");
+    if (!isString(topic) || !EVENT_TOPIC.test(topic)) throw new RuumTokenError("bad_claims");
+    if (!isString(binding) || !API_NAME.test(binding)) throw new RuumTokenError("bad_claims");
+    return { id, topic, binding, sub, on_behalf_of: on_behalf_of ?? null };
+  }
+
+  /** All checks of {@link verify} but the last one, of the actor. */
+  private async check(token: unknown): Promise<RuumUser> {
     if (token === undefined || token === null || token === "") throw new RuumTokenError("missing");
     if (!isString(token)) throw new RuumTokenError("malformed");
     if (token.length > MAX_TOKEN_LENGTH) throw new RuumTokenError("too_large");
@@ -357,8 +416,6 @@ export class UserTokenVerifier {
       const scopes = c["scopes"];
       if (!Array.isArray(scopes) || !scopes.every(isString)) throw new RuumTokenError("bad_claims");
     }
-
-    if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor)) throw new RuumTokenError("unknown_actor");
 
     const user: RuumUser = {
       sub,

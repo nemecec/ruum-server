@@ -20,7 +20,8 @@ function deny(res, reason) {
     res.setHeader("cache-control", "no-store");
     res.end(body);
 }
-function headerToken(req) {
+/** The `Ruum-User` header of a request. */
+export function headerToken(req) {
     // Node joins repeated unknown headers with ", ", which is not a valid token: refused.
     const raw = req.headers["ruum-user"];
     return Array.isArray(raw) ? raw.join(", ") : raw;
@@ -41,7 +42,8 @@ async function check(verifier, allowAnonymous, req, res) {
     }
     return user;
 }
-function verifierOf(options) {
+/** The verifier of the options, or a new one from `config` or the environment. */
+export function verifierOf(options) {
     if (options.verifier)
         return options.verifier;
     const config = options.config ?? configFromEnv();
