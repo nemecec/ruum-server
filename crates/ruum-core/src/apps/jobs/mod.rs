@@ -308,19 +308,19 @@ pub struct AppJobs {
 }
 
 /// A place in a list that is walked in rounds.
-struct Cursor<T>(Mutex<Option<T>>);
+pub(crate) struct Cursor<T>(Mutex<Option<T>>);
 
 impl<T: Copy + PartialEq> Cursor<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Mutex::new(None))
     }
 
-    fn get(&self) -> Option<T> {
+    pub(crate) fn get(&self) -> Option<T> {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Moves on from `from` to `to`; a round that is slower than another one moves nothing.
-    fn advance(&self, from: Option<T>, to: Option<T>) {
+    pub(crate) fn advance(&self, from: Option<T>, to: Option<T>) {
         let mut at = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if *at == from {
             *at = to;
@@ -512,7 +512,7 @@ pub struct JobService {
     runtime: RuntimeApiService,
 }
 
-fn live_caller(tenant: TenantId, app: NodeId, deployment: Uuid) -> Caller {
+pub(crate) fn live_caller(tenant: TenantId, app: NodeId, deployment: Uuid) -> Caller {
     Caller {
         tenant_id: tenant,
         app_id: app,

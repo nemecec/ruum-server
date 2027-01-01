@@ -165,8 +165,8 @@ apps:
   customDomains:
     enabled: false
   # Events between apps (card R-6b3): off by default, also on staging. On: ruum-server gets
-  # RUUM_APP_EVENTS=on and the runtime API RUUM_RUNTIME_APP_EVENTS=on. Nothing delivers events yet
-  # (card R-6c). Read deploy/staging/README.md "Events between apps" first.
+  # RUUM_APP_EVENTS=on and the runtime API RUUM_RUNTIME_APP_EVENTS=on. The runtime API delivers them
+  # (card R-6c). Not for people yet: read deploy/staging/README.md "Events between apps" first.
   events:
     enabled: false
 

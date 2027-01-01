@@ -33,7 +33,7 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const TOKEN: &str = "t6-scheduler-credential-0123456789abcdef";
+pub(super) const TOKEN: &str = "t6-scheduler-credential-0123456789abcdef";
 const FIVE: time::Duration = time::Duration::minutes(5);
 
 pub(super) fn turn_on(s: &mut ruum_core::Services) {

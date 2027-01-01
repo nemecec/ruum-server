@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions) **and card R-6b3** (publishing; the switch is off). Sections 14 to 17 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing) **and card R-6c** (delivery; the switch is off). Sections 14 to 18 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -857,8 +857,7 @@ Nothing publishes or delivers yet, and no server turns the switch on. With the s
 ## 17. As built: R-6b3 (publishing; card EVTB3)
 
 Code: `RuntimeApiService::publish_event` in `crates/ruum-core/src/apps/runtime_api.rs` (the core's internal route `POST /event`),
-`AppEvents::publish`, and `publish` in `crates/ruum-runtime-api/src/api.rs`. No migration. **Nothing delivers yet** (R-6c):
-where the switch is on, an event is accepted and waits, and no app gets it.
+`AppEvents::publish`, and `publish` in `crates/ruum-runtime-api/src/api.rs`. No migration. The delivery is section 18.
 
 | Subject | This page | Built |
 |---|---|---|
@@ -880,3 +879,56 @@ where the switch is on, an event is accepted and waits, and no app gets it.
 | Erasure without Postgres | R-6b3 must call `erase_person` | The memory store of members calls it when a member is removed. The upkeep also runs there |
 | A receiver in the trash whose hook has not run | R-6b3 may ask | Not asked: the event waits, and is delivered only after a restore and a new publish within 7 days |
 | `traceparent` | the trace context | Kept with the event when it is a whole one of version 00; else left out |
+
+## 18. As built: R-6c (the delivery; card EVTC)
+
+Code: `crates/ruum-core/src/apps/events/delivery.rs` (the core: claim, start, address, done, token, body, records),
+`crates/ruum-runtime-api/src/events.rs` (the loop and the request to the app), the routes in `crates/ruum-api/src/internal.rs`,
+`held` and two outcomes in the event store. No migration. The switches stay off.
+
+| Subject | This page | Built |
+|---|---|---|
+| Who runs the loop | the runtime API | Each process with `RUUM_RUNTIME_APP_EVENTS=on` and the credential of the job scheduler (`RUUM_RUNTIME_JOBS_TOKEN_FILE`), which opens the four routes too. The core claims and starts nothing while `RUUM_APP_EVENTS` is off |
+| The right of the receiver | `start`: binding row and scope tuple | `start` asks before and after the wake, `address` before **each** connection (this answers "Open" 5). Each time: may the live deployment run (`apps/run_gate.rs`), has its manifest the entry, is there an active binding row with the name, target, API and scope, does the relationship store agree. The subscription row alone is never enough |
+| A row without its relationship | not named | No request, and the delivery waits 30 s: the relationship can come a moment after the row |
+| An event from before the binding | 3.2: a binding that comes back gives nothing from between | Dropped (`before_binding`) when the delivery was stored before the active binding row was made. **This is wider than 3.2**: a release that changes the scopes or the target makes a new row, so what waited before it is dropped too, also when it only got a scope more. Of two active rows with one name (in the middle of a release) the older one counts |
+| A release between `start` and the request | the next try goes to the new one | `start` names the deployment, `address` gives only the address of that one. Else no request; the event comes again after 30 s |
+| The app did not listen within 40 s | not named | Nothing was sent: no attempt counts, and it is a look at an app that does not start (30 s, doubling to an hour) |
+| A stored event that does not open | not named | A failure that counts (`unreadable`), so it ends as a dead letter |
+| The answer of `start` got lost | not named | The event was not sent. `start` says `not_claimed` to the repeat, and the event comes again after 30 s. No attempt counts |
+| The server stops | not named | It claims nothing after the signal, gives back what it did not send, and waits up to 25 s for the rest. Both switches must be on for this handler to exist. The general stop of the servers (card SERVSAFE) should replace it |
+| `Retry-After` | respected | Only as a number of seconds |
+| A claim | one transaction | A delivery of a lost scope ends in a transaction of its own. A round stops after 3 s and goes on with the next tenant in the next round |
+| Polling | 1 s | And at once when more is due, at most every 50 ms |
+| Records | each try; the first dead letter and the pause at most once an hour | Each try that called the app. "Not ready" and the two errors at most once an hour for each subscription **and core process**. A dropped event writes none. A try that ended with its lease (a server was killed) writes none |
+| Lost records | not named | Written on the side, 64 at a time, 5 s each. A slow log store loses records, never events |
+
+Numbers (all provisional): 128 deliveries at a time for a process, 4 for a tenant, 1 for a subscription; 32 in a claim; an
+answer of 30 s and 64 KiB; a token of 60 s, made after the wake; leases of 150 s before and 240 s after the start. Each
+has its reason at its constant.
+
+**What stays open by design.** Between the answer of `address` and the connection (at most 0.9 s) a binding can end and an address can
+move, as for a direct call. A request that was sent goes on when the binding ends.
+
+### Before the switch goes on for people
+
+Work:
+
+1. Dead letters, redelivery and replay, and a page or a command that shows them (R-6d1, R-6f2). Without them a person sees no lost event. The web page must also show `subscriptions_changed` before a publish (section 16).
+2. The meters and alarms (R-6d2): the age of the oldest due event, claims that fail, dead letters, records that were lost.
+3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again.
+4. The warning at 80 % of the storage must reach a person of the space, not only a log of Ruum.
+5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
+6. The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.
+7. The stop signal joined with SERVSAFE, and a look at the keeper of always-on apps: its sandboxes take places too.
+
+Decisions of the owner:
+
+8. Events and visitors share the sandbox places of a space ("Open" 1). One event an hour also keeps an app awake for a part of each hour.
+9. The drop of events from before the binding row, also after a release that only adds a scope (the table above).
+10. A receiver that stays broken fills the room of its space, and then the publishers of the space stop ("Open" 3).
+11. How long the audit entries of published events are kept (section 17).
+12. Events that were accepted after the last backup are lost after a restore ("Open" 6).
+
+Order of the release: first a release with this code and the switches off on **every** server, then the switch in a later one. A rollback then
+always finds a release that knows the routes. A second-model review of the cards R-6b3 and R-6c comes before both.

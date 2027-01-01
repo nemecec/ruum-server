@@ -35,7 +35,8 @@
 //!   other value stops the start.
 //! - `RUUM_RUNTIME_APP_EVENTS` (card R-6b3): `on` or `off` (the default). With `on`,
 //!   `publishAppEvent` publishes events through the core, which needs its own switch on too
-//!   (`RUUM_APP_EVENTS`). Nothing delivers events yet (card R-6c). Any other value stops the start.
+//!   (`RUUM_APP_EVENTS`), and with `JOBS_TOKEN_FILE` too this process delivers events to the
+//!   subscribing apps (card R-6c, [`ruum_runtime_api::events`]). Any other value stops the start.
 //!
 //! - `RUUM_RUNTIME_JOBS_TOKEN_FILE` (card R-5): the credential of the job scheduler at the core
 //!   (the same file as the core's setting of this name; at least 32 bytes). Without it this
@@ -48,9 +49,10 @@ use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
 use ruum_runtime_api::keys::{self, KeyFile};
 use ruum_runtime_api::scheduler::{HttpJobCore, Scheduler, Settings};
-use ruum_runtime_api::{Config, RuntimeApi};
+use ruum_runtime_api::{Config, RuntimeApi, events};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The name of a setting of this binary: `RUUM_RUNTIME_<NAME>`. The names are made here, not
 /// written out, because `deploy/staging/tests/server-env.sh` counts every `RUUM_*` string
@@ -59,6 +61,11 @@ use std::sync::Arc;
 fn setting(name: &str) -> String {
     format!("RUUM_RUNTIME_{name}")
 }
+
+/// How long a process that stops waits for the deliveries it started: Kubernetes gives it 30 s.
+const STOP_LIMIT: Duration = Duration::from_secs(25);
+/// How long it goes on at least.
+const STOP_LEAST: Duration = Duration::from_secs(5);
 
 fn var(name: &str) -> Option<String> {
     std::env::var(setting(name))
@@ -90,9 +97,10 @@ async fn run() -> Result<(), String> {
     if config.app_events {
         tracing::warn!(
             target: "ruum::runtime_api",
-            "events between apps are on: apps can publish, and nothing delivers yet"
+            "events between apps are on: apps can publish"
         );
     }
+    let app_events = config.app_events;
     // Both files are read again while the process runs (card RT-SEC, backlog T-276): a new key
     // in the ConfigMap reaches this process without a restart.
     let mut workload_file = KeyFile::new(PathBuf::from(required("WORKLOAD_JWKS_FILE")?));
@@ -142,18 +150,46 @@ async fn run() -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", setting("JOBS_TOKEN_FILE")))?;
             let core =
                 HttpJobCore::new(&required("INTERNAL_URL")?, token).map_err(|e| e.to_string())?;
-            let scheduler = Scheduler::new(rt.clone(), Arc::new(core), Settings::default());
+            let core = Arc::new(core);
+            if app_events {
+                spawn_events(rt.clone(), core.clone());
+            }
+            let scheduler = Scheduler::new(rt.clone(), core, Settings::default());
             tokio::spawn(scheduler.run());
             tracing::info!(target: "ruum::jobs", "the job scheduler runs");
         }
         None => tracing::warn!(
             target: "ruum::jobs",
-            "no scheduler credential: this process starts no scheduled jobs"
+            "no scheduler credential: this process starts no scheduled jobs and delivers no events"
         ),
     }
     ruum_runtime_api::serve(listener, rt)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Delivers events until the signal to stop. Then it ends what it started, and the process ends: with a
+/// handler the signal does not do that by itself.
+fn spawn_events(rt: Arc<RuntimeApi>, core: Arc<HttpJobCore>) {
+    let (give, stop) = events::StopSignal::new();
+    let deliverer = events::Deliverer::new(rt, core, events::Settings::default(), stop);
+    tokio::spawn(deliverer.clone().run());
+    tracing::info!(target: "ruum::app_events", "this process delivers events between apps");
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            tracing::error!(target: "ruum::app_events", "no handler for the signal to stop");
+            // `give` must live as long as the loop.
+            return std::future::pending().await;
+        };
+        term.recv().await;
+        let _ = give.send(true);
+        tracing::info!(target: "ruum::app_events", "the process stops: no more events are claimed");
+        let ended = tokio::time::timeout(STOP_LIMIT, deliverer.idle());
+        // Other requests get a moment too.
+        let _ = tokio::join!(ended, tokio::time::sleep(STOP_LEAST));
+        std::process::exit(0);
+    });
 }
 
 #[tokio::main]

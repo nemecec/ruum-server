@@ -14,7 +14,7 @@ use crate::apps::store::{AppStore, ReleaseKind, RollbackDetails, RollbackReason}
 use crate::runtime::{MemoryBuilder, MemoryDriver, MemoryRegistry, MemoryUsage};
 use std::sync::atomic::Ordering::SeqCst;
 
-const SHOP: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\n    \
+pub(super) const SHOP: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\n    \
     protocol: events\n    spec: orders.yaml\n    scopes: [orders.read, orders.finance]\n    \
     topics:\n      orders.created: { scope: orders.read }\n      \
     orders.paid: { scope: orders.read }\n      orders.books: { scope: orders.finance }\n";
@@ -22,16 +22,16 @@ const SHOP: &str = "runtime: static\napis:\n  orders:\n    visibility: internal\
 /// A subscription as the tests compare it: binding, topic, target, scopes.
 type Sub = (String, String, NodeId, Vec<String>);
 
-struct Events {
-    w: World,
-    events: Arc<MemoryEventStore>,
-    store: Arc<MemoryAppStore>,
-    shop: NodeId,
-    app: NodeId,
+pub(super) struct Events {
+    pub(super) w: World,
+    pub(super) events: Arc<MemoryEventStore>,
+    pub(super) store: Arc<MemoryAppStore>,
+    pub(super) shop: NodeId,
+    pub(super) app: NodeId,
 }
 
 /// A world with the switch of events on, a publisher that is live and an app that is not yet.
-async fn events_world() -> Events {
+pub(super) async fn events_world() -> Events {
     let mut w = world().await;
     let events = Arc::new(MemoryEventStore::default());
     let store = Arc::new(MemoryAppStore::new(Some(w.journal.clone())));
@@ -63,12 +63,12 @@ async fn events_world() -> Events {
     e
 }
 
-fn to_shop(shop: NodeId, scopes: &str) -> String {
+pub(super) fn to_shop(shop: NodeId, scopes: &str) -> String {
     format!("  shop: {{ node: \"node:{shop}\", api: orders, scopes: [{scopes}] }}\n")
 }
 
 /// The `app.yaml` of a receiver with these bindings and entries of binding, topic and path.
-fn receiver(bindings: &str, subs: &[(&str, &str, &str)]) -> String {
+pub(super) fn receiver(bindings: &str, subs: &[(&str, &str, &str)]) -> String {
     let subs: String = subs
         .iter()
         .map(|(b, t, p)| format!("    - {{ binding: {b}, topic: \"{t}\", path: {p} }}\n"))
@@ -79,14 +79,14 @@ fn receiver(bindings: &str, subs: &[(&str, &str, &str)]) -> String {
 }
 
 impl Events {
-    async fn live(&self, app: NodeId, yaml: &str) -> Uuid {
+    pub(super) async fn live(&self, app: NodeId, yaml: &str) -> Uuid {
         let (w, m) = (&self.w, self.w.m());
         let dep = w.ready(&m, app, yaml, w.projects).await;
         w.publish(&m, app, dep).await
     }
 
     /// The app with one topic of the shop.
-    async fn listens(&self, topic: &str) -> Uuid {
+    pub(super) async fn listens(&self, topic: &str) -> Uuid {
         let bindings = to_shop(self.shop, "orders.read");
         self.live(self.app, &receiver(&bindings, &[("shop", topic, "/hook")]))
             .await
@@ -111,7 +111,7 @@ impl Events {
     }
 
     /// How many subscriptions get an event of `app` now.
-    async fn send(&self, app: NodeId, topic: &str) -> u32 {
+    pub(super) async fn send(&self, app: NodeId, topic: &str) -> u32 {
         let e = NewEvent {
             tenant: self.w.team.id,
             app,
@@ -142,7 +142,7 @@ impl Events {
         self.events.claim(&round).await.unwrap().0.len()
     }
 
-    async fn binding_rows(&self) -> Vec<BindingRow> {
+    pub(super) async fn binding_rows(&self) -> Vec<BindingRow> {
         self.w
             .rows(BindingQuery {
                 principal: Some(self.app.0),

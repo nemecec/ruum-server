@@ -107,7 +107,7 @@ impl HttpJobCore {
         })
     }
 
-    async fn post<T: serde::de::DeserializeOwned, B: serde::Serialize + Sync>(
+    pub(crate) async fn post<T: serde::de::DeserializeOwned, B: serde::Serialize + Sync>(
         &self,
         path: &str,
         timeout: Duration,

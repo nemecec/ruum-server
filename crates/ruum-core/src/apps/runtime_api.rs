@@ -1698,7 +1698,16 @@ impl RuntimeApiService {
         };
         let store = apps.deps().events.clone();
         let publisher = AppEvents::new(store, self.s.tenant_keys.clone());
-        Ok(match publisher.publish(event, &limits).await? {
+        let answer = publisher.publish(event, &limits).await?;
+        if let Published::Accepted {
+            event,
+            subscribers,
+            repeated: false,
+        } = answer
+        {
+            events::delivery::record_accepted(&self.s, c, &q.topic, event, subscribers);
+        }
+        Ok(match answer {
             Published::Accepted {
                 event, subscribers, ..
             } => EventAnswer::Accepted {
@@ -1718,6 +1727,34 @@ impl RuntimeApiService {
                 retry_after: ROOM_RETRY_AFTER,
             },
         })
+    }
+
+    /// The active binding `name` of the live app `c` to the events API `api` of `target` that has `scope`,
+    /// as its row and the relationship store say now (card R-6c): not the subscription, which follows the
+    /// binding and can be late. Of two (a release writes the new row before the old one ends) the one that
+    /// was made first, and whether the relationship store agrees. `None`: there is no such binding.
+    pub(crate) async fn events_binding(
+        &self,
+        c: &Caller,
+        name: &str,
+        (target, api, scope): (NodeId, &str, &str),
+    ) -> Result<Option<(BindingRow, bool)>> {
+        self.fresh(c.tenant_id).await?;
+        let holds = |r: &BindingRow| {
+            r.kind == BindingKind::Api
+                && r.name == name
+                && r.target_node_id == target
+                && r.api.as_deref() == Some(api)
+                && r.scopes.iter().any(|s| s == scope)
+        };
+        let rows = self.active_rows(c).await?.into_iter().filter(holds);
+        let Some(row) = rows.min_by_key(|r| r.created_at) else {
+            return Ok(None);
+        };
+        let object = super::bindings::api_scope_object(target, api, scope);
+        let subject = app_subject(c.principal);
+        let allowed = self.s.authz.check(&subject, "call", &object, None).await?;
+        Ok(Some((row, allowed)))
     }
 
     /// `POST /topic`: whether the live manifest declares the topic, for a runtime API whose switch

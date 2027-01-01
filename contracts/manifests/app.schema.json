@@ -175,7 +175,7 @@
         "properties": {
           "visibility": { "type": "string", "enum": ["internal", "external"] },
           "protocol": {
-            "description": "`http` (OpenAPI file) or `events` (AsyncAPI file): the topics in `topics`, which Ruum keeps and delivers to the apps that subscribe (design 9.10). An `events` API needs `topics` and `visibility: internal`: events never leave the workspace. Ruum delivers no events yet.",
+            "description": "`http` (OpenAPI file) or `events` (AsyncAPI file): the topics in `topics`, which Ruum keeps and delivers to the apps that subscribe (design 9.10). An `events` API needs `topics` and `visibility: internal`: events never leave the workspace. Only on a server where events are turned on; that is off by default.",
             "type": "string", "enum": ["http", "events"]
           },
           "spec": { "type": "string", "$ref": "#/$defs/archive_path" },

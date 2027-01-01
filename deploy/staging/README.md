@@ -1778,25 +1778,27 @@ To turn it on:
 Deleted rows come back only from a database backup. A backup holds them until it expires. To
 stop the deletion, set `"dry-run"` again.
 
-## Events between apps (card R-6b3)
+## Events between apps (cards R-6b3 and R-6c)
 
 Off by default (`apps.events.enabled: false`), also on staging. The one setting turns on both sides:
 `RUUM_APP_EVENTS` of `ruum-server` and `RUUM_RUNTIME_APP_EVENTS` of the runtime API.
 
-**Do not turn it on for people yet: nothing delivers events (card R-6c).** Who turns it on now sees this:
+**Do not turn it on for people yet.** What must be done first is the list in section 18 of
+`docs/design-proposals/2026-12-22-app-events.md`. Who turns it on sees this:
 
 - Apps with `topics` and `events.subscribes` in `app.yaml` can be deployed and published.
 - `publishAppEvent` answers `202` with the number of subscribers, and the event is stored.
-- **No app ever gets an event.** Events wait and end after 7 days. There is no page that shows them. When the room of a
+- Each runtime API with `RUUM_RUNTIME_JOBS_TOKEN_FILE` delivers events to the subscribing apps, and wakes them for it. It logs
+  `this process delivers events between apps` at its start. Each try is a record in the logs of the receiving app.
+- An event that no app takes waits up to 7 days or becomes a dead letter for 14 days. No page shows them, and nobody can send one again yet (R-6d). When the room of a
   space is full (16, 64 or 256 MiB, by plan), its apps get `429` (`event_storage_full`). `ruum-server` logs one warning at 80 %
   (target `ruum::app_events`).
-  One app can fill the room of its space, and it stays full for days: one more reason to wait for R-6c.
-- An event that waits when delivery comes is delivered then, if it is younger than 7 days.
+  One app can fill the room of its space, and it stays full for days.
 
 It may be on only when every running `ruum-server`, also after a rollback of one release, is of a later release than card
 EVT-A (run 51): an older one publishes topics that no person saw.
 
-Off again: `publishAppEvent` answers `501` as before, a new deploy with topics is refused, live apps go on, and the stored
+Off again: nothing is claimed or started any more, and a request that goes on ends. `publishAppEvent` answers `501` as before, a new deploy with topics is refused, live apps go on, and the stored
 events stay until the clean-up removes them. During the rollout the two sides can differ for a moment: then the answer is `501`,
 or `503` from a server that does not know the call, and nothing is stored.
 

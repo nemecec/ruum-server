@@ -14,7 +14,7 @@ sides of an app:
 | `user-token.schema.json` | The claims of the `Ruum-User` token that the gateway adds to every request (design 9.4: the design calls the header `Platform-User`). The same token format identifies calls from other apps and partners. |
 | `delegated-token.schema.json` | The claims of the token that `exchangeAppUserToken` returns: the app acts for the signed-in user at `ruum.internal` for 5 minutes (design 9.4). |
 | `binding-token.schema.json` | The claims of the token that `issueBindingToken` returns: the app calls an external API of another app of its tenant through the app gateway, for 60 seconds (design 9.10). |
-| `event.schema.json` | The body of the request that delivers an event to an app, and the fields of Ruum's own events (design 9.10; not built yet). |
+| `event.schema.json` | The body of the request that delivers an event to an app, and the fields of Ruum's own events (design 9.10; Ruum's own events are not built yet). |
 | `../manifests/app.schema.json` | `app.yaml`, the manifest in the deployment archive. |
 
 ## The three origins
@@ -89,7 +89,7 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   job and refuses all others: `isOwnJob(user)` of the Node SDK, or the same rule in another
   language. `actor: app` alone is not enough: a call from another app has it too, with that app's
   `sub`.
-- **The path of a subscription is an ordinary path too.** (Ruum delivers no events yet.) Ruum sends
+- **The path of a subscription is an ordinary path too.** (Behind a switch of the server that is off.) Ruum sends
   `POST <path>` (`events.subscribes` in `app.yaml`) with the body of `event.schema.json` and a `Ruum-User`
   whose `actor` is `event`. Everybody who may use the app can call the same path with their own token. So
   the app first checks that `actor` is `event` and that `event.id` and `event.topic` in the token are those of
@@ -103,7 +103,21 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   answer a repeat with `2xx`. Compare `at`, or `revision` for changes of one file or folder, when the
   order matters. Answer within 30 s with `2xx`; every other answer, also a redirect, is a failure. Ruum
   tries again up to 10 times in about 23 hours, and then keeps the event as a dead letter for 14 days, where a person
-  can send it again. `Retry-After` on `429` and `503` is respected, up to 1 hour.
+  can send it again. `Retry-After` in seconds on `429` and `503` is respected, up to 1 hour. At most 64 KiB of
+  the answer are read.
+- **A repeat is normal, not rare.** It comes when your answer got lost, when a server of Ruum stopped while your app
+  worked, and when your app answered after the 30 s, though it did the work. Two requests with the same `id` can even
+  overlap: the second one can come while your app still works on the first. So let the database decide: insert the `id`
+  into a table with a unique key and do the work in the same transaction; when the insert finds the row, answer `2xx`.
+  For work outside the database (an e-mail, a payment) give the `id` to the other service as its idempotency key.
+  Keep the IDs for at least 21 days: a dead letter can be sent again until then.
+- **Five different events that fail one after the other pause the subscription.** Ruum then tries one event at a time,
+  after 30 s and up to an hour, until one succeeds. An app that does not start is tried as rarely. Nothing is lost
+  within 7 days.
+- **Only the present binding counts.** Ruum asks for the binding and its scope before each request. When the binding
+  ends, or loses the scope, waiting events are not delivered. When the app gets a binding again, or a release
+  changes the scopes or the target of the binding, it gets the events that are published after that, and none from
+  before. A release that leaves the binding as it is loses nothing.
 - **"A file was added" is three topics**: `node.created` (a new file), `node.copied` and `node.moved`. A
   change of a folder is one event for the folder, not one for each file in it.
 - **A publisher sends an `Idempotency-Key`.** After a `503`, or when no answer came, it is unknown whether Ruum

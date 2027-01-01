@@ -816,9 +816,30 @@ async fn leases(h: &Pair) {
         (c.target, c.topic.as_str(), c.attempts),
         (apps[0], TOPIC, 0)
     );
+    let held = h.b.held(&c.lease).await.unwrap().unwrap();
+    let meta = HeldEvent {
+        id: e.id,
+        app: apps[0],
+        topic: TOPIC.into(),
+        scope: SCOPE.into(),
+    };
+    let want = Held {
+        app: c.app,
+        subscription: wanted("shop", TOPIC, apps[0], &[SCOPE]),
+        active: true,
+        attempts: 0,
+        replay: false,
+        queued_at: held.queued_at,
+        started: false,
+        expired: false,
+        event: Some(meta),
+    };
+    assert_eq!(held, want);
+    assert!(held.queued_at > crate::now() - Duration::from_secs(60));
     let Some(Item::Event(got)) = h.b.start(&c.lease, LONG).await.unwrap() else {
         panic!("no event");
     };
+    assert!(h.a.held(&c.lease).await.unwrap().unwrap().started);
     assert_eq!(
         (got.id, &got.content),
         (e.id, &e.content),
@@ -838,6 +859,7 @@ async fn leases(h: &Pair) {
         ..one
     };
     for wrong in [stale, mixed] {
+        assert!(h.a.held(&wrong).await.unwrap().is_none());
         assert!(h.a.start(&wrong, LONG).await.unwrap().is_none());
         let done = h.a.done(&wrong, Outcome::Delivered).await.unwrap();
         assert!(done.is_none());
@@ -851,6 +873,7 @@ async fn leases(h: &Pair) {
     assert_eq!(done, Some(want));
     let done = h.a.done(&c.lease, Outcome::Delivered).await.unwrap();
     assert!(done.is_none(), "a repeated answer changes nothing");
+    assert!(h.a.held(&c.lease).await.unwrap().is_none(), "it is over");
 
     // A late answer counts while no round of claims has ended the lease.
     h.b.start(&claimed[3].lease, LONG).await.unwrap().unwrap();
@@ -859,6 +882,7 @@ async fn leases(h: &Pair) {
     h.age(LONG + Duration::from_secs(1)).await;
     let late = h.a.start(&claimed[2].lease, LONG).await.unwrap();
     assert!(late.is_none(), "too late to start");
+    assert!(h.a.held(&claimed[2].lease).await.unwrap().unwrap().expired);
     let done = h.a.done(&claimed[3].lease, Outcome::Delivered).await;
     assert_eq!(done.unwrap().unwrap().state, DeliveryState::Delivered);
     assert_eq!(h.claim(6).await.len(), 6);
@@ -950,8 +974,17 @@ async fn other_outcomes(h: &Pair) {
     let (_, done) = h.once(Outcome::NotReady { crashed: false }).await;
     assert_eq!((done.state, done.more), (DeliveryState::Waiting, false));
     h.age(FIRST_HOLD).await;
+    let (_, done) = h.once(Outcome::GivenBack).await;
+    assert_eq!((done.state, done.more), (DeliveryState::Waiting, true));
     let (c, done) = h.once(Outcome::SubscriptionEnded).await;
     assert_eq!((c.attempts, done.state), (0, DeliveryState::Dead));
+    for _ in 0..2 {
+        h.a.publish(&event(t, shop), &limits()).await.unwrap();
+    }
+    let (_, done) = h.once(Outcome::BeforeBinding).await;
+    assert_eq!((done.state, done.more), (DeliveryState::Dropped, true));
+    let (_, done) = h.once(Outcome::BeforeBinding).await;
+    assert!(!done.more);
     h.a.publish(&event(t, shop), &limits()).await.unwrap();
     let (_, done) = h.once(Outcome::NotVisible).await;
     assert_eq!(done.state, DeliveryState::Dropped);
@@ -1339,6 +1372,19 @@ async fn room_is_made_in_one_publish(h: &Pair) {
     };
     // `room_in_steps` shows that one call of the store is not enough.
     assert_eq!(subscribers(events.publish(plain, &l).await.unwrap()), 1);
+}
+
+/// A round that had no time for the rest: the next one starts there, and never skips a tenant.
+#[test]
+fn a_round_that_was_cut_goes_on_after_the_last_tenant_that_had_its_turn() {
+    let mut t = [(); 3].map(|()| TenantId::new());
+    t.sort();
+    let sub = Uuid::now_v7();
+    let due: Vec<_> = [t[0], t[1], t[2], t[0], t[1]].map(|t| (t, sub)).into();
+    let end = Some(t[2]);
+    for (i, want) in [(1, Some(t[0])), (2, Some(t[1])), (3, end), (4, end)] {
+        assert_eq!(cut_at(&due, i, end), want, "{i}");
+    }
 }
 
 /// The cases whose claims must find nothing of another case, so each gets rows of its own.
@@ -2101,6 +2147,7 @@ async fn postgres_store_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
     assert_eq!(h.a.subscriptions(b, of).await.unwrap(), []);
     assert_eq!(h.a.subscribed_apps(b, None, 9).await.unwrap(), []);
     let foreign = Lease { tenant: b, ..lease };
+    assert!(h.a.held(&foreign).await.unwrap().is_none());
     assert!(h.a.start(&foreign, LONG).await.unwrap().is_none());
     let done = h.a.done(&foreign, Outcome::Delivered).await.unwrap();
     assert!(done.is_none());
@@ -2250,14 +2297,33 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let before = rows_of(&pool, a).await;
-    let same = async |step: &str| {
-        assert!(rows_of(&pool, a).await == before, "{step} changed tenant A");
-    };
-
     let twin = |i: usize| Lease {
         tenant: b,
         ..leases[i].lease
+    };
+    // Each join of the read names the tenant too: one row of B, and not the same one of A.
+    // Without the filter both reads give the same delivery, whichever comes first.
+    let attempts = async |l: &Lease| h.a.held(l).await.unwrap().unwrap().attempts;
+    assert_eq!(attempts(&twin(0)).await, 9);
+    assert_ne!(attempts(&leases[0].lease).await, 9);
+    sqlx::query("update app_events set scope = 'twin.read' where tenant_id = $1")
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let held = h.a.held(&twin(0)).await.unwrap().unwrap();
+        assert_eq!(held.event.unwrap().scope, "twin.read");
+    }
+    sqlx::query("update app_events set scope = $2 where tenant_id = $1")
+        .bind(b)
+        .bind(SCOPE)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = rows_of(&pool, a).await;
+    let same = async |step: &str| {
+        assert!(rows_of(&pool, a).await == before, "{step} changed tenant A");
     };
     let Some(Item::Event(got)) = h.a.start(&twin(0), LONG).await.unwrap() else {
         panic!("no event");

@@ -421,8 +421,8 @@ pub fn render_message(template: &str, fields: &[StoredAttribute]) -> String {
 /// The platform's own fields (`ruum.*`) that a log answer shows. The pipeline drops reserved
 /// fields of app records, so only records that the platform made have any. A field that is not
 /// named here stays in the store: `ruum.call` links a call to its audit record, which names the
-/// person, so it is for operators only (card PRIV-1, finding PV-7). The last six are the fields of
-/// a job's record (card R-5).
+/// person, so it is for operators only (card PRIV-1, finding PV-7). The `ruum.job` and the five
+/// after it are the fields of a job's record (card R-5), the last five those of an event's (card R-6c).
 const SHOWN_PLATFORM_FIELDS: &[&str] = &[
     super::ATTR_ACTOR,
     super::ATTR_CALLER_APP,
@@ -437,6 +437,11 @@ const SHOWN_PLATFORM_FIELDS: &[&str] = &[
     "ruum.outcome",
     "ruum.reason",
     "ruum.duration_ms",
+    super::ATTR_EVENT,
+    super::ATTR_TOPIC,
+    super::ATTR_BINDING,
+    super::ATTR_ATTEMPT,
+    super::ATTR_SUBSCRIBERS,
 ];
 
 /// Whether a search by words looks at a record's field: only when an answer shows its value as it
@@ -1321,6 +1326,42 @@ impl TelemetryService {
                     Severity::Warn
                 },
                 template: Some("job {ruum.job}: {ruum.outcome}".to_owned()),
+                text: None,
+                fields,
+                attributes,
+            }],
+            metrics: Vec::new(),
+            spans: Vec::new(),
+        };
+        let bytes = batch.byte_size();
+        self.store.write(&target, batch).await?;
+        self.meter(target, bytes).await
+    }
+
+    /// Writes the platform's record of an event between apps into the logs of `target` (card R-6c,
+    /// `apps::events`): `fields` are the platform's own values (IDs, the topic, the outcome), never the
+    /// content. Metered after the write, as [`Self::record_job`].
+    pub async fn record_event(
+        &self,
+        target: SourceIdentity,
+        severity: Severity,
+        template: &'static str,
+        fields: Vec<StoredAttribute>,
+    ) -> Result<()> {
+        let attributes = vec![
+            StoredAttribute::text(super::ATTR_TENANT, target.tenant.to_string()),
+            StoredAttribute::text(super::ATTR_APP, target.app.to_string()),
+            StoredAttribute::text(super::ATTR_DEPLOYMENT, target.deployment.to_string()),
+            StoredAttribute::text(super::ATTR_ENVIRONMENT, target.environment.as_str()),
+            StoredAttribute::text(super::ATTR_ORIGIN, LogOrigin::Platform.as_str()),
+            StoredAttribute::text(super::ATTR_SOURCE, "events"),
+        ];
+        let batch = super::ClassifiedBatch {
+            logs: vec![super::StoredLog {
+                source: target,
+                time: crate::now(),
+                severity,
+                template: Some(template.to_owned()),
                 text: None,
                 fields,
                 attributes,

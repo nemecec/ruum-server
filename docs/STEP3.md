@@ -1840,7 +1840,7 @@ published. The limit of one large cell and the classes of children and partition
   app's node, for example `../../billing/billing`; one `binding_not_allowed` for every cause).
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
-  0011-4). **Publishing is built, behind a switch that is off; delivery is not (card R-6c)**: with the switch off
+  0011-4). **Publishing and delivery are built (cards R-6b3 and R-6c), behind a switch that is off**: with the switch off
   `publishAppEvent` answers `501`.
   Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
