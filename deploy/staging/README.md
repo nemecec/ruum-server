@@ -358,7 +358,8 @@ address closes the site. So, around the platform step that changes it:
 2. The platform step.
 3. Three minutes later (the nodes forget ended connections after two): the same command, then
    `deploy/staging/ops/smoke.sh`. Both must pass.
-   `release.sh` does 1 to 3 itself and stops at a failure; `deploy.sh` runs the smoke check at its end.
+   `release.sh` does 1 to 3 itself and stops at a failure. It repeats a look that could not run (a node that
+   was not read, the tunnel, an API) up to three times, and never one with a `FAIL` line; `deploy.sh` runs the smoke check at its end.
 4. The way back, when the site is closed (the admin; it opens the edge to the node subnet again, as before
    this rule):
 
@@ -370,7 +371,10 @@ address closes the site. So, around the platform step that changes it:
    It works at once and lasts until the next platform step. So correct the address on main before that step.
 
 When only `proxyProtocolFrom` is wrong, the site stays open, but every client counts as the load balancer.
-The way back is `deploy.sh --rollback`.
+**A rollback alone does not repair that**: the charts and their values come from the image of the installed
+deploy controller, so `deploy.sh <commit> --rollback` takes back the images of the platform and no value of a
+chart. Correct the value on main and release again. Or run the platform step from a checkout of the release
+before (it installs the controller of that release with its charts), then `deploy.sh <its commit> --rollback`.
 
 ## Releasing a commit (card REL-1)
 

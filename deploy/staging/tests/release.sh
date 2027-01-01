@@ -122,6 +122,7 @@ cat >"$TMP/steps/tool.sh" <<'EOF'
 printf 'tool.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 if [[ "$*" == *edge-source-check.sh* ]]; then # edge-rc.N: the exit status of the Nth look at the edge
   n=$(($(cat "$FAKE_STATE/n-edge" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE_STATE/n-edge"
+  cat "$FAKE_STATE/edge-out.$n" 2>/dev/null # edge-out.N: what it printed
   exit "$(cat "$FAKE_STATE/edge-rc.$n" 2>/dev/null || echo 0)"
 fi
 exit "$(cat "$FAKE_STATE/rbac-rc" 2>/dev/null || echo 0)"
@@ -181,7 +182,7 @@ release() {
   RC=0
   OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
     RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 RUUM_RELEASE_VIEW_BACKOFF=0 \
-    RUUM_RELEASE_SIGSTORE_WAIT=0 RUUM_RELEASE_EDGE_WAIT=0 bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
+    RUUM_RELEASE_SIGSTORE_WAIT=0 RUUM_RELEASE_EDGE_WAIT="${EDGE_WAIT_VALUE:-0}" bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
 }
 has() { [[ "$OUT" == *"$1"* ]] && ok "release: $2" || { bad "release: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
 called() { grep -qF -- "$1" "$S/calls" && ok "release: $2" || bad "release: $2 (no call '$1')"; }
@@ -816,28 +817,50 @@ code 1 "a third network error stops the release"
 not_called "deploy.sh" "no deploy after a failed platform step"
 setup edgebefore
 echo 1 >"$S/edge-rc.1"
+echo "FAIL stg-2: connections to the edge from 10.20.1.9, not only from 10.20.1.5" >"$S/edge-out.1"
 release ops/x
 code 1 "another address at the edge stops the release before the platform step (card CTRLSAFE)"
 has "Nothing changed on staging" "says that nothing changed"
+has "FAIL stg-2: connections to the edge from 10.20.1.9" "names the address that it found"
 not_called "secrets-push.sh" "no platform step after a failed look at the edge"
 [[ "$(grep -c edge-source-check "$S/calls")" == 1 ]] && ok "release: a check result of the edge is not repeated" || bad "release: the look at the edge was repeated"
 setup edgeafter
 echo 1 >"$S/edge-rc.2"
+echo "FAIL stg-1: no answered connection from 10.20.1.5 in the last minutes (HTTPS, NodePort 30443; )" >"$S/edge-out.2"
 release ops/x
 code 1 "an edge that nobody reaches after the platform step stops the release"
 has "the way back" "names the way back"
 not_called "deploy.sh" "no deploy after a failed look at the edge"
-setup edgeunread
+setup edgenotread
 echo 2 >"$S/edge-rc.1"
 echo 2 >"$S/edge-rc.3"
 release ops/x
 code 0 "a look at the edge that could not read a node is repeated"
 [[ "$(grep -c edge-source-check "$S/calls")" == 4 ]] && ok "release: one more look each" || bad "release: looks at the edge: $(grep -c edge-source-check "$S/calls")"
+setup edgetool
+echo 1 >"$S/edge-rc.2"
+echo "error: the admin tunnel did not come up" >"$S/edge-out.2"
+release ops/x
+code 0 "a failure of tool.sh itself after the platform step is no check result, and is repeated"
+[[ "$(grep -c edge-source-check "$S/calls")" == 3 ]] && ok "release: one more look after it" || bad "release: looks at the edge: $(grep -c edge-source-check "$S/calls")"
+has "could not run (exit 1, not a check result)" "says that the look could not run"
+setup edgemixed
+echo 2 >"$S/edge-rc.1"
+echo "FAIL stg-1: connections to the edge from 10.20.1.9, not only from 10.20.1.5" >"$S/edge-out.1"
+release ops/x
+code 1 "a finding on one node stops the release, also when another node could not be read"
+[[ "$(grep -c edge-source-check "$S/calls")" == 1 ]] && ok "release: and is not repeated" || bad "release: the look at the edge was repeated"
 setup edgenever
 for n in 1 2 3; do echo 2 >"$S/edge-rc.$n"; done
 release ops/x
 code 1 "three looks without an answer stop the release"
+has "could not run in three tries" "says that this is no check result"
 not_called "secrets-push.sh" "no platform step when the edge could not be read"
+setup edgewait
+EDGE_WAIT_VALUE=3m release ops/x
+code 1 "a wait that is no number stops the release at its start"
+has "RUUM_RELEASE_EDGE_WAIT must be a whole number" "names the setting"
+not_called "secrets-push.sh" "no platform step with a wrong setting"
 setup platformfail
 echo "secrets-push: STG_RUUM_LOCAL_KEK is missing" >"$S/platform-fail.1"
 release ops/x

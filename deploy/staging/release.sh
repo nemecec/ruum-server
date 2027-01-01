@@ -183,6 +183,8 @@ git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "not a branch nam
 command -v jq >/dev/null || die "jq is required"
 [[ "$SIGSTORE_RERUNS" =~ ^[0-9]+$ && "$SIGSTORE_WAIT" =~ ^[0-9]+$ ]] ||
   die "RUUM_RELEASE_SIGSTORE_RERUNS and RUUM_RELEASE_SIGSTORE_WAIT must be whole numbers"
+# Checked here: a bad value would otherwise end the release after the platform step.
+[[ "$EDGE_WAIT" =~ ^[0-9]+$ ]] || die "RUUM_RELEASE_EDGE_WAIT must be a whole number of seconds"
 command -v gh >/dev/null || die "gh is required"
 
 ROOT="$(git -C "$HERE" rev-parse --show-toplevel)" || die "not in a git checkout"
@@ -636,19 +638,23 @@ while :; do
   sleep "$POLL"
 done
 
-# edge_sources WHEN HELP: ops/edge-source-check.sh, up to three times while a node cannot be read (exit 2).
-# Any other failure is a check result and stops the release.
+# edge_sources WHEN HELP: ops/edge-source-check.sh. A FAIL line is its result: it stops the release and is
+# never repeated. Any other failure could not look (exit 2: a node was not read; else tool.sh itself: the
+# tunnel, the Hetzner API, docker), so it is tried three times.
 edge_sources() {
-  local rc try
+  local rc try fails
   for try in 1 2 3; do
     rc=0
     run_logged "edge-$1" bash "$HERE/tool.sh" bash deploy/staging/ops/edge-source-check.sh || rc=$?
     [[ $rc != 0 ]] || return 0
-    [[ $rc == 2 && $try -lt 3 ]] || break
-    say "the connections of a node could not be read; again ($((try + 1)) of 3)"
+    fails="$(grep -E -- "$CHECK_FAIL_RE" "$out" || true)"
+    [[ -z "$fails" ]] ||
+      die "ops/edge-source-check.sh $1 the platform step failed with a check result (exit $rc, not repeated). $2:"$'\n'"$fails"$'\n'"its output: $out"
+    ((try < 3)) || break
+    say "the look at the edge could not run (exit $rc, not a check result); again ($((try + 1)) of 3)"
     sleep "$POLL"
   done
-  die "ops/edge-source-check.sh $1 the platform step failed (exit $rc; 1: another address, or no answered connection; 2: a node could not be read). $2; its output: $out"
+  die "ops/edge-source-check.sh $1 the platform step could not run in three tries (exit $rc, not a check result: a node was not read, or the tunnel or an API did not answer). $2; its output: $out"
 }
 
 step "7. platform step (secrets-push.sh platform)"

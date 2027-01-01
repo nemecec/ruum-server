@@ -14,6 +14,8 @@
 # - on ports 443 and 80 a short connection from it was answered in the last two minutes: the health
 #   checks of the load balancer come every 10 seconds. A connection that the network policy drops never
 #   gets into the table. So run it before a change of the address, and again three minutes after it.
+# It counts the connections to the private address of the node only (its InternalIP). A connection to another
+# address of the node is not in the list; the network policy has the same rule for it.
 #
 # Exit 0: as expected. Exit 1: another address, or no answered connection. Exit 2: a node could not be read.
 set -uo pipefail
