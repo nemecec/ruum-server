@@ -98,8 +98,9 @@ export const errorCopy: Record<Code, (e: ErrorFields, ctx: ErrorContext) => stri
   cursor_expired: simple('error.try_again'),
   quota_exceeded: simple('error.quota_exceeded'),
   plan_limit_reached: (e, ctx) => {
-    const what = e.details?.limit_kind ?? ctx.limit
-    return t('error.plan_limit_reached', { limit: typeof what === 'string' && knownLimits.has(what) ? what : 'other' })
+    // The server names the limit in `details.limit`, or names none; then the screen may know it.
+    const what = typeof e.details?.limit === 'string' ? e.details.limit : ctx.limit
+    return t('error.plan_limit_reached', { limit: what && knownLimits.has(what) ? what : 'other' })
   },
   rate_limited: (e, ctx) => (ctx.share ? t('share.rateLimited') : simple('error.rate_limited')(e, ctx)),
   agent_disabled: simple('error.agent_disabled'),

@@ -30,7 +30,7 @@ describe('error copy (copy.md section 4)', () => {
   })
 
   it('names the limit of a plan', () => {
-    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the limit of 1 agents', details: { limit_kind: 'members', limit: 1 }, hint: 'invite the person as a guest, or move to a team plan' })
+    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the limit of 1 agents', details: { limit: 'members', max: 1 }, hint: 'invite the person as a guest, or move to a team plan' })
     expect(errorText(e)).toBe("You've reached the member limit of your plan. Remove a member, or an admin can change the plan.")
   })
 
@@ -38,6 +38,22 @@ describe('error copy (copy.md section 4)', () => {
     const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the limit of 5 members' })
     expect(errorText(e, { limit: 'agents' })).toMatch(/agent limit/)
     expect(errorText(e)).toBe("You've reached a limit of your plan. An admin can change the plan.")
+  })
+
+  it('reads the limit that the server names, and not the one that the screen expects', () => {
+    // The answer of a publish that asks for one always-on app too many (crates/ruum-core/src/apps/limits.rs).
+    const e = new RuumApiError(403, { code: 'plan_limit_reached', message: 'another app of this space is always on already', details: { limit: 'always_on_apps', max: 1 }, hint: 'set resources.min_instances to 0' })
+    expect(errorText(e, { limit: 'agents' })).toBe("You've reached a limit of your plan. An admin can change the plan.")
+    expect(appErrorText(e, 'Acme')).toContain('always-on app')
+    // Other limits of a publish keep the text about the number of apps.
+    const apps = new RuumApiError(403, { code: 'plan_limit_reached', message: 'the plan allows 3 app(s)' })
+    expect(appErrorText(apps, 'Acme')).toContain('app limit')
+  })
+
+  it('says that a space is busy, and that nothing went live', () => {
+    const e = new RuumApiError(409, { code: 'conflict', message: 'busy', details: { reason: 'space_busy' } })
+    expect(appErrorText(e, 'Acme')).toBe('Another change in this space is under way, so nothing went live. Try again in a few seconds.')
+    expect(appErrorText(new RuumApiError(409, { code: 'conflict', message: 'x' }), 'Acme')).toBeNull()
   })
 
   it('says which rule a refused name breaks, also a rule of a newer server', () => {

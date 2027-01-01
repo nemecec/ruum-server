@@ -45,6 +45,8 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
     case 'summary_stale':
       return t('apps.error.summaryStale')
   }
+  if (e.code === 'plan_limit_reached' && e.details?.limit === 'always_on_apps') return t('apps.error.alwaysOnLimit')
+  if (e.code === 'conflict' && e.details?.reason === 'space_busy') return t('apps.error.spaceBusy')
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')
   if (deploy && e.code === 'validation_failed' && e.status === 422) {

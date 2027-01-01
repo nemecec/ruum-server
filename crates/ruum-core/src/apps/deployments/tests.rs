@@ -2992,7 +2992,12 @@ mod node22_pipeline {
         let by_agent = w.publish(&agent, second, p2.id).await.unwrap_err();
         for e in [e.to_api(), by_agent.to_api()] {
             assert_eq!(e.code, ErrorCode::PlanLimitReached);
-            assert_eq!(e.details.as_ref().unwrap()["max"], 1);
+            // The page reads these names (web/src/pages/apps/AppError.tsx).
+            let details = e.details.as_ref().unwrap();
+            assert_eq!(
+                (&details["limit"], &details["max"]),
+                (&json!("always_on_apps"), &json!(1))
+            );
             // The caller may not see the other app.
             let text = format!("{e:?}");
             assert!(!text.contains("First app") && !text.contains(&first.to_string()));

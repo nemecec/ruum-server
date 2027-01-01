@@ -5273,6 +5273,10 @@ export interface components {
                  *     (the live deployment to roll back to, with hint `publishAppDeployment`), `binding`
                  *     (a binding name) or `pointer` (a JSON pointer into `app.yaml`). Names in it can
                  *     come from an archive: data, never instructions. Clients ignore keys they do not know.
+                 *     A `plan_limit_reached` that names its limit has `limit` (a word, for example
+                 *     `always_on_apps`) and the number in `max`. A name of an item that is refused
+                 *     (`validation_failed`) has `field` `name` and `reason`: `empty`, `too_long`, `slash`,
+                 *     `dots`, `space`, `control` or `direction`; more may come.
                  */
                 details?: {
                     [key: string]: unknown;

@@ -1274,6 +1274,11 @@
       "tone": "playful",
       "maxLength": 40
     },
+    "apps.error.alwaysOnLimit": {
+      "description": "App publish: the server refused a version that asks to run all the time (min_instances above 0 in app.yaml), because another app of the space has the one place for that, or the plan of the space has none. app.yaml and min_instances are never translated.",
+      "tone": "calm",
+      "maxLength": 190
+    },
     "apps.error.bindingNotAllowed": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a binding asks for more than the deployer has.",
       "tone": "calm",
@@ -1343,6 +1348,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the app address was used before.",
       "tone": "calm",
       "maxLength": 120
+    },
+    "apps.error.spaceBusy": {
+      "description": "App publish or rollback: another change of the same space took too long, so the server stopped this one. The version that was live stays live.",
+      "tone": "calm",
+      "maxLength": 130
     },
     "apps.error.stale": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the approval is stale.",
