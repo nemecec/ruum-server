@@ -3406,6 +3406,8 @@ impl AppStore for MemoryAppStore {
             entry.error_sources = entry.error_sources.max(slot.error_sources);
             entry.anonymous |= slot.anonymous;
             entry.anonymous_error |= slot.anonymous_error;
+            entry.people = entry.people.max(slot.people);
+            entry.error_people = entry.error_people.max(slot.error_people);
             recorded += 1;
         }
         Ok(recorded)
@@ -3438,6 +3440,8 @@ impl AppStore for MemoryAppStore {
             out.error_sources = out.error_sources.max(v.error_sources);
             out.anonymous |= v.anonymous;
             out.anonymous_error |= v.anonymous_error;
+            out.people = out.people.max(v.people);
+            out.error_people = out.error_people.max(v.error_people);
         }
         Ok(out)
     }

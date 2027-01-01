@@ -193,7 +193,7 @@ fn signed_in_outsiders_of_a_signed_in_publication_are_anonymous() {
         session: format!("secret-of-{sub}"),
     };
     assert_eq!(m.source_of(&person("x", false)), Source::Anonymous);
-    assert!(matches!(m.source_of(&person("x", true)), Source::Named(_)));
+    assert!(matches!(m.source_of(&person("x", true)), Source::Person(_)));
     let old_core: SessionInfo =
         serde_json::from_str(r#"{"sub":"x","allowed":true,"roles":[]}"#).unwrap();
     assert!(!old_core.admitted);
@@ -709,4 +709,82 @@ fn a_slot_follows_the_clock_when_it_goes_back() {
     m.acknowledge(&m.pending());
     add(t, mono + slot, true);
     assert_eq!(of(t), (1, 1));
+}
+
+/// Card W-3e: `people` and `error_people` name people only, and only errors of the app itself. An
+/// ended slot keeps both numbers.
+#[test]
+fn people_and_errors_of_the_app_are_counted_apart() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+    for i in 0..5 {
+        m.record_upstream(&live, &partner(), failed);
+        let agent = Visitor::Agent {
+            sub: format!("agent-{i}"),
+            on_behalf_of: "ann".into(),
+        };
+        m.record_upstream(&live, &agent, failed);
+        let app = Visitor::App {
+            caller_principal: Uuid::now_v7(),
+            caller_app_id: NodeId::new(),
+            api: "orders".into(),
+            scopes: Vec::new(),
+            on_behalf_of: Some("ann".into()),
+            chain: Vec::new(),
+        };
+        m.record_upstream(&live, &app, failed);
+    }
+    m.record_upstream(&live, &anonymous(), failed);
+    let counts = |s: &GatewayMetricSample| (s.sources, s.error_sources, s.people, s.error_people);
+    assert_eq!(counts(&only(&m)), (15, 15, 0, 0));
+    // Five people meet a crashed app: errors, and not of the app.
+    let people: Vec<_> = (0..5).map(|i| user(&format!("person-{i}"))).collect();
+    for p in &people {
+        m.record_gateway_5xx(&live, p);
+        m.record_upstream(&live, p, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(counts(&only(&m)), (20, 20, 5, 0));
+    // Two of them get an error of the app too, one of them twice.
+    for p in [&people[0], &people[0], &people[1]] {
+        m.record_upstream(&live, p, failed);
+    }
+    assert_eq!(counts(&only(&m)), (20, 20, 5, 2));
+
+    let key = DeploymentMetrics::key(&live).unwrap();
+    let later = ruum_core::now() + SLOT + time::Duration::seconds(1);
+    m.add_at(key, m.source_of(&people[0]), false, false, later);
+    let mut both: Vec<_> = m.pending().iter().map(|p| counts(&p.sample)).collect();
+    both.sort_unstable();
+    assert_eq!(both, [(1, 0, 1, 0), (20, 20, 5, 2)]);
+}
+
+/// A workspace whose visitor budget is full of its partner keys with errors still counts the people
+/// whom the app answers with errors.
+#[test]
+fn partner_keys_with_errors_never_hide_people() {
+    let m = DeploymentMetrics::new();
+    let tenant = TenantId::new();
+    let t0 = ruum_core::now();
+    let good = |n| (tenant, NodeId::new(), Uuid::from_u128(n));
+    let mut id = 0u128;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    for n in 0..(MAX_VISITOR_KEYS_PER_TENANT / MAX_VISITORS_PER_SLOT) as u128 {
+        let key = good(n);
+        for _ in 0..MAX_VISITORS_PER_SLOT {
+            m.add_at(key, Source::Named(next()), false, false, t0);
+        }
+    }
+    let key = good(1_000);
+    for _ in 0..RESERVED_ERROR_VISITORS_PER_SLOT * 2 {
+        m.add_at(key, Source::Named(next()), true, false, t0);
+    }
+    for _ in 0..5 {
+        m.add_at(key, Source::Person(next()), true, false, t0);
+    }
+    let s = sample_of(&m, key);
+    assert_eq!((s.sources, s.people, s.error_people), (25, 5, 5));
 }

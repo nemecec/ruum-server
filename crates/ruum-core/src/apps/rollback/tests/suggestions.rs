@@ -101,6 +101,117 @@ macro_rules! on_both_stores {
 }
 
 on_both_stores!(
+    errors_without_proof_suggest_and_a_proof_rolls_back,
+    errors_without_proof_suggest_and_a_proof_rolls_back_on_postgres,
+    errors_without_proof
+);
+
+/// Card W-3e: what five visitors with errors do, by who they are and what they got. Each case is an
+/// app of its own with one slot of 20 visitors before the publish and one after it.
+async fn errors_without_proof(w: &World) {
+    struct Case {
+        name: &'static str,
+        people_before: u64,
+        /// People among the five visitors with an error.
+        people: u64,
+        gateway_errors: bool,
+        /// `None`: Ruum goes back. Else the suggestion's `blocked_by`.
+        suggested: Option<Value>,
+    }
+    let case = |name, people_before, people, gateway_errors, suggested| Case {
+        name,
+        people_before,
+        people,
+        gateway_errors,
+        suggested,
+    };
+    for c in [
+        case("people", 5, 5, false, None),
+        case("partner-keys", 20, 0, false, Some(Value::Null)),
+        case("one-key-of-five", 20, 4, false, Some(Value::Null)),
+        case("crash-pages", 20, 5, true, Some(Value::Null)),
+        case("four-before", 4, 5, false, Some(json!("no_data_before"))),
+        // An older gateway names no people, before or after.
+        case("old-gateway", 0, 0, false, Some(json!("no_data_before"))),
+    ] {
+        let name = c.name;
+        let app = w.app(name).await;
+        let v1 = w
+            .publish_static(app, &format!("{name}-first"), "<p>1</p>")
+            .await;
+        let slot = |deployment| GatewayMetricSlot {
+            tenant_id: w.team.id,
+            app_node_id: app,
+            deployment_id: deployment,
+            gateway_id: Uuid::now_v7(),
+            slot_at: crate::now(),
+            requests: 40,
+            upstream_5xx: 0,
+            gateway_5xx: 0,
+            sources: 20,
+            error_sources: 0,
+            anonymous: false,
+            anonymous_error: false,
+            people: c.people_before,
+            error_people: 0,
+        };
+        let store = w.s.apps.store();
+        let send = async |slot| {
+            let slots = [slot];
+            let sent = store.record_gateway_metrics(w.team.id, &slots, crate::now());
+            assert_eq!(sent.await.unwrap(), 1, "{name}");
+        };
+        let good = w
+            .publish_static(app, &format!("{name}-good"), "<p>2</p>")
+            .await;
+        w.prove(good.id).await;
+        send(slot(good.id)).await;
+        let bad = w
+            .publish_static(app, &format!("{name}-bad"), "<p>3</p>")
+            .await;
+        send(GatewayMetricSlot {
+            upstream_5xx: if c.gateway_errors { 0 } else { 5 },
+            gateway_5xx: if c.gateway_errors { 5 } else { 0 },
+            error_sources: 5,
+            people: c.people,
+            error_people: if c.gateway_errors { 0 } else { c.people },
+            ..slot(bad.id)
+        })
+        .await;
+        let round = tick(w).await;
+        let advice = w.suggestions(app).await;
+        match c.suggested {
+            None => {
+                assert_eq!(round.rolled_back, 1, "{name}");
+                assert!(advice.is_empty(), "{name}");
+                let live = w.live_id(app).await.unwrap();
+                assert!(live != bad.id && live != v1.id);
+            }
+            Some(blocked_by) => {
+                assert_eq!((round.rolled_back, round.errors), (0, 0), "{name}");
+                assert_eq!(advice.len(), 1, "{name}");
+                assert_eq!(advice[0].data["signal"], "error_rate", "{name}");
+                assert_eq!(advice[0].data["blocked_by"], blocked_by, "{name}");
+                assert_eq!(
+                    advice[0].data["target_deployment_id"],
+                    json!(good.id),
+                    "{name}"
+                );
+                let watch = w.watch_of(bad.id).await;
+                assert_eq!(watch.state, RollbackWatchState::Watching, "{name}");
+                assert!(watch.suggestion_issue_id.is_some(), "{name}");
+                assert_eq!(w.live_id(app).await, Some(bad.id), "{name}");
+                // One suggestion, however often the watcher looks.
+                tick(w).await;
+                assert_eq!(w.suggestions(app).await.len(), 1, "{name}");
+                // End it, so that the next case counts its own watch only.
+                w.set_enabled(app, false).await;
+            }
+        }
+    }
+}
+
+on_both_stores!(
     a_suggestion_does_not_stop_a_later_rollback,
     a_suggestion_does_not_stop_a_later_rollback_on_postgres,
     later_rollback

@@ -3627,6 +3627,8 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         error_sources: 0,
         anonymous: false,
         anonymous_error: false,
+        people: 0,
+        error_people: 0,
     };
     // While d1 is live, its counts are taken (the baseline of the next publish).
     let gw1 = Uuid::now_v7();
@@ -3702,6 +3704,8 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         error_sources: 5,
         anonymous: true,
         anonymous_error: true,
+        people: 5,
+        error_people: 3,
         ..slot(d2_id, now, 20)
     };
     let recorded = s
@@ -3734,6 +3738,29 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                     anonymous_error: true,
                     ..slot(d2_id, now, 5)
                 },
+                GatewayMetricSlot {
+                    people: 4,
+                    sources: 3,
+                    ..slot(d2_id, now, 5)
+                },
+                GatewayMetricSlot {
+                    people: 1,
+                    error_people: 2,
+                    sources: 3,
+                    error_sources: 3,
+                    upstream_5xx: 3,
+                    ..slot(d2_id, now, 5)
+                },
+                // More people with an error of the app than such errors.
+                GatewayMetricSlot {
+                    people: 3,
+                    error_people: 3,
+                    sources: 3,
+                    error_sources: 3,
+                    upstream_5xx: 2,
+                    gateway_5xx: 1,
+                    ..slot(d2_id, now, 5)
+                },
                 // Cross-tenant: skipped.
                 GatewayMetricSlot {
                     tenant_id: b,
@@ -3760,6 +3787,8 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             error_sources: 1,
             anonymous: false,
             anonymous_error: false,
+            people: 1,
+            error_people: 1,
             ..d2_slot
         }],
         now,
@@ -3784,6 +3813,8 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             error_sources: 5,
             anonymous: true,
             anonymous_error: true,
+            people: 5,
+            error_people: 3,
         }
     );
     assert_eq!((after.visitors(), after.visitors_with_errors()), (7, 6));
@@ -3796,11 +3827,14 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             GatewayMetricSlot {
                 requests: 30,
                 sources: 8,
+                people: 7,
+                error_people: 4,
                 ..d2_slot
             },
             GatewayMetricSlot {
                 gateway_id: Uuid::now_v7(),
                 sources: 1,
+                people: 1,
                 ..slot(d2_id, now, 4)
             },
         ],
@@ -3816,6 +3850,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         (after.requests, after.sources, after.error_sources),
         (34, 8, 5)
     );
+    assert_eq!((after.people, after.error_people), (7, 4));
     // A slot is counted by its start: `[from, to)`.
     let empty = s
         .gateway_metric_totals(a, app_a, d2_id, now + time::Duration::seconds(1), to)

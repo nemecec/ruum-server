@@ -140,7 +140,7 @@
       "class": "none",
       "disposition": "Keep safe shared counts and object links. Purge private rows with their parent.",
       "columns": {
-        "none": ["anonymous", "anonymous_error", "app_node_id", "deployment_id", "error_sources", "gateway_5xx", "gateway_id", "requests", "slot_at", "sources", "tenant_id", "updated_at", "upstream_5xx"]
+        "none": ["anonymous", "anonymous_error", "app_node_id", "deployment_id", "error_people", "error_sources", "gateway_5xx", "gateway_id", "people", "requests", "slot_at", "sources", "tenant_id", "updated_at", "upstream_5xx"]
       }
     },
     "app_image_heals": {

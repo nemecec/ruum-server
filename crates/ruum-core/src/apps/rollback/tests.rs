@@ -321,6 +321,7 @@ impl World {
             .await;
         let release = self.publish_static(app, tag, html).await;
         self.prove(release.id).await;
+        self.used(app, release.id).await;
         release
     }
 
@@ -332,6 +333,7 @@ impl World {
             .release_node22_live(app, Some(first.id), "v1", 0, json!([]))
             .await;
         self.prove(release.id).await;
+        self.used(app, release.id).await;
         release
     }
 
@@ -492,11 +494,19 @@ impl World {
                     error_sources: error_visitors,
                     anonymous: false,
                     anonymous_error: false,
+                    people: visitors,
+                    error_people: error_visitors.min(errors),
                 }],
                 crate::now(),
             )
             .await
             .unwrap()
+    }
+
+    /// Twenty people use the live release `id` without an error: the data of the hour before the
+    /// next publish.
+    async fn used(&self, app: NodeId, id: Uuid) {
+        assert_eq!(self.record(app, id, crate::now(), 20, 0, 20, 0).await, 1);
     }
 
     async fn live_id(&self, app: NodeId) -> Option<Uuid> {
@@ -534,6 +544,8 @@ fn totals(visitors: u64, error_visitors: u64, requests: u64, failing: u64) -> Ga
         error_sources: error_visitors,
         anonymous: false,
         anonymous_error: false,
+        people: visitors,
+        error_people: error_visitors.min(failing),
     }
 }
 
@@ -590,6 +602,7 @@ fn gateway_errors_never_stand_for_errors_of_the_app() {
         gateway_5xx: gateway,
         upstream_5xx: app,
         min_upstream_error_visitors: visitors.saturating_sub(gateway).min(app),
+        error_people: visitors.saturating_sub(gateway).min(app),
         ..totals(20, visitors, 100, 0)
     };
     // Five people met the instance that one of them crashed.
@@ -603,6 +616,61 @@ fn gateway_errors_never_stand_for_errors_of_the_app() {
     assert!(fires(mixed(5, 5, 0)));
     assert!(fires(mixed(6, 6, 1)));
     assert!(!fires(mixed(4, 4, 0)));
+}
+
+/// Card W-3e: partner keys, agents and apps are in the share, and never in the floor. Neither are
+/// people with an error of the gateway only, nor the people of an older gateway's report, which
+/// names none. All of them are a hint; anonymous visitors alone are not.
+#[test]
+fn only_people_with_an_error_of_the_app_are_proof() {
+    let cfg = AutoRollbackConfig::default();
+    let before = totals(20, 0, 100, 0);
+    assert!(enough_before(before, &cfg));
+    assert!(!enough_before(totals(4, 0, 100, 0), &cfg));
+    let judge = |after| {
+        (
+            evaluate_error_rate(before, after, 3.0, &cfg).is_some(),
+            evaluate_hint(before, after, 3.0, &cfg).is_some(),
+        )
+    };
+    let all = totals(20, 20, 100, 100);
+    assert_eq!(judge(all), (true, true));
+    let few_people = GatewayMetricTotals {
+        people: 4,
+        error_people: 4,
+        ..all
+    };
+    assert_eq!(judge(few_people), (false, true));
+    let older_gateway = GatewayMetricTotals {
+        people: 0,
+        error_people: 0,
+        ..all
+    };
+    assert_eq!(judge(older_gateway), (false, true));
+    assert!(!enough_before(older_gateway, &cfg));
+    let only_gateway_errors = GatewayMetricTotals {
+        gateway_5xx: 20,
+        upstream_5xx: 0,
+        min_upstream_error_visitors: 0,
+        error_people: 0,
+        ..all
+    };
+    assert_eq!(judge(only_gateway_errors), (false, true));
+    // Partner keys with good answers stay in the share: 5 of 1,000 visitors is not over 1 %.
+    let many_keys = GatewayMetricTotals {
+        people: 5,
+        ..totals(1_000, 5, 2_000, 5)
+    };
+    assert_eq!(judge(many_keys), (false, false));
+    // Everybody has the same errors as before: no rise.
+    let same = totals(20, 5, 100, 100);
+    assert!(evaluate_hint(same, same, 3.0, &cfg).is_none());
+    let anonymous = GatewayMetricTotals {
+        anonymous: true,
+        anonymous_error: true,
+        ..totals(0, 0, 10_000, 10_000)
+    };
+    assert_eq!(judge(anonymous), (false, false));
 }
 
 /// Card W-3d, rollout: a plan that the release before stored still reads.
@@ -1456,6 +1524,8 @@ async fn one_visitors_burst_never_rolls_back() {
                     error_sources: 1,
                     anonymous: true,
                     anonymous_error: true,
+                    people: 1,
+                    error_people: 1,
                 }],
                 crate::now(),
             )
@@ -1735,6 +1805,8 @@ async fn counts_received_after_the_window_never_roll_back() {
         error_sources: 10,
         anonymous: false,
         anonymous_error: false,
+        people: 10,
+        error_people: 10,
     };
     let after_window = watch.watch_until + time::Duration::seconds(3);
     assert_eq!(

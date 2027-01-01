@@ -4595,10 +4595,10 @@ impl AppStore for PgAppStore {
                 "insert into app_gateway_metrics ( \
                      tenant_id, app_node_id, deployment_id, gateway_id, slot_at, \
                      requests, gateway_5xx, upstream_5xx, sources, error_sources, \
-                     anonymous, anonymous_error, updated_at \
+                     anonymous, anonymous_error, people, error_people, updated_at \
                  ) \
                  select a.tenant_id, a.node_id, a.live_deployment_id, $4, $5, $6, $7, $8, $9, \
-                        $10, $11, $12, now() \
+                        $10, $11, $12, $14, $15, now() \
                  from apps a \
                  where a.tenant_id = $1 and a.node_id = $2 and a.live_deployment_id = $3 \
                    and not exists ( \
@@ -4614,6 +4614,8 @@ impl AppStore for PgAppStore {
                      error_sources = greatest(app_gateway_metrics.error_sources, excluded.error_sources), \
                      anonymous = app_gateway_metrics.anonymous or excluded.anonymous, \
                      anonymous_error = app_gateway_metrics.anonymous_error or excluded.anonymous_error, \
+                     people = greatest(app_gateway_metrics.people, excluded.people), \
+                     error_people = greatest(app_gateway_metrics.error_people, excluded.error_people), \
                      updated_at = now()",
             )
             .bind(tenant)
@@ -4629,6 +4631,8 @@ impl AppStore for PgAppStore {
             .bind(slot.anonymous)
             .bind(slot.anonymous_error)
             .bind(received_at)
+            .bind(big(slot.people))
+            .bind(big(slot.error_people))
             .execute(&mut *tx)
             .await?;
             if res.rows_affected() > 0 {
@@ -4657,7 +4661,9 @@ impl AppStore for PgAppStore {
                  coalesce(max(least(upstream_5xx, greatest(0, error_sources::numeric - gateway_5xx + anonymous_error::int))), 0)::bigint as min_upstream_error_visitors, \
                  coalesce(max(error_sources), 0)::bigint as error_sources, \
                  coalesce(bool_or(anonymous), false) as anonymous, \
-                 coalesce(bool_or(anonymous_error), false) as anonymous_error \
+                 coalesce(bool_or(anonymous_error), false) as anonymous_error, \
+                 coalesce(max(people), 0)::bigint as people, \
+                 coalesce(max(error_people), 0)::bigint as error_people \
              from app_gateway_metrics \
              where tenant_id = $1 and app_node_id = $2 and deployment_id = $3 \
                and slot_at >= $4 and slot_at < $5",
@@ -4680,6 +4686,8 @@ impl AppStore for PgAppStore {
             error_sources: n("error_sources")?,
             anonymous: row.try_get("anonymous")?,
             anonymous_error: row.try_get("anonymous_error")?,
+            people: n("people")?,
+            error_people: n("error_people")?,
         })
     }
 

@@ -1062,7 +1062,8 @@ everything else; logs can hold personal data, so reading them needs `edit` on th
 
 **The platform protects live apps without any agent:** if the error rate rises clearly after a
 publish, Ruum goes back to the newest version that is proven to work, never across a change of a
-database, and then tells the session. One visitor's crash does not cause this (decision 0011-3): a crash or
+database, and then tells the session. The proof is at least 5 people of the workspace with an error of the app
+itself. When errors rise without that proof, Ruum leaves the version live and suggests to go back (cards W-3s and W-3e). One visitor's crash does not cause this (decision 0011-3): a crash or
 a failed health check never takes an app back. A version that is down at the end of its 15 minutes stays
 live, and an issue says so (`docs/STEP3.md`, "Automatic rollback as built"; card W-3d). A check that proves
 "it does not start" comes later (cards W-3f1 and W-3f2).

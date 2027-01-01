@@ -423,6 +423,33 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
             .await
             .unwrap()
     );
+    // Five people of the workspace used v1 in the hour before (card W-3e).
+    let used = services
+        .apps
+        .store()
+        .record_gateway_metrics(
+            team.id,
+            &[ruum_core::apps::store::GatewayMetricSlot {
+                tenant_id: team.id,
+                app_node_id: app.node.id,
+                deployment_id: v1_id,
+                gateway_id: Uuid::now_v7(),
+                slot_at: ruum_core::now(),
+                requests: 5,
+                upstream_5xx: 0,
+                gateway_5xx: 0,
+                sources: 5,
+                error_sources: 0,
+                anonymous: false,
+                anonymous_error: false,
+                people: 5,
+                error_people: 0,
+            }],
+            ruum_core::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(used, 1);
     services
         .apps
         .store()
@@ -1435,4 +1462,56 @@ async fn a_person_who_reaches_several_gateways_counts_once() {
         .unwrap();
     assert_eq!(round.rolled_back, 0, "{round:?}");
     assert_eq!(live_of(&sc).await, Some(sc.v2_id));
+}
+
+/// Card W-3e: five people who only see that the app does not answer never roll back, but Ruum suggests it.
+/// Then the app itself answers the same five people with errors, and Ruum goes back.
+#[tokio::test]
+async fn timeouts_suggest_and_errors_of_the_app_roll_back() {
+    let proxy = ProxyConfig {
+        first_byte: std::time::Duration::from_millis(200),
+        ..ProxyConfig::default()
+    };
+    let sc = setup_scene_with(false, proxy).await;
+    let five_people = async |want: StatusCode| {
+        for i in 0..5 {
+            let member = format!("member-{i}");
+            let got = send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+            assert_eq!(got, want);
+        }
+        assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+        evaluate_once(&sc.services, &AutoRollbackConfig::default())
+            .await
+            .unwrap()
+    };
+    let watch = async || {
+        sc.services
+            .apps
+            .store()
+            .get_rollback_watch(sc.tenant, sc.v2_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let slow = spawn_slow_upstream(std::time::Duration::from_secs(2)).await;
+    sc.gw.upstreams.set(sc.v2_id, &slow);
+    let round = five_people(StatusCode::GATEWAY_TIMEOUT).await;
+    assert_eq!(
+        (round.rolled_back, round.still_watching),
+        (0, 1),
+        "{round:?}"
+    );
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!((t.people, t.error_people, t.error_sources), (5, 0, 5));
+    let marked = watch().await;
+    assert!(marked.suggested_at.is_some() && marked.suggestion_issue_id.is_some());
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
+
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    let round = five_people(StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(round.rolled_back, 1, "{round:?}");
+    assert_eq!(totals(&sc, sc.v2_id).await.error_people, 5);
+    assert_eq!(watch().await.state, RollbackWatchState::RolledBack);
+    assert_ne!(live_of(&sc).await, Some(sc.v2_id));
 }

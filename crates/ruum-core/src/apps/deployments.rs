@@ -238,6 +238,10 @@ pub(crate) struct DeploySlot {
 /// runs its hooks and its release), then `409 conflict`.
 pub const LIVE_SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long all databases of an app together may take to answer one read before an automatic
+/// rollback (card W-3e). The live switch is held meanwhile.
+const DATABASE_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The live-switch locks of one process, one per app (only apps with a switch running or
 /// waiting have an entry).
 #[derive(Default)]
@@ -1845,6 +1849,13 @@ impl AppService {
                 }
             }
             rollback_databases = self.live_databases(ctx.tenant, app.node_id).await?;
+            // Right before the release, and before it changes anything: a database that is away is
+            // the platform's fault, and no reason to take a version back (card W-3e).
+            if let Some(db) = self.db() {
+                db.databases
+                    .answer(ctx.tenant, &rollback_databases, DATABASE_ANSWER_TIMEOUT)
+                    .await?;
+            }
         }
         let before = live.and_then(|d| d.manifest);
         let id = Uuid::now_v7();

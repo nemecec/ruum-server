@@ -641,6 +641,10 @@ pub struct GatewayMetricSlot {
     pub anonymous: bool,
     /// Other visitors got a counted server error.
     pub anonymous_error: bool,
+    /// How many of `sources` are people (`0` from a gateway older than card W-3e).
+    pub people: u64,
+    /// People that got a `5xx` answer of the app itself (never one of the gateway).
+    pub error_people: u64,
 }
 
 impl GatewayMetricSlot {
@@ -654,6 +658,10 @@ impl GatewayMetricSlot {
             && self.gateway_5xx <= self.requests
             && self.sources <= self.requests
             && self.error_sources <= self.sources
+            && self.people <= self.sources
+            && self.error_people <= self.people
+            && self.error_people <= self.error_sources
+            && self.error_people <= self.upstream_5xx
             && (!self.anonymous_error || self.anonymous)
             && (self.requests > 0)
     }
@@ -684,6 +692,11 @@ pub struct GatewayMetricTotals {
     /// Some other visitor made a request (all other visitors are one visitor).
     pub anonymous: bool,
     pub anonymous_error: bool,
+    /// Distinct people: the largest count of one gateway's slot.
+    pub people: u64,
+    /// Distinct people with a `5xx` answer of the app itself: the largest count of one
+    /// gateway's slot. The floor of the automatic rollback (card W-3e).
+    pub error_people: u64,
 }
 
 impl GatewayMetricTotals {

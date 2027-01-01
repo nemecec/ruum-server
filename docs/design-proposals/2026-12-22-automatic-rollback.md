@@ -4,6 +4,7 @@
 > **Card W-3d of this proposal is built (run 54), with two changed rules.** A pass proves a release only when its reason
 > is `clean`, not null: a server of an older release writes null also when the setting is off. A rollback does not take over
 > the proof of the release that it copies, because a person can go back across a migration.
+> **Cards C-W3C, W-3s and W-3e are built (run 116).** Open: W-3f1, W-3f2 and U-W3C.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.

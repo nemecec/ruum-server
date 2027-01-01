@@ -9,30 +9,37 @@
 //!
 //! Only **server-side signals** count:
 //! - Gateway `5xx` errors, counted per **visitor** (`app_gateway_metrics`, populated only by
-//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a person the
+//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a **person** the
 //!   workspace itself admitted (the core's `admitted`: `use` on the app other than through the
-//!   `user:*` grant of a `signed_in` publication) or a partner key the app issued. All other
-//!   visitors together are one visitor: an anonymous visitor has no credential the gateway can
-//!   trust, and a signed-in outsider (of a public app or of a `signed_in` publication) holds
-//!   just any account. The rule fires when at least [`DEFAULT_MIN_ERROR_VISITORS`] visitors got
-//!   a server error in the 15 minutes after the publish, and the share of visitors with an
-//!   error is above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times
-//!   the share of the hour before (previous deployment). So one visitor can neither force a
-//!   rollback (a burst of failing or slow requests is one visitor) nor block one (a flood of
-//!   good requests is one visitor). A request with a body never counts a gateway timeout or
-//!   broken answer (a slow upload is the visitor's doing). `4xx` responses (including from the
-//!   app's own handler), gateway capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`,
-//!   `Unavailable`), and browser events (`/.ruum/v1/telemetry`) never count.
+//!   `user:*` grant of a `signed_in` publication), a partner key that the app issued, an agent or
+//!   another app. All other visitors together are one visitor: an anonymous visitor has no
+//!   credential the gateway can trust, and a signed-in outsider (of a public app or of a
+//!   `signed_in` publication) holds just any account.
+//! - **The proof** (card W-3e, [`evaluate_error_rate`] and [`enough_before`]). Ruum goes back only
+//!   when at least [`DEFAULT_MIN_ERROR_VISITORS`] *people* got a `5xx` that **the app itself
+//!   answered** in the 15 minutes after the publish, the share of visitors with such an error is
+//!   above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times the share of
+//!   the hour before (previous deployment), and as many people used the app in that hour. So one
+//!   visitor can neither force a rollback (a burst of failing or slow requests is one visitor) nor
+//!   block one (a flood of good requests is one visitor), and partner keys, agents and apps, which
+//!   one person can make in any number, never reach the floor.
+//! - **The hint** ([`evaluate_hint`]). The same rise for five named visitors of any kind, with any
+//!   server error (also the gateway's own `502`/`504`: crashed, not running, a timeout), or without
+//!   enough people before: Ruum suggests to go back ([`suggest`]) and the watch goes on. A proof
+//!   that comes later still takes the release back.
+//!   - A request with a body never counts a gateway timeout or broken answer (a slow upload is the
+//!     visitor's doing). `4xx` responses (including from the app's own handler), gateway
+//!     capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`, `Unavailable`), and browser events
+//!     (`/.ruum/v1/telemetry`) never count.
 //!   - The visitors of a window are the largest count of one gateway's slot
 //!     ([`GatewayMetricTotals`]), so a person who reaches several gateway replicas counts once.
 //!   - A slot of the window takes no report that the core receives after the window ends, so
 //!     a request after the window never counts. The last few seconds of the window (the
 //!     gateway sends every 5 s) may not count either.
-//!   - Only errors that **the app itself answered** count (decision 0011-3): one visitor who
-//!     crashes the instance gives a `502` page to everybody who comes next. A report does not say
-//!     which visitors got which kind of error, so each gateway error takes one visitor off the
-//!     count ([`GatewayMetricTotals::min_upstream_error_visitors`]). The result is never higher
-//!     than the real number of visitors with an error of the app.
+//!   - A gateway older than card W-3e reports no people. Its counts can lead to a suggestion, never
+//!     to a rollback.
+//! - **A platform fault is no proof.** Right before a release Ruum reads once from every database
+//!   that the app is bound to. Without an answer nothing is released; the watch tries again.
 //! - Sandbox crashes and failed health checks are read too, but they never release anything
 //!   (decision 0011-3): one visitor can cause them. A release that is down at the last reading
 //!   of its window (its live instance crashed or is unhealthy, or nothing runs since a crash)
@@ -52,13 +59,11 @@
 //!
 //! Accepted limits (for the person and the digest):
 //! - A public app whose visitors are all anonymous or signed-in outsiders never reaches the
-//!   floor of five visitors, and an app that only crashes is never taken back (cards W-3f1 and
+//!   floor of five people, and an app that only crashes is never taken back (cards W-3f1 and
 //!   W-3f2 add a start check that no visitor can reach).
-//! - Many gateway errors next to errors of the app can hide the latter, so Ruum does nothing
-//!   although it could (card W-3e lets the gateway count the two apart).
-//! - Five colluding admitted people, or five partner keys, agents or calling apps, can force a
-//!   rollback (one person with `manage` can make five partner keys, but can also roll back by
-//!   hand). Gateway replicas do not lower this number.
+//! - Five colluding admitted people can force a rollback. Gateway replicas do not lower this
+//!   number.
+//! - An app that fewer than five people used in the hour before a publish is never taken back.
 //! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
 //!   its first 100 visitors and up to 20 visitors with a server error past that
 //!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
@@ -128,8 +133,9 @@ pub const BASELINE_WINDOW: time::Duration = time::Duration::hours(1);
 pub const METRICS_RETENTION: time::Duration = time::Duration::hours(2);
 /// Minimum server-side error rate required to trigger a 5xx rollback (1 %, `docs/STEP3.md`).
 pub const MIN_ERROR_RATE: f64 = 0.01;
-/// Minimum visitors (admitted people and partner keys; all other visitors together count as
-/// one) that got a server error in the watch window before the 5xx rule can fire.
+/// Minimum people with a `5xx` of the app in the watch window before the 5xx rule can fire, and
+/// minimum people in the hour before. Also the minimum of named visitors with any server error
+/// before Ruum suggests to go back.
 pub const DEFAULT_MIN_ERROR_VISITORS: u64 = 5;
 /// Default number of unexpected crashes to flag in a runtime reading.
 pub const DEFAULT_CRASH_THRESHOLD: i32 = 1;
@@ -421,46 +427,81 @@ pub struct RollbackRound {
     pub errors: usize,
 }
 
-/// Pure comparison of the share of visitors with a server error before and after a publish.
-/// Fires only when at least `cfg.min_error_visitors` visitors got an error after the publish,
-/// the share is above `cfg.min_error_rate`, and it is at least `factor` times the share before.
+/// The proof of a release that the app itself answers people with errors (card W-3e): at least
+/// `cfg.min_error_visitors` **people** got a `5xx` of the app, the share of visitors with an error
+/// of the app is above `cfg.min_error_rate`, and it is at least `factor` times the share before.
+/// Partner keys, agents and other apps count in the share only. A report of an older gateway names
+/// no people, so it never gets here. [`enough_before`] is the other half of the proof.
 pub fn evaluate_error_rate(
     before: GatewayMetricTotals,
     after: GatewayMetricTotals,
     factor: f64,
     cfg: &AutoRollbackConfig,
 ) -> Option<RollbackTrigger> {
-    // Older reports combine app and gateway failures in the distinct visitor count.
-    // Discount one possible visitor per gateway failure, including crash pages.
+    if after.error_people < cfg.min_error_visitors.max(1) {
+        return None;
+    }
+    // The other visitors with an error of the app: a gateway does not say which visitors got
+    // which kind of error, so each gateway error takes one visitor off.
     let app_errors = after
         .visitors_with_errors()
         .saturating_sub(after.gateway_5xx)
         .max(after.min_upstream_error_visitors)
-        .min(after.upstream_5xx);
-    if app_errors < cfg.min_error_visitors.max(1) {
+        .min(after.upstream_5xx)
+        .max(after.error_people);
+    risen(before, after, app_errors, factor, cfg)
+}
+
+/// Whether enough people used the app in the hour before the publish to compare with. Without
+/// them, errors of people are only a reason to suggest to go back.
+pub fn enough_before(before: GatewayMetricTotals, cfg: &AutoRollbackConfig) -> bool {
+    before.people >= cfg.min_error_visitors.max(1)
+}
+
+/// The reason to suggest to go back (card W-3e): the same rule as [`evaluate_error_rate`] for
+/// every kind of server error and every named visitor (people, partner keys, agents and other
+/// apps). One of them can cause such errors for all others (a crash), so they never prove that the
+/// release is bad. Anonymous visitors and signed-in outsiders alone never get here.
+pub fn evaluate_hint(
+    before: GatewayMetricTotals,
+    after: GatewayMetricTotals,
+    factor: f64,
+    cfg: &AutoRollbackConfig,
+) -> Option<RollbackTrigger> {
+    if after.error_sources < cfg.min_error_visitors.max(1) {
         return None;
     }
+    risen(before, after, after.visitors_with_errors(), factor, cfg)
+}
+
+/// The signal when the share of `errors` visitors after the publish is above the limit and rose by
+/// `factor`.
+fn risen(
+    before: GatewayMetricTotals,
+    after: GatewayMetricTotals,
+    errors: u64,
+    factor: f64,
+    cfg: &AutoRollbackConfig,
+) -> Option<RollbackTrigger> {
     if !factor.is_finite() || factor <= 0.0 {
         return None;
     }
-    let after_rate = app_errors as f64 / after.visitors().max(1) as f64;
+    let after_rate = errors as f64 / after.visitors().max(1) as f64;
     let before_rate = before.error_rate();
     // "At least `factor` times": a rounding error of the product never decides (0.05 * 3).
-    if after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor {
-        Some(RollbackTrigger::ErrorRate {
+    (after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor).then(|| {
+        RollbackTrigger::ErrorRate {
             before_visitors: before.visitors(),
             before_error_visitors: before.visitors_with_errors(),
             before_rate,
             after_visitors: after.visitors(),
-            after_error_visitors: app_errors,
+            after_error_visitors: errors,
             after_rate,
             after_requests: after.requests,
             after_errors: after.errors_5xx(),
             factor,
-        })
-    } else {
-        None
-    }
+        }
+    })
 }
 
 /// Whether an exit was the app's own doing: it ended by itself (any code) or went over its
@@ -951,7 +992,7 @@ async fn decide(
     // watch never passes without a reading at or after the end of the window (Kimi round 2,
     // finding 4).
     let runtime_signal = check_runtime_signals(services, watch, &live_dep, cfg).await?;
-    let trigger = {
+    let (trigger, hint) = {
         // The previous deployment's slots of the hour before the publish (a slot that started
         // up to one slot length earlier still overlaps it), and the new deployment's slots of
         // the window (the gateway's clock may be a little ahead).
@@ -973,15 +1014,27 @@ async fn decide(
                 watch.watch_until,
             )
             .await?;
-        evaluate_error_rate(
-            before,
-            after,
-            app_row.settings.auto_rollback.error_rate_factor,
-            cfg,
-        )
+        let factor = app_row.settings.auto_rollback.error_rate_factor;
+        let enough = enough_before(before, cfg);
+        let proof = evaluate_error_rate(before, after, factor, cfg).filter(|_| enough);
+        let hint = match &proof {
+            Some(_) => None,
+            None => evaluate_hint(before, after, factor, cfg).map(|t| (t, enough)),
+        };
+        (proof, hint)
     };
 
     let Some(trigger) = trigger else {
+        // Errors rise, and it is not proven that the release is at fault: Ruum suggests once, and
+        // the watch goes on (a proof can still come).
+        if let Some((trigger, enough)) = hint
+            && watch.suggested_at.is_none()
+        {
+            let (target, block) = suggestion_target(services, &live_dep, enough).await?;
+            return suggest(services, watch, &trigger, target, block, now)
+                .await
+                .map(Decision::Outcome);
+        }
         if now >= watch.watch_until {
             if watch.suggested_at.is_some() {
                 return outcome(end_suggested(services, watch, now).await);
@@ -1297,6 +1350,32 @@ async fn blocked(
             reason: reason.into(),
         })
     }
+}
+
+/// Where a suggestion points to, and why Ruum does not go back itself. `None` as the block: nothing
+/// stands in the way, and only the proof is missing.
+async fn suggestion_target(
+    services: &Services,
+    live: &DeploymentRow,
+    enough_before: bool,
+) -> Result<(Option<Uuid>, Option<SuggestionBlock>)> {
+    let Some(target) = proven_target(&**services.apps.store(), live).await? else {
+        return Ok((None, Some(SuggestionBlock::NoProvenRelease)));
+    };
+    let crossed = target.crossed_migration
+        || !services
+            .apps
+            .rollback_crossed_runs(live.tenant_id, live.app_node_id, &target.deployment)
+            .await?
+            .is_empty();
+    let block = if crossed {
+        Some(SuggestionBlock::Migration)
+    } else if !enough_before {
+        Some(SuggestionBlock::NoDataBefore)
+    } else {
+        None
+    };
+    Ok((Some(target.deployment.id), block))
 }
 
 /// Suggests to go back (card W-3s): marks the watch, writes `app.rollback_suggested` and opens the
