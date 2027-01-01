@@ -34,6 +34,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# `test-util`: a paused clock for the age of a kept answer (card SMALL60).
+tokio = { workspace = true, features = ["test-util"] }
 # The clock of the scheduler's tests (card R-5).
 time.workspace = true
 # The due times of the live test with two processes (card JOBS-1).

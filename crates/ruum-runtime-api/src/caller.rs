@@ -27,7 +27,7 @@
 //! `deploy/staging/tests/runtime-network.sh` refuses it anywhere in the staging deploy. Every
 //! other value, or none, stops the binary with an error ([`network_setting`]).
 
-use crate::core_api::CoreApi;
+use crate::core_api::{CoreApi, CoreError};
 use crate::token::Workload;
 use async_trait::async_trait;
 use ruum_core::apps::runtime_api::wire::{PeerAnswer, PeerQuery, PeerTenantQuery};
@@ -35,7 +35,10 @@ use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// The value of `RUUM_RUNTIME_CALLER_NETWORK` that runs **without** network checks. Only for
@@ -151,27 +154,202 @@ pub trait CallerNetwork: Send + Sync {
 /// token, so the core takes the caller only from it, and the answer never names another
 /// sandbox. Not cached: an address that a stopped sandbox gave up is never answered from an
 /// older lookup.
+///
+/// Only the connection share ([`CallerNetwork::tenant_of`]) uses kept answers, and its lookups
+/// are shared fairly (card SMALL60, backlog T-444):
+///
+/// - An address has one lookup at a time; the connections that come meanwhile wait for it.
+/// - At most [`LOOKUPS`] lookups run at a time, at most [`LOOKUPS_PER_TENANT`] of them for the
+///   addresses of one tenant and [`LOOKUPS_NEW`] for addresses whose tenant is not known yet.
+///   A lookup over a share waits for its turn, at most [`LOOKUP_WAIT`].
+/// - A kept answer counts from the start of its lookup and is used for [`TENANT_TTL`], whatever
+///   happens to the lookups after it. Then it only says in whose share the next lookup waits.
+/// - A failed lookup gives no tenant (the share of unknown peers) and is kept only for
+///   [`FAILED_TTL`].
 pub struct CoreCallerNetwork {
     core: Arc<dyn CoreApi>,
-    /// The core's answers of [`CallerNetwork::tenant_of`], each for [`TENANT_TTL`] (only the
-    /// connection share uses them; the check of a request always asks the core).
-    tenants: std::sync::Mutex<HashMap<IpAddr, (Option<TenantId>, std::time::Instant)>>,
+    tenants: Arc<Tenants>,
 }
 
 /// How long [`CoreCallerNetwork`] keeps the tenant of a peer address for the connection share.
 /// An address that moves to another tenant counts in the old tenant's share at most this long;
 /// the access check of every request never uses it.
-pub const TENANT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+pub const TENANT_TTL: Duration = Duration::from_secs(5);
 
-/// At most this many peer addresses in the tenant cache (full: it starts again empty).
+/// How long a failed lookup of an address is kept (provisional). Short, because the next lookup
+/// can succeed; above zero, so an address whose lookups fail asks the core about twice a second
+/// and not once for each connection.
+pub const FAILED_TTL: Duration = Duration::from_millis(500);
+
+/// Tenant lookups at a time in this process (provisional). The core answers 16 at a time in each
+/// process and refuses more at once; the runtime API runs as two processes, so both together
+/// stay within one core process.
+pub const LOOKUPS: usize = 8;
+
+/// Tenant lookups at a time for the addresses of one tenant (provisional): a quarter of
+/// [`LOOKUPS`], so three busy tenants still leave places for the others.
+pub const LOOKUPS_PER_TENANT: usize = 2;
+
+/// Tenant lookups at a time for addresses whose tenant is not known yet (provisional): half of
+/// [`LOOKUPS`]. More than one tenant's share, because the new addresses of all tenants use it.
+pub const LOOKUPS_NEW: usize = 4;
+
+/// How long a lookup waits for its turn (provisional). A lookup takes about 30 ms (T-271), so a
+/// place is free long before; after this time the address counts as unknown.
+pub const LOOKUP_WAIT: Duration = Duration::from_secs(2);
+
+/// At most this many peer addresses are kept (full: those without a fresh answer go first).
 const TENANTS_MAX: usize = 65_536;
+
+/// What is known about a peer address.
+#[derive(Default)]
+struct Known {
+    /// The last answer, and until when it is used.
+    answer: Option<(Option<TenantId>, Instant)>,
+    /// The tenant of the last lookup that did not fail: whose share the next lookup counts in.
+    /// Never an answer.
+    share: Option<TenantId>,
+    /// The lookup that runs.
+    lookup: Option<Lookup>,
+}
+
+impl Known {
+    fn fresh(&self, now: Instant) -> Option<Option<TenantId>> {
+        self.answer
+            .filter(|(_, until)| now < *until)
+            .map(|(t, _)| t)
+    }
+
+    /// The lookup that runs. One whose task ended without an answer (a panic) does not count.
+    fn running(&self) -> Option<&Lookup> {
+        self.lookup
+            .as_ref()
+            .filter(|l| l.answer.has_changed().is_ok())
+    }
+}
+
+struct Lookup {
+    started: Instant,
+    /// `Some` once the lookup ended.
+    answer: watch::Receiver<Option<Option<TenantId>>>,
+}
+
+/// The kept answers and the places of the lookups.
+struct Tenants {
+    peers: Mutex<HashMap<IpAddr, Known>>,
+    /// All places.
+    places: Arc<Semaphore>,
+    /// The places of each tenant that has a lookup now (`None`: addresses of no known tenant).
+    shares: Mutex<HashMap<Option<TenantId>, Arc<Semaphore>>>,
+}
+
+impl Tenants {
+    fn new() -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            places: Arc::new(Semaphore::new(LOOKUPS)),
+            shares: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn peers(&self) -> MutexGuard<'_, HashMap<IpAddr, Known>> {
+        self.peers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shares(&self) -> MutexGuard<'_, HashMap<Option<TenantId>, Arc<Semaphore>>> {
+        self.shares.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks the core for the tenant of `peer` in a place of `share`'s own places first, then in
+    /// one of all: a tenant with many lookups never has more than its share in the common queue.
+    async fn ask(
+        &self,
+        core: &dyn CoreApi,
+        peer: IpAddr,
+        share: Option<TenantId>,
+    ) -> Result<Option<TenantId>, CoreError> {
+        let own = self
+            .shares()
+            .entry(share)
+            .or_insert_with(|| {
+                Arc::new(Semaphore::new(if share.is_some() {
+                    LOOKUPS_PER_TENANT
+                } else {
+                    LOOKUPS_NEW
+                }))
+            })
+            .clone();
+        let answer = {
+            let turn = async { (own.acquire().await, self.places.acquire().await) };
+            match tokio::time::timeout(LOOKUP_WAIT, turn).await {
+                Ok((Ok(_own), Ok(_place))) => core
+                    .peer_tenant(&PeerTenantQuery { peer })
+                    .await
+                    .map(|a| a.tenant),
+                _ => Err(CoreError("no place for the lookup in time".into())),
+            }
+        };
+        // The last user of a share takes it away (the map holds one reference itself).
+        drop(own);
+        let mut shares = self.shares();
+        if shares
+            .get(&share)
+            .is_some_and(|s| Arc::strong_count(s) == 1)
+        {
+            shares.remove(&share);
+        }
+        answer
+    }
+
+    /// Makes room for one more address.
+    fn make_room(peers: &mut HashMap<IpAddr, Known>, max: usize, now: Instant) {
+        if peers.len() < max {
+            return;
+        }
+        peers.retain(|_, k| k.running().is_some() || k.fresh(now).is_some());
+        // Nearly all fresh: start again, so that not every new address walks the whole map.
+        if peers.len() > max / 2 {
+            peers.retain(|_, k| k.running().is_some());
+        }
+    }
+}
 
 impl CoreCallerNetwork {
     pub fn new(core: Arc<dyn CoreApi>) -> Self {
         Self {
             core,
-            tenants: std::sync::Mutex::new(HashMap::new()),
+            tenants: Arc::new(Tenants::new()),
         }
+    }
+
+    /// Starts the lookup of `peer` in a task of its own, so that it ends also when the connection
+    /// that asked first goes away.
+    fn start(&self, peer: IpAddr, share: Option<TenantId>, started: Instant) -> Lookup {
+        let (tx, answer) = watch::channel(None);
+        let (core, tenants) = (self.core.clone(), self.tenants.clone());
+        tokio::spawn(async move {
+            let got = tenants.ask(core.as_ref(), peer, share).await;
+            let tenant = {
+                let mut peers = tenants.peers();
+                let known = peers.entry(peer).or_default();
+                known.lookup = None;
+                match got {
+                    Ok(t) => {
+                        known.answer = Some((t, started + TENANT_TTL));
+                        known.share = t;
+                        t
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::runtime_api", error = %e, "the tenant of a peer is not known");
+                        // The answer before is over: a lookup starts only then.
+                        known.answer = Some((None, Instant::now() + FAILED_TTL));
+                        None
+                    }
+                }
+            };
+            let _ = tx.send(Some(tenant));
+        });
+        Lookup { started, answer }
     }
 }
 
@@ -181,33 +359,34 @@ impl CallerNetwork for CoreCallerNetwork {
         None
     }
 
-    /// The core's `peer/tenant` (Kimi review of RT-GATE, finding 4), kept for [`TENANT_TTL`].
-    /// A core that cannot answer: unknown (the share of unknown peers), kept as long.
+    /// The core's `peer/tenant` (Kimi review of RT-GATE, finding 4), kept for [`TENANT_TTL`]; see
+    /// [`CoreCallerNetwork`]. A core that cannot answer: unknown (the share of unknown peers).
     async fn tenant_of(&self, peer: IpAddr) -> Option<TenantId> {
         let peer = ruum_core::runtime::peers::canonical(peer);
-        let now = std::time::Instant::now();
-        if let Some((t, at)) = self
-            .tenants
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&peer)
-            && now.duration_since(*at) < TENANT_TTL
-        {
-            return *t;
-        }
-        let tenant = match self.core.peer_tenant(&PeerTenantQuery { peer }).await {
-            Ok(a) => a.tenant,
-            Err(e) => {
-                tracing::warn!(target: "ruum::runtime_api", error = %e, "the tenant of a peer is not known");
-                None
+        let mut answer = {
+            let now = Instant::now();
+            let mut peers = self.tenants.peers();
+            if !peers.contains_key(&peer) {
+                Tenants::make_room(&mut peers, TENANTS_MAX, now);
+            }
+            let known = peers.entry(peer).or_default();
+            if let Some(tenant) = known.fresh(now) {
+                return tenant;
+            }
+            match known.running() {
+                // Its answer may be as old as the lookup: too old for a connection of now.
+                Some(l) if now.duration_since(l.started) >= TENANT_TTL => return None,
+                Some(l) => l.answer.clone(),
+                None => {
+                    let l = self.start(peer, known.share, now);
+                    let answer = l.answer.clone();
+                    known.lookup = Some(l);
+                    answer
+                }
             }
         };
-        let mut m = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= TENANTS_MAX {
-            m.clear();
-        }
-        m.insert(peer, (tenant, now));
-        tenant
+        let ended = answer.wait_for(Option::is_some).await;
+        ended.ok().and_then(|t| *t).flatten()
     }
 
     async fn check(&self, peer: IpAddr, token: &str, w: &Workload) -> PeerCheck {
@@ -262,6 +441,9 @@ impl CallerNetwork for MemoryCallerNetwork {
             .copied()
     }
 }
+
+#[cfg(test)]
+mod lookup_tests;
 
 #[cfg(test)]
 mod tests {

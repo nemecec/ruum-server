@@ -1473,6 +1473,59 @@ async fn one_tenant_share(core: bool) {
     }
 }
 
+/// A driver's record that takes a moment for each answer, as the Kubernetes one does.
+struct SlowBook(MemoryPeerBook);
+
+#[async_trait::async_trait]
+impl PeerBook for SlowBook {
+    async fn peer(&self, peer: IpAddr) -> Result<PeerLookup, ruum_core::runtime::RuntimeError> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.0.peer(peer).await
+    }
+}
+
+/// Backlog T-444: a hundred connections of one space arrive at once, before the core has said
+/// whose address theirs is. They count in that space's share, and a new connection of another
+/// space that comes in the same moment is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_one_tenant_does_not_stop_anothers_new_connection() {
+    let book = Arc::new(SlowBook(MemoryPeerBook::new()));
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            connections_per_tenant: 2,
+            ..Caps::default()
+        }),
+        peers: Some(book.clone() as Arc<dyn PeerBook>),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let b = w.seed_app("globex", "garden", &[]).await.unwrap();
+    for (app, ip) in [(&a, "127.0.0.1"), (&b, "127.0.0.2")] {
+        book.0.record(
+            ip.parse().unwrap(),
+            World::identity(&w.seed(app).unwrap(), Env::Live),
+            InstanceId(Uuid::now_v7()),
+        );
+    }
+    let tb = w.workload_token(&b, Env::Live).await.unwrap();
+    let mut burst = Vec::new();
+    for _ in 0..100 {
+        burst.push(idle_connection(w.runtime, "127.0.0.1").await);
+    }
+    assert_eq!(
+        raw_self(w.runtime, "127.0.0.2", tb.expose()).await,
+        Some(200),
+        "globex during the burst of acme"
+    );
+    let mut open = 0;
+    for c in burst.iter_mut() {
+        open += usize::from(still_open(c).await);
+    }
+    assert_eq!(open, 2, "acme holds its own share and no more");
+}
+
 /// Kimi review of run 14, R-3 finding 2: a user token is exchanged once across runtime API
 /// processes (a rolling deploy runs two; a restart forgets the replay set). The core claims the
 /// token's `jti` in its shared store, so the second process gets `401`; a new token of the same
