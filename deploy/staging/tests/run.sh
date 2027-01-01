@@ -1692,6 +1692,10 @@ YAML
     [[ "$(grep -c 'APP_EVENTS' "$TMP/events.yaml")" == 2 ]] && grep -qF '{ name: RUUM_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-server) &&
     grep -qF '{ name: RUUM_RUNTIME_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-runtime-api) &&
     ok "events between apps are off by default, and one setting turns them on in ruum-server and the runtime API" || bad "events between apps are on by default, or on in one of the two only"
+  # Card SERVSAFE: a setting that is set but empty stops the start, so the charts write none.
+  empty="$(grep -hE 'name: [A-Z][A-Z0-9_]*, value: *(""|'"''"')? *\}' "$TMP/ruum-rt.yaml" "$TMP/events.yaml" || true)"
+  [[ -z "$empty" ]] && grep -qE 'name: RUUM_BIND, value: "' "$TMP/ruum-rt.yaml" &&
+    ok "no setting of the charts is empty (a part that reads one does not start)" || bad "settings without a value: $empty"
   # Card JOBS-1: its one Secret is the job scheduler's credential.
   ! grep -qE 'secretKeyRef:|envFrom:' "$TMP/rt.yaml" && [[ "$(grep -oE 'secretName: [a-z-]+' "$TMP/rt.yaml")" == "secretName: ruum-runtime-jobs" ]] && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
     ok "the runtime API holds one Secret, the job scheduler's credential, and no service account token (public key sets from a ConfigMap)" || bad "the runtime API mounts another Secret or a token"
