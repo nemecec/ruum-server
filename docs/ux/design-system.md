@@ -683,7 +683,7 @@ for support, in mono.
 folder, an issue) whose first read fails keeps its breadcrumbs, at least the way back to the list,
 and its title when the page knows it. It has one note with one "Try again", which reads
 everything again. A title of something that the person may not open is never shown. When a later read
-fails, the page keeps its content and the note stands above it. A page with more than one list shows
+fails, the page keeps its content and the note stands above it; a folder is the exception, its list makes room for the note. A page with more than one list shows
 one note when they fail together.
 
 **Accessibility.** Error notes that appear after an action use `role="alert"`; notes present

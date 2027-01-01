@@ -4391,7 +4391,7 @@ Milestones after run 56: as after run 54.
 
 Choices of run 57 (CISAFE, CTRLSAFE, CAPACITY, MCPDAV, EVT-B2, KEEPER, EVT-B3, UXWALK; provisional, `docs/digests/2027-01-10-run57.md`):
 
-- **Migration 0106** (KEEPER): a partial index on the deployments of always-on apps, made while the table is in use. The release before ignores it. The next free number is 0107.
+- **Migration 0106** (KEEPER): a partial index on the deployments of always-on apps, made while the table is in use. The release before ignores it.
 - **EVT-B2 and EVT-B3**: the switch of events stays off until the delivery (R-6c) asks the binding itself before each call. Section 16 and 17 of `docs/design-proposals/2026-12-22-app-events.md` have the rules and numbers (P-316).
 - **KEEPER**: "Always-on apps" above has the times. The setting stays off until LR-5b and its test on staging (P-317).
 - **MCPDAV**: the hints of each tool stand in `contracts/mcp/tools.yaml`; a test compares them with the operation (P-318).
@@ -4399,6 +4399,16 @@ Choices of run 57 (CISAFE, CTRLSAFE, CAPACITY, MCPDAV, EVT-B2, KEEPER, EVT-B3, U
 - **UXWALK**: `docs/ux/design-system.md`, sections 3, 4.0 and 4.4, has the rules.
 
 Milestones after run 57: as after run 54; of R-6 also R-6b2 and R-6b3 are built, and of the long-running apps LR-5a.
+
+Choices of run 58 (SERVSAFE, ALWAYSON, UXWALK2; provisional, `docs/digests/2027-01-11-run58.md`):
+
+- **No migration.** The next free number is still 0107.
+- **SERVSAFE**: a new setting goes into `crates/ruum-server/env-names.txt` and is read with `ruum_core::process::setting`; new background work is a worker of the server (`Workers`), and a loop over apps asks `Rounds` before each round. Work that goes on without its request is counted, so that the stop waits for it.
+- **ALWAYSON** (LR-5b): "Always-on apps" above. The setting stays off until T-792, T-793 and the check on staging are done (P-319).
+- **UXWALK2**: `docs/ux/design-system.md`, sections 3 and 4.14, has the rules for the way back and for a page that failed.
+- **Names**: a refused name has `details.field` and `details.reason`; a new reason needs its words in `error.name_refused`.
+
+Milestones after run 58: as after run 57, and of the long-running apps LR-5b, behind its setting.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
