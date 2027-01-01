@@ -522,6 +522,23 @@ pub fn binding_not_allowed(name: &str) -> Error {
     )
 }
 
+/// The refusal of a binding to an API of another app at an automatic rollback. Its message goes into
+/// an issue that people without a right on the other app can read: one text for every reason, and it
+/// names neither the binding nor the other app.
+fn api_binding_not_kept(name: &str) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::PermissionDenied,
+            "the older version has a binding to another app that cannot be given again now. Either \
+             the live version does not have this binding, or the other app does not offer it any \
+             more, or the person who gave it may not give it any more. A person who may give it can \
+             go back by hand",
+        )
+        .with_hint("binding_not_allowed")
+        .with_details(json!({ "binding": name })),
+    )
+}
+
 /// `422 validation_failed` of one binding, with its pointer.
 fn binding_invalid(name: &str, pointer: String, code: &str, message: &str) -> Error {
     Error::Api(
@@ -1387,7 +1404,9 @@ impl AppService {
     /// purpose: the binding name is the app's interface, the target can move between releases
     /// (a person rebinds `db` to another database), and the rollback restores the previous
     /// code, never older data access. It grants nothing new: every kept binding is a subset of
-    /// what the app holds at the moment of the rollback (review of round 2, finding 8). Since card
+    /// what the app holds at the moment of the rollback (review of round 2, finding 8). A binding
+    /// to an API of another app is checked as the person who gave it, with the rights that person
+    /// has now (card T-771, [`Self::giver_may_still_grant_api`]). Since card
     /// W-3d a database that moved stops the automatic rollback ([`Self::was_bound_live`]).
     pub(super) async fn check_auto_rollback_bindings(
         &self,
@@ -1428,11 +1447,12 @@ impl AppService {
                     })
                     .unwrap_or_default();
                 if requested.is_empty() {
-                    return Err(binding_not_allowed(name));
+                    return Err(api_binding_not_kept(name));
                 }
                 // Automatic rollback keeps an API binding only when the live principal holds an
                 // active API binding with the same name, API, delegate flag and a superset of
-                // scopes, on a non-trashed target app whose live manifest still offers them.
+                // scopes, and only when the person who gave it may still give it (card T-771). The
+                // app itself has no right on the other app, and mostly cannot even see it.
                 let Some(a) = active.iter().find(|a| {
                     a.kind == BindingKind::Api
                         && a.name == *name
@@ -1440,20 +1460,8 @@ impl AppService {
                         && a.on_behalf_of_user == delegate
                         && requested.iter().all(|s| a.scopes.contains(s))
                 }) else {
-                    return Err(binding_not_allowed(name));
+                    return Err(api_binding_not_kept(name));
                 };
-                match self.deps().nodes.get(app_ctx, a.target_node_id).await {
-                    Ok(n)
-                        if n.trashed_at.is_none()
-                            && typed_type(&n).as_deref() == Some(NODE_TYPE) => {}
-                    Ok(_) => return Err(binding_not_allowed(name)),
-                    Err(Error::Api(e))
-                        if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
-                    {
-                        return Err(binding_not_allowed(name));
-                    }
-                    Err(e) => return Err(e),
-                }
                 let live = self
                     .live_manifest_of(app_ctx.tenant, a.target_node_id)
                     .await?;
@@ -1461,7 +1469,7 @@ impl AppService {
                     .as_ref()
                     .and_then(|m| m.pointer(&format!("/apis/{}", token(api))))
                 else {
-                    return Err(binding_not_allowed(name));
+                    return Err(api_binding_not_kept(name));
                 };
                 let protocol = spec
                     .get("protocol")
@@ -1475,7 +1483,13 @@ impl AppService {
                 if !self.serves_protocol(protocol)
                     || !requested.iter().all(|s| offered.contains(&s.as_str()))
                 {
-                    return Err(binding_not_allowed(name));
+                    return Err(api_binding_not_kept(name));
+                }
+                if !self
+                    .giver_may_still_grant_api(app_ctx.tenant, a, spec)
+                    .await?
+                {
+                    return Err(api_binding_not_kept(name));
                 }
                 out.push(Resolved {
                     name: name.to_string(),
@@ -1563,6 +1577,45 @@ impl AppService {
         }
         refuse_not_ready(&out)?;
         Ok(out)
+    }
+
+    /// Whether the person who gave the API binding `row` may give it now, as at a publish: a member
+    /// or guest of the space who sees the bound app, which is not in the trash, and who has
+    /// `manage` on it or the role that its API names (`spec`). For a binding that an agent gave it
+    /// is the agent's person. Nobody's other right counts.
+    async fn giver_may_still_grant_api(
+        &self,
+        tenant: TenantId,
+        row: &BindingRow,
+        spec: &Value,
+    ) -> Result<bool> {
+        let d = self.deps();
+        let Some(person) = row.granted_by.effective_user() else {
+            return Ok(false);
+        };
+        if d.tenants.role_of(tenant, person).await?.is_none() {
+            return Ok(false);
+        }
+        let as_person = Context {
+            tenant,
+            actor: Actor::user(person),
+            scope: None,
+            idempotency_key: None,
+        };
+        match d.nodes.get(&as_person, row.target_node_id).await {
+            Ok(n) if n.trashed_at.is_none() && typed_type(&n).as_deref() == Some(NODE_TYPE) => {}
+            Ok(_) => return Ok(false),
+            Err(Error::Api(e))
+                if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+            {
+                return Ok(false);
+            }
+            // An outage is no answer: the watcher tries again.
+            Err(e) => return Err(e),
+        }
+        let role = self.deployer_role(&as_person, row.target_node_id).await?;
+        self.can_grant_api_spec(&as_person, row.target_node_id, spec, role)
+            .await
     }
 
     /// The live principal's active rows (at most 30 bindings per manifest; more only after a

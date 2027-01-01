@@ -1312,6 +1312,11 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   release proves nothing. Anonymous visitors alone cause neither.
 - **The databases must answer (card W-3e).** Right before the release Ruum reads once from every database that the
   app is bound to, at most 10 seconds for all. No answer is the platform's fault, so the try fails and comes again.
+- **A binding to another app is checked as the person who gave it (T-771)**, because the app itself mostly cannot
+  see the other one: a binding to an API (`http` or `events`) stays when that person is in the space now, sees the
+  other app and may give the API now, as at a publish. For a binding that an agent gave, this is the agent's
+  person. Else the watch ends `rollback_blocked`. The issue has one text for every reason and names neither the
+  binding nor the other app.
 - **One visitor's crash never takes an app back.** A release that is down at the end of its window stays live as `rollback_blocked` with the
   reason `failed_check`, and an issue says so. Down means: at the last reading its live instance crashed
   or is unhealthy, or nothing runs since a crash. A crash whose instance was replaced is only counted, and
