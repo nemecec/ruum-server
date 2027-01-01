@@ -221,7 +221,7 @@
       "disposition": "Stop private jobs and recovery, scrub matching diagnostics and keep safe shared schedules and operational counts.",
       "columns": {
         "embedded": ["issue_plan", "reason"],
-        "none": ["app_node_id", "attempts", "checked_at", "claim_token", "claimed_until", "crash_count", "created_at", "deployment_id", "issue_attempts", "issue_node_id", "issue_retry_at", "last_crashed_instance", "migrations_applied", "next_attempt_at", "previous_deployment_id", "published_at", "resolved_at", "rolled_back_to_id", "state", "tenant_id", "unhealthy_count", "watch_until"]
+        "none": ["app_node_id", "attempts", "checked_at", "claim_token", "claimed_until", "crash_count", "created_at", "deployment_id", "issue_attempts", "issue_node_id", "issue_retry_at", "last_crashed_instance", "migrations_applied", "next_attempt_at", "previous_deployment_id", "published_at", "resolved_at", "rolled_back_to_id", "signal", "state", "suggested_at", "suggestion_issue_id", "tenant_id", "unhealthy_count", "watch_until"]
       }
     },
     "app_secret_floors": {

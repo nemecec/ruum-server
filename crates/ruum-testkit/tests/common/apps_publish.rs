@@ -88,6 +88,45 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
+            "the_watch_of_a_publish_needs_edit",
+            [
+                "createApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "getApp"
+            ],
+            "after a second publish, getApp as member (edit) has release_watch with the new live \
+             deployment in the state watching, without a signal, a target or an issue; as \
+             member_view (view) release_watch is null (App.release_watch: callers with edit only)",
+            |cx| {
+                let (app, v2) = two_releases(&cx, "watched").await?;
+                let a = cx.ok(Who::Member, get_app(&cx, &app.id), &[200]).await?;
+                let w = &a["release_watch"];
+                check!(
+                    w["deployment_id"] == v2["id"]
+                        && w["state"] == "watching"
+                        && w["at"].is_string()
+                        && ["signal", "target_deployment_id", "issue_id"]
+                            .iter()
+                            .all(|k| w.get(k).is_some_and(Value::is_null)),
+                    "release_watch of {}: {w}",
+                    v2["id"]
+                );
+                let a = cx
+                    .ok(Who::MemberView, get_app(&cx, &app.id), &[200])
+                    .await?;
+                check!(
+                    a.get("release_watch").is_some_and(Value::is_null),
+                    "member_view (view) sees release_watch: {}",
+                    a["release_watch"]
+                );
+                Ok(())
+            }
+        ),
+        case!(
             "an_agent_publish_waits_for_a_person",
             [
                 "createApp",

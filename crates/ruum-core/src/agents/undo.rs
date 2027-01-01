@@ -581,7 +581,9 @@ async fn invert_held(
         // `undo_action` gives `None`: skipped as irreversible before this point.
         DatabaseGrantRevoked | AppSettingsChanged => return Ok(None),
         // `undo_action` gives `None` (card W-2s).
-        AppDeployed | AppDeploymentFailed | AppRolledBack => return Ok(None),
+        AppDeployed | AppDeploymentFailed | AppRolledBack | AppRollbackSuggested => {
+            return Ok(None);
+        }
         // `undo_action` gives `None` (card B-1).
         AppBindingGranted | AppBindingRevoked => return Ok(None),
         // `undo_action` gives `None`: a rotation is not undone (card W-4).

@@ -3495,6 +3495,81 @@ pub(crate) async fn moved_pages_change_one_address_at_a_time(h: &dyn Harness) {
     );
 }
 
+/// Card W-3s: a suggestion marks a watch once, only for the holder of its claim, only in its
+/// tenant and only while the setting is on; the state and the claim stay.
+pub(crate) async fn a_rollback_suggestion_is_a_mark_of_its_tenant(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let ca = ctx(a, ua);
+    let node = h.app_node(a, ua).await;
+    s.insert_app(&ca, app(node, &unique("rb-hint")))
+        .await
+        .unwrap();
+    assert!(s.latest_rollback_watch(a, node).await.unwrap().is_none());
+    let mut live = Vec::new();
+    for _ in 0..3 {
+        let d = deployment(node, Environment::Live, DeploymentState::Live);
+        let id = d.id;
+        let release = Release {
+            kind: ReleaseKind::Publish,
+            expected_live: live.last().copied(),
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        s.release(&ca, d, release).await.unwrap();
+        live.push(id);
+    }
+    let d = live[2];
+    let latest = s.latest_rollback_watch(a, node).await.unwrap().unwrap();
+    assert_eq!(latest.deployment_id, d);
+    assert!(s.latest_rollback_watch(b, node).await.unwrap().is_none());
+
+    let now = crate::now().replace_nanosecond(0).unwrap();
+    let plan = serde_json::json!({"kind": "suggested"});
+    let hint = RollbackSuggestion {
+        signal: RollbackSignal::ErrorRate,
+        target: Some(live[1]),
+        blocked_by: Some(SuggestionBlock::NoDataBefore),
+        plan: &plan,
+    };
+    let claim = Some(Uuid::now_v7());
+    // Another tenant, a claim that the watch does not hold, a watch that ended.
+    assert!(!s.suggest_rollback(b, d, None, now, hint).await.unwrap());
+    assert!(!s.suggest_rollback(a, d, claim, now, hint).await.unwrap());
+    assert!(
+        !s.suggest_rollback(a, live[1], None, now, hint)
+            .await
+            .unwrap()
+    );
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!((w.suggested_at, w.signal, w.issue_plan), (None, None, None));
+
+    assert!(s.suggest_rollback(a, d, None, now, hint).await.unwrap());
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!(w.state, RollbackWatchState::Watching);
+    assert_eq!((w.suggested_at, w.claim_token), (Some(now), None));
+    assert_eq!(w.signal.as_deref(), Some("error_rate"));
+    assert_eq!(w.issue_plan, Some(plan.clone()));
+    // Once.
+    let later = now + time::Duration::minutes(1);
+    assert!(!s.suggest_rollback(a, d, None, later, hint).await.unwrap());
+
+    let issue = NodeId::new();
+    s.set_rollback_suggestion_issue(b, d, issue).await.unwrap();
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!((w.suggested_at, w.suggestion_issue_id), (Some(now), None));
+    s.set_rollback_suggestion_issue(a, d, issue).await.unwrap();
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!(
+        (w.suggestion_issue_id, w.issue_node_id),
+        (Some(issue), None)
+    );
+}
+
 /// Card W-3c: `app_gateway_metrics` and `app_rollback_watches` stay in their tenant, ignore
 /// previews/unknown/invalid deltas, create watches only for forward publishes with a previous
 /// live version, and mark replaced deployments `rolled_back` on automatic rollback.
@@ -4566,6 +4641,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     former_addresses_page_by_slug(h).await;
     moved_pages_change_one_address_at_a_time(h).await;
     gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
+    a_rollback_suggestion_is_a_mark_of_its_tenant(h).await;
     rollback_watches_are_taken_fairly(h).await;
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;

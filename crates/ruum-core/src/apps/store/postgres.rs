@@ -5036,6 +5036,96 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
+    async fn suggest_rollback(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Option<Uuid>,
+        now: OffsetDateTime,
+        suggestion: RollbackSuggestion<'_>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The row of the app first, as a release and [`Self::resolve_rollback_watch`] do. A
+        // setting that was turned off after the tick read it gives no suggestion.
+        let app: Option<(NodeId, Value)> = sqlx::query_as(
+            "select a.node_id, a.settings from apps a join app_rollback_watches w \
+             on w.tenant_id = a.tenant_id and w.app_node_id = a.node_id \
+             where a.tenant_id = $1 and w.deployment_id = $2 for share of a",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((app, settings)) = app else {
+            return Ok(false);
+        };
+        if !AppSettings::from_stored(&settings).auto_rollback.enabled {
+            return Ok(false);
+        }
+        let marked = sqlx::query(
+            "update app_rollback_watches \
+             set suggested_at = $3, signal = $4, issue_plan = $5 \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $6 and suggested_at is null",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(now)
+        .bind(suggestion.signal.as_str())
+        .bind(suggestion.plan)
+        .bind(claim)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !marked {
+            return Ok(false);
+        }
+        let ctx = crate::apps::rollback::app_actor_context(tenant, app);
+        append_all(&mut tx, &ctx, app, vec![suggestion.entry(deployment)], now).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn set_rollback_suggestion_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_rollback_watches set suggestion_issue_id = $3 \
+             where tenant_id = $1 and deployment_id = $2",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(issue_node_id.0)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn latest_rollback_watch(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<RollbackWatch>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {ROLLBACK_WATCH_COLUMNS} from app_rollback_watches \
+             where tenant_id = $1 and app_node_id = $2 \
+             order by published_at desc, deployment_id desc limit 1"
+        )))
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(rollback_watch_row).transpose()
+    }
+
     async fn open_release_start(
         &self,
         tenant: TenantId,
@@ -5462,7 +5552,8 @@ const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     previous_deployment_id, published_at, watch_until, migrations_applied, state, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
     issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at, claimed_until, \
-    claim_token, issue_plan, issue_attempts, issue_retry_at";
+    claim_token, issue_plan, issue_attempts, issue_retry_at, suggested_at, signal, \
+    suggestion_issue_id";
 
 /// The due watches of [`AppStore::list_active_rollback_watches`] (`$1` now, `$2` per tenant,
 /// `$3` the limit): each tenant's watches checked longest ago first (at most `$2`), then the
@@ -5511,6 +5602,11 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         issue_plan: r.try_get("issue_plan")?,
         issue_attempts: r.try_get("issue_attempts")?,
         issue_retry_at: r.try_get("issue_retry_at")?,
+        suggested_at: r.try_get("suggested_at")?,
+        signal: r.try_get("signal")?,
+        suggestion_issue_id: r
+            .try_get::<Option<Uuid>, _>("suggestion_issue_id")?
+            .map(NodeId),
     })
 }
 

@@ -910,10 +910,13 @@ impl Memo<'_> {
             return Ok(now && own && self.access.can_edit(node).await?);
         }
         // Reveal requests and reporter decisions belong to report attachments, which need `edit`
-        // on the issue (design 9.7, card X-2).
+        // on the issue (design 9.7, card X-2). A suggestion to go back needs `edit` on the app,
+        // like `App.release_watch` (card W-3s).
         if matches!(
             entry.event,
-            EventType::IssueRevealRequested | EventType::IssueRevealDecided
+            EventType::IssueRevealRequested
+                | EventType::IssueRevealDecided
+                | EventType::AppRollbackSuggested
         ) {
             return Ok(now && self.access.can_edit(node).await?);
         }

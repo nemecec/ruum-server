@@ -95,7 +95,8 @@
 
 use super::store::{
     self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
-    RollbackReason, RollbackWatch, RollbackWatchState,
+    RollbackReason, RollbackSignal, RollbackSuggestion, RollbackWatch, RollbackWatchState,
+    SuggestionBlock,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -322,6 +323,15 @@ impl RollbackTrigger {
         }
     }
 
+    /// The code of the signal (`App.release_watch.signal`).
+    pub fn signal(&self) -> RollbackSignal {
+        match self {
+            RollbackTrigger::ErrorRate { .. } => RollbackSignal::ErrorRate,
+            RollbackTrigger::CrashLoop { .. } => RollbackSignal::Crashes,
+            RollbackTrigger::Unhealthy { .. } => RollbackSignal::Unhealthy,
+        }
+    }
+
     /// `(error_rate_before, error_rate_after)` for `app.rolled_back`.
     pub fn error_rates(&self) -> (Option<f64>, Option<f64>) {
         match self {
@@ -390,6 +400,11 @@ pub enum WatchOutcome {
         issue_node_id: Option<NodeId>,
         trigger: RollbackTrigger,
         reason: String,
+    },
+    /// The window ended and Ruum had suggested to go back (card W-3s): the release stays live, and
+    /// the watch is `rollback_blocked` with the reason [`SUGGESTED`].
+    Suggested {
+        issue_node_id: Option<NodeId>,
     },
 }
 
@@ -476,6 +491,15 @@ pub fn app_actor_context(tenant: TenantId, app: NodeId) -> Context {
 /// Uses prefix `d` (distinct from O-3a's `0`, `e` and `f` prefixes) and matches `^[0-9a-f]{32}$`.
 pub fn rollback_fingerprint(deployment: Uuid) -> String {
     let digest = blake3::hash(format!("ruum.rollback.v1\0{deployment}").as_bytes()).to_hex();
+    format!("d{}", &digest.as_str()[..31])
+}
+
+/// The fingerprint of the issue of a suggestion (card W-3s). It differs from
+/// [`rollback_fingerprint`]: a release that Ruum takes back after a suggestion gets an issue of its
+/// own, and not the one that says "Ruum left it live".
+pub fn suggestion_fingerprint(deployment: Uuid) -> String {
+    let digest =
+        blake3::hash(format!("ruum.rollback.suggestion.v1\0{deployment}").as_bytes()).to_hex();
     format!("d{}", &digest.as_str()[..31])
 }
 
@@ -751,6 +775,8 @@ pub const PASSED_CLEAN: &str = "clean";
 /// The app was down at the last reading of its window. Only a hint, so the release stays live.
 const FAILED_CHECK: &str = "failed_check";
 const NO_PROVEN_RELEASE: &str = "no_proven_release";
+/// The reason of a watch that ended with a suggestion, and the kind of the suggestion's issue.
+pub const SUGGESTED: &str = "suggested";
 /// Why Ruum did not go back, for people.
 const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that the older \
      version ran on the database as it is now. Here it cannot, for one of two reasons. Either the \
@@ -778,9 +804,10 @@ async fn proven(
     ended: OffsetDateTime,
 ) -> Result<bool> {
     if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
-        return Ok(
-            w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
-        );
+        // A server of the release before does not read the mark and lets such a watch pass.
+        return Ok(w.state == RollbackWatchState::Passed
+            && w.reason.as_deref() == Some(PASSED_CLEAN)
+            && w.suggested_at.is_none());
     }
     Ok(row
         .published_at
@@ -913,6 +940,11 @@ async fn decide(
         return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     };
 
+    // A suggestion whose issue could not be opened gets it on a later tick.
+    if watch.suggested_at.is_some() && watch.suggestion_issue_id.is_none() {
+        open_suggestion_issue(services, watch, &IssuePlan::of_suggestion(watch)).await;
+    }
+
     // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
     // runtime is read at every evaluation, also the one after the window that lets the watch
     // pass: a failed read is an error (tried again, then given up with an issue), so a sandbox
@@ -951,6 +983,9 @@ async fn decide(
 
     let Some(trigger) = trigger else {
         if now >= watch.watch_until {
+            if watch.suggested_at.is_some() {
+                return outcome(end_suggested(services, watch, now).await);
+            }
             if let Some(hint) = runtime_signal {
                 return blocked(services, watch, hint, Block::LeftLive, None, now)
                     .await
@@ -1264,6 +1299,111 @@ async fn blocked(
     }
 }
 
+/// Suggests to go back (card W-3s): marks the watch, writes `app.rollback_suggested` and opens the
+/// issue of the suggestion. At most once per watch, and never while the automatic rollback of the
+/// app is off. The watch goes on, so a later proof still takes the release back.
+pub async fn suggest(
+    services: &Services,
+    watch: &RollbackWatch,
+    trigger: &RollbackTrigger,
+    target: Option<Uuid>,
+    blocked_by: Option<SuggestionBlock>,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    if watch.suggested_at.is_some() {
+        return Ok(WatchOutcome::StillWatching);
+    }
+    let mut plan = IssuePlan::new(IssueKind::Suggested { blocked_by }, Some(trigger), watch);
+    plan.restored_from = target;
+    let value = plan.value()?;
+    let marked = services
+        .apps
+        .store()
+        .suggest_rollback(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            now,
+            RollbackSuggestion {
+                signal: trigger.signal(),
+                target,
+                blocked_by,
+                plan: &value,
+            },
+        )
+        .await?;
+    if marked {
+        open_suggestion_issue(services, watch, &plan).await;
+    }
+    Ok(WatchOutcome::StillWatching)
+}
+
+/// Opens the issue of a suggestion while the watch goes on. A failure is logged and never fails the
+/// evaluation: the next tick tries again.
+async fn open_suggestion_issue(services: &Services, watch: &RollbackWatch, plan: &IssuePlan) {
+    let opened = async {
+        if let Some(issue) = open_rollback_issue(services, watch, plan).await? {
+            services
+                .apps
+                .store()
+                .set_rollback_suggestion_issue(watch.tenant_id, watch.deployment_id, issue)
+                .await?;
+        }
+        Ok::<_, Error>(())
+    };
+    let failed = match tokio::time::timeout(ISSUE_TIMEOUT, opened).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "it took too long".to_string(),
+    };
+    tracing::warn!(
+        target: "ruum::apps",
+        tenant = %watch.tenant_id,
+        app = %watch.app_node_id,
+        deployment = %watch.deployment_id,
+        error = %failed,
+        "could not open the issue of a suggested rollback; the next tick tries again"
+    );
+}
+
+/// Ends a watch whose window is over and that has a suggestion: `rollback_blocked` with the reason
+/// [`SUGGESTED`]. Its issue is the issue of the suggestion.
+async fn end_suggested(
+    services: &Services,
+    watch: &RollbackWatch,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    let store = services.apps.store();
+    // Read again: this tick may just have opened the issue.
+    let issue = store
+        .get_rollback_watch(watch.tenant_id, watch.deployment_id)
+        .await?
+        .and_then(|w| w.suggestion_issue_id);
+    let plan = IssuePlan::of_suggestion(watch);
+    // A release that failed after the suggestion left its own plan.
+    plan.store(services, watch).await?;
+    if !store
+        .resolve_rollback_watch(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            RollbackWatchState::RollbackBlocked,
+            now,
+            Some(SUGGESTED),
+            issue,
+            None,
+        )
+        .await?
+    {
+        return Ok(WatchOutcome::Superseded);
+    }
+    let issue_node_id = match issue {
+        Some(id) => Some(id),
+        None => open_issue_and_link(services, watch, &plan).await,
+    };
+    Ok(WatchOutcome::Suggested { issue_node_id })
+}
+
 /// Gives up on a watch past [`RELEASE_DEADLINE`] instead of a release: the watch becomes
 /// `rollback_blocked` with the `gave_up` issue (when this tick still holds its claim).
 async fn give_up_release(
@@ -1394,6 +1534,10 @@ enum IssueKind<'a> {
     RollbackBlocked {
         reason: &'a str,
     },
+    /// Ruum left the release live and suggests to go back (card W-3s).
+    Suggested {
+        blocked_by: Option<SuggestionBlock>,
+    },
     /// The watcher could not read the signals or finish its tries before its deadline.
     GaveUp {
         reason: &'a str,
@@ -1405,8 +1549,8 @@ enum IssueKind<'a> {
 /// It holds IDs, counts, migration names and the signal summary: never visitor input.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct IssuePlan {
-    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`
-    /// or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
+    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`,
+    /// `suggested` or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
     /// kind it does not know.
     kind: String,
     /// What happened, for the title.
@@ -1425,6 +1569,9 @@ struct IssuePlan {
     skipped: Vec<Uuid>,
     #[serde(default)]
     new_deployment: Option<Uuid>,
+    /// The code of the signal ([`RollbackSignal`]), for `App.release_watch`.
+    #[serde(default)]
+    signal_code: Option<String>,
 }
 
 impl IssuePlan {
@@ -1449,6 +1596,7 @@ impl IssuePlan {
             restored_from: None,
             skipped: Vec::new(),
             new_deployment: None,
+            signal_code: trigger.map(|t| t.signal().as_str().to_owned()),
         };
         match kind {
             IssueKind::RolledBack {
@@ -1481,6 +1629,10 @@ impl IssuePlan {
             IssueKind::RollbackBlocked { reason } => {
                 plan.kind = "rollback_blocked".into();
                 plan.reason = Some(reason.into());
+            }
+            IssueKind::Suggested { blocked_by } => {
+                plan.kind = SUGGESTED.into();
+                plan.reason = blocked_by.map(|b| b.as_str().to_owned());
             }
             IssueKind::GaveUp { reason } => {
                 plan.kind = "gave_up".into();
@@ -1519,6 +1671,9 @@ impl IssuePlan {
             RollbackWatchState::RollbackBlocked if reason.starts_with("the watcher gave up") => {
                 IssueKind::GaveUp { reason }
             }
+            RollbackWatchState::RollbackBlocked if reason == SUGGESTED => {
+                return Some(Self::of_suggestion(watch));
+            }
             RollbackWatchState::RollbackBlocked => IssueKind::RollbackBlocked { reason },
             _ => return None,
         };
@@ -1546,11 +1701,47 @@ impl IssuePlan {
         Some(plan)
     }
 
+    /// The plan of the suggestion of `watch`, or one made from its signal (a release that failed
+    /// after the suggestion stored its own plan).
+    fn of_suggestion(watch: &RollbackWatch) -> Self {
+        if let Some(plan) = watch
+            .issue_plan
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<IssuePlan>(v.clone()).ok())
+            .filter(|p| p.kind == SUGGESTED)
+        {
+            return plan;
+        }
+        let mut plan = IssuePlan::new(IssueKind::Suggested { blocked_by: None }, None, watch);
+        plan.signal_code = watch.signal.clone();
+        let (what, signal) = match watch.signal.as_deref() {
+            Some("error_rate") => (
+                "high 5xx error rate after publish",
+                "more visitors got a server error (5xx) than before the publish",
+            ),
+            Some("crashes") => ("live app crashed after publish", "the live sandbox crashed"),
+            Some("unhealthy") => (
+                "live health checks failed after publish",
+                "the live sandbox failed its health checks",
+            ),
+            _ => (
+                "a problem after publish",
+                "a server-side signal crossed its threshold",
+            ),
+        };
+        plan.what = what.into();
+        plan.signal = signal.into();
+        plan
+    }
+
+    fn value(&self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|e| Error::Internal(format!("the issue plan: {e}")))
+    }
+
     /// Stores the plan on the watch while it still watches and the tick's claim on it holds
     /// (`watch` is the watch as the tick claimed it).
     async fn store(&self, services: &Services, watch: &RollbackWatch) -> Result<()> {
-        let value = serde_json::to_value(self)
-            .map_err(|e| Error::Internal(format!("the issue plan: {e}")))?;
+        let value = self.value()?;
         services
             .apps
             .store()
@@ -1611,7 +1802,11 @@ async fn open_rollback_issue(
     plan: &IssuePlan,
 ) -> Result<Option<NodeId>> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
-    let fp = rollback_fingerprint(watch.deployment_id);
+    let fp = if plan.kind == SUGGESTED {
+        suggestion_fingerprint(watch.deployment_id)
+    } else {
+        rollback_fingerprint(watch.deployment_id)
+    };
     if let Some(existing) = services
         .issues
         .store()
@@ -1723,6 +1918,39 @@ async fn open_rollback_issue(
                 watch.deployment_id,
             );
             (title, "AutoRollbackBlocked", "high", body)
+        }
+        SUGGESTED => {
+            let title = format!("The new version has a problem; you can go back: {what}");
+            let why = match plan.reason.as_deref() {
+                Some("migration") => {
+                    " The schema of a database of the app changed after the older version was live, \
+                     so check first that it works with the database as it is now."
+                }
+                Some(NO_PROVEN_RELEASE) => {
+                    " No version that was live in the 24 hours before this publish is known to work."
+                }
+                Some("no_data_before") => {
+                    " Fewer than five people used the app in the hour before the publish, so Ruum \
+                     cannot tell whether the errors are new."
+                }
+                _ => "",
+            };
+            let advice = plan.restored_from.map_or_else(
+                || "roll back to a version that works, or publish a fix".to_string(),
+                |id| {
+                    format!(
+                        "roll back (the last version known to work is `{id}`), or publish a fix"
+                    )
+                },
+            );
+            let body = format!(
+                "Deployment `{}` has a problem since its publish. Ruum left it live, because what \
+                 it saw does not prove that the new version is broken for everybody.{why}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 Open the app and read the logs of the deployment. If it does not work, {advice}.",
+                watch.deployment_id,
+            );
+            (title, "AutoRollbackSuggested", "high", body)
         }
         "gave_up" => {
             let title = "Automatic rollback stopped watching after publish".to_string();
@@ -2133,6 +2361,16 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     "automatic rollback could not restore previous release"
                 );
             }
+            Checked::Outcome(WatchOutcome::Suggested { .. }) => {
+                round.rollback_blocked += 1;
+                tracing::warn!(
+                    target: "ruum::apps",
+                    tenant = %watch.tenant_id,
+                    app = %watch.app_node_id,
+                    deployment = %watch.deployment_id,
+                    "a release with a problem stays live; a person was asked to look"
+                );
+            }
             Checked::Failed { gave_up } => {
                 round.errors += 1;
                 if gave_up {
@@ -2171,6 +2409,66 @@ pub async fn run_watcher(services: Services, every: Duration) {
         if let Err(e) = evaluate_once(&services, &cfg).await {
             tracing::warn!(target: "ruum::apps", error = %e, "the automatic rollback watcher failed");
         }
+    }
+}
+
+/// `App.release_watch` (card W-3s): what the watch of the last publish found. IDs and codes only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ReleaseWatch {
+    pub deployment_id: Uuid,
+    pub state: &'static str,
+    pub signal: Option<String>,
+    pub target_deployment_id: Option<Uuid>,
+    pub issue_id: Option<NodeId>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+impl ReleaseWatch {
+    /// The view of `watch` while `live` is the live deployment of its app. `None` when it has
+    /// nothing to say: it passed, or another version went live since.
+    pub(super) fn of(watch: &RollbackWatch, live: Uuid) -> Option<Self> {
+        let (state, current) = match watch.state {
+            RollbackWatchState::Watching if watch.suggested_at.is_some() => {
+                (SUGGESTED, watch.deployment_id)
+            }
+            RollbackWatchState::RollbackBlocked if watch.reason.as_deref() == Some(SUGGESTED) => {
+                (SUGGESTED, watch.deployment_id)
+            }
+            RollbackWatchState::Watching
+            | RollbackWatchState::MigrationBlocked
+            | RollbackWatchState::RollbackBlocked => (watch.state.as_str(), watch.deployment_id),
+            RollbackWatchState::RolledBack => (watch.state.as_str(), watch.rolled_back_to_id?),
+            RollbackWatchState::Passed | RollbackWatchState::Superseded => return None,
+        };
+        if current != live {
+            return None;
+        }
+        // A watch without a mark that still watches can hold the plan of a release that failed.
+        let plan = match (state, IssuePlan::of(watch)) {
+            (SUGGESTED, _) => Some(IssuePlan::of_suggestion(watch)),
+            ("watching", _) => None,
+            (_, plan) => plan,
+        };
+        let signal = plan
+            .as_ref()
+            .and_then(|p| p.signal_code.clone())
+            // A watch that a server of the release before ended.
+            .or_else(|| watch.reason.clone().filter(|r| r == "error_rate"));
+        Some(Self {
+            deployment_id: watch.deployment_id,
+            state,
+            signal,
+            target_deployment_id: plan.and_then(|p| p.restored_from),
+            // The issue of a suggestion never stands for the issue of a later end.
+            issue_id: watch
+                .issue_node_id
+                .or(watch.suggestion_issue_id.filter(|_| state == SUGGESTED)),
+            at: watch
+                .resolved_at
+                .or(watch.suggested_at)
+                .unwrap_or(watch.published_at),
+        })
     }
 }
 
