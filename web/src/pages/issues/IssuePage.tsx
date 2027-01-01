@@ -7,11 +7,14 @@
 import { useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router'
 import { RuumApiError } from '../../api/client'
+import { retryable } from '../../api/errors'
 import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
+import { useNavPlace } from '../../app/navPlace'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
+import { FailedPage } from '../../components/FailedPage'
 import { formatDate, formatDay, formatNumber, formatShortDate, formatWhen, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
@@ -92,13 +95,35 @@ import { IssueAssigneeText, IssueFieldValue, IssueSourceText, IssueStatusBadges,
 export function IssuePage() {
   const { issueId = '' } = useParams()
   const { tenant } = useTenant()
+  // Each issue on its own: an issue that fails never shows the data of the one before.
+  return <IssueResource key={`${tenant.id}/${issueId}`} issueId={issueId} tenantId={tenant.id} />
+}
 
-  const state = useApi(() => getIssue(issueId), [tenant.id, issueId])
-
+function IssueResource({ issueId, tenantId }: { issueId: string; tenantId: string }) {
+  const state = useApi(() => getIssue(issueId), [tenantId, issueId])
+  // A failed reload keeps the issue on the page, as on the pages of an app and a database.
+  const stale = state.data !== undefined && Boolean(state.error) && retryable(state.error)
+  if (state.error && !stale)
+    return (
+      <FailedPage
+        crumbs={
+          <Breadcrumbs>
+            <Crumb>
+              <Link to={issuesPath(tenantId)}>{t('issues.title')}</Link>
+            </Crumb>
+          </Breadcrumbs>
+        }
+        error={state.error}
+        onRetry={state.reload}
+      />
+    )
   return (
-    <Loaded state={state} skeleton={5}>
-      {(issue) => <IssueDetail key={`${issue.node.id}:${issue.node.revision}`} issue={issue} tenantId={tenant.id} onReload={state.reload} />}
-    </Loaded>
+    <>
+      <ErrorNote error={stale ? state.error : undefined} onRetry={state.reload} />
+      <Loaded state={{ ...state, error: undefined }} skeleton={5}>
+        {(issue) => <IssueDetail key={`${issue.node.id}:${issue.node.revision}`} issue={issue} tenantId={tenantId} onReload={state.reload} />}
+      </Loaded>
+    </>
   )
 }
 
@@ -140,6 +165,8 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
   )
 
   const appName = contextApi.data?.appName
+  // The same place as the first breadcrumb: an app that the person cannot open is not named.
+  useNavPlace(appId && appName ? 'apps' : null)
   const ancestors = contextApi.data?.ancestors ?? []
   const parentFolders = ancestors.filter((a) => a.id !== issue.node.id)
   const assignees = assigneesApi.data ?? []

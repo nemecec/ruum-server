@@ -36,7 +36,11 @@ export async function loadAncestors(folder: Node): Promise<Node[]> {
  * A folder and its breadcrumbs. Without `folderId` it is the root of the tenant; when the user
  * cannot see the root (a guest), `folder` is `null` and the page shows what is shared instead.
  */
-export async function loadFolder(folderId: string | undefined): Promise<{ folder: Node | null; ancestors: Node[] }> {
+export async function loadFolder(
+  folderId: string | undefined,
+  /** Told the folder before its parents are read: the title is known also when they fail. */
+  onFolder?: (folder: Node) => void,
+): Promise<{ folder: Node | null; ancestors: Node[] }> {
   let folder: Node
   if (folderId) {
     folder = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: folderId } } }))
@@ -48,7 +52,33 @@ export async function loadFolder(folderId: string | undefined): Promise<{ folder
       throw e
     }
   }
+  onFolder?.(folder)
   return { folder, ancestors: await loadAncestors(folder) }
+}
+
+/** Why the folder of an address did not load. The address may have moved on since: compare `folderId`. */
+export class FolderError extends Error {
+  readonly folderId: string | undefined
+  /** The folder, when only its parents failed. */
+  readonly folder: Node | undefined
+  override readonly cause: unknown
+
+  constructor(folderId: string | undefined, folder: Node | undefined, cause: unknown) {
+    super('The folder did not load.')
+    this.folderId = folderId
+    this.folder = folder
+    this.cause = cause
+  }
+}
+
+/** `loadFolder` for a page: an error says which folder it belongs to. */
+export async function openFolder(folderId: string | undefined): Promise<{ folder: Node | null; ancestors: Node[] }> {
+  let folder: Node | undefined
+  try {
+    return await loadFolder(folderId, (f) => (folder = f))
+  } catch (cause) {
+    throw new FolderError(folderId, folder, cause)
+  }
 }
 
 /** One page of the children of a folder. */

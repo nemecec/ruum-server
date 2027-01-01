@@ -9,7 +9,7 @@ import {
   type FormEventHandler,
   type ReactNode,
 } from 'react'
-import { NavLink } from 'react-router'
+import { Link, NavLink, useMatch } from 'react-router'
 import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
@@ -140,13 +140,17 @@ export function NavList({ end, children }: { end?: boolean; children: ReactNode 
   return <ul className={cx('ui-nav-list', end && 'ui-nav-list-end')}>{children}</ul>
 }
 
-/** A navigation link; the current page has `aria-current="page"` and the selected look. */
-export function NavItem({ to, onClick, children }: { to: string; onClick?: () => void; children: ReactNode }) {
+/**
+ * A navigation link; the current page has `aria-current="page"` and the selected look. It is the
+ * current one when the address is `to` or below it, or when the page says so (`current`).
+ */
+export function NavItem({ to, current, onClick, children }: { to: string; current?: boolean; onClick?: () => void; children: ReactNode }) {
+  const under = useMatch({ path: to, end: false }) !== null
   return (
     <li>
-      <NavLink to={to} className="ui-nav-item" onClick={onClick}>
+      <Link to={to} className="ui-nav-item" aria-current={under || current ? 'page' : undefined} onClick={onClick}>
         {children}
-      </NavLink>
+      </Link>
     </li>
   )
 }

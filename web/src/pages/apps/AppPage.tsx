@@ -8,6 +8,7 @@ import { Link, useNavigate, useParams } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
+import { FailedPage } from '../../components/FailedPage'
 import { formatDate, formatWhen, formatWhenInline } from '../../components/format'
 import {
   Actions,
@@ -69,8 +70,31 @@ import { IssueStatusBadges } from '../issues/IssueValue'
 
 export function AppPage() {
   const { appId = '', tab = 'overview', approvalId } = useParams()
+  // Each app on its own: an app that fails never shows the data of the one before.
+  return <AppResource key={appId} appId={appId} tab={tab} approvalId={approvalId} />
+}
+
+function AppResource({ appId, tab, approvalId }: { appId: string; tab: string; approvalId?: string }) {
   const { tenant } = useTenant()
   const state = useAppData(appId)
+  if (state.error) {
+    const title = state.knownApp && shownName(state.knownApp.node.name)
+    return (
+      <FailedPage
+        crumbs={
+          <Breadcrumbs>
+            <Crumb>
+              <Link to={tenantPath(tenant.id, 'apps')}>{t('apps.title')}</Link>
+            </Crumb>
+            {title && <CurrentCrumb>{title}</CurrentCrumb>}
+          </Breadcrumbs>
+        }
+        title={title}
+        error={state.error}
+        onRetry={state.reload}
+      />
+    )
+  }
   return (
     <Loaded state={state} skeleton={4}>
       {(data) => (

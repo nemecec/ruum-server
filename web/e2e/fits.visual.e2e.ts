@@ -78,7 +78,6 @@ async function longNames(page: Page) {
 
 async function show(page: Page, path: string) {
   await page.goto(path)
-  // The item page has only the h2 of its details panel.
   await expect(page.locator('main :is(h1, h2)').first()).toBeVisible()
   await page.waitForLoadState('networkidle')
   await expect(page.locator('.ui-skeleton, .ui-loading')).toHaveCount(0)

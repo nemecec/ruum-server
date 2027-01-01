@@ -17,6 +17,7 @@ import {
   EmptyState,
   ErrorNote,
   Field,
+  IconButton,
   List,
   ListRow,
   Menu,
@@ -36,9 +37,14 @@ import { downloadNode, refreshNode, type Node } from './api'
 import { NameDialog } from './dialogs'
 import { t, type MessageKey } from '../../i18n'
 
-/** Version history of a file: download, name, compare, restore (journeys J4). */
-export function VersionsPanel(props: { node: Node; onClose: () => void; onRestored: () => void }) {
+/**
+ * Version history of a file: download, name, compare, restore (journeys J4). `onClose` goes back to
+ * the details. In the details panel `onClosePanel` closes the whole panel, with the same X as the
+ * details. Without it this is the item page, and the title is the main heading.
+ */
+export function VersionsPanel(props: { node: Node; onClose: () => void; onClosePanel?: () => void; onRestored: () => void }) {
   const { node } = props
+  const Title = props.onClosePanel ? 'h2' : 'h1'
   const { toast } = useToast()
   const [error, setError] = useState<unknown>()
   const [compare, setCompare] = useState<Schemas['Version'] | null>(null)
@@ -93,14 +99,18 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
     })
   }
 
+  const back = (
+    <Button size="sm" onClick={props.onClose}>
+      {t('versions.back')}
+    </Button>
+  )
   return (
     <Stack as="section" gap={4} aria-labelledby="versions-title">
       <Toolbar>
-        <h2 id="versions-title">{t('versions.title', { name: shownName(node.name) })}</h2>
-        <Button size="sm" onClick={props.onClose}>
-          {t('versions.back')}
-        </Button>
+        <Title id="versions-title">{t('versions.title', { name: shownName(node.name) })}</Title>
+        {props.onClosePanel ? <IconButton icon="close" label={t('details.close')} onClick={props.onClosePanel} /> : back}
       </Toolbar>
+      {props.onClosePanel && <Actions align="start">{back}</Actions>}
       <ErrorNote error={error} />
       {naming && (
         <NameDialog

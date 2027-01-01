@@ -279,7 +279,10 @@ Trash, Agents; Space settings at the end for admins. Main region. Optional detai
 panel and toast region fixed at the bottom right. Offline banner under the top bar.
 
 **States.** Current page: the nav item has `--color-primary-soft` background, `--color-primary`
-text, a 3 px left bar, and `aria-current="page"`. Offline: the banner (`--color-warning-soft`)
+text, a 3 px left bar, and `aria-current="page"`. A page whose address is not under a nav item
+says where it belongs (`useNavPlace`), the same place as its first breadcrumb: "Files" for a
+database and an item, "Shared with me" when the person cannot open the folder, "Apps" for an issue
+of an app. Offline: the banner (`--color-warning-soft`)
 pushes the content down; it does not cover it. Session ended: a dialog (see 4.12).
 
 **Accessibility.** Landmarks: `header`, `nav aria-label="Main"`, `main`, `aside
@@ -307,7 +310,10 @@ collapse the middle into "..." (a menu with the hidden crumbs) when the row is f
 
 **States.** Top level: one crumb "Files", hidden visually because the h1 says "Files". Shared
 folder without access to its parents: the first crumb is "Shared with me", then the shared
-folder. Link visitor: the first crumb is the shared folder.
+folder. Link visitor: the first crumb is the shared folder. Item page and database page: the
+folders that the person can open, then the name; when they can open none, "Shared with me", then the
+name (`ItemCrumbs`). A folder that the person cannot open is never named or hinted at. When the
+server does not say whether they can, the first crumb is "Files".
 
 **Accessibility.** `nav aria-label="Breadcrumbs"` with an ordered list; the separators are CSS,
 not text.
@@ -400,7 +406,7 @@ dropped folder keeps its subfolders (4.0 R3).
 
 ### 4.7 Item details panel
 
-**Anatomy.** Title (the name, h2) and close button. Tabs: "Details", "Versions" (files). The
+**Anatomy.** Title (the name, h2; h1 on the item page) and close button. Tabs: "Details", "Versions" (files). The
 Details tab: a large type icon or image preview; the primary actions as a button row: "Download"
 (primary) and "Share"; then "View" (opens the file; not "Preview", which names the app preview,
 `copy.md` 2.1), "Rename", "Move", "Move to trash" in a "More" menu on narrow panels; facts: Kind, Size, Changed (when and who), Created, Where (path, linked), "Your
@@ -457,7 +463,8 @@ reverse); "Turn off" a link asks for confirmation (it cannot be reversed).
 
 ### 4.9 Version panel and compare view
 
-**Version panel anatomy.** In the details panel tab "Versions". Groups by day ("Today",
+**Version panel anatomy.** In the details panel tab "Versions". The title has the same close button
+as the details, and "Back to details" stands under it; closing returns focus to the row. Groups by day ("Today",
 "Yesterday", "5 Nov 2026"). A row: time ("14:00", absolute date in a tooltip), who ("Liis Tamm",
 or the agent mark and "Claude Desktop (agent of Liis Tamm)"), size change ("+2 KB"), the version name as a badge if
 any, "Restored from 5 Nov, 14:00" if so, "Current" badge on the current version. Row actions:
@@ -671,6 +678,13 @@ optional action: Info (`--color-primary-soft`), Success (`--color-success-soft`)
 failed to load or a form that failed to save; it names the problem and the next step, and shows
 "Try again" when that can help. A small "Details" disclosure shows the error code and request ID
 for support, in mono.
+
+**A page that failed** (`FailedPage`, card UXWALK2). The page of one thing (an app, a database, a
+folder, an issue) whose first read fails keeps its breadcrumbs, at least the way back to the list,
+and its title when the page knows it. It has one note with one "Try again", which reads
+everything again. A title of something that the person may not open is never shown. When a later read
+fails, the page keeps its content and the note stands above it. A page with more than one list shows
+one note when they fail together.
 
 **Accessibility.** Error notes that appear after an action use `role="alert"`; notes present
 on load have no role. Never show the raw API message to people (see `copy.md`, section 4).
