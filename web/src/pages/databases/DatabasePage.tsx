@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, Navigate, useParams, useSearchParams } from 'react-router'
-import { RuumApiError, type Schemas } from '../../api/client'
+import { RuumApiError } from '../../api/client'
+import { retryable } from '../../api/errors'
 import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
+import { FailedPage } from '../../components/FailedPage'
 import { formatBytes, formatTime } from '../../components/format'
 import { t, tr } from '../../i18n'
-import { Badge, Breadcrumbs, Crumb, CurrentCrumb, EmptyState, ErrorNote, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
+import { Badge, EmptyState, ErrorNote, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
 import { NotFoundPage } from '../NotFound'
-import { loadAncestors } from '../files/api'
+import { isNoAccess, loadAncestors } from '../files/api'
+import { ItemCrumbs } from '../files/ItemCrumbs'
 import { AgentAccess } from './AgentAccess'
 import { FailedCopy } from './FailedCopy'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
@@ -48,8 +51,8 @@ function DatabaseResource({ nodeId, tenantId, tab }: { nodeId: string; tenantId:
   if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenantId} nodeId={nodeId} />
   if (database.error instanceof RuumApiError && database.error.status === 403) return <NoPermission />
 
-  const stale = database.data !== undefined && Boolean(database.error) &&
-    (!(database.error instanceof RuumApiError) || [408, 429].includes(database.error.status) || database.error.status >= 500)
+  const stale = database.data !== undefined && Boolean(database.error) && retryable(database.error)
+  if (database.error && !stale) return <DatabaseFailed tenantId={tenantId} nodeId={nodeId} error={database.error} onRetry={database.reload} />
   return (
     <PageBody>
       <ErrorNote error={stale ? database.error : undefined} onRetry={database.reload} />
@@ -57,6 +60,31 @@ function DatabaseResource({ nodeId, tenantId, tab }: { nodeId: string; tenantId:
         {(db) => <DatabaseView key={db.node.id} db={db} tab={tab} tenantId={tenantId} reloadDatabase={database.reload} />}
       </Loaded>
     </PageBody>
+  )
+}
+
+/**
+ * The database did not answer. Its name and folders come from the file tree, which often still does;
+ * when it does not either, the page keeps the way back to Files.
+ */
+function DatabaseFailed({ tenantId, nodeId, error, onRetry }: { tenantId: string; nodeId: string; error: unknown; onRetry: () => void }) {
+  const known = useApi(async () => {
+    const node = await getNode(tenantId, nodeId)
+    return { node, folders: (await loadAncestors(node).catch(() => undefined))?.slice(0, -1) }
+  }, [tenantId, nodeId])
+  // An item that the person may not open (any more) is not named.
+  const seen = isNoAccess(known.error) ? undefined : known.data
+  const name = seen?.node.name
+  return (
+    <FailedPage
+      crumbs={<ItemCrumbs folders={seen?.folders} failed={!seen?.folders} name={name} />}
+      title={name && shownName(name)}
+      error={error}
+      onRetry={() => {
+        onRetry()
+        known.reload()
+      }}
+    />
   )
 }
 
@@ -102,7 +130,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
   const own = ctx.agents.filter((a) => a.owner_id === meId)
   return (
     <>
-      <DatabaseCrumbs chain={ancestors.data ?? []} />
+      <ItemCrumbs folders={ancestors.data?.slice(0, -1)} failed={Boolean(ancestors.error)} name={db.node.name} />
       <Toolbar>
         <h1>{shownName(db.node.name)}</h1>
         <Badge tone={statusTone[db.status.state]}>{statusWord(db.status.state)}</Badge>
@@ -173,24 +201,6 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
   )
 }
 
-/** The folders above the database, then the database itself (design-system 4.3). */
-function DatabaseCrumbs({ chain }: { chain: Schemas['Node'][] }) {
-  return (
-    <Breadcrumbs hidden={chain.length < 2}>
-      {chain.map((a, i) => {
-        const label = a.parent_id ? a.name : t('shell.nav.files')
-        return i === chain.length - 1 ? (
-          <CurrentCrumb key={a.id}>{label}</CurrentCrumb>
-        ) : (
-          <Crumb key={a.id}>
-            <Link to={a.parent_id ? tenantPath(a.tenant_id, 'files', a.id) : tenantPath(a.tenant_id, 'files')}>{label}</Link>
-          </Crumb>
-        )
-      })}
-    </Breadcrumbs>
-  )
-}
-
 /** What a state other than Ready means, in words (copy.md 3.8, "Status"). */
 function StatusLine({ db }: { db: Database }) {
   const name = db.node.name
@@ -241,6 +251,7 @@ function NotADatabase({ tenantId, nodeId }: { tenantId: string; nodeId: string }
     return <Navigate to={n.kind === 'folder' ? tenantPath(n.tenant_id, 'files', n.id) : tenantPath(n.tenant_id, 'item', n.id)} replace />
   }
   if (node.error instanceof RuumApiError && node.error.status === 403) return <NoPermission />
+  if (node.error && retryable(node.error)) return <FailedPage crumbs={<ItemCrumbs failed />} error={node.error} onRetry={node.reload} />
   if (node.error) return <NotFoundPage inShell />
   return (
     <PageBody>

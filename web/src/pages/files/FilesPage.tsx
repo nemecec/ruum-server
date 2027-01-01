@@ -6,6 +6,7 @@ import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { useSession } from '../../app/useSession'
+import { FailedPage } from '../../components/FailedPage'
 import { formatBytes, formatDate, formatWhen } from '../../components/format'
 import {
   Actions,
@@ -48,10 +49,12 @@ import {
 import {
   appsIn,
   findFilesByName,
+  FolderError,
   isAppNode,
+  isNoAccess,
   listChildren,
   listSharedWithMe,
-  loadFolder,
+  openFolder,
   moveNodes,
   nameKey,
   newVersionTarget,
@@ -86,6 +89,45 @@ import { dropEntries, entriesFromDrop, entriesFromPicker } from '../../upload/fo
  */
 type Pending = { files: File[]; folder: Node; existing: Map<string, Node>; again: boolean }
 
+/**
+ * A folder that did not load. Its name and its parents are known when the person came from the folder
+ * above or below it (`before`, `beforeItems`); else the page keeps the way back to Files.
+ */
+function FolderFailed(props: { folderId?: string; failure: FolderError; before: Node[]; beforeItems: Node[]; onRetry: () => void }) {
+  const { folderId, failure, before } = props
+  const { tenant } = useTenant()
+  const files = <Link to={tenantPath(tenant.id, 'files')}>{t('shell.nav.files')}</Link>
+  let chain: Node[] = []
+  // A folder that the person may not open (any more) is not named.
+  if (folderId && !isNoAccess(failure.cause)) {
+    const at = before.findIndex((n) => n.id === folderId)
+    const child = failure.folder ?? props.beforeItems.find((n) => n.id === folderId)
+    if (at >= 0) chain = before.slice(0, at + 1)
+    else if (child) chain = child.parent_id === before.at(-1)?.id ? [...before, child] : [child]
+  }
+  const folder = chain.at(-1)
+  const title = !folderId || folder?.parent_id === null ? t('shell.nav.files') : folder && shownName(folder.name)
+  return (
+    <FailedPage
+      crumbs={
+        folderId && folder?.parent_id !== null ? (
+          <Breadcrumbs>
+            {/* The chain of a shared folder starts at that folder; the way back is Files all the same. */}
+            {chain[0]?.parent_id !== null && <Crumb>{files}</Crumb>}
+            {chain.slice(0, -1).map((a) => (
+              <Crumb key={a.id}>{a.parent_id ? <Link to={tenantPath(tenant.id, 'files', a.id)}>{shownName(a.name)}</Link> : files}</Crumb>
+            ))}
+            {title && <CurrentCrumb>{title}</CurrentCrumb>}
+          </Breadcrumbs>
+        ) : null
+      }
+      title={title}
+      error={failure.cause}
+      onRetry={props.onRetry}
+    />
+  )
+}
+
 /** The file browser: one folder, its breadcrumbs, its children and the details of one child. */
 export function FilesPage() {
   const { folderId } = useParams()
@@ -112,7 +154,7 @@ export function FilesPage() {
   const [trashAsk, setTrashAsk] = useState<{ nodes: Node[]; apps: Node[] } | null>(null)
   const uploads = useUploads()
 
-  const state = useApi(() => loadFolder(folderId), [folderId])
+  const state = useApi(() => openFolder(folderId), [folderId])
   const loadedId = state.data?.folder?.id
   const children = usePagedApi(
     (cursor) => (loadedId ? listChildren(loadedId, cursor) : Promise.resolve({ items: [] as Node[], next_cursor: null })),
@@ -128,6 +170,9 @@ export function FilesPage() {
   // While another folder loads, the page must not keep the toolbar of the one before: an upload
   // started then would land in the wrong folder.
   const stale = state.data !== undefined && (folderId ? state.data.folder?.id !== folderId : Boolean(state.data.folder?.parent_id))
+
+  // The error of this folder; one of the folder before waits for the answer of this one.
+  const failure = state.error instanceof FolderError && state.error.folderId === folderId ? state.error : undefined
 
   const items = children.data?.items ?? []
   const selected = items.find((n) => n.id === selectedId) ?? null
@@ -388,7 +433,7 @@ export function FilesPage() {
       aside={
         selected && !stale ? (
           panel === 'versions' && selected.kind === 'file' ? (
-            <VersionsPanel node={selected} onClose={() => select(selected)} onRestored={reload} />
+            <VersionsPanel node={selected} onClose={() => select(selected)} onClosePanel={() => select(null)} onRestored={reload} />
           ) : (
             <NodeDetails
               key={selected.id}
@@ -406,9 +451,11 @@ export function FilesPage() {
         ) : undefined
       }
     >
-      {stale ? (
+      {failure && !(failure.cause instanceof RuumApiError && failure.cause.status === 404 && (folderId || listed === false)) ? (
+        <FolderFailed folderId={folderId} failure={failure} before={state.data?.ancestors ?? []} beforeItems={items} onRetry={reload} />
+      ) : !failure && (stale || state.error) ? (
         <Loading label={t('files.loadingItems')} />
-      ) : state.error instanceof RuumApiError && state.error.status === 404 && (folderId || listed === false) ? (
+      ) : failure ? (
         // A folder of a share email: a share to the person's email may need a bind check first.
         <EmailShareCheck nodeId={folderId ?? tenant.id} tenantId={tenant.id} onRetry={state.reload} loading={state.loading} />
       ) : (

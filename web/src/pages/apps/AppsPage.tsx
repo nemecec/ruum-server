@@ -106,8 +106,9 @@ export function AppsPage() {
       </Toolbar>
       <Text tone="muted">{t('apps.intro')}</Text>
       <ErrorNote error={error} />
-      <ErrorNote error={trashed.error} onRetry={trashed.reload} />
-      <Loaded state={apps} skeleton={3}>
+      {/* One note for the page: when the list of apps fails too, its note loads both again. */}
+      {!apps.error && <ErrorNote error={trashed.error} onRetry={trashed.reload} />}
+      <Loaded state={{ ...apps, reload }} skeleton={3}>
         {({ items }) =>
           items.length === 0 && inTrash.length === 0 ? (
             // No button: "New app" is in the action bar (design-system 4.0, R1).

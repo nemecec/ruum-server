@@ -173,3 +173,10 @@ export function errorDetails(e: unknown): string | null {
   if (e instanceof Error) return e.message
   return null
 }
+
+/** A new try can help: no answer (offline), a timeout, a limit or a server error. */
+export function retryable(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status
+  if (typeof status !== 'number') return true
+  return status === 0 || status === 408 || status === 429 || status >= 500
+}

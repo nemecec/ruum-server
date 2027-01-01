@@ -44,7 +44,8 @@ export function NodeDetails(props: {
   onClose?: () => void
   /**
    * Shown in the details panel beside a page that has its own primary action (Upload): then
-   * every button here is secondary (rule R2). The item page leaves it off: Download is its primary.
+   * every button here is secondary (rule R2). The item page leaves it off: Download is its primary,
+   * and the name of the item is the main heading of the page.
    */
   inPanel?: boolean
 }) {
@@ -60,8 +61,9 @@ export function NodeDetails(props: {
   // Move the focus to the panel when it opens, so keyboard and phone users land on it.
   useEffect(() => {
     heading.current?.focus()
-    heading.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
-  }, [node.id])
+    // On the item page the way back stands above the heading and stays in view.
+    if (props.inPanel) heading.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+  }, [node.id, props.inPanel])
 
   /**
    * "Upload new version" is an explicit save: it always makes a new version (`coalesce: false`,
@@ -86,12 +88,13 @@ export function NodeDetails(props: {
       : []),
   ]
 
+  const Title = props.inPanel ? 'h2' : 'h1'
   return (
     <Stack as="section" gap={4} aria-labelledby="details-title">
       <Toolbar>
-        <h2 id="details-title" ref={heading} tabIndex={-1}>
+        <Title id="details-title" ref={heading} tabIndex={-1}>
           {shownName(node.name)}
-        </h2>
+        </Title>
         {props.onClose && <IconButton icon="close" label={t('details.close')} onClick={props.onClose} />}
       </Toolbar>
       <Facts>
@@ -134,7 +137,7 @@ export function NodeDetails(props: {
           }}
         />
       )}
-      <NodeTags node={node} canEdit={canEdit} />
+      <NodeTags node={node} canEdit={canEdit} inPanel={props.inPanel} />
 
       {dialog === 'rename' && (
         <NameDialog
@@ -158,7 +161,8 @@ export function NodeDetails(props: {
 }
 
 
-function NodeTags({ node, canEdit }: { node: Node; canEdit: boolean }) {
+function NodeTags({ node, canEdit, inPanel }: { node: Node; canEdit: boolean; inPanel?: boolean }) {
+  const Heading = inPanel ? 'h3' : 'h2'
   const { toast } = useToast()
   const [error, setError] = useState<unknown>()
   const [pick, setPick] = useState('')
@@ -196,7 +200,7 @@ function NodeTags({ node, canEdit }: { node: Node; canEdit: boolean }) {
 
   return (
     <Stack as="section" aria-labelledby="tags-title">
-      <h3 id="tags-title">{t('tags.title')}</h3>
+      <Heading id="tags-title">{t('tags.title')}</Heading>
       <ErrorNote error={error} />
       <Loaded state={nodeTags}>
         {({ items }) => (

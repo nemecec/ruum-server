@@ -30,6 +30,7 @@ import {
   useToast,
 } from '../ui'
 import { NamesProvider } from './names'
+import { NavPlaceContext, type NavPlace } from './navPlace'
 import { findSpaceName, knownSpaceName } from './sharedSpaces'
 import { signOut } from './signOut'
 import { useSession } from './useSession'
@@ -209,6 +210,8 @@ function Header({
   const navigate = useNavigate()
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
+  // Where a page belongs whose address does not say it (a database is in Files).
+  const [place, setPlace] = useState<NavPlace | null>(null)
   const [startTeam, setStartTeam] = useState(false)
   const [signOutError, setSignOutError] = useState<unknown>()
   // "Ruum admin" only for platform admins (card ADMIN-1). Others reach /platform only by its
@@ -252,7 +255,7 @@ function Header({
   }
 
   const link = (to: string, label: string) => (
-    <NavItem to={tenantPath(tenantId, to)} onClick={() => setMenuOpen(false)}>
+    <NavItem to={tenantPath(tenantId, to)} current={place === to} onClick={() => setMenuOpen(false)}>
       {label}
     </NavItem>
   )
@@ -307,7 +310,9 @@ function Header({
           </NavList>
           <ErrorNote error={signOutError} />
         </NavRail>
-        <AppMain>{children}</AppMain>
+        <AppMain>
+          <NavPlaceContext.Provider value={setPlace}>{children}</NavPlaceContext.Provider>
+        </AppMain>
       </AppBody>
       {startTeam && <StartTeamDialog onClose={() => setStartTeam(false)} />}
     </>
