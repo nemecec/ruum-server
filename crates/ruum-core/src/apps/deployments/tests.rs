@@ -2894,6 +2894,193 @@ mod node22_pipeline {
         (app, src)
     }
 
+    /// An app whose app.yaml asks for `resources`.
+    async fn sized_app(w: &World, name: &str, resources: &str) -> (NodeId, NodeId) {
+        let app = w.app(name).await;
+        let src = sized_source(w, &format!("{name} src"), resources).await;
+        (app, src)
+    }
+
+    async fn sized_source(w: &World, name: &str, resources: &str) -> NodeId {
+        let yaml = format!(
+            "{}resources: {resources}\n",
+            std::str::from_utf8(SERVER).unwrap()
+        );
+        w.folder(
+            name,
+            &[("app.yaml", yaml.as_bytes()), ("server.js", SERVER_JS)],
+        )
+        .await
+    }
+
+    async fn status(w: &World, app: NodeId) -> (crate::providers::ProviderState, Option<String>) {
+        let s = w.s.apps.get(&w.m(), app).await.unwrap().status;
+        assert_eq!(s.reason.is_some(), s.message.is_some(), "{s:?}");
+        (s.state, s.reason)
+    }
+
+    fn pointer(e: Error) -> (ErrorCode, String) {
+        let e = e.to_api();
+        assert_eq!(e.hint.as_deref(), Some("runtime_not_ready"));
+        let pointer = e.details.unwrap()["pointer"].as_str().unwrap().to_owned();
+        (e.code, pointer)
+    }
+
+    /// Card LR-5b: with the setting off, an author gets the same answer as before. What deploys without
+    /// it goes on to deploy.
+    #[tokio::test]
+    async fn without_a_keeper_an_app_cannot_ask_to_be_always_on() {
+        let (w, _) = node22_world().await;
+        let want = (ErrorCode::Conflict, "/resources/min_instances".to_owned());
+        for (n, ask) in ["1", "1.0", "2"].into_iter().enumerate() {
+            let resources = format!("{{ min_instances: {ask}, max_instances: 3 }}");
+            let (app, src) = sized_app(&w, &format!("Awake {n}"), &resources).await;
+            let e = w.deploy(&w.m(), app, src, None).await.unwrap_err();
+            assert_eq!(pointer(e), want, "{ask}");
+        }
+        let (app, src) = sized_app(&w, "Two at most", "{ max_instances: 2 }").await;
+        let p = w.preview(app, src, None).await;
+        w.publish_live(&w.m(), app, p.id).await;
+        // A static site has no instance: the number says nothing about it.
+        let site = w
+            .folder(
+                "site src",
+                &[
+                    (
+                        "app.yaml",
+                        b"runtime: static\nresources: { min_instances: 1 }\n",
+                    ),
+                    ("index.html", INDEX),
+                ],
+            )
+            .await;
+        let app = w.app("Site").await;
+        let p = w.preview(app, site, None).await;
+        w.publish_live(&w.m(), app, p.id).await;
+        assert_eq!(
+            status(&w, app).await,
+            (crate::providers::ProviderState::Ready, None)
+        );
+    }
+
+    /// Card LR-5b: one always-on app of a space goes live; the author reads why the others do not.
+    #[tokio::test]
+    async fn one_app_of_a_space_goes_live_always_on() {
+        use crate::providers::ProviderState::Ready;
+        let waiting = (Ready, Some("always_on_waiting".to_owned()));
+        let (w, _) = node22_world().await;
+        w.s.apps.set_always_on(true);
+        let ask = "{ min_instances: 1, max_instances: 2 }";
+        let (two, src) = sized_app(&w, "Two", "{ min_instances: 2, max_instances: 2 }").await;
+        let e = w.deploy(&w.m(), two, src, None).await.unwrap_err();
+        assert_eq!(
+            pointer(e),
+            (ErrorCode::Conflict, "/resources/min_instances".to_owned())
+        );
+
+        let (first, src) = sized_app(&w, "First app", ask).await;
+        let (second, src2) = sized_app(&w, "Second app", ask).await;
+        let p = w.preview(first, src, None).await;
+        assert_eq!(stage(&p, "start")["message"], super::stages::PREVIEW_SLEEPS);
+        let p2 = w.preview(second, src2, None).await;
+        w.publish_live(&w.m(), first, p.id).await;
+        // Nothing keeps it in this test, so it is down.
+        assert_eq!(status(&w, first).await, waiting);
+
+        let e = w.publish(&w.m(), second, p2.id).await.unwrap_err();
+        let agent = w.agent(Role::Edit).await;
+        let by_agent = w.publish(&agent, second, p2.id).await.unwrap_err();
+        for e in [e.to_api(), by_agent.to_api()] {
+            assert_eq!(e.code, ErrorCode::PlanLimitReached);
+            assert_eq!(e.details.as_ref().unwrap()["max"], 1);
+            // The caller may not see the other app.
+            let text = format!("{e:?}");
+            assert!(!text.contains("First app") && !text.contains(&first.to_string()));
+        }
+        assert_eq!(w.live(second).await, None);
+
+        // The first app gives its place back. Then its old version cannot take it again.
+        let old = w.live(first).await.unwrap();
+        let src = sized_source(&w, "asleep", "{ min_instances: 0 }").await;
+        let p = w.preview(first, src, None).await;
+        assert_eq!(stage(&p, "start")["message"], Value::Null);
+        w.publish_live(&w.m(), first, p.id).await;
+        assert_eq!(status(&w, first).await, (Ready, None));
+        w.publish_live(&w.m(), second, p2.id).await;
+        let e = w.publish(&w.m(), first, old).await.unwrap_err().to_api();
+        assert_eq!(e.code, ErrorCode::PlanLimitReached);
+
+        // The setting goes off: the old version comes back and sleeps, and nothing new asks for it.
+        let ready = {
+            let src = sized_source(&w, "awake again", ask).await;
+            w.preview(second, src, None).await
+        };
+        w.s.apps.set_always_on(false);
+        w.publish_live(&w.m(), first, old).await;
+        assert_eq!(status(&w, first).await, waiting);
+        let e = w.publish(&w.m(), second, ready.id).await.unwrap_err();
+        assert_eq!(pointer(e).0, ErrorCode::Conflict);
+    }
+
+    /// Card LR-5b: a publish needs no free sandbox place, and the status says what the app waits for.
+    #[tokio::test]
+    async fn an_always_on_app_goes_live_in_a_full_space() {
+        use crate::apps::store::{Admission, Environment as Env};
+        use crate::providers::ProviderState::{Degraded, Ready};
+        let limits = crate::apps::limits::WorkspaceLimits {
+            sandboxes: 1,
+            ..Default::default()
+        };
+        let settings = Node22Settings {
+            start_wait: Duration::from_secs(5),
+            ..Node22Settings::default()
+        };
+        let (w, _, _) = node22_world_limited(None, settings, limits).await;
+        w.s.apps.set_always_on(true);
+        let long = Duration::from_secs(600);
+        let store = w.s.apps.store();
+        let (app, src) = sized_app(&w, "Awake", "{ min_instances: 1 }").await;
+        let p = w.preview(app, src, None).await;
+        let admit = |id, env| store.admit_sandbox(w.team.id, id, env, 1, long);
+        assert_eq!(
+            admit(p.id, Env::Preview).await.unwrap(),
+            Admission::Admitted
+        );
+        w.publish_live(&w.m(), app, p.id).await;
+        let live = w.live(app).await.unwrap();
+        let waits = Some("always_on_waiting".to_owned());
+        assert_eq!(status(&w, app).await, (Degraded, waits));
+        assert_eq!(
+            admit(live, Env::Live).await.unwrap(),
+            Admission::Full { limit: 1 }
+        );
+        store.set_always_on(None);
+        // Only for this test: the app gets a place.
+        store
+            .admit_sandbox(w.team.id, live, Env::Live, 9, long)
+            .await
+            .unwrap();
+        w.s.apps.set_always_on(true);
+        assert_eq!(status(&w, app).await, (Ready, None));
+    }
+
+    /// The schema takes `512.0` for a whole number, and so does the platform (card LR-5b).
+    #[test]
+    fn whole_numbers_are_read_in_one_way() {
+        let plan = crate::apps::plan::AppPlanLimits::of(crate::tenants::Plan::Team);
+        for (n, mb, secs) in [
+            (serde_json::json!(512), 512, 512),
+            (serde_json::json!(512.0), 512, 512),
+            (serde_json::json!(512.5), n22::DEFAULT_MEMORY_MB, 30),
+            (serde_json::json!(-1.0), n22::DEFAULT_MEMORY_MB, 30),
+            (serde_json::json!("512"), n22::DEFAULT_MEMORY_MB, 30),
+        ] {
+            let m = serde_json::json!({ "resources": { "memory_mb": n }, "health": { "timeout_seconds": n } });
+            assert_eq!(n22::memory_mb(&m, &plan), mb, "{m}");
+            assert_eq!(n22::health_timeout(&m), Duration::from_secs(secs), "{m}");
+        }
+    }
+
     /// Queued node22 builds never stop another tenant's static deployment (review I6-13, 1):
     /// node22 previews hold at most all deploy slots but one through their builds, and one
     /// more is refused at once instead of taking the last slot.
@@ -3549,7 +3736,7 @@ mod node22_pipeline {
                 "/egress/allow",
             ),
         ] {
-            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false, false) else {
+            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, DeployFeatures::default()) else {
                 panic!("{m} is not refused");
             };
             assert_eq!(
@@ -3563,11 +3750,32 @@ mod node22_pipeline {
         assert!(
             n22::refuse_unbuilt(
                 &serde_json::json!({"runtime": "node22", "start": "x", "resources": {"min_instances": 0}}),
-                false,
-                false,
+                DeployFeatures::default(),
             )
             .is_ok()
         );
+        // Card LR-5b: where a keeper runs, one instance is kept, and never more.
+        for (min, ok) in [
+            (serde_json::json!(0), true),
+            (serde_json::json!(1), true),
+            (serde_json::json!(1.0), true),
+            (serde_json::json!(2), false),
+            (serde_json::json!(2.0), false),
+        ] {
+            let m = serde_json::json!({"runtime": "node22", "start": "x",
+                "resources": {"min_instances": min, "max_instances": 3}});
+            let keeps = DeployFeatures {
+                always_on: true,
+                ..DeployFeatures::default()
+            };
+            let got = n22::refuse_unbuilt(&m, keeps);
+            assert_eq!(got.is_ok(), ok, "{m}");
+            if let Err(e) = got {
+                let e = e.to_api();
+                assert_eq!(e.hint.as_deref(), Some("runtime_not_ready"));
+                assert_eq!(e.details.unwrap()["pointer"], "/resources/min_instances");
+            }
+        }
         // Cards B-3a and B-3b: external and internal http APIs pass on node22; events stay refused.
         for vis in ["external", "internal"] {
             assert!(
@@ -3584,8 +3792,7 @@ mod node22_pipeline {
                             }
                         }
                     }),
-                    false,
-                    false,
+                    DeployFeatures::default(),
                 )
                 .is_ok(),
                 "{vis} http API should pass on node22"
@@ -3603,12 +3810,22 @@ mod node22_pipeline {
                 }
             }
         });
-        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, false, false) else {
+        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m, DeployFeatures::default()) else {
             panic!("{m} is not refused");
         };
         assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
         // With the switch of events (card R-6b2).
-        assert!(n22::refuse_unbuilt(&m, false, true).is_ok());
+        let events = DeployFeatures {
+            events: true,
+            ..DeployFeatures::default()
+        };
+        assert!(n22::refuse_unbuilt(&m, events).is_ok());
+        // The switch of always-on apps does not open events.
+        let keeps = DeployFeatures {
+            always_on: true,
+            ..DeployFeatures::default()
+        };
+        assert!(n22::refuse_unbuilt(&m, keeps).is_err());
         assert_eq!(
             a.details
                 .as_deref()
@@ -3634,6 +3851,7 @@ mod node22_pipeline {
                         jobs: true,
                         events: true,
                         narrows_egress: true,
+                        always_on: true,
                     },
                 ) {
                     Ok(()) => None,
@@ -3675,6 +3893,7 @@ mod node22_pipeline {
                     jobs: true,
                     events: events_on,
                     narrows_egress: true,
+                    always_on: true,
                 },
             )
         };

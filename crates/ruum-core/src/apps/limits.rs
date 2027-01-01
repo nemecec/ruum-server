@@ -24,17 +24,26 @@
 //! renews while the work runs; a replica that crashed leaves a slot that frees itself when its
 //! lease runs out.
 //!
+//! **Always-on apps** (card LR-5b; only while the server setting `RUUM_APPS_ALWAYS_ON` is on,
+//! [`super::store::AppStore::set_always_on`]). A workspace whose plan allows it keeps at most
+//! [`ALWAYS_ON_APPS`] of its apps always on. [`AlwaysOnPlaces`] is the one rule: the oldest live app
+//! that asks for it and may run is kept. A release that would add one more is refused; a restore
+//! from the trash or a smaller plan is not, so the stores ask the rule again, under the workspace's
+//! lock, at every admission. A kept app has one of the workspace's sandbox places for itself: it counts
+//! as one also while it is down, so no preview and no other app takes the place, and it counts as one
+//! while an old and a new version of it run together.
+//!
 //! The limits are server settings (`RUUM_WORKSPACE_MAX_SANDBOXES`,
 //! `RUUM_WORKSPACE_MAX_BUILDS`); a workspace may have its own (`tenants.max_sandboxes`,
 //! `tenants.max_builds`, set by an operator).
 
 use crate::error::{ApiError, Error, ErrorCode};
-use crate::ids::TenantId;
+use crate::ids::{NodeId, TenantId};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::store::{Admission, AppStore};
+use super::store::{Admission, AppStore, ReleaseKind};
 
 /// The default number of sandboxes that one workspace runs at once (see the impl notes of
 /// LIM-1: staging holds about 10 instances of 256 MiB next to the platform under the N-1 rule).
@@ -42,6 +51,9 @@ pub const DEFAULT_SANDBOXES: u32 = 4;
 /// The default number of builds that one workspace runs at once (a build pod takes 832 MiB on
 /// staging, and each server process builds one at a time).
 pub const DEFAULT_BUILDS: u32 = 1;
+/// The number of always-on apps that a workspace keeps (provisional: the owner decides the number and
+/// the price).
+pub const ALWAYS_ON_APPS: usize = 1;
 /// The bounds of the settings.
 pub const MAX_SANDBOXES: u32 = 10_000;
 pub const MAX_BUILDS: u32 = 1_000;
@@ -119,6 +131,85 @@ pub fn limit_reached(kind: &'static str, limit: u32) -> Error {
             .with_details(serde_json::json!({ "limit": limit }))
             .with_retry_after(BUILD_RETRY_AFTER),
     )
+}
+
+/// The apps of a workspace that ask to be always on, and which of them are kept (see the module docs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlwaysOnPlaces {
+    /// The plan of the workspace allows it.
+    pub allowed: bool,
+    /// The live apps that ask for it, oldest first, and whether each may run now (the trash and its
+    /// state, [`super::run_gate`]).
+    pub apps: Vec<(NodeId, bool)>,
+}
+
+impl AlwaysOnPlaces {
+    /// The apps that are kept: each has a place of its own.
+    pub fn kept(&self) -> Vec<NodeId> {
+        self.apps
+            .iter()
+            .filter(|(_, may_run)| self.allowed && *may_run)
+            .map(|(app, _)| *app)
+            .take(ALWAYS_ON_APPS)
+            .collect()
+    }
+
+    /// Whether `app` may get a live version that asks to be always on: `403 plan_limit_reached` when
+    /// other apps have every place. An app whose live version asks for it already adds nothing. An
+    /// automatic rollback always goes through, because a working version matters more; and a rollback
+    /// under a plan that has no always-on apps too. Such an app sleeps like every other one.
+    pub fn admit_release(
+        &self,
+        app: NodeId,
+        kind: ReleaseKind,
+        automatic: bool,
+    ) -> Result<(), Error> {
+        if automatic {
+            return Ok(());
+        }
+        if !self.allowed {
+            return match kind {
+                ReleaseKind::Rollback => Ok(()),
+                ReleaseKind::Publish => Err(always_on_refused(
+                    "the plan of this space has no always-on apps",
+                    0,
+                )),
+            };
+        }
+        let asks = |a: &(NodeId, bool)| a.0 == app;
+        let others = self.apps.iter().filter(|a| a.1 && !asks(a)).count();
+        if others >= ALWAYS_ON_APPS && !self.apps.iter().any(asks) {
+            return Err(always_on_refused(
+                "another app of this space is always on already",
+                ALWAYS_ON_APPS,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// It does not name the other app: the caller may not see it.
+fn always_on_refused(why: &str, limit: usize) -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::PlanLimitReached, why)
+            .with_hint("set resources.min_instances to 0: the app then sleeps when nobody uses it, and starts at the next visit")
+            .with_details(serde_json::json!({ "limit": "always_on_apps", "max": limit })),
+    )
+}
+
+/// What the store knows of a live always-on app ([`AppStore::always_on_standing`]), for its status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlwaysOnStanding {
+    /// The plan of the workspace allows it.
+    pub allowed: bool,
+    /// It is one of [`AlwaysOnPlaces::kept`].
+    pub kept: bool,
+    /// Its instance runs or starts.
+    pub up: bool,
+    /// The other apps and previews of the workspace run in every place, so it cannot start.
+    pub full: bool,
+    /// The crashes in a row at the last restart, and the time since ([`super::store::RestartPolicy`]).
+    pub last_restart: Option<(u32, Duration)>,
 }
 
 /// A held build slot (see the module docs). Its lease is renewed in a task while it lives;
@@ -270,6 +361,36 @@ impl Drop for BuildSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limit of always-on apps at a release (card LR-5b).
+    #[test]
+    fn a_release_adds_no_second_always_on_app() {
+        use ReleaseKind::{Publish, Rollback};
+        let (a, b) = (NodeId::new(), NodeId::new());
+        let places = |allowed, apps: &[(NodeId, bool)]| AlwaysOnPlaces {
+            allowed,
+            apps: apps.to_vec(),
+        };
+        for (places, kind, automatic, ok) in [
+            (places(true, &[]), Publish, false, true),
+            (places(true, &[(a, true)]), Publish, false, false),
+            (places(true, &[(a, true)]), Rollback, false, false),
+            // A working version matters more.
+            (places(true, &[(a, true)]), Rollback, true, true),
+            // The other app is in the trash.
+            (places(true, &[(a, false)]), Publish, false, true),
+            // It asked for it already.
+            (places(true, &[(a, true), (b, true)]), Publish, false, true),
+            (places(false, &[]), Publish, false, false),
+            (places(false, &[(a, true)]), Rollback, false, true),
+        ] {
+            let got = places.admit_release(b, kind, automatic);
+            assert_eq!(got.is_ok(), ok, "{places:?} {kind:?} {automatic}");
+        }
+        assert_eq!(places(true, &[(a, false), (b, true)]).kept(), [b]);
+        assert_eq!(places(true, &[(a, true), (b, true)]).kept(), [a]);
+        assert_eq!(places(false, &[(a, true)]).kept(), []);
+    }
 
     #[test]
     fn the_settings_have_bounds() {

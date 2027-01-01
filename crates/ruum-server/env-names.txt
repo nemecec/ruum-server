@@ -84,7 +84,8 @@ RUUM_APPS_DOMAIN optional
 # their stored files go. Off by default: it only counts them. The owner decides.
 RUUM_APPS_END_OLD_PREVIEWS optional
 # `on`: the keeper of always-on apps runs (card LR-5a; ruum-core apps::keeper, wiring.rs). Off by
-# default. No app can ask for it before card LR-5b.
+# default: then a manifest with resources.min_instances above 0 is refused (card LR-5b). Set it on every
+# server, and only after the staging check deploy/staging/ops/always-on-check.sh.
 RUUM_APPS_ALWAYS_ON optional
 # Custom domains (card W-5; ruum-core apps::domains): server switch (default off), CNAME edge
 # target, extra forbidden domains, and optional DNS resolver server list.

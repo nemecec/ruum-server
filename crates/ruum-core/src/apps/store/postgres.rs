@@ -5,6 +5,7 @@
 //! another tenant's row.
 
 use super::*;
+use crate::apps::limits::{AlwaysOnPlaces, AlwaysOnStanding};
 use crate::journal::postgres::{append, begin_tenant};
 use crate::journal::{EventType, NewEntry};
 use sqlx::Row;
@@ -62,6 +63,8 @@ pub struct PgAppStore {
     /// Applies the tuple deletions of publications closed by a revoked approval right after the
     /// commit ([`AppStore::set_publication_cleanup`], T-199); the outbox worker otherwise.
     authz: std::sync::Arc<AuthzSlot>,
+    /// The places of always-on apps are on ([`AppStore::set_always_on`]).
+    always_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The engine handed over by [`AppStore::set_publication_cleanup`] (set once).
@@ -101,7 +104,12 @@ impl PgAppStore {
             run_holds: std::sync::Arc::default(),
             site_locks: std::sync::Arc::default(),
             authz: std::sync::Arc::default(),
+            always_on: std::sync::Arc::default(),
         }
+    }
+
+    fn always_on(&self) -> bool {
+        self.always_on.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Applies the outbox row of publications closed by a revoked approval, after the commit.
@@ -903,11 +911,65 @@ async fn write_claim(
         == 1)
 }
 
+/// The apps of `tenant` that ask to be always on ([`crate::apps::limits::AlwaysOnPlaces`], card LR-5b).
+/// For a count, under the workspace's lock. The condition is the one of [`always_on_apps_sql`].
+async fn always_on_places_in(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+) -> Result<AlwaysOnPlaces> {
+    let plan: Option<crate::tenants::Plan> =
+        sqlx::query_scalar("select plan from tenants where id = $1")
+            .bind(tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let sql = format!(
+        "select d.app_node_id, (n.id is null or n.trashed_at is not null) as trashed, \
+         t.state::text as state, t.state_reason from app_deployments d \
+         join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+          and a.live_deployment_id = d.id \
+         left join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
+         left join typed_nodes t on t.tenant_id = d.tenant_id and t.node_id = d.app_node_id \
+         where d.tenant_id = $1 and {ASKS_ALWAYS_ON} order by d.app_node_id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+    let apps = rows
+        .iter()
+        .map(|r| {
+            let state: Option<String> = r.try_get("state")?;
+            let standing = AppStanding {
+                trashed: r.try_get("trashed")?,
+                state: match state {
+                    Some(s) => Some((
+                        crate::providers::store::parse_state(&s)?,
+                        r.try_get("state_reason")?,
+                    )),
+                    None => None,
+                },
+            };
+            Ok((
+                r.try_get("app_node_id")?,
+                crate::apps::run_gate::may_run(&standing),
+            ))
+        })
+        .collect::<Result<Vec<(NodeId, bool)>>>()?;
+    Ok(AlwaysOnPlaces {
+        allowed: plan.is_some_and(|p| crate::apps::plan::AppPlanLimits::of(p).always_on),
+        apps,
+    })
+}
+
 /// The count of a sandbox admission (card LIM-1), under the workspace's lock taken at `at`:
 /// whether the deployment exists in the tenant, the tenant's limit, its other slots that run,
 /// and whether this slot runs already. Times that ran out are cleared first, so the count reads
 /// only the slots that may run (the partial indexes of migrations 0027 and 0028) and never the
 /// whole history of the tenant (Kimi review of LIM-1, finding 4).
+///
+/// With `always_on`, each kept app ([`AlwaysOnPlaces::kept`]) other than the asking one counts as one of
+/// the others, whether it runs or not, and the live slots of a kept app do not count on their own. For the
+/// live slot of a kept app the others are only the rest: its place is its own.
 async fn sandbox_count(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
     tenant: TenantId,
@@ -915,7 +977,14 @@ async fn sandbox_count(
     environment: Environment,
     default_limit: u32,
     at: OffsetDateTime,
+    always_on: bool,
 ) -> Result<(bool, u32, i64, bool)> {
+    let kept = if always_on {
+        always_on_places_in(&mut *tx, tenant).await?.kept()
+    } else {
+        Vec::new()
+    };
+    let kept: Vec<Uuid> = kept.into_iter().map(|app| app.0).collect();
     sqlx::query(
         "update sandbox_slots set active_until = null \
          where tenant_id = $1 and active_until is not null \
@@ -927,15 +996,19 @@ async fn sandbox_count(
     .await?;
     // Two range reads: slots whose time runs, and starts whose lease runs (without a running
     // time). Neither reads ended history.
-    let (found, limit, others, own): (bool, i64, i64, bool) = sqlx::query_as(
-        "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
+    let (app, limit, others, own): (Option<Uuid>, i64, i64, bool) = sqlx::query_as(
+        "select (select app_node_id from app_deployments where tenant_id = $1 and id = $2), \
          coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
          (select count(*) from sandbox_slots where tenant_id = $1 \
           and active_until > $5 \
+          and not (environment = 'live' and exists (select 1 from app_deployments d \
+           where d.tenant_id = $1 and d.id = deployment_id and d.app_node_id = any($6))) \
           and not (deployment_id = $2 and environment = $3::text::app_environment)) \
          + (select count(*) from sandbox_slots where tenant_id = $1 \
           and pending_id is not null and lease_until > $5 \
           and (active_until is null or active_until <= $5) \
+          and not (environment = 'live' and exists (select 1 from app_deployments d \
+           where d.tenant_id = $1 and d.id = deployment_id and d.app_node_id = any($6))) \
           and not (deployment_id = $2 and environment = $3::text::app_environment)), \
          exists (select 1 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
           and environment = $3::text::app_environment \
@@ -947,12 +1020,17 @@ async fn sandbox_count(
     .bind(environment.as_str())
     .bind(i64::from(default_limit))
     .bind(at)
+    .bind(&kept)
     .fetch_one(&mut **tx)
     .await?;
+    let places = kept
+        .iter()
+        .filter(|k| environment != Environment::Live || app != Some(**k))
+        .count();
     Ok((
-        found,
+        app.is_some(),
         u32::try_from(limit).unwrap_or(default_limit),
-        others,
+        others.saturating_add(i64::try_from(places).unwrap_or(i64::MAX)),
         own,
     ))
 }
@@ -1044,9 +1122,16 @@ pub(crate) fn retired_sandbox_slots_sql(after: bool) -> String {
     )
 }
 
+/// Whether the live deployment `d` asks to be always on
+/// ([`crate::apps::keeper::asks_always_on`]): the predicate of `app_deployments_always_on_idx`
+/// (migration 0106), word for word.
+const ASKS_ALWAYS_ON: &str = "d.environment = 'live' \
+     and d.state = 'live' and d.manifest->>'runtime' <> 'static' \
+     and d.manifest#>'{resources,min_instances}' > '0'::jsonb \
+     and jsonb_typeof(d.manifest#>'{resources,min_instances}') = 'number'";
+
 /// The statement of one page of [`AppStore::always_on_apps`] (card LR-5a): `$1` limit and, `after`,
-/// the cursor `$2` (tenant) and `$3` (app). The predicate of `app_deployments_always_on_idx`
-/// (migration 0106) is repeated word for word, and the cursor has its own statement, as in
+/// the cursor `$2` (tenant) and `$3` (app). The cursor has its own statement, as in
 /// [`open_previews_sql`].
 pub(crate) fn always_on_apps_sql(after: bool) -> String {
     let cursor = if after {
@@ -1058,9 +1143,7 @@ pub(crate) fn always_on_apps_sql(after: bool) -> String {
         "select d.tenant_id, d.app_node_id, d.id from app_deployments d \
          join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
           and a.live_deployment_id = d.id \
-         where d.environment = 'live' and d.state = 'live' and d.manifest->>'runtime' <> 'static' \
-         and d.manifest#>'{{resources,min_instances}}' > '0'::jsonb \
-         and jsonb_typeof(d.manifest#>'{{resources,min_instances}}') = 'number' {cursor}\
+         where {ASKS_ALWAYS_ON} {cursor}\
          order by d.tenant_id, d.app_node_id limit $1"
     )
 }
@@ -1787,6 +1870,72 @@ impl AppStore for PgAppStore {
             .collect()
     }
 
+    fn set_always_on(&self, plans: Option<crate::apps::keeper::PlanAllows>) {
+        self.always_on
+            .store(plans.is_some(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn always_on_places(&self, tenant: TenantId) -> Result<Option<AlwaysOnPlaces>> {
+        if !self.always_on() {
+            return Ok(None);
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let places = always_on_places_in(&mut tx, tenant).await?;
+        tx.commit().await?;
+        Ok(Some(places))
+    }
+
+    async fn always_on_standing(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        default_limit: u32,
+    ) -> Result<Option<AlwaysOnStanding>> {
+        if !self.always_on() {
+            return Ok(None);
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let places = always_on_places_in(&mut tx, tenant).await?;
+        // A look, not a count under the lock: nothing is decided by it.
+        let row = sqlx::query(
+            "select coalesce(max_sandboxes, $4)::bigint as max, \
+             (select count(*) from sandbox_slots s where s.tenant_id = $1 \
+              and (s.active_until > now() or (s.pending_id is not null and s.lease_until > now())) \
+              and not (s.environment = 'live' and exists (select 1 from app_deployments d \
+               where d.tenant_id = $1 and d.id = s.deployment_id and d.app_node_id = $3))) as others, \
+             exists (select 1 from sandbox_slots s where s.tenant_id = $1 and s.deployment_id = $2 \
+              and s.environment = 'live' and (s.active_until > now() \
+               or (s.pending_id is not null and s.lease_until > now()))) as up, \
+             r.restart_count, \
+             (extract(epoch from now() - r.restarted_at) * 1000)::bigint as since_ms \
+             from tenants t left join sandbox_slots r on r.tenant_id = t.id \
+              and r.deployment_id = $2 and r.environment = 'live' where t.id = $1",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(app)
+        .bind(i64::from(default_limit))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::not_found("tenant"))?;
+        tx.commit().await?;
+        let count: Option<i32> = row.try_get("restart_count")?;
+        let since_ms: Option<i64> = row.try_get("since_ms")?;
+        Ok(Some(AlwaysOnStanding {
+            allowed: places.allowed,
+            kept: places.kept().contains(&app),
+            up: row.try_get("up")?,
+            full: row.try_get::<i64, _>("others")? >= row.try_get::<i64, _>("max")?,
+            last_restart: since_ms.map(|ms| {
+                (
+                    count.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                    std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0)),
+                )
+            }),
+        }))
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,
@@ -2183,8 +2332,16 @@ impl AppStore for PgAppStore {
         // in one transaction, so no write comes between the two (Kimi review of LIM-1, run 24,
         // finding 1).
         let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
-        let (found, limit, others, own) =
-            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
+        let (found, limit, others, own) = sandbox_count(
+            &mut tx,
+            tenant,
+            deployment,
+            environment,
+            default_limit,
+            at,
+            self.always_on(),
+        )
+        .await?;
         if !found {
             tx.rollback().await?;
             return Err(Error::not_found("deployment"));
@@ -2547,8 +2704,16 @@ impl AppStore for PgAppStore {
         // time below is read after it (`clock_timestamp()`, not the transaction's `now()`), so
         // a long wait never writes a time that ran out already (Kimi re-check of LIM-1).
         let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
-        let (found, limit, others, own) =
-            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
+        let (found, limit, others, own) = sandbox_count(
+            &mut tx,
+            tenant,
+            deployment,
+            environment,
+            default_limit,
+            at,
+            self.always_on(),
+        )
+        .await?;
         if !found {
             tx.commit().await?;
             return Err(Error::not_found("deployment"));
@@ -2632,8 +2797,16 @@ impl AppStore for PgAppStore {
         }
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
-        let (_, limit, others, own) =
-            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
+        let (_, limit, others, own) = sandbox_count(
+            &mut tx,
+            tenant,
+            deployment,
+            environment,
+            default_limit,
+            at,
+            self.always_on(),
+        )
+        .await?;
         if !own && others >= i64::from(limit) {
             tx.commit().await?;
             return Ok(Some(Admission::Full { limit }));
@@ -2977,6 +3150,16 @@ impl AppStore for PgAppStore {
             if held.is_none() {
                 return Err(auto_rollback_claim_lost());
             }
+        }
+        // The limit of always-on apps, under the workspace's lock until the commit: of two releases at
+        // the same time the second one counts the first (card LR-5b).
+        if self.always_on() && crate::apps::keeper::asks_always_on(d.manifest.as_ref()) {
+            lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
+            always_on_places_in(&mut tx, tenant).await?.admit_release(
+                d.app_node_id,
+                r.kind,
+                r.rollback.is_some_and(|rb| rb.reason.is_automatic()),
+            )?;
         }
         let previous = match live {
             Some(p) => {

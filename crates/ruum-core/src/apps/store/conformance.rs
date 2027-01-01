@@ -23,6 +23,10 @@ pub(crate) trait Harness: Send + Sync {
     );
     /// Makes `id` a preview of the release before leases (card PUBLISH-2).
     async fn drop_preview_lease(&self, tenant: TenantId, id: Uuid);
+    /// Puts `app` in the trash, or takes it out.
+    async fn set_trashed(&self, tenant: TenantId, app: NodeId, on: bool);
+    /// Moves the workspace to a plan without always-on apps.
+    async fn smaller_plan(&self, tenant: TenantId);
 }
 
 pub(crate) fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -4540,6 +4544,191 @@ async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
     assert_eq!(got, want);
 }
 
+/// The plans of [`Harness::smaller_plan`] for the memory store.
+static SMALL_PLANS: std::sync::Mutex<Vec<TenantId>> = std::sync::Mutex::new(Vec::new());
+
+fn always_on_plans() -> crate::apps::keeper::PlanAllows {
+    std::sync::Arc::new(|t| {
+        let small = SMALL_PLANS.lock().unwrap().contains(&t);
+        Box::pin(async move { Ok(!small) })
+    })
+}
+
+/// The limit of always-on apps and their kept place (card LR-5b): at a publish, two at the same time, a
+/// trash and a restore, a rollback and a smaller plan.
+async fn an_always_on_app_has_one_place_of_its_own(h: &dyn Harness) {
+    use crate::apps::limits::AlwaysOnStanding;
+    use std::time::Duration;
+    let s = h.store();
+    let long = Duration::from_secs(600);
+    let (live_env, prev_env) = (Environment::Live, Environment::Preview);
+    let release = |t, u, app, expected_live, kind, min: Value| async move {
+        let mut d = deployment(app, Environment::Live, DeploymentState::Live);
+        d.manifest =
+            Some(serde_json::json!({ "runtime": "node22", "resources": { "min_instances": min } }));
+        let r = Release {
+            kind,
+            expected_live,
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        Ok::<_, Error>(s.release(&ctx(t, u), d, r).await?.deployment.id)
+    };
+    let refused = |r: Result<Uuid>| {
+        let e = r.expect_err("refused").to_api();
+        assert_eq!(e.code, ErrorCode::PlanLimitReached, "{e:?}");
+        assert!(e.hint.is_some());
+    };
+    let two_apps = || async {
+        let (t, u) = h.tenant().await;
+        let mut apps = Vec::new();
+        for _ in 0..2 {
+            let node = h.app_node(t, u).await;
+            s.insert_app(&ctx(t, u), app(node, &unique("kept")))
+                .await
+                .unwrap()
+                .unwrap();
+            apps.push(node);
+        }
+        (t, u, apps[0], apps[1])
+    };
+    let (publish, rollback) = (ReleaseKind::Publish, ReleaseKind::Rollback);
+    let one = || serde_json::json!(1);
+
+    // Off: no limit and no place.
+    let (t, u, a, b) = two_apps().await;
+    let a1 = release(t, u, a, None, publish, one()).await.unwrap();
+    release(t, u, b, None, publish, one()).await.unwrap();
+    assert_eq!(s.always_on_places(t).await.unwrap(), None);
+    assert_eq!(s.always_on_standing(t, a, a1, 4).await.unwrap(), None);
+
+    s.set_always_on(Some(always_on_plans()));
+    // Two publishes at the same time: one goes live.
+    for _ in 0..5 {
+        let (t, u, a, b) = two_apps().await;
+        let (x, y) = tokio::join!(
+            release(t, u, a, None, publish, one()),
+            release(t, u, b, None, publish, one()),
+        );
+        assert_ne!(x.is_ok(), y.is_ok(), "{x:?} {y:?}");
+        refused(if x.is_ok() { y } else { x });
+        let places = s.always_on_places(t).await.unwrap().unwrap();
+        assert_eq!(places.apps.len(), 1, "{places:?}");
+    }
+
+    let (t, u, a, b) = two_apps().await;
+    let a1 = release(t, u, a, None, publish, serde_json::json!(1.0))
+        .await
+        .unwrap();
+    refused(release(t, u, b, None, publish, one()).await);
+    // Nothing of the refused one is left.
+    assert_eq!(
+        s.get_app(t, b).await.unwrap().unwrap().live_deployment_id,
+        None
+    );
+    // An app that does not ask for it goes live, and one that has the place gets its next version.
+    let b1 = release(t, u, b, None, publish, serde_json::json!(0))
+        .await
+        .unwrap();
+    let a2 = release(t, u, a, Some(a1), publish, one()).await.unwrap();
+
+    // The place of `a`, which is down, is taken: one of two is left for the others.
+    let mut previews = Vec::new();
+    for _ in 0..3 {
+        let d = deployment(b, prev_env, DeploymentState::Ready);
+        previews.push(s.insert_deployment(&ctx(t, u), d).await.unwrap().id);
+    }
+    let preview = |n: usize, limit| s.admit_sandbox(t, previews[n], prev_env, limit, long);
+    assert_eq!(preview(0, 2).await.unwrap(), Admission::Admitted);
+    assert_eq!(preview(1, 2).await.unwrap(), Admission::Full { limit: 2 });
+    let claim = |pending| SlotClaim {
+        pending,
+        token: Uuid::now_v7(),
+        lease: long,
+        replaces: None,
+        abandoned: None,
+    };
+    assert_eq!(
+        s.claim_sandbox_slot_within(t, b1, live_env, claim(Uuid::now_v7()), 2, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Full { limit: 2 }
+    );
+    let down = AlwaysOnStanding {
+        allowed: true,
+        kept: true,
+        up: false,
+        full: false,
+        last_restart: None,
+    };
+    let standing = |limit| s.always_on_standing(t, a, a2, limit);
+    assert_eq!(standing(2).await.unwrap(), Some(down));
+    assert_eq!(
+        standing(1).await.unwrap(),
+        Some(AlwaysOnStanding { full: true, ..down })
+    );
+    // A workspace that is full of others keeps the app waiting, too.
+    assert_eq!(
+        s.admit_sandbox(t, a2, live_env, 1, long).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    // The old and the new version of it are one place.
+    assert_eq!(
+        s.claim_sandbox_slot_within(t, a1, live_env, claim(Uuid::now_v7()), 2, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Claimed
+    );
+    assert_eq!(
+        s.admit_sandbox(t, a2, live_env, 2, long).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(
+        standing(2).await.unwrap(),
+        Some(AlwaysOnStanding { up: true, ..down })
+    );
+    assert_eq!(preview(1, 2).await.unwrap(), Admission::Full { limit: 2 });
+    assert_eq!(preview(1, 3).await.unwrap(), Admission::Admitted);
+    assert_eq!(preview(2, 3).await.unwrap(), Admission::Full { limit: 3 });
+
+    // In the trash it has no place, so another app gets it. After the restore the older one has it.
+    h.set_trashed(t, a, true).await;
+    let b2 = release(t, u, b, Some(b1), publish, one()).await.unwrap();
+    let kept = || async { s.always_on_places(t).await.unwrap().unwrap().kept() };
+    assert_eq!(kept().await, [b]);
+    h.set_trashed(t, a, false).await;
+    assert_eq!(kept().await, [a]);
+    let waits = s.always_on_standing(t, b, b2, 9).await.unwrap().unwrap();
+    assert!(waits.allowed && !waits.kept, "{waits:?}");
+    // It asked for it already, so its next version adds nothing.
+    let b3 = release(t, u, b, Some(b2), publish, one()).await.unwrap();
+    // A rollback counts like a publish.
+    let b4 = release(t, u, b, Some(b3), publish, serde_json::json!(0))
+        .await
+        .unwrap();
+    refused(release(t, u, b, Some(b4), rollback, one()).await);
+
+    // A smaller plan keeps none, and an old version comes back all the same.
+    h.smaller_plan(t).await;
+    assert_eq!(kept().await, []);
+    assert!(
+        !s.always_on_standing(t, a, a2, 9)
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed
+    );
+    refused(release(t, u, a, Some(a2), publish, one()).await);
+    release(t, u, a, Some(a2), rollback, one()).await.unwrap();
+    // Now each instance counts for itself: two of `a` and two previews.
+    assert_eq!(preview(2, 4).await.unwrap(), Admission::Full { limit: 4 });
+    assert_eq!(preview(2, 5).await.unwrap(), Admission::Admitted);
+    s.set_always_on(None);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -4576,6 +4765,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     image_heals_begin_once_within_their_bound(h).await;
     only_live_deployments_have_jobs(h).await;
     only_live_server_apps_are_always_on(h).await;
+    an_always_on_app_has_one_place_of_its_own(h).await;
     version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h).await;
     the_last_versions_are_the_last_ones_that_were_live(h).await;
     a_request_of_a_server_that_is_behind_keeps_its_version(h).await;
@@ -6650,6 +6840,16 @@ pub(crate) mod tests {
         async fn drop_preview_lease(&self, t: TenantId, id: Uuid) {
             self.0.drop_preview_lease(t, id);
         }
+        async fn set_trashed(&self, _: TenantId, app: NodeId, on: bool) {
+            let mut trash = self.0.faults.in_trash.lock().unwrap();
+            trash.retain(|a| *a != app);
+            if on {
+                trash.push(app);
+            }
+        }
+        async fn smaller_plan(&self, t: TenantId) {
+            SMALL_PLANS.lock().unwrap().push(t);
+        }
     }
 
     #[tokio::test]
@@ -7173,6 +7373,37 @@ pub(crate) mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
+            tx.commit().await.unwrap();
+        }
+        async fn set_trashed(&self, t: TenantId, app: NodeId, on: bool) {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "update nodes set trashed_at = case when $3 then now() end, \
+                 trash_root = case when $3 then id end where tenant_id = $1 and id = $2",
+            )
+            .bind(t.0)
+            .bind(app)
+            .bind(on)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        async fn smaller_plan(&self, t: TenantId) {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("update tenants set plan = 'free' where id = $1")
+                .bind(t.0)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
         }
     }

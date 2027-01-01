@@ -14,22 +14,25 @@
 //!   [`KeeperSettings::per_workspace`] of its always-on apps that may run are kept, oldest first. This is
 //!   asked in every round and again right before a start. So a restore, a rollback or a smaller plan does
 //!   not go around the limit. An app that may not run now takes no place. Previews are never kept.
+//!   [`crate::apps::limits::AlwaysOnPlaces`] is the same rule for the counts of the store.
 //! - **One instance.** There is no lock between the servers. A touch can come twice without harm, and a
 //!   start goes through the flight and the shared slot of the directory, as a request does.
 //! - **Waits.** An app that crashes waits as for requests
 //!   ([`crate::apps::store::RestartPolicy`], in the shared slot). A start that fails, or an instance that
 //!   is replaced because it stays unhealthy, waits the same times in this process.
 //! - **At most [`KeeperSettings::starts`] starts at a time in a process.** The others wait in turn, and
-//!   each asks again whether it is still wanted when its turn comes.
+//!   each asks again whether it is still wanted when its turn comes. A start that takes longer than
+//!   [`KeeperSettings::turn`] goes on without its turn, so the slow apps of one workspace do not hold up
+//!   the others.
 //! - **The end of the server** ([`Rounds`]): no round and no start begins after the stop signal, also no
-//!   start that waited for its turn. A start that runs may end within the grace time. The keeper of another
-//!   server, or of the next one, goes on.
+//!   start that waited for its turn. A start that runs may end within the grace time, also one that
+//!   goes on without its turn. The keeper of another server, or of the next one, goes on.
 //! - **An error of the store or the runtime** decides nothing for that workspace in this round.
 //!
 //! A pod on a lost node counts as running until Kubernetes deletes it and its time has passed; then the
 //! driver reports it as ended (card SANDBOX-2), and the keeper starts a new one.
 
-use super::deployments::runs::Rounds;
+use super::deployments::runs::{Rounds, Working};
 use super::sandboxes::{SandboxDirectory, Seen, is_sandbox};
 use super::store::{AlwaysOn, AppStore, Environment};
 use crate::identity::app_sign_in::AppEnv;
@@ -80,23 +83,28 @@ pub struct KeeperSettings {
     pub every: Duration,
     /// How often a healthy instance is touched: a touch can write its whole record to Kubernetes.
     pub touch_every: Duration,
-    /// How long this process sees an instance unhealthy before it replaces it.
+    /// How long this process sees an instance unhealthy before it replaces it. Under 5 minutes (a short idle
+    /// time), an instance on a node that does not answer can be replaced before Kubernetes gives it up.
     pub unhealthy_for: Duration,
     /// Starts at a time in this process.
     pub starts: usize,
+    /// How long a start keeps its turn. A slower one goes on, and the next app has the turn.
+    pub turn: Duration,
     /// Always-on apps of one workspace.
     pub per_workspace: usize,
 }
 
 impl KeeperSettings {
-    /// For instances that scale to zero after `idle`: a touch at least every fifth of it.
+    /// For instances that scale to zero after `idle`: a touch at least every fifth of it, and an unhealthy
+    /// instance, which is not touched, is replaced before it sleeps.
     pub fn for_idle(idle: Duration) -> Self {
         Self {
             every: Duration::from_secs(30),
             touch_every: Duration::from_secs(180).min(idle / 5),
-            unhealthy_for: Duration::from_secs(300),
+            unhealthy_for: Duration::from_secs(300).min(idle / 2),
             starts: 5,
-            per_workspace: 1,
+            turn: Duration::from_secs(10),
+            per_workspace: super::limits::ALWAYS_ON_APPS,
         }
     }
 }
@@ -114,6 +122,9 @@ struct Memory {
     crashed: Option<InstanceId>,
     /// A start of it waits for its turn, or runs.
     queued: bool,
+    /// A start of it goes on, with or without its turn. No round starts it again before the answer of
+    /// this start set its wait.
+    starting: bool,
 }
 
 struct Inner {
@@ -224,7 +235,7 @@ impl Keeper {
         }
         if complete {
             let mut apps = self.inner.apps.lock().expect("keeper lock");
-            apps.retain(|a, m| m.queued || kept.contains(a));
+            apps.retain(|a, m| m.queued || m.starting || kept.contains(a));
         }
         kept.len()
     }
@@ -356,7 +367,7 @@ impl Inner {
     /// time ago.
     fn queue(self: &Arc<Self>, app: AlwaysOn) {
         let go = self.with(app, |m| {
-            let go = !m.queued && m.not_before.is_none_or(|t| t <= Instant::now());
+            let go = !m.queued && !m.starting && m.not_before.is_none_or(|t| t <= Instant::now());
             m.queued |= go;
             go
         });
@@ -377,18 +388,18 @@ impl Inner {
             let me = &turn.0;
             let _permit = me.starts.acquire().await.expect("never closed");
             // Counted from here: the server waits for a start that runs, not for one in the queue.
-            let Some(_working) = me.rounds.begin() else {
+            let Some(working) = me.rounds.begin() else {
                 return;
             };
-            if let Err(e) = me.start(app).await {
+            if let Err(e) = me.start(app, working).await {
                 tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, error = %e, "an always-on app cannot be started now; the next round tries again");
             }
         });
     }
 
     /// Starts `app`, or replaces its unhealthy instance. It waited for its turn, so everything is asked
-    /// again.
-    async fn start(&self, app: AlwaysOn) -> Result<()> {
+    /// again. `working` counts the start to its end, also after its turn.
+    async fn start(self: &Arc<Self>, app: AlwaysOn, working: Working) -> Result<()> {
         if !self.still_chosen(app).await? {
             return Ok(());
         }
@@ -407,6 +418,32 @@ impl Inner {
             }
             _ => return Ok(()),
         }
+        // In a task of its own: a slow start goes on when its turn ends.
+        struct Starting(Arc<Inner>, AlwaysOn);
+        impl Drop for Starting {
+            fn drop(&mut self) {
+                let mut apps = self.0.apps.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = apps.get_mut(&self.1) {
+                    m.starting = false;
+                }
+            }
+        }
+        self.with(app, |m| m.starting = true);
+        let starting = Starting(self.clone(), app);
+        let start = tokio::spawn(async move {
+            let _working = working;
+            let me = &starting.0;
+            if let Err(e) = me.start_to_the_end(app).await {
+                tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, error = %e, "the start of an always-on app failed; the next round tries again");
+            }
+        });
+        // Late or not, the task says itself how the start ended.
+        let _ = tokio::time::timeout(self.settings.turn, start).await;
+        Ok(())
+    }
+
+    async fn start_to_the_end(&self, app: AlwaysOn) -> Result<()> {
+        let q = live(app);
         match self.directory.start_now(&q).await? {
             // The start touched it.
             UpstreamAnswer::Ready { .. } => self.with(app, |m| m.touched = Some(Instant::now())),
@@ -451,10 +488,16 @@ fn live(app: AlwaysOn) -> UpstreamQuery {
 impl crate::apps::AppService {
     /// [`PlanAllows`] by the plans of the workspaces.
     pub fn always_on_plans(self: &Arc<Self>) -> PlanAllows {
-        let me = self.clone();
+        // Weak: the store of the service can hold it.
+        let me = Arc::downgrade(self);
         Arc::new(move |tenant| {
             let me = me.clone();
-            Box::pin(async move { Ok(me.plan_limits(tenant).await?.always_on) })
+            Box::pin(async move {
+                match me.upgrade() {
+                    Some(me) => Ok(me.plan_limits(tenant).await?.always_on),
+                    None => Ok(false),
+                }
+            })
         })
     }
 }
@@ -515,10 +558,12 @@ mod tests {
             touch_every: s(180),
             unhealthy_for: s(300),
             starts: 5,
+            turn: s(10),
             per_workspace: 1,
         };
         assert_eq!(numbers, want);
-        assert_eq!(KeeperSettings::for_idle(s(300)).touch_every, s(60));
+        let short = KeeperSettings::for_idle(s(300));
+        assert_eq!((short.touch_every, short.unhealthy_for), (s(60), s(150)));
     }
 
     /// A release after the list was read does not give the place of the app to the next one.

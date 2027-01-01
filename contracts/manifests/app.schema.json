@@ -82,10 +82,13 @@
       "properties": {
         "memory_mb": { "type": "integer", "enum": [128, 256, 512, 1024, 2048] },
         "min_instances": {
-          "description": "0 (the default) scales to zero: the first request after idle takes about 1 to 3 s (decision 25).",
+          "description": "0 (the default) scales to zero: the first request after idle takes about 1 to 3 s (decision 25). 1 keeps one instance of the live version running, also without visitors (`node22`, Team plan, one app of a space; previews still scale to zero). A server that does not offer it, and a number above 1, answer `409 conflict`, hint `runtime_not_ready`.",
           "type": "integer", "minimum": 0, "maximum": 3
         },
-        "max_instances": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "max_instances": {
+          "description": "The most instances at the same time. The platform runs one for now, also with a higher number.",
+          "type": "integer", "minimum": 1, "maximum": 20
+        },
         "request_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 300 }
       }
     },

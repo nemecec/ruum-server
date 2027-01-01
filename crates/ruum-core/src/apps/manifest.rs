@@ -99,6 +99,17 @@ pub fn validate(manifest: &Value, plan: &AppPlanLimits) -> ValidationResult {
     }
 }
 
+/// A whole number of a manifest, `None` when it is none. The schema takes `256.0` for an integer, and
+/// `as_u64` alone does not read it (the rule of `min_instances`, card LR-5a).
+pub(crate) fn whole_number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        // Above 2^53 a float is not exact; no number of a manifest is so large.
+        v.as_f64()
+            .filter(|n| n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(n))
+            .map(|n| n as u64)
+    })
+}
+
 fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) {
     let empty = Map::new();
     let obj = |key: &str| m.get(key).and_then(Value::as_object).unwrap_or(&empty);
@@ -490,6 +501,7 @@ mod tests {
                 jobs: true,
                 events,
                 narrows_egress: true,
+                always_on: true,
             };
             assert!(crate::apps::deployments::fail_closed(&old, features).is_ok());
         }

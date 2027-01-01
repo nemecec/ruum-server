@@ -961,6 +961,10 @@ fn keeper(
     setting: Option<&str>,
 ) -> Option<ruum_core::apps::keeper::Keeper> {
     use ruum_core::apps::keeper::{Keeper, KeeperSettings};
+    // An app may ask for it only where a keeper runs (card LR-5b).
+    services
+        .apps
+        .set_always_on(setting.is_some_and(ruum_core::apps::domains::parse_switch));
     setting
         .is_some_and(ruum_core::apps::domains::parse_switch)
         .then(|| {
@@ -1541,6 +1545,8 @@ mod tests {
         ] {
             let keeper = keeper(&services, &directory, idle, setting);
             assert_eq!(keeper.is_some(), runs, "{setting:?}");
+            // An app may ask for it only then (card LR-5b).
+            assert_eq!(services.apps.always_on_enabled(), runs, "{setting:?}");
         }
     }
 

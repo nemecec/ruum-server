@@ -135,6 +135,12 @@ impl Rounds {
         self.0.close();
     }
 
+    /// As [`AppService::background_idle`].
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) {
+        self.0.idle().await;
+    }
+
     /// Waits for `time`; `false` when the server stops first.
     pub(crate) async fn pause(&self, time: Duration) -> bool {
         tokio::select! {
