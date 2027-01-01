@@ -33,7 +33,7 @@
       "pattern": "^[a-z_]{1,64}$"
     },
     "blocked_by": {
-      "description": "Why Ruum could not go back on its own, next to the missing proof: `migration` (a schema change lies between the two versions), `no_proven_release`, `binding` (a binding of the version is not allowed any more), `no_data_before` (too few people used the app in the hour before the publish). Null when only the proof is missing. Open set.",
+      "description": "Why Ruum could not go back on its own, next to the missing proof: `migration` (a schema change lies between the two versions), `no_proven_release`, `binding` (a binding of the version is not allowed any more), `no_data_before` (Ruum did not see enough people use the app at about the same time in the hour before the publish; there can have been more people in that hour). Null when only the proof is missing. Open set.",
       "type": [
         "string",
         "null"

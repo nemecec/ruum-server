@@ -19,10 +19,10 @@
 //!   when at least [`DEFAULT_MIN_ERROR_VISITORS`] *people* got a `5xx` that **the app itself
 //!   answered** in the 15 minutes after the publish, the share of visitors with such an error is
 //!   above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times the share of
-//!   the hour before (previous deployment), and as many people used the app in that hour. So one
-//!   visitor can neither force a rollback (a burst of failing or slow requests is one visitor) nor
-//!   block one (a flood of good requests is one visitor), and partner keys, agents and apps, which
-//!   one person can make in any number, never reach the floor.
+//!   the hour before (previous deployment), and one slot of one gateway in that hour had as many
+//!   people. So one visitor can neither force a rollback (a burst of failing or slow requests is
+//!   one visitor) nor block one (a flood of good requests is one visitor), and partner keys, agents
+//!   and apps, which one person can make in any number, never reach the floor.
 //! - **The hint** ([`evaluate_hint`]). The same rise for five named visitors of any kind, with any
 //!   server error (also the gateway's own `502`/`504`: crashed, not running, a timeout), or without
 //!   enough people before: Ruum suggests to go back ([`suggest`]) and the watch goes on. A proof
@@ -63,10 +63,17 @@
 //!   W-3f2 add a start check that no visitor can reach).
 //! - Five colluding admitted people can force a rollback. Gateway replicas do not lower this
 //!   number.
-//! - An app that fewer than five people used in the hour before a publish is never taken back.
+//! - An app is taken back only when five people used it in **one slot of one gateway** in the hour
+//!   before the publish. Four people in one slot and four others in the next are eight people and
+//!   still too few: a sum of the slots would count one person several times.
+//! - A binding that an agent gave to an API of another app is checked with the rights of the agent's
+//!   person, also when the agent is gone or has a smaller scope now. It gives the app nothing new:
+//!   the live version holds the same binding.
+//! - Somebody of the workspace with very many partner keys or calling apps can lower the share under
+//!   the limit, and so stop a rollback of an app of the own workspace.
 //! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
-//!   its first 100 visitors and up to 20 visitors with a server error past that
-//!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
+//!   its first 100 visitors and, past that, up to 20 visitors with a server error and 20
+//!   people with an error of the app (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
 //!   error can then come out larger than it is (it still needs five real error visitors and
 //!   more than `error_rate_factor` times the share of the hour before).
 //! - Issue retries go tenant by tenant, fewest tries first: a tenant's lost issue waits at most
@@ -134,7 +141,7 @@ pub const METRICS_RETENTION: time::Duration = time::Duration::hours(2);
 /// Minimum server-side error rate required to trigger a 5xx rollback (1 %, `docs/STEP3.md`).
 pub const MIN_ERROR_RATE: f64 = 0.01;
 /// Minimum people with a `5xx` of the app in the watch window before the 5xx rule can fire, and
-/// minimum people in the hour before. Also the minimum of named visitors with any server error
+/// minimum people in one slot of one gateway in the hour before. Also the minimum of named visitors with any server error
 /// before Ruum suggests to go back.
 pub const DEFAULT_MIN_ERROR_VISITORS: u64 = 5;
 /// Default number of unexpected crashes to flag in a runtime reading.
@@ -452,8 +459,10 @@ pub fn evaluate_error_rate(
     risen(before, after, app_errors, factor, cfg)
 }
 
-/// Whether enough people used the app in the hour before the publish to compare with. Without
-/// them, errors of people are only a reason to suggest to go back.
+/// Whether Ruum saw enough people before the publish to compare with. Without them, errors of people
+/// are only a reason to suggest to go back. `before.people` is the largest count of **one slot of one
+/// gateway** in the hour before, not the number of people in that hour: that number can be larger.
+/// The slots are not added up, because a person can be in several of them.
 pub fn enough_before(before: GatewayMetricTotals, cfg: &AutoRollbackConfig) -> bool {
     before.people >= cfg.min_error_visitors.max(1)
 }
@@ -2009,8 +2018,8 @@ async fn open_rollback_issue(
                     " No version that was live in the 24 hours before this publish is known to work."
                 }
                 Some("no_data_before") => {
-                    " Fewer than five people used the app in the hour before the publish, so Ruum \
-                     cannot tell whether the errors are new."
+                    " Ruum did not see five people use the app at about the same time in the hour \
+                     before the publish, so it cannot tell whether the errors are new."
                 }
                 _ => "",
             };

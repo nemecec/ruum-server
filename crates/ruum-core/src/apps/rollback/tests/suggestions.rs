@@ -107,11 +107,12 @@ on_both_stores!(
 );
 
 /// Card W-3e: what five visitors with errors do, by who they are and what they got. Each case is an
-/// app of its own with one slot of 20 visitors before the publish and one after it.
+/// app of its own with slots of 20 visitors before the publish and one slot after it.
 async fn errors_without_proof(w: &World) {
     struct Case {
         name: &'static str,
-        people_before: u64,
+        /// The people of each slot before the publish.
+        people_before: &'static [u64],
         /// People among the five visitors with an error.
         people: u64,
         gateway_errors: bool,
@@ -126,13 +127,21 @@ async fn errors_without_proof(w: &World) {
         suggested,
     };
     for c in [
-        case("people", 5, 5, false, None),
-        case("partner-keys", 20, 0, false, Some(Value::Null)),
-        case("one-key-of-five", 20, 4, false, Some(Value::Null)),
-        case("crash-pages", 20, 5, true, Some(Value::Null)),
-        case("four-before", 4, 5, false, Some(json!("no_data_before"))),
+        case("people", &[5], 5, false, None),
+        case("partner-keys", &[20], 0, false, Some(Value::Null)),
+        case("one-key-of-five", &[20], 4, false, Some(Value::Null)),
+        case("crash-pages", &[20], 5, true, Some(Value::Null)),
+        case("four-before", &[4], 5, false, Some(json!("no_data_before"))),
+        // Up to eight people used the app. Ruum cannot tell, because they can be the same four.
+        case(
+            "four-and-four-before",
+            &[4, 4],
+            5,
+            false,
+            Some(json!("no_data_before")),
+        ),
         // An older gateway names no people, before or after.
-        case("old-gateway", 0, 0, false, Some(json!("no_data_before"))),
+        case("old-gateway", &[0], 0, false, Some(json!("no_data_before"))),
     ] {
         let name = c.name;
         let app = w.app(name).await;
@@ -152,7 +161,7 @@ async fn errors_without_proof(w: &World) {
             error_sources: 0,
             anonymous: false,
             anonymous_error: false,
-            people: c.people_before,
+            people: 0,
             error_people: 0,
         };
         let store = w.s.apps.store();
@@ -165,7 +174,14 @@ async fn errors_without_proof(w: &World) {
             .publish_static(app, &format!("{name}-good"), "<p>2</p>")
             .await;
         w.prove(good.id).await;
-        send(slot(good.id)).await;
+        for (i, people) in (0..).zip(c.people_before) {
+            send(GatewayMetricSlot {
+                slot_at: crate::now() - GATEWAY_SLOT * i,
+                people: *people,
+                ..slot(good.id)
+            })
+            .await;
+        }
         let bad = w
             .publish_static(app, &format!("{name}-bad"), "<p>3</p>")
             .await;
@@ -199,7 +215,15 @@ async fn errors_without_proof(w: &World) {
                 );
                 let watch = w.watch_of(bad.id).await;
                 assert_eq!(watch.state, RollbackWatchState::Watching, "{name}");
-                assert!(watch.suggestion_issue_id.is_some(), "{name}");
+                let issue = watch.suggestion_issue_id.expect(name);
+                let body = w.issue_body(issue).await;
+                // It says what Ruum saw, and not how many people there were.
+                assert_eq!(
+                    body.contains("did not see five people use the app at about the same time"),
+                    blocked_by == json!("no_data_before"),
+                    "{name}: {body}"
+                );
+                assert!(!body.contains("ewer than five people"), "{name}: {body}");
                 assert_eq!(w.live_id(app).await, Some(bad.id), "{name}");
                 // One suggestion, however often the watcher looks.
                 tick(w).await;

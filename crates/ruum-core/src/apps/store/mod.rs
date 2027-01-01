@@ -578,6 +578,7 @@ impl RollbackSignal {
 pub enum SuggestionBlock {
     Migration,
     NoProvenRelease,
+    /// No slot of one gateway in the hour before the publish had enough people.
     NoDataBefore,
 }
 

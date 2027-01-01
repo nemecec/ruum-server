@@ -7348,24 +7348,26 @@ export interface components {
                 position: "bottom_right" | "bottom_left" | "top_right" | "top_left";
             };
             /**
-             * @description The automatic rollback after a publish (design 9.6). On by default. Ruum goes back
-             *     when all of this is true: in the 15 minutes after the publish at least 5 people whom
-             *     the workspace admitted got a `5xx` answer of the app itself (several gateway replicas
-             *     do not lower this number); the share of visitors with an error is above 1 % and at
-             *     least `error_rate_factor` times the share of the hour before; and at least 5 people
-             *     used the app in that hour. Requests and browser events never count. Partner keys,
-             *     agents and other apps count in the share only. All anonymous visitors and signed-in
-             *     outsiders of a public app together count as one visitor in the share, so a public
-             *     app with only such visitors is never rolled back automatically.
+             * @description The automatic rollback after a publish (design 9.6). On by default. Ruum goes back when all
+             *     of this is true: in the 15 minutes after the publish at least 5 people whom the workspace
+             *     admitted got a `5xx` answer of the app itself (several gateway replicas do not lower this
+             *     number); the share of visitors with an error is above 1 % and at least `error_rate_factor`
+             *     times the share of the hour before; and Ruum saw at least 5 people use the app at about the
+             *     same time in that hour. Ruum counts people for each gateway and for 15 minutes at a time,
+             *     and takes the largest of these counts. So it can count fewer people than there were, and
+             *     never more. Requests and browser events never count. Partner keys, agents and other apps
+             *     count in the share only. All anonymous visitors and signed-in outsiders of a public app
+             *     together count as one visitor in the share, so a public app with only such visitors is never
+             *     rolled back automatically.
              *
-             *     When errors rise the same way for 5 people, partner keys, agents or apps and the
-             *     proof is not complete (too few people before the publish, or the errors are the
-             *     gateway's own, such as the page of an app that stopped or a timeout), the release
-             *     stays live and Ruum suggests to go back: an issue opens, `App.release_watch` says
-             *     `suggested`, and the event `app.rollback_suggested` is written. Ruum still goes back
-             *     when the proof comes later. A crash of the app (an exit with any code, or out of memory) or a
-             *     failed health check does not roll back either: when the app is down at the end of
-             *     the 15 minutes, the release stays live and an issue opens (`failed_check`).
+             *     When errors rise the same way for 5 people, partner keys, agents or apps and the proof is
+             *     not complete (too few people at the same time before the publish, or the errors are the
+             *     gateway's own, such as the page of an app that stopped or a timeout), the release stays live
+             *     and Ruum suggests to go back: an issue opens, `App.release_watch` says `suggested`, and the
+             *     event `app.rollback_suggested` is written. Ruum still goes back when the proof comes later.
+             *     A crash of the app (an exit with any code, or out of memory) or a failed health check does
+             *     not roll back either: when the app is down at the end of the 15 minutes, the release stays
+             *     live and an issue opens (`failed_check`).
              */
             auto_rollback?: {
                 /**
@@ -7650,15 +7652,15 @@ export interface components {
              *     suggests to go back. `rolled_back`: Ruum went back. `migration_blocked`: Ruum did not go
              *     back, because the schema of a database changed in between or Ruum cannot prove that it
              *     did not. `rollback_blocked`: Ruum did not go back for another reason; the issue says
-             *     which.
-             * @enum {string}
+             *     which. An open set.
              */
-            state: "watching" | "suggested" | "rolled_back" | "migration_blocked" | "rollback_blocked";
+            state: string;
             /**
              * @description The problem: `start_failed`, `error_rate` (people got a server error), `crashes` or
              *     `unhealthy` (failed health checks). `null` while there is none, and when it is not known.
+             *     An open set.
              */
-            signal: ("start_failed" | "error_rate" | "crashes" | "unhealthy") | null;
+            signal: string | null;
             /** @description The earlier version that Ruum went back to, or would go back to. `null` when none is proven to work, or it is not known. */
             target_deployment_id: components["schemas"]["Uuid"] | null;
             /** @description The issue that says what happened; `null` until it is open. */
