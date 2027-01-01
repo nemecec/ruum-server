@@ -3950,11 +3950,13 @@ export interface paths {
          *     Entered secrets that the manifest lists and that have no value fail the publish (`409
          *     conflict`, hint `secret_missing`, with the names). The new live deployment takes traffic
          *     when its check passes; the old one keeps running until then. **Automatic rollback**
-         *     (design 9.6): when the app's own `5xx` answers, counted per visitor at the gateway
+         *     (design 9.6): when the app's own `5xx` answers, counted per person at the gateway
          *     (never browser events, which anyone can send), rise clearly within 15 minutes after a
-         *     publish (the rule is in `AppSettings.auto_rollback`), the platform publishes the newest
+         *     publish of an app that people used in the hour before (the rule is in `AppSettings.auto_rollback`), the platform publishes the newest
          *     proven release and writes `app.rolled_back` (reason `error_rate`; actor the app), stops
-         *     the new instance and opens an issue. A release is proven when its own 15 minutes ended
+         *     the new instance and opens an issue. When errors rise and this proof is missing, it only
+         *     suggests to go back (`app.rollback_suggested`). It waits with the rollback while a
+         *     database of the app does not answer. A release is proven when its own 15 minutes ended
          *     well, or, when they were not watched, when it was live for 24 hours; only a release that
          *     was live in the 24 hours before the publish is taken. A crash or a failed health check
          *     never switches back: when the app is down at the end of the 15 minutes, the release
@@ -7346,22 +7348,33 @@ export interface components {
                 position: "bottom_right" | "bottom_left" | "top_right" | "top_left";
             };
             /**
-             * @description The automatic rollback after a publish (design 9.6). On by default. Only `5xx`
-             *     answers of the app itself count, per visitor; never browser events, and never the
-             *     gateway's own `502` and `504`. The rule needs at least 5 visitors with a server
-             *     error in the 15 minutes after the publish (several gateway replicas do not lower
-             *     this number). A visitor is a person the workspace admitted or a partner key; all
-             *     anonymous visitors and signed-in outsiders of a public app together count as one
-             *     visitor, so a public app with only such visitors is never rolled back
-             *     automatically. A crash of the app (an exit with any code, or out of memory) or a
+             * @description The automatic rollback after a publish (design 9.6). On by default. Ruum goes back
+             *     when all of this is true: in the 15 minutes after the publish at least 5 people whom
+             *     the workspace admitted got a `5xx` answer of the app itself (several gateway replicas
+             *     do not lower this number); the share of visitors with an error is above 1 % and at
+             *     least `error_rate_factor` times the share of the hour before; and at least 5 people
+             *     used the app in that hour. Requests and browser events never count. Partner keys,
+             *     agents and other apps count in the share only. All anonymous visitors and signed-in
+             *     outsiders of a public app together count as one visitor in the share, so a public
+             *     app with only such visitors is never rolled back automatically.
+             *
+             *     When errors rise the same way for 5 people, partner keys, agents or apps and the
+             *     proof is not complete (too few people before the publish, or the errors are the
+             *     gateway's own, such as the page of an app that stopped or a timeout), the release
+             *     stays live and Ruum suggests to go back: an issue opens, `App.release_watch` says
+             *     `suggested`, and the event `app.rollback_suggested` is written. Ruum still goes back
+             *     when the proof comes later. A crash of the app (an exit with any code, or out of memory) or a
              *     failed health check does not roll back either: when the app is down at the end of
              *     the 15 minutes, the release stays live and an issue opens (`failed_check`).
              */
             auto_rollback?: {
-                /** @default true */
+                /**
+                 * @description `false` stops both the automatic rollback and the suggestions.
+                 * @default true
+                 */
                 enabled: boolean;
                 /**
-                 * @description Roll back when, in the 15 minutes after a publish, at least 5 visitors got a server error and the share of visitors with an error is above 1 % and at least this many times the share of the hour before.
+                 * @description Ruum acts when, in the 15 minutes after a publish, the share of visitors with a server error is above 1 % and at least this many times the share of the hour before (and the other rules of `auto_rollback` hold).
                  * @default 3
                  */
                 error_rate_factor: number;
