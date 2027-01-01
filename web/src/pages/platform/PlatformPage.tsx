@@ -49,6 +49,7 @@ import {
   useToast,
   VisuallyHidden,
   shownName,
+  WideOnly,
 } from '../../ui'
 import { t } from '../../i18n'
 import { PlanDialog } from './PlanDialog'
@@ -183,7 +184,7 @@ function Spaces() {
                         {[kindLabel(s), ownerLine(s)].filter(Boolean).join(' · ')}
                       </Text>
                       <NarrowMeta>
-                        {s.app_slug ? shownName(s.app_slug) : t('platform.address.none')} · {shortId(s.id)}
+                        {s.app_slug ? shownName(s.app_slug) : t('platform.address.none')} · {shortId(s.id)} · {t('platform.col.created')}: {formatDay(s.created_at)}
                       </NarrowMeta>
                       <NarrowLine>
                         <Row gap={1} nowrap>
@@ -228,15 +229,19 @@ function Spaces() {
                         <Text as="span" mono size="sm" truncate>
                           {shortId(s.id)}
                         </Text>
-                        <CopyId space={s} />
+                        <WideOnly>
+                          <CopyId space={s} />
+                        </WideOnly>
                       </Row>
                     </Td>
                     <Td hideNarrow>
                       <Row gap={1} nowrap>
                         <Text as="span">{t('limits.plan.name', { plan: shownName(s.plan) })}</Text>
-                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
-                          {t('platform.plan.change')}
-                        </Button>
+                        <WideOnly>
+                          <Button size="sm" aria-label={t('platform.plan.change.label', { space: shownName(s.name) })} onClick={() => setPlanOf(s)}>
+                            {t('platform.plan.change')}
+                          </Button>
+                        </WideOnly>
                       </Row>
                     </Td>
                     <Td hideNarrow>{formatDay(s.created_at)}</Td>
@@ -247,9 +252,11 @@ function Spaces() {
                       <OnOff on={s.app_approval.custom_domains} />
                     </Td>
                     <Td hideNarrow>
-                      <Button aria-label={t('platform.change.label', { space: shownName(s.name) })} onClick={() => setEditing(s)}>
-                        {t('platform.change')}
-                      </Button>
+                      <WideOnly>
+                        <Button aria-label={t('platform.change.label', { space: shownName(s.name) })} onClick={() => setEditing(s)}>
+                          {t('platform.change')}
+                        </Button>
+                      </WideOnly>
                     </Td>
                   </Tr>
                 ))}

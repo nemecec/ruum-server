@@ -8,7 +8,7 @@ import { Link, useNavigate, useParams } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
-import { formatDate, formatWhen } from '../../components/format'
+import { formatDate, formatWhen, formatWhenInline } from '../../components/format'
 import {
   Actions,
   Badge,
@@ -255,7 +255,7 @@ function OverviewTab(props: {
               {live.published_at && (
                 <>
                   {', '}
-                  <span title={formatDate(live.published_at)}>{t('apps.fact.published', { when: formatWhen(live.published_at) })}</span>
+                  <span title={formatDate(live.published_at)}>{t('apps.fact.published', { when: formatWhenInline(live.published_at) })}</span>
                   {' · '}
                   <Actor pair={live.created_by} />
                 </>
@@ -430,7 +430,7 @@ function DeploymentList(props: { items: Deployment[]; numbers: Map<string, numbe
             <Text tone="muted" size="sm">
               {d.environment === 'live' && d.label ? `${shownName(d.label)} · ` : ''}
               <span title={formatDate(d.published_at ?? d.created_at)}>
-                {d.environment === 'live' && d.published_at ? t('apps.fact.published', { when: formatWhen(d.published_at) }) : formatWhen(d.created_at)}
+                {d.environment === 'live' && d.published_at ? t('apps.fact.published', { when: formatWhenInline(d.published_at) }) : formatWhen(d.created_at)}
               </span>
               {' · '}
               <Actor pair={d.created_by} />

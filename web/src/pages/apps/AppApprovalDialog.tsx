@@ -10,7 +10,7 @@ import { useApi } from '../../api/useApi'
 import { Actor } from '../../app/names'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
-import { formatDate, formatTime, formatWhen } from '../../components/format'
+import { formatDate, formatTime, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -91,7 +91,7 @@ export function AppApprovalsInbox({
                     : t('apps.approvals.asksPublish', { app: shownName(app.node.name) })}
                 </Text>
                 <Text as="span" tone="muted" size="sm" block>
-                  <span title={formatDate(a.created_at)}>{t('apps.approvals.askedWhen', { when: formatWhen(a.created_at) })}</span>
+                  <span title={formatDate(a.created_at)}>{t('apps.approvals.askedWhen', { when: formatWhenInline(a.created_at) })}</span>
                   {' · '}
                   {t('apps.approvals.endsIn', { left: timeLeft(a.expires_at, now) })}
                 </Text>
@@ -287,7 +287,7 @@ function ApprovalBody({
         <Text as="span" tone="muted" size="sm">
           <Actor pair={a.requested_by} />
           {' · '}
-          <span title={formatDate(a.created_at)}>{t('apps.approvals.askedWhen', { when: formatWhen(a.created_at) })}</span>
+          <span title={formatDate(a.created_at)}>{t('apps.approvals.askedWhen', { when: formatWhenInline(a.created_at) })}</span>
           {pending && (
             <>
               {' · '}

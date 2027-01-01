@@ -45,6 +45,7 @@ import {
   Loaded,
   LoadMore,
   Menu,
+  NarrowLine,
   NarrowMeta,
   Note,
   PageBody,
@@ -66,6 +67,7 @@ import {
   useToast,
   VisuallyHidden,
   type MenuItem,
+  WideOnly,
 } from '../../ui'
 import { t, tr, type MessageKey } from '../../i18n'
 
@@ -184,7 +186,7 @@ export function MembersPage() {
     update(m, { role: 'member', content_role }, t('members.content.changed', { name: shownName(m.display_name), role: roleInline[content_role], space: shownName(tenant.name) }))
 
   return (
-    <section aria-labelledby="members-title">
+    <Stack as="section" gap={3} aria-labelledby="members-title">
       <h2 id="members-title">{t('admin.members')}</h2>
       {!isAdmin && <Text tone="muted">{t('members.readOnly', { space: shownName(tenant.name) })}</Text>}
       {agentsOver ? (
@@ -279,7 +281,9 @@ export function MembersPage() {
                   <Th hideNarrow scope="col">
                     {t('account.email')}
                   </Th>
-                  <Th scope="col">{t('members.role')}</Th>
+                  <Th hideNarrow scope="col">
+                    {t('members.role')}
+                  </Th>
                   {isAdmin && (
                     <Th scope="col">
                       <VisuallyHidden>{t('common.actions')}</VisuallyHidden>
@@ -318,61 +322,70 @@ export function MembersPage() {
                   const content = m.role === 'member' ? (m.content_role ?? 'manage') : null
                   const memberName = shownName(m.display_name)
                   const memberEmail = shownName(m.email)
+                  /** The role and the reason why it cannot change: a column, and on the phone a line under the name. */
+                  const access = (whyId: string) => (
+                    <Stack gap={1}>
+                      <Row gap={2}>
+                        {locked ? (
+                          <Text as="span" aria-describedby={why ? whyId : undefined}>
+                            {memberRoleLabels[m.role]}
+                          </Text>
+                        ) : (
+                          <Menu label={memberRoleLabels[m.role]} context={t('members.role.of', { name: memberName })} items={roleItems} size="sm" />
+                        )}
+                        {content &&
+                          (isAdmin ? (
+                            <Menu
+                              label={roleLabels[content]}
+                              context={t('members.content.of', { name: memberName })}
+                              size="sm"
+                              items={contentRoles.map((r) => ({
+                                label: roleLabels[r],
+                                hint: contentRoleHelp(r, tenant.name),
+                                checked: content === r,
+                                onSelect: () => {
+                                  if (r !== content) lower(m, { role: m.role, content_role: r }, () => changeContent(m, r))
+                                },
+                              }))}
+                            />
+                          ) : (
+                            <Text as="span" tone="muted">
+                              {roleLabels[content]}
+                            </Text>
+                          ))}
+                      </Row>
+                      {why && (
+                        <Text as="span" tone="muted" size="sm" id={whyId}>
+                          {why}
+                        </Text>
+                      )}
+                      {content && (content === 'view' || content === 'comment') && (
+                        <Text as="span" tone="muted" size="sm">
+                          {t('members.content.everyone')}
+                        </Text>
+                      )}
+                    </Stack>
+                  )
                   return (
                     <Tr key={m.user_id}>
-                      <Th scope="row">
-                        {memberName}
-                        {self && (
-                          <Text as="span" tone="muted">
-                            {' '}
-                            {t('share.you')}
-                          </Text>
-                        )}
+                      <Th scope="row" aria-labelledby={`member-${m.user_id}`}>
+                        <span id={`member-${m.user_id}`}>
+                          {memberName}
+                          {self && (
+                            <Text as="span" tone="muted">
+                              {' '}
+                              {t('share.you')}
+                            </Text>
+                          )}
+                        </span>
                         <NarrowMeta>{memberEmail}</NarrowMeta>
+                        <NarrowLine>{access(`${hintId}-narrow`)}</NarrowLine>
                       </Th>
-                      <Td hideNarrow>{memberEmail}</Td>
-                      <Td>
-                        <Stack gap={1}>
-                          <Row gap={2}>
-                            {locked ? (
-                              <Text as="span" aria-describedby={why ? hintId : undefined}>
-                                {memberRoleLabels[m.role]}
-                              </Text>
-                            ) : (
-                              <Menu label={memberRoleLabels[m.role]} context={t('members.role.of', { name: memberName })} items={roleItems} size="sm" />
-                            )}
-                            {content &&
-                              (isAdmin ? (
-                                <Menu
-                                  label={roleLabels[content]}
-                                  context={t('members.content.of', { name: memberName })}
-                                  size="sm"
-                                  items={contentRoles.map((r) => ({
-                                    label: roleLabels[r],
-                                    hint: contentRoleHelp(r, tenant.name),
-                                    checked: content === r,
-                                    onSelect: () => {
-                                      if (r !== content) lower(m, { role: m.role, content_role: r }, () => changeContent(m, r))
-                                    },
-                                  }))}
-                                />
-                              ) : (
-                                <Text as="span" tone="muted">
-                                  {roleLabels[content]}
-                                </Text>
-                              ))}
-                          </Row>
-                          {why && (
-                            <Text as="span" tone="muted" size="sm" id={hintId}>
-                              {why}
-                            </Text>
-                          )}
-                          {content && (content === 'view' || content === 'comment') && (
-                            <Text as="span" tone="muted" size="sm">
-                              {t('members.content.everyone')}
-                            </Text>
-                          )}
-                        </Stack>
+                      <Td hideNarrow name>
+                        {memberEmail}
+                      </Td>
+                      <Td hideNarrow>
+                        <WideOnly>{access(hintId)}</WideOnly>
                       </Td>
                       {isAdmin && (
                         <Td actions>
@@ -396,7 +409,7 @@ export function MembersPage() {
         }}
       </Loaded>
       <LoadMore state={members} />
-    </section>
+    </Stack>
   )
 }
 
@@ -655,11 +668,11 @@ export function InvitationsPage() {
   }
 
   return (
-    <section aria-labelledby="inv-title">
+    <Stack as="section" gap={3} aria-labelledby="inv-title">
       <h2 id="inv-title">{t('admin.invitations')}</h2>
       <Card as="form" onSubmit={invite} aria-label={t('invitations.form')}>
-        <Row align="end">
-          <Field label={t('invitations.emails')} grow>
+        <Row align="start">
+          <Field label={t('invitations.emails')} grow hint={t('invitations.emails.help')} hintId="inv-emails-help">
             <TextInput
               required
               value={emails}
@@ -687,9 +700,6 @@ export function InvitationsPage() {
             </Field>
           )}
         </Row>
-        <Text tone="muted" size="sm" id="inv-emails-help">
-          {t('invitations.emails.help')}
-        </Text>
         <Text tone="muted" size="sm" id="inv-role-help">
           {t('share.roleMeaning', { role: memberRoleLabels[effectiveRole], meaning: memberRoleMeanings[effectiveRole] })}
         </Text>
@@ -757,7 +767,7 @@ export function InvitationsPage() {
       </Loaded>
       <LoadMore state={invitations} />
       {startTeam && <StartTeamDialog onClose={() => setStartTeam(false)} />}
-    </section>
+    </Stack>
   )
 }
 
@@ -793,7 +803,7 @@ export function PolicyPage() {
   )
 
   return (
-    <section aria-labelledby="policy-title">
+    <Stack as="section" gap={3} aria-labelledby="policy-title">
       <h2 id="policy-title">{t('admin.policy')}</h2>
       <Card as="form" onSubmit={save}>
         <Field label={t('policy.name')}>
@@ -822,7 +832,7 @@ export function PolicyPage() {
         </Actions>
       </Card>
       {tenant.kind === 'personal' && <AppAddressCard />}
-    </section>
+    </Stack>
   )
 }
 
@@ -942,7 +952,7 @@ export function LimitsPage() {
     [tenant.id],
   )
   return (
-    <section aria-labelledby="limits-title">
+    <Stack as="section" gap={3} aria-labelledby="limits-title">
       <h2 id="limits-title">{t('admin.plan')}</h2>
       <Loaded state={limits}>
         {({ plan, limits: l, usage: u }) => (
@@ -975,7 +985,7 @@ export function LimitsPage() {
           </Card>
         )}
       </Loaded>
-    </section>
+    </Stack>
   )
 }
 
@@ -1020,7 +1030,7 @@ export function AuditPage() {
     return out
   }, [nodeIds.join(',')])
   return (
-    <section aria-labelledby="audit-title">
+    <Stack as="section" gap={3} aria-labelledby="audit-title">
       <h2 id="audit-title">{t('admin.audit')}</h2>
       <Field label={t('audit.show')} hint={filter === 'auth.' ? t('audit.signIns.help') : undefined} hintId="audit-filter-help">
         <Select width="auto" value={filter} onChange={(e) => setFilter(e.target.value)} aria-describedby={filter === 'auth.' ? 'audit-filter-help' : undefined}>
@@ -1078,7 +1088,7 @@ export function AuditPage() {
         )}
       </Loaded>
       <LoadMore state={audit} />
-    </section>
+    </Stack>
   )
 }
 

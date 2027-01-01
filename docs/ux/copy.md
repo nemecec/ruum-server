@@ -503,7 +503,7 @@ Never show a stack trace, an HTTP status number or an internal path to people.
 | Tags on an item | No tags | | Add a tag (can edit) |
 | People with access | Only you can see this | | (the add field is above) |
 | Links | Anyone with the link: off | | Turn on |
-| Agents | No agents yet | Bring in a helper: connect Claude, ChatGPT or another AI app, or create an agent with a key for a script. | Connect an agent |
+| Agents | No agents yet | Choose Connect an agent to bring in a helper: Claude, ChatGPT, another AI app, or an agent with a key for a script. | (in the action bar) |
 | Agent activity | *Agent* hasn't changed anything yet | When it gets to work, its changes show up here, grouped by run. | |
 | Agent keys | No keys yet | Apps that connect with sign-in (OAuth) don't need one. | New key |
 | Members (only owner) | It's just you here | Invite the people you work with. | Invite people |

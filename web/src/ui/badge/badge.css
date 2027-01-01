@@ -12,6 +12,11 @@
   white-space: nowrap;
 }
 
+.ui-badge-name {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .ui-badge-success {
   border-color: transparent;
   background: var(--color-success-soft);

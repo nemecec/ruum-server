@@ -43,6 +43,7 @@ import {
   VisuallyHidden,
   type MenuItem,
   shownName,
+  WideOnly,
 } from '../../ui'
 import {
   appsIn,
@@ -847,10 +848,11 @@ function FileTable(props: {
                 <NameCell
                   icon={<KindIcon kind={n.kind} type={n.type} name={n.name} />}
                   meta={
-                    // On the phone the Changed column is hidden: when and who (an agent with its
-                    // mark) go under the name, so the agent is visible in one look (journey J5).
+                    // In a narrow table the Changed and Size columns are hidden: when and who (an agent
+                    // with its mark) go under the name, so the agent is visible in one look (journey J5).
                     <>
                       <span title={formatDate(n.updated_at)}>{formatWhen(n.updated_at)}</span> · <Actor pair={n.updated_by} />
+                      {n.kind !== 'folder' && <> · {formatBytes(n.size_bytes)}</>}
                     </>
                   }
                 >
@@ -877,16 +879,19 @@ function FileTable(props: {
               <Td hideNarrow numeric>
                 {n.kind === 'folder' ? '-' : formatBytes(n.size_bytes)}
               </Td>
-              <Td hideNarrow>
+              <Td hideNarrow name>
                 <span title={formatDate(n.updated_at)}>{formatWhen(n.updated_at)}</span>
                 <Text as="span" tone="muted" size="sm" block>
                   <Actor pair={n.updated_by} />
                 </Text>
               </Td>
               <Td actions>
-                <Button size="sm" aria-label={t('files.details.named', { name: shownName(n.name) })} onClick={() => props.onSelect(n)}>
-                  {t('files.details')}
-                </Button>
+                {/* On the phone "Details" is the first item of the row menu: the button would push the menu out of view. */}
+                <WideOnly>
+                  <Button size="sm" aria-label={t('files.details.named', { name: shownName(n.name) })} onClick={() => props.onSelect(n)}>
+                    {t('files.details')}
+                  </Button>
+                </WideOnly>
                 <Menu
                   icon="more"
                   ariaLabel={t('files.more', { name: shownName(n.name) })}

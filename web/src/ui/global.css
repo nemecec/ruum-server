@@ -12,6 +12,9 @@ body {
   font: var(--text-md);
   color: var(--color-text);
   background: var(--color-canvas);
+  /* A long name without a space breaks and never makes the page wider (card UXWALK). `anywhere`, not
+     `break-word`: only that one also lets the flex boxes and grids around the name get narrower. */
+  overflow-wrap: anywhere;
 }
 
 h1,
@@ -19,7 +22,6 @@ h2,
 h3 {
   margin: 0;
   color: var(--color-text);
-  overflow-wrap: break-word;
 }
 
 h1 {

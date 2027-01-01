@@ -17,6 +17,7 @@ import {
   Field,
   Loaded,
   LoadMore,
+  NarrowMeta,
   PageBody,
   shownName,
   Stack,
@@ -55,11 +56,8 @@ export function AgentsPage() {
       <Loaded state={agents}>
         {({ items }) =>
           items.length === 0 ? (
-            <EmptyState title={t('agents.none.title')} text={t('agents.none.text')}>
-              <Button variant="primary" onClick={connect}>
-                {t('files.welcome.connect')}
-              </Button>
-            </EmptyState>
+            // No button: "Connect an agent" is in the action bar (design-system 4.0, R1).
+            <EmptyState title={t('agents.none.title')} text={t('agents.none.text')} />
           ) : (
             <Table caption={t('shell.nav.agents')}>
               <THead>
@@ -77,20 +75,38 @@ export function AgentsPage() {
                 </Tr>
               </THead>
               <TBody>
-                {items.map((a) => (
-                  <Tr key={a.id}>
-                    <Th scope="row">
-                      <AgentName>
-                        <Link to={tenantPath(tenant.id, 'agents', a.id)}>{shownName(a.name)}</Link>
-                      </AgentName>
-                    </Th>
-                    <Td>{agentStatus(a)}</Td>
-                    <Td hideNarrow>{roleLabels[a.scope.max_role]}</Td>
-                    {isAdmin && (
-                      <Td hideNarrow>{names.person(a.owner_id)?.name ? shownName(names.person(a.owner_id)!.name) : t('actor.someone')}</Td>
-                    )}
-                  </Tr>
-                ))}
+                {items.map((a) => {
+                  const person = names.person(a.owner_id)?.name
+                  const owner = person ? shownName(person) : t('actor.someone')
+                  return (
+                    <Tr key={a.id}>
+                      {/* The row header is named by the agent only, not by the second line of a narrow table. */}
+                      <Th scope="row" aria-labelledby={`agent-${a.id}`}>
+                        <AgentName>
+                          <Link id={`agent-${a.id}`} to={tenantPath(tenant.id, 'agents', a.id)}>
+                            {shownName(a.name)}
+                          </Link>
+                        </AgentName>
+                        <NarrowMeta>
+                          {roleLabels[a.scope.max_role]}
+                          {isAdmin && (
+                            <>
+                              {' '}
+                              · {t('agents.worksFor')}: {owner}
+                            </>
+                          )}
+                        </NarrowMeta>
+                      </Th>
+                      <Td>{agentStatus(a)}</Td>
+                      <Td hideNarrow>{roleLabels[a.scope.max_role]}</Td>
+                      {isAdmin && (
+                        <Td hideNarrow name>
+                          {owner}
+                        </Td>
+                      )}
+                    </Tr>
+                  )
+                })}
               </TBody>
             </Table>
           )

@@ -131,7 +131,7 @@ export function VersionsPanel(props: { node: Node; onClose: () => void; onRestor
                       <Row gap={2}>
                         <strong>{versionWhen(v.created_at)}</strong>
                         {current && <Badge tone="primary">{t('versions.current')}</Badge>}
-                        {v.label && <Badge>{shownName(v.label)}</Badge>}
+                        {v.label && <Badge name>{shownName(v.label)}</Badge>}
                       </Row>
                       <Text as="div" tone="muted" size="sm">
                         <Actor pair={v} /> {t('versions.size', { size: formatBytes(v.size_bytes) })}

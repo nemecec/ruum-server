@@ -1,7 +1,23 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEventHandler, type MouseEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
+import { createContext, useContext, useLayoutEffect, useRef, useState, type DragEventHandler, type MouseEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
 import './table.css'
+
+/** The table has little room: it hides the `hideNarrow` columns and shows their facts under the name. */
+const Narrow = createContext(false)
+
+/**
+ * The room below which a table is narrow, in px: a phone, and also a wider window where the table
+ * stands beside the navigation or an open details panel (card UXWALK). A window of 640 px gives a
+ * table 606 px.
+ */
+const NARROW_BELOW = 610
+
+function isNarrow(width: number): boolean {
+  // Without a layout (a unit test) the width is 0: then the window decides.
+  if (width === 0) return typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 640px)').matches
+  return width < NARROW_BELOW
+}
 
 /**
  * A data table with a caption (visually hidden unless `showCaption`). When the table is wider than
@@ -11,10 +27,14 @@ import './table.css'
 export function Table({ caption, showCaption, children }: { caption: string; showCaption?: boolean; children: ReactNode }) {
   const wrap = useRef<HTMLDivElement>(null)
   const [scrolls, setScrolls] = useState(false)
+  const [narrow, setNarrow] = useState(false)
   useLayoutEffect(() => {
     const el = wrap.current
     if (!el) return
-    const check = () => setScrolls(el.scrollWidth > el.clientWidth + 1)
+    const check = () => {
+      setNarrow(isNarrow(el.clientWidth))
+      setScrolls(el.scrollWidth > el.clientWidth + 1)
+    }
     check()
     if (typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver(check)
@@ -25,7 +45,7 @@ export function Table({ caption, showCaption, children }: { caption: string; sho
   return (
     <div
       ref={wrap}
-      className="ui-table-wrap"
+      className={cx('ui-table-wrap', narrow && 'ui-table-narrow')}
       tabIndex={scrolls ? 0 : undefined}
       role={scrolls ? 'region' : undefined}
       aria-label={scrolls ? caption : undefined}
@@ -38,7 +58,7 @@ export function Table({ caption, showCaption, children }: { caption: string; sho
             <VisuallyHidden>{caption}</VisuallyHidden>
           </caption>
         )}
-        {children}
+        <Narrow.Provider value={narrow}>{children}</Narrow.Provider>
       </table>
     </div>
   )
@@ -72,7 +92,7 @@ export function Tr(props: {
 }
 
 type CellOptions = {
-  /** Hidden on the phone (the column is extra there). */
+  /** Hidden where the table is narrow, as on the phone (the column is extra there). */
   hideNarrow?: boolean
   /** Numbers: right aligned, tabular figures. */
   numeric?: boolean
@@ -80,11 +100,14 @@ type CellOptions = {
   check?: boolean
   /** The row's buttons, at the end. */
   actions?: boolean
+  /** A name from a person (a space, a person, a folder): a long one wraps and does not widen the table. */
+  name?: boolean
 }
 
-function cellClass({ hideNarrow, numeric, check, actions }: CellOptions) {
+function cellClass({ hideNarrow, numeric, check, actions, name }: CellOptions) {
   return (
-    cx(hideNarrow && 'ui-hide-narrow', numeric && 'ui-cell-numeric', check && 'ui-cell-check', actions && 'ui-cell-actions') || undefined
+    cx(hideNarrow && 'ui-hide-narrow', numeric && 'ui-cell-numeric', check && 'ui-cell-check', actions && 'ui-cell-actions', name && 'ui-cell-name') ||
+    undefined
   )
 }
 
@@ -94,7 +117,7 @@ export function Th({
   check,
   actions,
   ...rest
-}: CellOptions & Omit<ThHTMLAttributes<HTMLTableCellElement>, 'className' | 'style'>) {
+}: Omit<CellOptions, 'name'> & Omit<ThHTMLAttributes<HTMLTableCellElement>, 'className' | 'style'>) {
   return <th className={cellClass({ hideNarrow, numeric, check, actions })} {...rest} />
 }
 
@@ -103,9 +126,10 @@ export function Td({
   numeric,
   check,
   actions,
+  name,
   ...rest
 }: CellOptions & Omit<TdHTMLAttributes<HTMLTableCellElement>, 'className' | 'style'>) {
-  return <td className={cellClass({ hideNarrow, numeric, check, actions })} {...rest} />
+  return <td className={cellClass({ hideNarrow, numeric, check, actions, name })} {...rest} />
 }
 
 /** A column header that sorts (`aria-sort` on the header, the arrow is decorative). */
@@ -128,7 +152,7 @@ export function SortHeader(props: {
 
 /**
  * The name cell of a file row: the kind icon and the name (a link or a button). `meta` is a second
- * line that shows only on the phone, where the other columns are hidden (who changed it, when).
+ * line that shows only in a narrow table (the phone), where the other columns are hidden (who changed it, when).
  */
 export function NameCell({ icon, children, meta }: { icon: ReactNode; children: ReactNode; meta?: ReactNode }) {
   return (
@@ -142,33 +166,27 @@ export function NameCell({ icon, children, meta }: { icon: ReactNode; children: 
   )
 }
 
-/** A line under the main text of a cell that shows only on the phone (the hidden columns' facts). */
+/** A line under the main text of a cell that shows only in a narrow table (the hidden columns' facts). */
 export function NarrowMeta({ children }: { children: ReactNode }) {
   return <span className="ui-cell-meta">{children}</span>
 }
 
 /**
- * A second line of a row that shows only on the phone (P-153): the facts and buttons of the columns
- * that are hidden there (`hideNarrow`), side by side, wrapping as needed. Put it in the row's first
+ * A second line of a row that shows only in a narrow table (the phone, P-153): the facts and buttons of the columns
+ * that are hidden there (`hideNarrow`), side by side, wrapping as needed. The copy of a control in
+ * such a column goes into `WideOnly`. Put this line in the row's first
  * cell; give that cell an `aria-labelledby` without this line, so the row header keeps a short name.
  */
 export function NarrowLine({ children }: { children: ReactNode }) {
-  // Rendered only on the phone, so a button here and its copy in a hidden column are never both in
-  // the page (one name, one control; also where no style sheet applies).
-  const narrow = useSyncExternalStore(subscribeNarrow, isNarrow, () => false)
-  return narrow ? <div className="ui-narrow-line">{children}</div> : null
+  // Rendered only in a narrow table, and the column's copy only in a wide one (`WideOnly`): one name,
+  // one control, also where no style sheet applies.
+  return useContext(Narrow) ? <div className="ui-narrow-line">{children}</div> : null
 }
 
-/** The phone width of the table rules (`table.css`, `.ui-hide-narrow`). */
-const NARROW = '(max-width: 640px)'
-
-function isNarrow(): boolean {
-  return typeof window.matchMedia === 'function' && window.matchMedia(NARROW).matches
-}
-
-function subscribeNarrow(onChange: () => void): () => void {
-  if (typeof window.matchMedia !== 'function') return () => {}
-  const query = window.matchMedia(NARROW)
-  query.addEventListener('change', onChange)
-  return () => query.removeEventListener('change', onChange)
+/**
+ * A control that is in the page only where the table is wide: a button whose action is also in the
+ * row menu, or the column's copy of a control that a narrow table shows in its `NarrowLine`.
+ */
+export function WideOnly({ children }: { children: ReactNode }) {
+  return useContext(Narrow) ? null : <>{children}</>
 }

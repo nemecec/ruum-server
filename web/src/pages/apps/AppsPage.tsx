@@ -110,11 +110,8 @@ export function AppsPage() {
       <Loaded state={apps} skeleton={3}>
         {({ items }) =>
           items.length === 0 && inTrash.length === 0 ? (
-            <EmptyState title={t('apps.empty.title')} text={t('apps.empty.text')}>
-              <Button variant="primary" onClick={() => setCreating(true)}>
-                {t('apps.new')}
-              </Button>
-            </EmptyState>
+            // No button: "New app" is in the action bar (design-system 4.0, R1).
+            <EmptyState title={t('apps.empty.title')} text={t('apps.empty.text')} />
           ) : (
             <Table caption={t('apps.table.caption')}>
               <THead>
@@ -134,17 +131,27 @@ export function AppsPage() {
               <TBody>
                 {items.map(({ node, path }) => (
                   <Tr key={node.id}>
-                    <Th scope="row">
-                      <NameCell icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}>
-                        <Link to={tenantPath(tenant.id, 'apps', node.id)}>{shownName(node.name)}</Link>
+                    {/* The row header is named by the app only, not by the second line of a narrow table. */}
+                    <Th scope="row" aria-labelledby={`app-${node.id}`}>
+                      <NameCell
+                        icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}
+                        meta={
+                          <>
+                            {parentPath(path)} · <span title={formatDate(node.updated_at)}>{formatWhen(node.updated_at)}</span> · <Actor pair={node.updated_by} />
+                          </>
+                        }
+                      >
+                        <Link id={`app-${node.id}`} to={tenantPath(tenant.id, 'apps', node.id)}>
+                          {shownName(node.name)}
+                        </Link>
                       </NameCell>
                     </Th>
-                    <Td hideNarrow>
+                    <Td hideNarrow name>
                       <Text as="span" tone="muted" size="sm">
                         {parentPath(path)}
                       </Text>
                     </Td>
-                    <Td hideNarrow>
+                    <Td hideNarrow name>
                       <span title={formatDate(node.updated_at)}>{formatWhen(node.updated_at)}</span>
                       <Text as="span" tone="muted" size="sm" block>
                         <Actor pair={node.updated_by} />
@@ -199,22 +206,30 @@ function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge
   const { node, folder } = props.item
   const appLabel = shownName(node.name)
   const where = folder ? t('apps.trash.withFolder', { folder: shownName(folder.name) }) : undefined
+  // When it went to the trash: the badge says where it is.
+  const when = node.trashed_at && <span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>
   return (
     <Tr muted>
       <Th scope="row">
-        <NameCell icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />} meta={where}>
+        <NameCell
+          icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />}
+          meta={
+            <>
+              {where}
+              {where && when && ' · '}
+              {when}
+            </>
+          }
+        >
           {appLabel} <Badge>{t('apps.trash.badge')}</Badge>
         </NameCell>
       </Th>
-      <Td hideNarrow>
+      <Td hideNarrow name>
         <Text as="span" size="sm">
           {where ?? '-'}
         </Text>
       </Td>
-      <Td hideNarrow>
-        {/* When it went to the trash: the badge says where it is. */}
-        {node.trashed_at && <span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>}
-      </Td>
+      <Td hideNarrow>{when}</Td>
       <Td actions>
         <Button size="sm" aria-label={t('trash.restore.named', { name: appLabel })} onClick={props.onRestore}>
           {t('trash.restore')}

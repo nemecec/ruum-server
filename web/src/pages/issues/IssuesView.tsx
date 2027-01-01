@@ -10,7 +10,7 @@ import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
-import { formatDate, formatNumber, formatWhen } from '../../components/format'
+import { formatDate, formatNumber, formatWhen, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -233,16 +233,11 @@ export function IssuesView(props: {
               )
             }
             return (
+              // No button: "New issue" is in the action bar (design-system 4.0, R1).
               <EmptyState
                 title={appId ? t('issues.empty.app.title') : t('issues.empty.folder.title')}
                 text={appId ? t('issues.empty.app.text') : t('issues.empty.folder.text')}
-              >
-                {props.canFile && props.fileFolderId && (
-                  <Button variant="primary" onClick={() => setCreating(true)}>
-                    {t('issues.new')}
-                  </Button>
-                )}
-              </EmptyState>
+              />
             )
           }
 
@@ -336,7 +331,7 @@ function IssueListRow({ issue, tenantId, appName }: { issue: Issue; tenantId: st
           <IssueSourceText issue={issue} appName={appName} />
           {' · '}
           <span title={formatDate(lastAt)}>
-            {counts ? t('issues.lastSeen', { when: formatWhen(lastAt) }) : formatWhen(lastAt)}
+            {counts ? t('issues.lastSeen', { when: formatWhenInline(lastAt) }) : formatWhen(lastAt)}
           </span>
           {issue.content.assignee && (
             <>

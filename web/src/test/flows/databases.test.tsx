@@ -439,7 +439,7 @@ describe('give access and end a grant', () => {
     const seen = recordRequests()
     const { user } = renderApp(access)
     const now = await screen.findByRole('region', { name: 'Access now' })
-    await user.click(await within(now).findByRole('button', { name: 'End Change data for Claude Desktop' }))
+    await user.click(await within(now).findByRole('button', { name: 'End now: Change data for Claude Desktop' }))
     const d = await dialog('End write access for Claude Desktop?')
     await user.click(within(d).getByRole('button', { name: 'End now' }))
     expect(await screen.findByText('Ended write access for Claude Desktop.')).toBeInTheDocument()

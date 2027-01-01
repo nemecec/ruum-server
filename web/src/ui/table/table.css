@@ -33,6 +33,17 @@
   border-bottom: 0;
 }
 
+/* A word in a cell never breaks (the table scrolls instead)... */
+.ui-table :is(th, td) {
+  overflow-wrap: break-word;
+}
+
+/* ...but a name can be 200 characters without a space: it wraps, so the row's buttons stay in view. */
+.ui-table :is(tbody th, .ui-cell-name) {
+  min-width: calc(var(--size-control) * 4);
+  overflow-wrap: anywhere;
+}
+
 .ui-table thead th {
   background: var(--color-sunken);
   color: var(--color-text-muted);
@@ -113,13 +124,11 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  overflow-wrap: break-word;
 }
 
-@media (max-width: 640px) {
-  .ui-hide-narrow {
-    display: none;
-  }
+/* `ui-table-narrow`: the table has little room (a phone, or a page with a panel beside the table). */
+.ui-table-narrow .ui-hide-narrow {
+  display: none;
 }
 
 .ui-cell-meta {
@@ -127,7 +136,11 @@
 }
 
 .ui-narrow-line {
-  display: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  margin-top: var(--space-2);
 }
 
 .ui-check-cell-label {
@@ -139,24 +152,15 @@
   cursor: pointer;
 }
 
-@media (max-width: 640px) {
-  .ui-cell-meta {
-    display: block;
-    color: var(--color-text-muted);
-    font-size: var(--font-size-sm);
-  }
+.ui-table-narrow .ui-cell-meta {
+  display: block;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
 
-  .ui-table .ui-button {
-    white-space: normal;
-  }
-
-  .ui-narrow-line {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2) var(--space-3);
-    align-items: center;
-    margin-top: var(--space-2);
-  }
+/* The button of a row stays on one line where the table has room; a name that is a button wraps. */
+.ui-table-wrap:not(.ui-table-narrow) .ui-button:not(.ui-button-link) {
+  white-space: nowrap;
 }
 
 @media (pointer: coarse) {

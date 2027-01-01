@@ -6,7 +6,7 @@
 import { useState, type FormEvent } from 'react'
 import { usePagedApi } from '../../api/usePagedApi'
 import { useTenant } from '../../app/tenant'
-import { formatDate, formatDay, formatNumber, formatWhen } from '../../components/format'
+import { formatDate, formatDay, formatNumber, formatWhenInline } from '../../components/format'
 import { t } from '../../i18n'
 import {
   Actions,
@@ -172,7 +172,7 @@ function ApiKeyRow({ apiKey, onRevoke }: { apiKey: AppApiKey; onRevoke: () => Pr
         <span title={formatDate(apiKey.expires_at)}>{t('apps.apiKeys.expires', { date: formatDay(apiKey.expires_at) })}</span>
         {' · '}
         {apiKey.last_used_at
-          ? t('apps.apiKeys.lastUsed', { when: formatWhen(apiKey.last_used_at) })
+          ? t('apps.apiKeys.lastUsed', { when: formatWhenInline(apiKey.last_used_at) })
           : t('apps.apiKeys.neverUsed')}
       </Text>
     </ListRow>

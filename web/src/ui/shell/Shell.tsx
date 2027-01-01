@@ -14,6 +14,7 @@ import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
 import { NOTICE_MS, useDocumentHidden } from '../toast/timing'
+import { focusables, useKeepFocus } from './keepFocus'
 import { wordmark, type BrandShape } from '../../design/generated/brand'
 import './shell.css'
 import { t } from '../../i18n'
@@ -161,10 +162,15 @@ export function NavButton({ onClick, children }: { onClick: () => void; children
   )
 }
 
-/** The main region; the new page moves focus here (`tabIndex=-1`). */
+/**
+ * The main region; the new page moves focus here (`tabIndex=-1`). A control that goes away with its
+ * own action gives the focus to the one that took its place (`useKeepFocus`).
+ */
 export function AppMain({ id = 'main', children }: { id?: string; children: ReactNode }) {
+  const ref = useRef<HTMLElement>(null)
+  useKeepFocus(ref)
   return (
-    <main id={id} className="ui-main" tabIndex={-1}>
+    <main ref={ref} id={id} className="ui-main" tabIndex={-1}>
       {children}
     </main>
   )
@@ -193,7 +199,9 @@ export function useNarrow(): boolean {
  * A list and the details of one item beside it (design-system 4.7). On the phone the details
  * panel is a modal sheet over the list: the list is `inert` while the sheet is open, so the focus
  * never goes under the sheet (WCAG 2.4.11), and Escape closes it (`onCloseAside`). When the panel
- * closes, the focus goes back to where it was when the panel opened (the row).
+ * closes, the focus goes back to the control of the list that had it last (it opened the panel), else
+ * to the name of the same row (a table made narrow by the panel drops its "Details" button), and to
+ * the main area when the row is gone or the page opened with the panel.
  */
 export function SplitView({
   children,
@@ -208,29 +216,42 @@ export function SplitView({
 }) {
   const narrow = useNarrow()
   const open = Boolean(aside)
-  const opener = useRef<HTMLElement | null>(null)
-  const asideRef = useRef<HTMLElement>(null)
+  // Remembered all the time, not when the panel opens: the content of the panel takes the focus in its
+  // own effect, before the effect below runs.
+  const opener = useRef<{ el: HTMLElement; row: Element | null } | null>(null)
+  function rememberOpener(target: EventTarget) {
+    const el = target instanceof Element ? target.closest<HTMLElement>('a[href], button, input, select, textarea') : null
+    // A dialog of the page is gone when it closes; it is not a place in the list.
+    if (el && !el.closest('dialog')) opener.current = { el, row: el.closest('tr, li') }
+  }
 
   useEffect(() => {
     if (!open) return
-    const before = document.activeElement
-    opener.current = before instanceof HTMLElement && !asideRef.current?.contains(before) ? before : null
     return () => {
-      const back = opener.current
       // Only when the focus was in the panel or got lost with it.
       const active = document.activeElement
-      if (back && back.isConnected && (!active || active === document.body || !active.isConnected)) back.focus()
+      if (active && active !== document.body && active.isConnected) return
+      const { el, row } = opener.current ?? {}
+      const inRow = row?.isConnected ? focusables(row) : []
+      const back = el?.isConnected ? el : (inRow.find((c) => c.closest('th')) ?? inRow.at(-1))
+      back?.focus()
+      if (!back || document.activeElement !== back) document.querySelector<HTMLElement>('main')?.focus({ preventScroll: true })
     }
   }, [open])
 
   return (
     <div className={cx('ui-split', open && 'ui-split-with-aside', open && narrow && 'ui-split-modal')}>
-      <div className="ui-split-main" inert={open && narrow ? true : undefined}>
+      <div
+        className="ui-split-main"
+        inert={open && narrow ? true : undefined}
+        onFocusCapture={(e) => rememberOpener(e.target)}
+        // Safari does not focus a button on a click.
+        onClickCapture={(e) => rememberOpener(e.target)}
+      >
         {children}
       </div>
       {aside && (
         <aside
-          ref={asideRef}
           className="ui-split-aside"
           aria-label={asideLabel}
           role={narrow ? 'dialog' : undefined}
