@@ -17,6 +17,9 @@ const LOCK_TIMEOUT: Duration = Duration::from_millis(900);
 const TENANTS_PER_ROUND: i32 = 500;
 /// The leases that ran out which one round ends.
 const EXPIRED_PER_ROUND: i64 = 100;
+/// How long a round goes on to claim. The runtime API waits 10 s for its answer; what it does not hear
+/// of waits until the lease ends.
+const CLAIM_TIME: Duration = Duration::from_secs(3);
 /// The settled events that a publish reads at a time when it looks for room.
 const ROOM_STEP: i64 = 50;
 /// How long the sum of all tenants' storage is used again.
@@ -44,6 +47,15 @@ struct Chosen {
     freed: i64,
     /// The search stopped at its limit, and other settled events are left.
     more: bool,
+}
+
+/// What [`PgEventStore::claim_next`] did.
+enum Next {
+    Claimed(Claimed),
+    /// It ended a delivery of a scope that the binding lost.
+    Lost,
+    /// Nothing is due, or the subscription is locked or taken.
+    Nothing,
 }
 
 /// A locked subscription.
@@ -373,8 +385,8 @@ impl PgEventStore {
         Ok(total)
     }
 
-    /// Ends leases that ran out.
-    async fn release_expired(&self) -> Result<()> {
+    /// Ends leases that ran out, until [`CLAIM_TIME`] after `began`; the next round goes on.
+    async fn release_expired(&self, began: Instant) -> Result<()> {
         let mut tx = self.system().await?;
         let rows = sqlx::query(
             "select tenant_id, subscription_id, id, claim_id from app_event_deliveries \
@@ -386,6 +398,9 @@ impl PgEventStore {
         .await?;
         tx.commit().await?;
         for row in rows {
+            if began.elapsed() >= CLAIM_TIME {
+                break;
+            }
             let lease = Lease {
                 tenant: row.try_get("tenant_id")?,
                 subscription: row.try_get("subscription_id")?,
@@ -412,13 +427,31 @@ impl PgEventStore {
         Ok(())
     }
 
-    /// Leases the delivery that is due for the subscription, when it still is.
+    /// Leases the delivery that is due for the subscription, when it still is. Before it, ends those of
+    /// a scope that the binding lost, each in a transaction of its own: so no transaction of a claim
+    /// locks two events (the module docs of `apps::events`).
     async fn claim_one(
         &self,
         tenant: TenantId,
         subscription: Uuid,
         round: &ClaimRound,
     ) -> Result<Option<Claimed>> {
+        for _ in 0..LOST_PER_CLAIM {
+            match self.claim_next(tenant, subscription, round).await? {
+                Next::Claimed(c) => return Ok(Some(c)),
+                Next::Nothing => return Ok(None),
+                Next::Lost => {}
+            }
+        }
+        Ok(None)
+    }
+
+    async fn claim_next(
+        &self,
+        tenant: TenantId,
+        subscription: Uuid,
+        round: &ClaimRound,
+    ) -> Result<Next> {
         let mut tx = self.tenant(tenant).await?;
         // The claims of one tenant take turns, so the count of its leases is exact.
         sqlx::query("select pg_advisory_xact_lock(hashtextextended('app-events:' || $1::text, 0))")
@@ -442,7 +475,7 @@ impl PgEventStore {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(sub) = sub else {
-            return Ok(None);
+            return Ok(Next::Nothing);
         };
         let trial: bool = sub.try_get("trial")?;
         // A trial takes the event whose last try is the oldest, so one bad event is not each trial.
@@ -464,43 +497,34 @@ impl PgEventStore {
                  where e.tenant_id = $1 and e.id = event_id and e.scope = any(b.scopes)) as held"
         );
         let claim = Uuid::now_v7();
-        let mut lost = 0;
-        let (taken, lease) = loop {
-            let taken = sqlx::query(sqlx::AssertSqlSafe(take.clone()))
-                .bind(tenant)
-                .bind(subscription)
-                .bind(claim)
-                .bind(trial)
-                .bind(secs(round.lease))
-                .fetch_optional(&mut *tx)
-                .await?;
-            let Some(taken) = taken else {
-                // What the loop ended stays ended.
-                tx.commit().await?;
-                return Ok(None);
-            };
-            let lease = Lease {
-                tenant,
-                subscription,
-                delivery: taken.try_get("id")?,
-                claim,
-            };
-            if taken.try_get("held")? {
-                break (taken, lease);
-            }
+        let taken = sqlx::query(sqlx::AssertSqlSafe(take))
+            .bind(tenant)
+            .bind(subscription)
+            .bind(claim)
+            .bind(trial)
+            .bind(secs(round.lease))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(taken) = taken else {
+            return Ok(Next::Nothing);
+        };
+        let lease = Lease {
+            tenant,
+            subscription,
+            delivery: taken.try_get("id")?,
+            claim,
+        };
+        if !taken.try_get::<bool, _>("held")? {
             // The binding lost the scope of this event.
             if let Some(mut locked) = lock_subscription(&mut tx, tenant, subscription).await? {
                 let ended = Outcome::SubscriptionEnded;
                 end_try(&mut tx, &lease, &mut locked, ended, false).await?;
             }
-            lost += 1;
-            if lost >= LOST_PER_CLAIM {
-                tx.commit().await?;
-                return Ok(None);
-            }
-        };
+            tx.commit().await?;
+            return Ok(Next::Lost);
+        }
         tx.commit().await?;
-        Ok(Some(Claimed {
+        Ok(Next::Claimed(Claimed {
             lease,
             app: sub.try_get("app_node_id")?,
             binding: sub.try_get("binding")?,
@@ -1082,12 +1106,14 @@ impl EventStore for PgEventStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+            // `queued_at` is read after the subscriptions, so it is later than the start of their bindings
+            // (`apps::events::delivery` compares the two).
             let full = |waiting: i32| i64::from(waiting) >= i64::from(limits.waiting);
             sqlx::query(
                 "insert into app_event_deliveries (tenant_id, id, subscription_id, event_id, state, \
                         reason, next_try, queued_at, finished_at) \
                  select $1, x.id, x.sub, $4, case when x.is_full then 'dead' else 'waiting' end, \
-                        case when x.is_full then 'backlog_full' end, $6, $6, \
+                        case when x.is_full then 'backlog_full' end, $6, clock_timestamp(), \
                         case when x.is_full then $6 end \
                  from unnest($2::uuid[], $3::uuid[], $5::bool[]) as x (id, sub, is_full)",
             )
@@ -1145,7 +1171,8 @@ impl EventStore for PgEventStore {
     }
 
     async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)> {
-        self.release_expired().await?;
+        let began = Instant::now();
+        self.release_expired(began).await?;
         let mut tx = self.system().await?;
         let rows: Vec<(TenantId, Option<Uuid>)> = sqlx::query_as(DUE_SQL)
             .bind(round.after)
@@ -1162,9 +1189,13 @@ impl EventStore for PgEventStore {
             .into_iter()
             .filter_map(|(t, s)| Some((t, s?)))
             .collect();
-        let (due, next) = in_turns(due, round.limit as usize, visited);
+        let (due, mut next) = in_turns(due, round.limit as usize, visited);
         let mut out = Vec::new();
-        for (tenant, subscription) in due {
+        for (i, &(tenant, subscription)) in due.iter().enumerate() {
+            if i > 0 && began.elapsed() >= CLAIM_TIME {
+                next = cut_at(&due, i, next);
+                break;
+            }
             match self.claim_one(tenant, subscription, round).await {
                 Ok(claimed) => out.extend(claimed),
                 // What is leased already must reach the caller.
@@ -1175,6 +1206,53 @@ impl EventStore for PgEventStore {
             }
         }
         Ok((out, next))
+    }
+
+    async fn held(&self, lease: &Lease) -> Result<Option<Held>> {
+        let mut tx = self.tenant(lease.tenant).await?;
+        let row = sqlx::query(
+            "select s.app_node_id, s.binding, s.topic, s.target_node_id, s.source, s.api, s.scopes, \
+                    s.state = 'active' as active, d.attempts, d.replay, d.queued_at, \
+                    d.started_at is not null as started, \
+                    d.lease_until <= clock_timestamp() as expired, \
+                    e.id as event_id, e.source_app_id, e.topic as event_topic, e.scope as event_scope \
+             from app_event_deliveries d \
+             join app_event_subscriptions s on s.tenant_id = $1 and s.id = d.subscription_id \
+             left join app_events e on e.tenant_id = $1 and e.id = d.event_id \
+             where d.tenant_id = $1 and d.id = $2 and d.subscription_id = $3 and d.claim_id = $4 \
+               and d.state = 'leased'",
+        )
+        .bind(lease.tenant)
+        .bind(lease.delivery)
+        .bind(lease.subscription)
+        .bind(lease.claim)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let (app, subscription) = subscription_of(&row)?;
+        let event = match row.try_get::<Option<Uuid>, _>("event_id")? {
+            None => None,
+            Some(id) => Some(HeldEvent {
+                id,
+                app: row.try_get("source_app_id")?,
+                topic: row.try_get("event_topic")?,
+                scope: row.try_get("event_scope")?,
+            }),
+        };
+        Ok(Some(Held {
+            app,
+            subscription,
+            active: row.try_get("active")?,
+            attempts: unsigned(&row, "attempts")?,
+            replay: row.try_get("replay")?,
+            queued_at: row.try_get("queued_at")?,
+            started: row.try_get("started")?,
+            expired: row.try_get("expired")?,
+            event,
+        }))
     }
 
     async fn start(&self, lease: &Lease, extend: Duration) -> Result<Option<Item>> {

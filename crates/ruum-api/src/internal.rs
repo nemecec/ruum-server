@@ -45,7 +45,8 @@
 //!   not here ([`router_without_peer_tenant`]). The routes of the job scheduler
 //!   (`jobs/claim`, `start`, `address`, `alive` and `done`, card R-5) act for no app's token:
 //!   they take the scheduler's own credential (`ruum_core::apps::jobs`), and refuse every request
-//!   when the core has none. **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
+//!   when the core has none. The routes of the delivery of events (`events/claim`, `start`, `address`
+//!   and `done`, card R-6c) take the same one. **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
 //!   it with the workload key, and the caller comes only from that token (`401` without one, or
 //!   when the body names another caller). So the gateway, the edge or another pod that reaches
@@ -233,6 +234,7 @@ fn routes(app: AppState, config: TlsAskConfig, peer_tenant: bool) -> Router {
         })
         .merge(gateway::router(app.clone()))
         .merge(jobs::router(&app))
+        .merge(events::router(&app))
         .merge(runtime::routes(app, peer_tenant))
 }
 
@@ -2017,6 +2019,93 @@ mod jobs {
 
     async fn done(State(s): State<JobService>, Json(d): Json<RunDone>) -> Response {
         answer("the end of a job", s.done(&d).await)
+    }
+}
+
+/// The routes of the delivery of events in the runtime API (card R-6c;
+/// `ruum_core::apps::events::delivery`), with the credential of the job scheduler.
+mod events {
+    use crate::state::AppState;
+    use axum::Router;
+    use axum::extract::{Json, Request, State};
+    use axum::http::{StatusCode, header};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use ruum_core::apps::events::delivery::EventDelivery;
+    use ruum_core::apps::events::delivery::wire::{
+        ADDRESS, AddressQuery, CLAIM, ClaimAnswer, ClaimQuery, DONE, DeliveryDone, DeliveryRef,
+        START,
+    };
+    use ruum_core::apps::runtime_api::wire::PREFIX;
+
+    /// At most this many `claim` requests at a time in a process; more answer `503`, and the loop asks
+    /// again in its next round.
+    static CLAIM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+    pub fn router(app: &AppState) -> Router {
+        let svc = EventDelivery::new(&app.services);
+        Router::new()
+            .route(&format!("{PREFIX}{CLAIM}"), post(claim))
+            .route(&format!("{PREFIX}{START}"), post(start))
+            .route(&format!("{PREFIX}{ADDRESS}"), post(address))
+            .route(&format!("{PREFIX}{DONE}"), post(done))
+            // Before the body is read: nothing of a request without the credential is.
+            .layer(axum::middleware::from_fn_with_state(svc.clone(), admitted))
+            .with_state(svc)
+    }
+
+    /// Exactly one `Authorization: Bearer` with the credential, else `401`.
+    async fn admitted(State(s): State<EventDelivery>, req: Request, next: Next) -> Response {
+        let mut all = req.headers().get_all(header::AUTHORIZATION).iter();
+        let bearer = match (all.next(), all.next()) {
+            (Some(v), None) => v.to_str().ok().and_then(|v| v.split_once(' ')),
+            _ => None,
+        };
+        let known = bearer
+            .is_some_and(|(scheme, t)| scheme.eq_ignore_ascii_case("bearer") && s.admits(t.trim()));
+        if !known {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "event_route_refused",
+                "a request to the routes of event deliveries had no valid credential"
+            );
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        next.run(req).await
+    }
+
+    fn answer<T: serde::Serialize>(what: &str, r: ruum_core::Result<T>) -> Response {
+        match r {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => {
+                tracing::error!(target: "ruum::app_events", error = %e, "{what} failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
+    async fn claim(State(s): State<EventDelivery>, Json(q): Json<ClaimQuery>) -> Response {
+        let Ok(_slot) = CLAIM_SLOTS.try_acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let claimed = s.claim(q.limit).await;
+        answer(
+            "the claim of due events",
+            claimed.map(|deliveries| ClaimAnswer { deliveries }),
+        )
+    }
+
+    async fn start(State(s): State<EventDelivery>, Json(r): Json<DeliveryRef>) -> Response {
+        answer("the start of a delivery", s.start(&r).await)
+    }
+
+    async fn address(State(s): State<EventDelivery>, Json(q): Json<AddressQuery>) -> Response {
+        answer("the address of a delivery", s.address(&q).await)
+    }
+
+    async fn done(State(s): State<EventDelivery>, Json(d): Json<DeliveryDone>) -> Response {
+        answer("the end of a delivery", s.done(&d).await)
     }
 }
 

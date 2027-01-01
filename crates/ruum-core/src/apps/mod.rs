@@ -294,9 +294,9 @@ pub struct AppConfig {
     /// until turned on; card IMAGE-LIFE, backlog I6-3D-3).
     pub delete_legacy_static: bool,
     /// Take manifests with `topics` and publish events between apps (`RUUM_APP_EVENTS`, default
-    /// `false`; card R-6b3). Nothing delivers events yet (card R-6c). It may be on only when every
-    /// running server is of a later release than card EVT-A: an older one publishes topics that no
-    /// person saw. The runtime API has a switch of its own (`RUUM_RUNTIME_APP_EVENTS`).
+    /// `false`; card R-6b3). The loop of the runtime API delivers them ([`events::delivery`], card
+    /// R-6c). It may be on only when every running server is of a later release than card EVT-A: an
+    /// older one publishes topics that no person saw. The runtime API has a switch of its own (`RUUM_RUNTIME_APP_EVENTS`).
     pub events: bool,
 }
 

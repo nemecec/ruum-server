@@ -1,5 +1,6 @@
 //! The contract of events between apps (card EVT-A, R-6a1): the body that an app receives, the claims
-//! of its token and the journal entries, with their examples. Nothing delivers events yet.
+//! of its token and the journal entries, with their examples. What Ruum sends is checked against them
+//! in `apps/bindings/tests/deliveries.rs`.
 
 use jsonschema::{Registry, Validator};
 use serde_json::{Value, json};

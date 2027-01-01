@@ -1373,8 +1373,8 @@ bindings:
   across the apps (9.6).
 - **Asynchronous**: events, kept and delivered from Ruum's own Postgres (decision 0011-4; no message
   bus). There are limits per space. The store is a module behind a trait, so a bus can come later if
-  measured load asks for it. Apps can publish (card R-6b3), but nothing delivers yet (card R-6c), and
-  the switch is off by default.
+  measured load asks for it. Apps can publish (card R-6b3) and get events (card R-6c), behind a
+  switch that is off by default.
   An app declares the topics it publishes, each with one scope; another app subscribes through a
   binding with a grant on that scope. Delivery is at least once and in no promised order, with
   retries, a dead-letter queue and replay; events carry actor and on_behalf_of. Apps can also

@@ -556,6 +556,37 @@ impl EventStore for MemoryEventStore {
         Ok((out, next))
     }
 
+    async fn held(&self, lease: &Lease) -> Result<Option<Held>> {
+        let all = self.lock();
+        let now = crate::now();
+        let Some(rows) = all.get(&lease.tenant) else {
+            return Ok(None);
+        };
+        let held = || {
+            let d = rows.deliveries.get(&lease.delivery)?;
+            let (claim, until) = d.claim?;
+            let s = rows.subs.get(&d.sub)?;
+            let e = rows.events.get(&d.event);
+            (claim == lease.claim && d.sub == lease.subscription).then(|| Held {
+                app: s.app,
+                subscription: s.wanted.clone(),
+                active: s.ended_at.is_none(),
+                attempts: d.state.attempts,
+                replay: d.replay,
+                queued_at: d.queued_at,
+                started: d.started,
+                expired: until <= now,
+                event: e.map(|e| HeldEvent {
+                    id: e.row.id,
+                    app: e.row.app,
+                    topic: e.row.topic.clone(),
+                    scope: e.row.scope.clone(),
+                }),
+            })
+        };
+        Ok(held())
+    }
+
     async fn start(&self, lease: &Lease, extend: Duration) -> Result<Option<Item>> {
         let mut all = self.lock();
         let now = crate::now();
@@ -733,6 +764,41 @@ impl EventStore for MemoryEventStore {
     }
 }
 
+impl MemoryEventStore {
+    /// Lets `by` go by for all rows (tests, also those of `ruum-runtime-api`).
+    #[doc(hidden)]
+    pub fn age(&self, by: Duration) {
+        for rows in self.lock().values_mut() {
+            for s in rows.subs.values_mut() {
+                s.active_since -= by;
+                for at in [&mut s.ended_at, &mut s.health.until].into_iter().flatten() {
+                    *at -= by;
+                }
+            }
+            for e in rows.events.values_mut() {
+                e.row.published_at -= by;
+            }
+            for d in rows.deliveries.values_mut() {
+                d.queued_at -= by;
+                d.state.next_try -= by;
+                let times = [&mut d.state.last_try, &mut d.state.finished_at];
+                for at in times.into_iter().flatten() {
+                    *at -= by;
+                }
+                if let Some((_, until)) = &mut d.claim {
+                    *until -= by;
+                }
+            }
+            for (at, _) in rows.window.iter_mut().chain(rows.rates.values_mut()) {
+                *at -= by;
+            }
+            for at in rows.erased.values_mut() {
+                *at -= by;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 type LookedAt = (
     Vec<(DeliveryState, Option<String>)>,
@@ -741,6 +807,15 @@ type LookedAt = (
 
 #[cfg(test)]
 impl MemoryEventStore {
+    /// Makes `app` the publisher of every stored event, and changes nothing else.
+    pub(crate) fn set_publisher(&self, app: NodeId) {
+        for rows in self.lock().values_mut() {
+            for e in rows.events.values_mut() {
+                e.row.app = app;
+            }
+        }
+    }
+
     /// The deliveries, the events (whether emptied, for whom, whether with a key), the number of
     /// subscriptions and the bytes stored.
     pub(super) fn look<T>(&self, t: TenantId, f: impl Fn(LookedAt, usize, i64) -> T) -> T {
@@ -776,37 +851,5 @@ impl MemoryEventStore {
             })
         };
         rows.deliveries.iter().filter_map(lease).collect()
-    }
-
-    /// Lets `by` go by for all rows.
-    pub(super) fn age(&self, by: Duration) {
-        for rows in self.lock().values_mut() {
-            for s in rows.subs.values_mut() {
-                s.active_since -= by;
-                for at in [&mut s.ended_at, &mut s.health.until].into_iter().flatten() {
-                    *at -= by;
-                }
-            }
-            for e in rows.events.values_mut() {
-                e.row.published_at -= by;
-            }
-            for d in rows.deliveries.values_mut() {
-                d.queued_at -= by;
-                d.state.next_try -= by;
-                let times = [&mut d.state.last_try, &mut d.state.finished_at];
-                for at in times.into_iter().flatten() {
-                    *at -= by;
-                }
-                if let Some((_, until)) = &mut d.claim {
-                    *until -= by;
-                }
-            }
-            for (at, _) in rows.window.iter_mut().chain(rows.rates.values_mut()) {
-                *at -= by;
-            }
-            for at in rows.erased.values_mut() {
-                *at -= by;
-            }
-        }
     }
 }

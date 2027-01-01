@@ -644,6 +644,25 @@ impl MemoryAppStore {
         *self.failing_revokes.lock().expect("failing revokes") = Some((reason, n));
     }
 
+    /// Lets `by` go by for the bindings (tests; `events::memory::MemoryEventStore::age` does it for the
+    /// events).
+    #[doc(hidden)]
+    pub fn age_bindings(&self, by: std::time::Duration) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for b in st.bindings.values_mut() {
+            b.created_at -= by;
+        }
+    }
+
+    /// Takes `scope` from every binding row and changes nothing else (tests).
+    #[cfg(test)]
+    pub(crate) fn narrow_bindings(&self, scope: &str) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for b in st.bindings.values_mut() {
+            b.scopes.retain(|s| s != scope);
+        }
+    }
+
     /// Makes the next `n` calls of [`AppStore::end_sandbox_start`] that name an instance fail with
     /// an internal error before they change anything (tests of a start that cannot be recorded,
     /// card SANDBOX-2).

@@ -41,6 +41,9 @@ mod calls;
 #[path = "t6/events.rs"]
 mod events;
 
+#[path = "t6/deliveries.rs"]
+mod deliveries;
+
 #[path = "t6/cold.rs"]
 mod cold;
 

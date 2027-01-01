@@ -159,7 +159,18 @@ pub const ATTR_JOB: &str = "ruum.job";
 pub const ATTR_RUN: &str = "ruum.run";
 /// The due time of a job's record (RFC 3339, UTC).
 pub const ATTR_DUE: &str = "ruum.due";
-/// How a due time of a job ended (`apps::jobs::store::JobRecord::outcome`).
+/// The event of a delivery's record, and of the record of a publish (card R-6c, `apps::events`).
+pub const ATTR_EVENT: &str = "ruum.event";
+/// The exact topic of the event.
+pub const ATTR_TOPIC: &str = "ruum.topic";
+/// The binding of the receiving app that the event came through.
+pub const ATTR_BINDING: &str = "ruum.binding";
+/// The number of the try of a delivery, from 1.
+pub const ATTR_ATTEMPT: &str = "ruum.attempt";
+/// How many subscriptions an accepted event goes to; never whose.
+pub const ATTR_SUBSCRIBERS: &str = "ruum.subscribers";
+/// How a due time of a job ended (`apps::jobs::store::JobRecord::outcome`), or a delivery of an event
+/// (`apps::events::delivery`).
 pub const ATTR_OUTCOME: &str = "ruum.outcome";
 /// Why a due time of a job was skipped or did not start.
 pub const ATTR_REASON: &str = "ruum.reason";

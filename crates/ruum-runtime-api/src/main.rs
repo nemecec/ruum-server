@@ -1,7 +1,7 @@
 //! The `ruum-runtime-api` binary: the runtime API at `ruum.internal` (card R-3).
 //!
-//! At SIGTERM it takes no new connection and claims no job; open requests, app-to-app calls whose
-//! caller went away and the runs of jobs get 25 s (`ruum_runtime_api::STOP_DRAIN`).
+//! At SIGTERM it takes no new connection and claims no job and no event; open requests, app-to-app
+//! calls whose caller went away, the runs of jobs and the deliveries of events get 25 s (`ruum_runtime_api::STOP_DRAIN`).
 //!
 //! Settings (its own; `ruum-server` reads none of them). One that is set but empty or wrong stops
 //! the start with its name:
@@ -39,7 +39,8 @@
 //!   other value stops the start.
 //! - `RUUM_RUNTIME_APP_EVENTS` (card R-6b3): `on` or `off` (the default). With `on`,
 //!   `publishAppEvent` publishes events through the core, which needs its own switch on too
-//!   (`RUUM_APP_EVENTS`). Nothing delivers events yet (card R-6c). Any other value stops the start.
+//!   (`RUUM_APP_EVENTS`), and with `JOBS_TOKEN_FILE` too this process delivers events to the
+//!   subscribing apps (card R-6c, [`ruum_runtime_api::events`]). Any other value stops the start.
 //!
 //! - `RUUM_RUNTIME_JOBS_TOKEN_FILE` (card R-5): the credential of the job scheduler at the core
 //!   (the same file as the core's setting of this name; at least 32 bytes). Without it this
@@ -52,7 +53,7 @@ use ruum_runtime_api::caller;
 use ruum_runtime_api::core_api::{CoreApi, HttpCore};
 use ruum_runtime_api::keys::{self, KeyFile};
 use ruum_runtime_api::scheduler::{HttpJobCore, Scheduler, Settings};
-use ruum_runtime_api::{Config, RuntimeApi, STOP_DRAIN};
+use ruum_runtime_api::{Config, RuntimeApi, STOP_DRAIN, events};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -94,9 +95,10 @@ async fn run() -> Result<(), String> {
     if config.app_events {
         tracing::warn!(
             target: "ruum::runtime_api",
-            "events between apps are on: apps can publish, and nothing delivers yet"
+            "events between apps are on: apps can publish"
         );
     }
+    let app_events = config.app_events;
     // Both files are read again while the process runs (card RT-SEC, backlog T-276): a new key
     // in the ConfigMap reaches this process without a restart.
     let mut workload_file = KeyFile::new(PathBuf::from(required("WORKLOAD_JWKS_FILE")?));
@@ -136,18 +138,24 @@ async fn run() -> Result<(), String> {
         user_file,
         keys::RELOAD_EVERY,
     );
-    let scheduler = match var("JOBS_TOKEN_FILE")? {
+    let background = match var("JOBS_TOKEN_FILE")? {
         Some(path) => {
             let token = ruum_core::apps::jobs::token_from_file(&PathBuf::from(path))
                 .map_err(|e| format!("{}: {e}", setting("JOBS_TOKEN_FILE")))?;
             let core =
                 HttpJobCore::new(&required("INTERNAL_URL")?, token).map_err(|e| e.to_string())?;
-            Some(Scheduler::with_stop(
-                rt.clone(),
-                Arc::new(core),
-                Settings::default(),
-                stop.clone(),
-            ))
+            let core = Arc::new(core);
+            let deliverer = app_events.then(|| {
+                events::Deliverer::new(
+                    rt.clone(),
+                    core.clone(),
+                    events::Settings::default(),
+                    stop.clone(),
+                )
+            });
+            let scheduler =
+                Scheduler::with_stop(rt.clone(), core, Settings::default(), stop.clone());
+            Some((scheduler, deliverer))
         }
         None => None,
     };
@@ -155,39 +163,54 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on the address of {}: {e}", setting("BIND")))?;
     tracing::info!(addr = %bind, "the runtime API listens");
-    // The runs of jobs get the same time as the open requests.
-    let jobs = match scheduler {
-        Some(scheduler) => {
+    // The runs of jobs and the deliveries of events get the same time as the open requests.
+    let background = match background {
+        Some((scheduler, deliverer)) => {
             tokio::spawn(scheduler.clone().run());
             tracing::info!(target: "ruum::jobs", "the job scheduler runs");
-            Some(scheduler)
+            if let Some(deliverer) = &deliverer {
+                tokio::spawn(deliverer.clone().run());
+                tracing::info!(target: "ruum::app_events", "this process delivers events between apps");
+            }
+            Some((scheduler, deliverer))
         }
         None => {
             tracing::warn!(
                 target: "ruum::jobs",
-                "no scheduler credential: this process starts no scheduled jobs"
+                "no scheduler credential: this process starts no scheduled jobs and delivers no events"
             );
             None
         }
     };
     let stopped = stop.clone();
-    let jobs = async move {
+    let background = async move {
         stopped.stopped().await;
-        match jobs {
-            Some(s) => tokio::time::timeout(STOP_DRAIN, s.idle()).await.is_ok(),
-            None => true,
-        }
+        let Some((scheduler, deliverer)) = background else {
+            return (true, true);
+        };
+        let deliveries = async {
+            match &deliverer {
+                // Also a claim that is on its way: what it brings goes back.
+                Some(d) => tokio::time::timeout(STOP_DRAIN, d.idle()).await.is_ok(),
+                None => true,
+            }
+        };
+        let jobs = tokio::time::timeout(STOP_DRAIN, scheduler.idle());
+        let (jobs, deliveries) = tokio::join!(jobs, deliveries);
+        (jobs.is_ok(), deliveries)
     };
     let serve = async {
         let cut = ruum_runtime_api::serve_until(listener, rt, stop, STOP_DRAIN).await;
         cut.map_err(|e| e.to_string())
     };
-    let (cut, jobs_ended) = tokio::try_join!(serve, async { Ok::<_, String>(jobs.await) })?;
+    let (cut, (jobs_ended, deliveries_ended)) =
+        tokio::try_join!(serve, async { Ok::<_, String>(background.await) })?;
     tracing::info!(
         cut = cut.connections,
         cut_calls = cut.calls,
         jobs_ended,
-        "the runtime API stops; the requests, calls and runs still open are cut"
+        deliveries_ended,
+        "the runtime API stops; the requests, calls, runs and deliveries still open are cut"
     );
     Ok(())
 }

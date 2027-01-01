@@ -321,6 +321,8 @@ async fn cold_world_with(caps: Caps, core_wait: Duration) -> Cold {
     let w = World::with_services(
         Opts {
             caps: Some(caps),
+            // For `deliveries.rs`; nothing else asks for it.
+            events: true,
             ..Opts::default()
         },
         Some(tweak),

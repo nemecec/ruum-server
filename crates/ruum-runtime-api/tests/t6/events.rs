@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use std::sync::{Mutex, Once};
 use uuid::Uuid;
 
-const SHOP: &str = "apis:\n  orders:\n    visibility: internal\n    protocol: events\n    \
+pub(super) const SHOP: &str = "apis:\n  orders:\n    visibility: internal\n    protocol: events\n    \
     spec: events.yaml\n    scopes: [\"read\", \"books\"]\n    topics:\n      \
     orders.created: { scope: read }\n      orders.closed: { scope: books }\n";
-const TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+pub(super) const TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
 struct Shop {
     w: World,
@@ -55,7 +55,7 @@ async fn shop(caps: Option<Caps>) -> Shop {
     }
 }
 
-fn post(topic: &str, token: &str, body: &str) -> Req {
+pub(super) fn post(topic: &str, token: &str, body: &str) -> Req {
     Req::post(INTERNAL_HOST, &format!("/v1/events/{topic}"))
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "application/json")
@@ -137,7 +137,7 @@ impl Shop {
     }
 }
 
-fn accepted(r: &Resp) -> (Uuid, u64) {
+pub(super) fn accepted(r: &Resp) -> (Uuid, u64) {
     assert_eq!(r.status, 202, "{}", r.text());
     let v = r.json().unwrap();
     let id = v["event_id"].as_str().unwrap().parse().unwrap();
@@ -378,8 +378,8 @@ async fn refused_publishes_count_in_the_rate() {
     assert!((1..=60).contains(&wait));
 }
 
-const MARKER: &str = "evt-marker-51d0";
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(super) const MARKER: &str = "evt-marker-51d0";
+pub(super) static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Keeps the log lines with the marker, of all threads.
 struct Marked;
@@ -397,10 +397,8 @@ impl std::io::Write for Marked {
     }
 }
 
-/// A marker in the content and in the key is in no log line of any level and in no answer, for an
-/// accepted event and for each refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_content_is_in_no_log_and_no_error() {
+/// Keeps the log lines of every level from now on.
+pub(super) fn watch_logs() {
     static GLOBAL: Once = Once::new();
     GLOBAL.call_once(|| {
         let sub = tracing_subscriber::fmt()
@@ -410,6 +408,13 @@ async fn the_content_is_in_no_log_and_no_error() {
             .finish();
         tracing::subscriber::set_global_default(sub).expect("the only global subscriber");
     });
+}
+
+/// A marker in the content and in the key is in no log line of any level and in no answer, for an
+/// accepted event and for each refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_content_is_in_no_log_and_no_error() {
+    watch_logs();
     tracing::debug!("a control: {MARKER}");
     assert_eq!(LINES.lock().unwrap().len(), 1, "the lines are kept");
 

@@ -11,9 +11,10 @@
 //!
 //! `publishAppEvent` ([`crate::apps::runtime_api::RuntimeApiService::publish_event`], card R-6b3)
 //! publishes through [`AppEvents::publish`], only with the switch of events (`RUUM_APP_EVENTS`, off by
-//! default). **Nothing delivers yet** (card R-6c): what is published waits. Without the switch the
-//! server calls only the upkeep ([`upkeep`]: the clean-up and the erasure of people), the purge of an
-//! app, and the sync of subscriptions, which finds none.
+//! default). [`delivery`] (card R-6c) is the core's side of the delivery to the receiving apps: it
+//! claims nothing without the switch. Without it the server calls only the upkeep ([`upkeep`]: the
+//! clean-up and the erasure of people), the purge of an app, and the sync of subscriptions, which
+//! finds none.
 //!
 //! An event that is published for a person writes one entry in the audit log, in the transaction of
 //! the event: the app, the person and the topic, never the content. Other events write none.
@@ -37,14 +38,14 @@
 //! holds the usage row first, so of these only one runs in a tenant at a time, and only they lock
 //! more than one delivery or event. Claim, start, done and the release of a lease lock one
 //! subscription, then one of its deliveries, then its event; they never take the usage row. (A claim
-//! that ends deliveries of a scope that the binding lost does so one after the other: it holds their
-//! subscription, and without it nobody but the holder of the usage row locks them.) The claim skips
-//! locked subscriptions. Every wait for a lock ends after 900 ms, before Postgres looks
+//! that ends deliveries of a scope that the binding lost does so in one transaction for each.) The
+//! claim skips locked subscriptions. Every wait for a lock ends after 900 ms, before Postgres looks
 //! for a deadlock (1 s), so it is never the purge of an app that fails.
 //!
 //! The clean-up removes ended subscriptions as its last step, out of the order: it skips those that
 //! are locked, so it waits for none.
 
+pub mod delivery;
 pub mod memory;
 pub mod postgres;
 pub mod subscriptions;
@@ -353,6 +354,36 @@ pub struct ClaimRound {
     pub after: Option<TenantId>,
 }
 
+/// The event of a held delivery, without its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldEvent {
+    pub id: Uuid,
+    /// The publishing app.
+    pub app: NodeId,
+    pub topic: String,
+    pub scope: String,
+}
+
+/// A leased delivery as it stands ([`EventStore::held`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    /// The receiving app.
+    pub app: NodeId,
+    /// The subscription, with its pattern and the scopes in its row.
+    pub subscription: WantedSubscription,
+    pub active: bool,
+    /// Failures so far that counted.
+    pub attempts: u32,
+    pub replay: bool,
+    /// Since when it waits, by the clock of the store.
+    pub queued_at: OffsetDateTime,
+    pub started: bool,
+    /// The lease ran out, and no round of claims has ended it yet.
+    pub expired: bool,
+    /// `None` for a place in the journal.
+    pub event: Option<HeldEvent>,
+}
+
 /// How a try ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -371,6 +402,12 @@ pub enum Outcome {
     SubscriptionEnded,
     /// The app may not see the node (any more).
     NotVisible,
+    /// The delivery waits since before the present binding was made: the app had no right to the event
+    /// all the time since then.
+    BeforeBinding,
+    /// The server stops, or lost the answer of the start: nobody called the app, and the delivery goes
+    /// back into the queue as it was.
+    GivenBack,
 }
 
 /// The states of a delivery.
@@ -479,6 +516,10 @@ pub trait EventStore: Send + Sync {
     /// ran out end first. Also where the next round goes on (`None`: at the start). A delivery whose
     /// scope the binding lost is not leased: it ends as a dead letter (`subscription_ended`).
     async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)>;
+
+    /// The leased delivery as it stands, or `None` when the lease is not the current one. It changes
+    /// nothing.
+    async fn held(&self, lease: &Lease) -> Result<Option<Held>>;
 
     /// Starts a claimed delivery and extends its lease: once for each claim, and only while the
     /// subscription is active and its binding has the scope of the event.
@@ -687,6 +728,8 @@ fn settle(h: &mut Health, d: &mut Try, outcome: Outcome, now: OffsetDateTime, ji
             d.finish(DeliveryState::Dead, Some("subscription_ended"), now);
         }
         Outcome::NotVisible => d.finish(DeliveryState::Dropped, Some("not_visible"), now),
+        Outcome::BeforeBinding => d.finish(DeliveryState::Dropped, Some("before_binding"), now),
+        Outcome::GivenBack => {}
         Outcome::NotReady { crashed } => {
             d.reason = Some("not_ready".into());
             let wait = hold(if crashed { h.looks } else { 0 });
@@ -777,6 +820,17 @@ fn in_turns(
         _ => visited,
     };
     (ranked.into_iter().map(|(_, t, s)| (t, s)).collect(), next)
+}
+
+/// Where the next round goes on when this one has no time for `due[i]` and what follows: after the last
+/// tenant that had its turn while not every tenant had one, else at `next`.
+fn cut_at(due: &[(TenantId, Uuid)], i: usize, next: Option<TenantId>) -> Option<TenantId> {
+    let first_turn = due[..=i].windows(2).all(|w| w[0].0 < w[1].0);
+    if first_turn && i > 0 {
+        Some(due[i - 1].0)
+    } else {
+        next
+    }
 }
 
 // ------------------------------------------------------------------------------------- content
@@ -870,7 +924,7 @@ impl AppEvents {
     /// The content of a stored event.
     pub async fn open(&self, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
         let keys = self.keys.app_event_keys(tenant).await?;
-        open_content(&keys, tenant, event)
+        open_with(&keys, tenant, event).ok_or_else(not_opened)
     }
 
     /// Inspect stored content without creating a key or acquiring a delivery lease.
@@ -880,25 +934,21 @@ impl AppEvents {
             .stored_app_event_keys(tenant)
             .await?
             .ok_or_else(not_opened)?;
-        open_content(&keys, tenant, event)
+        open_with(&keys, tenant, event).ok_or_else(not_opened)
     }
 }
 
-fn open_content(keys: &AppEventKeys, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
-    let sealed = &event.content;
-    let nonce = sealed
-        .get(..NONCE)
-        .and_then(|n| <[u8; NONCE]>::try_from(n).ok());
-    let nonce = nonce.ok_or_else(not_opened)?;
+/// The content of a stored event, or `None` when it does not open with the keys of its tenant.
+fn open_with(keys: &AppEventKeys, tenant: TenantId, event: &StoredEvent) -> Option<Vec<u8>> {
+    let (nonce, sealed) = event.content.split_first_chunk::<NONCE>()?;
+    let aad = aad(tenant, event.app, event.id);
+    let payload = Payload {
+        msg: sealed,
+        aad: aad.as_bytes(),
+    };
     Aes256Gcm::new(keys.sealing().into())
-        .decrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: &sealed[NONCE..],
-                aad: aad(tenant, event.app, event.id).as_bytes(),
-            },
-        )
-        .map_err(|_| not_opened())
+        .decrypt(&Nonce::from(*nonce), payload)
+        .ok()
 }
 
 const NONCE: usize = 12;
