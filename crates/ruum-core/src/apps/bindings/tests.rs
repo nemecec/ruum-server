@@ -2513,6 +2513,14 @@ async fn an_automatic_rollback_refuses_a_binding_of_a_person_who_left() {
     assert!(b.kept(&w).await.is_ok());
     w.s.tenants.remove_member(&w.o(), w.guest).await.unwrap();
     b.refused(&w).await;
+
+    // Also when a right of theirs stayed behind: a person outside the space gives nothing.
+    let left = crate::authz::tuples::grant(b.shop, Role::Manage, SubjectRef::user(w.guest));
+    w.s.authz
+        .write(vec![RelationshipUpdate::Touch(left)])
+        .await
+        .unwrap();
+    b.refused(&w).await;
 }
 
 /// T-771 from the watcher to the release: with the right Ruum goes back and the binding stays; when
