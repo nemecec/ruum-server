@@ -4331,7 +4331,7 @@ Milestones after run 55: as after run 54.
 
 Choices of run 56 (FILESAFE2, APPREAD, CLISAFE, NAMESHOW, PROVSAFE, WEBSMALL, DBSAFE, SDKSAFE, ERASE-2a; provisional, `docs/digests/2027-01-09-run56.md`):
 
-- **Migration 0105** (DBSAFE): `databases.lens_pending`, a column with a constant default. The release before ignores it. The next free number is 0106.
+- **Migration 0105** (DBSAFE): `databases.lens_pending`, a column with a constant default. The release before ignores it.
 - **FILESAFE2**: a new name refuses the characters that change the direction of the text (P-310). A name that is stored already stays valid.
 - **APPREAD**: a source folder has bounds for its folders, its other items and the time of its reading (P-311).
 - **CLISAFE**: without a home folder the command line asks where the credentials are.
@@ -4342,6 +4342,17 @@ Choices of run 56 (FILESAFE2, APPREAD, CLISAFE, NAMESHOW, PROVSAFE, WEBSMALL, DB
 - **SDKSAFE**: the key set of the kit has a greatest age of 5 minutes and 10 more when it cannot be read (P-315); `sdk/node/README.md` has the rules.
 
 Milestones after run 56: as after run 54.
+
+Choices of run 57 (CISAFE, CTRLSAFE, CAPACITY, MCPDAV, EVT-B2, KEEPER, EVT-B3, UXWALK; provisional, `docs/digests/2027-01-10-run57.md`):
+
+- **Migration 0106** (KEEPER): a partial index on the deployments of always-on apps, made while the table is in use. The release before ignores it. The next free number is 0107.
+- **EVT-B2 and EVT-B3**: the switch of events stays off until the delivery (R-6c) asks the binding itself before each call. Section 16 and 17 of `docs/design-proposals/2026-12-22-app-events.md` have the rules and numbers (P-316).
+- **KEEPER**: "Always-on apps" above has the times. The setting stays off until LR-5b and its test on staging (P-317).
+- **MCPDAV**: the hints of each tool stand in `contracts/mcp/tools.yaml`; a test compares them with the operation (P-318).
+- **CAPACITY**: a request that grows must pass `deploy/staging/tests/capacity.sh`. With `DATA_CLUSTER=on` that test fails on purpose: larger servers come first (question 69).
+- **UXWALK**: `docs/ux/design-system.md`, sections 3, 4.0 and 4.4, has the rules.
+
+Milestones after run 57: as after run 54; of R-6 also R-6b2 and R-6b3 are built, and of the long-running apps LR-5a.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
