@@ -797,6 +797,15 @@ type LookedAt = (
 
 #[cfg(test)]
 impl MemoryEventStore {
+    /// Makes `app` the publisher of every stored event, and changes nothing else.
+    pub(crate) fn set_publisher(&self, app: NodeId) {
+        for rows in self.lock().values_mut() {
+            for e in rows.events.values_mut() {
+                e.row.app = app;
+            }
+        }
+    }
+
     /// The deliveries, the events (whether emptied, for whom, whether with a key), the number of
     /// subscriptions and the bytes stored.
     pub(super) fn look<T>(&self, t: TenantId, f: impl Fn(LookedAt, usize, i64) -> T) -> T {

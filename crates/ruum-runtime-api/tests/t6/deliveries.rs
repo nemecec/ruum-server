@@ -790,6 +790,35 @@ async fn a_server_that_stops_claims_nothing() {
     assert_eq!(hook.got()[1].json()["attempt"], 1);
 }
 
+/// The signal comes while one delivery runs and a claim is on its way: the wait for the end covers both, and
+/// what was claimed goes back at once, not after its lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_on_its_way_at_the_stop_goes_back() {
+    let s = scene().await;
+    let slow = Hook::listen(&[Reply::After(Duration::from_secs(3)), OK]).await;
+    s.receiver("slow", &slow).await;
+    publish(&s.w, "acme", "{}").await;
+    let one = Replica::with(&s.w, settings(), Duration::from_millis(500));
+    assert_eq!(one.loops.round().await.unwrap().len(), 1);
+    slow.until_hits(1).await;
+    let hook = Hook::listen(&[OK]).await;
+    s.receiver("garden", &hook).await;
+    publish(&s.w, "acme", "{}").await;
+    let task = tokio::spawn(one.loops.clone().run());
+    while one.core.claims.load(SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    one.stop.send(true).unwrap();
+    one.loops.idle().await;
+    let ends = one.core.ends.lock().unwrap().clone();
+    assert_eq!(ends, [not_called(NotCalled::Stopping), answered(200)]);
+    task.await.unwrap();
+    assert_eq!((slow.hits(), hook.hits()), (1, 0));
+    let next = Replica::new(&s.w);
+    assert_eq!(next.round().await, [answered(200), answered(200)]);
+    assert_eq!(hook.got()[0].json()["attempt"], 1);
+}
+
 /// The content is in no log line of any level, whatever happens to the event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_content_of_a_delivery_is_in_no_log() {

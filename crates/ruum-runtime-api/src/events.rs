@@ -186,7 +186,8 @@ impl Deliverer {
         }
     }
 
-    /// Waits until no delivery goes on.
+    /// Waits until no claim and no delivery goes on. After the signal to stop none begins any more: a round
+    /// takes its places first and then looks at the signal.
     pub async fn idle(&self) {
         let all = u32::try_from(self.settings.places).unwrap_or(u32::MAX);
         let _ = self.free.acquire_many(all).await;
@@ -196,6 +197,11 @@ impl Deliverer {
     pub async fn round(self: &Arc<Self>) -> CoreResult<Vec<tokio::task::JoinHandle<()>>> {
         let free = u32::try_from(self.free.available_permits()).unwrap_or(MAX_CLAIM);
         let limit = free.min(MAX_CLAIM);
+        // The places are taken before the claim: so each claimed delivery has one, and `idle` waits also
+        // for a claim that is on its way.
+        let Ok(mut places) = self.free.clone().try_acquire_many_owned(limit) else {
+            return Ok(Vec::new());
+        };
         if self.stop.is_stopped() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -205,8 +211,8 @@ impl Deliverer {
         }
         let mut tasks = Vec::with_capacity(claimed.len());
         for r in claimed {
-            // Only this loop takes places, so there is one for each delivery it asked for.
-            let Ok(place) = self.free.clone().try_acquire_owned() else {
+            // `None` only when the core gives more than it was asked for.
+            let Some(place) = places.split(1) else {
                 break;
             };
             let me = self.clone();

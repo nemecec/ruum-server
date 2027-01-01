@@ -924,21 +924,21 @@ impl AppEvents {
     /// The content of a stored event.
     pub async fn open(&self, tenant: TenantId, event: &StoredEvent) -> Result<Vec<u8>> {
         let keys = self.keys.app_event_keys(tenant).await?;
-        let sealed = &event.content;
-        let nonce = sealed
-            .get(..NONCE)
-            .and_then(|n| <[u8; NONCE]>::try_from(n).ok());
-        let nonce = nonce.ok_or_else(not_opened)?;
-        Aes256Gcm::new(keys.sealing().into())
-            .decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: &sealed[NONCE..],
-                    aad: aad(tenant, event.app, event.id).as_bytes(),
-                },
-            )
-            .map_err(|_| not_opened())
+        open_with(&keys, tenant, event).ok_or_else(not_opened)
     }
+}
+
+/// The content of a stored event, or `None` when it does not open with the keys of its tenant.
+fn open_with(keys: &AppEventKeys, tenant: TenantId, event: &StoredEvent) -> Option<Vec<u8>> {
+    let (nonce, sealed) = event.content.split_first_chunk::<NONCE>()?;
+    let aad = aad(tenant, event.app, event.id);
+    let payload = Payload {
+        msg: sealed,
+        aad: aad.as_bytes(),
+    };
+    Aes256Gcm::new(keys.sealing().into())
+        .decrypt(&Nonce::from(*nonce), payload)
+        .ok()
 }
 
 const NONCE: usize = 12;

@@ -110,7 +110,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   overlap: the second one can come while your app still works on the first. So let the database decide: insert the `id`
   into a table with a unique key and do the work in the same transaction; when the insert finds the row, answer `2xx`.
   For work outside the database (an e-mail, a payment) give the `id` to the other service as its idempotency key.
-  Keep the IDs for at least 21 days: a dead letter can be sent again until then.
+  Keep the IDs as long as you can, at least 30 days: an event can wait 7 days, be a dead letter for 14 days, and wait
+  and be tried again for days after a person sent it again.
 - **Five different events that fail one after the other pause the subscription.** Ruum then tries one event at a time,
   after 30 s and up to an hour, until one succeeds. An app that does not start is tried as rarely. Nothing is lost
   within 7 days.

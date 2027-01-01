@@ -16,6 +16,10 @@ use crate::apps::events::{
 use crate::apps::runtime_tokens::KeySet;
 use crate::apps::store::AppStore;
 use crate::apps::workload_tokens::{Ed25519Key, WorkloadTokenIssuer};
+use crate::privacy::keys::{
+    LocalKekWrapper, MemoryTenantKeyStore, PURPOSE_APP_EVENTS, PURPOSE_PSEUDONYM, StoredKey,
+    TenantKeyStore, TenantKeys, WrappedKey,
+};
 use crate::telemetry::query::LogQuery;
 use crate::telemetry::{
     ATTR_ATTEMPT, ATTR_EVENT, ATTR_OUTCOME, ATTR_REASON, ATTR_STATUS, ATTR_SUBSCRIBERS, ATTR_TOPIC,
@@ -707,6 +711,125 @@ async fn an_event_that_does_not_open_counts_as_a_failure() {
     // It was tried first and waits; the good one comes when it is its turn.
     let r = d.due().await;
     assert_eq!(d.svc.start(&r).await.unwrap(), no(unreadable));
+}
+
+/// A key store that fails as often as the test says, for one purpose.
+#[derive(Default)]
+struct FlakyKeys {
+    rows: MemoryTenantKeyStore,
+    fails: std::sync::Mutex<(&'static str, u32)>,
+}
+
+#[async_trait::async_trait]
+impl TenantKeyStore for FlakyKeys {
+    async fn get_for(&self, t: TenantId, purpose: &str) -> crate::Result<Option<StoredKey>> {
+        {
+            let mut fails = self.fails.lock().unwrap();
+            if fails.0 == purpose && fails.1 > 0 {
+                fails.1 -= 1;
+                return Err(crate::Error::Internal("the key store failed (test)".into()));
+            }
+        }
+        self.rows.get_for(t, purpose).await
+    }
+
+    async fn insert_if_missing_for(
+        &self,
+        t: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> crate::Result<StoredKey> {
+        self.rows.insert_if_missing_for(t, purpose, wrapped).await
+    }
+}
+
+/// A fault of Ruum is no fault of the event: no attempt counts, whatever fails and however often.
+#[tokio::test]
+async fn a_fault_of_ruum_burns_no_attempt() {
+    let mut d = deliveries().await;
+    let keys = Arc::new(FlakyKeys::default());
+    let wrapper = Arc::new(LocalKekWrapper::from_bytes(&[9; 32]));
+    d.e.w.s.tenant_keys = Arc::new(TenantKeys::new(keys.clone(), wrapper));
+    d.svc = EventDelivery::new(&d.e.w.s);
+    let d = d;
+    d.e.listens("orders.created").await;
+    let person = Some(d.e.w.member);
+    let id = d.publish("orders.created", "{}", person).await;
+    let fail = |purpose, n| *keys.fails.lock().unwrap() = (purpose, n);
+
+    // The key of the content fails once: the delivery was not started, so the repeat gets it.
+    let r = d.due().await;
+    fail(PURPOSE_APP_EVENTS, 1);
+    assert!(d.svc.start(&r).await.is_err());
+    assert_eq!(body(&d.ready(&r).await)["attempt"], 1);
+    d.end(&r, not(NotCalled::Stopping)).await;
+
+    // It fails for longer than the runtime API asks, more often than an event has attempts.
+    for _ in 0..12 {
+        let r = d.due().await;
+        fail(PURPOSE_APP_EVENTS, 1);
+        assert!(d.svc.start(&r).await.is_err());
+        d.end(&r, not(NotCalled::Error)).await;
+        d.pass(HOLD);
+    }
+
+    // The key of the person is read after the start.
+    let r = d.due().await;
+    fail(PURPOSE_PSEUDONYM, 1);
+    assert!(d.svc.start(&r).await.is_err());
+    let lost = NotCalled::NotClaimed;
+    assert_eq!(d.svc.start(&r).await.unwrap(), no(lost));
+    d.end(&r, not(lost)).await;
+    d.pass(HOLD);
+
+    // A server without the key of the tokens starts nothing.
+    let mut without = d.e.w.s.clone();
+    without.app_user_tokens = None;
+    let r = d.due().await;
+    assert!(EventDelivery::new(&without).start(&r).await.is_err());
+    let got = body(&d.ready(&r).await);
+    assert_eq!((&got["id"], &got["attempt"]), (&json!(id), &json!(1)));
+}
+
+/// The binding gives the events of its target only, whatever the store says.
+#[tokio::test]
+async fn an_event_of_another_publisher_is_not_delivered() {
+    for started in [false, true] {
+        let d = deliveries().await;
+        let live = d.e.listens("orders.created").await;
+        d.order().await;
+        let r = d.due().await;
+        if started {
+            d.ready(&r).await;
+        }
+        d.e.events.set_publisher(NodeId(Uuid::now_v7()));
+        let reason = NotCalled::SubscriptionEnded;
+        if started {
+            assert!(d.address(&r, live).await == AddressAnswer::No { reason });
+        } else {
+            assert_eq!(d.svc.start(&r).await.unwrap(), no(reason));
+        }
+    }
+}
+
+/// A remark whose record had no place is made the next time, not an hour later.
+#[tokio::test]
+async fn a_lost_record_does_not_use_up_the_remark() {
+    let d = deliveries().await;
+    d.e.listens("orders.created").await;
+    d.order().await;
+    let silent = not(NotCalled::NotRunning);
+    let full = d.svc.fill_records();
+    let r = d.due().await;
+    d.end(&r, silent).await;
+    drop(full);
+    assert!(d.records(d.e.app).await.is_empty(), "it was lost");
+    for _ in 0..2 {
+        d.pass(HOLD * 4);
+        let r = d.due().await;
+        d.end(&r, silent).await;
+    }
+    assert_eq!(d.records(d.e.app).await.len(), 1);
 }
 
 /// One tenant holds at most four places, and a claim is bounded.

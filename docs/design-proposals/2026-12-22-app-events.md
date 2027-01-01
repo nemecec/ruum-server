@@ -591,7 +591,9 @@ Goal:        Dead letters and replay: the operations of 3.8 and the CLI.
 May change:  crates/ruum-core/src/apps/events/, crates/ruum-api/src/routes/apps/, crates/ruum-cli/,
              contracts/openapi.yaml (planned marks).
 Done when:   redeliver and replay keep the event ID; replay never goes before active_since; an agent
-             gets user_required; lists have no content; the permission suite covers all five.
+             gets user_required; lists have no content; the permission suite covers all five; an event
+             from before the present binding stays undelivered after redeliver and replay (section 18);
+             contracts/apps/README.md says how long an app keeps the event IDs (now: 30 days).
 After:       R-6c
 ```
 
@@ -891,17 +893,20 @@ Code: `crates/ruum-core/src/apps/events/delivery.rs` (the core: claim, start, ad
 | Who runs the loop | the runtime API | Each process with `RUUM_RUNTIME_APP_EVENTS=on` and the credential of the job scheduler (`RUUM_RUNTIME_JOBS_TOKEN_FILE`), which opens the four routes too. The core claims and starts nothing while `RUUM_APP_EVENTS` is off |
 | The right of the receiver | `start`: binding row and scope tuple | `start` asks before and after the wake, `address` before **each** connection (this answers "Open" 5). Each time: may the live deployment run (`apps/run_gate.rs`), has its manifest the entry, is there an active binding row with the name, target, API and scope, does the relationship store agree. The subscription row alone is never enough |
 | A row without its relationship | not named | No request, and the delivery waits 30 s: the relationship can come a moment after the row |
-| An event from before the binding | 3.2: a binding that comes back gives nothing from between | Dropped (`before_binding`) when the delivery was stored before the active binding row was made. **This is wider than 3.2**: a release that changes the scopes or the target makes a new row, so what waited before it is dropped too, also when it only got a scope more. Of two active rows with one name (in the middle of a release) the older one counts |
+| An event from before the binding | 3.2: a binding that comes back gives nothing from between | Dropped (`before_binding`) when the delivery was stored before the active binding row was made. **This is wider than 3.2**: a release that changes the scopes or the target makes a new row, so what waited before it is dropped too, also when it only got a scope more. Of two active rows with one name (in the middle of a release) the older one counts. The rule compares `queued_at`. Redelivery and replay make or renew that time (`clean` ends by the same column), so the rule does not hold for them: **R-6d1 must** compare the time of the event, or the first `queued_at`, with the binding row, with a test, also one on Postgres with a real binding row |
 | A release between `start` and the request | the next try goes to the new one | `start` names the deployment, `address` gives only the address of that one. Else no request; the event comes again after 30 s |
 | The app did not listen within 40 s | not named | Nothing was sent: no attempt counts, and it is a look at an app that does not start (30 s, doubling to an hour) |
-| A stored event that does not open | not named | A failure that counts (`unreadable`), so it ends as a dead letter |
+| A stored event that does not open | not named | A failure that counts (`unreadable`), so it ends as a dead letter; the core logs its IDs |
+| A fault of Ruum at `start` (the database, the key store, no token key) | not named | No attempt counts. The keys are read before the delivery starts, so the runtime API asks again in the same claim; else the event comes again after 30 s |
+| An event whose publisher is not the target of the subscription | cannot happen | Ends as a dead letter, and the core logs an error |
 | The answer of `start` got lost | not named | The event was not sent. `start` says `not_claimed` to the repeat, and the event comes again after 30 s. No attempt counts |
-| The server stops | not named | It claims nothing after the signal, gives back what it did not send, and waits up to 25 s for the rest. Both switches must be on for this handler to exist. The general stop of the servers (card SERVSAFE) should replace it |
+| The server stops | not named | It claims nothing after the signal, gives back what it did not send, also from a claim that was on its way, and waits up to 25 s for the rest. Both switches must be on for this handler to exist. The general stop of the servers (card SERVSAFE) should replace it |
 | `Retry-After` | respected | Only as a number of seconds |
-| A claim | one transaction | A delivery of a lost scope ends in a transaction of its own. A round stops after 3 s and goes on with the next tenant in the next round |
+| A claim | one transaction | A delivery of a lost scope ends in a transaction of its own. A round stops after 3 s, also while it ends leases that ran out, and goes on with the next tenant in the next round |
 | Polling | 1 s | And at once when more is due, at most every 50 ms |
 | Records | each try; the first dead letter and the pause at most once an hour | Each try that called the app. "Not ready" and the two errors at most once an hour for each subscription **and core process**. A dropped event writes none. A try that ended with its lease (a server was killed) writes none |
-| Lost records | not named | Written on the side, 64 at a time, 5 s each. A slow log store loses records, never events |
+| Dead letters without a record | 3.8: an error record for the first one of a subscription | Only a dead letter that the answer `done` makes has one. **Four kinds have none**: an event that waited 7 days (`expired`, the clean-up), one over a full backlog (`backlog_full`, the publish), one whose last lease ran out (`lease_ran_out`), and one whose scope the binding lost (`subscription_ended`, the claim). So an app can lose events and its owner sees nothing in its logs |
+| Lost records | not named | Written on the side, 5 s each, 64 at a time for deliveries and 64 for published events, of all tenants. A slow log store loses records, never events. A remark whose record got lost is made the next time |
 
 Numbers (all provisional): 128 deliveries at a time for a process, 4 for a tenant, 1 for a subscription; 32 in a claim; an
 answer of 30 s and 64 KiB; a token of 60 s, made after the wake; leases of 150 s before and 240 s after the start. Each
@@ -909,6 +914,8 @@ has its reason at its constant.
 
 **What stays open by design.** Between the answer of `address` and the connection (at most 0.9 s) a binding can end and an address can
 move, as for a direct call. A request that was sent goes on when the binding ends.
+The time of a binding row is the start of the transaction that wrote it. An event that is published between that start and the
+commit, while a late sync kept the old subscription active, counts as "after" and is delivered once the new binding is there.
 
 ### Before the switch goes on for people
 
@@ -916,19 +923,28 @@ Work:
 
 1. Dead letters, redelivery and replay, and a page or a command that shows them (R-6d1, R-6f2). Without them a person sees no lost event. The web page must also show `subscriptions_changed` before a publish (section 16).
 2. The meters and alarms (R-6d2): the age of the oldest due event, claims that fail, dead letters, records that were lost.
-3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again.
+3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again. Also with receivers that answer fast: a
+   replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
 4. The warning at 80 % of the storage must reach a person of the space, not only a log of Ruum.
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
 6. The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.
-7. The stop signal joined with SERVSAFE, and a look at the keeper of always-on apps: its sandboxes take places too.
+7. The stop signal joined with SERVSAFE, and a look at the keeper of always-on apps: its sandboxes take places too. SERVSAFE comes first: until
+   then the process ends 5 s after the signal when no delivery runs, also when a job or a call between apps still goes on.
+8. Many tenants with slow receivers. One tenant holds at most 4 of the 128 places of a replica, each for up to about 160 s, so 32 tenants whose
+   apps never listen or answer late stop the delivery for all others. Keep a part of the places for tenants that hold none, or give a tenant
+   fewer leases while its receivers are slow, and measure how many tenants one person can make (R-6g).
+9. An error record, or a count that a person sees, for the four kinds of dead letters that have none (the table above; R-6d1 or R-6d2).
+10. An app that stays in the trash or suspended, over its cap, or without its relationship is looked at each 30 s until the event is 7 days old. Let
+    the wait grow, or end such a delivery earlier (R-6d2, with the measurement).
 
 Decisions of the owner:
 
-8. Events and visitors share the sandbox places of a space ("Open" 1). One event an hour also keeps an app awake for a part of each hour.
-9. The drop of events from before the binding row, also after a release that only adds a scope (the table above).
-10. A receiver that stays broken fills the room of its space, and then the publishers of the space stop ("Open" 3).
-11. How long the audit entries of published events are kept (section 17).
-12. Events that were accepted after the last backup are lost after a restore ("Open" 6).
+11. Events and visitors share the sandbox places of a space ("Open" 1). One event an hour also keeps an app awake for a part of each hour.
+12. The drop of events from before the binding row, also after a release that only adds a scope (the table above).
+13. A receiver that stays broken fills the room of its space, and then the publishers of the space stop ("Open" 3).
+14. How long the audit entries of published events are kept (section 17).
+15. Events that were accepted after the last backup are lost after a restore ("Open" 6).
+16. An app in the trash publishes nothing more, but what it published before is still delivered. Is that what a person expects who stops an app so?
 
 Order of the release: first a release with this code and the switches off on **every** server, then the switch in a later one. A rollback then
 always finds a release that knows the routes. A second-model review of the cards R-6b3 and R-6c comes before both.

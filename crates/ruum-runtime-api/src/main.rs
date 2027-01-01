@@ -185,6 +185,7 @@ fn spawn_events(rt: Arc<RuntimeApi>, core: Arc<HttpJobCore>) {
         term.recv().await;
         let _ = give.send(true);
         tracing::info!(target: "ruum::app_events", "the process stops: no more events are claimed");
+        // Also a claim that is on its way: what it brings goes back.
         let ended = tokio::time::timeout(STOP_LIMIT, deliverer.idle());
         // Other requests get a moment too.
         let _ = tokio::join!(ended, tokio::time::sleep(STOP_LEAST));

@@ -386,7 +386,8 @@ impl PgEventStore {
     }
 
     /// Ends leases that ran out.
-    async fn release_expired(&self) -> Result<()> {
+    /// Ends leases that ran out, until [`CLAIM_TIME`] after `began`; the next round goes on.
+    async fn release_expired(&self, began: Instant) -> Result<()> {
         let mut tx = self.system().await?;
         let rows = sqlx::query(
             "select tenant_id, subscription_id, id, claim_id from app_event_deliveries \
@@ -398,6 +399,9 @@ impl PgEventStore {
         .await?;
         tx.commit().await?;
         for row in rows {
+            if began.elapsed() >= CLAIM_TIME {
+                break;
+            }
             let lease = Lease {
                 tenant: row.try_get("tenant_id")?,
                 subscription: row.try_get("subscription_id")?,
@@ -1169,7 +1173,7 @@ impl EventStore for PgEventStore {
 
     async fn claim(&self, round: &ClaimRound) -> Result<(Vec<Claimed>, Option<TenantId>)> {
         let began = Instant::now();
-        self.release_expired().await?;
+        self.release_expired(began).await?;
         let mut tx = self.system().await?;
         let rows: Vec<(TenantId, Option<Uuid>)> = sqlx::query_as(DUE_SQL)
             .bind(round.after)

@@ -38,19 +38,21 @@
 //! Each try writes a record into the logs of the receiving app, and each accepted event one into those of the
 //! publisher, with the number of subscribers and not who they are. They are written on the side, as well as it
 //! goes: a slow or full log store never holds up a publish or a delivery, and then a record is lost. No record,
-//! log line or error has the content, the token or the address.
+//! log line or error has the content, the token or the address. The records of published events and those of
+//! deliveries have places of their own, so that an app that publishes fast does not take those of the others.
 //!
 //! All numbers are PROVISIONAL, not measured.
 
 use super::{
-    AppEvents, CLAIM_LEASE, ClaimRound, DeliveryState, Done, EventSource, EventStore, Held, Item,
-    LONGEST_HOLD, Lease, Outcome, START_LEASE, StoredEvent, is_trace,
+    CLAIM_LEASE, ClaimRound, DeliveryState, Done, EventSource, EventStore, Held, Item,
+    LONGEST_HOLD, Lease, Outcome, START_LEASE, StoredEvent, is_trace, open_with,
 };
 use crate::Services;
 use crate::apps::jobs::{Cursor, live_caller};
 use crate::apps::run_gate::Refusal;
 use crate::apps::runtime_api::RuntimeApiService;
 use crate::apps::runtime_api::wire::{Caller, SignedUserToken};
+use crate::apps::workload_tokens::Ed25519Key;
 use crate::error::{Error, Result};
 use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use crate::identity::app_sign_in::{AppEnv, pairwise};
@@ -65,6 +67,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use wire::*;
 
@@ -86,7 +89,8 @@ pub const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 const REMARK_EVERY: Duration = Duration::from_secs(3600);
 /// The remarks that a process remembers; above it, it forgets the old ones.
 const REMARKS: usize = 10_000;
-/// The records that a process writes at a time; more are lost.
+/// The records of deliveries, and those of published events, that a process writes at a time; more are
+/// lost.
 const RECORDS: usize = 64;
 /// The longest write of a record.
 const RECORD_LIMIT: Duration = Duration::from_secs(5);
@@ -344,6 +348,50 @@ enum Remark {
     NotReady,
 }
 
+type RemarkKey = (Uuid, Remark);
+
+/// When a process made each remark last: once in [`REMARK_EVERY`] for each subscription.
+#[derive(Clone, Default)]
+struct Remarks(Arc<Mutex<HashMap<RemarkKey, Instant>>>);
+
+impl Remarks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RemarkKey, Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this process may make the remark now. Then nobody else may.
+    fn take(&self, key: RemarkKey) -> bool {
+        let mut all = self.lock();
+        let old = |at: &Instant| at.elapsed() >= REMARK_EVERY;
+        if all.len() >= REMARKS {
+            all.retain(|_, at| !old(at));
+            if all.len() >= REMARKS {
+                all.clear();
+            }
+        }
+        if all.get(&key).is_some_and(|at| !old(at)) {
+            return false;
+        }
+        all.insert(key, Instant::now());
+        true
+    }
+
+    /// The record of the remark was lost, so the next one may be made.
+    fn give_back(&self, key: Option<RemarkKey>) {
+        if let Some(key) = key {
+            self.lock().remove(&key);
+        }
+    }
+}
+
+/// What the token needs besides the event.
+struct Signer<'a> {
+    key: &'a Ed25519Key,
+    issuer: &'a str,
+    /// The slug of the tenant.
+    tenant: String,
+}
+
 /// The service behind the routes.
 #[derive(Clone)]
 pub struct EventDelivery {
@@ -351,7 +399,9 @@ pub struct EventDelivery {
     runtime: RuntimeApiService,
     /// Where the walk over the tenants goes on.
     claimed: Arc<Cursor<TenantId>>,
-    remarks: Arc<Mutex<HashMap<(Uuid, Remark), Instant>>>,
+    remarks: Remarks,
+    /// The places of the records of deliveries.
+    records: Arc<Semaphore>,
 }
 
 impl EventDelivery {
@@ -360,7 +410,8 @@ impl EventDelivery {
             s: s.clone(),
             runtime: RuntimeApiService::new(s),
             claimed: Arc::new(Cursor::new()),
-            remarks: Arc::default(),
+            remarks: Remarks::default(),
+            records: Arc::new(Semaphore::new(RECORDS)),
         }
     }
 
@@ -419,6 +470,14 @@ impl EventDelivery {
         else {
             return no(NotCalled::Error);
         };
+        // The fan-out of the publish makes them equal; the binding is asked only for the target.
+        if event.app != *target {
+            tracing::error!(
+                target: "ruum::app_events", %tenant, app = %h.app, event = %event.id,
+                "a delivery has an event of another app than its subscription names"
+            );
+            return no(NotCalled::SubscriptionEnded);
+        }
         let deployment = match deployment {
             Some(d) => d,
             None => {
@@ -451,6 +510,8 @@ impl EventDelivery {
         let Some((row, allowed)) = bound else {
             return no(NotCalled::SubscriptionEnded);
         };
+        // Who renews `queued_at` or makes a delivery of an old event (redelivery and replay, card R-6d1) must
+        // compare the time of the event here, or an app gets what was published before its binding.
         if h.queued_at < row.created_at {
             return no(NotCalled::BeforeBinding);
         }
@@ -481,6 +542,10 @@ impl EventDelivery {
             AddressAnswer::Wait { reason } => return Ok(StartAnswer::Wait { reason }),
             AddressAnswer::No { reason } => return no(reason),
         }
+        // Before the start, so that an error of Ruum (the key store, a setting) leaves the delivery as it is
+        // and the runtime API can ask again.
+        let signer = self.signer(r.tenant_id).await?;
+        let keys = self.s.tenant_keys.app_event_keys(r.tenant_id).await?;
         // The wake took its time.
         if let Err(reason) = self.may_get(r.tenant_id, &h, Some(to.deployment)).await? {
             return no(reason);
@@ -490,21 +555,24 @@ impl EventDelivery {
         let Some(Item::Event(event)) = self.store().start(&lease, START_LEASE).await? else {
             return no(NotCalled::NotClaimed);
         };
-        let events = AppEvents::new(self.store().clone(), self.s.tenant_keys.clone());
-        let content = events.open(r.tenant_id, &event).await.ok();
+        let content = open_with(&keys, r.tenant_id, &event);
         let Some(content) = content.and_then(|c| String::from_utf8(c).ok()) else {
+            tracing::error!(
+                target: "ruum::app_events", tenant = %r.tenant_id, app = %h.app, event = %event.id,
+                delivery = %r.delivery_id, "a stored event does not open"
+            );
             return no(NotCalled::Unreadable);
         };
         let person = match event.on_behalf_of {
             None => None,
             Some(p) => {
+                // An error here is no fault of the event either: the repeat gets `not_claimed`, and the
+                // event comes again without a counted attempt.
                 let key = self.s.tenant_keys.tenant_key(r.tenant_id).await?;
                 Some(pairwise(key.as_bytes(), h.app, p.0))
             }
         };
-        let user_token = self
-            .token(r.tenant_id, &h, &event, person.as_deref())
-            .await?;
+        let user_token = signer.token(&h, &event, person.as_deref())?;
         Ok(StartAnswer::Ready(EventRequest {
             deployment_id: to.deployment,
             path: to.path,
@@ -558,42 +626,18 @@ impl EventDelivery {
         })
     }
 
-    /// The `Ruum-User` of a delivery (see the module docs).
-    async fn token(
-        &self,
-        tenant: TenantId,
-        h: &Held,
-        event: &StoredEvent,
-        person: Option<&str>,
-    ) -> Result<SignedUserToken> {
+    async fn signer(&self, tenant: TenantId) -> Result<Signer<'_>> {
         let (Some(key), Some(issuer)) = (&self.s.app_user_tokens, &self.s.workload_tokens) else {
             return Err(Error::Internal("no user token key".into()));
         };
         let settings = self.s.apps.store().tenant_settings(tenant).await?;
-        let now = crate::now().unix_timestamp();
-        let mut claims = json!({
-            "iss": issuer.issuer(),
-            "aud": format!("app:{}", h.app.0),
-            "typ": "app_user",
-            "env": "live",
-            "sub": format!("app:{}", event.app.0),
-            "tenant": settings.map(|t| t.slug).unwrap_or_default(),
-            "roles": [],
-            "node_roles": {},
-            "actor": "event",
-            "event": {
-                "id": event.id,
-                "topic": event.topic,
-                "binding": h.subscription.binding,
-            },
-            "iat": now,
-            "exp": now + EVENT_TOKEN_SECONDS,
-            "jti": Uuid::now_v7().to_string(),
-        });
-        if let Some(person) = person {
-            claims["on_behalf_of"] = json!(person);
-        }
-        Ok(SignedUserToken(key.sign(&claims)?))
+        let settings =
+            settings.ok_or_else(|| Error::Internal("a tenant without app settings".into()))?;
+        Ok(Signer {
+            key,
+            issuer: issuer.issuer(),
+            tenant: settings.slug,
+        })
     }
 
     /// `POST /events/done`: ends the try, once.
@@ -612,18 +656,28 @@ impl EventDelivery {
         })
     }
 
+    /// Takes all places of the records until the answer is dropped.
+    #[cfg(test)]
+    pub(crate) fn fill_records(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = self.records.clone().try_acquire_many_owned(RECORDS as u32);
+        all.expect("no record is being written")
+    }
+
     /// The records of a try in the logs of the receiving app.
     async fn record_try(&self, lease: &Lease, h: &Held, d: &DeliveryDone, done: &Done) {
         let Some(event) = &h.event else { return };
+        let key = |what| (lease.subscription, what);
+        let mut made = None;
         let (outcome, reason) = match (done.state, d.end) {
             (DeliveryState::Dropped, _) => return,
             (_, DeliveryEnd::NotCalled { reason }) => match reason {
                 NotCalled::Stopping => return,
                 // It can go on for days, twice a minute.
                 _ if done.state == DeliveryState::Waiting => {
-                    if !self.remark(lease, Remark::NotReady) {
+                    if !self.remarks.take(key(Remark::NotReady)) {
                         return;
                     }
+                    made = Some(key(Remark::NotReady));
                     ("not_ready", Some(reason.as_str()))
                 }
                 _ => ("dead", Some(reason.as_str())),
@@ -653,6 +707,7 @@ impl EventDelivery {
             .receiver_logs(lease.tenant, h.app, d.deployment_id)
             .await
         else {
+            self.remarks.give_back(made);
             return;
         };
         let severity = if done.state == DeliveryState::Delivered {
@@ -660,17 +715,33 @@ impl EventDelivery {
         } else {
             Severity::Warn
         };
-        let mut records = vec![(severity, "event {ruum.topic}: {ruum.outcome}", fields)];
-        if done.state == DeliveryState::Dead && self.remark(lease, Remark::Dead) {
+        let mut records = vec![Record {
+            severity,
+            text: "event {ruum.topic}: {ruum.outcome}",
+            fields,
+            remark: made,
+        }];
+        let mut remark = |what, text| {
+            if self.remarks.take(key(what)) {
+                records.push(Record {
+                    severity: Severity::Error,
+                    text,
+                    fields: about.clone(),
+                    remark: Some(key(what)),
+                });
+            }
+        };
+        if done.state == DeliveryState::Dead {
             let text = "event {ruum.topic}: a dead letter, Ruum does not send it again";
-            records.push((Severity::Error, text, about.clone()));
+            remark(Remark::Dead, text);
         }
-        if done.paused && self.remark(lease, Remark::Paused) {
+        if done.paused {
             let text = "the events of binding {ruum.binding} are paused: 5 different events failed \
                         one after the other";
-            records.push((Severity::Error, text, about));
+            remark(Remark::Paused, text);
         }
-        write(&self.s, source, records);
+        let place = self.records.clone().try_acquire_owned().ok();
+        write(&self.s, source, records, place, self.remarks.clone());
     }
 
     /// Whose logs: the deployment that was called, when it is one of the app, else the live one.
@@ -694,23 +765,40 @@ impl EventDelivery {
             environment: crate::runtime::Environment::Live,
         })
     }
+}
 
-    /// Whether this process may make the remark now: once in [`REMARK_EVERY`] for each subscription.
-    fn remark(&self, lease: &Lease, what: Remark) -> bool {
-        let mut all = self.remarks.lock().unwrap_or_else(|e| e.into_inner());
-        let old = |at: &Instant| at.elapsed() >= REMARK_EVERY;
-        if all.len() >= REMARKS {
-            all.retain(|_, at| !old(at));
-            if all.len() >= REMARKS {
-                all.clear();
-            }
+impl Signer<'_> {
+    /// The `Ruum-User` of a delivery (see the module docs).
+    fn token(
+        &self,
+        h: &Held,
+        event: &StoredEvent,
+        person: Option<&str>,
+    ) -> Result<SignedUserToken> {
+        let now = crate::now().unix_timestamp();
+        let mut claims = json!({
+            "iss": self.issuer,
+            "aud": format!("app:{}", h.app.0),
+            "typ": "app_user",
+            "env": "live",
+            "sub": format!("app:{}", event.app.0),
+            "tenant": self.tenant,
+            "roles": [],
+            "node_roles": {},
+            "actor": "event",
+            "event": {
+                "id": event.id,
+                "topic": event.topic,
+                "binding": h.subscription.binding,
+            },
+            "iat": now,
+            "exp": now + EVENT_TOKEN_SECONDS,
+            "jti": Uuid::now_v7().to_string(),
+        });
+        if let Some(person) = person {
+            claims["on_behalf_of"] = json!(person);
         }
-        let key = (lease.subscription, what);
-        if all.get(&key).is_some_and(|at| !old(at)) {
-            return false;
-        }
-        all.insert(key, Instant::now());
-        true
+        Ok(SignedUserToken(self.key.sign(&claims)?))
     }
 }
 
@@ -778,29 +866,44 @@ fn body_of(
     Ok(EventBody(body))
 }
 
-type Record = (Severity, &'static str, Vec<StoredAttribute>);
+struct Record {
+    severity: Severity,
+    text: &'static str,
+    fields: Vec<StoredAttribute>,
+    /// The remark that is given back when the record is lost.
+    remark: Option<RemarkKey>,
+}
 
-/// Writes records on the side (see "Logs" in the module docs).
-fn write(s: &Services, source: SourceIdentity, records: Vec<Record>) {
-    static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RECORDS);
-    let lost = move |why: String| {
+/// Writes records on the side (see "Logs" in the module docs), in `place`; without one they are lost.
+fn write<P: Send + 'static>(
+    s: &Services,
+    source: SourceIdentity,
+    records: Vec<Record>,
+    place: Option<P>,
+    remarks: Remarks,
+) {
+    let lost = move |remark, why: String| {
+        remarks.give_back(remark);
         tracing::warn!(
             target: "ruum::app_events", tenant = %source.tenant, app = %source.app, error = why,
             "the record of an event was not written"
         );
     };
-    let Ok(place) = PLACES.try_acquire() else {
-        return lost("too many at a time".into());
+    let Some(place) = place else {
+        for r in records {
+            lost(r.remark, "too many at a time".into());
+        }
+        return;
     };
     let telemetry = s.telemetry.clone();
     tokio::spawn(async move {
         let _place = place;
-        for (severity, template, fields) in records {
-            let write = telemetry.record_event(source, severity, template, fields);
+        for r in records {
+            let write = telemetry.record_event(source, r.severity, r.text, r.fields);
             match tokio::time::timeout(RECORD_LIMIT, write).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => lost(e.to_string()),
-                Err(_) => lost("it took too long".into()),
+                Ok(Err(e)) => lost(r.remark, e.to_string()),
+                Err(_) => lost(r.remark, "it took too long".into()),
             }
         }
     });
@@ -808,6 +911,7 @@ fn write(s: &Services, source: SourceIdentity, records: Vec<Record>) {
 
 /// The record of an accepted event in the logs of its publisher.
 pub(crate) fn record_accepted(s: &Services, c: &Caller, topic: &str, event: Uuid, to: u32) {
+    static PLACES: Semaphore = Semaphore::const_new(RECORDS);
     let source = SourceIdentity {
         tenant: c.tenant_id,
         app: c.app_id,
@@ -819,6 +923,12 @@ pub(crate) fn record_accepted(s: &Services, c: &Caller, topic: &str, event: Uuid
         StoredAttribute::text(ATTR_TOPIC, topic),
         int(ATTR_SUBSCRIBERS, u64::from(to)),
     ];
-    let text = "event {ruum.topic} published to {ruum.subscribers} subscriptions";
-    write(s, source, vec![(Severity::Info, text, fields)]);
+    let record = Record {
+        severity: Severity::Info,
+        text: "event {ruum.topic} published to {ruum.subscribers} subscriptions",
+        fields,
+        remark: None,
+    };
+    let place = PLACES.try_acquire().ok();
+    write(s, source, vec![record], place, Remarks::default());
 }
