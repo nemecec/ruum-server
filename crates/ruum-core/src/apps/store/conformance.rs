@@ -4547,7 +4547,7 @@ async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
 /// The plans of [`Harness::smaller_plan`] for the memory store.
 static SMALL_PLANS: std::sync::Mutex<Vec<TenantId>> = std::sync::Mutex::new(Vec::new());
 
-fn always_on_plans() -> crate::apps::keeper::PlanAllows {
+pub(crate) fn always_on_plans() -> crate::apps::keeper::PlanAllows {
     std::sync::Arc::new(|t| {
         let small = SMALL_PLANS.lock().unwrap().contains(&t);
         Box::pin(async move { Ok(!small) })
@@ -4736,7 +4736,7 @@ fn asks(min: u32) -> Option<Value> {
     Some(serde_json::json!({ "runtime": "node22", "resources": { "min_instances": min } }))
 }
 
-async fn live_release(
+pub(crate) async fn live_release(
     s: &dyn AppStore,
     (t, u): (TenantId, UserId),
     app: NodeId,
@@ -4810,6 +4810,17 @@ async fn a_rollback_to_an_always_on_version_waits_its_turn(h: &dyn Harness) {
     release(a, Some(a5), Rollback, 1).await.unwrap();
     release(c, Some(c3), Publish, 0).await.unwrap();
     assert_eq!(kept().await, [a]);
+
+    // A server without the setting writes the same: the older app rolls back there and waits.
+    let who = h.tenant().await;
+    let apps = apps_of(h, who, 2).await;
+    let release = |app, live, kind, min| live_release(s, who, app, live, kind, min);
+    release(apps[1], None, Publish, 1).await.unwrap();
+    s.set_always_on(None);
+    release(apps[0], None, Rollback, 1).await.unwrap();
+    s.set_always_on(Some(always_on_plans()));
+    let places = s.always_on_places(who.0).await.unwrap().unwrap();
+    assert_eq!(places.kept(), [apps[1]]);
     s.set_always_on(None);
 }
 
@@ -8069,7 +8080,7 @@ pub(crate) mod tests {
         h.store.set_always_on(Some(always_on_plans()));
         let who = pg_tenant(&pool).await;
         let app = apps_of(&h, who, 1).await[0];
-        let release = || live_release(&h.store, who, app, None, ReleaseKind::Publish, 1);
+        let release = |live| live_release(&h.store, who, app, live, ReleaseKind::Publish, 1);
         let busy = |r: Result<Uuid>| {
             let e = r.expect_err("busy").to_api();
             assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
@@ -8085,7 +8096,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let begun = std::time::Instant::now();
-        let (r, ()) = tokio::join!(release(), async {
+        let (r, ()) = tokio::join!(release(None), async {
             // It waits now, and nobody waits for it.
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             let mut other = pg_system(&pool).await;
@@ -8105,9 +8116,25 @@ pub(crate) mod tests {
             .execute(&mut *row)
             .await
             .unwrap();
-        busy(release().await);
+        busy(release(None).await);
         row.rollback().await.unwrap();
-        release().await.expect("the same call goes through later");
+        let live = release(None)
+            .await
+            .expect("the same call goes through later");
+
+        // The writes after the decision have a limit too: the release holds the lock of the space.
+        let mut row = pg_system(&pool).await;
+        sqlx::query("select 1 from app_deployments where id = $1 for update nowait")
+            .bind(live)
+            .execute(&mut *row)
+            .await
+            .unwrap();
+        let begun = std::time::Instant::now();
+        busy(release(Some(live)).await);
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(9), "{took:?}");
+        row.rollback().await.unwrap();
+        release(Some(live)).await.expect("and so does this one");
     }
 
     /// Card ALWAYSON2: what the reads of the always-on apps cost at an admission. Not a check: run it by

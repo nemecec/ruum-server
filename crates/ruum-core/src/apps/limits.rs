@@ -202,14 +202,15 @@ pub(crate) fn old_versions_that_count(old: usize) -> usize {
 }
 
 /// The answer to a release that waited too long for a lock while it is counted: nothing went live, and
-/// the same call can be sent again.
+/// the same call can be sent again. But the approval of an agent is used then, as after every failed
+/// release ([`super::approvals`]), so the agent asks for a new one.
 pub(crate) fn space_busy() -> Error {
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
-            "this space starts or changes other apps right now; nothing went live",
+            "this space is busy with another change right now; nothing went live",
         )
-        .with_hint("send the same call again in a few seconds")
+        .with_hint("send the same call again in a few seconds; when it used an approval_id, leave that out and ask for a new approval")
         .with_details(serde_json::json!({ "reason": "space_busy" }))
         .with_retry_after(5),
     )

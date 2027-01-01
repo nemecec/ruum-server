@@ -12,7 +12,7 @@ async fn publish(w: &World, app: NodeId, manifest: &str, files: &[(&str, &str)])
     publish_ready(w, app, d).await
 }
 
-async fn publish_ready(w: &World, app: NodeId, d: AppDeployment) -> Uuid {
+pub(super) async fn publish_ready(w: &World, app: NodeId, d: AppDeployment) -> Uuid {
     assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
     match w
         .s
@@ -81,7 +81,7 @@ async fn record_errors(w: &World, app: NodeId, id: Uuid, upstream: u64, gateway:
     );
 }
 
-async fn live(w: &World, app: NodeId) -> Uuid {
+pub(super) async fn live(w: &World, app: NodeId) -> Uuid {
     w.s.apps
         .store()
         .get_app(w.team.id, app)

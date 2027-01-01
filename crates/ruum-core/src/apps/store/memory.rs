@@ -591,6 +591,43 @@ impl MemoryAppStore {
         }
     }
 
+    /// The live apps of `tenant` that ask to be always on, in the order of the places.
+    async fn places(
+        &self,
+        tenant: TenantId,
+        allowed: bool,
+    ) -> Result<crate::apps::limits::AlwaysOnPlaces> {
+        let mut apps: Vec<(Option<OffsetDateTime>, NodeId)> = {
+            let st = self.st();
+            st.apps
+                .values()
+                .filter(|a| a.tenant_id == tenant)
+                .filter_map(|a| st.deployments.get(&(tenant, a.live_deployment_id?)))
+                .filter(|d| {
+                    d.environment == Environment::Live
+                        && d.state == DeploymentState::Live
+                        && crate::apps::keeper::asks_always_on(d.manifest.as_ref())
+                })
+                .map(|d| {
+                    let waits = st.always_on_waits.get(&(tenant, d.id)).copied();
+                    (waits, d.app_node_id)
+                })
+                .collect()
+        };
+        apps.sort();
+        let mut places = crate::apps::limits::AlwaysOnPlaces {
+            allowed,
+            apps: Vec::new(),
+        };
+        for (_, app) in apps {
+            let standing = self.standing(tenant, app).await?;
+            places
+                .apps
+                .push((app, crate::apps::run_gate::may_run(&standing)));
+        }
+        Ok(places)
+    }
+
     /// The apps that are kept always on: the plan and the trees are read before the lock of the store.
     async fn kept(&self, tenant: TenantId) -> Result<Vec<NodeId>> {
         Ok(self
@@ -1321,35 +1358,8 @@ impl AppStore for MemoryAppStore {
         let Some(plans) = plans else {
             return Ok(None);
         };
-        let mut apps: Vec<(Option<OffsetDateTime>, NodeId)> = {
-            let st = self.st();
-            st.apps
-                .values()
-                .filter(|a| a.tenant_id == tenant)
-                .filter_map(|a| st.deployments.get(&(tenant, a.live_deployment_id?)))
-                .filter(|d| {
-                    d.environment == Environment::Live
-                        && d.state == DeploymentState::Live
-                        && crate::apps::keeper::asks_always_on(d.manifest.as_ref())
-                })
-                .map(|d| {
-                    let waits = st.always_on_waits.get(&(tenant, d.id)).copied();
-                    (waits, d.app_node_id)
-                })
-                .collect()
-        };
-        apps.sort();
-        let mut places = crate::apps::limits::AlwaysOnPlaces {
-            allowed: plans(tenant).await?,
-            apps: Vec::new(),
-        };
-        for (_, app) in apps {
-            let standing = self.standing(tenant, app).await?;
-            places
-                .apps
-                .push((app, crate::apps::run_gate::may_run(&standing)));
-        }
-        Ok(Some(places))
+        let allowed = plans(tenant).await?;
+        Ok(Some(self.places(tenant, allowed).await?))
     }
 
     async fn always_on_standing(
@@ -2318,10 +2328,16 @@ impl AppStore for MemoryAppStore {
         let mut waits = false;
         if crate::apps::keeper::asks_always_on(d.manifest.as_ref()) {
             counted = Some(self.always_on_releases.lock().await);
-            if let Some(places) = self.always_on_places(tenant).await? {
+            let on = self.always_on_places(tenant).await?;
+            if let Some(places) = &on {
                 admitted = places.admit_release(d.app_node_id, r.kind);
-                waits = places.waits_behind(d.app_node_id);
             }
+            // Also with the setting off, as in Postgres. This store knows no plan then.
+            let places = match on {
+                Some(places) => places,
+                None => self.places(tenant, true).await?,
+            };
+            waits = places.waits_behind(d.app_node_id);
         }
         let _counted = counted;
         let mut st = self.st();

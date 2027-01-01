@@ -5648,7 +5648,8 @@ paths:
         goes through: when other apps have every place, the app sleeps when nobody uses it, and its
         status says `always_on_waiting`. A release of an always-on app can be `409 conflict` with
         `error.details.reason` `space_busy` and `Retry-After`. Then nothing went live; send the same
-        call again.
+        call again. An agent's approval is used by that answer, as by every release that fails after it
+        began: the agent sends the call without `approval_id` and asks a person again.
 
         A rollback to a published `node22` version whose image is lost does not need a new
         preview (card APP-HEAL): the platform rebuilds the image from the stored source of the

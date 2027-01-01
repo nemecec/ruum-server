@@ -2851,8 +2851,14 @@ async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
 fn pg_services(
     engine: Arc<dyn ruum_dbengine::DatabaseEngine>,
 ) -> (Services, crate::apps::AppParts) {
-    use crate::databases::{DatabaseParts, Engines};
     let (mut s, apps) = memory();
+    use_engine(&mut s, engine);
+    (s, apps)
+}
+
+/// Puts the Postgres databases of `s` on the data cluster of `engine`.
+fn use_engine(s: &mut Services, engine: Arc<dyn ruum_dbengine::DatabaseEngine>) {
+    use crate::databases::{DatabaseParts, Engines};
     let parts = DatabaseParts {
         engines: Engines {
             postgres: Some(engine),
@@ -2866,8 +2872,7 @@ fn pg_services(
         grants: s.databases.deps().grants.clone(),
         queries: s.databases.deps().queries.log.clone(),
     };
-    crate::databases::install(&mut s, parts).unwrap();
-    (s, apps)
+    crate::databases::install(s, parts).unwrap();
 }
 
 async fn pg_drop(w: &World, nodes: &[NodeId]) {
@@ -4111,3 +4116,4 @@ async fn failed_later_restore_blocks_earlier_batch_as_later_restore_not_done() {
 }
 
 mod automatic_rollback;
+mod space_busy;

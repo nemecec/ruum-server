@@ -1093,6 +1093,10 @@ const LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// meanwhile, and then the apps of the workspace wait for this release.
 const RELEASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The longest wait of each write of such a release. It holds the lock of the workspace, so every admission
+/// waits for it, at most [`LIMIT_LOCK_WAIT`].
+const RELEASE_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The advisory lock key of the live switch of one app: 8 bytes of a keyed hash of the tenant
 /// and the app (a clash only makes two apps wait for each other).
 fn live_switch_key(tenant: TenantId, app: NodeId) -> i64 {
@@ -3165,194 +3169,196 @@ impl AppStore for PgAppStore {
                 "release() of a deployment that is not live".into(),
             ));
         }
-        let tenant = ctx.tenant;
-        let mut tx = match locks.transaction {
-            Some(held) => held,
-            None => begin_tenant(&self.pool, tenant).await?,
-        };
-        // The limit of always-on apps: of two releases at the same time the second one counts the first
-        // (card LR-5b). The order of the locks (card ALWAYSON2): the workspace's lock comes before every row.
-        // So does each admission of a sandbox. Nobody waits for it with a row lock, so no circle can go
-        // through it: with the app's row first, `finish_preview` (its deployment, then the app's row) and
-        // the first slot of that deployment (the workspace's lock, then its deployment) could close one.
-        // Only the migration locks of an automatic rollback, and the live switch, come earlier. Who
-        // holds the workspace's lock never waits for these.
-        let counted = self.always_on() && crate::apps::keeper::asks_always_on(d.manifest.as_ref());
-        if counted {
-            wait_for_locks(&mut tx, RELEASE_LOCK_WAIT).await?;
-            sqlx::query("select pg_advisory_xact_lock($1)")
-                .bind(workspace_limit_key("sandboxes", tenant))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| lock_wait_ended(e.into()))?;
-        }
-        let locked: Option<(Option<Uuid>, Value)> = sqlx::query_as(
-            "select live_deployment_id, settings from apps \
+        let counted = crate::apps::keeper::asks_always_on(d.manifest.as_ref());
+        let released = async move {
+            let tenant = ctx.tenant;
+            let mut tx = match locks.transaction {
+                Some(held) => held,
+                None => begin_tenant(&self.pool, tenant).await?,
+            };
+            // The limit of always-on apps: of two releases at the same time the second one counts the first
+            // (card LR-5b). The order of the locks (card ALWAYSON2): the workspace's lock comes before every row.
+            // So does each admission of a sandbox. Nobody waits for it with a row lock, so no circle can go
+            // through it: with the app's row first, `finish_preview` (its deployment, then the app's row) and
+            // the first slot of that deployment (the workspace's lock, then its deployment) could close one.
+            // Only the migration locks of an automatic rollback, and the live switch, come earlier. Who
+            // holds the workspace's lock never waits for these. A server without the setting counts too: it
+            // refuses nothing, but a rollback there must not take the place that another server keeps.
+            if counted {
+                wait_for_locks(&mut tx, RELEASE_LOCK_WAIT).await?;
+                sqlx::query("select pg_advisory_xact_lock($1)")
+                    .bind(workspace_limit_key("sandboxes", tenant))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let locked: Option<(Option<Uuid>, Value)> = sqlx::query_as(
+                "select live_deployment_id, settings from apps \
              where tenant_id = $1 and node_id = $2 for update",
-        )
-        .bind(tenant)
-        .bind(d.app_node_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| lock_wait_ended(e.into()))?;
-        let Some((live, settings)) = locked else {
-            return Err(Error::not_found("app"));
-        };
-        if live != r.expected_live {
-            return Err(live_changed());
-        }
-        hold_fence_and_app(&mut tx, tenant, fence)
-            .await
-            .map_err(lock_wait_ended)?;
-        // The setting is read again under the app row's lock, which `update_settings` takes
-        // too: a person who turned the automatic rollback off before this point wins (card
-        // W-3c, Kimi finding 1).
-        if r.rollback.is_some_and(|rb| rb.reason.is_automatic())
-            && !AppSettings::from_stored(&settings).auto_rollback.enabled
-        {
-            return Err(auto_rollback_disabled());
-        }
-        // An automatic rollback goes through only while the watch of the live deployment still
-        // watches and the tick that decided still holds its claim. The row stays locked until
-        // the switch marks it, so another tick can neither resolve it nor take it meanwhile
-        // (Kimi round 5).
-        if let Some(rb) = r.rollback.filter(|rb| rb.reason.is_automatic()) {
-            let held: Option<i32> = sqlx::query_scalar(
-                "select 1 from app_rollback_watches \
-                 where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
-                   and claim_token is not distinct from $3 \
-                 for update",
-            )
-            .bind(tenant)
-            .bind(live)
-            .bind(rb.claim)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| lock_wait_ended(e.into()))?;
-            if held.is_none() {
-                return Err(auto_rollback_claim_lost());
-            }
-        }
-        let mut waits_behind = false;
-        if counted {
-            sqlx::query("set local lock_timeout to default")
-                .execute(&mut *tx)
-                .await?;
-            let places = always_on_places_in(&mut tx, tenant).await?;
-            places.admit_release(d.app_node_id, r.kind)?;
-            waits_behind = places.waits_behind(d.app_node_id);
-        }
-        let previous = match live {
-            Some(p) => {
-                let v: Option<Option<Uuid>> = sqlx::query_scalar(
-                    "select version_id from app_deployments where tenant_id = $1 and id = $2",
-                )
-                .bind(tenant)
-                .bind(p)
-                .fetch_optional(&mut *tx)
-                .await?;
-                Some((p, v.flatten().map(VersionId)))
-            }
-            None => None,
-        };
-        let now = release_time(&mut tx).await?;
-        let (version, bytes) = release_version(ctx, &d, r.restored_from, now);
-        insert_version(&mut tx, &version, &bytes).await?;
-        let mut row = insert_row(&mut tx, ctx, &d, Some(version.id), now).await?;
-        // The approval an agent's publish used (card W-3b).
-        if let Some(approval) = r.approval_id {
-            sqlx::query(
-                "update app_deployments set approval_id = $3 where tenant_id = $1 and id = $2",
-            )
-            .bind(tenant)
-            .bind(d.id)
-            .bind(approval)
-            .execute(&mut *tx)
-            .await?;
-            row.approval_id = Some(approval);
-        }
-        if waits_behind {
-            sqlx::query(
-                "update app_deployments set always_on_waits_since = coalesce((select \
-                 always_on_waits_since from app_deployments where tenant_id = $1 and id = $3), $4) \
-                 where tenant_id = $1 and id = $2",
-            )
-            .bind(tenant)
-            .bind(d.id)
-            .bind(live)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let auto_rb = r.rollback.filter(|rb| rb.reason.is_automatic());
-        let replaced_state = if auto_rb.is_some() {
-            DeploymentState::RolledBack
-        } else {
-            DeploymentState::Superseded
-        };
-        switch_live(
-            &mut tx,
-            tenant,
-            d.app_node_id,
-            d.id,
-            live,
-            replaced_state,
-            now,
-        )
-        .await?;
-        // Update post-publish rollback watches atomically with the live switch (card W-3c).
-        if let Some(rb) = auto_rb
-            && let Some(old) = live
-        {
-            sqlx::query(
-                "update app_rollback_watches \
-                 set state = 'rolled_back', resolved_at = $3, reason = $4, rolled_back_to_id = $5 \
-                 where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
-            )
-            .bind(tenant)
-            .bind(old)
-            .bind(now)
-            .bind(rb.reason.as_str())
-            .bind(d.id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "update app_rollback_watches set state = 'superseded', resolved_at = $3 \
-             where tenant_id = $1 and app_node_id = $2 and state = 'watching'",
-        )
-        .bind(tenant)
-        .bind(d.app_node_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        if r.kind == ReleaseKind::Publish
-            && let Some(prev_id) = live
-        {
-            sqlx::query(
-                "insert into app_rollback_watches ( \
-                     tenant_id, app_node_id, deployment_id, previous_deployment_id, \
-                     published_at, watch_until, migrations_applied, state \
-                 ) values ($1, $2, $3, $4, $5, $6, $7, 'watching')",
             )
             .bind(tenant)
             .bind(d.app_node_id)
-            .bind(d.id)
-            .bind(prev_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((live, settings)) = locked else {
+                return Err(Error::not_found("app"));
+            };
+            if live != r.expected_live {
+                return Err(live_changed());
+            }
+            hold_fence_and_app(&mut tx, tenant, fence).await?;
+            // The setting is read again under the app row's lock, which `update_settings` takes
+            // too: a person who turned the automatic rollback off before this point wins (card
+            // W-3c, Kimi finding 1).
+            if r.rollback.is_some_and(|rb| rb.reason.is_automatic())
+                && !AppSettings::from_stored(&settings).auto_rollback.enabled
+            {
+                return Err(auto_rollback_disabled());
+            }
+            // An automatic rollback goes through only while the watch of the live deployment still
+            // watches and the tick that decided still holds its claim. The row stays locked until
+            // the switch marks it, so another tick can neither resolve it nor take it meanwhile
+            // (Kimi round 5).
+            if let Some(rb) = r.rollback.filter(|rb| rb.reason.is_automatic()) {
+                let held: Option<i32> = sqlx::query_scalar(
+                    "select 1 from app_rollback_watches \
+                 where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+                   and claim_token is not distinct from $3 \
+                 for update",
+                )
+                .bind(tenant)
+                .bind(live)
+                .bind(rb.claim)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if held.is_none() {
+                    return Err(auto_rollback_claim_lost());
+                }
+            }
+            let mut waits_behind = false;
+            if counted {
+                wait_for_locks(&mut tx, RELEASE_WRITE_WAIT).await?;
+                let places = always_on_places_in(&mut tx, tenant).await?;
+                if self.always_on() {
+                    places.admit_release(d.app_node_id, r.kind)?;
+                }
+                waits_behind = places.waits_behind(d.app_node_id);
+            }
+            let previous = match live {
+                Some(p) => {
+                    let v: Option<Option<Uuid>> = sqlx::query_scalar(
+                        "select version_id from app_deployments where tenant_id = $1 and id = $2",
+                    )
+                    .bind(tenant)
+                    .bind(p)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    Some((p, v.flatten().map(VersionId)))
+                }
+                None => None,
+            };
+            let now = release_time(&mut tx).await?;
+            let (version, bytes) = release_version(ctx, &d, r.restored_from, now);
+            insert_version(&mut tx, &version, &bytes).await?;
+            let mut row = insert_row(&mut tx, ctx, &d, Some(version.id), now).await?;
+            // The approval an agent's publish used (card W-3b).
+            if let Some(approval) = r.approval_id {
+                sqlx::query(
+                    "update app_deployments set approval_id = $3 where tenant_id = $1 and id = $2",
+                )
+                .bind(tenant)
+                .bind(d.id)
+                .bind(approval)
+                .execute(&mut *tx)
+                .await?;
+                row.approval_id = Some(approval);
+            }
+            if waits_behind {
+                sqlx::query(
+                    "update app_deployments set always_on_waits_since = coalesce((select \
+                 always_on_waits_since from app_deployments where tenant_id = $1 and id = $3), $4) \
+                 where tenant_id = $1 and id = $2",
+                )
+                .bind(tenant)
+                .bind(d.id)
+                .bind(live)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let auto_rb = r.rollback.filter(|rb| rb.reason.is_automatic());
+            let replaced_state = if auto_rb.is_some() {
+                DeploymentState::RolledBack
+            } else {
+                DeploymentState::Superseded
+            };
+            switch_live(
+                &mut tx,
+                tenant,
+                d.app_node_id,
+                d.id,
+                live,
+                replaced_state,
+                now,
+            )
+            .await?;
+            // Update post-publish rollback watches atomically with the live switch (card W-3c).
+            if let Some(rb) = auto_rb
+                && let Some(old) = live
+            {
+                sqlx::query(
+                    "update app_rollback_watches \
+                 set state = 'rolled_back', resolved_at = $3, reason = $4, rolled_back_to_id = $5 \
+                 where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+                )
+                .bind(tenant)
+                .bind(old)
+                .bind(now)
+                .bind(rb.reason.as_str())
+                .bind(d.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query(
+                "update app_rollback_watches set state = 'superseded', resolved_at = $3 \
+             where tenant_id = $1 and app_node_id = $2 and state = 'watching'",
+            )
+            .bind(tenant)
+            .bind(d.app_node_id)
             .bind(now)
-            .bind(now + ROLLBACK_WATCH_WINDOW)
-            .bind(i32::try_from(r.migrations_applied).unwrap_or(i32::MAX))
             .execute(&mut *tx)
             .await?;
-        }
-        let entries = release_entries(&d, &version, previous, &r);
-        let change = append_all(&mut tx, ctx, d.app_node_id, entries, now).await?;
-        tx.commit().await?;
-        Ok(Released {
-            deployment: row,
-            version,
-            change,
-        })
+            if r.kind == ReleaseKind::Publish
+                && let Some(prev_id) = live
+            {
+                sqlx::query(
+                    "insert into app_rollback_watches ( \
+                     tenant_id, app_node_id, deployment_id, previous_deployment_id, \
+                     published_at, watch_until, migrations_applied, state \
+                 ) values ($1, $2, $3, $4, $5, $6, $7, 'watching')",
+                )
+                .bind(tenant)
+                .bind(d.app_node_id)
+                .bind(d.id)
+                .bind(prev_id)
+                .bind(now)
+                .bind(now + ROLLBACK_WATCH_WINDOW)
+                .bind(i32::try_from(r.migrations_applied).unwrap_or(i32::MAX))
+                .execute(&mut *tx)
+                .await?;
+            }
+            let entries = release_entries(&d, &version, previous, &r);
+            let change = append_all(&mut tx, ctx, d.app_node_id, entries, now).await?;
+            tx.commit().await?;
+            Ok(Released {
+                deployment: row,
+                version,
+                change,
+            })
+        };
+        // Nothing is committed when a wait ends, so the answer is true for each of them.
+        released
+            .await
+            .map_err(|e| if counted { lock_wait_ended(e) } else { e })
     }
 
     async fn lock_live_switch(

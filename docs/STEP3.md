@@ -1265,7 +1265,9 @@ The rules:
 - **The limit** (`apps::limits::AlwaysOnPlaces`) is counted under the lock of the space, in the transaction of
   the release. So of two publishes at the same time one gets the `403`. A rollback, a restore from
   the trash and a smaller plan are not refused: every admission of an instance asks again who is kept, under
-  the same lock. So after a restore the older app has the place again, and the other one sleeps.
+  the same lock. An app without a waiting time goes before one that has it. So an app that comes back from the
+  trash has the place again when it is older, or when the other one got the place after a wait and did not
+  publish since. The other one then sleeps.
 - **The kept place.** The kept app has one of the sandbox places of the space for itself, also while it is down.
   No preview and no other app gets that place. The live version and one old version of the app count as one.
   Each further old version that still runs counts, so fast publishes run at most two versions on that place. In
@@ -1281,9 +1283,14 @@ The rules:
   locks any row. Each admission of an instance does the same. So nobody waits for the space while he holds a row,
   and no circle can go through that lock. Only the live switch of the app and the migration locks of an
   automatic rollback come earlier, and who holds the lock of the space never waits for these. The release waits
-  at most 2 s for the lock, and then at most 2 s for each row that it locks before it decides. After that the
-  answer is `409 conflict`, reason `space_busy`, with `Retry-After`. Nothing went live, and databases that this
-  publish migrated go back as after every failed publish.
+  at most 2 s for the lock, then at most 2 s for each row that it locks before it decides, and then at most 5 s
+  for each write. After that the answer is `409 conflict`, reason `space_busy`, with `Retry-After`. Nothing went
+  live, and databases that this publish migrated go back as after every failed publish. A person sends the
+  same call again. The approval of an agent is used then, as after every release that fails (W3B-D3): the agent
+  sends the call without `approval_id`, and a person approves again.
+- **A server without the setting** refuses nothing and keeps no place. But its rollback to an always-on version
+  takes the same lock and also waits behind the app that has the place. So while the setting changes from server to
+  server, a rollback does not take the place of another app.
 - **Waits:** a crash loop waits as for requests (10 s, 30 s, 2 min, then 5 min). A start that fails waits the
   same times in its process. An instance that is unhealthy for 5 minutes (at most half the idle time) is
   replaced, with the same waits.
@@ -1294,8 +1301,7 @@ The rules:
 - **When the setting goes off again**, always-on versions stay live and sleep like the others. A rollback to one
   works. A new publish with `min_instances` above 0 is refused.
 - **Limits:** the waits after a failed start or an unhealthy instance are kept per process and per version, so a
-  publish or a restart of the server begins them again. A replacement whose start also fails counts twice. In a
-  workspace with more than 100 always-on apps the later ones are not kept. Two publishes that both pass the
+  publish or a restart of the server begins them again. A replacement whose start also fails counts twice. Two publishes that both pass the
   early check are decided at the commit: the migrations of the one that loses have run then.
 - **The cost of an admission.** With the setting on, each admission that takes the lock of the space reads the
   plan, the always-on apps and their old versions under it. With it off, it reads none of these. Measured on the

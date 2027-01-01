@@ -2160,8 +2160,9 @@ pub trait AppStore: Send + Sync {
 
     /// The release transaction also owns the rollback's migration locks. A release whose manifest asks
     /// to be always on is counted under the lock of the workspace
-    /// ([`super::limits::AlwaysOnPlaces::admit_release`], card LR-5b). When it waits too long for that lock:
-    /// `409 conflict`, reason `space_busy`, with `Retry-After`, and nothing is written.
+    /// ([`super::limits::AlwaysOnPlaces::admit_release`], card LR-5b). While [`Self::set_always_on`] is off,
+    /// nothing is refused, but an app still waits behind the one that has the place. When it waits too long
+    /// for a lock: `409 conflict`, reason `space_busy`, with `Retry-After`, and nothing is written.
     async fn release_with_locks(
         &self,
         ctx: &Context,
