@@ -14,6 +14,11 @@ async fn publish(w: &World, app: NodeId, manifest: &str, files: &[(&str, &str)])
 
 pub(super) async fn publish_ready(w: &World, app: NodeId, d: AppDeployment) -> Uuid {
     assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    // Twenty people used the release that this one replaces (card W-3e).
+    let before = w.s.apps.store().get_app(w.team.id, app).await.unwrap();
+    if let Some(before) = before.and_then(|a| a.live_deployment_id) {
+        record_errors(w, app, before, 0, 0).await;
+    }
     match w
         .s
         .apps
@@ -70,6 +75,8 @@ async fn record_errors(w: &World, app: NodeId, id: Uuid, upstream: u64, gateway:
         gateway_5xx: gateway,
         anonymous: false,
         anonymous_error: false,
+        people: 20,
+        error_people: upstream,
     };
     assert_eq!(
         w.s.apps
@@ -883,6 +890,67 @@ async fn run_cases(w: &World) {
     direct_barrier(w, true).await;
     restored_database(w).await;
     age_limits(w).await;
+}
+
+/// Card W-3e: right before a release Ruum reads once from every database of the app. One that gives
+/// no answer stops the release, and the watch goes on: the next try releases when it is back.
+#[tokio::test]
+async fn a_database_that_does_not_answer_stops_the_release() {
+    let w = &world_on(memory(), true).await;
+    let app = w.app(w.data, "Away").await;
+    let db = w.database(w.data, "Away data").await;
+    publish(w, app, PLAIN, &[]).await;
+    let good = publish(w, app, &bound(db), &[]).await;
+    pass(w, good).await;
+    let bad = publish(w, app, &bound(db), &[]).await;
+    errors(w, app, bad, 5).await;
+
+    let deps = w.s.databases.deps();
+    let row = deps.store.get(w.team.id, db).await.unwrap().unwrap();
+    let engine = w.s.database_engines.get(row.engine).unwrap().clone();
+    engine.drop_database(&row.database_ref()).await.unwrap();
+    tick(w).await;
+    let retry = watch(w, bad).await;
+    assert_eq!(retry.state, RollbackWatchState::Watching);
+    assert_eq!(retry.attempts, 1);
+    assert!(retry.issue_node_id.is_none());
+    assert_eq!(live(w, app).await, bad);
+
+    let key =
+        w.s.tenant_keys
+            .engine_key(w.team.id, row.key_node_id)
+            .await
+            .unwrap();
+    engine
+        .create_database(
+            &ruum_dbengine::NewDatabase {
+                tenant_id: w.team.id.0,
+                node_id: db.0,
+                engine_version: "17".into(),
+                extensions: Vec::new(),
+                engine_name: Some(row.database_ref().engine_name),
+            },
+            &key,
+        )
+        .await
+        .unwrap();
+    let now = retry.next_attempt_at.unwrap() + time::Duration::seconds(1);
+    let claimed =
+        w.s.apps
+            .store()
+            .claim_rollback_watches(now, now + crate::apps::rollback::WATCH_LEASE, 10, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.deployment_id == bad)
+            .unwrap();
+    assert!(matches!(
+        evaluate_watch(&w.s, &claimed, &AutoRollbackConfig::default(), now)
+            .await
+            .unwrap(),
+        WatchOutcome::RolledBack { .. }
+    ));
+    assert_ne!(live(w, app).await, bad);
 }
 
 #[tokio::test]

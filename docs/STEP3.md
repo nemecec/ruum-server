@@ -1349,13 +1349,13 @@ wakes an old instance. A rollback to that release has the same problem, and its 
 one of the two roles. So this goes live before the first app with a database does, and no rollback goes
 behind it after that.
 
-**Automatic rollback as built (W-3c, run 31; W-3d, run 54)**: a forward publish of an app that already had a
+**Automatic rollback as built (W-3c, run 31; W-3d, run 54; W-3s and W-3e, run 59)**: a forward publish of an app that already had a
 live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
 it; first publishes and rollbacks are never watched, so rollbacks cannot ping-pong. A watcher in
 `ruum-server` (`apps/rollback.rs`, every 15 s, one claim per watch across replicas with a claim
 token that every write of the tick must hold) reads three server-side signals: the gateway's
 `5xx` answers, counted **per visitor** in `app_gateway_metrics` (reported by `ruum-gateway` on its
-internal route; a visitor is a person the workspace admitted or a partner key, and all anonymous
+internal route; a visitor is a person the workspace admitted, a partner key, an agent or another app, and all anonymous
 visitors and signed-in outsiders together are one visitor; a request with a body never counts a
 gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
 never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
@@ -1364,8 +1364,8 @@ The `502` page of an instance that the platform stopped, or could not start, wak
 counted: the core marks the answer (`platform_fault`, PUBLISH-2). A request that finds no instance
 at a remembered address (after its second try, or at once when it has a body) is counted only when the
 core still names that address or answers `crashed` or `not_running`. An address from the core that
-is malformed is not counted, and neither is a failure that the core gives no answer about. The `5xx` rule needs at least 5 visitors with a server error,
-a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
+is malformed is not counted, and neither is a failure that the core gives no answer about. The `5xx` rule needs at least 5 *people* who got a `5xx` of the app itself,
+a share of visitors above 1 % and at least `error_rate_factor` times the share of the hour before, and at least 5 people in one slot of one gateway in that hour (see below); the visitors
 of a window are the largest count of one gateway's slot, so replicas do not lower the floor. A crash
 or an `Unhealthy` reading releases nothing (see "Where it goes back to" below). When a migration
 was applied after the target went live, the watcher never switches back: it marks the watch
@@ -1382,11 +1382,32 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
 
 **Where it goes back to, and on what evidence (card W-3d, decision 0011-3)**:
 
-- **One visitor's crash never takes an app back.** Only visitors who got a `5xx` *of the app itself*
-  count. The gateway reports how many visitors got any error and how many errors were its own (`502`,
-  `504`), so each error of the gateway takes one visitor off the count. The count is a lower bound:
-  many gateway errors next to errors of the app can keep a bad release live (card W-3e counts the two
-  apart). A release that is down at the end of its window stays live as `rollback_blocked` with the
+- **Only people with an error of the app are proof (card W-3e).** The gateway counts in each slot the people
+  (`people`) and the people who got a `5xx` *of the app itself* (`error_people`), apart from its own `502` and
+  `504`. Five of them are the floor. Partner keys, agents and other apps are in the share and never in the
+  floor, because one person can make any number of them. Ruum also needs 5 people before the publish to compare
+  with, and it counts them in **one slot of one gateway** (15 minutes) of the hour before. Four people in one slot and four
+  others in the next are not enough: a sum would count one person several times. Without them there is no
+  rollback, only a suggestion, and the issue says what Ruum saw, not how many people there were. An older gateway sends neither number, so its counts never start a rollback.
+  Update the gateways too; until then, and in the first hour after it, Ruum can mostly only suggest. While servers of the
+  release before still run, one of them can take a release with a suggestion as proven and go back to it later.
+- **A hint leads to a suggestion, not to a rollback (cards W-3s and W-3e).** The same rise for 5 named visitors of
+  any kind, with any server error, or without enough people before: Ruum marks the watch (`suggested_at`), writes
+  `app.rollback_suggested` and opens an issue, once per watch. `App.release_watch` shows it to people with
+  `edit`. The release stays live and the watch goes on, so a proof that comes later still takes it back, and then
+  both issues exist. The window ends as `rollback_blocked` with the reason `suggested`, and such a
+  release proves nothing. Anonymous visitors alone cause neither.
+- **The databases must answer (card W-3e).** Right before the release Ruum reads once from every database that the
+  app is bound to, a small read, at most 10 seconds for all. No answer is the platform's fault, so the try fails and comes again.
+- **A binding to another app is checked as the person who gave it (T-771)**, because the app itself mostly cannot
+  see the other one: a binding to an API (`http` or `events`) stays when that person is in the space now, sees the
+  other app and may give the API now, as at a publish. For a binding that an agent gave, this is the agent's
+  person, also when the agent is gone or has a smaller scope now. Else the watch ends `rollback_blocked`. The issue has one
+  text for every reason and names neither the binding nor the other app.
+  **Two limits, in which the broken version stays live** (backlog AB-1): a binding that stays at a publish keeps its
+  first giver, so when that person left, a later publisher who may give it does not help; and a binding that an automatic
+  rollback made new (with fewer scopes) has the app as its giver, so the next automatic rollback is refused.
+- **One visitor's crash never takes an app back.** A release that is down at the end of its window stays live as `rollback_blocked` with the
   reason `failed_check`, and an issue says so. Down means: at the last reading its live instance crashed
   or is unhealthy, or nothing runs since a crash. A crash whose instance was replaced is only counted, and
   the release passes as `clean`; otherwise one crash anywhere in the window would keep the release unproven.

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ruum.space/contracts/events/app.rollback_suggested.schema.json",
+  "title": "app.rollback_suggested",
+  "description": "Ruum saw a problem of a new live version, left the version live and suggests to go back (design 9.6, docs/design-proposals/2026-12-22-automatic-rollback.md section 4). At most one entry per publish. `node_id` of the entry is the app node. The actor is the app (`{kind: app, id: <app node ID>}`), `on_behalf_of` is null (decision 0006, review R14). IDs and codes only. The changes feed sends it only to callers with `edit` on the app, like `App.release_watch`. `signal` and `blocked_by` are open sets: a reader shows an unknown value as \"other\". This schema is the `data` of a journal entry with `type` `app.rollback_suggested`. Step 3 (card W-3s).",
+  "type": "object",
+  "required": [
+    "deployment_id",
+    "target_deployment_id",
+    "signal",
+    "blocked_by"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "deployment_id": {
+      "description": "The live deployment with the problem.",
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "target_deployment_id": {
+      "description": "The version that Ruum would go back to, or null when no earlier version is proven to work.",
+      "anyOf": [
+        {
+          "$ref": "common.schema.json#/$defs/uuid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "signal": {
+      "description": "What Ruum saw: `start_failed`, `error_rate`, `crashes` or `unhealthy`. Open set.",
+      "type": "string",
+      "pattern": "^[a-z_]{1,64}$"
+    },
+    "blocked_by": {
+      "description": "Why Ruum could not go back on its own, next to the missing proof: `migration` (a schema change lies between the two versions), `no_proven_release`, `binding` (a binding of the version is not allowed any more), `no_data_before` (Ruum did not see enough people use the app at about the same time in the hour before the publish; there can have been more people in that hour). Null when only the proof is missing. Open set.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z_]{1,64}$"
+    }
+  }
+}

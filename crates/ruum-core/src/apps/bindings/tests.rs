@@ -2363,6 +2363,241 @@ async fn an_automatic_rollback_refuses_a_binding_to_a_trashed_target() {
     not_allowed(&e, "docs");
 }
 
+/// The world of T-771: `Caller` in `Guest work` binds an API of `Shop` in `Private`, which `Caller`
+/// itself never sees. The guest got `manage` on both and publishes every version of `Caller`.
+struct Bound {
+    shop: NodeId,
+    /// The guest's grant on `shop`.
+    grant: crate::ids::GrantId,
+    caller: NodeId,
+    good: Uuid,
+    bad: Uuid,
+    manifest: Value,
+}
+
+async fn bound_to_a_hidden_app(w: &World, shop_manifest: &str) -> Bound {
+    let shop = w.app_in(&w.o(), w.private, "Shop").await;
+    let p = w.ready(&w.o(), shop, shop_manifest, w.private).await;
+    w.publish(&w.o(), shop, p).await;
+    let grant = manage(w, shop).await;
+    let caller = w.app_in(&w.o(), w.guest_work, "Caller").await;
+    manage(w, caller).await;
+    let yaml = api_binding(shop, "orders", "[orders.read]");
+    let mut live = Vec::new();
+    for version in 0..3 {
+        let d = w.ready(&w.g(), caller, &yaml, w.guest_work).await;
+        let id = w.publish(&w.g(), caller, d).await;
+        if version == 1 {
+            let passed = w.s.apps.store().resolve_rollback_watch(
+                w.team.id,
+                id,
+                None,
+                crate::apps::store::RollbackWatchState::Passed,
+                crate::now(),
+                Some(crate::apps::rollback::PASSED_CLEAN),
+                None,
+                None,
+            );
+            assert!(passed.await.unwrap());
+        }
+        // Twenty people use it before the next version.
+        let used = crate::apps::store::GatewayMetricSlot {
+            tenant_id: w.team.id,
+            app_node_id: caller,
+            deployment_id: id,
+            gateway_id: Uuid::now_v7(),
+            slot_at: crate::now(),
+            requests: 20,
+            upstream_5xx: 0,
+            gateway_5xx: 0,
+            sources: 20,
+            error_sources: 0,
+            anonymous: false,
+            anonymous_error: false,
+            people: 20,
+            error_people: 0,
+        };
+        let store = w.s.apps.store();
+        let used = [used];
+        let sent = store.record_gateway_metrics(w.team.id, &used, crate::now());
+        assert_eq!(sent.await.unwrap(), 1);
+        live.push(id);
+    }
+    Bound {
+        shop,
+        grant,
+        caller,
+        good: live[1],
+        bad: live[2],
+        manifest: live_manifest(w, caller).await,
+    }
+}
+
+/// Gives the guest `manage` on `node`; the grant.
+async fn manage(w: &World, node: NodeId) -> crate::ids::GrantId {
+    let guest = Grantee::User { id: w.guest };
+    w.s.sharing
+        .add_grant(&w.o(), node, guest, Role::Manage)
+        .await
+        .unwrap()
+        .value
+        .id
+}
+
+impl Bound {
+    async fn guest_gets(&self, w: &World, role: Role) {
+        w.s.sharing
+            .update_grant(&w.o(), self.shop, self.grant, role)
+            .await
+            .unwrap();
+    }
+
+    async fn kept(&self, w: &World) -> Result<Vec<Resolved>> {
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(w, self.caller), self.caller, &self.manifest)
+            .await
+    }
+
+    async fn refused(&self, w: &World) -> String {
+        let e = self.kept(w).await.unwrap_err();
+        not_allowed(&e, "shop");
+        e.to_api().message
+    }
+}
+
+/// T-771: a binding to an app that the app itself cannot see does not stop the automatic rollback,
+/// while the person who gave it may still give it. Each way to lose that right stops it, with one
+/// text that names neither the binding nor the other app.
+#[tokio::test]
+async fn an_automatic_rollback_checks_an_api_binding_as_the_person_who_gave_it() {
+    let events = format!(
+        "{}    topics:\n      orders.created: {{ scope: orders.read }}\n",
+        API_MANIFEST.replace("protocol: http", "protocol: events")
+    );
+    for manifest in [API_MANIFEST, &events] {
+        let w = world().await;
+        w.s.apps.set_events_enabled(true);
+        checks_the_giver(&w, manifest).await;
+    }
+}
+
+async fn checks_the_giver(w: &World, shop_manifest: &str) {
+    let b = bound_to_a_hidden_app(w, shop_manifest).await;
+    assert!(
+        !w.sees(b.caller.0, b.shop).await,
+        "the app sees the other one"
+    );
+    let kept = b.kept(w).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].target, kept[0].kind), (b.shop, ResolvedKind::Api));
+    assert_eq!(kept[0].scopes, ["orders.read"]);
+
+    // Fewer rights than the binding needs. The owner could still give it: that does not count.
+    b.guest_gets(w, Role::View).await;
+    let text = b.refused(w).await;
+    for secret in ["shop", "Shop", "orders"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    b.guest_gets(w, Role::Manage).await;
+    assert!(b.kept(w).await.is_ok());
+
+    // The bound app is in the trash.
+    w.s.nodes.trash(&w.o(), b.shop, None).await.unwrap();
+    assert_eq!(b.refused(w).await, text);
+}
+
+/// T-771: a person who left the space gives nothing any more, also while the binding is active.
+#[tokio::test]
+async fn an_automatic_rollback_refuses_a_binding_of_a_person_who_left() {
+    let w = world().await;
+    let b = bound_to_a_hidden_app(&w, API_MANIFEST).await;
+    assert!(b.kept(&w).await.is_ok());
+    w.s.tenants.remove_member(&w.o(), w.guest).await.unwrap();
+    b.refused(&w).await;
+
+    // Also when a right of theirs stayed behind: a person outside the space gives nothing.
+    let left = crate::authz::tuples::grant(b.shop, Role::Manage, SubjectRef::user(w.guest));
+    w.s.authz
+        .write(vec![RelationshipUpdate::Touch(left)])
+        .await
+        .unwrap();
+    b.refused(&w).await;
+}
+
+/// T-771 from the watcher to the release: with the right Ruum goes back and the binding stays; when
+/// the person lost it, the broken version stays live and the issue says why.
+#[tokio::test]
+async fn the_watcher_goes_back_to_a_version_with_a_binding_to_a_hidden_app() {
+    use crate::apps::rollback::{AutoRollbackConfig, evaluate_once};
+    use crate::apps::store::{GatewayMetricSlot, RollbackWatchState};
+    for may in [true, false] {
+        let w = world().await;
+        let b = bound_to_a_hidden_app(&w, API_MANIFEST).await;
+        if !may {
+            b.guest_gets(&w, Role::View).await;
+        }
+        let watch = w.watch(b.bad).await;
+        let used = GatewayMetricSlot {
+            tenant_id: w.team.id,
+            app_node_id: b.caller,
+            deployment_id: b.bad,
+            gateway_id: Uuid::now_v7(),
+            slot_at: crate::now(),
+            requests: 20,
+            upstream_5xx: 10,
+            gateway_5xx: 0,
+            sources: 20,
+            error_sources: 10,
+            anonymous: false,
+            anonymous_error: false,
+            people: 20,
+            error_people: 10,
+        };
+        assert_eq!(watch.previous_deployment_id, b.good);
+        let store = w.s.apps.store();
+        let used = [used];
+        let sent = store.record_gateway_metrics(w.team.id, &used, crate::now());
+        assert_eq!(sent.await.unwrap(), 1);
+        let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+            .await
+            .unwrap();
+        let ended = w.watch(b.bad).await;
+        let rows = w
+            .rows(BindingQuery {
+                app: Some(b.caller),
+                principal: Some(b.caller.0),
+                active_only: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(rows.len(), 1, "may: {may}");
+        if may {
+            assert_eq!(round.rolled_back, 1, "{round:?} {:?}", ended.reason);
+            assert_eq!(rows[0].granted_by.effective_user(), Some(w.guest));
+        } else {
+            assert_eq!(round.rollback_blocked, 1, "{round:?}");
+            assert_eq!(ended.state, RollbackWatchState::RollbackBlocked);
+            let issue = ended.issue_node_id.unwrap();
+            let issue = w.s.issues.get(&w.s, &w.o(), issue).await.unwrap();
+            let text = issue.content.body;
+            assert!(text.contains("may not give it any more"), "{text}");
+            assert!(!text.contains("Shop") && !text.contains(&b.shop.to_string()));
+        }
+    }
+}
+
+impl World {
+    async fn watch(&self, deployment: Uuid) -> crate::apps::store::RollbackWatch {
+        self.s
+            .apps
+            .store()
+            .get_rollback_watch(self.team.id, deployment)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
 /// A live-release hook that, once armed, waits in the next release until it is opened.
 struct ReleaseGate {
     armed: std::sync::atomic::AtomicBool,

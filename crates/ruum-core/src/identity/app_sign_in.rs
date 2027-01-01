@@ -799,7 +799,7 @@ pub mod wire {
     /// Only live deployments are reported; browser telemetry (`/.ruum/v1/telemetry`), 4xx client
     /// responses and gateway capacity/hold `503`s never count as errors.
     ///
-    /// The rollback rule counts **visitors**, not requests: `sources` are the distinct people the
+    /// The rollback counts **visitors**, not requests: `sources` are the distinct people the
     /// workspace admitted (an app session with `use` on the app) and partner keys (keyed hashes
     /// kept in the gateway's memory only, never sent). All other visitors together are one
     /// visitor (`anonymous`): anonymous visitors have no credential the gateway can trust, and a
@@ -828,6 +828,13 @@ pub mod wire {
         pub anonymous: bool,
         /// Another visitor (anonymous, or a signed-in outsider) got a counted server error.
         pub anonymous_error: bool,
+        /// How many of `sources` are people (the rest are agents, partner keys and other apps).
+        /// An older gateway sends nothing: `0`, so its counts never start a rollback.
+        #[serde(default)]
+        pub people: u64,
+        /// People that got a `5xx` answer of the app itself (never `gateway_5xx`).
+        #[serde(default)]
+        pub error_people: u64,
     }
 
     /// The largest [`GatewayMetricsReport`] body the core takes (bytes of its JSON). The core

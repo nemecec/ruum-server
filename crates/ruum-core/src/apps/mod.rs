@@ -254,6 +254,8 @@ pub struct App {
     pub status: AppStatus,
     pub live_deployment: Option<AppDeployment>,
     pub previews: Vec<AppDeployment>,
+    /// What the watch of the last publish found; `null` without `edit` (card W-3s).
+    pub release_watch: Option<rollback::ReleaseWatch>,
     #[serde(
         serialize_with = "permissions_json",
         skip_serializing_if = "Option::is_none"
@@ -2090,6 +2092,14 @@ impl AppService {
                 status.message = Some(message.into());
             }
         }
+        let release_watch = match row.as_ref().and_then(|r| r.live_deployment_id) {
+            Some(live) if edit => d
+                .store
+                .latest_rollback_watch(ctx.tenant, node.id)
+                .await?
+                .and_then(|w| rollback::ReleaseWatch::of(&w, live)),
+            _ => None,
+        };
         let my_permissions = match node.my_role {
             Some(r) => {
                 let can_share = node.my_can_share.unwrap_or(false);
@@ -2117,6 +2127,7 @@ impl AppService {
             status,
             live_deployment: live,
             previews,
+            release_watch,
             my_permissions,
             node,
         })

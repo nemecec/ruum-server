@@ -9,30 +9,37 @@
 //!
 //! Only **server-side signals** count:
 //! - Gateway `5xx` errors, counted per **visitor** (`app_gateway_metrics`, populated only by
-//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a person the
+//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a **person** the
 //!   workspace itself admitted (the core's `admitted`: `use` on the app other than through the
-//!   `user:*` grant of a `signed_in` publication) or a partner key the app issued. All other
-//!   visitors together are one visitor: an anonymous visitor has no credential the gateway can
-//!   trust, and a signed-in outsider (of a public app or of a `signed_in` publication) holds
-//!   just any account. The rule fires when at least [`DEFAULT_MIN_ERROR_VISITORS`] visitors got
-//!   a server error in the 15 minutes after the publish, and the share of visitors with an
-//!   error is above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times
-//!   the share of the hour before (previous deployment). So one visitor can neither force a
-//!   rollback (a burst of failing or slow requests is one visitor) nor block one (a flood of
-//!   good requests is one visitor). A request with a body never counts a gateway timeout or
-//!   broken answer (a slow upload is the visitor's doing). `4xx` responses (including from the
-//!   app's own handler), gateway capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`,
-//!   `Unavailable`), and browser events (`/.ruum/v1/telemetry`) never count.
+//!   `user:*` grant of a `signed_in` publication), a partner key that the app issued, an agent or
+//!   another app. All other visitors together are one visitor: an anonymous visitor has no
+//!   credential the gateway can trust, and a signed-in outsider (of a public app or of a
+//!   `signed_in` publication) holds just any account.
+//! - **The proof** (card W-3e, [`evaluate_error_rate`] and [`enough_before`]). Ruum goes back only
+//!   when at least [`DEFAULT_MIN_ERROR_VISITORS`] *people* got a `5xx` that **the app itself
+//!   answered** in the 15 minutes after the publish, the share of visitors with such an error is
+//!   above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times the share of
+//!   the hour before (previous deployment), and one slot of one gateway in that hour had as many
+//!   people. So one visitor can neither force a rollback (a burst of failing or slow requests is
+//!   one visitor) nor block one (a flood of good requests is one visitor), and partner keys, agents
+//!   and apps, which one person can make in any number, never reach the floor.
+//! - **The hint** ([`evaluate_hint`]). The same rise for five named visitors of any kind, with any
+//!   server error (also the gateway's own `502`/`504`: crashed, not running, a timeout), or without
+//!   enough people before: Ruum suggests to go back ([`suggest`]) and the watch goes on. A proof
+//!   that comes later still takes the release back.
+//!   - A request with a body never counts a gateway timeout or broken answer (a slow upload is the
+//!     visitor's doing). `4xx` responses (including from the app's own handler), gateway
+//!     capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`, `Unavailable`), and browser events
+//!     (`/.ruum/v1/telemetry`) never count.
 //!   - The visitors of a window are the largest count of one gateway's slot
 //!     ([`GatewayMetricTotals`]), so a person who reaches several gateway replicas counts once.
 //!   - A slot of the window takes no report that the core receives after the window ends, so
 //!     a request after the window never counts. The last few seconds of the window (the
 //!     gateway sends every 5 s) may not count either.
-//!   - Only errors that **the app itself answered** count (decision 0011-3): one visitor who
-//!     crashes the instance gives a `502` page to everybody who comes next. A report does not say
-//!     which visitors got which kind of error, so each gateway error takes one visitor off the
-//!     count ([`GatewayMetricTotals::min_upstream_error_visitors`]). The result is never higher
-//!     than the real number of visitors with an error of the app.
+//!   - A gateway older than card W-3e reports no people. Its counts can lead to a suggestion, never
+//!     to a rollback.
+//! - **A platform fault is no proof.** Right before a release Ruum reads once from every database
+//!   that the app is bound to. Without an answer nothing is released; the watch tries again.
 //! - Sandbox crashes and failed health checks are read too, but they never release anything
 //!   (decision 0011-3): one visitor can cause them. A release that is down at the last reading
 //!   of its window (its live instance crashed or is unhealthy, or nothing runs since a crash)
@@ -52,16 +59,21 @@
 //!
 //! Accepted limits (for the person and the digest):
 //! - A public app whose visitors are all anonymous or signed-in outsiders never reaches the
-//!   floor of five visitors, and an app that only crashes is never taken back (cards W-3f1 and
+//!   floor of five people, and an app that only crashes is never taken back (cards W-3f1 and
 //!   W-3f2 add a start check that no visitor can reach).
-//! - Many gateway errors next to errors of the app can hide the latter, so Ruum does nothing
-//!   although it could (card W-3e lets the gateway count the two apart).
-//! - Five colluding admitted people, or five partner keys, agents or calling apps, can force a
-//!   rollback (one person with `manage` can make five partner keys, but can also roll back by
-//!   hand). Gateway replicas do not lower this number.
+//! - Five colluding admitted people can force a rollback. Gateway replicas do not lower this
+//!   number.
+//! - An app is taken back only when five people used it in **one slot of one gateway** in the hour
+//!   before the publish. Four people in one slot and four others in the next are eight people and
+//!   still too few: a sum of the slots would count one person several times.
+//! - A binding that an agent gave to an API of another app is checked with the rights of the agent's
+//!   person, also when the agent is gone or has a smaller scope now. It gives the app nothing new:
+//!   the live version holds the same binding.
+//! - Somebody of the workspace with very many partner keys or calling apps can lower the share under
+//!   the limit, and so stop a rollback of an app of the own workspace.
 //! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
-//!   its first 100 visitors and up to 20 visitors with a server error past that
-//!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
+//!   its first 100 visitors and, past that, up to 20 visitors with a server error and 20
+//!   people with an error of the app (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
 //!   error can then come out larger than it is (it still needs five real error visitors and
 //!   more than `error_rate_factor` times the share of the hour before).
 //! - Issue retries go tenant by tenant, fewest tries first: a tenant's lost issue waits at most
@@ -95,7 +107,8 @@
 
 use super::store::{
     self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
-    RollbackReason, RollbackWatch, RollbackWatchState,
+    RollbackReason, RollbackSignal, RollbackSuggestion, RollbackWatch, RollbackWatchState,
+    SuggestionBlock,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -127,8 +140,9 @@ pub const BASELINE_WINDOW: time::Duration = time::Duration::hours(1);
 pub const METRICS_RETENTION: time::Duration = time::Duration::hours(2);
 /// Minimum server-side error rate required to trigger a 5xx rollback (1 %, `docs/STEP3.md`).
 pub const MIN_ERROR_RATE: f64 = 0.01;
-/// Minimum visitors (admitted people and partner keys; all other visitors together count as
-/// one) that got a server error in the watch window before the 5xx rule can fire.
+/// Minimum people with a `5xx` of the app in the watch window before the 5xx rule can fire, and
+/// minimum people in one slot of one gateway in the hour before. Also the minimum of named visitors with any server error
+/// before Ruum suggests to go back.
 pub const DEFAULT_MIN_ERROR_VISITORS: u64 = 5;
 /// Default number of unexpected crashes to flag in a runtime reading.
 pub const DEFAULT_CRASH_THRESHOLD: i32 = 1;
@@ -322,6 +336,15 @@ impl RollbackTrigger {
         }
     }
 
+    /// The code of the signal (`App.release_watch.signal`).
+    pub fn signal(&self) -> RollbackSignal {
+        match self {
+            RollbackTrigger::ErrorRate { .. } => RollbackSignal::ErrorRate,
+            RollbackTrigger::CrashLoop { .. } => RollbackSignal::Crashes,
+            RollbackTrigger::Unhealthy { .. } => RollbackSignal::Unhealthy,
+        }
+    }
+
     /// `(error_rate_before, error_rate_after)` for `app.rolled_back`.
     pub fn error_rates(&self) -> (Option<f64>, Option<f64>) {
         match self {
@@ -391,6 +414,11 @@ pub enum WatchOutcome {
         trigger: RollbackTrigger,
         reason: String,
     },
+    /// The window ended and Ruum had suggested to go back (card W-3s): the release stays live, and
+    /// the watch is `rollback_blocked` with the reason [`SUGGESTED`].
+    Suggested {
+        issue_node_id: Option<NodeId>,
+    },
 }
 
 /// Summary of one [`evaluate_once`] sweep across active watches.
@@ -406,46 +434,83 @@ pub struct RollbackRound {
     pub errors: usize,
 }
 
-/// Pure comparison of the share of visitors with a server error before and after a publish.
-/// Fires only when at least `cfg.min_error_visitors` visitors got an error after the publish,
-/// the share is above `cfg.min_error_rate`, and it is at least `factor` times the share before.
+/// The proof of a release that the app itself answers people with errors (card W-3e): at least
+/// `cfg.min_error_visitors` **people** got a `5xx` of the app, the share of visitors with an error
+/// of the app is above `cfg.min_error_rate`, and it is at least `factor` times the share before.
+/// Partner keys, agents and other apps count in the share only. A report of an older gateway names
+/// no people, so it never gets here. [`enough_before`] is the other half of the proof.
 pub fn evaluate_error_rate(
     before: GatewayMetricTotals,
     after: GatewayMetricTotals,
     factor: f64,
     cfg: &AutoRollbackConfig,
 ) -> Option<RollbackTrigger> {
-    // Older reports combine app and gateway failures in the distinct visitor count.
-    // Discount one possible visitor per gateway failure, including crash pages.
+    if after.error_people < cfg.min_error_visitors.max(1) {
+        return None;
+    }
+    // The other visitors with an error of the app: a gateway does not say which visitors got
+    // which kind of error, so each gateway error takes one visitor off.
     let app_errors = after
         .visitors_with_errors()
         .saturating_sub(after.gateway_5xx)
         .max(after.min_upstream_error_visitors)
-        .min(after.upstream_5xx);
-    if app_errors < cfg.min_error_visitors.max(1) {
+        .min(after.upstream_5xx)
+        .max(after.error_people);
+    risen(before, after, app_errors, factor, cfg)
+}
+
+/// Whether Ruum saw enough people before the publish to compare with. Without them, errors of people
+/// are only a reason to suggest to go back. `before.people` is the largest count of **one slot of one
+/// gateway** in the hour before, not the number of people in that hour: that number can be larger.
+/// The slots are not added up, because a person can be in several of them.
+pub fn enough_before(before: GatewayMetricTotals, cfg: &AutoRollbackConfig) -> bool {
+    before.people >= cfg.min_error_visitors.max(1)
+}
+
+/// The reason to suggest to go back (card W-3e): the same rule as [`evaluate_error_rate`] for
+/// every kind of server error and every named visitor (people, partner keys, agents and other
+/// apps). One of them can cause such errors for all others (a crash), so they never prove that the
+/// release is bad. Anonymous visitors and signed-in outsiders alone never get here.
+pub fn evaluate_hint(
+    before: GatewayMetricTotals,
+    after: GatewayMetricTotals,
+    factor: f64,
+    cfg: &AutoRollbackConfig,
+) -> Option<RollbackTrigger> {
+    if after.error_sources < cfg.min_error_visitors.max(1) {
         return None;
     }
+    risen(before, after, after.visitors_with_errors(), factor, cfg)
+}
+
+/// The signal when the share of `errors` visitors after the publish is above the limit and rose by
+/// `factor`.
+fn risen(
+    before: GatewayMetricTotals,
+    after: GatewayMetricTotals,
+    errors: u64,
+    factor: f64,
+    cfg: &AutoRollbackConfig,
+) -> Option<RollbackTrigger> {
     if !factor.is_finite() || factor <= 0.0 {
         return None;
     }
-    let after_rate = app_errors as f64 / after.visitors().max(1) as f64;
+    let after_rate = errors as f64 / after.visitors().max(1) as f64;
     let before_rate = before.error_rate();
     // "At least `factor` times": a rounding error of the product never decides (0.05 * 3).
-    if after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor {
-        Some(RollbackTrigger::ErrorRate {
+    (after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor).then(|| {
+        RollbackTrigger::ErrorRate {
             before_visitors: before.visitors(),
             before_error_visitors: before.visitors_with_errors(),
             before_rate,
             after_visitors: after.visitors(),
-            after_error_visitors: app_errors,
+            after_error_visitors: errors,
             after_rate,
             after_requests: after.requests,
             after_errors: after.errors_5xx(),
             factor,
-        })
-    } else {
-        None
-    }
+        }
+    })
 }
 
 /// Whether an exit was the app's own doing: it ended by itself (any code) or went over its
@@ -476,6 +541,15 @@ pub fn app_actor_context(tenant: TenantId, app: NodeId) -> Context {
 /// Uses prefix `d` (distinct from O-3a's `0`, `e` and `f` prefixes) and matches `^[0-9a-f]{32}$`.
 pub fn rollback_fingerprint(deployment: Uuid) -> String {
     let digest = blake3::hash(format!("ruum.rollback.v1\0{deployment}").as_bytes()).to_hex();
+    format!("d{}", &digest.as_str()[..31])
+}
+
+/// The fingerprint of the issue of a suggestion (card W-3s). It differs from
+/// [`rollback_fingerprint`]: a release that Ruum takes back after a suggestion gets an issue of its
+/// own, and not the one that says "Ruum left it live".
+pub fn suggestion_fingerprint(deployment: Uuid) -> String {
+    let digest =
+        blake3::hash(format!("ruum.rollback.suggestion.v1\0{deployment}").as_bytes()).to_hex();
     format!("d{}", &digest.as_str()[..31])
 }
 
@@ -751,6 +825,8 @@ pub const PASSED_CLEAN: &str = "clean";
 /// The app was down at the last reading of its window. Only a hint, so the release stays live.
 const FAILED_CHECK: &str = "failed_check";
 const NO_PROVEN_RELEASE: &str = "no_proven_release";
+/// The reason of a watch that ended with a suggestion, and the kind of the suggestion's issue.
+pub const SUGGESTED: &str = "suggested";
 /// Why Ruum did not go back, for people.
 const HISTORY_UNPROVEN_TEXT: &str = "Ruum goes back only when it can prove that the older \
      version ran on the database as it is now. Here it cannot, for one of two reasons. Either the \
@@ -778,9 +854,10 @@ async fn proven(
     ended: OffsetDateTime,
 ) -> Result<bool> {
     if let Some(w) = store.get_rollback_watch(row.tenant_id, row.id).await? {
-        return Ok(
-            w.state == RollbackWatchState::Passed && w.reason.as_deref() == Some(PASSED_CLEAN)
-        );
+        // A server of the release before does not read the mark and lets such a watch pass.
+        return Ok(w.state == RollbackWatchState::Passed
+            && w.reason.as_deref() == Some(PASSED_CLEAN)
+            && w.suggested_at.is_none());
     }
     Ok(row
         .published_at
@@ -913,13 +990,18 @@ async fn decide(
         return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now, None).await);
     };
 
+    // A suggestion whose issue could not be opened gets it on a later tick.
+    if watch.suggested_at.is_some() && watch.suggestion_issue_id.is_none() {
+        open_suggestion_issue(services, watch, &IssuePlan::of_suggestion(watch)).await;
+    }
+
     // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
     // runtime is read at every evaluation, also the one after the window that lets the watch
     // pass: a failed read is an error (tried again, then given up with an issue), so a sandbox
     // watch never passes without a reading at or after the end of the window (Kimi round 2,
     // finding 4).
     let runtime_signal = check_runtime_signals(services, watch, &live_dep, cfg).await?;
-    let trigger = {
+    let (trigger, hint) = {
         // The previous deployment's slots of the hour before the publish (a slot that started
         // up to one slot length earlier still overlaps it), and the new deployment's slots of
         // the window (the gateway's clock may be a little ahead).
@@ -941,16 +1023,31 @@ async fn decide(
                 watch.watch_until,
             )
             .await?;
-        evaluate_error_rate(
-            before,
-            after,
-            app_row.settings.auto_rollback.error_rate_factor,
-            cfg,
-        )
+        let factor = app_row.settings.auto_rollback.error_rate_factor;
+        let enough = enough_before(before, cfg);
+        let proof = evaluate_error_rate(before, after, factor, cfg).filter(|_| enough);
+        let hint = match &proof {
+            Some(_) => None,
+            None => evaluate_hint(before, after, factor, cfg).map(|t| (t, enough)),
+        };
+        (proof, hint)
     };
 
     let Some(trigger) = trigger else {
+        // Errors rise, and it is not proven that the release is at fault: Ruum suggests once, and
+        // the watch goes on (a proof can still come).
+        if let Some((trigger, enough)) = hint
+            && watch.suggested_at.is_none()
+        {
+            let (target, block) = suggestion_target(services, &live_dep, enough).await?;
+            return suggest(services, watch, &trigger, target, block, now)
+                .await
+                .map(Decision::Outcome);
+        }
         if now >= watch.watch_until {
+            if watch.suggested_at.is_some() {
+                return outcome(end_suggested(services, watch, now).await);
+            }
             if let Some(hint) = runtime_signal {
                 return blocked(services, watch, hint, Block::LeftLive, None, now)
                     .await
@@ -1264,6 +1361,137 @@ async fn blocked(
     }
 }
 
+/// Where a suggestion points to, and why Ruum does not go back itself. `None` as the block: nothing
+/// stands in the way, and only the proof is missing.
+async fn suggestion_target(
+    services: &Services,
+    live: &DeploymentRow,
+    enough_before: bool,
+) -> Result<(Option<Uuid>, Option<SuggestionBlock>)> {
+    let Some(target) = proven_target(&**services.apps.store(), live).await? else {
+        return Ok((None, Some(SuggestionBlock::NoProvenRelease)));
+    };
+    let crossed = target.crossed_migration
+        || !services
+            .apps
+            .rollback_crossed_runs(live.tenant_id, live.app_node_id, &target.deployment)
+            .await?
+            .is_empty();
+    let block = if crossed {
+        Some(SuggestionBlock::Migration)
+    } else if !enough_before {
+        Some(SuggestionBlock::NoDataBefore)
+    } else {
+        None
+    };
+    Ok((Some(target.deployment.id), block))
+}
+
+/// Suggests to go back (card W-3s): marks the watch, writes `app.rollback_suggested` and opens the
+/// issue of the suggestion. At most once per watch, and never while the automatic rollback of the
+/// app is off. The watch goes on, so a later proof still takes the release back.
+pub async fn suggest(
+    services: &Services,
+    watch: &RollbackWatch,
+    trigger: &RollbackTrigger,
+    target: Option<Uuid>,
+    blocked_by: Option<SuggestionBlock>,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    if watch.suggested_at.is_some() {
+        return Ok(WatchOutcome::StillWatching);
+    }
+    let mut plan = IssuePlan::new(IssueKind::Suggested { blocked_by }, Some(trigger), watch);
+    plan.restored_from = target;
+    let value = plan.value()?;
+    let marked = services
+        .apps
+        .store()
+        .suggest_rollback(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            now,
+            RollbackSuggestion {
+                signal: trigger.signal(),
+                target,
+                blocked_by,
+                plan: &value,
+            },
+        )
+        .await?;
+    if marked {
+        open_suggestion_issue(services, watch, &plan).await;
+    }
+    Ok(WatchOutcome::StillWatching)
+}
+
+/// Opens the issue of a suggestion while the watch goes on. A failure is logged and never fails the
+/// evaluation: the next tick tries again.
+async fn open_suggestion_issue(services: &Services, watch: &RollbackWatch, plan: &IssuePlan) {
+    let opened = async {
+        if let Some(issue) = open_rollback_issue(services, watch, plan).await? {
+            services
+                .apps
+                .store()
+                .set_rollback_suggestion_issue(watch.tenant_id, watch.deployment_id, issue)
+                .await?;
+        }
+        Ok::<_, Error>(())
+    };
+    let failed = match tokio::time::timeout(ISSUE_TIMEOUT, opened).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "it took too long".to_string(),
+    };
+    tracing::warn!(
+        target: "ruum::apps",
+        tenant = %watch.tenant_id,
+        app = %watch.app_node_id,
+        deployment = %watch.deployment_id,
+        error = %failed,
+        "could not open the issue of a suggested rollback; the next tick tries again"
+    );
+}
+
+/// Ends a watch whose window is over and that has a suggestion: `rollback_blocked` with the reason
+/// [`SUGGESTED`]. Its issue is the issue of the suggestion.
+async fn end_suggested(
+    services: &Services,
+    watch: &RollbackWatch,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    let store = services.apps.store();
+    // Read again: this tick may just have opened the issue.
+    let issue = store
+        .get_rollback_watch(watch.tenant_id, watch.deployment_id)
+        .await?
+        .and_then(|w| w.suggestion_issue_id);
+    let plan = IssuePlan::of_suggestion(watch);
+    // A release that failed after the suggestion left its own plan.
+    plan.store(services, watch).await?;
+    if !store
+        .resolve_rollback_watch(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            RollbackWatchState::RollbackBlocked,
+            now,
+            Some(SUGGESTED),
+            issue,
+            None,
+        )
+        .await?
+    {
+        return Ok(WatchOutcome::Superseded);
+    }
+    let issue_node_id = match issue {
+        Some(id) => Some(id),
+        None => open_issue_and_link(services, watch, &plan).await,
+    };
+    Ok(WatchOutcome::Suggested { issue_node_id })
+}
+
 /// Gives up on a watch past [`RELEASE_DEADLINE`] instead of a release: the watch becomes
 /// `rollback_blocked` with the `gave_up` issue (when this tick still holds its claim).
 async fn give_up_release(
@@ -1394,6 +1622,10 @@ enum IssueKind<'a> {
     RollbackBlocked {
         reason: &'a str,
     },
+    /// Ruum left the release live and suggests to go back (card W-3s).
+    Suggested {
+        blocked_by: Option<SuggestionBlock>,
+    },
     /// The watcher could not read the signals or finish its tries before its deadline.
     GaveUp {
         reason: &'a str,
@@ -1405,8 +1637,8 @@ enum IssueKind<'a> {
 /// It holds IDs, counts, migration names and the signal summary: never visitor input.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct IssuePlan {
-    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`
-    /// or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
+    /// `rolled_back`, `migration_blocked`, `history_unproven`, `left_live`, `rollback_blocked`,
+    /// `suggested` or `gave_up`. A server of the release before writes the text of `rollback_blocked` for a
     /// kind it does not know.
     kind: String,
     /// What happened, for the title.
@@ -1425,6 +1657,9 @@ struct IssuePlan {
     skipped: Vec<Uuid>,
     #[serde(default)]
     new_deployment: Option<Uuid>,
+    /// The code of the signal ([`RollbackSignal`]), for `App.release_watch`.
+    #[serde(default)]
+    signal_code: Option<String>,
 }
 
 impl IssuePlan {
@@ -1449,6 +1684,7 @@ impl IssuePlan {
             restored_from: None,
             skipped: Vec::new(),
             new_deployment: None,
+            signal_code: trigger.map(|t| t.signal().as_str().to_owned()),
         };
         match kind {
             IssueKind::RolledBack {
@@ -1481,6 +1717,10 @@ impl IssuePlan {
             IssueKind::RollbackBlocked { reason } => {
                 plan.kind = "rollback_blocked".into();
                 plan.reason = Some(reason.into());
+            }
+            IssueKind::Suggested { blocked_by } => {
+                plan.kind = SUGGESTED.into();
+                plan.reason = blocked_by.map(|b| b.as_str().to_owned());
             }
             IssueKind::GaveUp { reason } => {
                 plan.kind = "gave_up".into();
@@ -1519,6 +1759,9 @@ impl IssuePlan {
             RollbackWatchState::RollbackBlocked if reason.starts_with("the watcher gave up") => {
                 IssueKind::GaveUp { reason }
             }
+            RollbackWatchState::RollbackBlocked if reason == SUGGESTED => {
+                return Some(Self::of_suggestion(watch));
+            }
             RollbackWatchState::RollbackBlocked => IssueKind::RollbackBlocked { reason },
             _ => return None,
         };
@@ -1546,11 +1789,47 @@ impl IssuePlan {
         Some(plan)
     }
 
+    /// The plan of the suggestion of `watch`, or one made from its signal (a release that failed
+    /// after the suggestion stored its own plan).
+    fn of_suggestion(watch: &RollbackWatch) -> Self {
+        if let Some(plan) = watch
+            .issue_plan
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<IssuePlan>(v.clone()).ok())
+            .filter(|p| p.kind == SUGGESTED)
+        {
+            return plan;
+        }
+        let mut plan = IssuePlan::new(IssueKind::Suggested { blocked_by: None }, None, watch);
+        plan.signal_code = watch.signal.clone();
+        let (what, signal) = match watch.signal.as_deref() {
+            Some("error_rate") => (
+                "high 5xx error rate after publish",
+                "more visitors got a server error (5xx) than before the publish",
+            ),
+            Some("crashes") => ("live app crashed after publish", "the live sandbox crashed"),
+            Some("unhealthy") => (
+                "live health checks failed after publish",
+                "the live sandbox failed its health checks",
+            ),
+            _ => (
+                "a problem after publish",
+                "a server-side signal crossed its threshold",
+            ),
+        };
+        plan.what = what.into();
+        plan.signal = signal.into();
+        plan
+    }
+
+    fn value(&self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|e| Error::Internal(format!("the issue plan: {e}")))
+    }
+
     /// Stores the plan on the watch while it still watches and the tick's claim on it holds
     /// (`watch` is the watch as the tick claimed it).
     async fn store(&self, services: &Services, watch: &RollbackWatch) -> Result<()> {
-        let value = serde_json::to_value(self)
-            .map_err(|e| Error::Internal(format!("the issue plan: {e}")))?;
+        let value = self.value()?;
         services
             .apps
             .store()
@@ -1611,7 +1890,11 @@ async fn open_rollback_issue(
     plan: &IssuePlan,
 ) -> Result<Option<NodeId>> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
-    let fp = rollback_fingerprint(watch.deployment_id);
+    let fp = if plan.kind == SUGGESTED {
+        suggestion_fingerprint(watch.deployment_id)
+    } else {
+        rollback_fingerprint(watch.deployment_id)
+    };
     if let Some(existing) = services
         .issues
         .store()
@@ -1723,6 +2006,39 @@ async fn open_rollback_issue(
                 watch.deployment_id,
             );
             (title, "AutoRollbackBlocked", "high", body)
+        }
+        SUGGESTED => {
+            let title = format!("The new version has a problem; you can go back: {what}");
+            let why = match plan.reason.as_deref() {
+                Some("migration") => {
+                    " The schema of a database of the app changed after the older version was live, \
+                     so check first that it works with the database as it is now."
+                }
+                Some(NO_PROVEN_RELEASE) => {
+                    " No version that was live in the 24 hours before this publish is known to work."
+                }
+                Some("no_data_before") => {
+                    " Ruum did not see five people use the app at about the same time in the hour \
+                     before the publish, so it cannot tell whether the errors are new."
+                }
+                _ => "",
+            };
+            let advice = plan.restored_from.map_or_else(
+                || "roll back to a version that works, or publish a fix".to_string(),
+                |id| {
+                    format!(
+                        "roll back (the last version known to work is `{id}`), or publish a fix"
+                    )
+                },
+            );
+            let body = format!(
+                "Deployment `{}` has a problem since its publish. Ruum left it live, because what \
+                 it saw does not prove that the new version is broken for everybody.{why}\n\n\
+                 Signal: {signal_summary}\n\n\
+                 Open the app and read the logs of the deployment. If it does not work, {advice}.",
+                watch.deployment_id,
+            );
+            (title, "AutoRollbackSuggested", "high", body)
         }
         "gave_up" => {
             let title = "Automatic rollback stopped watching after publish".to_string();
@@ -2133,6 +2449,16 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     "automatic rollback could not restore previous release"
                 );
             }
+            Checked::Outcome(WatchOutcome::Suggested { .. }) => {
+                round.rollback_blocked += 1;
+                tracing::warn!(
+                    target: "ruum::apps",
+                    tenant = %watch.tenant_id,
+                    app = %watch.app_node_id,
+                    deployment = %watch.deployment_id,
+                    "a release with a problem stays live; a person was asked to look"
+                );
+            }
             Checked::Failed { gave_up } => {
                 round.errors += 1;
                 if gave_up {
@@ -2171,6 +2497,66 @@ pub async fn run_watcher(services: Services, every: Duration) {
         if let Err(e) = evaluate_once(&services, &cfg).await {
             tracing::warn!(target: "ruum::apps", error = %e, "the automatic rollback watcher failed");
         }
+    }
+}
+
+/// `App.release_watch` (card W-3s): what the watch of the last publish found. IDs and codes only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ReleaseWatch {
+    pub deployment_id: Uuid,
+    pub state: &'static str,
+    pub signal: Option<String>,
+    pub target_deployment_id: Option<Uuid>,
+    pub issue_id: Option<NodeId>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+impl ReleaseWatch {
+    /// The view of `watch` while `live` is the live deployment of its app. `None` when it has
+    /// nothing to say: it passed, or another version went live since.
+    pub(super) fn of(watch: &RollbackWatch, live: Uuid) -> Option<Self> {
+        let (state, current) = match watch.state {
+            RollbackWatchState::Watching if watch.suggested_at.is_some() => {
+                (SUGGESTED, watch.deployment_id)
+            }
+            RollbackWatchState::RollbackBlocked if watch.reason.as_deref() == Some(SUGGESTED) => {
+                (SUGGESTED, watch.deployment_id)
+            }
+            RollbackWatchState::Watching
+            | RollbackWatchState::MigrationBlocked
+            | RollbackWatchState::RollbackBlocked => (watch.state.as_str(), watch.deployment_id),
+            RollbackWatchState::RolledBack => (watch.state.as_str(), watch.rolled_back_to_id?),
+            RollbackWatchState::Passed | RollbackWatchState::Superseded => return None,
+        };
+        if current != live {
+            return None;
+        }
+        // A watch without a mark that still watches can hold the plan of a release that failed.
+        let plan = match (state, IssuePlan::of(watch)) {
+            (SUGGESTED, _) => Some(IssuePlan::of_suggestion(watch)),
+            ("watching", _) => None,
+            (_, plan) => plan,
+        };
+        let signal = plan
+            .as_ref()
+            .and_then(|p| p.signal_code.clone())
+            // A watch that a server of the release before ended.
+            .or_else(|| watch.reason.clone().filter(|r| r == "error_rate"));
+        Some(Self {
+            deployment_id: watch.deployment_id,
+            state,
+            signal,
+            target_deployment_id: plan.and_then(|p| p.restored_from),
+            // The issue of a suggestion never stands for the issue of a later end.
+            issue_id: watch
+                .issue_node_id
+                .or(watch.suggestion_issue_id.filter(|_| state == SUGGESTED)),
+            at: watch
+                .resolved_at
+                .or(watch.suggested_at)
+                .unwrap_or(watch.published_at),
+        })
     }
 }
 

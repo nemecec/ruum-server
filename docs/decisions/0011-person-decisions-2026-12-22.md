@@ -20,10 +20,10 @@ built** (run 44: point 4, without the events; run 45: points 5 to 7): each point
 3. **One visitor's crash may not take an app back to its old version** (plan Q14, question 1 of
    `docs/design-proposals/2026-12-22-automatic-rollback.md`). This replaces the part of W3C-D2 that
    accepted one crash or one failed health check as a reason.
-   *Today (card W-3d, run 54):* built. No crash and no failed health check takes an app back; only server
-   errors of the app itself that at least 5 visitors got do, and Ruum goes back only to a proven version. The
-   cost: an app that only crashes stays live with an issue, until the proposal's cards W-3s, W-3e, W-3f1 and
-   W-3f2 are built. The other two questions of the proposal
+   *Today (cards W-3d, run 54; W-3s and W-3e, run 59):* built. No crash and no failed health check takes an
+   app back; only server errors of the app itself that at least 5 people of the workspace got do, and Ruum goes back
+   only to a proven version. When 5 people, partner keys, agents or apps only see that the app crashed, Ruum suggests
+   to go back. The cost: an app that only crashes stays live, until the proposal's cards W-3f1 and W-3f2 are built. The other two questions of the proposal
    (go back without asking when Ruum has proof; errors of unknown visitors of public apps) are open.
 4. **Events between apps run in Ruum's own database, and the unused NATS is removed** (question 1 of
    `docs/design-proposals/2026-12-22-app-events.md`, option A). There are limits per space, and a load

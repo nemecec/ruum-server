@@ -221,6 +221,10 @@ fn sample(event: EventType, user: UserId) -> Value {
             "from_deployment_id": id(), "to_deployment_id": id(), "reason": "manual",
             "error_rate_before": null, "error_rate_after": null
         }),
+        EventType::AppRollbackSuggested => json!({
+            "deployment_id": id(), "target_deployment_id": null, "signal": "error_rate",
+            "blocked_by": "no_proven_release"
+        }),
         EventType::AppBindingGranted => json!({
             "deployment_id": id(), "binding": "docs", "principal_id": id(),
             "target_node_id": id(), "role": "view", "api": null, "scopes": []

@@ -922,6 +922,32 @@
       "if": {
         "properties": {
           "type": {
+            "const": "app.rollback_suggested"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "app.rollback_suggested.schema.json"
+              },
+              {
+                "$ref": "#/$defs/generic_data"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "app.settings_changed"
           }
         },
@@ -1522,6 +1548,7 @@
         "app.deployed",
         "app.deployment_failed",
         "app.rolled_back",
+        "app.rollback_suggested",
         "app.settings_changed",
         "app.binding_granted",
         "app.binding_revoked",

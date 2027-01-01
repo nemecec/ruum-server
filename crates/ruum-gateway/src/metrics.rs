@@ -19,7 +19,12 @@
 //! `signed_in` publication) holds just any account, which anyone can make. The gateway keeps a
 //! keyed hash of each visitor (a random key per process) in memory only, for one counting slot;
 //! it never sends or stores it (privacy, design 8.5, decision 0006-18). Only the number of
-//! distinct visitors leaves the process. The core takes the largest count of one gateway's slot
+//! distinct visitors leaves the process.
+//!
+//! **People and errors of the app itself.** Each sample also holds how many of the visitors are
+//! people (not agents, partner keys or other apps), and how many of these people got a `5xx`
+//! answer of the app itself (never the gateway's own `502`/`504`). Only these two numbers can
+//! start an automatic rollback (card W-3e). The core takes the largest count of one gateway's slot
 //! as the number of visitors, so a person who reaches several gateway replicas still counts once.
 //!
 //! **Slots and cumulative counts.** A deployment's counting slot starts at its first counted
@@ -60,7 +65,8 @@ pub const MAX_FLUSH_BYTES: usize =
     ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_BYTES - 1024;
 /// The length of a counting slot (the same as the core's `rollback::GATEWAY_SLOT`).
 pub const SLOT: time::Duration = ruum_core::apps::rollback::GATEWAY_SLOT;
-/// Distinct visitors kept per slot; more are not counted (the share stays as it was).
+/// Distinct visitors kept per slot; more are not counted (the share stays as it was), except up to
+/// [`RESERVED_ERROR_VISITORS_PER_SLOT`] people with an error of the app itself.
 pub const MAX_VISITORS_PER_SLOT: usize = 1_000;
 /// Distinct visitors kept across all deployments.
 pub const MAX_VISITOR_KEYS: usize = 200_000;
@@ -83,8 +89,12 @@ pub const RESERVED_VISITOR_KEYS_PER_SLOT: usize = 100;
 /// workspace can get there, and only with a server error of the deployment itself. When the
 /// budgets are full this counts error visitors that good visitors past the reserve are not:
 /// the share can then come out larger than it is (accepted: it takes at least the floor of
-/// real error visitors, and the share of the hour before still has to be beaten). The extra
-/// memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`].
+/// real error visitors, and the share of the hour before still has to be beaten).
+///
+/// People with a `5xx` of the app itself have a second reserve of this size (card W-3e), so a slot
+/// keeps at most **twice** this number past the budgets. Visitors of other kinds never use it up, and
+/// it holds also when the slot is full ([`MAX_VISITORS_PER_SLOT`]). The extra memory is bounded by
+/// twice this times [`MAX_TRACKED_DEPLOYMENTS`].
 pub const RESERVED_ERROR_VISITORS_PER_SLOT: u64 = 20;
 /// Ended slots that wait to be sent, per deployment; older ones are dropped.
 pub const MAX_ENDED_SLOTS: usize = 8;
@@ -100,8 +110,20 @@ const CLOCK_STEP: time::Duration = time::Duration::seconds(5);
 pub enum Source {
     /// Every anonymous visitor (one visitor together).
     Anonymous,
-    /// A keyed hash of a signed-in person, an agent or a partner key.
+    /// A keyed hash of a person whom the workspace admitted.
+    Person(u128),
+    /// A keyed hash of an agent, a partner key or another app.
     Named(u128),
+}
+
+/// What the slot knows of one named visitor.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    person: bool,
+    /// Got a counted server error.
+    error: bool,
+    /// Got a `5xx` answer of the app itself.
+    app_error: bool,
 }
 
 type Key = (TenantId, NodeId, Uuid);
@@ -115,11 +137,14 @@ struct Slot {
     requests: u64,
     upstream_5xx: u64,
     gateway_5xx: u64,
-    /// Named visitors of the slot and whether each got a counted server error.
-    named: HashMap<u128, bool>,
-    /// The number of named visitors of an ended slot (its visitors are dropped).
-    frozen_visitors: Option<u64>,
+    /// Named visitors of the slot. An ended slot has none; the counts below stay.
+    named: HashMap<u128, Seen>,
+    visitors: u64,
     error_named: u64,
+    /// How many of `visitors` are people.
+    people: u64,
+    /// People with a `5xx` answer of the app itself.
+    error_people: u64,
     anonymous: bool,
     anonymous_error: bool,
     /// Changes so far, and the change count that the core took.
@@ -146,8 +171,10 @@ impl Slot {
             upstream_5xx: 0,
             gateway_5xx: 0,
             named: HashMap::new(),
-            frozen_visitors: None,
+            visitors: 0,
             error_named: 0,
+            people: 0,
+            error_people: 0,
             anonymous: false,
             anonymous_error: false,
             version: 0,
@@ -164,11 +191,44 @@ impl Slot {
             requests: self.requests,
             upstream_5xx: self.upstream_5xx,
             gateway_5xx: self.gateway_5xx,
-            sources: self.frozen_visitors.unwrap_or(self.named.len() as u64),
+            sources: self.visitors,
             error_sources: self.error_named,
             anonymous: self.anonymous,
             anonymous_error: self.anonymous_error,
+            people: self.people,
+            error_people: self.error_people,
         }
+    }
+
+    /// Notes that the named visitor `id` got an answer. `room` says whether a visitor that the
+    /// slot does not know yet may be added. True when it was added.
+    fn note(&mut self, id: u128, now: Seen, room: bool) -> bool {
+        use std::collections::hash_map::Entry as At;
+        let (added, before) = match self.named.entry(id) {
+            At::Occupied(mut known) => {
+                let before = *known.get();
+                let seen = known.get_mut();
+                seen.error |= now.error;
+                seen.app_error |= now.app_error;
+                (false, before)
+            }
+            At::Vacant(free) if room => {
+                free.insert(now);
+                self.visitors += 1;
+                self.people += u64::from(now.person);
+                let before = Seen {
+                    error: false,
+                    app_error: false,
+                    ..now
+                };
+                (true, before)
+            }
+            // Full: this visitor is not counted (its requests still are).
+            At::Vacant(_) => return false,
+        };
+        self.error_named += u64::from(now.error && !before.error);
+        self.error_people += u64::from(now.person && now.app_error && !before.app_error);
+        added
     }
 }
 
@@ -302,27 +362,29 @@ impl DeploymentMetrics {
     /// The visitor of a request for the counts: a keyed hash of a credential the gateway
     /// verified, or [`Source::Anonymous`].
     pub fn source_of(&self, visitor: &Visitor) -> Source {
-        let named = |kind: &str, id: &str| {
+        let hash = |kind: &str, id: &str| {
             let mut h = blake3::Hasher::new_keyed(&self.hash_key);
             h.update(kind.as_bytes());
             h.update(b"\0");
             h.update(id.as_bytes());
             let mut b = [0u8; 16];
             b.copy_from_slice(&h.finalize().as_bytes()[..16]);
-            Source::Named(u128::from_le_bytes(b))
+            u128::from_le_bytes(b)
         };
         match visitor {
             Visitor::Anonymous { .. } => Source::Anonymous,
             // A person the workspace itself admitted. A signed-in outsider of a public app or
             // of a `signed_in` publication (`allowed` through `user:*` only) holds just any
             // account: as untrusted as an anonymous visitor.
-            Visitor::User { info, .. } if info.allowed && info.admitted => named("user", &info.sub),
+            Visitor::User { info, .. } if info.allowed && info.admitted => {
+                Source::Person(hash("user", &info.sub))
+            }
             Visitor::User { .. } => Source::Anonymous,
-            Visitor::Agent { sub, .. } => named("agent", sub),
-            Visitor::Partner { key_id, .. } => named("partner", &key_id.to_string()),
+            Visitor::Agent { sub, .. } => Source::Named(hash("agent", sub)),
+            Visitor::Partner { key_id, .. } => Source::Named(hash("partner", &key_id.to_string())),
             Visitor::App {
                 caller_principal, ..
-            } => named("app", &caller_principal.to_string()),
+            } => Source::Named(hash("app", &caller_principal.to_string())),
         }
     }
 
@@ -384,8 +446,7 @@ impl DeploymentMetrics {
             *keys = keys.saturating_sub(done.named.len());
             release_keys(tenant_keys, key.0, done.named.len());
             if done.version != done.sent {
-                // The sample needs the number of visitors only.
-                done.frozen_visitors = Some(done.named.len() as u64);
+                // The sample needs the numbers of visitors only.
                 done.named = HashMap::new();
                 entry.ended.push(done);
                 if entry.ended.len() > MAX_ENDED_SLOTS {
@@ -403,29 +464,26 @@ impl DeploymentMetrics {
                 slot.anonymous = true;
                 slot.anonymous_error |= error;
             }
-            Source::Named(id) => {
+            Source::Person(id) | Source::Named(id) => {
+                let person = matches!(source, Source::Person(_));
                 let mine = tenant_keys.get(&key.0).copied().unwrap_or(0);
                 let in_slot = slot.named.len() < MAX_VISITORS_PER_SLOT;
                 let budget = mine < MAX_VISITOR_KEYS_PER_TENANT
                     && (*keys < MAX_VISITOR_KEYS
                         || slot.named.len() < RESERVED_VISITOR_KEYS_PER_SLOT);
                 let error_reserve = error && slot.error_named < RESERVED_ERROR_VISITORS_PER_SLOT;
-                let room = in_slot && (budget || error_reserve);
-                match slot.named.get_mut(&id) {
-                    Some(had_error) => {
-                        if error && !*had_error {
-                            *had_error = true;
-                            slot.error_named += 1;
-                        }
-                    }
-                    None if room => {
-                        slot.named.insert(id, error);
-                        *keys += 1;
-                        *tenant_keys.entry(key.0).or_default() += 1;
-                        slot.error_named += u64::from(error);
-                    }
-                    // Full: this visitor is not counted (its requests still are).
-                    None => {}
+                // Partner keys never use up the reserve of the people, and never fill their slot.
+                let people_reserve =
+                    person && upstream_5xx && slot.error_people < RESERVED_ERROR_VISITORS_PER_SLOT;
+                let room = in_slot && (budget || error_reserve) || people_reserve;
+                let seen = Seen {
+                    person,
+                    error,
+                    app_error: upstream_5xx,
+                };
+                if slot.note(id, seen, room) {
+                    *keys += 1;
+                    *tenant_keys.entry(key.0).or_default() += 1;
                 }
             }
         }

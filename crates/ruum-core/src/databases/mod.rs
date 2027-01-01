@@ -2873,6 +2873,50 @@ impl DatabaseService {
             .is_some_and(|r| r.type_name == NODE_TYPE))
     }
 
+    /// Reads once from each of `databases`, over the platform's own connection: an error when one
+    /// gives no answer in `within`. An automatic rollback asks this first (card W-3e): an app whose
+    /// database is away fails for that reason, and another version of it does not help.
+    pub(crate) async fn answer(
+        &self,
+        tenant: TenantId,
+        databases: &[NodeId],
+        within: std::time::Duration,
+    ) -> Result<()> {
+        let no_answer = || {
+            Error::Api(
+                crate::error::ApiError::new(
+                    ErrorCode::Unavailable,
+                    "a database of the app does not answer",
+                )
+                .with_hint("it is tried again later"),
+            )
+        };
+        let read = async {
+            for id in databases {
+                let Some(row) = self.deps.store.get(tenant, *id).await? else {
+                    return Err(no_answer());
+                };
+                let Some(engine) = self.deps.engines.get(row.engine) else {
+                    return Err(no_answer());
+                };
+                if let Err(e) = engine.answers(&row.database_ref(), within).await {
+                    tracing::warn!(
+                        target: "ruum::databases",
+                        tenant = %tenant,
+                        database = %id,
+                        error = %e,
+                        "a bound database does not answer before an automatic rollback"
+                    );
+                    return Err(no_answer());
+                }
+            }
+            Ok(())
+        };
+        tokio::time::timeout(within, read)
+            .await
+            .unwrap_or_else(|_| Err(no_answer()))
+    }
+
     /// `listVersions` of a database node: its manifest versions, newest first, with the label
     /// and the actor of each (read only). Needs `view`, as `getDatabase` does (a node in the
     /// trash needs `manage`).

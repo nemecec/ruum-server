@@ -82,6 +82,11 @@ pub enum EventType {
     AppDeployed,
     AppDeploymentFailed,
     AppRolledBack,
+    /// Ruum saw a problem of a new live version and suggests to go back (card W-3s). On the app
+    /// node; IDs and codes only. It changes no one's view of a node, but it has a feed rule of its
+    /// own (`journal::feed`): it reaches only callers with `edit` on the app, like
+    /// `App.release_watch`.
+    AppRollbackSuggested,
     /// A binding gave an app principal a role on a node (card B-1). On the app node; it changes
     /// no person's or agent's view of any node, so it needs no feed rule of its own.
     AppBindingGranted,
@@ -176,6 +181,7 @@ impl EventType {
         EventType::AppDeployed,
         EventType::AppDeploymentFailed,
         EventType::AppRolledBack,
+        EventType::AppRollbackSuggested,
         EventType::AppBindingGranted,
         EventType::AppBindingRevoked,
         EventType::AppRoleGranted,
@@ -231,6 +237,7 @@ impl EventType {
             AppDeployed => "app.deployed",
             AppDeploymentFailed => "app.deployment_failed",
             AppRolledBack => "app.rolled_back",
+            AppRollbackSuggested => "app.rollback_suggested",
             AppBindingGranted => "app.binding_granted",
             AppBindingRevoked => "app.binding_revoked",
             AppRoleGranted => "app.role_granted",
@@ -792,6 +799,7 @@ mod tests {
                         EventType::AppDeployed
                             | EventType::AppDeploymentFailed
                             | EventType::AppRolledBack
+                            | EventType::AppRollbackSuggested
                     )
                     // A binding follows its deployment: a publish, an expiry or a trash ends it,
                     // never an undo (card B-1).

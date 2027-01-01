@@ -900,6 +900,8 @@ async fn requests_of_live_deployments_count(store: Arc<dyn UsageStore>) {
         error_sources: 0,
         anonymous: false,
         anonymous_error: false,
+        people: 0,
+        error_people: 0,
     };
     let requests = |service: &UsageService, tenant| {
         let store = service.store().clone();

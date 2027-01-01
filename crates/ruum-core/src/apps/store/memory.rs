@@ -2455,6 +2455,9 @@ impl AppStore for MemoryAppStore {
                     issue_plan: None,
                     issue_attempts: 0,
                     issue_retry_at: None,
+                    suggested_at: None,
+                    signal: None,
+                    suggestion_issue_id: None,
                 },
             );
         }
@@ -3587,6 +3590,8 @@ impl AppStore for MemoryAppStore {
             entry.error_sources = entry.error_sources.max(slot.error_sources);
             entry.anonymous |= slot.anonymous;
             entry.anonymous_error |= slot.anonymous_error;
+            entry.people = entry.people.max(slot.people);
+            entry.error_people = entry.error_people.max(slot.error_people);
             recorded += 1;
         }
         Ok(recorded)
@@ -3619,6 +3624,8 @@ impl AppStore for MemoryAppStore {
             out.error_sources = out.error_sources.max(v.error_sources);
             out.anonymous |= v.anonymous;
             out.anonymous_error |= v.anonymous_error;
+            out.people = out.people.max(v.people);
+            out.error_people = out.error_people.max(v.error_people);
         }
         Ok(out)
     }
@@ -3878,6 +3885,66 @@ impl AppStore for MemoryAppStore {
             w.issue_node_id = Some(issue_node_id);
         }
         Ok(())
+    }
+
+    async fn suggest_rollback(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Option<Uuid>,
+        now: OffsetDateTime,
+        suggestion: RollbackSuggestion<'_>,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        let Inner {
+            rollback_watches,
+            apps,
+            ..
+        } = &mut *st;
+        let Some(w) = rollback_watches.get_mut(&(tenant, deployment)) else {
+            return Ok(false);
+        };
+        if w.state != RollbackWatchState::Watching
+            || w.claim_token != claim
+            || w.suggested_at.is_some()
+            || apps
+                .get(&(tenant, w.app_node_id))
+                .is_none_or(|a| !a.settings.auto_rollback.enabled)
+        {
+            return Ok(false);
+        }
+        let ctx = crate::apps::rollback::app_actor_context(tenant, w.app_node_id);
+        self.journal(&ctx, w.app_node_id, vec![suggestion.entry(deployment)], now)?;
+        w.suggested_at = Some(now);
+        w.signal = Some(suggestion.signal.as_str().to_owned());
+        w.issue_plan = Some(suggestion.plan.clone());
+        Ok(true)
+    }
+
+    async fn set_rollback_suggestion_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()> {
+        if let Some(w) = self.st().rollback_watches.get_mut(&(tenant, deployment)) {
+            w.suggestion_issue_id = Some(issue_node_id);
+        }
+        Ok(())
+    }
+
+    async fn latest_rollback_watch(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<RollbackWatch>> {
+        Ok(self
+            .st()
+            .rollback_watches
+            .values()
+            .filter(|w| w.tenant_id == tenant && w.app_node_id == app)
+            .max_by_key(|w| (w.published_at, w.deployment_id))
+            .cloned())
     }
 
     async fn open_release_start(

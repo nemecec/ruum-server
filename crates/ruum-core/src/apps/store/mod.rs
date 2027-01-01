@@ -546,6 +546,76 @@ pub struct RollbackWatch {
     /// Tries at a lost issue so far, and when the next one is due.
     pub issue_attempts: i32,
     pub issue_retry_at: Option<OffsetDateTime>,
+    /// When Ruum suggested to go back (card W-3s): a mark, not a state. The watch goes on.
+    pub suggested_at: Option<OffsetDateTime>,
+    /// What the suggestion saw ([`RollbackSignal`]; text, so a value of a newer release reads).
+    pub signal: Option<String>,
+    /// The issue of the suggestion. The issue of the watch's end is `issue_node_id`.
+    pub suggestion_issue_id: Option<NodeId>,
+}
+
+/// What the watcher saw (`App.release_watch.signal`, `app.rollback_suggested`; an open set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackSignal {
+    ErrorRate,
+    Crashes,
+    Unhealthy,
+}
+
+impl RollbackSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollbackSignal::ErrorRate => "error_rate",
+            RollbackSignal::Crashes => "crashes",
+            RollbackSignal::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// Why Ruum could not go back on its own, next to the missing proof
+/// (`app.rollback_suggested.blocked_by`; an open set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionBlock {
+    Migration,
+    NoProvenRelease,
+    /// No slot of one gateway in the hour before the publish had enough people.
+    NoDataBefore,
+}
+
+impl SuggestionBlock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuggestionBlock::Migration => "migration",
+            SuggestionBlock::NoProvenRelease => "no_proven_release",
+            SuggestionBlock::NoDataBefore => "no_data_before",
+        }
+    }
+}
+
+/// A suggestion to go back ([`AppStore::suggest_rollback`], card W-3s).
+#[derive(Clone, Copy, Debug)]
+pub struct RollbackSuggestion<'a> {
+    pub signal: RollbackSignal,
+    /// The proven release that Ruum would go back to.
+    pub target: Option<Uuid>,
+    pub blocked_by: Option<SuggestionBlock>,
+    /// What the issue of the suggestion says (`rollback::IssuePlan`).
+    pub plan: &'a serde_json::Value,
+}
+
+impl RollbackSuggestion<'_> {
+    /// The journal entry of the suggestion about the live `deployment`.
+    fn entry(&self, deployment: Uuid) -> (crate::journal::EventType, Value) {
+        (
+            crate::journal::EventType::AppRollbackSuggested,
+            serde_json::json!({
+                "deployment_id": deployment,
+                "target_deployment_id": self.target,
+                "signal": self.signal.as_str(),
+                "blocked_by": self.blocked_by.map(SuggestionBlock::as_str),
+            }),
+        )
+    }
 }
 
 /// One gateway's cumulative counts of one live deployment in one counting slot
@@ -572,6 +642,10 @@ pub struct GatewayMetricSlot {
     pub anonymous: bool,
     /// Other visitors got a counted server error.
     pub anonymous_error: bool,
+    /// How many of `sources` are people (`0` from a gateway older than card W-3e).
+    pub people: u64,
+    /// People that got a `5xx` answer of the app itself (never one of the gateway).
+    pub error_people: u64,
 }
 
 impl GatewayMetricSlot {
@@ -585,6 +659,10 @@ impl GatewayMetricSlot {
             && self.gateway_5xx <= self.requests
             && self.sources <= self.requests
             && self.error_sources <= self.sources
+            && self.people <= self.sources
+            && self.error_people <= self.people
+            && self.error_people <= self.error_sources
+            && self.error_people <= self.upstream_5xx
             && (!self.anonymous_error || self.anonymous)
             && (self.requests > 0)
     }
@@ -615,6 +693,11 @@ pub struct GatewayMetricTotals {
     /// Some other visitor made a request (all other visitors are one visitor).
     pub anonymous: bool,
     pub anonymous_error: bool,
+    /// Distinct people: the largest count of one gateway's slot.
+    pub people: u64,
+    /// Distinct people with a `5xx` answer of the app itself: the largest count of one
+    /// gateway's slot. The floor of the automatic rollback (card W-3e).
+    pub error_people: u64,
 }
 
 impl GatewayMetricTotals {
@@ -2782,6 +2865,35 @@ pub trait AppStore: Send + Sync {
         deployment: Uuid,
         issue_node_id: NodeId,
     ) -> Result<()>;
+
+    /// Marks an active watch with a suggestion to go back (card W-3s) and writes
+    /// `app.rollback_suggested` in the same transaction; the actor is the app. Answers whether it
+    /// did: only while the watch still watches, `claim` holds, it has no suggestion yet and the
+    /// automatic rollback of the app is on (read under the lock that a settings change takes). The
+    /// state and the claim stay as they are.
+    async fn suggest_rollback(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Option<Uuid>,
+        now: OffsetDateTime,
+        suggestion: RollbackSuggestion<'_>,
+    ) -> Result<bool>;
+
+    /// Records the issue of a watch's suggestion (`suggestion_issue_id`).
+    async fn set_rollback_suggestion_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()>;
+
+    /// The watch of the newest watched publish of `app` (`App.release_watch`).
+    async fn latest_rollback_watch(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Option<RollbackWatch>>;
 
     /// Records the start before a release (card RT-SEC, backlog T-307;
     /// `app_release_starts`): the release of app `app` starts the image as the live

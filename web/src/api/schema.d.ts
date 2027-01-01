@@ -3950,11 +3950,13 @@ export interface paths {
          *     Entered secrets that the manifest lists and that have no value fail the publish (`409
          *     conflict`, hint `secret_missing`, with the names). The new live deployment takes traffic
          *     when its check passes; the old one keeps running until then. **Automatic rollback**
-         *     (design 9.6): when the app's own `5xx` answers, counted per visitor at the gateway
+         *     (design 9.6): when the app's own `5xx` answers, counted per person at the gateway
          *     (never browser events, which anyone can send), rise clearly within 15 minutes after a
-         *     publish (the rule is in `AppSettings.auto_rollback`), the platform publishes the newest
+         *     publish of an app that people used in the hour before (the rule is in `AppSettings.auto_rollback`), the platform publishes the newest
          *     proven release and writes `app.rolled_back` (reason `error_rate`; actor the app), stops
-         *     the new instance and opens an issue. A release is proven when its own 15 minutes ended
+         *     the new instance and opens an issue. When errors rise and this proof is missing, it only
+         *     suggests to go back (`app.rollback_suggested`). It waits with the rollback while a
+         *     database of the app does not answer. A release is proven when its own 15 minutes ended
          *     well, or, when they were not watched, when it was live for 24 hours; only a release that
          *     was live in the 24 hours before the publish is taken. A crash or a failed health check
          *     never switches back: when the app is down at the end of the 15 minutes, the release
@@ -6508,7 +6510,7 @@ export interface components {
          *     to members), and gives no `resync` marker for it.
          * @enum {string}
          */
-        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.events_redelivered" | "app.events_replayed" | "app.events_discarded" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
+        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.rollback_suggested" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.events_redelivered" | "app.events_replayed" | "app.events_discarded" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
         /** @description One change. The envelope is `contracts/events/journal-entry.schema.json`; `data` follows `contracts/events/<type>.schema.json`. */
         JournalEntry: {
             tenant_id: components["schemas"]["Uuid"];
@@ -7360,22 +7362,35 @@ export interface components {
                 position: "bottom_right" | "bottom_left" | "top_right" | "top_left";
             };
             /**
-             * @description The automatic rollback after a publish (design 9.6). On by default. Only `5xx`
-             *     answers of the app itself count, per visitor; never browser events, and never the
-             *     gateway's own `502` and `504`. The rule needs at least 5 visitors with a server
-             *     error in the 15 minutes after the publish (several gateway replicas do not lower
-             *     this number). A visitor is a person the workspace admitted or a partner key; all
-             *     anonymous visitors and signed-in outsiders of a public app together count as one
-             *     visitor, so a public app with only such visitors is never rolled back
-             *     automatically. A crash of the app (an exit with any code, or out of memory) or a
-             *     failed health check does not roll back either: when the app is down at the end of
-             *     the 15 minutes, the release stays live and an issue opens (`failed_check`).
+             * @description The automatic rollback after a publish (design 9.6). On by default. Ruum goes back when all
+             *     of this is true: in the 15 minutes after the publish at least 5 people whom the workspace
+             *     admitted got a `5xx` answer of the app itself (several gateway replicas do not lower this
+             *     number); the share of visitors with an error is above 1 % and at least `error_rate_factor`
+             *     times the share of the hour before; and Ruum saw at least 5 people use the app at about the
+             *     same time in that hour. Ruum counts people for each gateway and for 15 minutes at a time,
+             *     and takes the largest of these counts. So it can count fewer people than there were, and
+             *     never more. Requests and browser events never count. Partner keys, agents and other apps
+             *     count in the share only. All anonymous visitors and signed-in outsiders of a public app
+             *     together count as one visitor in the share, so a public app with only such visitors is never
+             *     rolled back automatically.
+             *
+             *     When errors rise the same way for 5 people, partner keys, agents or apps and the proof is
+             *     not complete (too few people at the same time before the publish, or the errors are the
+             *     gateway's own, such as the page of an app that stopped or a timeout), the release stays live
+             *     and Ruum suggests to go back: an issue opens, `App.release_watch` says `suggested`, and the
+             *     event `app.rollback_suggested` is written. Ruum still goes back when the proof comes later.
+             *     A crash of the app (an exit with any code, or out of memory) or a failed health check does
+             *     not roll back either: when the app is down at the end of the 15 minutes, the release stays
+             *     live and an issue opens (`failed_check`).
              */
             auto_rollback?: {
-                /** @default true */
+                /**
+                 * @description `false` stops both the automatic rollback and the suggestions.
+                 * @default true
+                 */
                 enabled: boolean;
                 /**
-                 * @description Roll back when, in the 15 minutes after a publish, at least 5 visitors got a server error and the share of visitors with an error is above 1 % and at least this many times the share of the hour before.
+                 * @description Ruum acts when, in the 15 minutes after a publish, the share of visitors with a server error is above 1 % and at least this many times the share of the hour before (and the other rules of `auto_rollback` hold).
                  * @default 3
                  */
                 error_rate_factor: number;
@@ -7633,7 +7648,42 @@ export interface components {
             live_deployment: components["schemas"]["AppDeployment"] | null;
             /** @description The previews that are `ready` (callers with `edit` only; empty for others). */
             previews: components["schemas"]["AppDeployment"][];
+            /** @description What the watch after the last publish found (callers with `edit` only; `null` for others, and when there is nothing to show). */
+            release_watch?: components["schemas"]["AppReleaseWatch"] | null;
             my_permissions?: components["schemas"]["AppPermissions"];
+        };
+        /**
+         * @description The automatic rollback's watch of a publish (design 9.6). It is there while the 15 minutes
+         *     after the publish run, and after them only when Ruum went back, suggests to go back, or
+         *     could not go back. It goes away when another version goes live. IDs and codes only. `state`
+         *     and `signal` are open sets: a client shows an unknown value as "other".
+         */
+        AppReleaseWatch: {
+            /** @description The published deployment that Ruum watched. */
+            deployment_id: components["schemas"]["Uuid"];
+            /**
+             * @description `watching`: no problem so far. `suggested`: Ruum saw a problem, left the version live and
+             *     suggests to go back. `rolled_back`: Ruum went back. `migration_blocked`: Ruum did not go
+             *     back, because the schema of a database changed in between or Ruum cannot prove that it
+             *     did not. `rollback_blocked`: Ruum did not go back for another reason; the issue says
+             *     which. An open set.
+             */
+            state: string;
+            /**
+             * @description The problem: `start_failed`, `error_rate` (people got a server error), `crashes` or
+             *     `unhealthy` (failed health checks). `null` while there is none, and when it is not known.
+             *     An open set.
+             */
+            signal: string | null;
+            /** @description The earlier version that Ruum went back to, or would go back to. `null` when none is proven to work, or it is not known. */
+            target_deployment_id: components["schemas"]["Uuid"] | null;
+            /** @description The issue that says what happened; `null` until it is open. */
+            issue_id: components["schemas"]["Uuid"] | null;
+            /**
+             * Format: date-time
+             * @description When the watch came to this state.
+             */
+            at: string;
         };
         AppWrite: {
             app: components["schemas"]["App"];

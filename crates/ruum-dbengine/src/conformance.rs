@@ -284,6 +284,7 @@ pub async fn create(engine: &dyn DatabaseEngine) {
 
     assert_eq!(engine.catalog(db).await.unwrap(), Catalog::default());
     assert!(engine.size_bytes(db).await.is_ok());
+    engine.answers(db, Duration::from_secs(10)).await.unwrap();
 }
 
 /// A dropped database is gone for every call.
@@ -293,6 +294,10 @@ pub async fn drop_database(engine: &dyn DatabaseEngine) {
     engine.drop_database(f.db()).await.unwrap();
     assert!(matches!(
         engine.catalog(f.db()).await,
+        Err(EngineError::NotFound)
+    ));
+    assert!(matches!(
+        engine.answers(f.db(), Duration::from_secs(10)).await,
         Err(EngineError::NotFound)
     ));
     assert!(matches!(

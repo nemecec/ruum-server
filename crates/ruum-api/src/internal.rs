@@ -1410,6 +1410,8 @@ pub mod gateway {
                 error_sources: sample.error_sources,
                 anonymous: sample.anonymous,
                 anonymous_error: sample.anonymous_error,
+                people: sample.people,
+                error_people: sample.error_people,
             };
             if !slot.is_valid() {
                 continue;
@@ -2880,6 +2882,8 @@ mod tests {
                     error_sources: 0,
                     anonymous: true,
                     anonymous_error: false,
+                    people: 0,
+                    error_people: 0,
                 }],
             };
             const TOKEN: &str = "gw-i8-test-token-0123456789abcdef";

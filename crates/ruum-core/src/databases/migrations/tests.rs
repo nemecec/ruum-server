@@ -3475,6 +3475,13 @@ impl DatabaseEngine for FaultEngine {
     ) -> std::result::Result<ruum_dbengine::Catalog, EngineError> {
         self.inner.catalog(db).await
     }
+    async fn answers(
+        &self,
+        db: &ruum_dbengine::DatabaseRef,
+        within: std::time::Duration,
+    ) -> std::result::Result<(), EngineError> {
+        self.inner.answers(db, within).await
+    }
     async fn view_definitions(
         &self,
         db: &ruum_dbengine::DatabaseRef,

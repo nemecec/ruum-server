@@ -465,6 +465,15 @@ impl DatabaseEngine for MemoryEngine {
         self.run(db, |db| conn::catalog(&db.conn)).await
     }
 
+    async fn answers(
+        &self,
+        db: &DatabaseRef,
+        _within: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        self.run(db, |db| conn::size_bytes(&db.conn).map(|_| ()))
+            .await
+    }
+
     async fn view_definitions(
         &self,
         db: &DatabaseRef,
