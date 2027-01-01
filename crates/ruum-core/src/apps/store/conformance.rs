@@ -8129,10 +8129,9 @@ pub(crate) mod tests {
             .execute(&mut *row)
             .await
             .unwrap();
-        let begun = std::time::Instant::now();
-        busy(release(Some(live)).await);
-        let took = begun.elapsed();
-        assert!(took < std::time::Duration::from_secs(9), "{took:?}");
+        let wait = std::time::Duration::from_secs(9);
+        let answer = tokio::time::timeout(wait, release(Some(live))).await;
+        busy(answer.expect("the write does not wait for ever"));
         row.rollback().await.unwrap();
         release(Some(live)).await.expect("and so does this one");
     }
