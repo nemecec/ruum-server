@@ -2482,6 +2482,9 @@ async fn postgres_an_accept_of_the_previous_release_does_not_fail_a_removal(pool
                 tenants.update_member(&oc, eve, to, None).await.map(|_| ())
             }
         });
+        // The change must wait in Postgres before the circle closes. On a busy machine it came there
+        // after the old accept, and then Postgres ended the other one of the two.
+        email_grants::waits_for_a_lock(&pool, 1).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!change.is_finished(), "the change waits for the invitation");
         // Its second lock closes the circle. The change waits longer, so its check for a deadlock
