@@ -1052,7 +1052,11 @@ mod tests {
             .unwrap();
         let head = b"HTTP/1.1 200 Connection Established\r\n\r\n";
         let mut got = vec![0u8; head.len()];
-        c.read_exact(&mut got).await.unwrap();
+        // With a limit: a proxy that asks the resolver (stuck here) for an address never answers.
+        tokio::time::timeout(Duration::from_secs(10), c.read_exact(&mut got))
+            .await
+            .expect("the tunnel opens without a second lookup")
+            .unwrap();
         assert_eq!(got, head);
 
         let from = Instant::now();
