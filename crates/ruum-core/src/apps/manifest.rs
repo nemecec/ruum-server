@@ -501,6 +501,7 @@ mod tests {
                 jobs: true,
                 events,
                 narrows_egress: true,
+                always_on: false,
             };
             assert!(crate::apps::deployments::fail_closed(&old, features).is_ok());
         }
