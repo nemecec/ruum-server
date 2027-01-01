@@ -576,13 +576,15 @@ pub trait EventStore: Send + Sync {
     ) -> Result<Option<Page<resend::DeliveryRow>>>;
 
     /// Redelivers, replays or discards in one transaction, with one journal entry by the person of `ctx`
-    /// when it changed something ([`resend`] has the rules). The checks of the person are the caller's.
+    /// when it changed something ([`resend`] has the rules). `starts`: the active bindings of the app, which
+    /// bound what is sent again. The checks of the person are the caller's.
     async fn act(
         &self,
         ctx: &Context,
         app: NodeId,
         subscription: Uuid,
         action: &resend::Action,
+        starts: &[resend::BindingStart],
         limits: &EventLimits,
     ) -> Result<resend::Acted>;
 }

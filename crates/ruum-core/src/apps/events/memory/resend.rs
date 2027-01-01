@@ -1,23 +1,23 @@
 //! The lists and actions of [`crate::apps::events::resend`] in memory.
 
 use super::super::resend::{
-    Acted, Action, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY, RESEND_AGE,
-    SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
+    Acted, Action, BindingStart, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY,
+    RESEND_AGE, SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
+    sendable_since,
 };
 use super::*;
 use crate::sharing::rules::{id_cursor, parse_id_cursor};
 
 impl Rows {
     /// The dead letters of the subscription among `letters`, the oldest events first. `sendable`: only those
-    /// that can be sent again at this time.
+    /// whose event was published since then and has a scope of the subscription.
     fn letters(&self, sub: Uuid, letters: &Letters, sendable: Option<OffsetDateTime>) -> Vec<Uuid> {
         let Some(s) = self.subs.get(&sub) else {
             return Vec::new();
         };
         let fit = |event: &StoredEvent| {
-            sendable.is_none_or(|now| {
-                event.published_at >= s.active_since.max(now - RESEND_AGE)
-                    && s.wanted.source.scopes().contains(&event.scope)
+            sendable.is_none_or(|since| {
+                event.published_at >= since && s.wanted.source.scopes().contains(&event.scope)
             })
         };
         let mut found: Vec<(OffsetDateTime, Uuid)> = self
@@ -74,10 +74,11 @@ impl Rows {
         &mut self,
         sub: Uuid,
         letters: &Letters,
+        since: OffsetDateTime,
         limits: &EventLimits,
         now: OffsetDateTime,
     ) -> Acted {
-        let ids = self.letters(sub, letters, Some(now));
+        let ids = self.letters(sub, letters, Some(since.max(now - RESEND_AGE)));
         let found = ids.len().min(MAX_LETTERS + 1);
         let waiting = self.subs.get(&sub).map_or(0, |s| s.waiting);
         if found == 0 {
@@ -293,6 +294,7 @@ impl MemoryEventStore {
         app: NodeId,
         subscription: Uuid,
         action: &Action,
+        starts: &[BindingStart],
         limits: &EventLimits,
     ) -> Result<Acted> {
         let mut all = self.lock();
@@ -307,10 +309,10 @@ impl MemoryEventStore {
         if s.ended_at.is_some() && !matches!(action, Action::Discard(_)) {
             return Ok(Acted::Ended);
         }
-        let since = s.active_since;
+        let since = sendable_since(s.active_since, &s.wanted, starts);
         let acted = match action {
             Action::Discard(letters) => rows.discard(subscription, letters),
-            Action::Redeliver(letters) => rows.redeliver(subscription, letters, limits, now),
+            Action::Redeliver(letters) => rows.redeliver(subscription, letters, since, limits, now),
             Action::Replay { from, to, dry_run } => {
                 let from = (*from).max(since).max(now - EVENT_KEPT);
                 let events = rows.replayable(subscription, from, *to);
@@ -327,7 +329,7 @@ impl MemoryEventStore {
             }
         };
         if let (Acted::Done { count: n @ 1.., .. }, Some(journal)) = (acted, &self.journal) {
-            journal.append(ctx, entry_of(app, subscription, action, n))?;
+            journal.append(ctx, entry_of(app, subscription, action, n)?)?;
         }
         Ok(acted)
     }

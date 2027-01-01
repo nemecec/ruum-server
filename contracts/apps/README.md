@@ -114,7 +114,8 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
   dead letter again until the event is 21 days old, and then it waits at most 7 days.
 - **A person can send events again**: dead letters (`redeliverAppEvents`), or the events of a time range of the last 7 days that your app
   got before (`replayAppEvents`; `replay` is then `true` in the body). The `id` and `at` stay the same, and `attempt` starts at 1 again. So
-  an app that handles each `id` once loses nothing and does nothing twice. `listAppEventSubscriptions` and `listAppEventDeliveries` show what was not
+  an app that handles each `id` once loses nothing and does nothing twice. Events from before the present binding do not come again: a
+  release that changes the binding, for example by one more scope, starts a new one. `listAppEventSubscriptions` and `listAppEventDeliveries` show what was not
   delivered and why, never the content.
 - **Five different events that fail one after the other pause the subscription.** Ruum then tries one event at a time,
   after 30 s and up to an hour, until one succeeds. An app that does not start is tried as rarely. Nothing is lost

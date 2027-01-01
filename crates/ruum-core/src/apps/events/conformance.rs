@@ -1459,6 +1459,7 @@ suite!(
     lists,
     redelivery,
     redelivery_has_bounds,
+    the_binding_bounds_what_is_sent_again,
     redelivery_counts_like_new_events,
     replays,
     a_replay_starts_with_the_subscription,
@@ -1469,7 +1470,7 @@ suite!(
 use resend::{
     a_replay_counts_like_new_events, a_replay_starts_with_the_subscription, discards, lists,
     one_call_has_a_bound, redelivery, redelivery_counts_like_new_events, redelivery_has_bounds,
-    replays,
+    replays, the_binding_bounds_what_is_sent_again,
 };
 
 // ------------------------------------------------------------------------------- only Postgres
@@ -1719,7 +1720,7 @@ async fn everything_again(
                 dry_run: n % 7 == 6,
             },
         };
-        s.act(&ctx, app, sub.id, &action, l).await?;
+        s.act(&ctx, app, sub.id, &action, &[], l).await?;
     }
     Ok(())
 }

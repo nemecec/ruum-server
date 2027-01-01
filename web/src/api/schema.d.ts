@@ -4558,9 +4558,10 @@ export interface paths {
          *     before each delivery: an event from before the present binding is not sent.
          *
          *     A dead letter can be sent again while its event is at most 21 days old, not from before
-         *     `active_since`, and of a scope that the binding still has. Every other ID (unknown, not a dead
-         *     letter, of another subscription, too old) changes nothing and is not counted; the answer does not
-         *     say which.
+         *     `active_since` or from before the present binding, and of a scope that the binding still has. Every
+         *     other ID (unknown, not a dead letter, of another subscription, too old) changes nothing and is not
+         *     counted; the answer does not say which. A release that changes the binding, for example by one more
+         *     scope, starts a new one: the dead letters from before it stay listed, and can only be discarded.
          *
          *     `409 conflict` when the subscription has ended or the app is in the trash. The events count in the
          *     space's rate of new events (`429`, hint `event_rate`), and at most 10,000 events wait for one
@@ -4596,9 +4597,10 @@ export interface paths {
          * Send the events of a time range again
          * @description Sends the events that the subscription got between `from` and `to` again, with the same event
          *     ID and `replay: true`, after the events that wait: at most the last 7 days, 10,000 events, and
-         *     never an event from before `active_since`. An event that the app did not take yet (it waits or is
+         *     never an event from before `active_since` or from before the present binding. An event that the app did not take yet (it waits or is
          *     a dead letter) is left out, and so is one that Ruum deleted early to make room for new ones. With
-         *     `dry_run` it only counts. More than 10,000 events are `422`: choose a shorter range. Users only;
+         *     `dry_run` it only counts. More than 10,000 events are `422`: choose a shorter range. `from` and `to`
+         *     are in the years 0000 to 9999 in UTC (else `422`). Users only;
          *     needs `manage` on the app that receives the events. The rights of the app are checked again before
          *     each delivery.
          *
@@ -8013,7 +8015,10 @@ export interface components {
              * @enum {string}
              */
             state: "active" | "paused" | "ended";
-            /** @description The subscription gets no event from before this time, also not with a replay. */
+            /**
+             * @description The subscription gets no event from before this time, also not with a replay. A later release can
+             *     start a new binding and keep this time; then no event from before that binding comes either.
+             */
             active_since: components["schemas"]["Timestamp"];
             /** @description The time of the next try while `paused`. */
             paused_until: components["schemas"]["Timestamp"] | null;
@@ -8063,6 +8068,7 @@ export interface components {
             last_status: number | null;
             replay: boolean;
             event_at: components["schemas"]["Timestamp"];
+            /** @description The start of the last try, also of one from before a redelivery, which sets `attempts` to 0. */
             last_try_at: components["schemas"]["Timestamp"] | null;
             next_try_at: components["schemas"]["Timestamp"] | null;
             finished_at: components["schemas"]["Timestamp"] | null;

@@ -789,9 +789,10 @@ impl EventStore for MemoryEventStore {
         app: NodeId,
         subscription: Uuid,
         action: &super::resend::Action,
+        starts: &[super::resend::BindingStart],
         limits: &EventLimits,
     ) -> Result<super::resend::Acted> {
-        self.act_on(ctx, app, subscription, action, limits)
+        self.act_on(ctx, app, subscription, action, starts, limits)
     }
 }
 

@@ -7,10 +7,10 @@ use super::*;
 use crate::apps::events::delivery::EventDelivery;
 use crate::apps::events::delivery::wire::{NotCalled, StartAnswer};
 use crate::apps::events::resend::{
-    AppEventActionResult, AppEventDelivery, AppEventSelection, AppEventSubscription, ListedState,
-    ReplayAppEvents,
+    Acted, Action, AppEventActionResult, AppEventDelivery, AppEventSelection, AppEventSubscription,
+    Letters, ListedState, ReplayAppEvents,
 };
-use crate::apps::events::{AppEvents, EventLimits, PlainEvent};
+use crate::apps::events::{AppEvents, EventLimits, EventStore, PlainEvent};
 use crate::paging::PageRequest;
 
 const MARKER: &str = "resend-marker";
@@ -88,6 +88,26 @@ async fn again(
     }
 }
 
+/// What a server writes that read the bindings before the app got its present one: they bound nothing.
+async fn read_before(
+    events: &dyn EventStore,
+    c: &Context,
+    app: NodeId,
+    subscription: Uuid,
+    way: Way,
+) -> Acted {
+    let action = match way {
+        Way::Redeliver => Action::Redeliver(Letters::All),
+        Way::Replay => {
+            let ReplayAppEvents { from, to, dry_run } = last_week();
+            Action::Replay { from, to, dry_run }
+        }
+    };
+    let limits = EventLimits::of(crate::tenants::Plan::Team);
+    let acted = events.act(c, app, subscription, &action, &[], &limits);
+    acted.await.unwrap()
+}
+
 impl Deliveries {
     async fn sub(&self) -> Uuid {
         let w = &self.e.w;
@@ -123,6 +143,14 @@ impl Deliveries {
 }
 
 const ONE: AppEventActionResult = AppEventActionResult {
+    count: 1,
+    more: false,
+};
+const NONE: AppEventActionResult = AppEventActionResult {
+    count: 0,
+    more: false,
+};
+const ONE_ACTED: Acted = Acted::Done {
     count: 1,
     more: false,
 };
@@ -243,7 +271,15 @@ async fn an_event_from_before_the_present_binding_never_comes() {
         assert_eq!(e.binding_rows().await.len(), 1, "a new row");
         // The new binding gets older too. The time of the delivery, which is new, says nothing.
         d.pass(HOLD);
-        assert_eq!(d.again(way).await.unwrap(), ONE, "{way:?}");
+        // It is not counted, and a dead letter stays.
+        let before = d.states().await;
+        assert_eq!(d.again(way).await.unwrap(), NONE, "{way:?}");
+        assert_eq!(d.states().await, before);
+        assert_eq!(d.claim().await, None);
+        // The binding changed after the action read it: the delivery still sees the old event.
+        let (m, sub) = (e.w.m(), d.sub().await);
+        let acted = read_before(&*e.events, &m, e.app, sub, way).await;
+        assert_eq!(acted, ONE_ACTED, "{way:?}");
         let old = NotCalled::BeforeBinding;
         let r = d.due().await;
         assert_eq!(d.svc.start(&r).await.unwrap(), no(old), "{way:?}");
@@ -258,6 +294,82 @@ async fn an_event_from_before_the_present_binding_never_comes() {
         let new = d.order().await;
         assert_eq!(d.once(OK).await, new);
     }
+}
+
+/// A release that only adds a scope makes a new binding row and keeps the subscription. A dead letter from
+/// before it cannot arrive any more: it stays listed, no count promises it, and a person can delete it.
+#[tokio::test]
+async fn a_release_that_adds_a_scope_loses_no_dead_letter() {
+    for way in WAYS {
+        let d = deliveries().await;
+        let e = &d.e;
+        let (w, m) = (&e.w, e.w.m());
+        d.listens_with("orders.read").await;
+        d.over(way).await;
+        let (sub, row) = (subscription(&w.s, &m, e.app).await, e.binding_rows().await);
+        d.pass(HOLD);
+        d.listens_with("orders.read, orders.finance").await;
+        let (now, rows) = (subscription(&w.s, &m, e.app).await, e.binding_rows().await);
+        assert_eq!(now.id, sub.id);
+        assert!(now.active_since < rows[0].created_at, "it was kept");
+        assert!(rows.len() == 1 && rows[0].id != row[0].id, "a new row");
+
+        let before = d.states().await;
+        assert_eq!(d.again(way).await.unwrap(), NONE, "{way:?}");
+        let counted = ReplayAppEvents {
+            dry_run: true,
+            ..last_week()
+        };
+        let counted = w.s.apps.replay_app_events(&m, e.app, sub.id, counted);
+        assert_eq!(counted.await.unwrap(), NONE);
+        assert_eq!(d.claim().await, None);
+        assert_eq!(d.states().await, before);
+        if way == Way::Redeliver {
+            assert_eq!(before, [ListedState::Dead]);
+            assert_eq!(subscription(&w.s, &m, e.app).await.dead, 1);
+            let gone = w.s.apps.discard_app_events(&m, e.app, sub.id, everything());
+            assert_eq!(gone.await.unwrap(), ONE);
+        }
+        // An event of the present binding is sent again.
+        let new = d.over(way).await;
+        assert_eq!(d.again(way).await.unwrap(), ONE, "{way:?}");
+        assert_eq!(d.once(OK).await, new);
+    }
+}
+
+/// A range whose ends do not fit the calendar in UTC is refused with its place, and nothing is written.
+#[tokio::test]
+async fn a_range_at_the_edge_of_the_calendar_is_refused() {
+    let d = deliveries().await;
+    let e = &d.e;
+    let (w, m) = (&e.w, e.w.m());
+    e.listens("orders.created").await;
+    d.over(Way::Replay).await;
+    let sub = d.sub().await;
+    let replay = async |from: &str, to: &str, dry_run: bool| {
+        let req = json!({ "from": from, "to": to, "dry_run": dry_run });
+        let req: ReplayAppEvents = serde_json::from_value(req).unwrap();
+        w.s.apps.replay_app_events(&m, e.app, sub, req).await
+    };
+    let (early, late) = ("0000-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00");
+    for dry_run in [true, false] {
+        for (from, to, pointer) in [
+            ("2026-01-01T00:00:00Z", late, "/to"),
+            (early, "9999-01-01T00:00:00Z", "/from"),
+        ] {
+            let refused = replay(from, to, dry_run).await.unwrap_err();
+            let (status, code, _, details) = refusal(&refused);
+            assert_eq!((status, code.as_str()), (422, "validation_failed"));
+            assert_eq!(details["pointer"], pointer);
+        }
+    }
+    assert_eq!(d.states().await, [ListedState::Delivered]);
+    assert!(w.entries(EventType::AppEventsReplayed).is_empty());
+    // The first and the last time that fit, with the entry that the schema wants.
+    let (from, to) = ("0000-01-01T00:00:00Z", "9999-12-31T23:59:59Z");
+    assert_eq!(replay(from, to, false).await.unwrap(), ONE);
+    let entry = w.entries(EventType::AppEventsReplayed).remove(0).data;
+    assert_eq!((&entry["from"], &entry["to"]), (&json!(from), &json!(to)));
 }
 
 /// The same with real rows: the times of the event and of the binding are both from the database.
@@ -375,11 +487,12 @@ async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
     assert!(new.len() == 1 && new[0].id != ids[0], "a new row");
 
     let sub = subscription(&w.s, &m, app).await.id;
-    assert_eq!(
-        again(&w.s, &m, app, sub, way).await.unwrap(),
-        ONE,
-        "{way:?}"
-    );
+    let none = again(&w.s, &m, app, sub, way).await.unwrap();
+    assert_eq!(none, NONE, "{way:?}");
+    // A server that read the bindings before the new one came.
+    let store = &*w.s.apps.deps().events;
+    let acted = read_before(store, &m, app, sub, way).await;
+    assert_eq!(acted, ONE_ACTED, "{way:?}");
     let queued = "select max(queued_at) from app_event_deliveries where tenant_id = $1";
     let mut tx = system(pool).await;
     let queued: time::OffsetDateTime = sqlx::query_scalar(queued)

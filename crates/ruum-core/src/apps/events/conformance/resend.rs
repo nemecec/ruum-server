@@ -2,8 +2,8 @@
 //! delivery is tested with real bindings in `apps/bindings/tests/resend.rs`.
 
 use super::super::resend::{
-    Acted, Action, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY, RESEND_AGE,
-    SubscriptionRow,
+    Acted, Action, BindingStart, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY,
+    RESEND_AGE, SubscriptionRow,
 };
 use super::*;
 use crate::journal::EventType;
@@ -118,7 +118,7 @@ impl<'a> Listener<'a> {
     }
 
     async fn act_with(&self, action: &Action, l: &EventLimits) -> Acted {
-        let acted = self.h.a.act(&self.ctx, self.app, self.id, action, l);
+        let acted = self.h.a.act(&self.ctx, self.app, self.id, action, &[], l);
         let acted = acted.await.unwrap();
         self.h.seen(self.t).await;
         acted
@@ -286,7 +286,7 @@ pub(super) async fn lists(h: &Pair) {
             last(DAY, true),
             Action::Discard(Letters::All),
         ] {
-            let acted = h.a.act(&ctx, app, l.id, &action, &limits()).await;
+            let acted = h.a.act(&ctx, app, l.id, &action, &[], &limits()).await;
             assert_eq!(acted.unwrap(), Acted::NoSubscription, "{action:?}");
         }
     }
@@ -416,6 +416,48 @@ pub(super) async fn redelivery_has_bounds(h: &Pair) {
     assert_eq!(dead.len(), 1, "it is still listed");
     assert_eq!(l.act(&all()).await, done(0, false), "too old");
     assert_eq!(l.act(&named(&dead)).await, done(0, false));
+}
+
+/// What was published before the present row of the binding is left out and not counted: the delivery would
+/// drop it. Its dead letter stays, and can be deleted.
+pub(super) async fn the_binding_bounds_what_is_sent_again(h: &Pair) {
+    for (action, outcome) in [(all(), DEAD), (last(DAY, false), Outcome::Delivered)] {
+        let l = Listener::new(h).await;
+        l.ended(1, outcome).await;
+        h.age(MINUTE).await;
+        let new = l.ended(1, outcome).await[0];
+        let rows = l.list(None).await;
+        let at = rows.iter().find(|d| d.event == new).unwrap().published_at;
+        let start = |name: &str, at| BindingStart {
+            binding: HeldBinding {
+                name: name.into(),
+                source: wanted(name, TOPIC, l.shop, &[SCOPE]).source,
+            },
+            at,
+        };
+        let act = async |action: &Action, starts: &[BindingStart]| {
+            let limits = limits();
+            let acted = h.a.act(&l.ctx, l.app, l.id, action, starts, &limits);
+            acted.await.unwrap()
+        };
+        let before = h.seen(l.t).await;
+        let after = [start("shop", at + Duration::from_secs(1))];
+        let old = rows.iter().find(|d| d.event != new).unwrap().id;
+        for action in [&action, &named(&[old]), &last(DAY, true)] {
+            assert_eq!(act(action, &after).await, done(0, false), "{action:?}");
+        }
+        assert_eq!(h.seen(l.t).await, before, "nothing changed");
+        assert_eq!(l.entries().await, []);
+        // Another binding says nothing of this one; an event of the same moment is not older.
+        let starts = [start("more", at + MINUTE), start("shop", at)];
+        assert_eq!(act(&action, &starts).await, done(1, false));
+        assert_eq!(l.next().await.map(|n| n.0), Some(new));
+        if outcome == DEAD {
+            assert_eq!(l.dead().await, [old], "it is still listed");
+            let gone = Action::Discard(Letters::All);
+            assert_eq!(act(&gone, &after).await, done(1, false));
+        }
+    }
 }
 
 /// Redelivery counts in the same rate and queue as new events.
@@ -748,7 +790,7 @@ async fn postgres_no_action_without_its_entry(pool: sqlx::PgPool) {
     .await
     .unwrap();
     for action in [all(), last(DAY, false), Action::Discard(Letters::All)] {
-        let acted = h.a.act(&l.ctx, l.app, l.id, &action, &limits()).await;
+        let acted = h.a.act(&l.ctx, l.app, l.id, &action, &[], &limits()).await;
         assert!(acted.is_err(), "{action:?}");
     }
     assert_eq!(h.seen(l.t).await, before);
@@ -795,7 +837,11 @@ pub(super) async fn of_a_twin(
     );
     let n = list(ListedState::Delivered).await.len();
     assert!(n > 0);
-    let act = async |action| h.a.act(&ctx, app, id, &action, &limits()).await.unwrap();
+    let act = async |action| {
+        h.a.act(&ctx, app, id, &action, &[], &limits())
+            .await
+            .unwrap()
+    };
     assert_eq!(act(last(DAY, false)).await, done(n as u32, false));
     let one = Letters::Ids(vec![dead[0].id]);
     assert_eq!(act(Action::Redeliver(one.clone())).await, done(1, false));

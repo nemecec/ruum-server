@@ -15,10 +15,15 @@
 //! run, the binding, its scope and the relationship again before each request, and compares the time of
 //! the **event** with the start of the present binding. That time never changes here.
 //!
+//! An event from before the present binding would only be dropped there, and its dead letter would be gone
+//! without a word. So an action leaves it out first ([`sendable_since`]): the letter stays and is not
+//! counted. The check of the delivery still decides, for a binding that changes after the action read it.
+//!
 //! # What can be sent again
 //!
 //! A dead letter of this subscription whose event is at most [`RESEND_AGE`] old, was published since
-//! `active_since`, and has a scope that the subscription still has. With the 7 days that it may then wait,
+//! `active_since` and since the start of the present binding, and has a scope that the subscription still
+//! has. With the 7 days that it may then wait,
 //! an app sees an event ID again for less than the 30 days that `contracts/apps/README.md` names. All
 //! other IDs (unknown, not dead, of another subscription or app, too old) get the same answer: nothing
 //! changes, and they are not counted.
@@ -39,6 +44,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use time::UtcOffset;
+use time::format_description::well_known::Rfc3339;
 
 /// The dead letters that one call sends again or deletes, at most.
 pub const MAX_LETTERS: usize = 1000;
@@ -135,6 +142,33 @@ pub enum Action {
     Discard(Letters),
 }
 
+/// An active binding of the live app, and when its row started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingStart {
+    pub binding: HeldBinding,
+    pub at: OffsetDateTime,
+}
+
+/// The events of `wanted` that can be sent again were published at this time or later. A release that only
+/// adds a scope makes a new binding row and keeps the subscription, so `active_since` is not enough.
+///
+/// Of two rows the newer counts, because the older one is about to end. Without a row nothing bounds it
+/// here: the delivery finds no binding and ends as a dead letter again, which the person sees.
+pub(super) fn sendable_since(
+    active_since: OffsetDateTime,
+    wanted: &WantedSubscription,
+    starts: &[BindingStart],
+) -> OffsetDateTime {
+    let of = |s: &&BindingStart| {
+        let (name, source) = (&s.binding.name, &s.binding.source);
+        *name == wanted.binding
+            && source.target() == wanted.source.target()
+            && source.api() == wanted.source.api()
+    };
+    let bound = starts.iter().filter(of).map(|s| s.at).max();
+    bound.map_or(active_since, |at| active_since.max(at))
+}
+
 /// The answer of [`EventStore::act`]. All but `Done` changed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Acted {
@@ -168,28 +202,41 @@ pub(super) fn fits(letters: &Letters, found: usize, free: usize) -> Option<usize
 }
 
 /// The journal entry of an action that changed `count` events.
-pub(super) fn entry_of(app: NodeId, subscription: Uuid, action: &Action, count: u32) -> NewEntry {
+pub(super) fn entry_of(
+    app: NodeId,
+    subscription: Uuid,
+    action: &Action,
+    count: u32,
+) -> Result<NewEntry> {
     let mut data = serde_json::json!({ "subscription_id": subscription, "count": count });
     let event = match action {
         Action::Redeliver(_) => EventType::AppEventsRedelivered,
         Action::Discard(_) => EventType::AppEventsDiscarded,
         Action::Replay { from, to, .. } => {
-            (data["from"], data["to"]) = (stamp(*from), stamp(*to));
+            (data["from"], data["to"]) = (stamp(*from)?.into(), stamp(*to)?.into());
             EventType::AppEventsReplayed
         }
     };
-    NewEntry {
+    Ok(NewEntry {
         node_id: Some(app),
         revision: None,
         event,
         data,
-    }
+    })
 }
 
-fn stamp(at: OffsetDateTime) -> serde_json::Value {
-    at.to_offset(time::UtcOffset::UTC)
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_or(serde_json::Value::Null, Into::into)
+/// A time in UTC as RFC 3339 writes it. [`utc`] refused the times that it cannot write.
+fn stamp(at: OffsetDateTime) -> Result<String> {
+    at.format(&Rfc3339)
+        .map_err(|e| Error::Internal(format!("a time of an event action: {e}")))
+}
+
+/// A time of a request in UTC. One that leaves the years 0 to 9999 there is refused: RFC 3339 cannot write
+/// it, and the database driver panics on some of them.
+fn utc(at: OffsetDateTime, pointer: &str) -> Result<OffsetDateTime> {
+    at.checked_to_offset(UtcOffset::UTC)
+        .filter(|at| (0..=9999).contains(&at.year()))
+        .ok_or_else(|| invalid("the time must be in the years 0000 to 9999 in UTC", pointer))
 }
 
 /// The place of a subscription in its list: the active ones first, then by ID.
@@ -507,12 +554,13 @@ impl AppService {
         req: ReplayAppEvents,
     ) -> Result<AppEventActionResult> {
         self.act_on_events(ctx, app, subscription, || {
-            if req.from >= req.to {
+            let (from, to) = (utc(req.from, "/from")?, utc(req.to, "/to")?);
+            if from >= to {
                 return Err(invalid("`from` must be before `to`", "/from"));
             }
             Ok(Action::Replay {
-                from: req.from,
-                to: req.to,
+                from,
+                to,
                 dry_run: req.dry_run,
             })
         })
@@ -553,8 +601,14 @@ impl AppService {
             ));
         }
         let limits = EventLimits::of(d.tenants.find(ctx.tenant).await?.plan);
-        let acted = d.events.act(ctx, app, subscription, &action, &limits).await;
-        answer(acted?)
+        let starts = match action {
+            Action::Discard(_) => Vec::new(),
+            _ => subscriptions::binding_starts(&*d.store, ctx.tenant, app).await?,
+        };
+        let acted = d
+            .events
+            .act(ctx, app, subscription, &action, &starts, &limits);
+        answer(acted.await?)
     }
 }
 
@@ -601,6 +655,61 @@ mod tests {
         assert!(!replay("").unwrap());
         assert!(replay(", \"dry_run\": true").unwrap());
         assert!(replay(", \"dryRun\": true").is_err());
+    }
+
+    /// Times at both ends of the calendar, whose UTC time does not fit or cannot be written.
+    #[test]
+    fn a_time_that_leaves_the_calendar_in_utc_is_refused() {
+        let read = |s: &str| utc(OffsetDateTime::parse(s, &Rfc3339).unwrap(), "/to");
+        for bad in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"] {
+            let Err(Error::Api(e)) = read(bad) else {
+                panic!("{bad}");
+            };
+            assert_eq!(e.code, ErrorCode::ValidationFailed, "{bad}");
+            assert_eq!(e.hint.as_deref(), Some("/to"), "{bad}");
+        }
+        for (good, written) in [
+            ("9999-12-31T23:59:59Z", "9999-12-31T23:59:59Z"),
+            ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z"),
+            ("2026-01-01T00:00:00+02:00", "2025-12-31T22:00:00Z"),
+        ] {
+            assert_eq!(stamp(read(good).unwrap()).unwrap(), written);
+        }
+    }
+
+    #[test]
+    fn the_newest_row_of_the_same_binding_bounds_what_is_sent_again() {
+        let at = |s| OffsetDateTime::UNIX_EPOCH + Duration::from_secs(s);
+        let (shop, other) = (NodeId::new(), NodeId::new());
+        let source = |app, api: &str| EventSource::App {
+            app,
+            api: api.into(),
+            scopes: vec!["orders.read".into()],
+        };
+        let wanted = WantedSubscription {
+            binding: "shop".into(),
+            topic: "orders.*".into(),
+            source: source(shop, "orders"),
+        };
+        let start = |name: &str, source, s| BindingStart {
+            binding: HeldBinding {
+                name: name.into(),
+                source,
+            },
+            at: at(s),
+        };
+        let since = |starts: &[BindingStart]| sendable_since(at(10), &wanted, starts);
+        assert_eq!(since(&[]), at(10));
+        let strange = [
+            start("more", source(shop, "orders"), 50),
+            start("shop", source(other, "orders"), 50),
+            start("shop", source(shop, "bills"), 50),
+            start("shop", EventSource::Node(shop), 50),
+        ];
+        assert_eq!(since(&strange), at(10));
+        let row = |s| start("shop", source(shop, "orders"), s);
+        assert_eq!(since(&[row(5)]), at(10));
+        assert_eq!(since(&[row(20), row(30), row(5)]), at(30));
     }
 
     #[test]

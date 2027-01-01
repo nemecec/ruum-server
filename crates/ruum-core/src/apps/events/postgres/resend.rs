@@ -2,8 +2,9 @@
 //! order of the docs of `apps::events`: the usage row, the subscription, its deliveries, their events.
 
 use super::super::resend::{
-    Acted, Action, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY, RESEND_AGE,
-    SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
+    Acted, Action, BindingStart, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY,
+    RESEND_AGE, SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
+    sendable_since,
 };
 use super::*;
 use crate::sharing::rules::{id_cursor, parse_id_cursor};
@@ -15,7 +16,8 @@ const REPLAY_ROOM_TRIES: u32 = 24;
 /// The locked subscription of an action.
 struct Target {
     active: bool,
-    active_since: OffsetDateTime,
+    /// Events from before it are not sent again ([`sendable_since`]).
+    since: OffsetDateTime,
     scopes: Vec<String>,
     waiting: u32,
     now: OffsetDateTime,
@@ -176,6 +178,7 @@ impl PgEventStore {
         app: NodeId,
         subscription: Uuid,
         action: &Action,
+        starts: &[BindingStart],
         limits: &EventLimits,
     ) -> Result<Acted> {
         let tenant = ctx.tenant;
@@ -193,10 +196,12 @@ impl PgEventStore {
             Some(Usage { stored, window })
         };
         let row = sqlx::query(if dry_run {
-            "select state = 'active' as active, active_since, scopes, waiting, clock_timestamp() as now \
+            "select state = 'active' as active, active_since, app_node_id, binding, topic, \
+                    target_node_id, api, scopes, waiting, clock_timestamp() as now \
              from app_event_subscriptions where tenant_id = $1 and id = $2 and app_node_id = $3"
         } else {
-            "select state = 'active' as active, active_since, scopes, waiting, clock_timestamp() as now \
+            "select state = 'active' as active, active_since, app_node_id, binding, topic, \
+                    target_node_id, api, scopes, waiting, clock_timestamp() as now \
              from app_event_subscriptions where tenant_id = $1 and id = $2 and app_node_id = $3 \
              for no key update"
         })
@@ -210,7 +215,11 @@ impl PgEventStore {
         };
         let sub = Target {
             active: row.try_get("active")?,
-            active_since: row.try_get("active_since")?,
+            since: sendable_since(
+                row.try_get("active_since")?,
+                &subscription_of(&row)?.1,
+                starts,
+            ),
             scopes: row.try_get("scopes")?,
             waiting: unsigned(&row, "waiting")?,
             now: row.try_get("now")?,
@@ -243,7 +252,7 @@ impl PgEventStore {
         } = acted
             && !dry_run
         {
-            let entry = entry_of(app, subscription, action, count);
+            let entry = entry_of(app, subscription, action, count)?;
             crate::journal::postgres::append(&mut tx, ctx, entry).await?;
             tx.commit().await?;
         }
@@ -260,7 +269,7 @@ async fn letters_of(
     letters: &Letters,
     sendable: Option<&Target>,
 ) -> Result<Vec<Uuid>> {
-    let since = sendable.map(|s| s.active_since.max(s.now - RESEND_AGE));
+    let since = sendable.map(|s| s.since.max(s.now - RESEND_AGE));
     let ids = sqlx::query_scalar(
         "select d.id from app_event_deliveries d \
          join app_events e on e.tenant_id = $1 and e.id = d.event_id \
@@ -390,7 +399,7 @@ async fn replay(
     limits: &EventLimits,
     cap: i64,
 ) -> Result<Acted> {
-    let since = from.max(sub.active_since).max(sub.now - EVENT_KEPT);
+    let since = from.max(sub.since).max(sub.now - EVENT_KEPT);
     // The subscription is no condition of the inner search: with old statistics Postgres would then read all
     // deliveries of the subscription for each event, not the few of the event.
     let events: Vec<Uuid> = sqlx::query_scalar(
