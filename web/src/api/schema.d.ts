@@ -6494,7 +6494,7 @@ export interface components {
          *     to members), and gives no `resync` marker for it.
          * @enum {string}
          */
-        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.events_redelivered" | "app.events_replayed" | "app.events_discarded" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
+        EventType: "node.created" | "node.renamed" | "node.moved" | "node.copied" | "node.trashed" | "node.restored" | "node.purged" | "version.created" | "version.restored" | "version.labeled" | "tag.attached" | "tag.detached" | "grant.added" | "grant.updated" | "grant.removed" | "share_link.created" | "share_link.revoked" | "node.sharing_updated" | "typed_node.status_changed" | "database.columns_confirmed" | "database.migration_applied" | "database.migration_failed" | "database.branch_created" | "database.restore_started" | "database.restored" | "database.restore_failed" | "database.grant_created" | "database.grant_revoked" | "database.approval_decided" | "app.deployed" | "app.deployment_failed" | "app.rolled_back" | "app.rollback_suggested" | "app.settings_changed" | "app.binding_granted" | "app.binding_revoked" | "app.role_granted" | "app.role_revoked" | "app.secret_changed" | "app.domain_added" | "app.domain_removed" | "app.api_key_created" | "app.api_key_revoked" | "app.approval_decided" | "app.events_redelivered" | "app.events_replayed" | "app.events_discarded" | "app.telemetry_fields_confirmed" | "issue.created" | "issue.status_changed" | "issue.reveal_requested" | "issue.reveal_decided" | "template.instantiated" | "project.publication_changed";
         /** @description One change. The envelope is `contracts/events/journal-entry.schema.json`; `data` follows `contracts/events/<type>.schema.json`. */
         JournalEntry: {
             tenant_id: components["schemas"]["Uuid"];
@@ -7619,7 +7619,42 @@ export interface components {
             live_deployment: components["schemas"]["AppDeployment"] | null;
             /** @description The previews that are `ready` (callers with `edit` only; empty for others). */
             previews: components["schemas"]["AppDeployment"][];
+            /** @description What the watch after the last publish found (callers with `edit` only; `null` for others, and when there is nothing to show). */
+            release_watch?: components["schemas"]["AppReleaseWatch"] | null;
             my_permissions?: components["schemas"]["AppPermissions"];
+        };
+        /**
+         * @description The automatic rollback's watch of a publish (design 9.6). It is there while the 15 minutes
+         *     after the publish run, and after them only when Ruum went back, suggests to go back, or
+         *     could not go back. It goes away when another version goes live. IDs and codes only. `state`
+         *     and `signal` are open sets: a client shows an unknown value as "other".
+         */
+        AppReleaseWatch: {
+            /** @description The published deployment that Ruum watched. */
+            deployment_id: components["schemas"]["Uuid"];
+            /**
+             * @description `watching`: no problem so far. `suggested`: Ruum saw a problem, left the version live and
+             *     suggests to go back. `rolled_back`: Ruum went back. `migration_blocked`: Ruum did not go
+             *     back, because the schema of a database changed in between or Ruum cannot prove that it
+             *     did not. `rollback_blocked`: Ruum did not go back for another reason; the issue says
+             *     which.
+             * @enum {string}
+             */
+            state: "watching" | "suggested" | "rolled_back" | "migration_blocked" | "rollback_blocked";
+            /**
+             * @description The problem: `start_failed`, `error_rate` (people got a server error), `crashes` or
+             *     `unhealthy` (failed health checks). `null` while there is none, and when it is not known.
+             */
+            signal: ("start_failed" | "error_rate" | "crashes" | "unhealthy") | null;
+            /** @description The earlier version that Ruum went back to, or would go back to. `null` when none is proven to work, or it is not known. */
+            target_deployment_id: components["schemas"]["Uuid"] | null;
+            /** @description The issue that says what happened; `null` until it is open. */
+            issue_id: components["schemas"]["Uuid"] | null;
+            /**
+             * Format: date-time
+             * @description When the watch came to this state.
+             */
+            at: string;
         };
         AppWrite: {
             app: components["schemas"]["App"];

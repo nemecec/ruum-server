@@ -9913,6 +9913,7 @@ components:
         - app.deployed
         - app.deployment_failed
         - app.rolled_back
+        - app.rollback_suggested
         - app.settings_changed
         - app.binding_granted
         - app.binding_revoked
@@ -11965,8 +11966,57 @@ components:
           description: The previews that are `ready` (callers with `edit` only; empty for others).
           items:
             $ref: '#/components/schemas/AppDeployment'
+        release_watch:
+          description: What the watch after the last publish found (callers with `edit` only; `null` for others, and when there is nothing to show).
+          oneOf:
+            - $ref: '#/components/schemas/AppReleaseWatch'
+            - type: 'null'
         my_permissions:
           $ref: '#/components/schemas/AppPermissions'
+    AppReleaseWatch:
+      type: object
+      readOnly: true
+      description: |
+        The automatic rollback's watch of a publish (design 9.6). It is there while the 15 minutes
+        after the publish run, and after them only when Ruum went back, suggests to go back, or
+        could not go back. It goes away when another version goes live. IDs and codes only. `state`
+        and `signal` are open sets: a client shows an unknown value as "other".
+      required: [deployment_id, state, signal, target_deployment_id, issue_id, at]
+      properties:
+        deployment_id:
+          description: The published deployment that Ruum watched.
+          $ref: '#/components/schemas/Uuid'
+        state:
+          type: string
+          description: |
+            `watching`: no problem so far. `suggested`: Ruum saw a problem, left the version live and
+            suggests to go back. `rolled_back`: Ruum went back. `migration_blocked`: Ruum did not go
+            back, because the schema of a database changed in between or Ruum cannot prove that it
+            did not. `rollback_blocked`: Ruum did not go back for another reason; the issue says
+            which.
+          enum: [watching, suggested, rolled_back, migration_blocked, rollback_blocked]
+        signal:
+          description: |
+            The problem: `start_failed`, `error_rate` (people got a server error), `crashes` or
+            `unhealthy` (failed health checks). `null` while there is none, and when it is not known.
+          oneOf:
+            - type: string
+              enum: [start_failed, error_rate, crashes, unhealthy]
+            - type: 'null'
+        target_deployment_id:
+          description: The earlier version that Ruum went back to, or would go back to. `null` when none is proven to work, or it is not known.
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        issue_id:
+          description: The issue that says what happened; `null` until it is open.
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
+        at:
+          type: string
+          format: date-time
+          description: When the watch came to this state.
     AppWrite:
       type: object
       required: [app, change]
