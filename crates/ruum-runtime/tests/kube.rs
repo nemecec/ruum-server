@@ -4576,6 +4576,10 @@ async fn a_pod_that_does_not_go_ends_its_run() {
     })
     .await;
     let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    // An instance can read as running a moment before its supervisor asks for the launch. A pod
+    // that is deleted in that moment gets no launch and ends at once, rightly; this test is about
+    // a pod whose app runs.
+    assert_eq!(wait_launched(&w, &pod).await, 200);
     let deleted = |at: String| {
         move |p: &mut serde_json::Value| {
             p["metadata"]["deletionTimestamp"] = serde_json::json!(at);
