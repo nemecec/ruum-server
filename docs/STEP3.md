@@ -2043,7 +2043,8 @@ gateway) takes a request only from the sandbox its token was issued to (backlog 
   tenant ID of the sandbox at an address and decides no access (at most 16 lookups at a time,
   kept 5 s per address in the runtime API). The runtime API has one lookup for an address at a
   time, and a share of the lookups for each tenant; a failed lookup counts as unknown and never
-  prolongs an older answer (card SMALL60). The caps per app and tenant come before the core's
+  prolongs an older answer (card SMALL60). The connections that wait for a lookup are bounded for
+  each tenant; one over the bound counts as unknown at once. The caps per app and tenant come before the core's
   `peer`, so a request over a cap reaches neither the core nor the API server.
 - **Kubernetes record.** A pod answers only when its instance record's seal names its uid for
   its run and lists it as launched: a pod made again under a sandbox's name and labels (by a

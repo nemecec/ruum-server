@@ -11,6 +11,7 @@ use std::collections::HashSet;
 enum Says {
     Tenant(Option<TenantId>),
     Fails,
+    Panics,
 }
 
 /// The state of [`Core`].
@@ -63,11 +64,15 @@ impl CoreApi for Core {
                 break;
             }
         }
-        let mut s = self.state();
-        let i = s.running.iter().position(|p| *p == q.peer).unwrap();
-        s.running.swap_remove(i);
-        match s.says.get(&q.peer) {
-            Some(Says::Tenant(tenant)) => Ok(PeerTenantAnswer { tenant: *tenant }),
+        let says = {
+            let mut s = self.state();
+            let i = s.running.iter().position(|p| *p == q.peer).unwrap();
+            s.running.swap_remove(i);
+            s.says.get(&q.peer).copied()
+        };
+        match says {
+            Some(Says::Tenant(tenant)) => Ok(PeerTenantAnswer { tenant }),
+            Some(Says::Panics) => panic!("the client has a fault"),
             Some(Says::Fails) => Err(CoreError("the core does not answer".into())),
             None => Ok(PeerTenantAnswer { tenant: None }),
         }
@@ -195,6 +200,102 @@ async fn one_tenants_lookups_do_not_stop_anothers() {
     );
     assert!(net.tenants.shares().is_empty());
     assert_eq!(net.tenants.places.available_permits(), LOOKUPS);
+}
+
+/// How many of `conns` still wait for their answer.
+fn waiting(conns: &[tokio::task::JoinHandle<Option<TenantId>>]) -> usize {
+    conns.iter().filter(|c| !c.is_finished()).count()
+}
+
+/// The connections that wait for the lookups of one tenant are bounded, whatever the number of
+/// its addresses; the others are unknown at once. Another tenant's connections still wait for
+/// their answer, and a connection that goes away makes room.
+#[tokio::test(start_paused = true)]
+async fn only_so_many_connections_of_one_tenant_wait() {
+    let (core, net) = world();
+    let (a, b) = (tenant(), tenant());
+    for n in 0..8 {
+        core.says(addr(1, n), Says::Tenant(Some(a)));
+        assert_eq!(net.tenant_of(addr(1, n)).await, Some(a));
+    }
+    core.says(addr(2, 1), Says::Tenant(Some(b)));
+    assert_eq!(net.tenant_of(addr(2, 1)).await, Some(b));
+    tokio::time::sleep(TENANT_TTL).await;
+    core.state().held = (0..8).map(|n| addr(1, n)).collect();
+    // One address may have all the places to wait: its connections get their answer.
+    let mut many = connect(&net, addr(1, 0), WAITING_PER_TENANT);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(waiting(&many), WAITING_PER_TENANT);
+    for n in 1..8 {
+        many.extend(connect(&net, addr(1, n), 200));
+    }
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(waiting(&many), WAITING_PER_TENANT);
+    for c in connect(&net, addr(2, 1), 20) {
+        assert_eq!(c.await.unwrap(), Some(b), "another tenant");
+    }
+    many[0].abort();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    many.extend(connect(&net, addr(1, 0), 2));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(waiting(&many), WAITING_PER_TENANT, "room for one");
+    core.state().held.clear();
+    let got = futures::future::join_all(many).await;
+    let known = got.iter().filter(|g| matches!(g, Ok(Some(t)) if *t == a));
+    assert_eq!(known.count(), WAITING_PER_TENANT);
+    assert!(net.tenants.shares().is_empty());
+}
+
+/// The connections of new addresses have a bound of their own, and a known address does not
+/// feel it.
+#[tokio::test(start_paused = true)]
+async fn only_so_many_connections_of_new_addresses_wait() {
+    let (core, net) = world();
+    let b = tenant();
+    core.says(addr(2, 1), Says::Tenant(Some(b)));
+    assert_eq!(net.tenant_of(addr(2, 1)).await, Some(b));
+    tokio::time::sleep(TENANT_TTL).await;
+    core.state().held = (0..8).map(|n| addr(1, n)).collect();
+    let many: Vec<_> = (0..8)
+        .flat_map(|n| connect(&net, addr(1, n), 200))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(waiting(&many), WAITING_NEW);
+    assert_eq!(net.tenant_of(addr(2, 1)).await, Some(b), "a known address");
+    core.state().held.clear();
+    futures::future::join_all(many).await;
+    assert!(net.tenants.shares().is_empty());
+}
+
+/// A lookup that panics is a failed lookup: no tenant, kept for a moment, and nothing of it stays
+/// behind.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_panics_is_a_failed_one() {
+    let (core, net) = world();
+    let (p, t) = (addr(1, 1), tenant());
+    core.says(p, Says::Panics);
+    for c in connect(&net, p, 20) {
+        assert_eq!(c.await.unwrap(), None);
+    }
+    assert_eq!(net.tenant_of(p).await, None);
+    assert_eq!(core.asked(p), 1, "the failure is kept a moment");
+    assert!(net.tenants.shares().is_empty());
+    assert_eq!(net.tenants.places.available_permits(), LOOKUPS);
+    core.says(p, Says::Tenant(Some(t)));
+    tokio::time::sleep(FAILED_TTL).await;
+    assert_eq!(net.tenant_of(p).await, Some(t));
+}
+
+/// Lookups without an answer write one warning a second, with the number of those left out.
+#[test]
+fn the_warnings_have_a_rate() {
+    let t = Tenants::new();
+    let now = Instant::now();
+    assert_eq!(t.warn_now(now), Some(0));
+    assert_eq!(t.warn_now(now), None);
+    assert_eq!(t.warn_now(now + WARN_EVERY / 2), None);
+    assert_eq!(t.warn_now(now + WARN_EVERY), Some(2));
+    assert_eq!(t.warn_now(now + WARN_EVERY * 2), Some(0));
 }
 
 /// Many new addresses at once: every one gets its answer in its turn, and the core never gets
