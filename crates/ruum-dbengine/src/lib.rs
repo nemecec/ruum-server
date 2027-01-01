@@ -106,6 +106,15 @@ pub trait DatabaseEngine: Send + Sync {
     /// The schema of the database, without the Ruum objects.
     async fn catalog(&self, db: &DatabaseRef) -> Result<Catalog, EngineError>;
 
+    /// Reads one small thing from the database: `Ok` when it answers. The cost does not grow with the
+    /// schema or the data. The server ends the read itself after `within`, also when the caller went
+    /// away, so no read stays behind.
+    async fn answers(
+        &self,
+        db: &DatabaseRef,
+        within: std::time::Duration,
+    ) -> Result<(), EngineError>;
+
     /// The definitions of the views `names` in the database's own schema, and of every view that
     /// they read, directly or through another view. The query layer reads from them which view
     /// columns are computed from a restricted column, so that a published view shows no pseudonym

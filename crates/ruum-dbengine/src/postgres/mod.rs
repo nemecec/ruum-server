@@ -616,6 +616,27 @@ impl DatabaseEngine for PostgresEngine {
         out
     }
 
+    async fn answers(
+        &self,
+        db: &DatabaseRef,
+        within: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        let state = self.resolve(db).await?;
+        let _gate = self.enter(&state).await?;
+        let mut conn = self.dbhost(&state.name).await?;
+        // 0 would mean "no limit".
+        let ms = within.as_millis().clamp(1, i32::MAX as u128);
+        let out = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "set statement_timeout = {ms}; select 1 from pg_catalog.pg_class limit 1"
+        )))
+        .execute(&mut conn)
+        .await
+        .map(|_| ())
+        .map_err(|e| internal("read from the database", e));
+        let _ = sqlx::Connection::close(conn).await;
+        out
+    }
+
     async fn view_definitions(
         &self,
         db: &DatabaseRef,

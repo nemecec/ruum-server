@@ -2899,7 +2899,7 @@ impl DatabaseService {
                 let Some(engine) = self.deps.engines.get(row.engine) else {
                     return Err(no_answer());
                 };
-                if let Err(e) = engine.catalog(&row.database_ref()).await {
+                if let Err(e) = engine.answers(&row.database_ref(), within).await {
                     tracing::warn!(
                         target: "ruum::databases",
                         tenant = %tenant,
