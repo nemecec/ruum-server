@@ -1151,6 +1151,11 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR
 release ops/x "$SHA"
 code 1 "a check that could not read the cluster stops the release"
 has "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result)" "names it as a read error, not a check result"
+setup checkstunnel
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\nerror: the admin tunnel over 10.0.0.1 does not reach every node API, so nothing ran (a cluster read, not a check result); run deploy/staging/ops/tunnel-setup.sh after a node or key change\nruntime-api-check: all checks passed\n' >"$S/checks-out"
+release ops/x "$SHA"
+code 1 "a check without its tunnel stops the release"
+has "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result)" "says that the check did not run, not that it failed"
 setup checksnoplace
 printf 'smoke: all checks passed\nBLOCKED node22: caller.x did not start: its space runs as many apps as it may (no place for a test app, not a check result)\r\nsmoke-apps: INCOMPLETE (a test app got no place in its space)\n' >"$S/checks-out"
 release ops/x "$SHA"

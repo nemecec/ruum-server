@@ -53,6 +53,9 @@ if [[ "${1:-}" == --checks ]]; then
   # reads them through this script. RUUM_STAGING_SMOKE_NODE22_READY= (set and empty) prints them
   # as BLOCKED again, for a cluster where node22 apps are off.
   export RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY-1}"
+  # Each check opens the tunnel: a node API that does not answer is asked again for a minute before the
+  # check is given up. Then release.sh says that the check did not run.
+  export RUUM_STAGING_TUNNEL_WAIT="${RUUM_STAGING_TUNNEL_WAIT:-60}"
   rtapi_setting() { grep -E "^$1=" "${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
   # A space runs at most 4 apps at once, and an app sleeps 15 minutes after its last call (card OPS-12).
   # The checks need four: the caller, the API it calls, the egress app and the job app. So the checks that

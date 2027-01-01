@@ -414,7 +414,7 @@ the platform step installs the manifests and the deploy controller of this check
    stops the release, and so does a missing last line of `ops/jobs-check.sh` or a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
    or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line; an `ERROR ... (a cluster
    read, not a check result)` line stops it as a read error of the admin tunnel: run
-   `status.sh --checks` again; a `BLOCKED ... (no place for a test app, not a check result)` line stops it
+   `status.sh --checks` again (each check waits up to a minute for its tunnel first, `RUUM_STAGING_TUNNEL_WAIT`); a `BLOCKED ... (no place for a test app, not a check result)` line stops it
    too: "The test apps of the checks") and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
 
 When a run of ci or images fails, the script saves the log of the failed jobs

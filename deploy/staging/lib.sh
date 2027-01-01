@@ -171,7 +171,10 @@ STG_TUNNEL_FRESH=0
 STG_TUNNEL_NO_KUBE_CHECK=0
 # STG_TUNNEL_WAIT=SECONDS: retry the forward checks for that long (new nodes need a few minutes
 # before their Talos API listens). 0: check once.
-STG_TUNNEL_WAIT=0
+# RUUM_STAGING_TUNNEL_WAIT sets it from outside: status.sh --checks opens the tunnel once for each check,
+# and one node API that did not answer for a moment took the whole check away (release of run 57).
+STG_TUNNEL_WAIT="${RUUM_STAGING_TUNNEL_WAIT:-0}"
+[[ "$STG_TUNNEL_WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "error: RUUM_STAGING_TUNNEL_WAIT must be a number of seconds" >&2; exit 64; }
 
 # The build server and the staging nodes, from the Hetzner API (in the tools container).
 stg_tunnel_targets() {
@@ -317,7 +320,7 @@ stg_tunnel_up() {
       stg_die "the admin tunnel over $TUNNEL_BASTION did not open (key installed? ops/tunnel-setup.sh)"
     stg_on_exit stg_tunnel_down
   fi
-  stg_tunnel_wait_verify || stg_die "the admin tunnel over $TUNNEL_BASTION does not reach every node API (run deploy/staging/ops/tunnel-setup.sh after a node or key change)"
+  stg_tunnel_wait_verify || stg_die "the admin tunnel over $TUNNEL_BASTION does not reach every node API, so nothing ran (a cluster read, not a check result); run deploy/staging/ops/tunnel-setup.sh after a node or key change"
   STG_TUNNEL_PORTS="$(tunnel_ports)"
 }
 

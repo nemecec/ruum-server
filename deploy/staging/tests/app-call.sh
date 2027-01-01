@@ -112,6 +112,7 @@ exec "$@"
 EOF
 for c in smoke smoke-apps report-headers-check error-log-check runtime-api-check egress-check jobs-check report-replicas-check report-edge-check; do
   cat >"$W/ops/$c.sh" <<EOF
+echo "tunnel $c \${RUUM_STAGING_TUNNEL_WAIT:-none}" >>"$W/log"
 echo "start $c smoke=\${RUUM_STAGING_SMOKE_NODE22:-} \${RUUM_STAGING_SMOKE_NODE22_PUBLIC:-} \${RUUM_STAGING_SMOKE_NODE22_BODY:-} rtapi=\${RUUM_RTAPI_HOST:-} caller=\${RUUM_RTAPI_CALLER_HOST:-} egress=\${RUUM_EGRESS_HOST:-},\${RUUM_EGRESS_APP_HOST:-} jobs=\${RUUM_JOBS_HOST:-}" >>"$W/log"
 $([[ $c != jobs-check ]] || echo "for _ in \$(seq 1 100); do grep -q 'start egress-check' '$W/log' && break; sleep 0.1; done")
 echo "end $c" >>"$W/log"
@@ -122,6 +123,7 @@ done
 printf '%s\n' STG_SMOKE_NODE22_HOST=smoke.x STG_SMOKE_RTAPI_CALLER_HOST=caller.x STG_SMOKE_EGRESS_HOST=egress.x STG_SMOKE_JOBS_HOST=job.x >"$TMP/secrets"
 : >"$W/log"; OUT="$(RUUM_SECRETS_FILE="$TMP/secrets" bash "$W/status.sh" --checks 2>&1)"; RC=$?
 [[ $RC == 0 && "$(grep -c ': done$' <<<"$OUT")" == 9 ]] && ok "status.sh runs every check, also after a failed one, and prints each output once" || bad "status.sh: $RC $OUT"
+[[ "$(grep -c '^tunnel .* 60$' "$W/log")" == 9 ]] && ok "every check asks for the tunnel again for a minute" || bad "the wait for the tunnel: $(grep '^tunnel' "$W/log")"
 apps="$(grep -oE '[a-z]+\.x' "$W/log" | sort -u | tr '\n' ' ')"
 [[ "$apps" == "caller.x egress.x job.x " ]] && ok "the checks name three apps (and the caller's API is the fourth): as many as a space may run" || bad "the checks wake: $apps"
 grep -q 'start smoke-apps smoke=caller.x 1 ruum-rtdeploy-caller ' "$W/log" && grep -qF "res.end('ruum-rtdeploy-caller\\n')" "$STG/testapps/node22-caller/server.js" &&

@@ -737,6 +737,8 @@ inlib "$W; STG_TUNNEL_WAIT=600; stg_tunnel_wait_verify 2>/dev/null && echo \"pas
 grep -qx 'passed after 3' "$TMP/out" && ok "stg_tunnel_wait_verify retries until the node APIs answer (STG_TUNNEL_WAIT)" || { bad "stg_tunnel_wait_verify retry"; cat "$TMP/out"; }
 inlib "$W; STG_TUNNEL_WAIT=0; stg_tunnel_wait_verify 2>/dev/null || echo \"failed after \$n\"" >"$TMP/out" 2>&1
 grep -qx 'failed after 1' "$TMP/out" && ok "stg_tunnel_wait_verify checks once without STG_TUNNEL_WAIT" || { bad "stg_tunnel_wait_verify once"; cat "$TMP/out"; }
+[[ "$(RUUM_STAGING_TUNNEL_WAIT=60 bash -c ". '$STG/lib.sh' && echo \$STG_TUNNEL_WAIT" 2>/dev/null)" == 60 ]] && ! RUUM_STAGING_TUNNEL_WAIT=x bash -c ". '$STG/lib.sh'" 2>/dev/null &&
+  ok "RUUM_STAGING_TUNNEL_WAIT sets the wait for the tunnel, and only a number" || bad "RUUM_STAGING_TUNNEL_WAIT does not set the wait"
 inlib 'sleep() { :; }; STG_TUNNEL_PORTS="16443 15001"; tunnel_parse "$1" >/dev/null; n=0; stg_tunnel_probe() { n=$((n + 1)); [[ "$1" == 5.9.0.11:6443 && $n -ge 2 ]]; }; stg_tunnel_wait_kube 900 2>/dev/null && echo "kube after $n $STG_TUNNEL_NO_KUBE_CHECK"' "$T1" >"$TMP/out" 2>&1
 grep -qx 'kube after 2 0' "$TMP/out" && ok "stg_tunnel_wait_kube waits for stg-1:6443 over the tunnel, then checks it again" || { bad "stg_tunnel_wait_kube"; cat "$TMP/out"; }
 inlib 'sleep() { :; }; SECONDS=0; STG_TUNNEL_PORTS="16443 15001"; tunnel_parse "$1" >/dev/null; stg_tunnel_probe() { SECONDS=$((SECONDS + 100)); return 1; }; stg_tunnel_wait_kube 300' "$T1" >"$TMP/out" 2>&1 &&
