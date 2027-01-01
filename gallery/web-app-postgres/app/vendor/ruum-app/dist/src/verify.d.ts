@@ -10,7 +10,7 @@ export declare const CLOCK_SKEW_SECONDS = 5;
 /** The longest token accepted, in characters. */
 export declare const MAX_TOKEN_LENGTH = 8192;
 /** The machine-readable reasons of a refused token. */
-export type RefusalReason = "missing" | "malformed" | "too_large" | "bad_header" | "alg_not_allowed" | "unknown_kid" | "bad_signature" | "duplicate_claim" | "wrong_issuer" | "wrong_audience" | "wrong_type" | "wrong_env" | "bad_time" | "expired" | "lifetime_too_long" | "issued_in_future" | "unknown_actor" | "not_an_event" | "bad_claims";
+export type RefusalReason = "missing" | "malformed" | "too_large" | "bad_header" | "alg_not_allowed" | "unknown_kid" | "bad_signature" | "duplicate_claim" | "wrong_issuer" | "wrong_audience" | "wrong_type" | "wrong_env" | "bad_time" | "expired" | "lifetime_too_long" | "issued_in_future" | "unknown_actor" | "not_an_event" | "no_body_digest" | "bad_claims";
 /**
  * The one error type of a refused token. `reason` is machine-readable; the message never holds
  * the token, a key or a claim value.
@@ -67,6 +67,10 @@ export interface EventToken {
     topic: string;
     /** The binding of this app that the event came through. */
     binding: string;
+    /** The `topic` of the entry in `events.subscribes` of `app.yaml`, as it is written there (`orders.*`). */
+    subscription: string;
+    /** The SHA-256 of the exact bytes of the body, as 64 lowercase hexadecimal digits. Do not log it. */
+    body_sha256: string;
     /** Who published it: `app:<id>`, or `platform:ruum` for Ruum's own events. */
     sub: string;
     /** The person who caused the event. Information only. */
@@ -141,8 +145,9 @@ export declare class UserTokenVerifier {
      * Verifies the `Ruum-User` token of a request that delivers an event (`actor: event`): the checks of
      * {@link verify}, then the claims that only such a token has. Every other token is refused
      * (`not_an_event`): a person, a call of an API, a scheduled job. `allowUnknownActors` changes nothing here.
+     * A token that does not say which body it is for is refused too (`no_body_digest`).
      *
-     * It does not see the body. Use `events.receive`, which also compares the token with the body.
+     * It does not see the body. Use `events.receive`, which also compares the token with the subscription and the body.
      */
     verifyEvent(token: unknown): Promise<EventToken>;
     /** All checks of {@link verify} but the last one, of the actor. */

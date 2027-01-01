@@ -2,6 +2,7 @@
 // key made from a phrase (Ed25519 signatures are deterministic, so the file is reproducible).
 // crates/ruum-gateway/tests/sdk_vectors.rs signs the same claims with the gateway's own
 // UserTokenSigner and compares; the SDK's tests verify the same file. Run: npm run vectors.
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { privateKeyFromSeed, publicJwk, signToken } from "../packages/app/dist/src/dev.js";
@@ -38,17 +39,42 @@ function claims(over = {}) {
 }
 
 // The claims of a delivered event, as the core signs them (crates/ruum-core/src/apps/events/delivery.rs;
-// card R-6c). The gateway never signs one: its claim struct has no `event`.
+// card R-6c). The gateway never signs one: its claim struct has no `event`. `body` is the body of the request.
+// The digest in the token is the one of `of.signed`, or of `body` when there is none (card EVTBIND).
 const PUBLISHER = `app:${OTHER_APP}`;
-const EVENT = { id: "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80", topic: "orders.created", binding: "shop" };
-function event(name, expected, over = {}) {
-  const c = claims({ sub: PUBLISHER, roles: [], node_roles: {}, actor: "event", event: EVENT, jti: `v-${name.replaceAll(" ", "-")}` });
+const EVENT = { id: "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80", topic: "orders.created", binding: "shop", subscription: "orders.created" };
+const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+function bodyOf(c, data = '{"order":"A-1042","total_cents":1990}') {
+  const { id, topic, binding } = c.event ?? EVENT;
+  const ruum = c.sub === "platform:ruum";
+  const source = ruum ? "ruum" : c.sub;
+  const head = {
+    id,
+    topic,
+    binding,
+    source,
+    at: "2026-12-22T10:00:00Z",
+    actor: ruum ? "pairwise:6f2c9a81d4" : PUBLISHER,
+    on_behalf_of: c.on_behalf_of ?? null,
+    attempt: 1,
+    replay: false,
+    ...(ruum ? { revision: 1 } : {}),
+  };
+  return `${JSON.stringify(head).slice(0, -1)},"data":${data}}`;
+}
+// `expected` is what `verifyEvent` says; `of.received` what `events.receive` says when that is not the same.
+function event(name, expected, over = {}, of = {}) {
+  const c = { ...claims({ sub: PUBLISHER, roles: [], node_roles: {}, actor: "event", event: EVENT, jti: `v-${name.replaceAll(" ", "-")}` }), ...over };
+  const signed = bodyOf(c, of.data);
+  if (c.event) c.event = { ...c.event, body_sha256: sha256(signed), ...of.claim };
   return {
     name,
-    claims: { ...c, ...over },
+    claims: c,
     gateway_signs: false,
+    body: of.change ? of.change(signed) : signed,
+    received: of.received ?? expected,
     // `verify`, for the other requests of an app, refuses each of them.
-    live: expected === "accept" || expected === "bad_claims" ? "unknown_actor" : expected,
+    live: ["accept", "bad_claims", "no_body_digest"].includes(expected) ? "unknown_actor" : expected,
     preview: over.iss ? "wrong_issuer" : over.env === "preview" && over.aud ? "unknown_actor" : "wrong_audience",
     event: expected,
   };
@@ -103,7 +129,14 @@ const vectors = [
   },
   event("event", "accept"),
   event("event for a person", "accept", { on_behalf_of: "pairwise:6f2c9a81d4" }),
-  event("event of Ruum itself", "accept", { sub: "platform:ruum", event: { ...EVENT, topic: "node.created", binding: "invoices" } }),
+  event("event of Ruum itself", "accept", { sub: "platform:ruum", event: { ...EVENT, topic: "node.created", binding: "invoices", subscription: "node.created" } }, { data: '{"node_id":"0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70","kind":"file","name":"invoice-17.pdf"}' }),
+  event("event with text that is not ASCII", "accept", {}, { data: '{ "name": "J\u00fcri \\u00f5 \\/ \u{1f4e6}", "n": 1.0 }' }),
+  event("event with one byte changed", "accept", {}, { change: (b) => b.replace("1990", "1991"), received: "body_changed" }),
+  event("event with one byte more", "accept", {}, { change: (b) => `${b}\n`, received: "body_changed" }),
+  event("event of another subscription", "accept", { event: { ...EVENT, subscription: "orders.*" } }, { received: "wrong_subscription" }),
+  event("event without a digest", "no_body_digest", {}, { claim: { body_sha256: undefined } }),
+  event("event with a digest that is too short", "no_body_digest", {}, { claim: { body_sha256: sha256("x").slice(2) } }),
+  event("event without a subscription", "bad_claims", { event: { ...EVENT, subscription: undefined } }),
   event("event of another issuer", "wrong_issuer", { iss: "https://other.example" }),
   event("event for another app", "wrong_audience", { aud: `app:${OTHER_APP}` }),
   event("event for a preview", "wrong_audience", { aud: preview, env: "preview" }),
@@ -161,6 +194,8 @@ const out = {
     preview: v.preview,
     // What `verifyEvent` of the live app says.
     event: v.event ?? (v.live === "accept" || v.live === "unknown_actor" ? "not_an_event" : v.live),
+    // The body of the request, and what `events.receive` of the subscription says: `accept` or a reason.
+    ...(v.body !== undefined ? { body: v.body, received: v.received } : {}),
     ...(v.anonymous !== undefined ? { anonymous: v.anonymous } : {}),
   })),
 };

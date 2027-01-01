@@ -92,8 +92,19 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
 - **The path of a subscription is an ordinary path too.** (Behind a switch of the server that is off.) Ruum sends
   `POST <path>` (`events.subscribes` in `app.yaml`) with the body of `event.schema.json` and a `Ruum-User`
   whose `actor` is `event`. Everybody who may use the app can call the same path with their own token. So
-  the app first checks that `actor` is `event` and that `event.id` and `event.topic` in the token are those of
-  the body, and refuses all others. The topic alone does not say who sent the event, although a new `events`
+  the app first checks the token, then the body, and refuses all others (`events.receive` of the Node SDK does it):
+  1. The token is good, and `actor` is `event`.
+  2. `event.binding` and `event.subscription` are the `binding` and the `topic` of the entry in `app.yaml` that this
+     path belongs to, letter for letter, also for a pattern (`orders.*`). So the token of one subscription is no
+     good at the path of another one, also when both match the topic.
+  3. `event.body_sha256` is the SHA-256 of the body: of the exact bytes as they came, before they are parsed or changed,
+     as 64 lowercase hexadecimal digits. Limit the size of the body first (256 KiB of content and 16 KiB for the
+     fields of Ruum), and compare in constant time. **Refuse a token without a digest.**
+  4. `event.id` and `event.topic` are those of the body.
+
+  Each try has a token and a digest of its own, because `attempt` and `replay` are in the body. Put no token, digest or
+  content into a log or an answer. `subscription` and `body_sha256` came before events were turned on anywhere, so there
+  is no older form of this token to accept. The topic alone does not say who sent the event, although a new `events`
   API cannot have the name `node` or `version`, the first words of Ruum's own topics. An event of Ruum itself has `sub` `platform:ruum` in the token. An SDK that does not know this `actor` refuses the token.
 - **An event is information, not a call of an API.** Its token has no `api`, no `scopes` and no role, and
   `sub` is the app that published it (or `platform:ruum`). `on_behalf_of` says who caused the event; it

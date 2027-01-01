@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use ruum_core::apps::events::delivery::EventDelivery;
 use ruum_core::apps::events::delivery::wire::{
     ADDRESS, AddressAnswer, AddressQuery, CLAIM, DONE, DeliveryDone, DeliveryEnd, DeliveryRef,
-    DoneAnswer, NotCalled, START, StartAnswer,
+    DoneAnswer, EventBody, NotCalled, START, StartAnswer,
 };
 use ruum_core::apps::events::memory::MemoryEventStore;
 use ruum_core::apps::events::{
@@ -27,6 +27,7 @@ use ruum_runtime_api::core_api::{CoreError, CoreResult};
 use ruum_runtime_api::events::{Deliverer, EventCore, Settings, StopSignal};
 use ruum_runtime_api::limits::Caps;
 use ruum_runtime_api::scheduler::HttpJobCore;
+use ruum_testkit::gateway::token::decode_unverified;
 use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, RuntimeApiWorld};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -432,7 +433,7 @@ async fn an_event_goes_to_its_receiver_and_its_token_is_good_for_nothing_else() 
 
     let shop = shop_of(w, "acme");
     let token = w.token_for(&shop, shop.live, Env::Live);
-    let data = "{\"order\": 17}";
+    let data = "{\"order\": 17, \"name\": \"J\u{fc}ri \\u00f5\"}";
     let req = post("orders.created", &token, data).header("traceparent", TRACE);
     let (id, subscribers) = accepted(&w.send(req).await.unwrap());
     assert_eq!(subscribers, 1);
@@ -461,7 +462,12 @@ async fn an_event_goes_to_its_receiver_and_its_token_is_good_for_nothing_else() 
     assert_eq!(got.headers["traceparent"][..36], TRACE[..36]);
     assert_ne!(got.headers["traceparent"], TRACE, "a span of its own");
     assert_eq!(got.event(), id);
-    assert_eq!(got.json()["data"], json!({ "order": 17 }));
+    assert!(got.body.ends_with(&format!(",\"data\":{data}}}")));
+    // The digest in the token is the one of the bytes that came over the wire (card EVTBIND).
+    let (_, claims) = decode_unverified(&got.headers["ruum-user"]).unwrap();
+    let came = EventBody(got.body.clone()).sha256();
+    assert_eq!(claims["event"]["body_sha256"], came);
+    assert_eq!(claims["event"]["subscription"], "orders.created");
 
     // The token: no person of the app, no app, no user, neither for the receiver nor for another app.
     let event_token = &got.headers["ruum-user"];

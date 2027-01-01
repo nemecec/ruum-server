@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -30,15 +31,37 @@ function root(): string {
 
 const ID = "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80";
 const MARKER = "marker-4711";
-const EVENT = { id: ID, topic: "orders.created", binding: "shop" };
+const NAMED = { id: ID, topic: "orders.created", binding: "shop" };
 
+/** The bytes of a body, as `send` puts them on the wire. */
+function bytesOf(body: unknown): string | Buffer {
+  return typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+}
+
+/** The digest that Ruum puts into the token of this body. */
+function sha256(body: unknown): string {
+  return createHash("sha256").update(bytesOf(body)).digest("hex");
+}
+
+/** The claims for a request with `body`. */
+function claimsFor(body: unknown, over: Record<string, unknown> = {}): Record<string, unknown> {
+  const event = { ...NAMED, subscription: "orders.created", body_sha256: sha256(body) };
+  return claims({ sub: `app:${APP_B}`, actor: "event", roles: [], node_roles: {}, event, ...over });
+}
+
+/** A good token for a request with `body`. */
+function tokenFor(body: unknown, over: Record<string, unknown> = {}): string {
+  return token(claimsFor(body, over));
+}
+
+/** The claims for a request with the usual body. */
 function eventClaims(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return claims({ sub: `app:${APP_B}`, actor: "event", roles: [], node_roles: {}, event: EVENT, ...over });
+  return claimsFor(eventBody(), over);
 }
 
 function eventBody(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    ...EVENT,
+    ...NAMED,
     source: `app:${APP_B}`,
     at: "2026-12-22T10:00:00Z",
     actor: `app:${APP_B}`,
@@ -101,7 +124,7 @@ async function receiver(over: Partial<ReceiveOptions> = {}, before?: (req: http.
         });
         if (tok !== null) req.setHeader("ruum-user", tok);
         req.on("error", reject);
-        req.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+        req.end(bytesOf(body));
       }),
   };
 }
@@ -123,7 +146,8 @@ test("receive: an event of Ruum reaches the handler, and the answer is an empty 
     assert.deepEqual([a.status, a.body], [204, ""]);
     assert.deepEqual(r.handled, [eventBody()]);
     const person = "pairwise:6f2c9a81d4";
-    assert.equal((await r.send(token(eventClaims({ on_behalf_of: person })), eventBody({ on_behalf_of: person, later: 1 }))).status, 204);
+    const named = eventBody({ on_behalf_of: person, later: 1 });
+    assert.equal((await r.send(tokenFor(named, { on_behalf_of: person }), named)).status, 204);
     assert.equal(r.handled[1]?.on_behalf_of, person);
     assert.ok(!("later" in (r.handled[1] as object)), "a field that the SDK does not know is left out");
     assert.deepEqual(r.failures, []);
@@ -134,6 +158,8 @@ test("receive: an event of Ruum reaches the handler, and the answer is an empty 
 
 test("receive: each wrong token is refused before the body is read and before the author's code runs", async () => {
   const r = await receiver();
+  const sent = eventBody({ data: { note: MARKER } });
+  const EVENT = claimsFor(sent)["event"] as Record<string, unknown>;
   const wrong: [string, string | string[] | null, number, string][] = [
     ["no token", null, 401, "missing"],
     ["no JWT", "x", 401, "malformed"],
@@ -151,13 +177,19 @@ test("receive: each wrong token is refused before the body is read and before th
     ["a visit with the claim event", token(claims({ event: EVENT })), 403, "not_an_event"],
     ["no claim event", token(without(eventClaims(), "event")), 401, "bad_claims"],
     ["scopes", token(eventClaims({ scopes: [] })), 401, "bad_claims"],
+    ["no digest", token(eventClaims({ event: without(EVENT, "body_sha256") })), 401, "no_body_digest"],
+    ["an empty digest", token(eventClaims({ event: { ...EVENT, body_sha256: "" } })), 401, "no_body_digest"],
+    ["a digest that is no text", token(eventClaims({ event: { ...EVENT, body_sha256: [sha256(sent)] } })), 401, "no_body_digest"],
+    ["a digest in capitals", token(eventClaims({ event: { ...EVENT, body_sha256: sha256(sent).toUpperCase() } })), 401, "no_body_digest"],
+    ["no subscription", token(eventClaims({ event: without(EVENT, "subscription") })), 401, "bad_claims"],
+    ["a wider subscription", token(eventClaims({ event: { ...EVENT, subscription: "orders.*" } })), 403, "wrong_subscription"],
     ["another topic", token(eventClaims({ event: { ...EVENT, topic: "orders.paid" } })), 403, "wrong_subscription"],
     ["a topic below", token(eventClaims({ event: { ...EVENT, topic: "orders.created.x" } })), 403, "wrong_subscription"],
     ["another binding", token(eventClaims({ event: { ...EVENT, binding: "store" } })), 403, "wrong_subscription"],
   ];
   try {
     for (const [name, tok, status, reason] of wrong) {
-      const a = await r.send(tok, eventBody({ data: { note: MARKER } }));
+      const a = await r.send(tok, sent);
       assert.deepEqual([a.status, a.body], [status, ""], name);
       assert.equal(r.read(), false, `${name}: the body was not read`);
       assert.deepEqual(await failure(r), { status, reason }, name);
@@ -179,39 +211,113 @@ test("receive: the vectors of sdk_vectors, as the file says", async () => {
     issuer: string;
     now: number;
     live: { audience: string; env: string };
-    vectors: { name: string; claims: Record<string, unknown>; parts: string[]; event: string }[];
+    vectors: { name: string; claims: Record<string, unknown>; parts: string[]; event: string; body?: string; received?: string }[];
   };
   const k = privateKeyFromSeed(Buffer.from(file.seed_phrase, "utf8").subarray(0, 32));
   const v = new UserTokenVerifier({ issuer: file.issuer, ...file.live, jwks: jwksOf(k), now: () => file.now });
   const shop = await receiver({ verifier: v });
   const ruum = await receiver({ verifier: v, binding: "invoices", topic: "node.created" });
   let accepted = 0;
+  let later = 0;
   try {
-    for (const { name, claims: c, parts, event } of file.vectors) {
+    for (const { name, claims: c, parts, event, body, received = event } of file.vectors) {
       const e = c["event"] as Record<string, unknown> | undefined;
       const r = e?.["binding"] === "invoices" ? ruum : shop;
-      const source = c["sub"] === "platform:ruum" ? "ruum" : c["sub"];
-      const a = await r.send(parts.join("."), eventBody({ ...e, source, on_behalf_of: c["on_behalf_of"] ?? null }));
-      if (event === "accept") {
+      const a = await r.send(parts.join("."), body ?? eventBody());
+      if (received === "accept") {
         accepted++;
         assert.equal(a.status, 204, name);
+      } else if (event === "accept") {
+        later++; // the token is good, and not for this request
+        assert.equal(a.status, 403, name);
+        assert.equal((await failure(r)).reason, received, name);
+        assert.equal(r.read(), received === "body_changed", name);
       } else {
+        assert.equal(received, event, name);
         assert.equal(a.status, event === "not_an_event" ? 403 : 401, name);
         assert.equal((await failure(r)).reason, event, name);
         assert.equal(r.read(), false, name);
       }
     }
-    assert.equal(accepted, 3);
-    assert.equal(shop.handled.length + ruum.handled.length, 3);
+    assert.deepEqual([accepted, later], [4, 3]);
+    assert.equal(shop.handled.length + ruum.handled.length, 4);
   } finally {
     shop.close();
     ruum.close();
   }
 });
 
-test("receive: a body that is not the event of the token is refused, and the author's code does not run", async () => {
+test("receive: a body that is not the one that Ruum signed is refused before it is parsed", async () => {
   const r = await receiver();
   const good = token(eventClaims());
+  const right = JSON.stringify(eventBody());
+  const parse = JSON.parse;
+  let parsed = 0;
+  try {
+    const flipped = Buffer.from(right);
+    flipped[flipped.length - 3]! ^= 1;
+    for (const body of [
+      "",
+      "{",
+      Buffer.from([0x22, 0xff, 0x22]),
+      flipped,
+      `${right} `,
+      right.slice(0, -1),
+      eventBody({ data: { note: MARKER } }),
+      eventBody({ attempt: 2 }),
+      eventBody({ replay: true }),
+      eventBody({ actor: LIVE_A }),
+      eventBody({ at: "2026-12-22T10:00:01Z" }),
+      // The same event in other words: the bytes count, not the meaning.
+      JSON.stringify(eventBody(), null, 1),
+      right.replace("A-1042", "A\\u002d1042"),
+    ]) {
+      JSON.parse = (...a) => {
+        if (a[0].includes("attempt")) parsed++;
+        return parse(...a);
+      };
+      const a = await r.send(good, body);
+      JSON.parse = parse;
+      assert.deepEqual([a.status, a.body], [403, ""], String(body));
+      const f = await failure(r);
+      assert.deepEqual(f, { status: 403, reason: "body_changed", id: ID });
+      assert.ok(!JSON.stringify([a, f]).includes(sha256(body)) && !JSON.stringify([a, f]).includes(sha256(right)));
+    }
+    assert.equal(parsed, 0, "no body was parsed");
+    assert.deepEqual(r.handled, []);
+    // A token of the same event for another try is not good for this body either.
+    assert.equal((await r.send(tokenFor(eventBody({ attempt: 2 })), right)).status, 403);
+    assert.equal((await failure(r)).reason, "body_changed");
+    // Control: the signed bytes are taken, also in pieces.
+    assert.equal((await r.send(good, right)).status, 204);
+  } finally {
+    JSON.parse = parse;
+    r.close();
+  }
+});
+
+test("receive: the pattern and the topic of one binding do not take each other's events", async () => {
+  const wide = await receiver({ topic: "orders.*" });
+  const narrow = await receiver();
+  const through = (subscription: string) => token(eventClaims({ event: { ...NAMED, subscription, body_sha256: sha256(eventBody()) } }));
+  try {
+    for (const [r, own, other] of [
+      [wide, "orders.*", "orders.created"],
+      [narrow, "orders.created", "orders.*"],
+    ] as const) {
+      assert.equal((await r.send(through(own))).status, 204, own);
+      assert.equal((await r.send(through(other))).status, 403, other);
+      assert.deepEqual(await failure(r), { status: 403, reason: "wrong_subscription" });
+      assert.equal(r.handled.length, 1);
+    }
+  } finally {
+    wide.close();
+    narrow.close();
+  }
+});
+
+test("receive: a signed body that is not the event of the token is refused, and the author's code does not run", async () => {
+  const r = await receiver();
   try {
     for (const over of [
       { id: "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b81" },
@@ -222,7 +328,8 @@ test("receive: a body that is not the event of the token is refused, and the aut
       { on_behalf_of: "pairwise:someone" },
       { id: undefined },
     ]) {
-      assert.equal((await r.send(good, eventBody(over))).status, 403, JSON.stringify(over));
+      const body = eventBody(over);
+      assert.equal((await r.send(tokenFor(body), body)).status, 403, JSON.stringify(over));
       assert.deepEqual(await failure(r), { status: 403, reason: "token_of_another_event", id: ID });
     }
     const named = token(eventClaims({ on_behalf_of: "pairwise:6f2c9a81d4" }));
@@ -251,7 +358,7 @@ test("receive: a body that is not the event of the token is refused, and the aut
       // A field twice: the last one is right, but another reader may take the first.
       ...["id", "topic", "source", "data"].map((k) => `{"${k}":"other",${JSON.stringify(eventBody()).slice(1)}`),
     ]) {
-      assert.equal((await r.send(good, bad)).status, 400, String(bad));
+      assert.equal((await r.send(tokenFor(bad), bad)).status, 400, String(bad));
       assert.equal((await failure(r)).reason, "bad_body");
     }
     assert.deepEqual(r.handled, []);
@@ -267,7 +374,7 @@ test("receive: a body that Ruum can send is taken: content that is deep, with a 
   try {
     for (const data of [`{"x":${deep}}`, '{"x":1,"x":2}', many]) {
       const body = JSON.stringify(eventBody({ data: 0, at: "2026-12-22T10:00:00.123456789Z", revision: 1 })).replace('"data":0', `"data":${data}`);
-      assert.equal((await r.send(token(eventClaims()), body)).status, 204, data.slice(0, 20));
+      assert.equal((await r.send(tokenFor(body), body)).status, 204, data.slice(0, 20));
       assert.deepEqual(r.handled.pop()?.data, JSON.parse(data));
     }
   } finally {
@@ -280,7 +387,8 @@ test("receive: the body has a limit, with and without a content length", async (
   const good = token(eventClaims());
   const of = (bytes: number) => eventBody({ data: { x: "x".repeat(bytes) } });
   try {
-    assert.equal((await r.send(good, of(MAX_EVENT_BYTES - 10))).status, 204, "the largest event of Ruum fits");
+    const largest = of(MAX_EVENT_BYTES - 10);
+    assert.equal((await r.send(tokenFor(largest), largest)).status, 204, "the largest event of Ruum fits");
     const big = of(MAX_EVENT_BYTES + 17 * 1024);
     const length = Buffer.byteLength(JSON.stringify(big));
     assert.equal((await r.send(good, big, { headers: { "content-length": length } })).status, 413);
@@ -374,8 +482,9 @@ test("receive: a pattern takes the topics below it, and nothing else", async () 
   const r = await receiver({ topic: "orders.*" });
   try {
     for (const [topic, status] of [["orders.created", 204], ["orders.a.b", 204], ["orders", 403], ["ordersx.a", 403]] as const) {
-      const e = { ...EVENT, topic };
-      assert.equal((await r.send(token(eventClaims({ event: e })), eventBody(e))).status, status, topic);
+      const body = eventBody({ topic });
+      const event = { ...NAMED, topic, subscription: "orders.*", body_sha256: sha256(body) };
+      assert.equal((await r.send(tokenFor(body, { event }), body)).status, status, topic);
     }
   } finally {
     r.close();
@@ -668,7 +777,8 @@ test("the example: a repeat does the work once, also at the same time and after 
       await saveOrder(pool, e);
     },
   });
-  const deliver = (attempt: number) => r.send(token(eventClaims()), eventBody({ attempt }));
+  const send = (body: unknown) => r.send(tokenFor(body), body);
+  const deliver = (attempt: number) => send(eventBody({ attempt }));
   try {
     pool.failOnce();
     assert.equal((await deliver(1)).status, 500);
@@ -676,7 +786,7 @@ test("the example: a repeat does the work once, also at the same time and after 
     assert.deepEqual((await Promise.all([deliver(2), deliver(2), deliver(3)])).map((a) => a.status), [204, 204, 204]);
     assert.deepEqual([...pool.orders], [["A-1042", 1990]]);
     assert.equal(pool.ids.size, 1);
-    assert.equal((await r.send(token(eventClaims()), eventBody({ data: { order: 7 } }))).status, 204, "dropped");
+    assert.equal((await send(eventBody({ data: { order: 7 } }))).status, 204, "dropped");
   } finally {
     r.close();
   }

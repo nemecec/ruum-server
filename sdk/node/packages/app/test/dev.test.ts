@@ -218,8 +218,8 @@ test("the gateway's token vectors (testdata/user-tokens.json) verify as the file
       }
     }
     if (v.event === "accept") {
-      const { id, topic, binding } = await live.verifyEvent(tok);
-      assert.deepEqual({ id, topic, binding }, v.claims["event"], v.name);
+      const { id, topic, binding, subscription, body_sha256 } = await live.verifyEvent(tok);
+      assert.deepEqual({ id, topic, binding, subscription, body_sha256 }, v.claims["event"], v.name);
     } else {
       await assert.rejects(live.verifyEvent(tok), (e) => (e as RuumTokenError).reason === v.event, `${v.name}: event ${v.event}`);
     }

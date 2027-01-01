@@ -34,6 +34,7 @@ export type RefusalReason =
   | "issued_in_future"
   | "unknown_actor"
   | "not_an_event"
+  | "no_body_digest"
   | "bad_claims";
 
 /**
@@ -101,6 +102,10 @@ export interface EventToken {
   topic: string;
   /** The binding of this app that the event came through. */
   binding: string;
+  /** The `topic` of the entry in `events.subscribes` of `app.yaml`, as it is written there (`orders.*`). */
+  subscription: string;
+  /** The SHA-256 of the exact bytes of the body, as 64 lowercase hexadecimal digits. Do not log it. */
+  body_sha256: string;
   /** Who published it: `app:<id>`, or `platform:ruum` for Ruum's own events. */
   sub: string;
   /** The person who caused the event. Information only. */
@@ -207,6 +212,8 @@ const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
 const EVENT_SUB = /^(app:[0-9a-f-]{36}|platform:ruum)$/;
 const EVENT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const EVENT_TOPIC = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/;
+const EVENT_SUBSCRIPTION = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*(\.\*)?$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
 const NODE_RIGHTS: readonly string[] = ["view", "comment", "edit", "manage"];
 
@@ -305,8 +312,9 @@ export class UserTokenVerifier {
    * Verifies the `Ruum-User` token of a request that delivers an event (`actor: event`): the checks of
    * {@link verify}, then the claims that only such a token has. Every other token is refused
    * (`not_an_event`): a person, a call of an API, a scheduled job. `allowUnknownActors` changes nothing here.
+   * A token that does not say which body it is for is refused too (`no_body_digest`).
    *
-   * It does not see the body. Use `events.receive`, which also compares the token with the body.
+   * It does not see the body. Use `events.receive`, which also compares the token with the subscription and the body.
    */
   async verifyEvent(token: unknown): Promise<EventToken> {
     const { claims: c, sub, roles, node_roles, on_behalf_of } = await this.check(token);
@@ -323,11 +331,13 @@ export class UserTokenVerifier {
     ) {
       throw new RuumTokenError("bad_claims");
     }
-    const { id, topic, binding } = e as Record<string, unknown>;
+    const { id, topic, binding, subscription, body_sha256 } = e as Record<string, unknown>;
     if (!isString(id) || !EVENT_ID.test(id)) throw new RuumTokenError("bad_claims");
     if (!isString(topic) || !EVENT_TOPIC.test(topic)) throw new RuumTokenError("bad_claims");
     if (!isString(binding) || !API_NAME.test(binding)) throw new RuumTokenError("bad_claims");
-    return { id, topic, binding, sub, on_behalf_of: on_behalf_of ?? null };
+    if (!isString(subscription) || !EVENT_SUBSCRIPTION.test(subscription)) throw new RuumTokenError("bad_claims");
+    if (!isString(body_sha256) || !SHA256.test(body_sha256)) throw new RuumTokenError("no_body_digest");
+    return { id, topic, binding, subscription, body_sha256, sub, on_behalf_of: on_behalf_of ?? null };
   }
 
   /** All checks of {@link verify} but the last one, of the actor. */

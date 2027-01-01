@@ -33,6 +33,10 @@
 //! names the publisher, the event and the binding. It has no role, no `api` and no scope. `on_behalf_of` says
 //! who caused the event, as the receiver knows the person; nobody may act on it.
 //!
+//! The claim `event` also has the topic of the subscription as the manifest writes it, and the SHA-256 of the
+//! body ([`EventBody::sha256`]). [`Signer::request`] is the only place that makes a request: it signs the
+//! digest of the body that it puts beside the token, for each try again, and the runtime API sends these bytes.
+//!
 //! # Logs
 //!
 //! Each try writes a record into the logs of the receiving app, and each accepted event one into those of the
@@ -63,6 +67,7 @@ use crate::telemetry::{
     StoredValue,
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,6 +142,14 @@ pub mod wire {
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct EventBody(pub String);
+
+    impl EventBody {
+        /// The claim `event.body_sha256` (`contracts/apps/user-token.schema.json`): the SHA-256 of the bytes
+        /// that are sent, as 64 lowercase hexadecimal digits.
+        pub fn sha256(&self) -> String {
+            hex::encode(Sha256::digest(self.0.as_bytes()))
+        }
+    }
 
     impl std::fmt::Debug for EventBody {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -572,14 +585,8 @@ impl EventDelivery {
                 Some(pairwise(key.as_bytes(), h.app, p.0))
             }
         };
-        let user_token = signer.token(&h, &event, person.as_deref())?;
-        Ok(StartAnswer::Ready(EventRequest {
-            deployment_id: to.deployment,
-            path: to.path,
-            user_token,
-            body: body_of(&h, &event, person.as_deref(), &content)?,
-            trace: event.trace.filter(|t| is_trace(t)),
-        }))
+        let request = signer.request(to, &h, event, person.as_deref(), &content)?;
+        Ok(StartAnswer::Ready(request))
     }
 
     /// `POST /events/address`: where the request of a started delivery goes now.
@@ -768,12 +775,32 @@ impl EventDelivery {
 }
 
 impl Signer<'_> {
+    /// The request of one try: the body, and the token of this body.
+    fn request(
+        &self,
+        to: Receiver,
+        h: &Held,
+        event: StoredEvent,
+        person: Option<&str>,
+        content: &str,
+    ) -> Result<EventRequest> {
+        let body = body_of(h, &event, person, content)?;
+        Ok(EventRequest {
+            deployment_id: to.deployment,
+            path: to.path,
+            user_token: self.token(h, &event, person, &body)?,
+            body,
+            trace: event.trace.filter(|t| is_trace(t)),
+        })
+    }
+
     /// The `Ruum-User` of a delivery (see the module docs).
     fn token(
         &self,
         h: &Held,
         event: &StoredEvent,
         person: Option<&str>,
+        body: &EventBody,
     ) -> Result<SignedUserToken> {
         let now = crate::now().unix_timestamp();
         let mut claims = json!({
@@ -790,6 +817,8 @@ impl Signer<'_> {
                 "id": event.id,
                 "topic": event.topic,
                 "binding": h.subscription.binding,
+                "subscription": h.subscription.topic,
+                "body_sha256": body.sha256(),
             },
             "iat": now,
             "exp": now + EVENT_TOKEN_SECONDS,

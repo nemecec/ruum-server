@@ -217,6 +217,12 @@ fn body(r: &EventRequest) -> Value {
     serde_json::from_str(&r.body.0).unwrap()
 }
 
+/// What a receiver makes of the bytes that it gets.
+fn sha256(text: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
 fn valid(schema: &str, v: &Value) {
     let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../contracts/apps")
@@ -297,7 +303,10 @@ async fn an_event_comes_with_its_body_and_a_token_that_gives_no_right() {
             "typ"
         ]
     );
-    let event = json!({ "id": id, "topic": "orders.created", "binding": "shop" });
+    let event = json!({
+        "id": id, "topic": "orders.created", "binding": "shop", "subscription": "orders.created",
+        "body_sha256": sha256(&got.body.0),
+    });
     for (claim, want) in [
         ("actor", json!("event")),
         ("aud", json!(format!("app:{}", e.app))),
@@ -330,6 +339,32 @@ async fn an_event_comes_with_its_body_and_a_token_that_gives_no_right() {
         log,
         [(Severity::Info, "orders.created 1 delivered 204".into())]
     );
+}
+
+/// Each try has the digest of its own body, over the bytes of the publisher's text; and the token names the
+/// entry of the manifest, which can be a pattern.
+#[tokio::test]
+async fn the_token_covers_the_body_of_its_try_and_names_the_subscription() {
+    let d = deliveries().await;
+    d.listens_with("orders.read").await;
+    let data = "{ \"name\": \"J\u{fc}ri \\u00f5 \\/ \u{1f4e6}\", \"n\": 1.0 }";
+    d.publish("orders.created", data, None).await;
+    let mut digests = Vec::new();
+    for attempt in 1..=2 {
+        let r = d.due().await;
+        let got = d.ready(&r).await;
+        assert!(got.body.0.contains(data), "as the publisher wrote it");
+        assert_eq!(body(&got)["attempt"], attempt);
+        let c = d.user_keys.verify(got.user_token.expose()).unwrap();
+        valid("user-token.schema.json", &c);
+        assert_eq!(c["event"]["body_sha256"], sha256(&got.body.0));
+        assert_eq!(c["event"]["subscription"], "orders.*", "as in the manifest");
+        assert_eq!(c["event"]["topic"], "orders.created");
+        digests.push(c["event"]["body_sha256"].clone());
+        d.end(&r, BAD).await;
+        d.pass(HALF_DAY);
+    }
+    assert_ne!(digests[0], digests[1], "the number of the try is covered");
 }
 
 /// The subscription says yes each time (a sync was late), and the binding says no: no request, neither

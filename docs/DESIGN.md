@@ -1380,6 +1380,7 @@ bindings:
   retries, a dead-letter queue and replay; events carry actor and on_behalf_of. Apps can also
   subscribe to Ruum's own events for nodes in their scope ("a file was added to Invoices/").
   An event is information, not a call: its signed token has `actor: event`, no scopes and no roles.
+  The token covers the exact body (its SHA-256) and the subscription, so it is good for no other request.
   Events never leave the tenant. Each try is in the logs of the receiving app. An event that an app
   publishes for a person writes one entry in the audit log (the app, the person, the topic, never the
   content); an event without a person, and a delivery, write none (provisional).

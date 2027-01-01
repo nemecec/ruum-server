@@ -285,7 +285,7 @@ promised order. A whole example, with its tables, is in `gallery/reference/event
 ### Receive
 
 **The path of a subscription is an ordinary path: everybody who may use the app can call it.** So use
-`events.receive`, which accepts only a request with the token that Ruum signs for this one event:
+`events.receive`, which accepts only a request with the token that Ruum signs for this one event, its exact body and this subscription:
 
 ```js
 import http from "node:http";
@@ -293,7 +293,7 @@ import { events, withRuumUser } from "@ruum/app";
 
 const onOrder = events.receive({
   binding: "shop",            // the same two values as in `events.subscribes` of app.yaml
-  topic: "orders.created",    // or a pattern: "orders.*"
+  topic: "orders.created",    // or a pattern, as it is there: "orders.*"
   handle: async (event) => {
     await saveOrder(event);   // no error: done
   },
@@ -306,14 +306,16 @@ http.createServer((req, res) => (req.url === "/hooks/order" ? onOrder(req, res) 
 
 - Put it **before** `withRuumUser` or `ruumUser`, which refuse the token of an event, also with `allowUnknownActors`. With Express:
   `expressApp.post("/hooks/order", onOrder)` before `expressApp.use(ruumUser())` and before `express.json()`.
-- Give each subscription a path and a helper of its own.
+- Give each subscription a path and a helper of its own, with the `topic` letter for letter as in `app.yaml`. A helper for
+  `orders.created` refuses the events of a subscription to `orders.*`, and the other way round.
+- Nothing between Ruum and the helper may change the body: its SHA-256 is in the token, over the bytes as they came.
 - `event` has the fields of `contracts/apps/event.schema.json`. `event.data` comes from another app: check it as you check
   the input of a person. `event.on_behalf_of` is information. It gives no right to act for that person.
 - To share one key set between the helpers, give each the same `verifier`.
 - Only the live app gets events. So with the settings of "Dev mode", which are those of a preview, every
   event is refused. Put the work in a function of its own and test that.
 
-The checks, in this order. The body is not read before the first six have passed, and `handle` does not run before all
+The checks, in this order. The body is not read before the first seven have passed, and `handle` does not run before all
 have passed.
 
 | Check | Answer | `reason` |
@@ -321,10 +323,12 @@ have passed.
 | The method is `POST` | `405` | `wrong_method` |
 | The token is good ("What the check refuses", above): signature, issuer, this app, `live`, its age | `401` | the reason of that table |
 | `actor` is `event`: no person, no call of an API, no scheduled job | `403` | `not_an_event` |
-| The token has the shape of an event: no API, scopes, roles or chain | `401` | `bad_claims` |
-| The binding and the topic in the token are those of this helper | `403` | `wrong_subscription` |
+| The token has the shape of an event: no API, scopes, roles or chain; an ID, a topic and a subscription | `401` | `bad_claims` |
+| The token has the SHA-256 of its body | `401` | `no_body_digest` |
+| The binding and the subscription in the token are those of this helper | `403` | `wrong_subscription` |
 | Nothing has read the body before | `500` | `body_already_read` |
 | The size is at most 272 KiB (256 KiB of content, and the fields that Ruum adds) | `413` | `body_too_large` |
+| The SHA-256 of the body, as it came, is the one in the token | `403` | `body_changed` |
 | The body is the event of the token: `id`, `topic`, `binding`, `source` and `on_behalf_of` are the same | `403` | `token_of_another_event` |
 | The body has the form of an event (`event.schema.json`), and no field twice | `400` | `bad_body` |
 
@@ -338,7 +342,11 @@ Then `handle` runs, and how it ends decides what Ruum does:
 | throws `new DropEventError()` | `204` | **Never again.** Ruum has no answer for "this can never work": every answer but `2xx` is tried again. So a dropped event counts as delivered. It is no dead letter, and nobody sees it in a list: write a record of your own. |
 | takes longer than 30 s | none | **Tries again**, although your code goes on. |
 
-An answer never has a body, and the SDK writes no log line. `onFailure` hears of each request that did not end as
+- `wrong_subscription` again and again: `binding` or `topic` of the helper is not the one in `app.yaml`, or two subscriptions
+  have one path.
+- `body_changed` again and again: something in your app changes the body before the helper gets it.
+
+An answer never has a body, and the SDK writes no log line. The reason never names a value of the token or of the body. `onFailure` hears of each request that did not end as
 "done", after the answer, with your own error in `error`. Its message can hold content or personal data: log its `code`.
 When five different events fail one after the other, Ruum sends only one event at a time until one succeeds.
 

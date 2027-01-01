@@ -115,11 +115,25 @@ fn the_token_of_an_event_is_no_call_of_an_api() {
         ("event", json!("heartbeat")),
         (
             "event",
-            json!({ "topic": "orders.created", "binding": "shop" }),
+            json!({ "topic": "orders.created", "binding": "shop", "subscription": "orders.*",
+                    "body_sha256": "0".repeat(64) }),
         ),
     ] {
         assert!(!v.is_valid(&with(event, |e| e[key] = value)), "{key}");
     }
+    // Card EVTBIND: no token of an event without the digest of its body and its subscription.
+    for key in ["id", "topic", "binding", "subscription", "body_sha256"] {
+        let e = with(event, |e| {
+            e["event"].as_object_mut().unwrap().remove(key);
+        });
+        assert!(!v.is_valid(&e), "{key}");
+    }
+    let digest = event["event"]["body_sha256"].as_str().unwrap();
+    for bad in [&digest[1..], &digest.to_uppercase(), ""] {
+        let e = with(event, |e| e["event"]["body_sha256"] = json!(bad));
+        assert!(!v.is_valid(&e), "{bad}");
+    }
+    assert!(v.is_valid(&with(event, |e| e["event"]["subscription"] = json!("orders.*"))));
     assert!(v.is_valid(&with(event, |e| e["sub"] = json!("platform:ruum"))));
     // The other actors are as before, also with a claim of this name: unknown claims are allowed.
     let user = examples.iter().find(|e| e["actor"] == "user").unwrap();
