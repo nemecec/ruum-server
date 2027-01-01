@@ -22,6 +22,7 @@ use ruum_core::telemetry::query::LogQuery;
 use ruum_core::telemetry::{
     ATTR_DUE, ATTR_JOB, ATTR_OUTCOME, ATTR_REASON, ATTR_RUN, ATTR_STATUS, LogOrigin, StoredValue,
 };
+use ruum_runtime_api::Cut;
 use ruum_runtime_api::core_api::{CoreError, CoreResult};
 use ruum_runtime_api::limits::Caps;
 use ruum_runtime_api::scheduler::{HttpJobCore, JobCore, Scheduler, Settings};
@@ -1262,6 +1263,7 @@ async fn a_run_that_did_not_start_is_left_to_another_replica() {
     let core = Arc::new(AlwaysWaking {
         svc: JobService::new(&w.state.services),
         now: next_slot(),
+        started: AtomicUsize::new(0),
         done: AtomicUsize::new(0),
     });
     let scheduler = Scheduler::with_stop(w.rt.clone(), core.clone(), settings(), stopped);
@@ -1279,10 +1281,42 @@ async fn a_run_that_did_not_start_is_left_to_another_replica() {
     assert!(records(&w, &seed).await.is_empty());
 }
 
+/// A run that was claimed just before the stop signal is not started after it. One thread, so the
+/// task of the run begins only when the test waits, after the signal.
+#[tokio::test]
+async fn a_claimed_run_is_not_started_after_the_stop() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "nightly": every_five("/nightly", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (stop, stopped) = stop_pair();
+    let core = Arc::new(AlwaysWaking {
+        svc: JobService::new(&w.state.services),
+        now: next_slot(),
+        started: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+    });
+    let scheduler = Scheduler::with_stop(w.rt.clone(), core.clone(), settings(), stopped);
+    let tasks = scheduler.round().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    stop.stop();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        core.started.load(Ordering::SeqCst),
+        0,
+        "the core is not asked"
+    );
+    assert_eq!(core.done.load(Ordering::SeqCst), 0, "no end is reported");
+    assert!(records(&w, &seed).await.is_empty());
+}
+
 /// The core whose sandboxes never come up.
 struct AlwaysWaking {
     svc: JobService,
     now: OffsetDateTime,
+    started: AtomicUsize,
     done: AtomicUsize,
 }
 
@@ -1292,6 +1326,7 @@ impl JobCore for AlwaysWaking {
         core(self.svc.claim_at(limit, self.now).await)
     }
     async fn start(&self, _: &RunRef) -> CoreResult<StartAnswer> {
+        self.started.fetch_add(1, Ordering::SeqCst);
         Ok(StartAnswer::Wait {
             reason: NotStarted::Starting,
         })
@@ -1336,6 +1371,6 @@ async fn a_runtime_api_that_stops_closes_its_connections() {
         .await
         .expect("the unused connection closes")
         .unwrap();
-    assert_eq!(server.await.unwrap().unwrap(), 0, "nothing is cut");
+    assert_eq!(server.await.unwrap().unwrap(), Cut::default());
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
 }

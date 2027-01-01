@@ -66,7 +66,11 @@ pub enum Role {
 /// all its listeners stand ([`Self::start`]).
 #[derive(Default)]
 pub struct Workers {
-    /// Housekeeping of what this process holds in memory.
+    /// The sweep of the Kubernetes driver (`KubeDriver::sweeps`), which every long-running process
+    /// needs for what it holds itself: it follows the logs of the instances and learns the tokens
+    /// that are taken out of them. The same sweep writes the changed states of instances, deletes
+    /// pods without a record and registers running ones at the egress proxy again; several
+    /// processes may do that side by side.
     own: Vec<BoxFuture<'static, ()>>,
     /// The work of the platform.
     server: Vec<BoxFuture<'static, ()>>,
@@ -84,7 +88,8 @@ impl Workers {
         }
     }
 
-    /// Starts only the housekeeping: the telemetry role, whose platform work the server does.
+    /// Starts only the sweep of the driver: the telemetry role ships the logs that it follows, and
+    /// the server does the other work.
     pub fn start_own(self) {
         for w in self.own {
             tokio::spawn(w);
@@ -800,11 +805,8 @@ pub fn kube_driver(
             .context("the builder's push password")?;
         let (mut bc, identity) = builder_config(k, b, &key, password)?;
         let mut listen = b.channel_listen;
-        if role == Role::Command {
-            // The serving process of this machine holds the configured port.
-            bc.channel_port = COMMAND_CHANNEL_PORT;
-            listen.set_port(COMMAND_CHANNEL_PORT);
-        }
+        bc.channel_port = channel_port(role, bc.channel_port);
+        listen.set_port(channel_port(role, listen.port()));
         let output_max = bc.output_max;
         let max_parallel = u32::try_from(bc.max_parallel).unwrap_or(u32::MAX);
         let builder = Arc::new(
@@ -1157,12 +1159,25 @@ fn builder_config(
 /// process's own. One command at a time on a machine; the network policy of builds allows it.
 const COMMAND_CHANNEL_PORT: u16 = 8098;
 
+/// The port of the build channel of a process: a command leaves the configured one to the serving
+/// process of its machine.
+fn channel_port(role: Role, configured: u16) -> u16 {
+    match role {
+        Role::Command => COMMAND_CHANNEL_PORT,
+        Role::Serve | Role::Telemetry => configured,
+    }
+}
+
 /// Runs `builds` while this process serves the build channel of its builder: a build pod sends to
-/// and reads from the process that made it, and a command has no other listener.
-pub async fn with_build_channel<T>(builds: impl Future<Output = T>) -> anyhow::Result<T> {
-    let b = BUILDER
-        .get()
-        .context("this command needs the Kubernetes builder (RUUM_BUILDER)")?;
+/// and reads from the process that made it, and a command has no other listener. Without a builder
+/// there is no channel, and `builds` says itself what it cannot do.
+pub async fn with_build_channel<T>(
+    builder: Option<&BuildChannel>,
+    builds: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    let Some(b) = builder else {
+        return Ok(builds.await);
+    };
     serving_channel(b.builder.clone(), b.listen, b.tls.clone(), builds).await
 }
 
@@ -1597,6 +1612,16 @@ mod tests {
     async fn a_command_leaves_the_queues_of_the_server_alone(pool: sqlx::PgPool) {
         let options = pool.connect_options();
         workers_of_a_process(options.get_database());
+    }
+
+    /// A command builds beside the server of its machine, and answers also without a builder.
+    #[tokio::test]
+    async fn a_command_has_a_build_channel_of_its_own() {
+        assert_eq!(channel_port(Role::Serve, 8097), 8097);
+        assert_eq!(channel_port(Role::Telemetry, 8097), 8097);
+        assert_eq!(channel_port(Role::Command, 8097), COMMAND_CHANNEL_PORT);
+        let answer = with_build_channel(None, async { "no rebuild" }).await;
+        assert_eq!(answer.unwrap(), "no rebuild");
     }
 
     fn no_kek() -> ruum_core::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>> {

@@ -1537,7 +1537,11 @@ YAML
       bad "$1 may be killed while it stops: pause '${pause:-none}', '$3' s to stop, grace time '${grace:-none}'"
   }
   gl=crates/ruum-gateway/src/lib.rs
-  stops_in_time ruum-gateway "$TMP/gw.yaml" "$(($(secs $gl drain) + $(secs $gl last_writes)))"
+  # The gateway: one second more for the cut (CUT_LIMIT, 0.5 s).
+  stops_in_time ruum-gateway "$TMP/gw.yaml" "$(($(secs $gl drain) + $(secs $gl last_writes) + 1))"
+  # The server: the drain of the chart (RUUM_SHUTDOWN_GRACE_SECONDS), the last meters, the last logs.
+  drain="$(grep -oE 'RUUM_SHUTDOWN_GRACE_SECONDS, value: "[0-9]+"' "$TMP/server.yaml" | grep -oE '[0-9]+')"
+  stops_in_time ruum-server "$TMP/server.yaml" "$((drain + $(secs crates/ruum-core/src/usage/service.rs STOP_LIMIT) + $(secs crates/ruum-server/src/telemetry.rs LAST_LOGS)))"
   stops_in_time ruum-egress "$TMP/eg.yaml" "$(($(secs crates/ruum-egress/src/proxy.rs TUNNEL_DRAIN) + $(secs crates/ruum-egress/src/proxy.rs CLOSE_LIMIT) + $(secs crates/ruum-egress/src/lib.rs COLLECT_LIMIT)))"
   # Settings: every RUUM_* name of the gateway is one the gateway reads, and the required ones
   # are set (crates/ruum-gateway/src/main.rs); the same for the egress proxy (config.rs).

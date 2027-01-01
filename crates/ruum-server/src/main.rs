@@ -234,8 +234,8 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         // The build pod reaches this process, not the server beside it.
-        let healed =
-            wiring::with_build_channel(services.apps.heal_live_image_now(tenant, app)).await;
+        let heal = services.apps.heal_live_image_now(tenant, app);
+        let healed = wiring::with_build_channel(wiring::BUILDER.get(), heal).await;
         // The meters of the build (card I-8).
         services.usage.stop().await;
         return match healed?? {
@@ -291,6 +291,9 @@ async fn main() -> anyhow::Result<()> {
         let listeners = telemetry::bind(&config.telemetry).await?;
         let (receivers, shipping) =
             telemetry::start(&config.telemetry, &services, stop.clone(), listeners).await?;
+        if stop.is_stopped() {
+            return stopped_at_start(Some(shipping)).await;
+        }
         workers.start_own();
         tokio::spawn(
             services
@@ -408,6 +411,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         (None, None)
     };
+    if stop.is_stopped() {
+        return stopped_at_start(shipping).await;
+    }
     let grace = config.shutdown_grace;
     // The rounds of the apps end at the signal: they do not begin again while the open requests
     // take their time.
@@ -635,6 +641,16 @@ async fn main() -> anyhow::Result<()> {
         shipping.finish().await;
     }
     log_drained(&drained?, grace);
+    Ok(())
+}
+
+/// The end of a process whose stop signal came while it started: no worker began, so only the last
+/// logs are left.
+async fn stopped_at_start(shipping: Option<telemetry::Shipping>) -> anyhow::Result<()> {
+    tracing::info!("the stop signal came during the start: nothing begins; bye");
+    if let Some(shipping) = shipping {
+        shipping.finish().await;
+    }
     Ok(())
 }
 

@@ -76,6 +76,7 @@ use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
@@ -556,8 +557,13 @@ async fn handle_inner(
     // drops this handler, but the called app may already act on the request, so the call still
     // ends and its row is still written (review of G-3c, required change 2). The task is
     // bounded: the body timeout, the call's deadline and at most `CALL_DONE_TRIES` core calls.
+    // A process that stops waits for it (`crate::serve_until`).
     let tenant = a.caller.tenant_id;
-    let task = tokio::spawn(finish_call(rt, a, parts, body, call, ticket, resolved_api));
+    let running = Running::one_more(&rt.calls);
+    let task = tokio::spawn(async move {
+        let _running = running;
+        finish_call(rt, a, parts, body, call, ticket, resolved_api).await
+    });
     match task.await {
         Ok(result) => result,
         Err(e) => {
@@ -570,6 +576,31 @@ async fn handle_inner(
             );
             Err(api::unavailable())
         }
+    }
+}
+
+/// How many calls run in this process. A call goes on without its caller, so no connection shows
+/// it.
+#[derive(Default)]
+pub(crate) struct Running(AtomicUsize);
+
+impl Running {
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Counts one call until the answer is dropped (also by a panic).
+    fn one_more(self: &Arc<Self>) -> RunningCall {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        RunningCall(self.clone())
+    }
+}
+
+struct RunningCall(Arc<Running>);
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -105,6 +105,8 @@ pub struct RuntimeApi {
     pub principals: PrincipalCache,
     pub replay: api::ReplaySet,
     pub limiter: Arc<Limiter>,
+    /// The app-to-app calls that run.
+    pub(crate) calls: Arc<internal::Running>,
 }
 
 impl RuntimeApi {
@@ -126,6 +128,7 @@ impl RuntimeApi {
             principals: PrincipalCache::default(),
             replay: api::ReplaySet::default(),
             limiter,
+            calls: Arc::default(),
         }
     }
 
@@ -231,17 +234,27 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
 /// is longer (the chart; `deploy/staging/tests/run.sh` checks it).
 pub const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// What was still open when the time of [`serve_until`] ran out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cut {
+    pub connections: usize,
+    /// App-to-app calls, with or without the connection of their caller.
+    pub calls: usize,
+}
+
 /// [`serve`] until `stop`: then it takes no new connection, an unused one closes, and an open
-/// request may go on for `drain`. Returns how many connections were still open after that.
+/// request may go on for `drain`, and so may an app-to-app call whose caller went away (its row
+/// is written at its end).
 pub async fn serve_until(
     listener: tokio::net::TcpListener,
     rt: Arc<RuntimeApi>,
     stop: Stop,
     drain: std::time::Duration,
-) -> std::io::Result<usize> {
+) -> std::io::Result<Cut> {
     use tower::ServiceExt as _;
     let caps = rt.config.caps;
     let network = rt.network.clone();
+    let calls = rt.calls.clone();
     let app = router(rt);
     let all = Arc::new(tokio::sync::Semaphore::new(caps.connections));
     let peers: Arc<Slots<IpAddr>> = Slots::new();
@@ -322,9 +335,13 @@ pub async fn serve_until(
         });
     }
     drop(listener);
-    let open = || caps.connections - all.available_permits();
+    // A call is counted while its connection is open, so none is missed between the two.
+    let open = || Cut {
+        connections: caps.connections - all.available_permits(),
+        calls: calls.count(),
+    };
     let _ = tokio::time::timeout(drain, async {
-        while open() > 0 {
+        while open() != Cut::default() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })

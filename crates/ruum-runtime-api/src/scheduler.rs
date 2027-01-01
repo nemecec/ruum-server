@@ -323,6 +323,10 @@ impl Scheduler {
     /// Asks the core to start the run until the app is there: the headers of the request. `None`:
     /// this process stops and the run did not start.
     async fn start(&self, run: &RunRef) -> Result<Option<HeaderMap>, NotStarted> {
+        if self.stop.is_stopped() {
+            // The signal came after the claim: nothing asked the core to start it yet.
+            return Ok(None);
+        }
         let end = Instant::now() + self.settings.wake_limit;
         let mut pause = WAKE_RETRY_FIRST;
         loop {

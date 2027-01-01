@@ -1,7 +1,7 @@
 //! The `ruum-runtime-api` binary: the runtime API at `ruum.internal` (card R-3).
 //!
-//! At SIGTERM it takes no new connection and claims no job; open requests and the runs of jobs get
-//! 25 s (`ruum_runtime_api::STOP_DRAIN`).
+//! At SIGTERM it takes no new connection and claims no job; open requests, app-to-app calls whose
+//! caller went away and the runs of jobs get 25 s (`ruum_runtime_api::STOP_DRAIN`).
 //!
 //! Settings (its own; `ruum-server` reads none of them). One that is set but empty or wrong stops
 //! the start with its name:
@@ -168,14 +168,15 @@ async fn run() -> Result<(), String> {
         }
     };
     let serve = async {
-        let open = ruum_runtime_api::serve_until(listener, rt, stop, STOP_DRAIN).await;
-        open.map_err(|e| e.to_string())
+        let cut = ruum_runtime_api::serve_until(listener, rt, stop, STOP_DRAIN).await;
+        cut.map_err(|e| e.to_string())
     };
-    let (open, jobs_ended) = tokio::try_join!(serve, async { Ok::<_, String>(jobs.await) })?;
+    let (cut, jobs_ended) = tokio::try_join!(serve, async { Ok::<_, String>(jobs.await) })?;
     tracing::info!(
-        cut = open,
+        cut = cut.connections,
+        cut_calls = cut.calls,
         jobs_ended,
-        "the runtime API stops; the requests and runs still open are cut"
+        "the runtime API stops; the requests, calls and runs still open are cut"
     );
     Ok(())
 }
