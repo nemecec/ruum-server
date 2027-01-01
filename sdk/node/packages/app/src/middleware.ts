@@ -45,7 +45,8 @@ function deny(res: ServerResponse, reason: string): void {
   res.end(body);
 }
 
-function headerToken(req: IncomingMessage): unknown {
+/** The `Ruum-User` header of a request. */
+export function headerToken(req: IncomingMessage): unknown {
   // Node joins repeated unknown headers with ", ", which is not a valid token: refused.
   const raw = req.headers["ruum-user"];
   return Array.isArray(raw) ? raw.join(", ") : raw;
@@ -72,7 +73,8 @@ async function check(
   return user;
 }
 
-function verifierOf(options: MiddlewareOptions): UserTokenVerifier {
+/** The verifier of the options, or a new one from `config` or the environment. */
+export function verifierOf(options: Pick<MiddlewareOptions, "config" | "verifier" | "allowUnknownActors">): UserTokenVerifier {
   if (options.verifier) return options.verifier;
   const config = options.config ?? configFromEnv();
   const { allowUnknownActors = config.allowUnknownActors ?? false } = options;

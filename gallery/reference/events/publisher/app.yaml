@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://ruum.space/contracts/manifests/app.schema.json
+# Not deployable yet: the deploy refuses an API with `protocol: events` until events are turned on.
+runtime: node22
+start: node server.js
+access: platform
+health:
+  path: /healthz
+bindings:
+  db:
+    node: ../app-db
+    role: edit
+migrations:
+  db: migrations/
+apis:
+  orders:
+    visibility: internal
+    protocol: events
+    spec: ./api/orders.asyncapi.yaml
+    scopes: [orders.read]
+    topics:
+      orders.created:
+        scope: orders.read
+# The handler calls publishWaiting(pool, events.publish), after isOwnJob(user).
+jobs:
+  publish:
+    schedule: "*/5 * * * *"
+    path: /jobs/publish

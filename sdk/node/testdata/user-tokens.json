@@ -41,7 +41,8 @@
         "uMcu8STj-yojnjtNojxyLH5n8uS4FxbpnlIiYA3IG7_0TF6NibaWaU99mrmAK1aBdxuEEJQmZlgLgnHqpRO7BQ"
       ],
       "live": "accept",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "not_an_event"
     },
     {
       "name": "preview",
@@ -71,7 +72,8 @@
         "hnlvoVWK5dpeFb2ZLq7GlxylGlwNv72Ewmo8hcpSZhEaQ9IdS9-TaQ5YUiK0isP2vT2vSBGAI0sSusKdpFRfCQ"
       ],
       "live": "wrong_audience",
-      "preview": "accept"
+      "preview": "accept",
+      "event": "wrong_audience"
     },
     {
       "name": "another app",
@@ -101,7 +103,8 @@
         "3N548KCxA_la-t36bokI144TXcieVn2JOA1h2ElRu5H7dQVv6-___iDlp-GcaQZhzDYL9PjwvbGop3u94YRpDg"
       ],
       "live": "wrong_audience",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "wrong_audience"
     },
     {
       "name": "live audience, preview env",
@@ -131,7 +134,8 @@
         "FoUODXQsfnZBpe4fhZypQH65Au0cUKQDecBzVNFeNLMX0tydSp-qouH7wyLfSdhic_hq9FPjMXJSv8wnfY_LDw"
       ],
       "live": "wrong_env",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "wrong_env"
     },
     {
       "name": "expired",
@@ -161,7 +165,8 @@
         "sfsn7AqTCb0F5PWC1o7uNHxVyU_XMpxMQ0I7MjC67Tnn1-yt2V35u5o0fFx5-CwqK6LN3auC3Hw7M4ZK1XZiBA"
       ],
       "live": "expired",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "expired"
     },
     {
       "name": "exp - iat = 61",
@@ -191,7 +196,8 @@
         "UOr_788BhZc9d3dTzP4TmBTjUMme3XM8y_1GRErtABY_7KKX8giyLz2nsFLBdMgTvrreldilBFy6jrVtvzbHBQ"
       ],
       "live": "lifetime_too_long",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "lifetime_too_long"
     },
     {
       "name": "exp - iat = 60",
@@ -221,7 +227,8 @@
         "U1PM2KL_hN0amVlDOILBrgTw1Gi2kildwGkDnFHoHMLELZvQ0wNbnNtPIDr6Q-j_4UCH1ygEKu99MDXd_BNCAA"
       ],
       "live": "accept",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "not_an_event"
     },
     {
       "name": "unknown actor and sub prefix, with on_behalf_of",
@@ -252,7 +259,8 @@
         "MlA8na_hkwe02F2yuIhBQ8cmpvvbtWyCOnGPDy6wBFqik9FYwCZb4rqDGbgJ_kkj0rVgnMZaESywFGedSa0ECw"
       ],
       "live": "unknown_actor",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "not_an_event"
     },
     {
       "name": "extra claim",
@@ -285,7 +293,8 @@
         "vQsH1mz_9NpihROVzOd85sRHcZI6S9c3Hv6VKCJEL3ht65rCjlxw_tCHCzZnzR-5xErZeOEZ4652NZ-W-FthAg"
       ],
       "live": "accept",
-      "preview": "wrong_audience"
+      "preview": "wrong_audience",
+      "event": "not_an_event"
     },
     {
       "name": "anonymous",
@@ -311,6 +320,7 @@
       ],
       "live": "accept",
       "preview": "wrong_audience",
+      "event": "not_an_event",
       "anonymous": true
     },
     {
@@ -337,6 +347,7 @@
       ],
       "live": "accept",
       "preview": "wrong_audience",
+      "event": "not_an_event",
       "anonymous": true
     },
     {
@@ -363,7 +374,665 @@
       ],
       "live": "accept",
       "preview": "wrong_audience",
+      "event": "not_an_event",
       "anonymous": true
+    },
+    {
+      "name": "event",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudCIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
+        "qLNgFzFNSdKwVpry8n6kXvwWGXkS4lIqB-eS6O8asPtxuA3Q248HOPkMSkhW1mkDdRRRdR-TVFBW0DUUr-ScAg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept"
+    },
+    {
+      "name": "event for a person",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-for-a-person",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        },
+        "on_behalf_of": "pairwise:6f2c9a81d4"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wZXJzb24iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9LCJvbl9iZWhhbGZfb2YiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0In0",
+        "XRLT4xdBp-jclyekd8ZYNm57xNrSBKwUi463TGJwN0f_LOAv986zDqHyQHVwt7aqWUoIHLR-4TF_Jkkm88gSCg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept"
+    },
+    {
+      "name": "event of Ruum itself",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "platform:ruum",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-of-Ruum-itself",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "node.created",
+          "binding": "invoices"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwbGF0Zm9ybTpydXVtIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1vZi1SdXVtLWl0c2VsZiIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJub2RlLmNyZWF0ZWQiLCJiaW5kaW5nIjoiaW52b2ljZXMifX0",
+        "hFGzUMgqUIOL0YIXoj_CrBEye4gULvgSuzhivvhSXDYLCW5bI3Gr9ZcWDRqlgwhvT-kTUp4oe3Th5Bj7k3B7CA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept"
+    },
+    {
+      "name": "event of another issuer",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://other.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-of-another-issuer",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL290aGVyLmV4YW1wbGUiLCJhdWQiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMWYyZTNkNGM1YjdkIiwidHlwIjoiYXBwX3VzZXIiLCJlbnYiOiJsaXZlIiwic3ViIjoiYXBwOjAxOTBiNmM0LWEwMGQtN2NjMS05YTRiLTAwMDAwMDAwMDAwYiIsInRlbmFudCI6ImFjbWUiLCJyb2xlcyI6W10sIm5vZGVfcm9sZXMiOnt9LCJhY3RvciI6ImV2ZW50IiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtZXZlbnQtb2YtYW5vdGhlci1pc3N1ZXIiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
+        "LMV0iS-EC3_Gb-v4uIsY2Q_SVC_XONGJdtQ41UB1aK0_hxKFdCOr3nId3muJ1tNqcOWRsHRaktaGNmJw4TYUAQ"
+      ],
+      "live": "wrong_issuer",
+      "preview": "wrong_issuer",
+      "event": "wrong_issuer"
+    },
+    {
+      "name": "event for another app",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-for-another-app",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYW5vdGhlci1hcHAiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
+        "fsxA6HP29aJMqyRDech8YkAD7FQKhbevE-lK9UDQKAv7y2t_kjNHDMpoiLw6iDMj29sMcVjoOcUTu_-bIgjRCw"
+      ],
+      "live": "wrong_audience",
+      "preview": "wrong_audience",
+      "event": "wrong_audience"
+    },
+    {
+      "name": "event for a preview",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d/preview/0190b6c4-a00d-7cc1-9a4b-0000000000d1",
+        "typ": "app_user",
+        "env": "preview",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-for-a-preview",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QvcHJldmlldy8wMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwZDEiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wcmV2aWV3IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
+        "VLG5etK0-LrFOoCa9IwL10sbuCQ5KnFu6_0yHU_c9kCuBrvhJETPjucaAyxYjep84Jufdke9TCIm4bdbSTw4AQ"
+      ],
+      "live": "wrong_audience",
+      "preview": "unknown_actor",
+      "event": "wrong_audience"
+    },
+    {
+      "name": "event with the env preview",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "preview",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-the-env-preview",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXRoZS1lbnYtcHJldmlldyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
+        "0kPGH40X4l58TMVFiFryWcHdTvvzd2tEBRkMVr1aUbQzUCmc0vg2CDxN8BOpvyUKNsKufuzOd8tgW_27F4KFCA"
+      ],
+      "live": "wrong_env",
+      "preview": "wrong_audience",
+      "event": "wrong_env"
+    },
+    {
+      "name": "event of another type",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_delegated",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-of-another-type",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfZGVsZWdhdGVkIiwiZW52IjoibGl2ZSIsInN1YiI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0ZW5hbnQiOiJhY21lIiwicm9sZXMiOltdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LW9mLWFub3RoZXItdHlwZSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
+        "QIVLd98SDaIxHpQ2VFFCD_XAwBBZQNea3-znuhqZETsgQzDH1NqYU8jbGkdHw01z3QtsakIakTYnySKlWAhVDw"
+      ],
+      "live": "wrong_type",
+      "preview": "wrong_audience",
+      "event": "wrong_type"
+    },
+    {
+      "name": "expired event",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379880,
+        "exp": 1762379940,
+        "jti": "v-expired-event",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk4ODAsImV4cCI6MTc2MjM3OTk0MCwianRpIjoidi1leHBpcmVkLWV2ZW50IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
+        "l506RoDHrjPqJTnczVUQaKwqglTRnjnQGJGzmX7PGtpj7fPl5L237TU6XKAe4Rr65KXa5SJmotKu1CyFsKE5CQ"
+      ],
+      "live": "expired",
+      "preview": "wrong_audience",
+      "event": "expired"
+    },
+    {
+      "name": "event with a long life",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380051,
+        "jti": "v-event-with-a-long-life",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MSwianRpIjoidi1ldmVudC13aXRoLWEtbG9uZy1saWZlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
+        "NQTqobUSsvtJm6zp-Q1UEOwHLNEm6t2KGoNqinm2k8yJjr_A1jJN-U0Gx7K3JYiAha7kaSvVfSuzTYSJPayAAg"
+      ],
+      "live": "lifetime_too_long",
+      "preview": "wrong_audience",
+      "event": "lifetime_too_long"
+    },
+    {
+      "name": "event without the claim event",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-without-the-claim-event"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRob3V0LXRoZS1jbGFpbS1ldmVudCJ9",
+        "SQM-sVzzZ-x6CDazJ3eiH8cQfZUlvQYRAMJYTBA2X817Wr_tOosFU74VI4-0Pp_CtKaXKag7Fh0W5xIHBQxzBA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with a binding that is no name",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-a-binding-that-is-no-name",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "Shop!"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtYmluZGluZy10aGF0LWlzLW5vLW5hbWUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoiU2hvcCEifX0",
+        "5sEbad7lNY1Ajx4Zhwl8jYx1yj0OlYejr6j6oPb2gA5L0JQFSNFn_TNJ5iT5Ep2ZEJvRC91Z1AUa3jt4T2qBBg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with an API",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-an-API",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        },
+        "api": "orders"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWFuLUFQSSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn0sImFwaSI6Im9yZGVycyJ9",
+        "frzjNTCrRDQQPAF8MEorZinkUZpbgyAet8b8xgsL0hNE8Sot5ogt0LhgS44uGfrcleZkAZ_ZJpwaalco7840Cg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with scopes",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-scopes",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        },
+        "scopes": [
+          "orders.read"
+        ]
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXNjb3BlcyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn0sInNjb3BlcyI6WyJvcmRlcnMucmVhZCJdfQ",
+        "_jIio4Zk8Q9XN_P4Ni_viQqIc1jtdOhqxUPGVSLNU4bmuBMPcVgrAU6lUiG-DqqDBDDlEoD-4L3pkDCzRVoGBw"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with a chain",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-a-chain",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        },
+        "chain": [
+          "app:0190b6c4-a00d-7cc1-9a4b-00000000000b"
+        ]
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtY2hhaW4iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9LCJjaGFpbiI6WyJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIl19",
+        "YScFfLGFsfhFpKAM-L0trK5VkByCyB5j9BoNqvOxMD-K01LQbYp6GrALVkq4gv82AQIZIipSc5gz2n2A6FeuBg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with a role",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [
+          "member"
+        ],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-a-role",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciJdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1yb2xlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
+        "y0nZmPvEx_GGjF4lZQjKUtHJi2goO4_bEcp-QZQfhjAROMLjWZv_3TO3MdZJIRsAMC55r_WVmnGrBrsUcPq-BA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event with a node role",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {
+          "db": "edit"
+        },
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-a-node-role",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6eyJkYiI6ImVkaXQifSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1ub2RlLXJvbGUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
+        "EaCi0LVwRx4Hxw1q8EC69k3VIYLgFS3_kEQv8gbsZBvWylU2FxiTNI_5SVrlQ5DPk4NUZ07MtMyMjg_4BhurCA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "event from a person",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "pairwise:6f2c9a81d4",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-from-a-person",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mcm9tLWEtcGVyc29uIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
+        "Qugl6rkMYhth7MV7VEkIwBPcVr36KuXaaSz1mKoMLugn9cyoV_eA7UDxvnZj2NjuWYikhy-Vkv_-Bs6z3wjHCg"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims"
+    },
+    {
+      "name": "call of an API",
+      "gateway_signs": true,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "app",
+        "api": "orders",
+        "scopes": [
+          "orders.read"
+        ],
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-api-call"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiYXBwIiwiYXBpIjoib3JkZXJzIiwic2NvcGVzIjpbIm9yZGVycy5yZWFkIl0sImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWFwaS1jYWxsIn0",
+        "cd2KCj9o_Nqqx5KmKUpIFZA0pVrSpVpoGstE9fdJGjLKCHZUk6AO5A8ogmT8GqGzk4TtQt1Ni0Z6NBtBj1IuCA"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "event": "not_an_event"
+    },
+    {
+      "name": "scheduled job",
+      "gateway_signs": true,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "app",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-job"
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMWYyZTNkNGM1YjdkIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiYXBwIiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtam9iIn0",
+        "SBBreWUqvi4yJoaTs4htzm1z2HllqrWYjq1qu5IVqhfrwgAlCVCAEHgvYFkpjAk2RvJoOfKLJRqEjn7wDpkAAQ"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "event": "not_an_event"
+    },
+    {
+      "name": "visitor with the claim event",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "pairwise:6f2c9a81d4",
+        "tenant": "acme",
+        "roles": [
+          "member",
+          "approver"
+        ],
+        "node_roles": {
+          "db": "edit"
+        },
+        "actor": "user",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-visitor-event",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciIsImFwcHJvdmVyIl0sIm5vZGVfcm9sZXMiOnsiZGIiOiJlZGl0In0sImFjdG9yIjoidXNlciIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LXZpc2l0b3ItZXZlbnQiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
+        "RN7qA40n6v1160yaKKqS1teY06lzdmPzqrJbE93-HpJ0BtizLUztVscAjUh840RWzfLPi8cWv5eoJzmr9AGADg"
+      ],
+      "live": "accept",
+      "preview": "wrong_audience",
+      "event": "not_an_event"
     }
   ]
 }

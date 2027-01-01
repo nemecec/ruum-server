@@ -12,7 +12,8 @@
   "scripts": {
     "build": "tsc -b packages/log packages/app packages/eslint-plugin",
     "test": "npm run build && node --test \"packages/*/dist/test/*.test.js\"",
-    "vectors": "npm run build && node scripts/make-vectors.mjs"
+    "vectors": "npm run build && node scripts/make-vectors.mjs",
+    "vendor": "npm run build && node scripts/vendor.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

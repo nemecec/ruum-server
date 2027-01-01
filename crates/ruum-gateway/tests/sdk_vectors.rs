@@ -69,6 +69,14 @@ fn the_gateway_signs_the_sdk_vectors_byte_for_byte() {
         "exp - iat = 61",
         "extra claim",
         "unknown actor and sub prefix, with on_behalf_of",
+        // Card R-6f1. The core signs events, so the gateway only checks their signature here.
+        "event",
+        "event of another issuer",
+        "event for another app",
+        "event for a preview",
+        "expired event",
+        "call of an API",
+        "scheduled job",
     ] {
         assert!(names.contains(&n), "the vector {n} is in the file");
     }
@@ -118,7 +126,7 @@ fn the_gateway_signs_the_sdk_vectors_byte_for_byte() {
             signed += 1;
         }
     }
-    assert!(signed >= 8, "the gateway signed {signed} vectors");
+    assert!(signed >= 13, "the gateway signed {signed} vectors");
 }
 
 #[test]

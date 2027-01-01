@@ -285,6 +285,8 @@ test("an unknown actor is refused by default; the app can let it in", async () =
   // The other checks come first: a bad token never tells more than its first error.
   await refused(verifier(), token(claims({ actor: "robot", aud: "app:other" })), "wrong_audience");
   assert.equal((await verifier({ allowUnknownActors: true }).verify(later)).actorKnown, false);
+  // An event is no visitor: only `events.receive` takes its token.
+  await refused(verifier({ allowUnknownActors: true }), token(claims({ actor: "event" })), "unknown_actor");
 });
 
 test("an extra claim, an allowed unknown actor and an unknown sub prefix do not change the roles", async () => {

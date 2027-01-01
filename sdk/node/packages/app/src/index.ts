@@ -4,6 +4,7 @@
  * - {@link verifyUserToken} and {@link UserTokenVerifier}: the check of the `Ruum-User` token.
  * - {@link ruumUser} (Express) and {@link withRuumUser} (`node:http`): put the verified user on the request.
  * - {@link isOwnJob}: whether a request is a scheduled job of the app itself.
+ * - {@link events}: publish an event, and receive events safely (not turned on yet).
  * - {@link readWorkloadToken} and {@link runtimeFetch}: the app's own token for `ruum.internal`.
  *
  * Dev mode is in `@ruum/app/dev` and the `ruum-dev-token` CLI.
@@ -20,6 +21,7 @@ export {
   configFromEnv,
   isOwnJob,
   verifyUserToken,
+  type EventToken,
   type RefusalReason,
   type RuumUser,
   type VerifierConfig,
@@ -34,6 +36,18 @@ export {
   type Jwks,
   type KeySetOptions,
 } from "./keys.js";
+export {
+  DropEventError,
+  EventPublishError,
+  MAX_EVENT_BYTES,
+  RetryEventError,
+  events,
+  type EventFailure,
+  type PublishOptions,
+  type PublishedEvent,
+  type ReceiveOptions,
+  type RuumEvent,
+} from "./events.js";
 export { ruumUser, withRuumUser, type MiddlewareOptions, type RequestWithUser } from "./middleware.js";
 export {
   DEFAULT_TOKEN_FILE,

@@ -25,6 +25,10 @@ export interface MiddlewareOptions {
     /** A verifier to share between helpers. Default: one made from `config`. */
     verifier?: UserTokenVerifier;
 }
+/** The `Ruum-User` header of a request. */
+export declare function headerToken(req: IncomingMessage): unknown;
+/** The verifier of the options, or a new one from `config` or the environment. */
+export declare function verifierOf(options: Pick<MiddlewareOptions, "config" | "verifier" | "allowUnknownActors">): UserTokenVerifier;
 /**
  * Express (or Connect) middleware. Puts the user on `req.ruumUser`, or answers `401`.
  * The configuration is read when the middleware is made, so a missing `RUUM_ISSUER`,

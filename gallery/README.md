@@ -15,7 +15,8 @@ every signed-in person and agent reads them with `listTemplates` and `getTemplat
 | `issue-error` | issue | The fields of the issues that monitoring opens for a new error |
 
 `reference/app-yaml.md` is the `app.yaml` reference, generated from
-`contracts/manifests/app.schema.json`.
+`contracts/manifests/app.schema.json`. `reference/events/` shows how an app will publish and receive events. Events
+are not turned on yet, so it is no template.
 
 ## Add a template (self-hosting)
 
