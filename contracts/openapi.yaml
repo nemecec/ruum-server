@@ -5642,9 +5642,14 @@ paths:
         `Retry-After`). Nothing changes in either case. Static deployments are not affected.
 
         A space has a limit of always-on apps (`resources.min_instances` above 0 in app.yaml). A
-        publish or a rollback that adds one too many is `403 plan_limit_reached`
+        publish that adds one too many is `403 plan_limit_reached`
         (`error.details.limit` `always_on_apps`, with the number in `max`), also for an agent before a
-        person is asked. An app whose live version is always on already does not add one.
+        person is asked. An app whose live version is always on already does not add one. A rollback
+        goes through: when other apps have every place, the app sleeps when nobody uses it, and its
+        status says `always_on_waiting`. A release of an always-on app can be `409 conflict` with
+        `error.details.reason` `space_busy` and `Retry-After`. Then nothing went live; send the same
+        call again. An agent's approval is used by that answer, as by every release that fails after it
+        began: the agent sends the call without `approval_id` and asks a person again.
 
         A rollback to a published `node22` version whose image is lost does not need a new
         preview (card APP-HEAL): the platform rebuilds the image from the stored source of the
@@ -11414,7 +11419,7 @@ components:
           $ref: '#/components/schemas/AppState'
         reason:
           type: [string, 'null']
-          description: A snake_case reason, for example `no_deployment`, `error_rate_high`, `blocked_by_admin`; `always_on_waiting` and `always_on_backoff` say why an always-on app (`resources.min_instances` in app.yaml) does not run now.
+          description: A snake_case reason, for example `no_deployment`, `error_rate_high`, `blocked_by_admin`; `always_on_waiting` and `always_on_backoff` say why an always-on app (`resources.min_instances` in app.yaml) does not run now. Without `edit`, the state and the message say no more than the reason.
         message:
           type: [string, 'null']
           description: A short text for people. It never holds log lines.

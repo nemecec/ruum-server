@@ -13,7 +13,8 @@
 //! - **Which apps are kept.** The plan of the workspace must allow it, and only the first
 //!   [`KeeperSettings::per_workspace`] of its always-on apps that may run are kept, oldest first. This is
 //!   asked in every round and again right before a start. So a restore, a rollback or a smaller plan does
-//!   not go around the limit. An app that may not run now takes no place. Previews are never kept.
+//!   not go around the limit. An app that may not run now takes no place. Previews are never kept. An app
+//!   that a rollback made always on while another one had the place waits behind it.
 //!   [`crate::apps::limits::AlwaysOnPlaces`] is the same rule for the counts of the store.
 //! - **One instance.** There is no lock between the servers. A touch can come twice without harm, and a
 //!   start goes through the flight and the shared slot of the directory, as a request does.
@@ -27,6 +28,10 @@
 //! - **The end of the server** ([`Rounds`]): no round and no start begins after the stop signal, also no
 //!   start that waited for its turn. A start that runs may end within the grace time, also one that
 //!   goes on without its turn. The keeper of another server, or of the next one, goes on.
+//! - **At most [`KeeperSettings::together`] starts that go on in a process**, with and without a turn. Each
+//!   holds its place to its end, which the limit of a flight gives (about a minute). While every place is
+//!   taken, no start of an always-on app begins here. The apps wait in the order in which they came, and
+//!   each is asked again when its place comes. Visitors start an app as before, and so do the other servers.
 //! - **An error of the store or the runtime** decides nothing for that workspace in this round.
 //!
 //! A pod on a lost node counts as running until Kubernetes deletes it and its time has passed; then the
@@ -45,7 +50,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -90,6 +95,8 @@ pub struct KeeperSettings {
     pub starts: usize,
     /// How long a start keeps its turn. A slower one goes on, and the next app has the turn.
     pub turn: Duration,
+    /// Starts that go on in this process, the ones without a turn too.
+    pub together: usize,
     /// Always-on apps of one workspace.
     pub per_workspace: usize,
 }
@@ -104,6 +111,7 @@ impl KeeperSettings {
             unhealthy_for: Duration::from_secs(300).min(idle / 2),
             starts: 5,
             turn: Duration::from_secs(10),
+            together: 20,
             per_workspace: super::limits::ALWAYS_ON_APPS,
         }
     }
@@ -133,6 +141,7 @@ struct Inner {
     settings: KeeperSettings,
     starts: Semaphore,
     rounds: Rounds,
+    together: Arc<Semaphore>,
     apps: Mutex<HashMap<AlwaysOn, Memory>>,
 }
 
@@ -155,6 +164,7 @@ impl Keeper {
                 directory,
                 plan,
                 starts: Semaphore::new(settings.starts),
+                together: Arc::new(Semaphore::new(settings.together)),
                 settings,
                 rounds,
                 apps: Mutex::default(),
@@ -264,7 +274,13 @@ impl Inner {
         if !(self.plan)(first.tenant_id).await? {
             return Ok(chosen);
         }
-        for app in apps {
+        let mut apps = apps.to_vec();
+        if let Some(places) = self.store().always_on_places(first.tenant_id).await? {
+            // The order of the store, which counts by it.
+            let turn = |a: &AlwaysOn| places.apps.iter().position(|p| p.0 == a.app_id);
+            apps.sort_by_key(|a| turn(a).unwrap_or(usize::MAX));
+        }
+        for app in &apps {
             if chosen.len() >= self.settings.per_workspace {
                 break;
             }
@@ -284,9 +300,18 @@ impl Inner {
 
     /// Whether `app` is still one that is kept.
     async fn still_chosen(&self, app: AlwaysOn) -> Result<bool> {
-        let first = Some((app.tenant_id, NodeId(Uuid::nil())));
-        let mut apps = self.store().always_on_apps(first, PAGE).await?;
-        apps.retain(|a| a.tenant_id == app.tenant_id);
+        // Every page: the app that the store keeps can be the last one by its ID.
+        let mut after = (app.tenant_id, NodeId(Uuid::nil()));
+        let mut apps = Vec::new();
+        loop {
+            let page = self.store().always_on_apps(Some(after), PAGE).await?;
+            let read = page.len();
+            apps.extend(page.into_iter().filter(|a| a.tenant_id == app.tenant_id));
+            match apps.last() {
+                Some(l) if read == PAGE as usize && l.app_id > after.1 => after.1 = l.app_id,
+                _ => break,
+            }
+        }
         Ok(self.choose(&apps).await?.contains(&app))
     }
 
@@ -386,20 +411,29 @@ impl Inner {
         let turn = Turn(self.clone(), app);
         tokio::spawn(async move {
             let me = &turn.0;
+            // The place first: who waits for one keeps no turn from the others.
+            let place = me.together.clone().acquire_owned().await;
+            let place = place.expect("never closed");
             let _permit = me.starts.acquire().await.expect("never closed");
             // Counted from here: the server waits for a start that runs, not for one in the queue.
             let Some(working) = me.rounds.begin() else {
                 return;
             };
-            if let Err(e) = me.start(app, working).await {
+            if let Err(e) = me.start(app, place, working).await {
                 tracing::warn!(target: "ruum::apps", tenant = %app.tenant_id, app = %app.app_id, error = %e, "an always-on app cannot be started now; the next round tries again");
             }
         });
     }
 
     /// Starts `app`, or replaces its unhealthy instance. It waited for its turn, so everything is asked
-    /// again. `working` counts the start to its end, also after its turn.
-    async fn start(self: &Arc<Self>, app: AlwaysOn, working: Working) -> Result<()> {
+    /// again. `place`: of [`KeeperSettings::together`], held until the start ends. `working` counts the
+    /// start to its end, also after its turn.
+    async fn start(
+        self: &Arc<Self>,
+        app: AlwaysOn,
+        place: OwnedSemaphorePermit,
+        working: Working,
+    ) -> Result<()> {
         if !self.still_chosen(app).await? {
             return Ok(());
         }
@@ -418,8 +452,13 @@ impl Inner {
             }
             _ => return Ok(()),
         }
-        // In a task of its own: a slow start goes on when its turn ends.
-        struct Starting(Arc<Inner>, AlwaysOn);
+        // In a task of its own: a slow start goes on when its turn ends. What must last as long as the
+        // start belongs in here.
+        struct Starting(
+            Arc<Inner>,
+            AlwaysOn,
+            #[allow(dead_code)] OwnedSemaphorePermit,
+        );
         impl Drop for Starting {
             fn drop(&mut self) {
                 let mut apps = self.0.apps.lock().unwrap_or_else(|e| e.into_inner());
@@ -429,7 +468,7 @@ impl Inner {
             }
         }
         self.with(app, |m| m.starting = true);
-        let starting = Starting(self.clone(), app);
+        let starting = Starting(self.clone(), app, place);
         let start = tokio::spawn(async move {
             let _working = working;
             let me = &starting.0;
@@ -559,6 +598,7 @@ mod tests {
             unhealthy_for: s(300),
             starts: 5,
             turn: s(10),
+            together: 20,
             per_workspace: 1,
         };
         assert_eq!(numbers, want);
@@ -601,6 +641,53 @@ mod tests {
             Rounds::default(),
         );
         assert_eq!(keeper.inner.choose(&apps).await.unwrap(), apps[..1]);
+    }
+
+    /// The app that the store keeps is the last of more than one page by its ID.
+    #[tokio::test]
+    async fn the_kept_app_is_found_on_every_page() {
+        use crate::apps::store::ReleaseKind::{Publish, Rollback};
+        let store = Arc::new(MemoryAppStore::new(None));
+        store.set_always_on(Some(conformance::always_on_plans()));
+        let who = (TenantId::new(), UserId::new());
+        let mut ids: Vec<NodeId> = (0..=PAGE).map(|_| NodeId::new()).collect();
+        ids.sort();
+        ids.reverse();
+        let mut apps = Vec::new();
+        for (i, app_id) in ids.into_iter().enumerate() {
+            store
+                .insert_app(
+                    &conformance::ctx(who.0, who.1),
+                    conformance::app(app_id, &format!("page-{i}")),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            // The newest one publishes first. The others come back by a rollback, and wait.
+            let kind = if i == 0 { Publish } else { Rollback };
+            let deployment_id = conformance::live_release(&*store, who, app_id, None, kind, 1)
+                .await
+                .unwrap();
+            apps.push(AlwaysOn {
+                tenant_id: who.0,
+                app_id,
+                deployment_id,
+            });
+        }
+        let driver = MemoryDriver::new(MemoryRegistry::new(), Arc::new(MemoryUsage::new()));
+        let directory = SandboxDirectory::new(
+            RunGate::uncapped(store),
+            Arc::new(driver),
+            Arc::new(|_| None),
+        );
+        let keeper = Keeper::new(
+            directory,
+            Arc::new(|_| Box::pin(async { Ok(true) })),
+            KeeperSettings::for_idle(Duration::from_secs(900)),
+            Rounds::default(),
+        );
+        assert!(keeper.inner.still_chosen(apps[0]).await.unwrap());
+        assert!(!keeper.inner.still_chosen(apps[1]).await.unwrap());
     }
 
     /// Only the plan of a team allows it.

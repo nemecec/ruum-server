@@ -2084,7 +2084,7 @@ impl AppService {
                 .store
                 .always_on_standing(ctx.tenant, node.id, deployment, d.config.limits.sandboxes)
                 .await?;
-            if let Some((state, reason, message)) = always_on_status(standing) {
+            if let Some((state, reason, message)) = always_on_status(standing, edit) {
                 status.state = state;
                 status.reason = Some(reason.into());
                 status.message = Some(message.into());
@@ -2245,10 +2245,28 @@ fn app_status(
 /// the text of its status. `None`: it runs. It never names another app, because the reader may not see
 /// that one. The waits that only one server process knows (a start that failed, an instance that stays
 /// unhealthy) read as "starts soon".
+///
+/// Without `edit` the reader gets the reason and one text for it. The state follows from the reason too:
+/// nothing says what other apps do, what the plan is, or whether the space is full.
 fn always_on_status(
     standing: Option<limits::AlwaysOnStanding>,
+    edit: bool,
 ) -> Option<(ProviderState, &'static str, &'static str)> {
     use ProviderState::{Degraded, Ready};
+    if !edit {
+        return always_on_status(standing, true).map(|(_, reason, _)| match reason {
+            "always_on_backoff" => (
+                Degraded,
+                reason,
+                "The app does not run now. It starts again after a wait.",
+            ),
+            _ => (
+                Ready,
+                reason,
+                "The app may sleep now. It starts when somebody opens it.",
+            ),
+        });
+    }
     const WAITING: &str = "always_on_waiting";
     let Some(s) = standing else {
         return Some((
@@ -2380,6 +2398,7 @@ mod always_on_tests {
             last_restart: None,
             ..down
         };
+        let mut texts = std::collections::HashMap::new();
         for (standing, want) in [
             (None, Some((Ready, "always_on_waiting", "server"))),
             (Some(up), None),
@@ -2420,13 +2439,26 @@ mod always_on_tests {
                 Some((Ready, "always_on_waiting", "plan")),
             ),
         ] {
-            let got = always_on_status(standing);
+            let got = always_on_status(standing, true);
             let same = match (got, want) {
                 (None, None) => true,
                 (Some(g), Some(w)) => (g.0, g.1) == (w.0, w.1) && g.2.contains(w.2),
                 _ => false,
             };
             assert!(same, "{standing:?}: {got:?}, not {want:?}");
+            // Without `edit`: one answer for each reason, whatever the others do.
+            let read = always_on_status(standing, false);
+            assert_eq!(read.map(|r| r.1), want.map(|w| w.1), "{standing:?}");
+            if let Some((state, reason, text)) = read {
+                let crashed = reason == "always_on_backoff";
+                assert_eq!(state, if crashed { Degraded } else { Ready });
+                assert!(
+                    !["plan", "space", "place", "other", "server"]
+                        .iter()
+                        .any(|w| text.to_lowercase().contains(w))
+                );
+                assert_eq!(*texts.entry(reason).or_insert(text), text);
+            }
         }
     }
 }

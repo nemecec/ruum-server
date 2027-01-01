@@ -4547,7 +4547,7 @@ async fn only_live_server_apps_are_always_on(h: &dyn Harness) {
 /// The plans of [`Harness::smaller_plan`] for the memory store.
 static SMALL_PLANS: std::sync::Mutex<Vec<TenantId>> = std::sync::Mutex::new(Vec::new());
 
-fn always_on_plans() -> crate::apps::keeper::PlanAllows {
+pub(crate) fn always_on_plans() -> crate::apps::keeper::PlanAllows {
     std::sync::Arc::new(|t| {
         let small = SMALL_PLANS.lock().unwrap().contains(&t);
         Box::pin(async move { Ok(!small) })
@@ -4705,11 +4705,13 @@ async fn an_always_on_app_has_one_place_of_its_own(h: &dyn Harness) {
     assert!(waits.allowed && !waits.kept, "{waits:?}");
     // It asked for it already, so its next version adds nothing.
     let b3 = release(t, u, b, Some(b2), publish, one()).await.unwrap();
-    // A rollback counts like a publish.
     let b4 = release(t, u, b, Some(b3), publish, serde_json::json!(0))
         .await
         .unwrap();
-    refused(release(t, u, b, Some(b4), rollback, one()).await);
+    refused(release(t, u, b, Some(b4), publish, one()).await);
+    // A rollback goes through (card ALWAYSON2), and the limit holds: it is not kept.
+    release(t, u, b, Some(b4), rollback, one()).await.unwrap();
+    assert_eq!(kept().await, [a]);
 
     // A smaller plan keeps none, and an old version comes back all the same.
     h.smaller_plan(t).await;
@@ -4726,6 +4728,156 @@ async fn an_always_on_app_has_one_place_of_its_own(h: &dyn Harness) {
     // Now each instance counts for itself: two of `a` and two previews.
     assert_eq!(preview(2, 4).await.unwrap(), Admission::Full { limit: 4 });
     assert_eq!(preview(2, 5).await.unwrap(), Admission::Admitted);
+    s.set_always_on(None);
+}
+
+/// The manifest of a server app that asks for `min` instances.
+fn asks(min: u32) -> Option<Value> {
+    Some(serde_json::json!({ "runtime": "node22", "resources": { "min_instances": min } }))
+}
+
+pub(crate) async fn live_release(
+    s: &dyn AppStore,
+    (t, u): (TenantId, UserId),
+    app: NodeId,
+    expected_live: Option<Uuid>,
+    kind: ReleaseKind,
+    min: u32,
+) -> Result<Uuid> {
+    let mut d = deployment(app, Environment::Live, DeploymentState::Live);
+    d.manifest = asks(min);
+    let r = Release {
+        kind,
+        expected_live,
+        restored_from: None,
+        rollback_of: None,
+        approval_id: None,
+        migrations_applied: 0,
+        rollback: None,
+    };
+    Ok(s.release(&ctx(t, u), d, r).await?.deployment.id)
+}
+
+/// Apps of one tenant, the oldest first.
+async fn apps_of(h: &dyn Harness, (t, u): (TenantId, UserId), n: usize) -> Vec<NodeId> {
+    let mut apps = Vec::new();
+    for _ in 0..n {
+        let node = h.app_node(t, u).await;
+        h.store()
+            .insert_app(&ctx(t, u), app(node, &unique("turn")))
+            .await
+            .unwrap()
+            .unwrap();
+        apps.push(node);
+    }
+    apps.sort();
+    apps
+}
+
+/// A rollback to an always-on version while a newer app has the place (card ALWAYSON2): it goes through, and
+/// the newer app keeps the place, whatever the older one releases next.
+async fn a_rollback_to_an_always_on_version_waits_its_turn(h: &dyn Harness) {
+    use ReleaseKind::{Publish, Rollback};
+    let s = h.store();
+    s.set_always_on(Some(always_on_plans()));
+    let who = h.tenant().await;
+    let t = who.0;
+    let apps = apps_of(h, who, 3).await;
+    let (a, b, c) = (apps[0], apps[1], apps[2]);
+    let kept = || async { s.always_on_places(t).await.unwrap().unwrap().kept() };
+    let release = |app, live, kind, min| live_release(s, who, app, live, kind, min);
+
+    let a1 = release(a, None, Publish, 1).await.unwrap();
+    // A rollback of the app that has the place does not lose it.
+    let a2 = release(a, Some(a1), Rollback, 1).await.unwrap();
+    let c1 = release(c, None, Publish, 0).await.unwrap();
+    let c2 = release(c, Some(c1), Rollback, 1).await.unwrap();
+    assert_eq!(kept().await, [a]);
+    let a3 = release(a, Some(a2), Publish, 0).await.unwrap();
+    // The place is free: the app that waited has it, and then the oldest app does not take it.
+    assert_eq!(kept().await, [c]);
+    let a4 = release(a, Some(a3), Rollback, 1).await.unwrap();
+    assert_eq!(kept().await, [c]);
+    let waits = s.always_on_standing(t, a, a4, 9).await.unwrap().unwrap();
+    assert!(waits.allowed && !waits.kept, "{waits:?}");
+    // The next version of the one that waits, and of the one that has the place, change nothing.
+    let a5 = release(a, Some(a4), Publish, 1).await.unwrap();
+    assert_eq!(kept().await, [c]);
+    let c3 = release(c, Some(c2), Publish, 1).await.unwrap();
+    assert_eq!(kept().await, [c]);
+    // A third one waits behind the one that waited first, also when it is older.
+    release(b, None, Rollback, 1).await.unwrap();
+    release(a, Some(a5), Rollback, 1).await.unwrap();
+    release(c, Some(c3), Publish, 0).await.unwrap();
+    assert_eq!(kept().await, [a]);
+
+    // A server without the setting writes the same: the older app rolls back there and waits.
+    let who = h.tenant().await;
+    let apps = apps_of(h, who, 2).await;
+    let release = |app, live, kind, min| live_release(s, who, app, live, kind, min);
+    release(apps[1], None, Publish, 1).await.unwrap();
+    s.set_always_on(None);
+    release(apps[0], None, Rollback, 1).await.unwrap();
+    s.set_always_on(Some(always_on_plans()));
+    let places = s.always_on_places(who.0).await.unwrap().unwrap();
+    assert_eq!(places.kept(), [apps[1]]);
+    s.set_always_on(None);
+}
+
+/// Publishes that are faster than the end of the old versions (card ALWAYSON2): next to the other sandboxes,
+/// at most the live version and one old one run on the place of the app.
+async fn fast_publishes_run_at_most_two_versions_on_one_place(h: &dyn Harness) {
+    use ReleaseKind::Publish;
+    let s = h.store();
+    s.set_always_on(Some(always_on_plans()));
+    let who = h.tenant().await;
+    let t = who.0;
+    let apps = apps_of(h, who, 2).await;
+    let long = std::time::Duration::from_secs(600);
+    let admit = |id, env, limit| s.admit_sandbox(t, id, env, limit, long);
+    let (live, preview) = (Environment::Live, Environment::Preview);
+    let (yes, full) = (Admission::Admitted, |limit| Admission::Full { limit });
+    let mut previews = Vec::new();
+    for _ in 0..2 {
+        let d = deployment(apps[1], preview, DeploymentState::Ready);
+        let row = s.insert_deployment(&ctx(t, who.1), d).await.unwrap();
+        previews.push(row.id);
+    }
+    // The limit is 2: one preview and the always-on app.
+    assert_eq!(admit(previews[0], preview, 2).await.unwrap(), yes);
+    let v1 = live_release(s, who, apps[0], None, Publish, 1)
+        .await
+        .unwrap();
+    assert_eq!(admit(v1, live, 2).await.unwrap(), yes);
+    let v2 = live_release(s, who, apps[0], Some(v1), Publish, 1)
+        .await
+        .unwrap();
+    assert_eq!(admit(v2, live, 2).await.unwrap(), yes);
+    let v3 = live_release(s, who, apps[0], Some(v2), Publish, 1)
+        .await
+        .unwrap();
+    // Two old ones run: the third one waits for the end of one, also as a claim.
+    assert_eq!(admit(v3, live, 2).await.unwrap(), full(2));
+    let standing = |limit| s.always_on_standing(t, apps[0], v3, limit);
+    assert!(standing(2).await.unwrap().unwrap().full);
+    assert!(!standing(3).await.unwrap().unwrap().full);
+    let claim = SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: long,
+        replaces: None,
+        abandoned: None,
+    };
+    assert_eq!(
+        s.claim_sandbox_slot_within(t, v3, live, claim, 2, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Full { limit: 2 }
+    );
+    // In a larger space the second old one takes a place from the others.
+    assert_eq!(admit(v3, live, 3).await.unwrap(), yes);
+    assert_eq!(admit(previews[1], preview, 3).await.unwrap(), full(3));
+    assert_eq!(admit(previews[1], preview, 4).await.unwrap(), yes);
     s.set_always_on(None);
 }
 
@@ -4766,6 +4918,8 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     only_live_deployments_have_jobs(h).await;
     only_live_server_apps_are_always_on(h).await;
     an_always_on_app_has_one_place_of_its_own(h).await;
+    a_rollback_to_an_always_on_version_waits_its_turn(h).await;
+    fast_publishes_run_at_most_two_versions_on_one_place(h).await;
     version_retention_keeps_live_and_last_ten_and_marks_reclaimed(h).await;
     the_last_versions_are_the_last_ones_that_were_live(h).await;
     a_request_of_a_server_that_is_behind_keeps_its_version(h).await;
@@ -7910,6 +8064,138 @@ pub(crate) mod tests {
         for plan in [late, first] {
             assert!(plan.contains("app_deployments_always_on_idx"), "{plan}");
             assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
+        }
+    }
+
+    /// A release that is counted waits a short time for the lock of the space, before it locks any row of
+    /// its own, and then a short time for the app's row (card ALWAYSON2). Both ends are an answer that one
+    /// can repeat.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_counted_release_waits_shortly_and_first_for_the_space(pool: sqlx::PgPool) {
+        use crate::apps::store::postgres::workspace_limit_key;
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        h.store.set_always_on(Some(always_on_plans()));
+        let who = pg_tenant(&pool).await;
+        let app = apps_of(&h, who, 1).await[0];
+        let release = |live| live_release(&h.store, who, app, live, ReleaseKind::Publish, 1);
+        let busy = |r: Result<Uuid>| {
+            let e = r.expect_err("busy").to_api();
+            assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+            assert_eq!(e.details.as_deref().unwrap()["reason"], "space_busy");
+            assert!(e.retry_after.is_some());
+        };
+        let app_row = "select 1 from apps where node_id = $1 for update nowait";
+
+        let mut space = pg_system(&pool).await;
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(workspace_limit_key("sandboxes", who.0))
+            .execute(&mut *space)
+            .await
+            .unwrap();
+        let begun = std::time::Instant::now();
+        let (r, ()) = tokio::join!(release(None), async {
+            // It waits now, and nobody waits for it.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let mut other = pg_system(&pool).await;
+            sqlx::query(app_row)
+                .bind(app)
+                .execute(&mut *other)
+                .await
+                .expect("the release holds no row while it waits for the space");
+        });
+        busy(r);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(6));
+        space.rollback().await.unwrap();
+
+        let mut row = pg_system(&pool).await;
+        sqlx::query(app_row)
+            .bind(app)
+            .execute(&mut *row)
+            .await
+            .unwrap();
+        busy(release(None).await);
+        row.rollback().await.unwrap();
+        let live = release(None)
+            .await
+            .expect("the same call goes through later");
+
+        // The writes after the decision have a limit too: the release holds the lock of the space.
+        let mut row = pg_system(&pool).await;
+        sqlx::query("select 1 from app_deployments where id = $1 for update nowait")
+            .bind(live)
+            .execute(&mut *row)
+            .await
+            .unwrap();
+        let wait = std::time::Duration::from_secs(9);
+        let answer = tokio::time::timeout(wait, release(Some(live))).await;
+        busy(answer.expect("the write does not wait for ever"));
+        row.rollback().await.unwrap();
+        release(Some(live)).await.expect("and so does this one");
+    }
+
+    /// Card ALWAYSON2: what the reads of the always-on apps cost at an admission. Not a check: run it by
+    /// name with `--ignored --nocapture` on a machine without other work, and read the numbers.
+    #[sqlx::test(migrations = "../../migrations")]
+    #[ignore = "a measurement"]
+    async fn postgres_measures_an_admission(pool: sqlx::PgPool) {
+        const ROUNDS: usize = 1000;
+        let s = PgAppStore::new(pool.clone());
+        let h = Pg {
+            store: s.clone(),
+            pool: pool.clone(),
+        };
+        let long = std::time::Duration::from_secs(600);
+        // `all`: every app asks, which only rollbacks can reach. Each app has 20 older versions.
+        for (n, all) in [
+            (1, false),
+            (10, false),
+            (200, false),
+            (10, true),
+            (200, true),
+        ] {
+            let who = pg_tenant(&pool).await;
+            let apps = apps_of(&h, who, n).await;
+            let mut live = Vec::new();
+            for (i, app) in apps.iter().enumerate() {
+                let mut last = None;
+                let min = u32::from(all || i == 0);
+                for _ in 0..21 {
+                    let id = live_release(&s, who, *app, last, ReleaseKind::Rollback, min);
+                    last = Some(id.await.unwrap());
+                }
+                live.push(last.unwrap());
+            }
+            sqlx::query("analyze").execute(&pool).await.unwrap();
+            // Three sandboxes run; the live version of the first app asks again and again.
+            for id in live.iter().take(3) {
+                s.admit_sandbox(who.0, *id, Environment::Live, 999, long)
+                    .await
+                    .unwrap();
+            }
+            for on in [false, true, false, true] {
+                s.set_always_on(on.then(always_on_plans));
+                let mut took = Vec::new();
+                for _ in 0..ROUNDS {
+                    let t0 = std::time::Instant::now();
+                    s.admit_sandbox(who.0, live[0], Environment::Live, 999, long)
+                        .await
+                        .unwrap();
+                    took.push(t0.elapsed().as_micros());
+                }
+                took.sort_unstable();
+                println!(
+                    "MEASURED apps={n} asking={} setting={} p50={}us p95={}us p99={}us",
+                    if all { n } else { 1 },
+                    if on { "on" } else { "off" },
+                    took[ROUNDS / 2],
+                    took[ROUNDS * 95 / 100],
+                    took[ROUNDS * 99 / 100],
+                );
+            }
+            s.set_always_on(None);
         }
     }
 

@@ -839,13 +839,12 @@ impl AppService {
         app: NodeId,
         manifest: Option<&Value>,
         kind: ReleaseKind,
-        automatic: bool,
     ) -> Result<()> {
         if !super::keeper::asks_always_on(manifest) {
             return Ok(());
         }
         match self.deps.store.always_on_places(tenant).await? {
-            Some(places) => places.admit_release(app, kind, automatic),
+            Some(places) => places.admit_release(app, kind),
             None => Ok(()),
         }
     }
@@ -1307,7 +1306,7 @@ impl AppService {
                 self.check_live_secrets(ctx.tenant, app, m).await?;
             }
             // Nobody is asked to approve what the limit refuses.
-            self.check_always_on(ctx.tenant, app, dep.manifest.as_ref(), kind, false)
+            self.check_always_on(ctx.tenant, app, dep.manifest.as_ref(), kind)
                 .await?;
             let approval = self
                 .request_approval(ctx, &row, &dep, req.force, public_url)
@@ -1706,14 +1705,8 @@ impl AppService {
         let mut features = self.deploy_features();
         features.always_on |= kind == ReleaseKind::Rollback;
         fail_closed(&manifest, features)?;
-        self.check_always_on(
-            ctx.tenant,
-            app.node_id,
-            Some(&manifest),
-            kind,
-            auto.is_some(),
-        )
-        .await?;
+        self.check_always_on(ctx.tenant, app.node_id, Some(&manifest), kind)
+            .await?;
         if kind == ReleaseKind::Rollback && !force {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;

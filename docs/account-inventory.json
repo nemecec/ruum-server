@@ -69,7 +69,7 @@
       "columns": {
         "embedded": ["archive_chunks", "archive_hash", "check_result", "draft", "image_digest", "label", "manifest", "migrations", "source_files", "stages"],
         "id": ["created_by", "created_obo"],
-        "none": ["app_node_id", "approval_id", "archive_size", "artifacts_reclaimed_at", "created_at", "created_kind", "environment", "expires_at", "id", "image_delete_failed_at", "image_swept_at", "image_unkept_at", "last_request_at", "published_at", "published_from", "run_lease_until", "short_id", "source_kind", "source_node_id", "source_version_id", "state", "tenant_id", "version_id"]
+        "none": ["always_on_waits_since", "app_node_id", "approval_id", "archive_size", "artifacts_reclaimed_at", "created_at", "created_kind", "environment", "expires_at", "id", "image_delete_failed_at", "image_swept_at", "image_unkept_at", "last_request_at", "published_at", "published_from", "run_lease_until", "short_id", "source_kind", "source_node_id", "source_version_id", "state", "tenant_id", "version_id"]
       }
     },
     "app_domains": {

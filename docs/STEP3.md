@@ -1221,7 +1221,7 @@ an hour, and a space at most 500 (`429 rate_limited`), as for share mails.
 valid is a `400`. Before each later page the caller must still be an admin. The whole export ends after 10
 minutes; the client then sees a cut answer, and asks for a shorter time.
 
-**Always-on apps (cards LR-5a and LR-5b; off by default, the numbers are provisional).** An author writes
+**Always-on apps (cards LR-5a, LR-5b and ALWAYSON2; off by default, the numbers are provisional).** An author writes
 `resources.min_instances: 1` in `app.yaml`, and one instance of the live version runs also without a visitor.
 `RUUM_APPS_ALWAYS_ON=on` turns it on: the keeper (`ruum_core::apps::keeper`) runs in each server process, and
 only then a manifest may ask for it. The setting stays off until the staging check below has passed.
@@ -1245,6 +1245,11 @@ What an author sees:
   the server does not allow it, every place of the space is taken, or it starts soon) or `always_on_backoff` (it
   crashes again and again). The state is `degraded` when the app should run and cannot, else `ready`.
   A wait that only one server process knows (a start that failed, an unhealthy instance) reads as "starts soon".
+  A reader without `edit` gets the reason and one neutral text for it. The state follows from the reason, so it
+  tells nothing about the other apps, the plan or the places of the space.
+- **A rollback always goes through**, of a person, of an agent after the approval, and automatic. In an incident
+  a working version matters more. When another app has the place, the app works like an ordinary one: it sleeps,
+  it starts at a visit, and its status says `always_on_waiting`.
 
 The rules:
 
@@ -1254,20 +1259,39 @@ The rules:
   instance sleeps after its idle time.
 - **Who is kept:** the plan allows it (Team), and only the oldest always-on app of the space that may run now
   by the rule above. An app in the trash or over a cap takes no place. This is asked again before each start.
+  An app that a rollback made always on while another one had the place waits behind that one, also when it is
+  older (`app_deployments.always_on_waits_since`, migration 0107). It gets the place when that one gives it up.
   Previews are never kept.
 - **The limit** (`apps::limits::AlwaysOnPlaces`) is counted under the lock of the space, in the transaction of
-  the release. So of two publishes at the same time one gets the `403`. A rollback of a person counts like a
-  publish. An automatic rollback always goes through, because a working version matters more. A restore from
+  the release. So of two publishes at the same time one gets the `403`. A rollback, a restore from
   the trash and a smaller plan are not refused: every admission of an instance asks again who is kept, under
-  the same lock. So after a restore the older app has the place again, and the other one sleeps.
+  the same lock. An app without a waiting time goes before one that has it. So an app that comes back from the
+  trash has the place again when it is older, or when the other one got the place after a wait and did not
+  publish since. The other one then sleeps.
 - **The kept place.** The kept app has one of the sandbox places of the space for itself, also while it is down.
-  No preview and no other app gets that place. The old and the new version of the app count as one. A publish
+  No preview and no other app gets that place. The live version and one old version of the app count as one.
+  Each further old version that still runs counts, so fast publishes run at most two versions on that place. In
+  a full space the newest version then starts when an old one has ended. A publish
   needs no free place: in a full space the app goes live and starts when another one sleeps. A space
   with a limit of one runs nothing but its always-on app.
 - The servers share the slot of a request's start, so two of them make one instance. A process begins at most 5
   starts at a time. A start keeps its turn for 10 s, then it goes on without one, so slow apps of one space
   do not hold up the others. A server that stops begins no start, and waits for the ones that run, also
-  after their turn, within its grace time.
+  after their turn, within its grace time. At most 20 starts go on at a time in a process, with and without a turn, and each
+  counts until it ends (a start has a limit of about a minute). While 20 go on, this process begins no start of
+  an always-on app. The apps wait in the order in which they came. Visitors still start an app.
+- **The order of the locks.** A release that asks for an always-on app takes the lock of the space before it
+  locks any row. Each admission of an instance does the same. So nobody waits for the space while he holds a row,
+  and no circle can go through that lock. Only the live switch of the app and the migration locks of an
+  automatic rollback come earlier, and who holds the lock of the space never waits for these. The release waits
+  at most 2 s for the lock, then at most 2 s for each row that it locks before it decides, and then at most 5 s
+  for each write. After that the answer is `409 conflict`, reason `space_busy`, with `Retry-After`. Nothing went
+  live, and databases that this publish migrated go back as after every failed publish. A person sends the
+  same call again. The approval of an agent is used then, as after every release that fails (W3B-D3): the agent
+  sends the call without `approval_id`, and a person approves again.
+- **A server without the setting** refuses nothing and keeps no place. But its rollback to an always-on version
+  takes the same lock and also waits behind the app that has the place. So while the setting changes from server to
+  server, a rollback does not take the place of another app.
 - **Waits:** a crash loop waits as for requests (10 s, 30 s, 2 min, then 5 min). A start that fails waits the
   same times in its process. An instance that is unhealthy for 5 minutes (at most half the idle time) is
   replaced, with the same waits.
@@ -1278,9 +1302,23 @@ The rules:
 - **When the setting goes off again**, always-on versions stay live and sleep like the others. A rollback to one
   works. A new publish with `min_instances` above 0 is refused.
 - **Limits:** the waits after a failed start or an unhealthy instance are kept per process and per version, so a
-  publish or a restart of the server begins them again. A replacement whose start also fails counts twice. In a
-  workspace with more than 100 always-on apps the later ones are not kept. Two publishes that both pass the
+  publish or a restart of the server begins them again. A replacement whose start also fails counts twice. Two publishes that both pass the
   early check are decided at the commit: the migrations of the one that loses have run then.
+- **The cost of an admission.** With the setting on, each admission that takes the lock of the space reads the
+  plan, the always-on apps and their old versions under it. With it off, it reads none of these. Measured on the
+  build server on 2027-01-01 (test build, database on the same machine, 1000 calls for each row, an app has 20
+  older versions; `postgres_measures_an_admission`), the whole call, p50 / p95:
+
+  | Apps in the space | Apps that ask | Setting off | Setting on |
+  |---|---|---|---|
+  | 1 | 1 | 4.0 / 5.7 ms | 5.4 / 7.3 ms |
+  | 10 | 1 | 3.9 / 5.2 ms | 5.3 / 7.3 ms |
+  | 200 | 1 | 4.0 / 5.5 ms | 5.3 / 7.2 ms |
+  | 10 | 10 | 4.1 / 5.6 ms | 5.5 / 7.5 ms |
+  | 200 | 200 | 4.1 / 5.4 ms | 12.1 / 15.1 ms |
+
+  The last two rows need a rollback of each app to an always-on version. A request to an instance whose time
+  still runs takes no lock and makes none of these reads.
 - **The cost:** the log line `an always-on app started` names each start and wake. A summary comes every hour.
 - **Staging check, before the setting goes on in production.** A person starts it:
   `deploy/staging/tool.sh bash deploy/staging/ops/always-on-check.sh --app <uuid> --host <host>`. It only looks.
