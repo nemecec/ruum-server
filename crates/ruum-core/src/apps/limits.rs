@@ -27,11 +27,15 @@
 //! **Always-on apps** (card LR-5b; only while the server setting `RUUM_APPS_ALWAYS_ON` is on,
 //! [`super::store::AppStore::set_always_on`]). A workspace whose plan allows it keeps at most
 //! [`ALWAYS_ON_APPS`] of its apps always on. [`AlwaysOnPlaces`] is the one rule: the oldest live app
-//! that asks for it and may run is kept. A release that would add one more is refused; a restore
-//! from the trash or a smaller plan is not, so the stores ask the rule again, under the workspace's
-//! lock, at every admission. A kept app has one of the workspace's sandbox places for itself: it counts
-//! as one also while it is down, so no preview and no other app takes the place, and it counts as one
-//! while an old and a new version of it run together.
+//! that asks for it and may run is kept. A publish that would add one more is refused. A rollback, a
+//! restore from the trash and a smaller plan are not, so the stores ask the rule again, under the
+//! workspace's lock, at every admission. An app that a rollback made always on while others had every
+//! place waits behind them, also when it is older ([`AlwaysOnPlaces::waits_behind`]).
+//!
+//! A kept app has one of the workspace's sandbox places for itself: it counts as one also while it is
+//! down, so no preview and no other app takes the place. Its live version and one older version
+//! together count as one, so that a release needs no free place. Each further old version that still
+//! runs counts ([`old_versions_that_count`]).
 //!
 //! The limits are server settings (`RUUM_WORKSPACE_MAX_SANDBOXES`,
 //! `RUUM_WORKSPACE_MAX_BUILDS`); a workspace may have its own (`tenants.max_sandboxes`,
@@ -140,8 +144,9 @@ pub fn limit_reached(kind: &'static str, limit: u32) -> Error {
 pub struct AlwaysOnPlaces {
     /// The plan of the workspace allows it.
     pub allowed: bool,
-    /// The live apps that ask for it, oldest first, and whether each may run now (the trash and its
-    /// state, [`super::run_gate`]).
+    /// The live apps that ask for it, and whether each may run now (the trash and its state,
+    /// [`super::run_gate`]). Oldest first; after them the ones that wait behind others
+    /// ([`Self::waits_behind`]), the longest wait first.
     pub apps: Vec<(NodeId, bool)>,
 }
 
@@ -157,26 +162,18 @@ impl AlwaysOnPlaces {
     }
 
     /// Whether `app` may get a live version that asks to be always on: `403 plan_limit_reached` when
-    /// other apps have every place. An app whose live version asks for it already adds nothing. An
-    /// automatic rollback always goes through, because a working version matters more; and a rollback
-    /// under a plan that has no always-on apps too. Such an app sleeps like every other one.
-    pub fn admit_release(
-        &self,
-        app: NodeId,
-        kind: ReleaseKind,
-        automatic: bool,
-    ) -> Result<(), Error> {
-        if automatic {
+    /// other apps have every place. An app whose live version asks for it already adds nothing. A
+    /// rollback, of a person or automatic, always goes through: in an incident a working version matters
+    /// more. An app that is not kept then sleeps like every other one.
+    pub fn admit_release(&self, app: NodeId, kind: ReleaseKind) -> Result<(), Error> {
+        if kind == ReleaseKind::Rollback {
             return Ok(());
         }
         if !self.allowed {
-            return match kind {
-                ReleaseKind::Rollback => Ok(()),
-                ReleaseKind::Publish => Err(always_on_refused(
-                    "the plan of this space has no always-on apps",
-                    0,
-                )),
-            };
+            return Err(always_on_refused(
+                "the plan of this space has no always-on apps",
+                0,
+            ));
         }
         let asks = |a: &(NodeId, bool)| a.0 == app;
         let others = self.apps.iter().filter(|a| a.1 && !asks(a)).count();
@@ -188,6 +185,34 @@ impl AlwaysOnPlaces {
         }
         Ok(())
     }
+
+    /// Whether a release that makes `app` always on now puts it behind the apps that have every place.
+    /// Asked before the switch. The store keeps the time of the first such release until the app is kept.
+    pub fn waits_behind(&self, app: NodeId) -> bool {
+        let kept = self.kept();
+        kept.len() >= ALWAYS_ON_APPS && !kept.contains(&app)
+    }
+}
+
+/// How many of the `old` running versions of a kept app, those that are not live, count as sandboxes of
+/// the workspace: all but one. So with its live version at most two instances of it run on one place,
+/// however fast it is published.
+pub(crate) fn old_versions_that_count(old: usize) -> usize {
+    old.saturating_sub(1)
+}
+
+/// The answer to a release that waited too long for a lock while it is counted: nothing went live, and
+/// the same call can be sent again.
+pub(crate) fn space_busy() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this space starts or changes other apps right now; nothing went live",
+        )
+        .with_hint("send the same call again in a few seconds")
+        .with_details(serde_json::json!({ "reason": "space_busy" }))
+        .with_retry_after(5),
+    )
 }
 
 /// It does not name the other app: the caller may not see it.
@@ -373,25 +398,35 @@ mod tests {
             allowed,
             apps: apps.to_vec(),
         };
-        for (places, kind, automatic, ok) in [
-            (places(true, &[]), Publish, false, true),
-            (places(true, &[(a, true)]), Publish, false, false),
-            (places(true, &[(a, true)]), Rollback, false, false),
+        for (places, kind, ok) in [
+            (places(true, &[]), Publish, true),
+            (places(true, &[(a, true)]), Publish, false),
             // A working version matters more.
-            (places(true, &[(a, true)]), Rollback, true, true),
+            (places(true, &[(a, true)]), Rollback, true),
             // The other app is in the trash.
-            (places(true, &[(a, false)]), Publish, false, true),
+            (places(true, &[(a, false)]), Publish, true),
             // It asked for it already.
-            (places(true, &[(a, true), (b, true)]), Publish, false, true),
-            (places(false, &[]), Publish, false, false),
-            (places(false, &[(a, true)]), Rollback, false, true),
+            (places(true, &[(a, true), (b, true)]), Publish, true),
+            (places(false, &[]), Publish, false),
+            (places(false, &[(a, true)]), Rollback, true),
         ] {
-            let got = places.admit_release(b, kind, automatic);
-            assert_eq!(got.is_ok(), ok, "{places:?} {kind:?} {automatic}");
+            let got = places.admit_release(b, kind);
+            assert_eq!(got.is_ok(), ok, "{places:?} {kind:?}");
         }
         assert_eq!(places(true, &[(a, false), (b, true)]).kept(), [b]);
         assert_eq!(places(true, &[(a, true), (b, true)]).kept(), [a]);
         assert_eq!(places(false, &[(a, true)]).kept(), []);
+        for (places, behind) in [
+            (places(true, &[(a, true)]), true),
+            (places(true, &[(a, true), (b, true)]), true),
+            (places(true, &[(b, true), (a, true)]), false),
+            (places(true, &[(a, false)]), false),
+            (places(true, &[]), false),
+            (places(false, &[(a, true)]), false),
+        ] {
+            assert_eq!(places.waits_behind(b), behind, "{places:?}");
+        }
+        assert_eq!([0, 1, 2, 5].map(old_versions_that_count), [0, 0, 1, 4]);
     }
 
     #[test]

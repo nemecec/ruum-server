@@ -45,6 +45,9 @@ struct Inner {
     sandbox_restarts: HashMap<(TenantId, Uuid, Environment), MemRestart>,
     /// The build slots of card LIM-1: the token and the end of the lease per deployment.
     build_slots: HashMap<(TenantId, Uuid), (Uuid, std::time::Instant)>,
+    /// Since when an app waits behind the kept always-on apps, per live deployment
+    /// (`app_deployments.always_on_waits_since`).
+    always_on_waits: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// A workspace's own limits (`tenants.max_sandboxes`, `tenants.max_builds`).
     limits: HashMap<TenantId, (Option<u32>, Option<u32>)>,
     /// Cumulative per-slot counts reported by `ruum-gateway` (card W-3c), keyed by tenant,
@@ -264,6 +267,28 @@ impl Inner {
             .get(&tenant)
             .and_then(|l| l.0)
             .unwrap_or(default_limit);
+        // The old versions of a kept app that run, and this slot when it is one.
+        let old = |app: NodeId| {
+            let live = self
+                .apps
+                .get(&(tenant, app))
+                .and_then(|a| a.live_deployment_id);
+            self.sandbox_slots
+                .iter()
+                .filter(|((t, d, e), slot)| {
+                    *t == tenant
+                        && (*d, *e) != (deployment, environment)
+                        && slot.running(now)
+                        && place(*d, *e) == Some(app)
+                        && Some(*d) != live
+                })
+                .count()
+                + usize::from(own_place == Some(app) && Some(deployment) != live)
+        };
+        let old: usize = kept
+            .iter()
+            .map(|app| crate::apps::limits::old_versions_that_count(old(*app)))
+            .sum();
         let others = self
             .sandbox_slots
             .iter()
@@ -274,6 +299,7 @@ impl Inner {
                     && place(*d, *e).is_none()
             })
             .count()
+            + old
             + places;
         let own = self.sandbox_slots.get(&key).is_some_and(|s| s.running(now));
         (limit, others, own)
@@ -1295,7 +1321,7 @@ impl AppStore for MemoryAppStore {
         let Some(plans) = plans else {
             return Ok(None);
         };
-        let mut apps: Vec<NodeId> = {
+        let mut apps: Vec<(Option<OffsetDateTime>, NodeId)> = {
             let st = self.st();
             st.apps
                 .values()
@@ -1306,7 +1332,10 @@ impl AppStore for MemoryAppStore {
                         && d.state == DeploymentState::Live
                         && crate::apps::keeper::asks_always_on(d.manifest.as_ref())
                 })
-                .map(|d| d.app_node_id)
+                .map(|d| {
+                    let waits = st.always_on_waits.get(&(tenant, d.id)).copied();
+                    (waits, d.app_node_id)
+                })
                 .collect()
         };
         apps.sort();
@@ -1314,7 +1343,7 @@ impl AppStore for MemoryAppStore {
             allowed: plans(tenant).await?,
             apps: Vec::new(),
         };
-        for app in apps {
+        for (_, app) in apps {
             let standing = self.standing(tenant, app).await?;
             places
                 .apps
@@ -2286,11 +2315,12 @@ impl AppStore for MemoryAppStore {
         // The limit of always-on apps (card LR-5b), counted before the store's lock.
         let mut counted = None;
         let mut admitted = Ok(());
+        let mut waits = false;
         if crate::apps::keeper::asks_always_on(d.manifest.as_ref()) {
             counted = Some(self.always_on_releases.lock().await);
             if let Some(places) = self.always_on_places(tenant).await? {
-                let automatic = r.rollback.is_some_and(|rb| rb.reason.is_automatic());
-                admitted = places.admit_release(d.app_node_id, r.kind, automatic);
+                admitted = places.admit_release(d.app_node_id, r.kind);
+                waits = places.waits_behind(d.app_node_id);
             }
         }
         let _counted = counted;
@@ -2392,6 +2422,11 @@ impl AppStore for MemoryAppStore {
                     issue_retry_at: None,
                 },
             );
+        }
+        if waits {
+            let since = live.and_then(|l| st.always_on_waits.get(&(tenant, l)).copied());
+            st.always_on_waits
+                .insert((tenant, row.id), since.unwrap_or(now));
         }
         st.versions
             .entry((tenant, d.app_node_id))

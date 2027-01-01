@@ -2999,7 +2999,8 @@ mod node22_pipeline {
         }
         assert_eq!(w.live(second).await, None);
 
-        // The first app gives its place back. Then its old version cannot take it again.
+        // The first app gives its place back. A rollback to its old version goes through, for a person
+        // and for an agent that asks one, but the older app does not take the place again (card ALWAYSON2).
         let old = w.live(first).await.unwrap();
         let src = sized_source(&w, "asleep", "{ min_instances: 0 }").await;
         let p = w.preview(first, src, None).await;
@@ -3007,10 +3008,30 @@ mod node22_pipeline {
         w.publish_live(&w.m(), first, p.id).await;
         assert_eq!(status(&w, first).await, (Ready, None));
         w.publish_live(&w.m(), second, p2.id).await;
-        let e = w.publish(&w.m(), first, old).await.unwrap_err().to_api();
-        assert_eq!(e.code, ErrorCode::PlanLimitReached);
+        let asked = w.publish(&agent, first, old).await.unwrap();
+        assert!(matches!(asked, Published::ApprovalRequired(_)));
+        w.publish_live(&w.m(), first, old).await;
+        let store = w.s.apps.store();
+        let kept = || async { store.always_on_places(w.team.id).await.unwrap().unwrap() };
+        assert_eq!(kept().await.kept(), [second]);
+        assert_eq!(status(&w, first).await, waiting);
+        // Who may only look at the app reads nothing about the other one.
+        let text = async |ctx: &Context| {
+            let status = w.s.apps.get(ctx, first).await.unwrap().status;
+            assert_eq!((status.state, status.reason), waiting);
+            status.message.unwrap()
+        };
+        assert!(text(&w.m()).await.contains("Another app"));
+        let read = text(&w.agent(Role::View).await).await;
+        assert!(
+            !read.contains("nother") && !read.contains("space"),
+            "{read}"
+        );
 
         // The setting goes off: the old version comes back and sleeps, and nothing new asks for it.
+        let src = sized_source(&w, "asleep again", "{ min_instances: 0 }").await;
+        let p = w.preview(first, src, None).await;
+        w.publish_live(&w.m(), first, p.id).await;
         let ready = {
             let src = sized_source(&w, "awake again", ask).await;
             w.preview(second, src, None).await

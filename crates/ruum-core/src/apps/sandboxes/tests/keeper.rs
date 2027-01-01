@@ -505,6 +505,60 @@ async fn slow_starts_do_not_hold_the_turns_of_others() {
     assert_eq!(e.t.r.starts(), 8);
 }
 
+/// Card ALWAYSON2: starts that lost their turn still hold a place. With six of them nothing more begins,
+/// and the others begin when those end.
+#[tokio::test]
+async fn slow_starts_are_bounded_also_without_a_turn() {
+    let e = eight().await;
+    let places = KeeperSettings {
+        turn: Duration::from_millis(50),
+        together: 6,
+        ..settings()
+    };
+    let k = Keeper::new(e.directory.clone(), plan(true).1, places);
+    rounds(&[&k], Duration::from_millis(900)).await;
+    assert_eq!(e.running.0.load(Ordering::SeqCst), 6);
+    // One ends, and one begins.
+    e.go.add_permits(1);
+    rounds(&[&k], Duration::from_millis(500)).await;
+    assert_eq!(e.running.0.load(Ordering::SeqCst), 6);
+    assert_eq!(e.t.r.starts(), 1);
+    e.go.add_permits(100);
+    let begun = tokio::time::Instant::now();
+    while e.directory.always_on_runs().starts < 8 {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        k.round().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(e.running.1.load(Ordering::SeqCst), 6);
+    assert_eq!(e.t.r.starts(), 8);
+}
+
+/// Card ALWAYSON2: the older app rolled back to an always-on version while the newer one had the place. The
+/// keeper keeps the newer one, as the store counts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_keeper_keeps_the_app_that_has_the_place(pool: sqlx::PgPool) {
+    use crate::apps::store::conformance::tests::pg_app_node;
+    let t = in_postgres(pool.clone()).await;
+    let r = &t.r;
+    for s in &r.stores {
+        s.set_always_on(Some(plan(true).1));
+    }
+    let second = pg_app_node(&pool, r.tenant, r.user).await;
+    r.add_app(r.tenant, second).await;
+    let b = r
+        .release_of(second, None, ReleaseKind::Publish, manifest(1))
+        .await;
+    let a = r
+        .release_of(r.app, None, ReleaseKind::Rollback, manifest(1))
+        .await;
+    let k = keeper(&t, 0).0;
+    let id = runs(&t, &k, &b, None).await;
+    rounds(&[&k], IDLE * 2).await;
+    assert_eq!(r.state(id).await, InstanceState::Running);
+    assert_eq!((r.starts(), t.running(&a).await), (1, vec![]));
+}
+
 /// The plan changes while three apps wait for their turn: they do not start.
 #[tokio::test]
 async fn an_app_is_asked_again_when_its_turn_comes() {
