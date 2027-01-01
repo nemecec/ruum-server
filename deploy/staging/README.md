@@ -516,7 +516,8 @@ Nothing hides these lines. A line that is not in this list needs a look.
   a disruption budget of one, a readiness check every 5 s. Stopping: a 10 s `preStop` pause
   (the pod leaves the Service first), then SIGTERM: no new connections, open requests may finish
   for `RUUM_SHUTDOWN_GRACE_SECONDS` (35 s, longer than the 30 s long poll); longer WebDAV
-  transfers and downloads are cut and the client retries. The background rounds of apps (sweeps,
+  transfers and downloads are cut and the client retries. A move or a save over WebDAV that goes on
+  after its client went away gets the same time. The background rounds of apps (sweeps,
   the keeper of always-on apps) begin nothing more at SIGTERM; the log shipper ends last. A signal
   that comes while a server still starts ends it before any background work begins.
 - **The other parts stop the same way**: a 5 s pause, no new work after SIGTERM, a bounded time for

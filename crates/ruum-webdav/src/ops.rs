@@ -21,7 +21,8 @@ use ruum_core::nodes::{
 };
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::watch;
 use tracing::Instrument as _;
 
 /// Handles DELETE, MOVE or COPY on `uri`.
@@ -69,12 +70,44 @@ fn not_found(e: &Error) -> bool {
     matches!(e, Error::Api(api) if api.code == ErrorCode::NotFound)
 }
 
+/// The changes that run in tasks of their own ([`to_the_end`]), for [`changes_done`].
+static CHANGES: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Counts one change in [`CHANGES`] while it lives.
+struct Change;
+
+impl Change {
+    fn start() -> Self {
+        CHANGES.send_modify(|n| *n += 1);
+        Change
+    }
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        CHANGES.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves when no change runs to its end without its request. The server waits for it at shutdown,
+/// within its grace time: a change whose client went away has no connection that the drain sees, and
+/// a stop between its steps could leave a file in the trash.
+pub async fn changes_done() {
+    let _ = CHANGES.subscribe().wait_for(|n| *n == 0).await;
+}
+
 /// Runs the steps of a request that belong together to their end, in a task of its own. The timeout
 /// of the server, or a client that goes away, drops the future of the request; without the task that
-/// could happen after a node went to the trash, and before the step that needs it there.
+/// could happen after a node went to the trash, and before the step that needs it there. The stop of
+/// the server waits for such a task ([`changes_done`]).
 async fn to_the_end<T: Send + 'static>(
     steps: impl Future<Output = ruum_core::Result<T>> + Send + 'static,
 ) -> ruum_core::Result<T> {
+    let change = Change::start();
+    let steps = async move {
+        let _change = change;
+        steps.await
+    };
     let steps = authz::in_current_request(steps).instrument(tracing::Span::current());
     tokio::spawn(steps)
         .await
@@ -522,6 +555,8 @@ async fn check_rights(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
 
     #[test]
     fn decodes_paths_and_destinations() {
@@ -543,6 +578,30 @@ mod tests {
         // Two of them do not say which one the client means.
         h.append("destination", "/z".parse().unwrap());
         assert_eq!(destination(&h), None);
+    }
+
+    /// Rule: a stop of the server waits for a change that goes on after its request ended.
+    #[tokio::test]
+    async fn a_stop_waits_for_a_change_without_its_request() {
+        let (started, release) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let steps = {
+            let (started, release) = (started.clone(), release.clone());
+            async move {
+                started.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Ok(())
+            }
+        };
+        let request = tokio::spawn(to_the_end(steps));
+        started.acquire().await.unwrap().forget();
+        request.abort();
+        assert!(request.await.is_err(), "the client went away");
+        let early = tokio::time::timeout(Duration::from_millis(200), changes_done()).await;
+        assert!(early.is_err(), "the change still runs");
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), changes_done())
+            .await
+            .expect("the change ended");
     }
 
     /// Rule: a COPY of only the folder (`Depth: 0`) with a condition on the source makes nothing when

@@ -39,7 +39,7 @@ pub enum Drained {
 /// Runs `servers` (all listeners, each with a graceful shutdown on `stop`) until they end. Once
 /// `stop` resolves, waits at most `grace` for them to finish, and then for `work`: what no
 /// connection shows, the writes whose clients went away (`ruum_api::auth::keyed_writes_done`, card
-/// IDEMP-1), and after them the publishes and the stages of previews, which such a write can still
+/// IDEMP-1; `ruum_webdav::changes_done`), and after them the publishes and the stages of previews, which such a write can still
 /// start (card PUBLISH-2).
 pub async fn drain<S, W>(
     servers: S,

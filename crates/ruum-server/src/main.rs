@@ -633,11 +633,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .map(|_| ())
     };
-    // What goes on without its request: the writes whose clients went away (card IDEMP-1), then the
+    // What goes on without its request: the writes whose clients went away (card IDEMP-1), the
+    // changes over WebDAV that run to their end (card MCPDAV), then the
     // publishes and the stages of previews (card PUBLISH-2), which such a write can still start.
     let apps = services.apps.clone();
     let work = async move {
         ruum_api::auth::keyed_writes_done().await;
+        ruum_webdav::changes_done().await;
         apps.stop_rounds();
         apps.background_idle().await
     };

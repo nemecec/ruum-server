@@ -68,6 +68,7 @@ pub use file::{
     DEFAULT_MAX_TENANT_SPOOL_BYTES, SpoolLimits,
 };
 pub use fs::{Creds, RuumFs};
+pub use ops::changes_done;
 
 /// The environment variable of the spool folder of PUT bodies.
 pub const SPOOL_DIR_ENV: &str = "RUUM_DAV_SPOOL_DIR";
