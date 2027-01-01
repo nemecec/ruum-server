@@ -16,7 +16,7 @@ use serde_json::json;
 pub const EMPTY_HASH: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 
 /// Midnight UTC, `days` days ago. For requests that take only recent times.
-fn days_ago(days: u64) -> String {
+pub(crate) fn days_ago(days: u64) -> String {
     let day = (ruum_core::now() - std::time::Duration::from_secs(days * 86_400)).date();
     let (y, m, d) = day.to_calendar_date();
     format!("{y:04}-{:02}-{d:02}T00:00:00Z", u8::from(m))
@@ -485,11 +485,10 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             RequestSpec::new(Method::DELETE, app(&format!("/api-keys/{}", t.app_api_key)))
                 .tenant(tid)
         }
-        // Card EVT-A (R-6a1): planned. The fixture has no subscription; card R-6d1 seeds one.
         "listAppEventSubscriptions" => RequestSpec::get(app("/event-subscriptions")).tenant(tid),
         "listAppEventDeliveries" => RequestSpec::get(app(&format!(
             "/event-subscriptions/{}/deliveries?state=dead",
-            uuid::Uuid::nil()
+            t.app_subscription
         )))
         .tenant(tid),
         "redeliverAppEvents" | "discardAppEvents" => {
@@ -500,14 +499,14 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             };
             RequestSpec::post(app(&format!(
                 "/event-subscriptions/{}/{action}",
-                uuid::Uuid::nil()
+                t.app_subscription
             )))
             .tenant(tid)
-            .json(json!({ "all": true }))
+            .json(json!({ "delivery_ids": [t.app_delivery] }))
         }
         "replayAppEvents" => RequestSpec::post(app(&format!(
             "/event-subscriptions/{}/replay",
-            uuid::Uuid::nil()
+            t.app_subscription
         )))
         .tenant(tid)
         .json(json!({ "from": days_ago(2), "to": days_ago(1), "dry_run": true })),

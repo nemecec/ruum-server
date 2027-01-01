@@ -12,6 +12,8 @@
 //! are escaped before printing, and personal/secret fields render as `<pseudonym ...>` or
 //! `<hidden ...>` markers.
 
+mod events;
+
 use crate::client::{ApiError, Body, encode_segment};
 use crate::db::cell_text;
 use crate::{Ctx, ExitError, s, split_path, upload};
@@ -210,6 +212,9 @@ pub enum AppCommand {
         #[arg(short = 'f', long)]
         follow: bool,
     },
+    /// See the events that a web app receives, and send undelivered ones again.
+    #[command(subcommand)]
+    Events(events::EventsCommand),
 }
 
 /// Resolved app identity: node ID, optional path from root, and the folder path of its parent.
@@ -222,6 +227,7 @@ struct AppTarget {
 impl Ctx<'_> {
     pub(crate) async fn app(&mut self, cmd: AppCommand) -> Result<()> {
         match cmd {
+            AppCommand::Events(cmd) => self.app_events(cmd).await,
             AppCommand::Create {
                 path,
                 name,
@@ -1127,13 +1133,21 @@ impl Ctx<'_> {
         } else {
             format!("publish deployment {dep_id} of {}", app_target.display)
         };
+        self.confirm(
+            &what,
+            "pass --yes to publish without asking",
+            "publish cancelled",
+        )
+    }
+
+    /// Asks on a terminal; without one it is a usage error with `hint`.
+    fn confirm(&mut self, what: &str, hint: &str, cancelled: &str) -> Result<()> {
         let interactive =
             !self.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         if !interactive {
-            return Err(ExitError::usage(format!(
-                "{what}: needs confirmation\nhint: pass --yes to publish without asking"
-            ))
-            .into());
+            return Err(
+                ExitError::usage(format!("{what}: needs confirmation\nhint: {hint}")).into(),
+            );
         }
         {
             let mut err = std::io::stderr().lock();
@@ -1147,7 +1161,7 @@ impl Ctx<'_> {
         if matches!(line.trim(), "y" | "Y" | "yes" | "Yes") {
             Ok(())
         } else {
-            bail!("publish cancelled")
+            bail!("{cancelled}")
         }
     }
 

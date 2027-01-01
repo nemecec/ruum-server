@@ -510,9 +510,9 @@ impl EventDelivery {
         let Some((row, allowed)) = bound else {
             return no(NotCalled::SubscriptionEnded);
         };
-        // Who renews `queued_at` or makes a delivery of an old event (redelivery and replay, card R-6d1) must
-        // compare the time of the event here, or an app gets what was published before its binding.
-        if h.queued_at < row.created_at {
+        // The time of the event, not of the delivery: a redelivery renews how long it waits, and a replay
+        // makes a new one.
+        if event.published_at < row.created_at {
             return no(NotCalled::BeforeBinding);
         }
         if !allowed {

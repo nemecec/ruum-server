@@ -26,7 +26,7 @@
 use crate::client::{self, RequestSpec, Response};
 use crate::fixtures::{self, Principal, TenantFixture, Who, World};
 use crate::report::{Outcome, Report};
-use crate::requests::standard;
+use crate::requests::{days_ago, standard};
 use axum::http::{Method, StatusCode};
 use futures::stream::{self, StreamExt};
 use ruum_core::paging::MAX_PAGE_SIZE;
@@ -1146,7 +1146,6 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         | "getAppApproval"
         | "listAppApiKeys"
         | "listAppEventSubscriptions"
-        | "listAppEventDeliveries"
         | "searchAppLogs"
         | "getAppMetrics"
         | "getAppTrace"
@@ -1324,9 +1323,67 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
             );
             plain("addressed resource of tenant A", p)
         }
-        // Planned (card R-6d1), which adds a subscription of tenant A under B's app.
+        "listAppEventDeliveries" => {
+            let mut p = addressed(op, w, NotFound, None);
+            p.push(Probe::new(
+                "B's owner, A's subscription under B's app",
+                o,
+                RequestSpec::get(format!(
+                    "/v1/apps/{}/event-subscriptions/{}/deliveries",
+                    b.app, a.app_subscription
+                ))
+                .tenant(b.id),
+                NotFound,
+            ));
+            plain("app or event subscription of tenant A", p)
+        }
         "redeliverAppEvents" | "replayAppEvents" | "discardAppEvents" => {
-            addressed_case(NotFound, Some(("getApp", o)))
+            let list = || std_req("listAppEventDeliveries", a);
+            let mut p = addressed(op, w, NotFound, Some(("listAppEventDeliveries", o)));
+            let action = match op {
+                "redeliverAppEvents" => "redeliver",
+                "replayAppEvents" => "replay",
+                _ => "discard",
+            };
+            let path = |subscription| {
+                let app = b.app;
+                format!("/v1/apps/{app}/event-subscriptions/{subscription}/{action}")
+            };
+            let mixed = RequestSpec::post(path(a.app_subscription)).tenant(b.id);
+            let bodies = if op == "replayAppEvents" {
+                vec![json!({ "from": days_ago(6), "to": days_ago(0) })]
+            } else {
+                vec![
+                    json!({ "all": true }),
+                    json!({ "delivery_ids": [a.app_delivery] }),
+                ]
+            };
+            for body in bodies {
+                p.push(
+                    Probe::new(
+                        "B's owner, A's subscription under B's app",
+                        o,
+                        mixed.clone().json(body),
+                        NotFound,
+                    )
+                    .unchanged(o, list()),
+                );
+            }
+            if op != "replayAppEvents" {
+                // The same answer as for an ID that never was: nothing found, nothing changed.
+                p.push(
+                    Probe::new(
+                        "B's owner, A's delivery in B's own subscription",
+                        o,
+                        RequestSpec::post(path(b.app_subscription))
+                            .tenant(b.id)
+                            .json(json!({ "delivery_ids": [a.app_delivery] })),
+                        NoLeak,
+                    )
+                    .unchanged(o, list()),
+                );
+            }
+            plain("app, event subscription or delivery of tenant A", p)
         }
         "createAppApiKey" => addressed_case(NotFound, Some(("listAppApiKeys", o))),
         "revokeAppApiKey" => {

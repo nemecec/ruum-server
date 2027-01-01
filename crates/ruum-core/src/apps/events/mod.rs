@@ -19,6 +19,10 @@
 //! An event that is published for a person writes one entry in the audit log, in the transaction of
 //! the event: the app, the person and the topic, never the content. Other events write none.
 //!
+//! [`resend`] (card R-6d1) is what a person sees and does: the lists of subscriptions and deliveries,
+//! the count of dead letters, and redelivery, replay and discard. None of them goes around a check: they
+//! only make deliveries wait, and [`delivery`] asks everything again before each request.
+//!
 //! # Order of locks (Postgres)
 //!
 //! Every transaction takes its locks in this order and leaves out what it does not need:
@@ -34,8 +38,8 @@
 //! 5. deliveries;
 //! 6. events.
 //!
-//! Who changes `stored_bytes`, adds deliveries or removes rows (publish, clean-up, purge, erasure)
-//! holds the usage row first, so of these only one runs in a tenant at a time, and only they lock
+//! Who changes `stored_bytes`, adds deliveries or removes rows (publish, clean-up, purge, erasure,
+//! redelivery, replay, discard) holds the usage row first, so of these only one runs in a tenant at a time, and only they lock
 //! more than one delivery or event. Claim, start, done and the release of a lease lock one
 //! subscription, then one of its deliveries, then its event; they never take the usage row. (A claim
 //! that ends deliveries of a scope that the binding lost does so in one transaction for each.) The
@@ -48,6 +52,7 @@
 pub mod delivery;
 pub mod memory;
 pub mod postgres;
+pub mod resend;
 pub mod subscriptions;
 pub mod upkeep;
 
@@ -58,6 +63,7 @@ use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::audit::{AuditLog, NewAuditEntry};
 use crate::error::{Error, ErrorCode, Result};
 use crate::ids::{NodeId, PrincipalId, TenantId, UserId};
+use crate::paging::{Page, PageRequest};
 use crate::privacy::keys::{AppEventKeys, TenantKeys};
 use crate::tenants::Plan;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -362,6 +368,9 @@ pub struct HeldEvent {
     pub app: NodeId,
     pub topic: String,
     pub scope: String,
+    /// When it was published, by the clock of the store: read after the locks of its subscriptions, so it is
+    /// later than the start of their bindings. Redelivery and replay never change it.
+    pub published_at: OffsetDateTime,
 }
 
 /// A leased delivery as it stands ([`EventStore::held`]).
@@ -375,8 +384,6 @@ pub struct Held {
     /// Failures so far that counted.
     pub attempts: u32,
     pub replay: bool,
-    /// Since when it waits, by the clock of the store.
-    pub queued_at: OffsetDateTime,
     pub started: bool,
     /// The lease ran out, and no round of claims has ended it yet.
     pub expired: bool,
@@ -402,8 +409,8 @@ pub enum Outcome {
     SubscriptionEnded,
     /// The app may not see the node (any more).
     NotVisible,
-    /// The delivery waits since before the present binding was made: the app had no right to the event
-    /// all the time since then.
+    /// The event was published before the present binding was made: the app had no right to it all the
+    /// time since then. A delivery that a person sent again is no exception.
     BeforeBinding,
     /// The server stops, or lost the answer of the start: nobody called the app, and the delivery goes
     /// back into the queue as it was.
@@ -548,6 +555,36 @@ pub trait EventStore: Send + Sync {
     /// Goes on with the erasures that removed members and deleted accounts left (all tenants), over
     /// at most `budget` tenants, and forgets old marks. Whether some are not finished.
     async fn erase_pending(&self, budget: u32) -> Result<bool>;
+
+    /// The subscriptions that the app receives with, the active ones first (card R-6d1).
+    async fn list_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        page: PageRequest,
+    ) -> Result<Page<resend::SubscriptionRow>>;
+
+    /// The deliveries of a subscription of the app, the newest first, without those that Ruum dropped and
+    /// those of Ruum's own events. `None`: the app has no such subscription.
+    async fn list_deliveries(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+        state: Option<resend::ListedState>,
+        page: PageRequest,
+    ) -> Result<Option<Page<resend::DeliveryRow>>>;
+
+    /// Redelivers, replays or discards in one transaction, with one journal entry by the person of `ctx`
+    /// when it changed something ([`resend`] has the rules). The checks of the person are the caller's.
+    async fn act(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        subscription: Uuid,
+        action: &resend::Action,
+        limits: &EventLimits,
+    ) -> Result<resend::Acted>;
 }
 
 // -------------------------------------------------------------------------------------- rules
@@ -706,6 +743,21 @@ struct Try {
 }
 
 impl Try {
+    /// A delivery that waits for its first try.
+    fn new(event: Uuid, now: OffsetDateTime) -> Self {
+        Self {
+            event,
+            state: DeliveryState::Waiting,
+            attempts: 0,
+            trial: false,
+            next_try: now,
+            last_try: None,
+            status: None,
+            reason: None,
+            finished_at: None,
+        }
+    }
+
     fn finish(&mut self, state: DeliveryState, reason: Option<&str>, now: OffsetDateTime) {
         self.state = state;
         self.finished_at = Some(now);
@@ -778,13 +830,24 @@ fn count(
     cap: u32,
     now: OffsetDateTime,
 ) -> std::result::Result<(OffsetDateTime, u32), Duration> {
+    count_many(window, cap, now, 1)
+}
+
+/// Counts `more` events that one call sends again: it needs a window with room, and may then pass the cap,
+/// so that nothing else comes until the window ends.
+fn count_many(
+    window: (OffsetDateTime, u32),
+    cap: u32,
+    now: OffsetDateTime,
+    more: u32,
+) -> std::result::Result<(OffsetDateTime, u32), Duration> {
     let (at, n) = window;
     let end = at + RATE_WINDOW;
     if now >= end || now < at {
         return if cap == 0 {
             Err(RATE_WINDOW)
         } else {
-            Ok((now, 1))
+            Ok((now, more))
         };
     }
     if n >= cap {
@@ -792,7 +855,7 @@ fn count(
             .unwrap_or_default()
             .max(Duration::from_secs(1)));
     }
-    Ok((at, n + 1))
+    Ok((at, n.saturating_add(more)))
 }
 
 /// Orders the due subscriptions of the tenants that a round visited: the first of every tenant

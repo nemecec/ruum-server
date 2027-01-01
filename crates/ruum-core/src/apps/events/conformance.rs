@@ -1,6 +1,8 @@
 //! One conformance suite for both stores, then what only Postgres can show: locks, row-level security,
 //! the triggers of an erasure, and what a dump of the tables holds.
 
+mod resend;
+
 use super::memory::MemoryEventStore;
 use super::postgres::PgEventStore;
 use super::*;
@@ -9,6 +11,8 @@ use crate::apps::roles::conformance::tests::{pg_app, pg_tenant};
 use crate::audit::memory::MemoryAuditLog;
 use crate::audit::postgres::PgAuditLog;
 use crate::audit::{AuditEntry, AuditQuery};
+use crate::journal::EventType;
+use crate::journal::memory::MemoryJournal;
 use crate::privacy::keys::{LocalKekWrapper, MemoryTenantKeyStore, PgTenantKeyStore};
 use std::collections::HashSet;
 
@@ -47,24 +51,27 @@ impl Seen {
     }
 }
 
+type Entry = (EventType, serde_json::Value, Option<NodeId>, Uuid);
+
 /// Two replicas over the same rows.
 struct Pair {
     a: Arc<dyn EventStore>,
     b: Arc<dyn EventStore>,
     audit: Arc<dyn AuditLog>,
-    memory: Option<Arc<MemoryEventStore>>,
+    memory: Option<(Arc<MemoryEventStore>, Arc<MemoryJournal>)>,
     pool: Option<sqlx::PgPool>,
 }
 
 fn memory() -> Pair {
-    let store = Arc::new(MemoryEventStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let store = Arc::new(MemoryEventStore::new(Some(journal.clone())));
     let audit = Arc::new(MemoryAuditLog::default());
     store.set_audit(audit.clone());
     Pair {
         a: store.clone(),
         b: store.clone(),
         audit,
-        memory: Some(store),
+        memory: Some((store, journal)),
         pool: None,
     }
 }
@@ -111,7 +118,7 @@ impl Pair {
     /// Lets `by` go by for all rows. It runs beside the store in `postgres_all_at_once_never_deadlocks`,
     /// so it takes its locks in the order of the store (the docs of `apps::events`).
     async fn age(&self, by: Duration) {
-        if let Some(m) = &self.memory {
+        if let Some((m, _)) = &self.memory {
             m.age(by);
         }
         let Some(pool) = &self.pool else { return };
@@ -151,7 +158,7 @@ impl Pair {
 
     /// The rows of the tenant. Also checks that every kept count is the true one.
     async fn seen(&self, t: TenantId) -> Seen {
-        if let Some(m) = &self.memory {
+        if let Some((m, _)) = &self.memory {
             return m.seen(t);
         }
         let mut tx = system(self.pool.as_ref().unwrap()).await;
@@ -235,6 +242,27 @@ impl Pair {
             ..AuditQuery::default()
         };
         self.audit.list(&ctx, query).await.unwrap().items
+    }
+
+    /// The journal of the tenant: type, data, node, person.
+    async fn journal(&self, t: TenantId) -> Vec<Entry> {
+        if let Some((_, journal)) = &self.memory {
+            let entries = journal.entries(t).into_iter();
+            return entries
+                .map(|e| (e.event, e.data, e.node_id, e.actor.actor.id.0))
+                .collect();
+        }
+        let mut tx = system(self.pool.as_ref().unwrap()).await;
+        let rows: Vec<(String, serde_json::Value, Option<NodeId>, Uuid)> = sqlx::query_as(
+            "select type, data, node_id, actor from journal where tenant_id = $1 order by seq",
+        )
+        .bind(t)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let rows = rows.into_iter();
+        rows.map(|(ty, data, node, by)| (EventType::from_wire(&ty), data, node, by))
+            .collect()
     }
 
     async fn claim(&self, tenant_leases: u32) -> Vec<Claimed> {
@@ -822,6 +850,7 @@ async fn leases(h: &Pair) {
         app: apps[0],
         topic: TOPIC.into(),
         scope: SCOPE.into(),
+        published_at: held.event.as_ref().unwrap().published_at,
     };
     let want = Held {
         app: c.app,
@@ -829,13 +858,13 @@ async fn leases(h: &Pair) {
         active: true,
         attempts: 0,
         replay: false,
-        queued_at: held.queued_at,
         started: false,
         expired: false,
         event: Some(meta),
     };
     assert_eq!(held, want);
-    assert!(held.queued_at > crate::now() - Duration::from_secs(60));
+    let published = held.event.unwrap().published_at;
+    assert!(published > crate::now() - Duration::from_secs(60));
     let Some(Item::Event(got)) = h.b.start(&c.lease, LONG).await.unwrap() else {
         panic!("no event");
     };
@@ -1049,7 +1078,7 @@ async fn clean_up(h: &Pair) {
 /// The leases of the tenant that are held now, by a claim of all that is free and a look at the rows.
 async fn seen_leases(h: &Pair, t: TenantId) -> Vec<Lease> {
     if let Some(m) = &h.memory {
-        return m.leases(t);
+        return m.0.leases(t);
     }
     let mut tx = system(h.pool.as_ref().unwrap()).await;
     let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
@@ -1426,8 +1455,22 @@ suite!(
     a_refused_event_keeps_an_old_key,
     fan_out,
     audit,
-    room_is_made_in_one_publish
+    room_is_made_in_one_publish,
+    lists,
+    redelivery,
+    redelivery_has_bounds,
+    redelivery_counts_like_new_events,
+    replays,
+    a_replay_starts_with_the_subscription,
+    a_replay_counts_like_new_events,
+    discards,
+    one_call_has_a_bound
 );
+use resend::{
+    a_replay_counts_like_new_events, a_replay_starts_with_the_subscription, discards, lists,
+    one_call_has_a_bound, redelivery, redelivery_counts_like_new_events, redelivery_has_bounds,
+    replays,
+};
 
 // ------------------------------------------------------------------------------- only Postgres
 
@@ -1558,7 +1601,7 @@ async fn postgres_an_accepted_event_outlives_its_server(pool: sqlx::PgPool) {
     }
 }
 
-/// Publish, claim, start, done, clean-up, erasure and purge at the same time: never a deadlock, and
+/// Publish, claim, start, done, clean-up, erasure, purge, redelivery, replay and discard at the same time: never a deadlock, and
 /// every kept count is right at the end.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_all_at_once_never_deadlocks(pool: sqlx::PgPool) {
@@ -1588,7 +1631,7 @@ async fn postgres_all_at_once_never_deadlocks(pool: sqlx::PgPool) {
     };
     let end = std::time::Instant::now() + Duration::from_secs(12);
     let mut tasks = Vec::new();
-    for i in 0..18usize {
+    for i in 0..20usize {
         let (h, l, all) = (h.clone(), l.clone(), all.clone());
         tasks.push(tokio::spawn(async move {
             let s = if i % 2 == 0 { h.a.clone() } else { h.b.clone() };
@@ -1628,6 +1671,7 @@ async fn postgres_all_at_once_never_deadlocks(pool: sqlx::PgPool) {
                         let purged = s.purge_app(t, app, 20).await.map(|_| ());
                         purged.and(s.set_subscriptions(t, app, &all).await.map(|_| ()))
                     }
+                    18.. => everything_again(&*s, t, apps[n % 9], n, &l).await,
                     _ => {
                         h.age(Duration::from_secs(30)).await;
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1646,6 +1690,38 @@ async fn postgres_all_at_once_never_deadlocks(pool: sqlx::PgPool) {
         assert!(task.await.unwrap() > 0, "task {i} did nothing");
     }
     h.seen(t).await;
+}
+
+/// The lists of an app, then one action on each of its subscriptions.
+async fn everything_again(
+    s: &dyn EventStore,
+    t: TenantId,
+    app: NodeId,
+    n: usize,
+    l: &EventLimits,
+) -> Result<()> {
+    use super::resend::{Action, Letters};
+    let ctx = Context {
+        tenant: t,
+        actor: By::user(UserId::new()),
+        scope: None,
+        idempotency_key: None,
+    };
+    let page = PageRequest::default;
+    for sub in s.list_subscriptions(t, app, page()).await?.items {
+        s.list_deliveries(t, app, sub.id, None, page()).await?;
+        let action = match n % 7 {
+            0 => Action::Discard(Letters::All),
+            1..4 => Action::Redeliver(Letters::All),
+            _ => Action::Replay {
+                from: crate::now() - DAY,
+                to: crate::now(),
+                dry_run: n % 7 == 6,
+            },
+        };
+        s.act(&ctx, app, sub.id, &action, l).await?;
+    }
+    Ok(())
 }
 
 /// A removed member and a deleted account: the triggers leave a job, and the pass finds the events
@@ -2151,6 +2227,11 @@ async fn postgres_store_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
     assert!(h.a.start(&foreign, LONG).await.unwrap().is_none());
     let done = h.a.done(&foreign, Outcome::Delivered).await.unwrap();
     assert!(done.is_none());
+    let none = h.a.list_subscriptions(b, app, PageRequest::default()).await;
+    assert!(none.unwrap().items.is_empty());
+    let page = PageRequest::default();
+    let none = h.a.list_deliveries(b, app, lease.subscription, None, page);
+    assert!(none.await.unwrap().is_none());
     assert_eq!(h.a.erase_person(b, person, 10).await.unwrap(), 0);
     assert_eq!(h.a.purge_app(b, app, 10).await.unwrap(), 0);
     assert_eq!(h.a.purge_app(b, shop, 10).await.unwrap(), 0);
@@ -2376,6 +2457,8 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     };
     assert_eq!(h.a.publish(&e, &l).await.unwrap(), repeated);
     same("publish").await;
+    resend::of_a_twin(&h, &pool, a, b, app).await;
+    same("the lists and actions of a person").await;
     // Every read of subscriptions is of one tenant.
     let mut both = vec![app, slow];
     both.sort();

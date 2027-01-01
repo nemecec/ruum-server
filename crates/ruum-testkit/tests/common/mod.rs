@@ -33,6 +33,7 @@ pub mod apps_approvals;
 pub mod apps_archive;
 pub mod apps_bindings;
 pub mod apps_deploy;
+pub mod apps_events;
 pub mod apps_publish;
 pub mod apps_roles;
 pub mod apps_settings;

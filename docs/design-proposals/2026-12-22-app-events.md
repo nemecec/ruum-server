@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing) **and card R-6c** (delivery; the switch is off). Sections 14 to 18 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing), **card R-6c** (delivery) **and card R-6d1** (dead letters, redelivery and replay). The switch is off. Sections 14 to 19 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -893,7 +893,7 @@ Code: `crates/ruum-core/src/apps/events/delivery.rs` (the core: claim, start, ad
 | Who runs the loop | the runtime API | Each process with `RUUM_RUNTIME_APP_EVENTS=on` and the credential of the job scheduler (`RUUM_RUNTIME_JOBS_TOKEN_FILE`), which opens the four routes too. The core claims and starts nothing while `RUUM_APP_EVENTS` is off |
 | The right of the receiver | `start`: binding row and scope tuple | `start` asks before and after the wake, `address` before **each** connection (this answers "Open" 5). Each time: may the live deployment run (`apps/run_gate.rs`), has its manifest the entry, is there an active binding row with the name, target, API and scope, does the relationship store agree. The subscription row alone is never enough |
 | A row without its relationship | not named | No request, and the delivery waits 30 s: the relationship can come a moment after the row |
-| An event from before the binding | 3.2: a binding that comes back gives nothing from between | Dropped (`before_binding`) when the delivery was stored before the active binding row was made. **This is wider than 3.2**: a release that changes the scopes or the target makes a new row, so what waited before it is dropped too, also when it only got a scope more. Of two active rows with one name (in the middle of a release) the older one counts. The rule compares `queued_at`. Redelivery and replay make or renew that time (`clean` ends by the same column), so the rule does not hold for them: **R-6d1 must** compare the time of the event, or the first `queued_at`, with the binding row, with a test, also one on Postgres with a real binding row |
+| An event from before the binding | 3.2: a binding that comes back gives nothing from between | Dropped (`before_binding`) when the delivery was stored before the active binding row was made. **This is wider than 3.2**: a release that changes the scopes or the target makes a new row, so what waited before it is dropped too, also when it only got a scope more. Of two active rows with one name (in the middle of a release) the older one counts. The rule compares `queued_at`. Redelivery and replay make or renew that time (`clean` ends by the same column), so the rule did not hold for them. **Since R-6d1** it compares the time of the event (section 19) |
 | A release between `start` and the request | the next try goes to the new one | `start` names the deployment, `address` gives only the address of that one. Else no request; the event comes again after 30 s |
 | The app did not listen within 40 s | not named | Nothing was sent: no attempt counts, and it is a look at an app that does not start (30 s, doubling to an hour) |
 | A stored event that does not open | not named | A failure that counts (`unreadable`), so it ends as a dead letter; the core logs its IDs |
@@ -921,7 +921,7 @@ commit, while a late sync kept the old subscription active, counts as "after" an
 
 Work:
 
-1. Dead letters, redelivery and replay, and a page or a command that shows them (R-6d1, R-6f2). Without them a person sees no lost event. The web page must also show `subscriptions_changed` before a publish (section 16).
+1. A web page that shows dead letters (R-6f2). The operations and the command are there (R-6d1, section 19). The web page must also show `subscriptions_changed` before a publish (section 16).
 2. The meters and alarms (R-6d2): the age of the oldest due event, claims that fail, dead letters, records that were lost.
 3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again. Also with receivers that answer fast: a
    replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
@@ -933,7 +933,7 @@ Work:
 8. Many tenants with slow receivers. One tenant holds at most 4 of the 128 places of a replica, each for up to about 160 s, so 32 tenants whose
    apps never listen or answer late stop the delivery for all others. Keep a part of the places for tenants that hold none, or give a tenant
    fewer leases while its receivers are slow, and measure how many tenants one person can make (R-6g).
-9. An error record, or a count that a person sees, for the four kinds of dead letters that have none (the table above; R-6d1 or R-6d2).
+9. Done (R-6d1): a person sees a count by reason for each subscription, also of the four kinds of dead letters that have no record. Nobody is told without looking: that is R-6d2.
 10. An app that stays in the trash or suspended, over its cap, or without its relationship is looked at each 30 s until the event is 7 days old. Let
     the wait grow, or end such a delivery earlier (R-6d2, with the measurement).
 
@@ -948,3 +948,31 @@ Decisions of the owner:
 
 Order of the release: first a release with this code and the switches off on **every** server, then the switch in a later one. A rollback then
 always finds a release that knows the routes. A second-model review of the cards R-6b3 and R-6c comes before both.
+
+## 19. As built: R-6d1 (dead letters, redelivery and replay; card EVTD1)
+
+Code: `crates/ruum-core/src/apps/events/resend.rs` (who may, the requests, the answers), `resend.rs` of both stores, the routes in
+`crates/ruum-api/src/routes/apps/events.rs`, `ruum app events` of the CLI. No migration. The switches stay off; the lists and the
+three actions do not ask for the switch, because a person must be able to see and delete what is there after it went off.
+
+| Subject | This page | Built |
+|---|---|---|
+| An event from before the binding | 18: the time of the delivery | The delivery compares `app_events.published_at` with the start of the active binding row. That time is never changed, so a redelivery and a replay stay undelivered too. It is now the clock at the insert, after the locks of the subscriptions, not the start of the transaction |
+| The checks of the delivery | asked again | An action only makes deliveries wait. Nothing else was added to the loop: the switch, the live version, the run gate, the binding, its scope and the relationship are asked as for a new event |
+| Who | lists `edit`, actions a person with `manage` | The same. Agents read the lists and get `user_required` for the actions, before anything else is said. Share links get neither |
+| What can be redelivered | dead letters | A dead letter of this subscription whose event was published since `active_since`, is at most 21 days old (7 that an event waits and 14 that a dead letter is kept), and has a scope that the subscription still has. The attempts start at 0 |
+| `delivery_ids` that do not fit | "R-6d1 must fix one answer" | `200`, and they are not counted. Unknown, not dead, of another subscription, app or space, too old: all the same. A subscription of another app is `404`, as one that does not exist |
+| What can be replayed | delivered events of the last 7 days | The same, when the content is still there and no delivery of the event waits for the subscription. `dry_run` writes nothing and holds no lock |
+| Bounds of one call | not named | 1000 dead letters, 10,000 events. `all` takes the oldest and says `more` |
+| The room | not named | Redelivered and replayed events count in the backlog of the subscription (`429`, hint `event_backlog_full`), and the rows of a replay in the storage of the space (`event_storage_full`); older events make room as in a publish |
+| The rate | not named | They count in the window of new events of the space (`event_rate`). A call is admitted while the window has room and may then overfill it once; then new events and further calls wait for the rest of the minute |
+| How long an app keeps IDs | "now: 30 days" | 30 days, and it is a bound now: 21 days and 7 days of waiting are 28 |
+| The audit entry | one entry with the count | One journal entry on the app in the transaction of the action (`app.events_redelivered`, `_replayed`, `_discarded`): person, subscription, count, and the range of a replay. The audit log shows journal entries, so there is no second one. Nothing changed: no entry. In the changes feed it needs `edit` on the app |
+| What the lists leave out | not named | The content. Dropped deliveries. Every delivery of Ruum's own events (`source: node`), and its counts: R-6g makes them, and must first check that the person sees the file |
+| Dead letters without a record | 18: a count | `dead_reasons` of `listAppEventSubscriptions`: a count by reason, with `expired`, `backlog_full`, `lease_ran_out` and `subscription_ended` |
+| Ended subscriptions | not named | Shown while they have rows. Redeliver and replay are `409`; discard works. An app in the trash is the same |
+
+**Not built:** the comparison of the live manifest with the rows (the table of section 16, "The deploy record shows it"); it stays for R-6f2.
+
+**For the owner.** One person with `manage` on one app can fill the minute of the space with a replay of 10,000 events, and then the publishers of
+the space wait for the rest of it. It needs a person and is in the audit log. A window of its own for replays would end that (R-6d2, with the measurement).

@@ -917,6 +917,16 @@ impl Memo<'_> {
         ) {
             return Ok(now && self.access.can_edit(node).await?);
         }
+        // How many events of an app failed or came again is in the lists of its deliveries, which need
+        // `edit` on the app (design 9.10, card R-6d1).
+        if matches!(
+            entry.event,
+            EventType::AppEventsRedelivered
+                | EventType::AppEventsReplayed
+                | EventType::AppEventsDiscarded
+        ) {
+            return Ok(now && self.access.can_edit(node).await?);
+        }
         let old_parent = self.old_parent(entry).await?;
         let before_place = self.can_view_opt(old_parent).await?;
         let mut before = before_place;

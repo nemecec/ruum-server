@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/events/app.events_replayed.schema.json",
   "title": "app.events_replayed",
-  "description": "A person sent the events of a time range again (`replayAppEvents`). `node_id` of the entry is the app node that receives the events. Counts and IDs only, never content. This schema is the `data` of a journal entry with `type` `app.events_replayed`. Step 3, planned (decision 0004-21, docs/STEP3.md; card R-6d1).",
+  "description": "A person sent the events of a time range again (`replayAppEvents`). `node_id` of the entry is the app node that receives the events. Counts and IDs only, never content. This schema is the `data` of a journal entry with `type` `app.events_replayed`. Card R-6d1.",
   "type": "object",
   "required": [
     "subscription_id",

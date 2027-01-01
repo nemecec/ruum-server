@@ -2,7 +2,10 @@
 //! all rows, so each call is one transaction. A call looks at all rows, whatever its limit: this
 //! store is for few rows.
 
+mod resend;
+
 use super::*;
+use crate::journal::memory::MemoryJournal;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -11,6 +14,7 @@ struct Sub {
     wanted: WantedSubscription,
     ended_at: Option<OffsetDateTime>,
     active_since: OffsetDateTime,
+    created_at: OffsetDateTime,
     waiting: u32,
     health: Health,
 }
@@ -77,6 +81,20 @@ impl Rows {
         self.deliveries.retain(|_, d| d.event != event);
     }
 
+    /// Removes settled events with their deliveries; of one whose idempotency key is still needed (`true`)
+    /// only the content and the deliveries.
+    fn make_room(&mut self, gone: Vec<(Uuid, bool)>) {
+        for (id, keep) in gone {
+            self.remove_deliveries_of(id);
+            if !keep {
+                self.events.remove(&id);
+            } else if let Some(old) = self.events.get_mut(&id) {
+                old.row.content = Vec::new();
+                old.emptied = true;
+            }
+        }
+    }
+
     fn leased(&self) -> u32 {
         let leased = |d: &&Delivery| d.state.state == DeliveryState::Leased;
         self.deliveries.values().filter(leased).count() as u32
@@ -138,6 +156,7 @@ impl Rows {
 pub struct MemoryEventStore {
     tenants: Mutex<BTreeMap<TenantId, Rows>>,
     audit: std::sync::RwLock<Option<Arc<dyn AuditLog>>>,
+    journal: Option<Arc<MemoryJournal>>,
     /// How many of the next calls of [`EventStore::set_subscriptions`] fail.
     #[cfg(test)]
     pub(crate) fail_sets: std::sync::atomic::AtomicU32,
@@ -148,6 +167,14 @@ pub struct MemoryEventStore {
 }
 
 impl MemoryEventStore {
+    /// A store whose actions of people ([`super::resend`]) write their entries to `journal`.
+    pub fn new(journal: Option<Arc<MemoryJournal>>) -> Self {
+        Self {
+            journal,
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, Rows>> {
         self.tenants.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -240,15 +267,7 @@ impl MemoryEventStore {
             if room == Room::Full {
                 return (Published::StorageFull, None);
             }
-            for (id, keep) in gone {
-                rows.remove_deliveries_of(id);
-                if !keep {
-                    rows.events.remove(&id);
-                } else if let Some(old) = rows.events.get_mut(&id) {
-                    old.row.content = Vec::new();
-                    old.emptied = true;
-                }
-            }
+            rows.make_room(gone);
             if room == Room::MakeMore {
                 return (Published::MakingRoom, None);
             }
@@ -282,17 +301,7 @@ impl MemoryEventStore {
                     continue;
                 };
                 let full = s.waiting >= limits.waiting;
-                let mut state = Try {
-                    event: e.id,
-                    state: DeliveryState::Waiting,
-                    attempts: 0,
-                    trial: false,
-                    next_try: now,
-                    last_try: None,
-                    status: None,
-                    reason: None,
-                    finished_at: None,
-                };
+                let mut state = Try::new(e.id, now);
                 if full {
                     state.finish(DeliveryState::Dead, Some("backlog_full"), now);
                 } else {
@@ -374,6 +383,7 @@ impl EventStore for MemoryEventStore {
                         wanted: w.clone(),
                         ended_at: None,
                         active_since: now,
+                        created_at: now,
                         waiting: 0,
                         health: Health::default(),
                     };
@@ -563,7 +573,6 @@ impl EventStore for MemoryEventStore {
                 active: s.ended_at.is_none(),
                 attempts: d.state.attempts,
                 replay: d.replay,
-                queued_at: d.queued_at,
                 started: d.started,
                 expired: until <= now,
                 event: e.map(|e| HeldEvent {
@@ -571,6 +580,7 @@ impl EventStore for MemoryEventStore {
                     app: e.row.app,
                     topic: e.row.topic.clone(),
                     scope: e.row.scope.clone(),
+                    published_at: e.row.published_at,
                 }),
             })
         };
@@ -752,6 +762,37 @@ impl EventStore for MemoryEventStore {
         }
         Ok(false)
     }
+
+    async fn list_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        page: PageRequest,
+    ) -> Result<Page<super::resend::SubscriptionRow>> {
+        self.subscriptions_of(tenant, app, page)
+    }
+
+    async fn list_deliveries(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+        state: Option<super::resend::ListedState>,
+        page: PageRequest,
+    ) -> Result<Option<Page<super::resend::DeliveryRow>>> {
+        self.deliveries_of(tenant, app, subscription, state, page)
+    }
+
+    async fn act(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        subscription: Uuid,
+        action: &super::resend::Action,
+        limits: &EventLimits,
+    ) -> Result<super::resend::Acted> {
+        self.act_on(ctx, app, subscription, action, limits)
+    }
 }
 
 impl MemoryEventStore {
@@ -761,6 +802,7 @@ impl MemoryEventStore {
         for rows in self.lock().values_mut() {
             for s in rows.subs.values_mut() {
                 s.active_since -= by;
+                s.created_at -= by;
                 for at in [&mut s.ended_at, &mut s.health.until].into_iter().flatten() {
                     *at -= by;
                 }

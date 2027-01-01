@@ -253,6 +253,13 @@ fn sample(event: EventType, user: UserId) -> Value {
             "approval_id": id(), "deployment_id": id(), "agent_id": id(),
             "decision": "approve", "telemetry_fields_confirmed": 0
         }),
+        EventType::AppEventsRedelivered | EventType::AppEventsDiscarded => {
+            json!({ "subscription_id": id(), "count": 3 })
+        }
+        EventType::AppEventsReplayed => json!({
+            "subscription_id": id(), "from": "2026-12-21T00:00:00Z",
+            "to": "2026-12-22T00:00:00Z", "count": 230
+        }),
         EventType::IssueCreated => json!({
             "source": "person", "template_id": "gallery:issue-bug", "app_id": null,
             "fingerprint": null, "parent_issue_id": null

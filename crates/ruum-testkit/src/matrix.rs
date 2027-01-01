@@ -86,15 +86,7 @@ pub fn is_batch(method: &str, uri: &str) -> bool {
 /// missing or answers `501`, its checks are reported as planned, not failed, also with
 /// `RUUM_REQUIRE_IMPLEMENTED=1`. A data leak in any answer still fails. The task that builds an
 /// operation removes its mark in the contract and its name here (a test keeps the two equal).
-pub const PLANNED_OPERATIONS: &[&str] = &[
-    // Step 3 (web apps, issues, templates; docs/STEP3.md).
-    // Events between apps: card R-6d1 builds them.
-    "listAppEventSubscriptions",
-    "listAppEventDeliveries",
-    "redeliverAppEvents",
-    "replayAppEvents",
-    "discardAppEvents",
-];
+pub const PLANNED_OPERATIONS: &[&str] = &[];
 
 /// The operations that a share-link bearer may call (the `Users only` section of
 /// `contracts/openapi.yaml`): the node, content, version and diff reads, inside the link's

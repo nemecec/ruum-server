@@ -487,7 +487,10 @@ async fn invert_held(
         | ShareLinkRevoked
         | DatabaseColumnsConfirmed
         | AppTelemetryFieldsConfirmed
-        | AppApprovalDecided => {
+        | AppApprovalDecided
+        | AppEventsRedelivered
+        | AppEventsReplayed
+        | AppEventsDiscarded => {
             return Ok(None);
         }
         VersionCreated | VersionRestored => match opt_uuid(d, "previous_version_id") {
