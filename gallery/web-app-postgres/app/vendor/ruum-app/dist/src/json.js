@@ -18,7 +18,7 @@ const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
 const WS = /[ \t\n\r]*/y;
 /** Parses `text` as JSON and refuses duplicate object keys. */
-export function parseStrictJson(text) {
+export function parseStrictJson(text, { maxDepth = MAX_DEPTH, topLevelOnly = false } = {}) {
     let i = 0;
     const ws = () => {
         WS.lastIndex = i;
@@ -34,7 +34,7 @@ export function parseStrictJson(text) {
         return JSON.parse(m[0]);
     };
     const value = (depth) => {
-        if (depth > MAX_DEPTH)
+        if (depth > maxDepth)
             throw new StrictJsonError("too_deep");
         ws();
         const c = text[i];
@@ -50,7 +50,7 @@ export function parseStrictJson(text) {
             for (;;) {
                 ws();
                 const k = str();
-                if (keys.has(k))
+                if (keys.has(k) && !(topLevelOnly && depth > 0))
                     throw new StrictJsonError("duplicate_key");
                 keys.add(k);
                 ws();

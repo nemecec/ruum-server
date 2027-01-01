@@ -42,7 +42,10 @@ export declare class EventPublishError extends Error {
     readonly code: string | null;
     /** The machine-readable hint of Ruum's answer, when it had one (`event_storage_full`). */
     readonly hint: string | null;
-    /** `no`: Ruum surely does not have the event. `unknown`: it may have it; repeat only with the same key. */
+    /**
+     * `no`: Ruum surely does not have the event. `unknown`: it may have it; repeat only with the same key.
+     * This is about the whole call: when one try may have stored the event, a refusal of a later try is `unknown` too.
+     */
     readonly stored: "no" | "unknown";
     /** The seconds of `Retry-After`, when the answer had one. */
     readonly retryAfterSeconds: number | null;
@@ -55,6 +58,9 @@ export declare class EventPublishError extends Error {
  *
  * With an `idempotencyKey` it sends the same call again, at most 3 times in all, when it got no answer or a
  * server error (`503`). Without one it sends once. It never repeats a `409`, a `429` or a `501`.
+ *
+ * It throws a `TypeError` or a `RangeError` for an argument that can never be sent, and a
+ * `WorkloadTokenError` when the app's own token cannot be read. Nothing was stored then.
  *
  * @example
  * await events.publish("orders.created", { order: order.id }, { idempotencyKey: `order-created-${order.id}` });

@@ -19,6 +19,7 @@ import {
 import { jwksOf, privateKeyFromSeed } from "../src/dev.js";
 import { withRuumUser } from "../src/middleware.js";
 import { RuumConfigError, UserTokenVerifier } from "../src/verify.js";
+import { WorkloadTokenError } from "../src/workload.js";
 import { APP_B, ISSUER, LIVE_A, NOW, claims, key, otherKey, token, verifier, without } from "./helpers.js";
 
 function root(): string {
@@ -239,11 +240,36 @@ test("receive: a body that is not the event of the token is refused, and the aut
       eventBody({ at: "yesterday" }),
       eventBody({ replay: 0 }),
       eventBody({ revision: "2" }),
+      eventBody({ attempt: 0 }),
+      eventBody({ attempt: 1.5 }),
+      eventBody({ revision: 0 }),
+      eventBody({ at: "2027" }),
+      eventBody({ at: "1 Jan 2027" }),
+      eventBody({ at: "2026-13-22T10:00:00Z" }),
+      eventBody({ actor: "someone" }),
+      eventBody({ data: Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`p${i}`, i])) }),
+      // A field twice: the last one is right, but another reader may take the first.
+      ...["id", "topic", "source", "data"].map((k) => `{"${k}":"other",${JSON.stringify(eventBody()).slice(1)}`),
     ]) {
       assert.equal((await r.send(good, bad)).status, 400, String(bad));
       assert.equal((await failure(r)).reason, "bad_body");
     }
     assert.deepEqual(r.handled, []);
+  } finally {
+    r.close();
+  }
+});
+
+test("receive: a body that Ruum can send is taken: content that is deep, with a double name or 200 properties", async () => {
+  const r = await receiver();
+  const deep = "[".repeat(126) + "]".repeat(126); // in `data`, the deepest content that Ruum takes (serde_json)
+  const many = JSON.stringify(Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`p${i}`, i])));
+  try {
+    for (const data of [`{"x":${deep}}`, '{"x":1,"x":2}', many]) {
+      const body = JSON.stringify(eventBody({ data: 0, at: "2026-12-22T10:00:00.123456789Z", revision: 1 })).replace('"data":0', `"data":${data}`);
+      assert.equal((await r.send(token(eventClaims()), body)).status, 204, data.slice(0, 20));
+      assert.deepEqual(r.handled.pop()?.data, JSON.parse(data));
+    }
   } finally {
     r.close();
   }
@@ -385,15 +411,21 @@ test("receive: a wrong option is an error at the start, and the other helpers re
   }
   let ran = false;
   const r = await receiver();
-  const server = http.createServer(withRuumUser(() => void (ran = true), { verifier: verifier(), allowAnonymous: true }));
-  await new Promise<void>((f) => server.listen(0, "127.0.0.1", f));
   try {
-    const { port } = server.address() as AddressInfo;
-    assert.equal((await r.send(token(eventClaims()), eventBody(), { port })).status, 401);
-    assert.equal(ran, false);
+    for (const allowUnknownActors of [false, true]) {
+      const other = verifier({ allowUnknownActors });
+      const server = http.createServer(withRuumUser((_req, res) => void (ran = true, res.end()), { verifier: other, allowAnonymous: true }));
+      await new Promise<void>((f) => server.listen(0, "127.0.0.1", f));
+      try {
+        const { port } = server.address() as AddressInfo;
+        assert.equal((await r.send(token(eventClaims()), eventBody(), { port })).status, 401, String(allowUnknownActors));
+        assert.equal(ran, false);
+      } finally {
+        server.close();
+      }
+    }
   } finally {
     r.close();
-    server.close();
   }
 });
 
@@ -510,6 +542,38 @@ test("publish: without a key it never sends twice; with one it does, after a 503
   });
 });
 
+test("publish: when one try may have stored the event, a later refusal does not say that it did not", async () => {
+  const limited = () => refusal(429, { code: "rate_limited" }, "60");
+  const off = () => refusal(501, { code: "not_implemented" });
+  const full = () => refusal(503, { hint: "event_not_stored" }, "0");
+  const down = () => refusal(503, {}, "0");
+  for (const [answers, status, code, retry, stored] of [
+    [[new Error(MARKER), limited()], 429, "rate_limited", 60, "unknown"],
+    [[down(), off()], 501, "not_implemented", null, "unknown"],
+    [[down(), refusal(401)], 401, null, null, "unknown"],
+    [[down(), full(), limited()], 429, "rate_limited", 60, "unknown"],
+    [[down(), full(), full()], 503, null, 0, "unknown"],
+    // Control: each try surely stored nothing.
+    [[full(), limited()], 429, "rate_limited", 60, "no"],
+    [[full(), full(), full()], 503, null, 0, "no"],
+    [[limited()], 429, "rate_limited", 60, "no"],
+  ] as [(Response | Error)[], number, string | null, number | null, string][]) {
+    const calls = answers.length;
+    await withAnswers(answers, async (sent) => {
+      const e = await publishError(events.publish("orders.created", { note: MARKER }, { idempotencyKey: "key-1" }));
+      assert.deepEqual([e.status, e.code, e.retryAfterSeconds, e.stored], [status, code, retry, stored]);
+      assert.equal(sent.length, calls);
+    });
+  }
+  // The token of the app is gone at the second try: the first one still counts.
+  await withAnswers([down()], async (sent) => {
+    const failed = publishError(events.publish("orders.created", {}, { idempotencyKey: "key-1" }));
+    rmSync(process.env["RUUM_TOKEN_FILE"] as string);
+    const e = await failed;
+    assert.deepEqual([e.status, e.stored, sent.length], [503, "unknown", 1]);
+  });
+});
+
 test("publish: a wrong argument is refused before anything is sent, without its value", async () => {
   const circular: Record<string, unknown> = {};
   circular[MARKER] = circular;
@@ -622,10 +686,17 @@ test("the example: the outbox publishes with the ID of the row, and keeps what m
   const { publishWaiting } = await example("publisher/outbox.js");
   const fail = (status: number | null) =>
     new EventPublishError({ status, code: status === 409 ? "idempotency_key_reused" : null, hint: null, stored: "no", retryAfterSeconds: null });
+  const tokenGone = new WorkloadTokenError("the workload token file cannot be read (ENOENT)");
   for (const [errors, left, refused, calls] of [
     [{}, [], {}, 3],
     [{ b: fail(409) }, ["b"], { b: "idempotency_key_reused" }, 3],
+    [{ b: fail(404) }, ["b"], { b: "404" }, 3],
+    [{ b: new RangeError("x"), c: new TypeError("x") }, ["b", "c"], { b: "RangeError", c: "TypeError" }, 3],
     [{ b: fail(501) }, ["b", "c"], {}, 2],
+    [{ b: fail(401) }, ["b", "c"], {}, 2],
+    [{ b: fail(429) }, ["b", "c"], {}, 2],
+    [{ b: fail(503) }, ["b", "c"], {}, 2],
+    [{ b: tokenGone }, ["b", "c"], {}, 2],
     [{ b: fail(null) }, ["b", "c"], {}, 2],
   ] as [Record<string, Error>, string[], Record<string, string>, number][]) {
     const rows = new Set(["a", "b", "c"]);
@@ -645,4 +716,26 @@ test("the example: the outbox publishes with the ID of the row, and keeps what m
     });
     assert.deepEqual([[...rows], marked, keys.length], [left, refused, calls]);
   }
+});
+
+test("the example: a row that the SDK refuses before it sends does not stop the rows behind it", async () => {
+  const { publishWaiting } = await example("publisher/outbox.js");
+  const waiting = [
+    { id: "a", topic: "orders.created", data: { x: "x".repeat(300_000) } },
+    { id: "b", topic: "Orders!", data: {} },
+    { id: "c", topic: "orders.created", data: { order: "A-1" } },
+  ];
+  const writes: unknown[][] = [];
+  const pool = {
+    async query(sql: string, values: unknown[] = []) {
+      if (sql.startsWith("select")) return { rows: waiting };
+      writes.push([sql.split(" ")[0], ...values]);
+      return {};
+    },
+  };
+  await withAnswers([accepted()], async (sent) => {
+    await publishWaiting(pool, events.publish);
+    assert.deepEqual(sent.map((s) => s.headers.get("idempotency-key")), ["c"]);
+  });
+  assert.deepEqual(writes, [["update", "a", "RangeError"], ["update", "b", "TypeError"], ["delete", "c"]]);
 });

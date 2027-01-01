@@ -221,7 +221,8 @@ unknown `actor` is refused by default (`unknown_actor`, the last check), so a ne
 never gets into an app that was not made for it. To accept such tokens, set
 `allowUnknownActors: true` in the configuration or in the options of `ruumUser` and
 `withRuumUser`. `user.actorKnown` is then `false` for them: treat them like `anonymous` for your
-own decisions.
+own decisions. The token of an event (`actor: event`) is refused in every case: only
+`events.receive` takes it.
 
 ### The key set
 
@@ -303,7 +304,7 @@ const app = withRuumUser(handler);
 http.createServer((req, res) => (req.url === "/hooks/order" ? onOrder(req, res) : app(req, res))).listen(8080);
 ```
 
-- Put it **before** `withRuumUser` or `ruumUser`, which refuse the token of an event. With Express:
+- Put it **before** `withRuumUser` or `ruumUser`, which refuse the token of an event, also with `allowUnknownActors`. With Express:
   `expressApp.post("/hooks/order", onOrder)` before `expressApp.use(ruumUser())` and before `express.json()`.
 - Give each subscription a path and a helper of its own.
 - `event` has the fields of `contracts/apps/event.schema.json`. `event.data` comes from another app: check it as you check
@@ -325,7 +326,7 @@ have passed.
 | Nothing has read the body before | `500` | `body_already_read` |
 | The size is at most 272 KiB (256 KiB of content, and the fields that Ruum adds) | `413` | `body_too_large` |
 | The body is the event of the token: `id`, `topic`, `binding`, `source` and `on_behalf_of` are the same | `403` | `token_of_another_event` |
-| The body has the form of an event | `400` | `bad_body` |
+| The body has the form of an event (`event.schema.json`), and no field twice | `400` | `bad_body` |
 
 Then `handle` runs, and how it ends decides what Ruum does:
 
@@ -384,18 +385,24 @@ two events.
 Ruum cannot join this call with a transaction in your database. To lose nothing, write the event to a table in the
 transaction of the work and publish it from there (`gallery/reference/events/publisher/outbox.js`).
 
-Every failure is an `EventPublishError` with `status`, `code`, `hint`, `retryAfterSeconds` and `stored`: `no` (Ruum surely does not have the
-event) or `unknown`. It never holds the content, the key or a token.
+Every failure of a call that was sent is an `EventPublishError` with `status`, `code`, `hint`, `retryAfterSeconds` and `stored`: `no` (Ruum surely does not have the
+event) or `unknown`. `stored` is about the whole call: when no answer came to the first try and the second one got `429`, it is
+`unknown`. The error never holds the content, the key or a token.
 
 | `status` | What it means | What to do |
 |---|---|---|
 | `409`, code `idempotency_key_reused` | The key was used for another topic or other content | A fault in your code: two events have one key, or the content of a row changed. Do not send it again with this key. |
 | `409`, hint `too_many_subscriptions` | More than 50 subscriptions match | Nobody got the event. Do not try again by itself; a person must end some subscriptions. |
-| `429` | Too many events in this minute, or with the hint `event_storage_full` no room in the workspace | Keep the event in your table and try again after `retryAfterSeconds`, not in a loop. `event_storage_full` often means that an app that receives events is broken. |
-| `501` | Events are not turned on | Nothing was stored. Keep the event, or do without it. Do not try again in a loop. |
+| `429` | Too many events in this minute, or with the hint `event_storage_full` no room in the workspace | Keep the event in your table and try again after `retryAfterSeconds` **with the same key**, not in a loop. `event_storage_full` often means that an app that receives events is broken. |
+| `501` | Events are not turned on | Nothing was stored, unless `stored` is `unknown`. Keep the event **and its key**, or do without it. Do not try again in a loop. |
 | `503`, or `null` (no answer) | Unknown, unless `stored` is `no` | Try again later **with the same key**. Without a key, another try can make a second event. |
 
-`400`, `403` and `413` say that the call itself is wrong: another try gives the same answer.
+`400`, `403` and `413` say that the call itself is wrong: another try gives the same answer. `401` says that the token was
+not good: try again later with the same key.
+
+Some calls are never sent: a `RangeError` (more than 256 KiB) or a `TypeError` (a wrong topic, key or token, or content that is no JSON
+object) comes again for the same call, so do not let such an event stop the ones behind it. A `WorkloadTokenError` (the app's own
+token cannot be read) is not about the event: try again later.
 
 ## Logs (`@ruum/log`)
 

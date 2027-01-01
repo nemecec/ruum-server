@@ -122,7 +122,8 @@ export interface VerifierConfig {
   /**
    * Whether a token with an `actor` this SDK does not know is accepted (a later step of the
    * platform may add one). Default `false`: it is refused (`unknown_actor`). With `true`, look
-   * at {@link RuumUser.actorKnown} and treat such a visitor like `anonymous`.
+   * at {@link RuumUser.actorKnown} and treat such a visitor like `anonymous`. The token of an event
+   * (`actor: event`) is refused also with `true`.
    */
   allowUnknownActors?: boolean;
   /** The shortest time between two key-set refreshes, in milliseconds. */
@@ -289,12 +290,14 @@ export class UserTokenVerifier {
    * and the known claims against `user-token.schema.json` (`sub`, `tenant`, `actor`, `roles`,
    * `node_roles`, `jti`, and `name`, `email`, `locale`, `on_behalf_of`, `chain`, `scopes` when
    * present), then the actor: one that this SDK does not know is refused unless
-   * `allowUnknownActors` is set. Unknown claims and `sub` prefixes are accepted.
+   * `allowUnknownActors` is set. The token of an event (`actor: event`) is refused always: it is for
+   * `events.receive` only. Unknown claims and `sub` prefixes are accepted.
    */
   async verify(token: unknown): Promise<RuumUser> {
     const user = await this.check(token);
     const { actor } = user;
     if (!this.allowUnknownActors && !KNOWN_ACTORS.includes(actor)) throw new RuumTokenError("unknown_actor");
+    if (actor === "event") throw new RuumTokenError("unknown_actor");
     return user;
   }
 

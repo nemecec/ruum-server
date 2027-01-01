@@ -18,8 +18,16 @@ const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
 const WS = /[ \t\n\r]*/y;
 
+/** The limits of {@link parseStrictJson}. */
+export interface StrictJsonLimits {
+  /** How deep objects and arrays may be nested. Default: 32. */
+  maxDepth?: number;
+  /** Only the outermost object must have each key once. Default: every object. */
+  topLevelOnly?: boolean;
+}
+
 /** Parses `text` as JSON and refuses duplicate object keys. */
-export function parseStrictJson(text: string): unknown {
+export function parseStrictJson(text: string, { maxDepth = MAX_DEPTH, topLevelOnly = false }: StrictJsonLimits = {}): unknown {
   let i = 0;
 
   const ws = (): void => {
@@ -37,7 +45,7 @@ export function parseStrictJson(text: string): unknown {
   };
 
   const value = (depth: number): unknown => {
-    if (depth > MAX_DEPTH) throw new StrictJsonError("too_deep");
+    if (depth > maxDepth) throw new StrictJsonError("too_deep");
     ws();
     const c = text[i];
     if (c === "{") {
@@ -52,7 +60,7 @@ export function parseStrictJson(text: string): unknown {
       for (;;) {
         ws();
         const k = str();
-        if (keys.has(k)) throw new StrictJsonError("duplicate_key");
+        if (keys.has(k) && !(topLevelOnly && depth > 0)) throw new StrictJsonError("duplicate_key");
         keys.add(k);
         ws();
         if (text[i] !== ":") throw new StrictJsonError("syntax");

@@ -11,6 +11,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { parseStrictJson } from "./json.js";
 import { headerToken, verifierOf } from "./middleware.js";
 import { RuumConfigError, RuumTokenError, type EventToken, type UserTokenVerifier, type VerifierConfig } from "./verify.js";
 import { workloadAuthHeaders } from "./workload.js";
@@ -25,6 +26,12 @@ const MAX_RETRY_SECONDS = 3600;
 const TOPIC = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/;
 const SUBSCRIPTION_TOPIC = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*(\.\*)?$/;
 const BINDING = /^[a-z][a-z0-9_]{0,31}$/;
+/** `actor` and `at` of a body (`event.schema.json`). */
+const ACTOR = /^[a-z][a-z_]{0,31}:[A-Za-z0-9_-]{1,64}$/;
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const MAX_PROPERTIES = 200;
+/** How deep a body may be nested. Ruum takes content up to 128 levels; the body adds one. */
+const MAX_BODY_DEPTH = 160;
 
 // ------------------------------------------------------------------------------------ publish
 
@@ -66,7 +73,10 @@ export class EventPublishError extends Error {
   readonly code: string | null;
   /** The machine-readable hint of Ruum's answer, when it had one (`event_storage_full`). */
   readonly hint: string | null;
-  /** `no`: Ruum surely does not have the event. `unknown`: it may have it; repeat only with the same key. */
+  /**
+   * `no`: Ruum surely does not have the event. `unknown`: it may have it; repeat only with the same key.
+   * This is about the whole call: when one try may have stored the event, a refusal of a later try is `unknown` too.
+   */
   readonly stored: "no" | "unknown";
   /** The seconds of `Retry-After`, when the answer had one. */
   readonly retryAfterSeconds: number | null;
@@ -139,6 +149,9 @@ async function publishOnce(url: string, headers: Record<string, string>, body: s
  * With an `idempotencyKey` it sends the same call again, at most 3 times in all, when it got no answer or a
  * server error (`503`). Without one it sends once. It never repeats a `409`, a `429` or a `501`.
  *
+ * It throws a `TypeError` or a `RangeError` for an argument that can never be sent, and a
+ * `WorkloadTokenError` when the app's own token cannot be read. Nothing was stored then.
+ *
  * @example
  * await events.publish("orders.created", { order: order.id }, { idempotencyKey: `order-created-${order.id}` });
  */
@@ -162,6 +175,8 @@ async function publish(topic: string, data: Record<string, unknown>, options: Pu
   if (Buffer.byteLength(body) > MAX_EVENT_BYTES) throw new RangeError("an event has at most 256 KiB");
 
   const url = PUBLISH_URL + topic;
+  /** The last try that may have stored the event. A later refusal says nothing about that one. */
+  let maybe: EventPublishError | undefined;
   for (let tries = 1; ; tries++) {
     try {
       // The app's own token is read again for each try, because the runtime renews it.
@@ -169,10 +184,13 @@ async function publish(topic: string, data: Record<string, unknown>, options: Pu
       const headers = { ...auth, "content-type": "application/json", ...(key === undefined ? {} : { "idempotency-key": key }) };
       return await publishOnce(url, headers, body);
     } catch (e) {
-      if (!(e instanceof EventPublishError) || key === undefined || tries >= PUBLISH_TRIES) throw e;
-      if (e.stored === "no" && e.hint !== "event_not_stored") throw e;
+      if (!(e instanceof EventPublishError)) throw maybe ?? e;
       const wait = e.retryAfterSeconds ?? tries;
-      if (wait > PUBLISH_MAX_WAIT_SECONDS) throw e;
+      const again = key !== undefined && tries < PUBLISH_TRIES && wait <= PUBLISH_MAX_WAIT_SECONDS;
+      if (!again || (e.stored === "no" && e.hint !== "event_not_stored")) {
+        throw maybe && e.stored === "no" ? new EventPublishError({ ...e, stored: "unknown" }) : e;
+      }
+      if (e.stored === "unknown") maybe = e;
       await new Promise((r) => setTimeout(r, wait * 1000));
     }
   }
@@ -311,11 +329,20 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** A whole number from 1. */
+function isCount(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) >= 1;
+}
+
 /** The event of a body, when it is the one that the token names. */
 function eventOf(bytes: Buffer, token: EventToken): RuumEvent {
   let b: unknown;
   try {
-    b = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    // A second `id` could name another event to another reader of the same bytes. Inside `data` Ruum passes
+    // on what the publisher sent, also a double name.
+    parseStrictJson(text, { maxDepth: MAX_BODY_DEPTH, topLevelOnly: true });
+    b = JSON.parse(text);
   } catch {
     throw new Refusal(400, "bad_body");
   }
@@ -333,12 +360,15 @@ function eventOf(bytes: Buffer, token: EventToken): RuumEvent {
   const { at, actor, attempt, replay, revision, data } = b;
   if (
     typeof at !== "string" ||
+    !TIME.test(at) ||
     Number.isNaN(Date.parse(at)) ||
     typeof actor !== "string" ||
-    !Number.isSafeInteger(attempt) ||
+    !ACTOR.test(actor) ||
+    !isCount(attempt) ||
     typeof replay !== "boolean" ||
-    (revision !== undefined && !Number.isSafeInteger(revision)) ||
-    !isObject(data)
+    (revision !== undefined && !isCount(revision)) ||
+    !isObject(data) ||
+    Object.keys(data).length > MAX_PROPERTIES
   ) {
     throw new Refusal(400, "bad_body");
   }
@@ -350,9 +380,9 @@ function eventOf(bytes: Buffer, token: EventToken): RuumEvent {
     at,
     actor,
     on_behalf_of: token.on_behalf_of,
-    attempt: attempt as number,
+    attempt,
     replay,
-    ...(revision === undefined ? {} : { revision: revision as number }),
+    ...(revision === undefined ? {} : { revision }),
     data,
   };
 }

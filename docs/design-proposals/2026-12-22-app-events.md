@@ -956,12 +956,12 @@ Code: `sdk/node/packages/app/src/events.ts` (`events.publish`, `events.receive`)
 
 | Subject | This page | Built |
 |---|---|---|
-| The token of an event in the other helpers | not named | `verify`, `withRuumUser` and `ruumUser` refuse it, as before (`unknown_actor`). Only `events.receive` takes it. An app that set `allowUnknownActors` still lets it in there, as an unknown actor without roles |
+| The token of an event in the other helpers | not named | `verify`, `withRuumUser` and `ruumUser` refuse it (`unknown_actor`), also in an app that set `allowUnknownActors`. Only `events.receive` takes it |
 | What the token binds | ID, topic and binding | **Not the content.** The claim `event` has no digest of the body, and nothing in it names `data`, `at`, `actor`, `attempt` or `replay`. `events.receive` compares what there is: ID, topic, binding, `source` with `sub`, and `on_behalf_of`. Who holds a fresh token of an event (60 s) could send other content with the same ID. Only Ruum and the receiving app see that token. A claim with the SHA-256 of the body would close it: **to decide before the switch goes on for people** |
 | One subscription, one helper | not named | `events.receive` needs the binding and the topic of the entry, so it refuses an event of another subscription before it reads the body |
 | "Never again" | 3.6 has no such answer | Every answer but `2xx` is tried again. So `DropEventError` answers `204`: Ruum counts the event as delivered, and only the app's own log knows better. An answer of its own (for example `422` ends as a dead letter at once) would show it to a person |
 | An error of the author's code | a failure | `500` without a body. The SDK logs nothing; `onFailure` gives the error to the author |
-| A repeat of a publish | the author's work | With a key the SDK sends at most 3 times, after a `503`, another server error or no answer, and waits at most 5 s between two (provisional). Without a key it sends once |
+| A repeat of a publish | the author's work | With a key the SDK sends at most 3 times, after a `503`, another server error or no answer, and waits at most 5 s between two (provisional). Without a key it sends once. When one try may have stored the event, the error says `unknown`, also if a later try is refused |
 | The depth of a loop | 7: the SDK passes on a depth and stops at 10 | **Not built**: neither the publish nor `event.schema.json` has a place for it. It needs a change of the contract. Until then only the rates and the sandbox limits bound a loop |
 | The example | a gallery example | In `gallery/reference/`, not a template: the gallery checks each template at the start of the server, and a manifest with `events` is refused while events are off |
 | Events in dev mode | not named | Not possible: dev mode has the settings of a preview, and only live apps get events |
