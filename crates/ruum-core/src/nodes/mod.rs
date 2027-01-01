@@ -281,12 +281,22 @@ pub struct TrashedNode {
 /// The name of the root folder of every tenant.
 pub const ROOT_NAME: &str = "root";
 
-fn invalid_name(message: impl Into<String>) -> crate::error::Error {
+/// A refused name. `reason` is the rule that it breaks, in `details.reason` beside `details.field`, so a
+/// client can say it in its own words at the field (the web UI: `error.name_refused`). Never the name.
+fn refused_name(reason: &str, message: impl Into<String>, hint: &str) -> crate::error::Error {
     crate::error::Error::Api(
-        crate::error::ApiError::new(crate::error::ErrorCode::ValidationFailed, message).with_hint(
-            "a name is 1 to 255 characters, without `/` or NUL, not `.` or `..`, and \
-                 without leading or trailing spaces",
-        ),
+        crate::error::ApiError::new(crate::error::ErrorCode::ValidationFailed, message)
+            .with_hint(hint)
+            .with_details(serde_json::json!({ "field": "name", "reason": reason })),
+    )
+}
+
+fn invalid_name(reason: &str, message: impl Into<String>) -> crate::error::Error {
+    refused_name(
+        reason,
+        message,
+        "a name is 1 to 255 characters, without `/` or NUL, not `.` or `..`, and \
+         without leading or trailing spaces",
     )
 }
 
@@ -297,24 +307,36 @@ fn normalize_segment(name: &str) -> Result<String> {
     use unicode_normalization::UnicodeNormalization;
     let nfc: String = name.nfc().collect();
     if nfc.is_empty() {
-        return Err(invalid_name("the name is empty"));
+        return Err(invalid_name("empty", "the name is empty"));
     }
     if nfc.chars().count() > MAX_NAME_CHARS {
-        return Err(invalid_name(format!(
-            "the name is longer than {MAX_NAME_CHARS} characters"
-        )));
+        return Err(invalid_name(
+            "too_long",
+            format!("the name is longer than {MAX_NAME_CHARS} characters"),
+        ));
     }
     if nfc.contains('/') || nfc.contains('\0') {
-        return Err(invalid_name("the name contains `/` or NUL"));
+        let reason = if nfc.contains('/') {
+            "slash"
+        } else {
+            "control"
+        };
+        return Err(invalid_name(reason, "the name contains `/` or NUL"));
     }
     if nfc == "." || nfc == ".." {
-        return Err(invalid_name("the name cannot be `.` or `..`"));
+        return Err(invalid_name("dots", "the name cannot be `.` or `..`"));
     }
     if nfc.starts_with(char::is_whitespace) || nfc.ends_with(char::is_whitespace) {
-        return Err(invalid_name("the name starts or ends with a space"));
+        return Err(invalid_name(
+            "space",
+            "the name starts or ends with a space",
+        ));
     }
     if nfc.chars().any(char::is_control) {
-        return Err(invalid_name("the name contains a control character"));
+        return Err(invalid_name(
+            "control",
+            "the name contains a control character",
+        ));
     }
     Ok(nfc)
 }
@@ -336,15 +358,11 @@ pub(crate) fn validate_name_of(name: &str, current: Option<&str>) -> Result<Stri
         return Ok(nfc);
     }
     if nfc.chars().any(crate::text::is_bidi_control) {
-        return Err(crate::error::Error::Api(
-            crate::error::ApiError::new(
-                crate::error::ErrorCode::ValidationFailed,
-                "the name contains a bidirectional text-direction control character",
-            )
-            .with_hint(
-                "remove Unicode bidirectional control characters (U+202A–U+202E, U+2066–U+2069) \
-                 from the name",
-            ),
+        return Err(refused_name(
+            "direction",
+            "the name contains a bidirectional text-direction control character",
+            "remove Unicode bidirectional control characters (U+202A–U+202E, U+2066–U+2069) \
+             from the name",
         ));
     }
     Ok(nfc)

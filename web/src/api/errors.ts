@@ -46,6 +46,14 @@ export function imageErrorKey(code: string, scope: unknown, reason: unknown): Me
   }
 }
 
+/**
+ * Whether the server refused the name that the person gave (`details` of `validate_name` in ruum-core).
+ * A form then shows {@link errorText} at its name field, not as a note.
+ */
+export function isNameRefusal(e: unknown): boolean {
+  return e instanceof RuumApiError && e.code === 'validation_failed' && e.details?.field === 'name' && typeof e.details.reason === 'string'
+}
+
 /** The limits of a plan that the copy names. Another limit gets the copy without a name. */
 const knownLimits = new Set(['members', 'agents'])
 
@@ -66,7 +74,10 @@ const simple = (key: MessageKey) => (_e: ErrorFields, ctx: ErrorContext) =>
  */
 export const errorCopy: Record<Code, (e: ErrorFields, ctx: ErrorContext) => string> = {
   bad_request: simple('error.bad_request'),
-  validation_failed: simple('error.validation_failed'),
+  validation_failed: (e, ctx) =>
+    e.details?.field === 'name' && typeof e.details.reason === 'string'
+      ? t('error.name_refused', { reason: e.details.reason })
+      : simple('error.validation_failed')(e, ctx),
   unauthenticated: simple('error.unauthenticated'),
   token_expired: simple('error.unauthenticated'),
   permission_denied: simple('error.permission_denied'),

@@ -4684,6 +4684,11 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "error.name_refused": {
+      "description": "Error text at the name field of a dialog (new folder, rename) or in the list of uploads: the server refused this name for an item. {reason} says which rule the name breaks: empty, too_long (more than 255 characters), slash, dots (the name is . or ..), space (at the start or the end), control (a control character that nobody sees), direction (a hidden character that turns the direction of the text around), other when the page does not know the rule. Say what is wrong, then what to do. No jokes, no blame.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "error.name_taken": {
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. An item with this name is already in the folder. {itemKind} is the kind of the item that has the name: file, folder, or other when the screen does not know it.",
       "tone": "calm",

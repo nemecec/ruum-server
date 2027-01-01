@@ -941,6 +941,7 @@
     "error.imageQuota": "This space has reached its storage limit for app images. Delete unused apps for good from the trash, or try again when old previews have ended.",
     "error.internal": "Ruum couldn't do this just now. Try again in a moment. If it keeps happening, contact support with the code below.",
     "error.migration_failed": "The migration failed. Nothing changed.",
+    "error.name_refused": "{reason, select, empty {A name can't be empty.} too_long {This name is too long. A name has at most 255 characters.} slash {A name can't have “/” in it.} dots {A name can't be “.” or “..”.} space {A name can't start or end with a blank.} control {This name has a hidden character. Type the name again without it.} direction {This name has a hidden character that turns the direction of the text around. Type the name again without it.} other {This name can't be used here. Pick another name.}}",
     "error.name_taken": "There's already {itemKind, select, file {a file} folder {a folder} other {an item}} with this name here. Pick another name.",
     "error.name_taken.named": "There's already {itemKind, select, file {a file} folder {a folder} other {an item}} called {name} here. Pick another name.",
     "error.network": "Ruum couldn't do this just now. Try again in a moment.",

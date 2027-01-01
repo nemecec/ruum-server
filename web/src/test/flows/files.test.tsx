@@ -1,7 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it, vi } from 'vitest'
 import { browser } from '../../app/browser'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { dialog, ids, personal, renderApp, choose } from '../render'
 import { recordRequests } from '../requests'
 
@@ -9,6 +11,13 @@ async function openDetails(user: ReturnType<typeof renderApp>['user'], name: str
   await user.click(await screen.findByRole('button', { name: `Details of ${name}` }))
   return screen.findByRole('region', { name })
 }
+
+/** What the server answers for a name that it refuses (`validate_name` in ruum-core). */
+const refuse = (reason: string) =>
+  HttpResponse.json(
+    { error: { code: 'validation_failed', message: 'the name is refused', hint: 'another name', details: { field: 'name', reason } } },
+    { status: 422 },
+  )
 
 describe('file browser', () => {
   it('lists a folder, opens a subfolder and shows breadcrumbs', async () => {
@@ -73,6 +82,32 @@ describe('file browser', () => {
     expect(await within(d).findByRole('alert')).toHaveTextContent("There's already a folder called Photos here. Pick another name.")
     // The code and the API's message stay in the "Details" disclosure.
     expect(within(within(d).getByRole('alert')).getByText('Details')).toBeInTheDocument()
+  })
+
+  it('says at the field why a name of a new folder is refused', async () => {
+    server.use(http.post('*/v1/nodes', () => refuse('direction')))
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('button', { name: 'New folder' }))
+    const d = await dialog('New folder')
+    const input = within(d).getByRole('textbox', { name: 'Folder name' })
+    await user.type(input, 'Invoices{Enter}')
+    await waitFor(() => expect(input).toHaveAttribute('aria-invalid', 'true'))
+    expect(input).toHaveAccessibleDescription(
+      'This name has a hidden character that turns the direction of the text around. Type the name again without it.',
+    )
+    expect(input).toHaveFocus()
+    // One text, at the field: no note that speaks of "marked fields".
+    expect(within(d).queryByRole('alert')).not.toBeInTheDocument()
+    await user.type(input, 's')
+    expect(input).not.toHaveAttribute('aria-invalid')
+  })
+
+  it('says why the name of an upload is refused', async () => {
+    server.use(http.post('*/v1/uploads', () => refuse('control')))
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('table', { name: 'Contents of this folder' })
+    await user.upload(screen.getByLabelText('Upload files'), new File(['x'], 'bad.txt'))
+    expect(await screen.findByText(/This name has a hidden character\. Type the name again without it\./)).toBeInTheDocument()
   })
 
   it('uploads a file in chunks: chunking parameters, createUpload, the missing chunks, complete', async () => {
@@ -188,6 +223,19 @@ describe('file browser', () => {
     expect(input).toHaveValue('ideas.md')
     await user.click(within(d).getByRole('button', { name: 'Rename' }))
     expect(await screen.findByRole('button', { name: 'ideas.md' })).toBeInTheDocument()
+  })
+
+  it('says at the field why a new name is refused', async () => {
+    server.use(http.post('*/v1/nodes/:id/rename', () => refuse('slash')))
+    const { user } = renderApp(`${personal}/files`)
+    const details = await openDetails(user, 'notes.md')
+    await choose(user, 'More actions for notes.md', 'Rename', details)
+    const d = await dialog('Rename notes.md')
+    const input = within(d).getByRole('textbox', { name: 'Name' })
+    await user.keyboard('a/b')
+    await user.click(within(d).getByRole('button', { name: 'Rename' }))
+    await waitFor(() => expect(input).toHaveAccessibleDescription('A name can\'t have “/” in it.'))
+    expect(input).toHaveAttribute('aria-invalid', 'true')
   })
 
   it('moves a file into another folder', async () => {

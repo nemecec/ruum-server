@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useId, useRef, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { client, RuumApiError, unwrap } from '../../api/client'
+import { errorText, isNameRefusal } from '../../api/errors'
 import { useApi } from '../../api/useApi'
 import {
   Actions,
@@ -51,6 +52,10 @@ export function NameDialog(props: {
   const [name, setName] = useState(props.initial)
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
+  const field = useRef<HTMLInputElement>(null)
+  const refusedId = useId()
+  // The server refused the name itself: the reason stands at the field.
+  const refused = isNameRefusal(error)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -61,6 +66,7 @@ export function NameDialog(props: {
       props.onClose()
     } catch (err) {
       setError(err)
+      if (isNameRefusal(err)) field.current?.focus()
     } finally {
       setBusy(false)
     }
@@ -70,16 +76,22 @@ export function NameDialog(props: {
     <Dialog title={props.title} open={props.open} onClose={props.onClose}>
       <Stack as="form" gap={4} onSubmit={submit}>
         {props.help && <Text tone="muted">{props.help}</Text>}
-        <Field label={props.label}>
+        <Field label={props.label} error={refused ? errorText(error) : undefined} errorId={refusedId}>
           <TextInput
+            ref={field}
             required={!props.allowEmpty}
             value={name}
             placeholder={props.placeholder}
             data-select-base={props.selectBase ? '' : undefined}
-            onChange={(e) => setName(e.target.value)}
+            aria-invalid={refused || undefined}
+            aria-describedby={refused ? refusedId : undefined}
+            onChange={(e) => {
+              setName(e.target.value)
+              if (refused) setError(undefined)
+            }}
           />
         </Field>
-        <ErrorNote error={error} context={{ name: name.trim(), takenKind: props.takenKind?.(name.trim()) }} />
+        <ErrorNote error={refused ? undefined : error} context={{ name: name.trim(), takenKind: props.takenKind?.(name.trim()) }} />
         <Actions>
           <Button onClick={props.onClose}>{t('common.cancel')}</Button>
           <Button type="submit" variant="primary" disabled={busy || (!props.allowEmpty && !name.trim())} busy={busy}>

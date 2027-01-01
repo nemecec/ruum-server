@@ -453,7 +453,7 @@ or the structured name. A plan refusal without a known limit kind gets the gener
 | Code | Copy for people | Action |
 |---|---|---|
 | `bad_request` | Ruum couldn't do this. Try again, and if it keeps happening, contact support with the code under Details. | Details |
-| `validation_failed` | Something in this form isn't right. Check the marked fields. (Field errors under the field; a list of addresses names the one Ruum refused: "*address* isn't an email address. Fix it, then send again.") | Focus the first field |
+| `validation_failed` | Something in this form isn't right. Check the marked fields. (Field errors under the field; a list of addresses names the one Ruum refused: "*address* isn't an email address. Fix it, then send again." A refused name of an item says which rule it breaks, at the name field or in the list of uploads: `error.name_refused`.) | Focus the first field |
 | `unauthenticated`, `token_expired` | You've been signed out. Sign in again to keep working. | Session dialog |
 | `permission_denied` | You don't have access to do this. Ask *owner name* or an admin of *Space*. | Close |
 | `scope_exceeded` | (agents only; fallback for people:) This agent doesn't have access to do this. You can change its access on the Agents page. | |

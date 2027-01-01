@@ -40,6 +40,17 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorText(e)).toBe("You've reached a limit of your plan. An admin can change the plan.")
   })
 
+  it('says which rule a refused name breaks, also a rule of a newer server', () => {
+    const text = (details?: Record<string, unknown>) => errorText(new RuumApiError(422, { code: 'validation_failed', message: 'x', details }))
+    const general = text()
+    const other = text({ field: 'name', reason: 'a rule of tomorrow' })
+    expect(other).toBe("This name can't be used here. Pick another name.")
+    const known = ['empty', 'too_long', 'slash', 'dots', 'space', 'control', 'direction'].map((reason) => text({ field: 'name', reason }))
+    expect(new Set([general, other, ...known]).size).toBe(known.length + 2)
+    // Another field, or an older server: the general text.
+    expect(text({ field: 'title', reason: 'empty' })).toBe(general)
+  })
+
   it('reads the answers that the server gives today about app.yaml', () => {
     const e = (hint: string, details: Record<string, unknown>) => new RuumApiError(422, { code: 'validation_failed', message: 'x', hint, details })
     expect(appErrorText(e('/runtime', { stage: 'validate', pointer: '/runtime', code: 'enum' }), '', true)).toContain('Check /runtime')

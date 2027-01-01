@@ -3388,8 +3388,26 @@ fn names_are_checked_and_normalized() {
     assert_eq!(validate_name("Cafe\u{301}").unwrap(), "Caf\u{e9}");
     assert_eq!(validate_name(&"x".repeat(255)).unwrap().len(), 255);
     assert!(validate_name(&"x".repeat(256)).is_err());
-    for bad in ["", ".", "..", "a/b", " a", "a ", "a\0", "a\nb"] {
-        assert!(validate_name(bad).is_err(), "{bad:?}");
+    // Each refusal names the field and the rule, so that a page can say it there; never the name.
+    let long = "x".repeat(256);
+    for (bad, reason) in [
+        ("", "empty"),
+        (long.as_str(), "too_long"),
+        (".", "dots"),
+        ("..", "dots"),
+        ("a/b", "slash"),
+        (" a", "space"),
+        ("a ", "space"),
+        ("a\0", "control"),
+        ("a\nb", "control"),
+        ("a\u{202E}b", "direction"),
+    ] {
+        let err = validate_name(bad).expect_err(reason).to_api();
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "{reason}");
+        assert_eq!(
+            *err.details.expect(reason),
+            serde_json::json!({ "field": "name", "reason": reason })
+        );
     }
     for c in [
         '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
