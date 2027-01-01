@@ -1694,10 +1694,28 @@ YAML
     [[ "$(grep -c 'APP_EVENTS' "$TMP/events.yaml")" == 2 ]] && grep -qF '{ name: RUUM_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-server) &&
     grep -qF '{ name: RUUM_RUNTIME_APP_EVENTS, value: "on" }' <(doc_of "$TMP/events.yaml" Deployment ruum-runtime-api) &&
     ok "events between apps are off by default, and one setting turns them on in ruum-server and the runtime API" || bad "events between apps are on by default, or on in one of the two only"
-  # Card SERVSAFE: a setting that is set but empty stops the start, so the charts write none.
-  empty="$(grep -hE 'name: [A-Z][A-Z0-9_]*, value: *(""|'"''"')? *\}' "$TMP/ruum-rt.yaml" "$TMP/events.yaml" || true)"
+  # Card SERVSAFE: a setting that is set but empty stops the start, so the charts write none. Every
+  # render of charts/ruum of this file is read, in both forms of an entry (review of run 58, finding 4).
+  # empty_settings FILE...: "<file> <name>" of each setting whose value is empty.
+  empty_settings() {
+    awk '
+      FNR == 1 { name = "" }
+      name != "" && /^ +value:/ { v = $0; sub(/^ +value: */, "", v); if (v ~ /^(""|'"''"')? *(#.*)?$/) print FILENAME, name }
+      { name = "" }
+      /^ *- *name: *[A-Z][A-Z0-9_]* *$/ { name = $NF }
+      /name: *"?[A-Z][A-Z0-9_]*"?, *value: *(""|'"''"')? *\}/ { n = $0; sub(/.*name: *"?/, "", n); sub(/[",].*/, "", n); print FILENAME, n }
+    ' "$@"
+  }
+  printf '%s\n' '- { name: A_ONE, value: "" }' '- { name: A_TWO, value: "x" }' '- name: B_ONE' '  value: ""' '- name: B_TWO' '  value: x' '- name: B_THREE' '  value:' '- name: B_FOUR' '  valueFrom:' >"$TMP/empty-sample.txt"
+  [[ "$(empty_settings "$TMP/empty-sample.txt" | awk '{ print $2 }' | xargs)" == "A_ONE B_ONE B_THREE" ]] &&
+    ok "an empty setting is seen in both forms of an entry" || bad "empty_settings misses a form: $(empty_settings "$TMP/empty-sample.txt")"
+  helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set apps.customDomains.enabled=true --set server.peerTenantAlsoInternal=true >"$TMP/switches.yaml" 2>"$TMP/switches.err" ||
+    bad "charts/ruum does not render with custom domains and the second peer listener: $(tail -3 "$TMP/switches.err")"
+  renders=()
+  for f in "$TMP"/*.yaml; do grep -q 'name: RUUM_[A-Z_]*' "$f" && renders+=("$f"); done
+  empty="$(empty_settings "${renders[@]}")"
   [[ -z "$empty" ]] && grep -qE 'name: RUUM_BIND, value: "' "$TMP/ruum-rt.yaml" &&
-    ok "no setting of the charts is empty (a part that reads one does not start)" || bad "settings without a value: $empty"
+    ok "no setting of the charts is empty, in ${#renders[@]} renders (a part that reads one does not start)" || bad "settings without a value: $empty"
   # Card JOBS-1: its one Secret is the job scheduler's credential.
   ! grep -qE 'secretKeyRef:|envFrom:' "$TMP/rt.yaml" && [[ "$(grep -oE 'secretName: [a-z-]+' "$TMP/rt.yaml")" == "secretName: ruum-runtime-jobs" ]] && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
     ok "the runtime API holds one Secret, the job scheduler's credential, and no service account token (public key sets from a ConfigMap)" || bad "the runtime API mounts another Secret or a token"

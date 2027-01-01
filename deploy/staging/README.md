@@ -543,12 +543,15 @@ Nothing hides these lines. A line that is not in this list needs a look.
   part with the name of the setting, never its value. The lists that let somebody in
   (`RUUM_SIGNUP_ALLOWED_EMAILS`, `RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS`, `RUUM_PLATFORM_ADMINS`)
   may be empty: then they let nobody in. So the rollout itself is the proof: a new pod with a wrong
-  setting never gets ready, and the old pods go on. See the reason with
-  `deploy/staging/tool.sh kubectl -n ruum logs deploy/ruum-server`.
-- **Proof on staging, with looks only**: after the rollout, the old pods of the gateway, the
-  runtime API, the egress proxy and the server ended without `exit code 137` in
-  `deploy/staging/tool.sh kubectl -n ruum get events`, and their last log lines say that they stop
-  and how many connections they cut.
+  setting never gets ready, and the old pods go on. See the reason in the log of the pod that is not
+  ready: `deploy/staging/tool.sh kubectl -n ruum get pods` names it, then
+  `deploy/staging/tool.sh kubectl -n ruum logs <pod> --previous --tail=20` (without `--previous` when
+  it did not restart yet). `logs deploy/<name>` may show an old, healthy pod.
+- **Proof of a clean stop on staging, with looks only**: follow the log of one pod of each part while it
+  stops: start `deploy/staging/tool.sh kubectl -n ruum logs -f <pod>` before the rollout. The stop was
+  clean when its last lines say so: "every connection is closed and no publish runs; bye" (ruum-server),
+  "the app gateway stops", "the runtime API stops", or that the egress proxy stops. A log that ends without
+  them is from a process that was killed after the grace time. No event of Kubernetes says that.
 - **Two database roles** (Kimi review of O-25, findings 1 and 5). The serving pods log in as
   `ruum_app`: select, insert, update and delete on the tables, select only on
   `_sqlx_migrations`, no `CREATE`, owns nothing. Only the migration Job logs in as the owner
