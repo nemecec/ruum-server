@@ -31,6 +31,8 @@
 #   MUTATION_BUILD_RETRIES     how many times to retry a build when the compiler or linker was
 #                              killed (signal 9 / OOM; default 3, backlog B-78).
 #   MUTATION_BUILD_RETRY_WAIT  seconds to wait before each retry (default 15).
+#   MUTATION_RUN_LIMIT         seconds for one test run (default 7200; 0: no limit). Needs `timeout`
+#                              (coreutils); without it there is no limit (backlog B-84).
 #
 # A mutation file sets DESCRIPTION, FILE, PERL, TESTS, optionally PLACEHOLDER=1 and ENV: extra
 # environment variables (NAME=value, separated by spaces) for its cargo test runs, for example
@@ -40,6 +42,8 @@
 # BROKEN (the mutated code does not compile, or PERL is not a list of s///: fix the mutation),
 # BUILD_ERR (the compiler, the linker or the test process was killed (signal 9: out of memory), also
 # after the retries; this proves nothing about the mutation; backlog B-78),
+# HANGS (the tests did not end within MUTATION_RUN_LIMIT: give the test a limit of its own, so that
+# it fails; backlog B-84),
 # AMBIGUOUS (a substitution without the flag g matches its file more than once: perl changes the
 # first match only, so the mutation may hit the wrong place; make the pattern match one place).
 # Exit status 0 when no mutation fails under the current mode.
@@ -53,6 +57,10 @@ build_retries="${MUTATION_BUILD_RETRIES:-3}"
 build_retry_wait="${MUTATION_BUILD_RETRY_WAIT:-15}"
 [[ "$build_retries" =~ ^[0-9]+$ ]] || { echo "MUTATION_BUILD_RETRIES must be a non-negative integer" >&2; exit 2; }
 [[ "$build_retry_wait" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "MUTATION_BUILD_RETRY_WAIT must be a non-negative number" >&2; exit 2; }
+run_limit="${MUTATION_RUN_LIMIT:-7200}"
+[[ "$run_limit" =~ ^[0-9]+$ ]] || { echo "MUTATION_RUN_LIMIT must be a non-negative integer" >&2; exit 2; }
+limited=""
+if [ "$run_limit" != 0 ] && command -v timeout >/dev/null; then limited="timeout --kill-after=30 $run_limit"; fi
 export CARGO_TARGET_DIR="${MUTATION_TARGET_DIR:-$repo/target/mutation}"
 
 # The copy has a fixed path next to its target dir, so cargo can reuse earlier builds of it.
@@ -269,12 +277,15 @@ run_tests() {
   # $1: cargo test arguments, $2: extra environment (NAME=value ...). Output goes to $work/log.
   # Returns 1 when a test fails. When cargo says that a process of its own (a test, rustdoc) got
   # signal 9, or cargo itself got it, it runs again, and returns 3 when that does not end. The other
-  # signs of compiler_killed do not count here: a test may print them.
-  local attempt=0 rc
+  # signs of compiler_killed do not count here: a test may print them. Returns 4 when the run took
+  # longer than MUTATION_RUN_LIMIT (`timeout` ends cargo and the test, which are in its group).
+  local attempt=0 rc begun
   while :; do
+    begun="$SECONDS"
     # shellcheck disable=SC2086
-    (cd "$copy" && env $2 cargo test $1 >"$work/log" 2>&1) && return 0
+    (cd "$copy" && env $2 $limited cargo test $1 >"$work/log" 2>&1) && return 0
     rc=$?
+    if [ -n "$limited" ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$SECONDS" -ge "$((begun + run_limit))" ]; then return 4; fi
     [ "$rc" -eq 137 ] || grep -Eq "^[[:space:]]+process didn't exit successfully:.*\(signal: 9[,)]" "$work/log" || return 1
     attempt=$((attempt + 1))
     [ "$attempt" -le "$build_retries" ] || return 3
@@ -468,6 +479,10 @@ for f in "${files[@]}"; do
         result="BUILD_ERR"
         why="the test process was killed (signal 9 / out of memory) after $((build_retries + 1)) tries"
         tail -20 "$work/log"
+      elif [ "$run_rc" -eq 4 ]; then
+        result="HANGS"
+        why="${ENV:+$ENV }cargo test $TESTS did not end in $run_limit s"
+        tail -20 "$work/log"
       else
         result="KILLED"
         why="${ENV:+$ENV }cargo test $TESTS failed, as it must"
@@ -476,7 +491,7 @@ for f in "${files[@]}"; do
   fi
   case "$result" in
     KILLED) ;;
-    BROKEN | BUILD_ERR | AMBIGUOUS) failed=1 ;;
+    BROKEN | BUILD_ERR | AMBIGUOUS | HANGS) failed=1 ;;
     SKIP)
       # A placeholder may wait for its code; a real mutation whose target is gone is stale.
       if [ "$strict" = "1" ] || [ "$PLACEHOLDER" != "1" ]; then failed=1; fi ;;
