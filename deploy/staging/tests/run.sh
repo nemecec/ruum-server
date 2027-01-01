@@ -1527,6 +1527,24 @@ YAML
   expect 1 "charts/ruum refuses the egress image as the gateway" helm template ruum "$STG/charts/ruum" --set "runtime.supervisorImage=$SUP" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$x" --set "images.egress=$x"
   expect 1 "charts/ruum refuses a server image as the egress proxy" helm template ruum "$STG/charts/ruum" --set "runtime.supervisorImage=$SUP" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$g" --set "images.egress=$d"
   expect 1 "charts/ruum refuses one gateway replica (design 12.7)" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set gateway.replicas=1
+  # Stopping: the pause of each Deployment comes before SIGTERM, and what is left of the grace time
+  # is longer than the process takes (the sum of the constants in its source).
+  secs() { grep -oE "\b$2: [A-Za-z:]*Duration( = [A-Za-z:]*Duration)?::from_secs\([0-9]+" "$ROOT/$1" | grep -oE '[0-9]+$' | head -1; }
+  stops_in_time() { # name, manifest, seconds that the process takes
+    local pause grace
+    pause="$(awk '/preStop:/ {on=1} on && /sleep: \{ seconds: [0-9]+ \}/ {gsub(/[^0-9]/, ""); print; exit}' "$2")"
+    grace="$(awk '/terminationGracePeriodSeconds:/ {print $2; exit}' "$2")"
+    [[ "$pause" =~ ^[1-9][0-9]*$ && "$grace" =~ ^[0-9]+$ && "$3" -gt 0 && $((pause + $3)) -lt "$grace" ]] &&
+      ok "$1 stops in time: a pause of $pause s and at most $3 s, within $grace s" ||
+      bad "$1 may be killed while it stops: pause '${pause:-none}', '$3' s to stop, grace time '${grace:-none}'"
+  }
+  gl=crates/ruum-gateway/src/lib.rs
+  # The gateway: one second more for the cut (CUT_LIMIT, 0.5 s).
+  stops_in_time ruum-gateway "$TMP/gw.yaml" "$(($(secs $gl drain) + $(secs $gl last_writes) + 1))"
+  # The server: the drain of the chart (RUUM_SHUTDOWN_GRACE_SECONDS), the last meters, the last logs.
+  drain="$(grep -oE 'RUUM_SHUTDOWN_GRACE_SECONDS, value: "[0-9]+"' "$TMP/server.yaml" | grep -oE '[0-9]+')"
+  stops_in_time ruum-server "$TMP/server.yaml" "$((drain + $(secs crates/ruum-core/src/usage/service.rs STOP_LIMIT) + $(secs crates/ruum-server/src/telemetry.rs LAST_LOGS)))"
+  stops_in_time ruum-egress "$TMP/eg.yaml" "$(($(secs crates/ruum-egress/src/proxy.rs TUNNEL_DRAIN) + $(secs crates/ruum-egress/src/proxy.rs CLOSE_LIMIT) + $(secs crates/ruum-egress/src/lib.rs COLLECT_LIMIT)))"
   # Settings: every RUUM_* name of the gateway is one the gateway reads, and the required ones
   # are set (crates/ruum-gateway/src/main.rs); the same for the egress proxy (config.rs).
   grep -ohE '"(RUUM_[A-Z0-9_]+)"' "$ROOT/crates/ruum-gateway/src/main.rs" | tr -d '"' | sort -u >"$TMP/gw-reads"
@@ -1650,6 +1668,7 @@ YAML
   expect 0 "render charts/ruum with the runtime API" helm template ruum "$STG/charts/ruum" "${RTA[@]}"
   cp "$TMP/out" "$TMP/ruum-rt.yaml"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-runtime-api >"$TMP/rt.yaml"
+  stops_in_time ruum-runtime-api "$TMP/rt.yaml" "$(secs crates/ruum-runtime-api/src/lib.rs STOP_DRAIN)"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-server >"$TMP/rt-srv.yaml"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-gateway >"$TMP/rt-gw.yaml"
   grep -qF "image: $g" "$TMP/rt.yaml" && grep -qF 'command: ["/app/ruum-runtime-api"]' "$TMP/rt.yaml" &&

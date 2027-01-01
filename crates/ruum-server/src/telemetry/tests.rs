@@ -1069,6 +1069,52 @@ async fn the_role_with_the_defaults_refuses_everything() {
     assert!(ended.is_ok(), "{ended:?}");
 }
 
+/// The shipper ends last: what is logged until then is read once more after its loop ended.
+#[tokio::test]
+async fn the_shipper_looks_once_more_at_its_end() {
+    use ruum_core::runtime::{MemoryDriver, MemoryRegistry, MemoryUsage};
+    use ruum_core::telemetry::processor::{LogShipper, MemoryPositions, ShipperConfig};
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ingest = PipelineIngest::new(
+        Arc::new(MemoryTelemetryStore::new()),
+        Arc::new(MemoryFieldClasses::new()),
+        Arc::new(MemorySecretSource::new()),
+        keys(),
+        Arc::new(MemoryUsageSink::new()),
+    );
+    let seen = looks.clone();
+    let shipper = LogShipper::new(
+        Arc::new(MemoryDriver::new(
+            MemoryRegistry::new(),
+            Arc::new(MemoryUsage::new()),
+        )),
+        Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        }),
+        Arc::new(ingest),
+        Arc::new(MemoryPositions::new()),
+        ShipperConfig {
+            interval: Duration::from_secs(3600),
+            ..ShipperConfig::default()
+        },
+    );
+    let shipper = Arc::new(shipper.await.unwrap());
+    let (stop, stopped) = crate::shutdown::stop_pair();
+    let shipping = Shipping {
+        shipper: shipper.clone(),
+        stop,
+        task: tokio::spawn(shipper.run(stopped.stopped())),
+    };
+    let look = || looks.load(std::sync::atomic::Ordering::SeqCst);
+    while look() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before = look();
+    shipping.finish().await;
+    assert!(look() > before);
+}
+
 // ---------------------------------------------------------------------------- the Collector config
 
 /// The lines of the block that starts at the line `head` (by its indentation).

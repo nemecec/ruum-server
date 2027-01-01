@@ -24,7 +24,9 @@
 //! 4. `done` at the core, which writes the record in the app's logs. When it does not get
 //!    through, the run's lease runs out and the core records it as lost.
 //!
-//! A runtime API that stops in the middle of a run closes the request; that run counts as lost
+//! At the stop signal ([`Scheduler::with_stop`]) the scheduler claims nothing more. A run that is
+//! claimed but not started is left: its claim runs out and another replica takes it. A run that
+//! started goes on until the process ends ([`crate::STOP_DRAIN`]); what is cut then counts as lost
 //! and is not started again.
 //!
 //! The scheduler talks to the core with its own credential (`RUUM_RUNTIME_JOBS_TOKEN_FILE`), never
@@ -44,6 +46,7 @@ use ruum_core::apps::jobs::wire::{
 };
 use ruum_core::apps::jobs::{self, MAX_CLAIM};
 use ruum_core::apps::runtime_api::wire::PREFIX;
+use ruum_core::process::Stop;
 use ruum_core::runtime::SecretValue;
 use std::sync::Arc;
 use std::time::Duration;
@@ -180,10 +183,21 @@ pub struct Scheduler {
     settings: Settings,
     http: reqwest::Client,
     free: Arc<Semaphore>,
+    stop: Stop,
 }
 
 impl Scheduler {
     pub fn new(rt: Arc<RuntimeApi>, core: Arc<dyn JobCore>, settings: Settings) -> Arc<Self> {
+        Self::with_stop(rt, core, settings, Stop::never())
+    }
+
+    /// A scheduler that begins nothing more after `stop`.
+    pub fn with_stop(
+        rt: Arc<RuntimeApi>,
+        core: Arc<dyn JobCore>,
+        settings: Settings,
+        stop: Stop,
+    ) -> Arc<Self> {
         // The rules of `internal::upstream_client`, but no read timeout (a job may work long
         // before it answers: its own timeout bounds it) and no kept connections (a request is
         // never sent on one that the app may just close).
@@ -200,18 +214,29 @@ impl Scheduler {
             settings,
             http,
             free: Arc::new(Semaphore::new(settings.runs)),
+            stop,
         })
     }
 
-    /// Asks for due runs until the process ends.
+    /// Resolves once no run goes on in this process.
+    pub async fn idle(&self) {
+        while self.free.available_permits() < self.settings.runs {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Asks for due runs until the stop signal.
     pub async fn run(self: Arc<Self>) {
-        loop {
+        while !self.stop.is_stopped() {
             let me = self.clone();
             let round = jobs::in_a_task("the scheduler", async move { me.round().await });
             if let Some(Err(e)) = round.await {
                 tracing::warn!(target: "ruum::jobs", error = %e, "no due jobs from the core");
             }
-            tokio::time::sleep(self.settings.poll).await;
+            tokio::select! {
+                () = self.stop.clone().stopped() => {}
+                () = tokio::time::sleep(self.settings.poll) => {}
+            }
         }
     }
 
@@ -224,6 +249,10 @@ impl Scheduler {
         }
         // Also without a free place: the round does the upkeep of the queue at the core.
         let runs = self.core.claim(free.min(MAX_CLAIM)).await?;
+        if self.stop.is_stopped() {
+            // The answer came after the signal: the claims run out.
+            return Ok(Vec::new());
+        }
         let mut tasks = Vec::with_capacity(runs.len());
         for run in runs {
             // Only this loop takes places, so there is one for each run it asked for. A core that
@@ -242,7 +271,14 @@ impl Scheduler {
 
     async fn run_one(&self, run: JobRun) {
         let (end, took) = match self.start(&run.run).await {
-            Ok(headers) => {
+            Ok(None) => {
+                tracing::info!(
+                    target: "ruum::jobs", tenant = %run.run.tenant_id, app = %run.run.app_id,
+                    run = %run.run.run_id, "a run that did not start yet is left to another replica"
+                );
+                return;
+            }
+            Ok(Some(headers)) => {
                 // One line for each run that this replica sends to an app (IDs and the due time).
                 // `deploy/staging/ops/jobs-check.sh` and `tests/jobs_live.rs` read it: keep its text.
                 tracing::info!(
@@ -284,14 +320,21 @@ impl Scheduler {
         }
     }
 
-    /// Asks the core to start the run until the app is there: the headers of the request.
-    async fn start(&self, run: &RunRef) -> Result<HeaderMap, NotStarted> {
+    /// Asks the core to start the run until the app is there: the headers of the request. `None`:
+    /// this process stops and the run did not start.
+    async fn start(&self, run: &RunRef) -> Result<Option<HeaderMap>, NotStarted> {
+        if self.stop.is_stopped() {
+            // The signal came after the claim: nothing asked the core to start it yet.
+            return Ok(None);
+        }
         let end = Instant::now() + self.settings.wake_limit;
         let mut pause = WAKE_RETRY_FIRST;
         loop {
             let reason = match self.core.start(run).await {
                 Ok(StartAnswer::Ready { user_token }) => {
-                    return headers(user_token.expose(), run).ok_or(NotStarted::Error);
+                    return headers(user_token.expose(), run)
+                        .ok_or(NotStarted::Error)
+                        .map(Some);
                 }
                 Ok(StartAnswer::Wait { reason }) => reason,
                 Ok(StartAnswer::No { reason }) => return Err(reason),
@@ -308,7 +351,13 @@ impl Scheduler {
             if Instant::now() + pause >= end {
                 return Err(reason);
             }
-            tokio::time::sleep(pause).await;
+            // An error can hide that the core started the run: then this process keeps asking,
+            // and the core's answer ends the run.
+            let hidden = matches!(reason, NotStarted::Error);
+            tokio::select! {
+                () = self.stop.clone().stopped(), if !hidden => return Ok(None),
+                () = tokio::time::sleep(pause) => {}
+            }
             pause = (pause * 2).min(WAKE_RETRY_MAX);
         }
     }

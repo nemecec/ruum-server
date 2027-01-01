@@ -67,13 +67,14 @@ impl ContentSettings {
 }
 
 /// Replaces the blob store, transfers, versions and diffs of `services` with the Postgres
-/// content store over the configured blob store, and starts the maintenance job. Call it after
-/// `services.nodes` and `services.authz` are the real ones.
+/// content store over the configured blob store. Call it after `services.nodes` and
+/// `services.authz` are the real ones. Returns the maintenance job, which only a serving process
+/// runs.
 pub fn install_postgres(
     services: &mut Services,
     pool: sqlx::PgPool,
     settings: &ContentSettings,
-) -> Result<()> {
+) -> Result<impl Future<Output = ()> + Send + 'static> {
     let blobs = settings.blob_store()?;
     let store = Arc::new(PgContentStore::new(
         pool,
@@ -91,12 +92,11 @@ pub fn install_postgres(
         store.clone(),
     ));
     // Its statements read every version of a tenant (`crate::db_pool`, "Maintenance").
-    tokio::spawn(crate::db_pool::with_maintenance_timeouts(
+    Ok(crate::db_pool::with_maintenance_timeouts(
         store.run_maintenance(
             MAINTENANCE_AFTER,
             MAINTENANCE_EVERY,
             super::gc::DEFAULT_GRACE,
         ),
-    ));
-    Ok(())
+    ))
 }

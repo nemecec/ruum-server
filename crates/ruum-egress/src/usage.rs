@@ -138,6 +138,12 @@ impl Usage {
         });
     }
 
+    /// No counter waits to be taken, and no batch for its confirmation.
+    pub fn is_collected(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.map.is_empty() && g.pending.is_none() && g.overflow == ByteCounts::default()
+    }
+
     /// Returns every counter and starts again from zero.
     pub fn drain(&self) -> UsageReport {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());

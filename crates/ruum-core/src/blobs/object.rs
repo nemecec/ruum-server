@@ -119,7 +119,8 @@ impl S3Settings {
             std::env::var(format!("RUUM_{name}"))
                 .ok()
                 .or_else(|| std::env::var(name).ok())
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
         };
         Some(Self {
             endpoint: var("S3_ENDPOINT"),
@@ -168,10 +169,9 @@ impl S3Settings {
         // The region and the bucket become part of a host name or a path (also in the AWS
         // defaults of `object_store`), so they are checked before anything uses them.
         if !is_region(&self.region) {
-            return Err(bad(&format!(
-                "RUUM_S3_REGION {:?} is not a region name (lower-case letters, digits, hyphens)",
-                self.region
-            )));
+            return Err(bad(
+                "RUUM_S3_REGION is not a region name (lower-case letters, digits, hyphens)",
+            ));
         }
         let bucket_ok = if self.force_path_style {
             is_bucket_name(&self.bucket)
@@ -180,9 +180,8 @@ impl S3Settings {
         };
         if !bucket_ok {
             return Err(bad(&format!(
-                "the bucket {:?} is not valid{} (lower-case letters, digits and hyphens, 3 to 63 \
-                 characters)",
-                self.bucket,
+                "RUUM_S3_BUCKET or RUUM_STATIC_S3_BUCKET is not a valid bucket{} (lower-case \
+                 letters, digits and hyphens, 3 to 63 characters)",
                 if self.force_path_style {
                     ""
                 } else {

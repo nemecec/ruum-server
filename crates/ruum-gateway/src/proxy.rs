@@ -1250,6 +1250,12 @@ async fn splice(
         recheck::State::Replaced => restart_time(),
         _ => None,
     };
+    // This gateway stops: the client comes back through another one.
+    let stopping = async {
+        gw.stop.clone().stopped().await;
+        tokio::time::sleep(gw.stop_times.ws_spread.mul_f64(rand::random())).await;
+    };
+    tokio::pin!(stopping);
     let (close, wait_down) = loop {
         let restart = async {
             match restart_at {
@@ -1274,6 +1280,7 @@ async fn splice(
                 tracing::info!(target: "ruum::gateway", "an open WebSocket closed after a release");
                 break (Some(CLOSE_RESTART), false);
             }
+            () = &mut stopping => break (Some(CLOSE_RESTART), false),
             _ = tick.tick() => {
                 let idle_ms = u64::try_from(started.elapsed().as_millis())
                     .unwrap_or(u64::MAX)

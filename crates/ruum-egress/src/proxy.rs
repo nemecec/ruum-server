@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::addr::{BadHost, Host, canonical, parse_host};
 use crate::api::{DENY_HEADER, DenyReason, WorkloadIdentity};
@@ -67,6 +67,67 @@ pub struct ProxyState {
     pub unknown_rate: Arc<LimitState>,
     /// Name lookups at once, all tenants together ([`crate::limits::MAX_LOOKUPS`]).
     pub lookups: Arc<Semaphore>,
+    pub stop: Arc<Stopping>,
+}
+
+/// How far the proxy's stop is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Serving,
+    /// No new connection; the open tunnels go on.
+    Draining,
+    /// The tunnels that are still open end now.
+    Cut,
+}
+
+/// The stop of the proxy: [`Stopping::stop`] once, then [`serve`] ends by itself.
+pub struct Stopping {
+    phase: watch::Sender<Phase>,
+    /// How long the open tunnels may go on.
+    drain: Duration,
+}
+
+/// The open tunnels get this long after the stop signal.
+pub const TUNNEL_DRAIN: Duration = Duration::from_secs(15);
+/// What a connection gets after [`TUNNEL_DRAIN`] to close and write its log line.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+impl Default for Stopping {
+    fn default() -> Self {
+        Stopping::with_drain(TUNNEL_DRAIN)
+    }
+}
+
+impl Stopping {
+    pub fn with_drain(drain: Duration) -> Stopping {
+        Stopping {
+            phase: watch::Sender::new(Phase::Serving),
+            drain,
+        }
+    }
+
+    /// Ends the accept loop; the open tunnels get their time.
+    pub fn stop(&self) {
+        self.reach(Phase::Draining);
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        *self.phase.borrow() >= Phase::Draining
+    }
+
+    fn reach(&self, phase: Phase) {
+        self.phase.send_modify(|p| *p = phase.max(*p));
+    }
+
+    fn at(&self, phase: Phase) -> impl Future<Output = ()> + Send + use<> {
+        let mut seen = self.phase.subscribe();
+        async move {
+            if seen.wait_for(|p| *p >= phase).await.is_err() {
+                // The proxy is gone, and with it everything that could wait.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 impl ProxyState {
@@ -174,14 +235,22 @@ impl LogSink for MemoryLog {
     }
 }
 
-/// Accepts connections until the listener fails. At most `max_connections` at once over all
+/// Accepts connections until the proxy stops ([`Stopping`]). Then no new one is taken, and the
+/// open ones may go on for the stop's time; what is still open is closed, its bytes counted. At most `max_connections` at once over all
 /// sources; a connection above it is closed at once. Each accepted connection is admitted
 /// (identified by its source and counted against its identity's connection cap, see [`admit`])
 /// in this loop, before its request head is read.
 pub async fn serve(listener: TcpListener, state: Arc<ProxyState>, max_connections: usize) {
     let slots = Arc::new(Semaphore::new(max_connections));
+    let stopping = state.stop.at(Phase::Draining);
+    tokio::pin!(stopping);
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut stopping => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("egress accept failed: {e}");
@@ -212,10 +281,39 @@ pub async fn serve(listener: TcpListener, state: Arc<ProxyState>, max_connection
         let _ = stream.set_nodelay(true);
         let state = state.clone();
         tokio::spawn(async move {
-            run(&state, peer, admission, stream).await;
+            tokio::select! {
+                () = run(&state, peer, admission, stream) => {}
+                // A tunnel ends by itself at the cut; a request without one just goes.
+                () = async {
+                    state.stop.at(Phase::Cut).await;
+                    tokio::time::sleep(CLOSE_LIMIT / 2).await;
+                } => {}
+            }
             drop(slot);
         });
     }
+    drop(listener);
+    let open = || max_connections - slots.available_permits();
+    let ended = async || {
+        while open() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tracing::info!(
+        open = open(),
+        "ruum-egress stops: it takes no new connection"
+    );
+    if tokio::time::timeout(state.stop.drain, ended())
+        .await
+        .is_err()
+    {
+        tracing::info!(
+            open = open(),
+            "ruum-egress closes the tunnels that are still open"
+        );
+    }
+    state.stop.reach(Phase::Cut);
+    let _ = tokio::time::timeout(CLOSE_LIMIT, ended()).await;
 }
 
 struct Ctx {
@@ -653,16 +751,23 @@ where
         }
     }
     let gone = who.gone.clone();
+    let cut = state.stop.at(Phase::Cut);
     let (up, down) = relay(
         client,
         upstream,
         who.limits.idle_timeout,
         who.limits.max_lifetime,
         async move {
-            match gone {
-                // Nothing is ever sent: this ends when the registration does.
-                Some(mut g) => while g.changed().await.is_ok() {},
-                None => std::future::pending().await,
+            let unregistered = async {
+                match gone {
+                    // Nothing is ever sent: this ends when the registration does.
+                    Some(mut g) => while g.changed().await.is_ok() {},
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = unregistered => {}
+                () = cut => {}
             }
         },
         |n| usage.add_bytes(&identity, n, 0),
@@ -818,6 +923,7 @@ mod tests {
             unknown: ProxyState::unknown_slots(),
             unknown_rate: ProxyState::unknown_rate(),
             lookups: Arc::new(Semaphore::new(16)),
+            stop: Arc::default(),
         });
         let ask = |app: u8| {
             let state = state.clone();
@@ -857,5 +963,123 @@ mod tests {
         // The threads come back, and so does the share.
         resolver.0.lock().unwrap().clear();
         assert!(ask(1).await.starts_with("HTTP/1.1 502 "));
+    }
+
+    /// The memory policy, with loopback as an allowed destination.
+    struct OpenPolicy(MemoryPolicy);
+
+    impl EgressPolicy for OpenPolicy {
+        fn identify(&self, source: IpAddr) -> Option<Identified> {
+            self.0.identify(source)
+        }
+        fn precheck(&self, _: &Identified, _: &Host, _: u16) -> Result<(), DenyReason> {
+            Ok(())
+        }
+        fn decide(&self, _: &Identified, _: &Host, _: u16, resolved: &[IpAddr]) -> Decision {
+            Decision::Allow(resolved[0])
+        }
+        fn register(
+            &self,
+            id: &str,
+            reg: &NetworkRegistration,
+        ) -> Result<(), crate::policy::RegisterError> {
+            self.0.register(id, reg)
+        }
+        fn unregister(
+            &self,
+            id: &str,
+            tenant: Option<Uuid>,
+        ) -> Result<(), crate::policy::RegisterError> {
+            self.0.unregister(id, tenant)
+        }
+        fn registered(&self) -> usize {
+            self.0.registered()
+        }
+    }
+
+    /// A proxy that stops: the accept loop ends at once, an open tunnel goes on for its time and
+    /// is then closed, with every byte counted.
+    #[tokio::test]
+    async fn an_open_tunnel_is_closed_at_the_limit_of_the_stop() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let (mut r, mut w) = s.split();
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        let stop = Arc::new(Stopping::with_drain(Duration::from_millis(800)));
+        let id = WorkloadIdentity {
+            tenant: Uuid::now_v7(),
+            app: Uuid::now_v7(),
+            deployment: Uuid::now_v7(),
+            environment: Environment::Live,
+        };
+        let policy = MemoryPolicy::new(
+            DenyList::default(),
+            vec![to.port()],
+            LimitConfig::default(),
+            16,
+        );
+        let reg = NetworkRegistration {
+            subnet: "127.0.0.1/32".into(),
+            identity: id,
+            allow: None,
+            limits: None,
+            credential_sha256: None,
+            lease_secs: None,
+        };
+        policy.register("a", &reg).unwrap();
+        let log = Arc::new(MemoryLog::default());
+        let state = Arc::new(ProxyState {
+            policy: Arc::new(OpenPolicy(policy)),
+            resolver: Arc::new(Stuck::default()),
+            usage: Arc::new(Usage::new()),
+            log: log.clone(),
+            connect_timeout: Duration::from_secs(5),
+            head_timeout: Duration::from_secs(5),
+            unknown: ProxyState::unknown_slots(),
+            unknown_rate: ProxyState::unknown_rate(),
+            lookups: Arc::new(Semaphore::new(1)),
+            stop: stop.clone(),
+        });
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = l.local_addr().unwrap();
+        let serving = tokio::spawn(serve(l, state.clone(), 8));
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let head = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut got = vec![0u8; head.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, head);
+
+        let from = Instant::now();
+        stop.stop();
+        assert!(stop.is_stopping());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(TcpStream::connect(proxy).await.is_err(), "a new connection");
+        // The open tunnel still works.
+        c.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"ping");
+        assert_eq!(c.read(&mut pong).await.unwrap_or(0), 0, "it is closed");
+        serving.await.unwrap();
+        let took = from.elapsed();
+        assert!(
+            took >= Duration::from_millis(800) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        let lines = log.lines();
+        assert!(
+            lines.len() == 1 && lines[0].contains("status=200 bytes_up=4 bytes_down=4"),
+            "the tunnel has its log line: {lines:?}"
+        );
+        assert!(!state.usage.is_collected());
+        let r = state.usage.drain();
+        assert_eq!((r.entries[0].bytes_up, r.entries[0].bytes_down), (4, 4));
+        assert!(state.usage.is_collected());
     }
 }

@@ -276,6 +276,7 @@ egress:
   # One. Registrations live in the proxy's memory; ruum-server registers at every proxy behind the
   # headless Service ruum-egress-control, so more would work, each with the full limits.
   replicas: 1
+  preStopSeconds: 5
   resources:
     requests: { cpu: 20m, memory: 32Mi }
     limits: { memory: 128Mi }

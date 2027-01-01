@@ -18,6 +18,7 @@
 //! in-memory server (no `DATABASE_URL`) runs on a random KEK of its process, with a warning.
 
 use anyhow::Context as _;
+use futures::future::BoxFuture;
 use ruum_core::Services;
 use ruum_core::audit::postgres::PgAuditLog;
 use ruum_core::authz::Authz;
@@ -48,15 +49,70 @@ use std::time::Duration;
 /// How often the outbox worker applies relationship changes that the after-commit step missed.
 const OUTBOX_EVERY: Duration = Duration::from_secs(5);
 
-pub async fn services(public_url: &str, pool: Option<sqlx::PgPool>) -> anyhow::Result<Services> {
-    services_with(pool, &IdentitySettings::from_env(public_url)?).await
+/// What this process is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The server: the listeners and every worker.
+    Serve,
+    /// `ruum-server telemetry`: the receiver and the shipper.
+    Telemetry,
+    /// One command and the end (`image-heal`, `registry-sweep`, `telemetry-shred`, `seed-dev`). It
+    /// can run beside a serving process on the same machine: a build channel of its own port.
+    Command,
+}
+
+/// The loops of a server's own work in the background. [`services`] starts none of them: a
+/// one-shot command ends without half-done work of a server, and a server starts them only once
+/// all its listeners stand ([`Self::start`]).
+#[derive(Default)]
+pub struct Workers {
+    /// The sweep of the Kubernetes driver (`KubeDriver::sweeps`), which every long-running process
+    /// needs for what it holds itself: it follows the logs of the instances and learns the tokens
+    /// that are taken out of them. The same sweep writes the changed states of instances, deletes
+    /// pods without a record and registers running ones at the egress proxy again; several
+    /// processes may do that side by side.
+    own: Vec<BoxFuture<'static, ()>>,
+    /// The work of the platform.
+    server: Vec<BoxFuture<'static, ()>>,
+}
+
+impl Workers {
+    fn add(&mut self, worker: impl Future<Output = ()> + Send + 'static) {
+        self.server.push(Box::pin(worker));
+    }
+
+    /// Starts every worker: a serving process.
+    pub fn start(self) {
+        for w in self.own.into_iter().chain(self.server) {
+            tokio::spawn(w);
+        }
+    }
+
+    /// Starts only the sweep of the driver: the telemetry role ships the logs that it follows, and
+    /// the server does the other work.
+    pub fn start_own(self) {
+        for w in self.own {
+            tokio::spawn(w);
+        }
+    }
+}
+
+/// The services of a process, and the workers that it may start.
+pub async fn services(
+    public_url: &str,
+    pool: Option<sqlx::PgPool>,
+    role: Role,
+) -> anyhow::Result<(Services, Workers)> {
+    services_with(pool, &IdentitySettings::from_env(public_url)?, role).await
 }
 
 /// [`services`] with explicit identity settings (tests run two servers with one token key).
 pub async fn services_with(
     pool: Option<sqlx::PgPool>,
     identity: &IdentitySettings,
-) -> anyhow::Result<Services> {
+    role: Role,
+) -> anyhow::Result<(Services, Workers)> {
+    let mut workers = Workers::default();
     let (mut services, handles) = Services::in_memory_with_handles();
     if let Some(pool) = &pool {
         match SpiceDbConfig::from_env() {
@@ -72,7 +128,7 @@ pub async fn services_with(
         // of other servers and of `seed-dev` are seen at once (decision 0002-4).
         services.freshness = Arc::new(outbox::PgFreshness::new(pool.clone()));
         let authz: Arc<dyn Authz> = services.authz.clone();
-        tokio::spawn(outbox::run_worker(pool.clone(), authz, OUTBOX_EVERY));
+        workers.add(outbox::run_worker(pool.clone(), authz, OUTBOX_EVERY));
         services.journal = Arc::new(PgJournal::new(pool.clone()));
         services.gateway_feed = Arc::new(ruum_core::gateway_invalidations::GatewayFeed::new(
             Arc::new(
@@ -97,10 +153,12 @@ pub async fn services_with(
                 .with_freshness(services.freshness.clone()),
         );
         // The content store writes the `nodes` rows of files in its own transactions, so it
-        // comes after the Postgres node store. It starts the maintenance job (upload expiry,
+        // comes after the Postgres node store. Its worker is the maintenance job (upload expiry,
         // version retention, chunk garbage collection).
-        install_postgres(&mut services, pool.clone(), &ContentSettings::from_env())
-            .context("set up the content store")?;
+        workers.add(
+            install_postgres(&mut services, pool.clone(), &ContentSettings::from_env())
+                .context("set up the content store")?,
+        );
         tracing::info!("stores: Postgres");
     }
     // The identity, tenants and agents area: token key, OIDC, mail, plans, Postgres stores. It
@@ -123,7 +181,7 @@ pub async fn services_with(
         &token_settings,
         services.app_user_tokens.as_deref(),
     )?;
-    install_apps(&mut services, pool.clone(), &handles)?;
+    install_apps(&mut services, pool.clone(), &handles, role, &mut workers)?;
     install_issues(&mut services, pool.clone(), &handles)?;
     // The setups of `instantiateTemplate` (card L-2): `template_setups` with a pool.
     if let Some(pool) = &pool {
@@ -156,7 +214,7 @@ pub async fn services_with(
     services.apps.set_cut_release_notice(Arc::new(
         ruum_core::apps::deployments::runs::CutReleaseIssues::new(services.clone()),
     ));
-    Ok(services)
+    Ok((services, workers))
 }
 
 /// The SpiceDB engine of a server start. It writes the contract schema, but never over the schema
@@ -272,7 +330,7 @@ pub fn install_telemetry(
             let collector_token = match var("RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE") {
                 Some(path) => {
                     let raw = std::fs::read_to_string(&path).with_context(|| {
-                        format!("read RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE ({path})")
+                        "read the file of RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE".to_owned()
                     })?;
                     ruum_core::runtime::SecretValue::new(raw.trim().to_owned())
                 }
@@ -435,6 +493,8 @@ pub fn install_apps(
     services: &mut Services,
     pool: Option<sqlx::PgPool>,
     handles: &MemoryHandles,
+    role: Role,
+    workers: &mut Workers,
 ) -> anyhow::Result<()> {
     let ledger_pool = pool.clone();
     let mut parts = match pool {
@@ -460,25 +520,26 @@ pub fn install_apps(
     // The runtime driver: the in-memory one, or pods in gVisor (backlog I6-1). The Docker driver
     // of the laptop is card I-4's.
     let runtime_settings = crate::config::RuntimeSettings::from_env()?;
-    let kube = kube_driver(&runtime_settings, ledger_pool, parts.metering.meter.clone())?;
+    let kube = kube_driver(
+        &runtime_settings,
+        ledger_pool,
+        parts.metering.meter.clone(),
+        role,
+    )?;
     if let Some(k) = &kube {
+        workers.own.push(Box::pin(k.sweeps()));
         parts.runtime = k.clone();
     }
     let metering = parts.metering.clone();
     ruum_core::apps::install(services, parts).context("set up the apps area")?;
-    // The stored usage (card I-8): the egress counters too, and a flush every few minutes.
+    // The stored usage (card I-8): the egress counters too. The process starts its one loop
+    // (`UsageService::run` in the server, `run_flusher` in the telemetry role).
     if let Some(egress) = egress_usage(&runtime_settings)? {
         services.usage = Arc::new(
             ruum_core::usage::UsageService::new(metering, services.apps.clone())
                 .with_egress(egress),
         );
     }
-    tokio::spawn(
-        services
-            .usage
-            .clone()
-            .run_flusher(ruum_core::usage::service::PASS_EVERY),
-    );
     // The start of a preview and the start before a release ask the same rule as a visit.
     services.apps.set_run_gate(services.run_gate());
     // Custom domains (card W-5): real DNS resolver for the background verifier worker.
@@ -552,8 +613,8 @@ pub fn install_apps(
                     "node22 deployments without a workload key: each instance gets a random workload token, which the runtime API refuses"
                 );
             }
-            tokio::spawn(sweep_builds(b.builder.clone()));
-            tokio::spawn(mirror_base(b.builder.clone()));
+            workers.add(sweep_builds(b.builder.clone()));
+            workers.add(mirror_base(b.builder.clone()));
             tracing::info!("node22 deployments: the Kubernetes builder (card I6-13)");
         }
         // The workspace limit counts an instance until its idle time has passed (card LIM-1).
@@ -600,26 +661,31 @@ pub fn install_apps(
                 idle,
             ));
         // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1; card LR-4).
-        tokio::spawn(directory.clone().run_sweeper(SANDBOX_SWEEP_EVERY));
+        workers.add(
+            directory
+                .clone()
+                .run_sweeper(SANDBOX_SWEEP_EVERY, services.apps.rounds()),
+        );
         let always_on = std::env::var("RUUM_APPS_ALWAYS_ON").ok();
         if let Some(keeper) = keeper(services, &directory, idle, always_on.as_deref()) {
-            tracing::info!("always-on apps: the keeper runs (card LR-5a)");
-            tokio::spawn(keeper.run());
+            tracing::info!("always-on apps: the keeper is on (card LR-5a)");
+            workers.add(keeper.run());
         }
         let directory = Arc::new(directory);
         services.apps.set_sandbox_release_notice(directory.clone());
         services.sandboxes = Some(directory);
     }
-    tokio::spawn(services.apps.clone().run_sweeper(PREVIEW_SWEEP_EVERY));
+    workers.add(services.apps.clone().run_sweeper(PREVIEW_SWEEP_EVERY));
     Ok(())
 }
 
 /// The Kubernetes runtime driver of `settings` (backlog I6-1), or `None` for the in-memory
-/// driver. It makes no API call here; its sweep starts on the current runtime.
+/// driver. It makes no API call here and starts no sweep (`KubeDriver::sweeps`).
 pub fn kube_driver(
     settings: &crate::config::RuntimeSettings,
     pool: Option<sqlx::PgPool>,
     usage: Arc<dyn ruum_core::runtime::RuntimeUsageSink>,
+    role: Role,
 ) -> anyhow::Result<Option<Arc<ruum_runtime::KubeDriver>>> {
     use ruum_core::runtime::{Route, SecretValue};
     use ruum_runtime::{KubeConfig, SharedService};
@@ -634,8 +700,7 @@ pub fn kube_driver(
     cfg.ephemeral_storage = k.ephemeral_storage;
     // The sandbox supervisor (backlog I6-20, S-89): the record key, the pinned image, the
     // listener as the sandboxes reach it. The settings refuse a plain node network.
-    let key = std::fs::read_to_string(&k.record_key_file)
-        .with_context(|| format!("cannot read {}", k.record_key_file.display()))?;
+    let key = read_file("RUUM_KUBE_RECORD_KEY_FILE", &k.record_key_file)?;
     cfg.record_key = Some(
         ruum_runtime::kube::RecordKey::from_hex(&key)
             .map_err(|e| anyhow::anyhow!("RUUM_KUBE_RECORD_KEY_FILE: {e}"))?,
@@ -699,8 +764,7 @@ pub fn kube_driver(
         );
     }
     if let Some(file) = &k.pooler_ca_file {
-        let ca = std::fs::read_to_string(file)
-            .with_context(|| format!("cannot read {}", file.display()))?;
+        let ca = read_file("RUUM_KUBE_POOLER_CA_FILE", file)?;
         anyhow::ensure!(
             ca.contains("-----BEGIN CERTIFICATE-----") && !ca.contains("PRIVATE KEY"),
             "RUUM_KUBE_POOLER_CA_FILE is not a certificate in PEM form alone"
@@ -717,8 +781,7 @@ pub fn kube_driver(
     // the builder's credential (no anonymous access there); the nodes pull by `RUUM_REGISTRY`.
     let push_password = match &k.builder {
         Some(b) => {
-            let password = std::fs::read_to_string(&b.push_password_file)
-                .with_context(|| format!("cannot read {}", b.push_password_file.display()))?;
+            let password = read_file("RUUM_BUILD_PUSH_PASSWORD_FILE", &b.push_password_file)?;
             let password = SecretValue::new(password.trim_end_matches(['\r', '\n']));
             cfg.registry_url = Some(b.registry_url.clone());
             cfg.registry_credential = Some((b.push_user.clone(), password.clone()));
@@ -731,7 +794,7 @@ pub fn kube_driver(
     let pool = pool.context(
         "RUUM_RUNTIME_DRIVER=kubernetes needs the platform database (DATABASE_URL): the seal ledger of the sandbox launches is shared by every server replica (backlog I620-9)",
     )?;
-    let driver = Arc::new(ruum_runtime::KubeDriver::with_ledger(
+    let driver = Arc::new(ruum_runtime::KubeDriver::unswept(
         cfg,
         egress.clone(),
         usage.clone(),
@@ -747,7 +810,10 @@ pub fn kube_driver(
         let password = push_password
             .clone()
             .context("the builder's push password")?;
-        let (bc, identity) = builder_config(k, b, &key, password)?;
+        let (mut bc, identity) = builder_config(k, b, &key, password)?;
+        let mut listen = b.channel_listen;
+        bc.channel_port = channel_port(role, bc.channel_port);
+        listen.set_port(channel_port(role, listen.port()));
         let output_max = bc.output_max;
         let max_parallel = u32::try_from(bc.max_parallel).unwrap_or(u32::MAX);
         let builder = Arc::new(
@@ -776,16 +842,15 @@ pub fn kube_driver(
                     None
                 }
                 Err(e) => {
-                    return Err(
-                        anyhow::Error::new(e).context(format!("cannot read {}", file.display()))
-                    );
+                    return Err(anyhow::Error::new(e)
+                        .context("cannot read the file of RUUM_BUILD_SWEEP_PASSWORD_FILE"));
                 }
             },
             None => None,
         };
         let _ = BUILDER.set(BuildChannel {
             builder,
-            listen: b.channel_listen,
+            listen,
             tls: crate::supervisor::tls_acceptor(&identity)?,
             node22: b.node22(),
             images,
@@ -903,6 +968,7 @@ fn keeper(
                 directory.clone(),
                 services.apps.always_on_plans(),
                 KeeperSettings::for_idle(idle),
+                services.apps.rounds(),
             )
         })
 }
@@ -1002,15 +1068,12 @@ fn egress_control(
     let Some(c) = &k.egress_control else {
         return Ok(None);
     };
-    let read = |file: &std::path::Path| {
-        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
-    };
-    let token = read(&c.token_file)?;
+    let token = read_file("RUUM_KUBE_EGRESS_CONTROL_TOKEN_FILE", &c.token_file)?;
     Ok(Some(ruum_runtime::TlsEgressRegistry::new(
         &c.address,
         ruum_core::runtime::SecretValue::new(token.trim_end_matches(['\r', '\n'])),
-        read(&c.ca_file)?.as_bytes(),
-        read(&c.client_file)?.as_bytes(),
+        read_file("RUUM_KUBE_EGRESS_CONTROL_CA_FILE", &c.ca_file)?.as_bytes(),
+        read_file("RUUM_KUBE_EGRESS_CONTROL_CLIENT_FILE", &c.client_file)?.as_bytes(),
     )?))
 }
 
@@ -1099,8 +1162,61 @@ fn builder_config(
     Ok((bc, identity))
 }
 
-/// The port of the build channel of `ruum-server build-check`, beside the serving process's own.
-const CHECK_CHANNEL_PORT: u16 = 8098;
+/// The port of the build channel of a command (`build-check`, `image-heal`), beside the serving
+/// process's own. One command at a time on a machine; the network policy of builds allows it.
+const COMMAND_CHANNEL_PORT: u16 = 8098;
+
+/// The port of the build channel of a process: a command leaves the configured one to the serving
+/// process of its machine.
+fn channel_port(role: Role, configured: u16) -> u16 {
+    match role {
+        Role::Command => COMMAND_CHANNEL_PORT,
+        Role::Serve | Role::Telemetry => configured,
+    }
+}
+
+/// Runs `builds` while this process serves the build channel of its builder: a build pod sends to
+/// and reads from the process that made it, and a command has no other listener. Without a builder
+/// there is no channel, and `builds` says itself what it cannot do.
+pub async fn with_build_channel<T>(
+    builder: Option<&BuildChannel>,
+    builds: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    let Some(b) = builder else {
+        return Ok(builds.await);
+    };
+    serving_channel(b.builder.clone(), b.listen, b.tls.clone(), builds).await
+}
+
+async fn serving_channel<T>(
+    builder: Arc<ruum_runtime::builder::kube::KubeBuilder>,
+    listen: std::net::SocketAddr,
+    tls: tokio_rustls::TlsAcceptor,
+    builds: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .context("the build channel of this command (another command with a build runs?)")?;
+    let channel = crate::supervisor::serve(
+        listener,
+        crate::build_channel::router(builder),
+        crate::build_channel::caps(),
+        Some(tls),
+        std::future::pending(),
+    );
+    tokio::select! {
+        done = builds => Ok(done),
+        ended = channel => {
+            ended.context("the build channel of this command")?;
+            anyhow::bail!("the build channel of this command ended")
+        }
+    }
+}
+
+/// The content of the file that the setting `name` names. The error names the setting only.
+fn read_file(name: &str, file: &std::path::Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(file).with_context(|| format!("cannot read the file of {name}"))
+}
 
 /// `ruum-server build-check` (card EGRESS-1; `ops/egress-check.sh` runs it in a server pod): one
 /// build pod with a real npm dependency, made as every build pod, registered at the egress proxy,
@@ -1114,13 +1230,15 @@ pub async fn build_check() -> anyhow::Result<()> {
         .builder
         .as_ref()
         .context("build-check needs the builder (RUUM_BUILDER)")?;
-    let read = |file: &std::path::Path| {
-        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
-    };
-    let password = read(&b.push_password_file)?;
+    let password = read_file("RUUM_BUILD_PUSH_PASSWORD_FILE", &b.push_password_file)?;
     let password = ruum_core::runtime::SecretValue::new(password.trim_end_matches(['\r', '\n']));
-    let (mut bc, identity) = builder_config(k, b, &read(&k.record_key_file)?, password)?;
-    bc.channel_port = CHECK_CHANNEL_PORT;
+    let (mut bc, identity) = builder_config(
+        k,
+        b,
+        &read_file("RUUM_KUBE_RECORD_KEY_FILE", &k.record_key_file)?,
+        password,
+    )?;
+    bc.channel_port = COMMAND_CHANNEL_PORT;
     let builder = Arc::new(
         ruum_runtime::builder::kube::KubeBuilder::new(
             bc,
@@ -1129,19 +1247,9 @@ pub async fn build_check() -> anyhow::Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("the Kubernetes builder: {e}"))?,
     );
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", CHECK_CHANNEL_PORT))
-        .await
-        .context("the channel of build-check (another check runs?)")?;
-    let channel = tokio::spawn(crate::supervisor::serve(
-        listener,
-        crate::build_channel::router(builder.clone()),
-        crate::build_channel::caps(),
-        Some(crate::supervisor::tls_acceptor(&identity)?),
-        std::future::pending(),
-    ));
-    let proved = builder.check().await;
-    channel.abort();
-    match proved {
+    let listen = std::net::SocketAddr::from(([0, 0, 0, 0], COMMAND_CHANNEL_PORT));
+    let tls = crate::supervisor::tls_acceptor(&identity)?;
+    match serving_channel(builder.clone(), listen, tls, builder.check()).await? {
         Ok(lines) => {
             for line in lines {
                 println!("PASS {line}");
@@ -1436,6 +1544,95 @@ mod tests {
         }
     }
 
+    /// Runs [`only_a_serving_process_starts_the_workers`] in a process with settings of its own
+    /// (a key file, and the database `db`), so the settings of this one do not count.
+    fn workers_of_a_process(db: Option<&str>) {
+        let kek = std::env::temp_dir().join(format!("ruum-kek-{}", uuid::Uuid::now_v7()));
+        ruum_core::privacy::keys::LocalKekWrapper::create_file(&kek).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let test = "wiring::tests::only_a_serving_process_starts_the_workers";
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, db.unwrap_or_default())
+            .env("RUUM_LOCAL_KEK_FILE", &kek);
+        for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "DATABASE_URL"] {
+            if let Some(v) = std::env::var_os(name) {
+                child.env(name, v);
+            }
+        }
+        let out = child.output().unwrap();
+        let _ = std::fs::remove_file(&kek);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    /// In the child of [`workers_of_a_process`]: the name of the database, or empty.
+    const CHILD: &str = "WIRING_TEST_CHILD";
+
+    /// Making the services starts nothing in the background: a one-shot command never calls
+    /// [`Workers::start`], so it does no work of the server.
+    #[tokio::test]
+    async fn only_a_serving_process_starts_the_workers() {
+        let Ok(db) = std::env::var(CHILD) else {
+            return workers_of_a_process(None);
+        };
+        let pool = if db.is_empty() {
+            None
+        } else {
+            let url = std::env::var("DATABASE_URL").unwrap();
+            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+            let pool = sqlx::PgPool::connect_with(options.database(&db)).await;
+            Some(pool.unwrap())
+        };
+        let identity = IdentitySettings {
+            public_url: URL.into(),
+            token_signing_key: Some(ruum_core::identity::secret::random_secret("")),
+            oidc: None,
+            smtp_url: None,
+            mail_from: None,
+            plan_limits: None,
+            plan_downgrades: None,
+        };
+        let running = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = running();
+        let command = services_with(pool.clone(), &identity, Role::Command);
+        let command = command.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(running(), before, "a command");
+        let (served, workers) = services_with(pool, &identity, Role::Serve).await.unwrap();
+        assert_eq!(running(), before, "the listeners are not bound yet");
+        let held = workers.own.len() + workers.server.len();
+        assert!(held > 0);
+        workers.start();
+        assert!(running() >= before + held, "a server");
+        drop((command, served));
+    }
+
+    /// The same with the database, where most of the workers are.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_command_leaves_the_queues_of_the_server_alone(pool: sqlx::PgPool) {
+        let options = pool.connect_options();
+        workers_of_a_process(options.get_database());
+    }
+
+    /// A command builds beside the server of its machine, and answers also without a builder.
+    #[tokio::test]
+    async fn a_command_has_a_build_channel_of_its_own() {
+        assert_eq!(channel_port(Role::Serve, 8097), 8097);
+        assert_eq!(channel_port(Role::Telemetry, 8097), 8097);
+        assert_eq!(channel_port(Role::Command, 8097), COMMAND_CHANNEL_PORT);
+        let answer = with_build_channel(None, async { "no rebuild" }).await;
+        assert_eq!(answer.unwrap(), "no rebuild");
+    }
+
     fn no_kek() -> ruum_core::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>> {
         Err(ruum_core::Error::Internal(
             "no key-encryption key: set RUUM_OPENBAO_ADDR or RUUM_LOCAL_KEK_FILE".into(),
@@ -1590,7 +1787,10 @@ mod tests {
             plan_limits: None,
             plan_downgrades: None,
         };
-        let s = services_with(Some(pool.clone()), &settings).await.unwrap();
+        let (s, workers) = services_with(Some(pool.clone()), &settings, Role::Serve)
+            .await
+            .unwrap();
+        workers.start();
         let config = ApiConfig {
             public_url: URL.into(),
             content_url: "http://content.ruumapps.localhost".into(),

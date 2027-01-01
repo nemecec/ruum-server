@@ -927,8 +927,9 @@ impl AppService {
     /// Runs [`Self::verify_domains_once`] now and then every [`VERIFY_EVERY`] (a task of its
     /// own, started by [`AppService::run_sweeper`]).
     pub async fn run_domain_verifier(self: Arc<Self>) {
-        loop {
-            match self.verify_domains_once().await {
+        let rounds = self.rounds();
+        while let Some(round) = rounds.cut(self.verify_domains_once()).await {
+            match round {
                 Ok(stats) if stats.expired > 0 || stats.verified > 0 || stats.revoked > 0 => {
                     tracing::info!(
                         expired = stats.expired,
@@ -941,7 +942,9 @@ impl AppService {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "the custom domain verifier failed"),
             }
-            tokio::time::sleep(VERIFY_EVERY).await;
+            if !rounds.pause(VERIFY_EVERY).await {
+                return;
+            }
         }
     }
 

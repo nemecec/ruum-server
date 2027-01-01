@@ -934,14 +934,14 @@ impl SandboxDirectory {
         stopped
     }
 
-    /// Runs [`Self::sweep`] every `every` until the process ends.
-    pub async fn run_sweeper(self, every: Duration) {
-        let mut tick = tokio::time::interval(every);
-        loop {
-            tick.tick().await;
-            let n = self.sweep().await;
+    /// Runs [`Self::sweep`] now and then every `every`, until the server stops (`rounds`).
+    pub async fn run_sweeper(self, every: Duration, rounds: super::deployments::runs::Rounds) {
+        while let Some(n) = rounds.whole(self.sweep()).await {
             if n > 0 {
                 tracing::info!(target: "ruum::apps", stopped = n, "instances of retired deployments stopped");
+            }
+            if !rounds.pause(every).await {
+                return;
             }
         }
     }

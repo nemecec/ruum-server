@@ -62,10 +62,36 @@ pub enum ConfigError {
     #[error("{0}")]
     BadDeny(String),
     #[error(
-        "the control address {control} is on a network the proxy also serves ({listen}): use unix:/path, tls:// with certificates on a port of its own, or a loopback control address with a proxy listener on a specific non-loopback address"
+        "the address of RUUM_EGRESS_CONTROL is on a network the proxy also serves (RUUM_EGRESS_LISTEN): use unix:/path, tls:// with certificates on a port of its own, or a loopback control address with a proxy listener on a specific non-loopback address"
     )]
     ControlOnServedNetwork { control: String, listen: SocketAddr },
 }
+
+/// Every setting of the proxy. One that is set but empty stops the start; an empty `EGRESS_DENY`
+/// has its own rule ([`ConfigError::EmptyDeny`]).
+pub const SETTINGS: &[&str] = &[
+    "EGRESS_DENY",
+    "RUUM_EGRESS_BURST",
+    "RUUM_EGRESS_CONNECT_TIMEOUT_SECS",
+    "RUUM_EGRESS_CONTROL",
+    "RUUM_EGRESS_CONTROL_CERT_FILE",
+    "RUUM_EGRESS_CONTROL_CLIENT_CA_FILE",
+    "RUUM_EGRESS_CONTROL_KEY_FILE",
+    "RUUM_EGRESS_CONTROL_TOKEN_FILE",
+    "RUUM_EGRESS_DEV",
+    "RUUM_EGRESS_IDLE_TIMEOUT_SECS",
+    "RUUM_EGRESS_LISTEN",
+    "RUUM_EGRESS_LOG",
+    "RUUM_EGRESS_MAX_CONNECTIONS",
+    "RUUM_EGRESS_MAX_LIFETIME_SECS",
+    "RUUM_EGRESS_MAX_LOOKUPS",
+    "RUUM_EGRESS_MAX_NETWORKS",
+    "RUUM_EGRESS_MAX_TENANT_CONNECTIONS",
+    "RUUM_EGRESS_MAX_TENANT_LOOKUPS",
+    "RUUM_EGRESS_MAX_TUNNELS",
+    "RUUM_EGRESS_PER_MINUTE",
+    "RUUM_EGRESS_PORTS",
+];
 
 fn num<T>(
     get: &impl Fn(&str) -> Option<String>,
@@ -113,11 +139,17 @@ impl Config {
     /// Reads the configuration through `get` (the environment in the binary). Reads the token
     /// file. Every error stops the start.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
-        let get = |name: &str| get(name).filter(|v| !v.is_empty());
+        for name in SETTINGS.iter().filter(|n| **n != "EGRESS_DENY") {
+            if get(name).is_some_and(|v| v.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} is set but empty; give it a value or remove it"
+                )));
+            }
+        }
         let listen: SocketAddr = match get("RUUM_EGRESS_LISTEN") {
             None => SocketAddr::from(([0, 0, 0, 0], 3128)),
             Some(v) => v.trim().parse().map_err(|_| {
-                ConfigError::Invalid(format!("RUUM_EGRESS_LISTEN `{v}` is not an address:port"))
+                ConfigError::Invalid("RUUM_EGRESS_LISTEN is not an address:port".into())
             })?,
         };
         let control = match get("RUUM_EGRESS_CONTROL") {
@@ -135,9 +167,9 @@ impl Config {
                         None => (false, v.trim()),
                     };
                     let addr = addr.parse().map_err(|_| {
-                        ConfigError::Invalid(format!(
-                            "RUUM_EGRESS_CONTROL `{v}` is none of unix:/path, tls://address:port and address:port"
-                        ))
+                        ConfigError::Invalid(
+                            "RUUM_EGRESS_CONTROL is none of unix:/path, tls://address:port and address:port".into()
+                        )
                     })?;
                     if tls {
                         ControlAddr::Tls(addr)
@@ -153,7 +185,7 @@ impl Config {
             .ok_or(ConfigError::Missing("RUUM_EGRESS_CONTROL_TOKEN_FILE"))?;
         let raw = std::fs::read_to_string(&token_file).map_err(|e| {
             ConfigError::Invalid(format!(
-                "RUUM_EGRESS_CONTROL_TOKEN_FILE {token_file}: {}",
+                "the file of RUUM_EGRESS_CONTROL_TOKEN_FILE cannot be read: {}",
                 e.kind()
             ))
         })?;
@@ -186,10 +218,9 @@ impl Config {
                     match p.trim().parse::<u16>() {
                         Ok(n) if n != 0 => out.push(n),
                         _ => {
-                            return Err(ConfigError::Invalid(format!(
-                                "RUUM_EGRESS_PORTS entry `{}` is not a port",
-                                p.trim()
-                            )));
+                            return Err(ConfigError::Invalid(
+                                "an entry of RUUM_EGRESS_PORTS is not a port".into(),
+                            ));
                         }
                     }
                 }
@@ -197,11 +228,18 @@ impl Config {
             }
         };
 
-        let dev = get("RUUM_EGRESS_DEV").as_deref() == Some("1");
+        let dev = get("RUUM_EGRESS_DEV");
+        let known = matches!(dev.as_deref(), None | Some("0" | "1"));
+        let dev = dev.as_deref() == Some("1");
         let deny = DenyList::parse(&get("EGRESS_DENY").unwrap_or_default())
             .map_err(ConfigError::BadDeny)?;
         if deny.is_empty() && !dev {
             return Err(ConfigError::EmptyDeny);
+        }
+        if !known {
+            return Err(ConfigError::Invalid(
+                "RUUM_EGRESS_DEV must be 1 or 0".into(),
+            ));
         }
 
         let d = LimitConfig::default();
@@ -261,5 +299,65 @@ impl Config {
             max_networks: num(&get, "RUUM_EGRESS_MAX_NETWORKS", 4096, 1)?,
             max_connections,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every setting that this file and `main.rs` read is in the list, so none is read as absent
+    /// when it is empty.
+    #[test]
+    fn every_setting_is_listed() {
+        let read = |text: &str| -> std::collections::BTreeSet<String> {
+            text.split('"')
+                .filter(|w| w.starts_with("RUUM_EGRESS_") || *w == "EGRESS_DENY")
+                .filter(|w| w.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let source = include_str!("config.rs");
+        let (list, code) = source.split_once("fn num<T>").unwrap();
+        let mut used = read(code.split_once("mod tests").unwrap().0);
+        used.extend(read(include_str!("main.rs")));
+        assert_eq!(used, read(list));
+    }
+
+    #[test]
+    fn an_empty_or_unknown_setting_stops_the_start_by_name() {
+        let start = |k: &str, v: &str| {
+            Config::from_vars(|n| match n {
+                _ if n == k => Some(v.to_owned()),
+                "RUUM_EGRESS_CONTROL" => Some("unix:/run/none.sock".into()),
+                "RUUM_EGRESS_CONTROL_TOKEN_FILE" => Some("Cargo.toml".into()),
+                "EGRESS_DENY" => Some("192.0.2.1".into()),
+                _ => None,
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(start("RUUM_EGRESS_DEV", "0"), Ok(()));
+        for name in SETTINGS {
+            for empty in ["", "  "] {
+                let e = start(name, empty).unwrap_err();
+                assert!(e.contains(name) && e.contains("empty"), "{name}: {e}");
+            }
+        }
+        for (name, wrong) in [
+            ("RUUM_EGRESS_DEV", "wrong-value"),
+            ("RUUM_EGRESS_LISTEN", "wrong-value"),
+            ("RUUM_EGRESS_CONTROL", "wrong-value"),
+            ("RUUM_EGRESS_PORTS", "443,wrong-value"),
+            ("RUUM_EGRESS_BURST", "wrong-value"),
+            ("RUUM_EGRESS_CONTROL_TOKEN_FILE", "wrong-value"),
+            ("EGRESS_DENY", "wrong-value"),
+        ] {
+            let e = start(name, wrong).unwrap_err();
+            assert!(
+                e.contains(name) && !e.contains("wrong-value"),
+                "{name}: {e}"
+            );
+        }
     }
 }

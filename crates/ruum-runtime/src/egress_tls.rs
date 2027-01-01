@@ -118,6 +118,36 @@ impl TlsEgressRegistry {
         format!("https://{PROXY_NAME}:{}{path}", addr.port())
     }
 
+    /// What each proxy that answers says about itself.
+    async fn statuses(
+        &self,
+        proxies: Vec<(SocketAddr, Proxy)>,
+    ) -> Vec<(SocketAddr, Proxy, api::ProxyStatus)> {
+        let asked = futures::future::join_all(proxies.into_iter().map(|(addr, p)| async move {
+            let r = p
+                .client
+                .get(Self::url(addr, api::STATUS_PATH))
+                // Every sweep waits for this one.
+                .timeout(CONNECT)
+                .bearer_auth(self.token.expose())
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .ok()?;
+            let status = r.json::<api::ProxyStatus>().await.ok()?;
+            Some((addr, p, status))
+        }));
+        asked.await.into_iter().flatten().collect()
+    }
+
+    fn usage(&self, addr: SocketAddr, p: Proxy) -> Arc<dyn EgressUsage> {
+        Arc::new(ProxyUsage {
+            client: p.client,
+            url: Self::url(addr, api::USAGE_BATCHES_PATH),
+            token: self.token.clone(),
+        })
+    }
+
     /// One call at every proxy. `Ok` when one took it and none refused it; `Unavailable` when none
     /// answered, `Internal` when one refused. A proxy that is away
     /// gets everything again once it answers ([`EgressRegistry::restarted`]).
@@ -192,23 +222,11 @@ impl EgressRegistry for TlsEgressRegistry {
         let Ok(proxies) = self.proxies().await else {
             return false;
         };
-        let asked = futures::future::join_all(proxies.into_iter().map(|(addr, p)| async move {
-            let r = p
-                .client
-                .get(Self::url(addr, api::STATUS_PATH))
-                // Every sweep waits for this one.
-                .timeout(CONNECT)
-                .bearer_auth(self.token.expose())
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .ok()?;
-            Some((addr, r.json::<api::ProxyStatus>().await.ok()?.instance))
-        }))
-        .await;
+        let asked = self.statuses(proxies).await;
         let mut known = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
         let mut new = false;
-        for (addr, instance) in asked.into_iter().flatten() {
+        for (addr, _, status) in asked {
+            let instance = status.instance;
             if let Some(p) = known.get_mut(&addr)
                 && p.instance.replace(instance) != Some(instance)
             {
@@ -244,13 +262,15 @@ impl EgressProxies for TlsEgressRegistry {
         let found = TlsEgressRegistry::proxies(self)
             .await
             .map_err(|e| ruum_core::Error::Internal(format!("egress usage: {e}")))?;
-        let usage = found.into_iter().map(|(addr, p)| {
-            Arc::new(ProxyUsage {
-                client: p.client,
-                url: Self::url(addr, api::USAGE_BATCHES_PATH),
-                token: self.token.clone(),
-            }) as Arc<dyn EgressUsage>
-        });
-        Ok(usage.collect())
+        Ok(found.into_iter().map(|(a, p)| self.usage(a, p)).collect())
+    }
+
+    async fn stopping(&self) -> ruum_core::Result<Vec<Arc<dyn EgressUsage>>> {
+        let found = TlsEgressRegistry::proxies(self)
+            .await
+            .map_err(|e| ruum_core::Error::Internal(format!("egress usage: {e}")))?;
+        let asked = self.statuses(found).await.into_iter();
+        let ends = asked.filter(|(_, _, status)| status.stopping);
+        Ok(ends.map(|(a, p, _)| self.usage(a, p)).collect())
     }
 }

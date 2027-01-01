@@ -501,7 +501,7 @@ pub struct RestoreFailure {
 pub fn restore_point_cap() -> usize {
     std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_RESTORE_POINT_CAP)
 }

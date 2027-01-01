@@ -90,7 +90,10 @@ fn plan(allows: bool) -> (Arc<AtomicBool>, PlanAllows) {
 /// The keeper of server `n`, which knows no instance yet.
 fn keeper(t: &Trash, n: usize) -> (Keeper, SandboxDirectory) {
     let d = t.r.replica_of(n, node22(&[]));
-    (Keeper::new(d.clone(), plan(true).1, settings()), d)
+    (
+        Keeper::new(d.clone(), plan(true).1, settings(), Default::default()),
+        d,
+    )
 }
 
 /// Rounds of `keepers` for `time`.
@@ -339,7 +342,7 @@ async fn a_full_workspace_is_tried_again(t: Trash) {
     let d = r.replica_of(0, node22(&[])).with_limit(limit);
     let (row, p) = (r.always_on(None).await, r.row().await);
     let taken = r.serve(&d, &p).await;
-    let k = Keeper::new(d.clone(), plan(true).1, settings());
+    let k = Keeper::new(d.clone(), plan(true).1, settings(), Default::default());
     rounds(&[&k], IDLE / 4).await;
     assert_eq!((r.starts(), t.running(&row).await), (1, vec![]));
     r.driver.stop(r.tenant, taken).await.unwrap();
@@ -362,7 +365,12 @@ async fn only_the_first_app_of_a_workspace_is_kept(pool: sqlx::PgPool) {
         .await;
     let a = r.always_on(None).await;
     let (allows, plan) = plan(true);
-    let k = Keeper::new(r.replica_of(0, node22(&[])), plan, settings());
+    let k = Keeper::new(
+        r.replica_of(0, node22(&[])),
+        plan,
+        settings(),
+        Default::default(),
+    );
     let ida = runs(&t, &k, &a, None).await;
     rounds(&[&k], IDLE / 4).await;
     assert_eq!((r.starts(), t.running(&b1).await), (1, vec![]));
@@ -439,7 +447,12 @@ async fn eight() -> Eight {
 #[tokio::test]
 async fn at_most_five_start_at_a_time() {
     let e = eight().await;
-    let k = Keeper::new(e.directory.clone(), plan(true).1, settings());
+    let k = Keeper::new(
+        e.directory.clone(),
+        plan(true).1,
+        settings(),
+        Default::default(),
+    );
     rounds(&[&k], Duration::from_millis(300)).await;
     assert_eq!(e.running.0.load(Ordering::SeqCst), 5);
     e.go.add_permits(100);
@@ -456,12 +469,34 @@ async fn at_most_five_start_at_a_time() {
     assert_eq!(e.t.r.starts(), 8);
 }
 
+/// The server stops while three apps wait for their turn: they do not start, and the keeper ends.
+#[tokio::test]
+async fn no_app_starts_after_the_stop() {
+    let e = eight().await;
+    let of_server = crate::apps::deployments::runs::Rounds::default();
+    let k = Keeper::new(
+        e.directory.clone(),
+        plan(true).1,
+        settings(),
+        of_server.clone(),
+    );
+    rounds(&[&k], Duration::from_millis(300)).await;
+    assert_eq!(e.running.0.load(Ordering::SeqCst), 5);
+    of_server.stop();
+    e.go.add_permits(100);
+    tokio::time::timeout(Duration::from_secs(5), k.run())
+        .await
+        .expect("the keeper ends");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.t.r.starts(), 5);
+}
+
 /// The plan changes while three apps wait for their turn: they do not start.
 #[tokio::test]
 async fn an_app_is_asked_again_when_its_turn_comes() {
     let e = eight().await;
     let (allows, plan) = plan(true);
-    let k = Keeper::new(e.directory.clone(), plan, settings());
+    let k = Keeper::new(e.directory.clone(), plan, settings(), Default::default());
     rounds(&[&k], Duration::from_millis(300)).await;
     assert_eq!(e.running.0.load(Ordering::SeqCst), 5);
     allows.store(false, Ordering::SeqCst);
@@ -485,7 +520,7 @@ async fn an_app_that_does_not_stay_up_waits_longer_and_longer() {
         t.r.always_on(None).await;
         t.r.driver.failing_starts.store(broken, Ordering::SeqCst);
         let d = t.r.replica_of(0, node22(&["exit:1"])).with_restarts(policy);
-        let k = Keeper::new(d, plan(true).1, settings());
+        let k = Keeper::new(d, plan(true).1, settings(), Default::default());
         rounds(&[&k], ms(200)).await;
         assert_eq!(t.r.starts(), starts - 2, "broken: {broken}");
         rounds(&[&k], ms(2300)).await;
@@ -504,7 +539,7 @@ async fn an_app_that_stays_unhealthy_is_replaced() {
                 crash: [hour; 4],
                 ..RestartPolicy::default()
             });
-    let k = Keeper::new(d, plan(true).1, settings());
+    let k = Keeper::new(d, plan(true).1, settings(), Default::default());
     let first = runs(&t, &k, &row, None).await;
     rounds(&[&k], Duration::from_millis(150)).await;
     assert_eq!(t.r.state(first).await, InstanceState::Running);
@@ -528,6 +563,7 @@ async fn an_unhealthy_instance_that_slept_gets_its_whole_time_again() {
             unhealthy_for: Duration::from_millis(800),
             ..settings()
         },
+        Default::default(),
     );
     let id = runs(&t, &k, &row, None).await;
     rounds(&[&k], Duration::from_millis(100)).await;
@@ -549,7 +585,7 @@ async fn a_store_that_does_not_answer_changes_nothing() {
     let r = Replicas::new(vec![store.clone()], tenant, user, app).await;
     r.always_on(None).await;
     let d = r.replica_of(0, node22(&[]));
-    let k = Keeper::new(d, plan(true).1, settings());
+    let k = Keeper::new(d, plan(true).1, settings(), Default::default());
     store.faults.sandbox_reads.store(true, Ordering::SeqCst);
     rounds(&[&k], Duration::from_millis(100)).await;
     assert_eq!(r.starts(), 0);

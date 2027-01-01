@@ -16,11 +16,13 @@ use ruum_core::apps::runtime_tokens::verify_user;
 use ruum_core::apps::store::{
     Archive, DeploymentSource, DeploymentState, Environment as RecordEnv, NewDeployment,
 };
+use ruum_core::process::{Stop, stop_pair};
 use ruum_core::runtime::{Environment, SecretValue, WorkloadIdentity};
 use ruum_core::telemetry::query::LogQuery;
 use ruum_core::telemetry::{
     ATTR_DUE, ATTR_JOB, ATTR_OUTCOME, ATTR_REASON, ATTR_RUN, ATTR_STATUS, LogOrigin, StoredValue,
 };
+use ruum_runtime_api::Cut;
 use ruum_runtime_api::core_api::{CoreError, CoreResult};
 use ruum_runtime_api::limits::Caps;
 use ruum_runtime_api::scheduler::{HttpJobCore, JobCore, Scheduler, Settings};
@@ -111,13 +113,17 @@ impl Scene {
     }
 
     fn with(w: &World, settings: Settings) -> Self {
+        Self::until(w, settings, Stop::never())
+    }
+
+    fn until(w: &World, settings: Settings, stop: Stop) -> Self {
         let core = Arc::new(Clocked {
             svc: JobService::new(&w.state.services),
             now: Mutex::new(ruum_core::now()),
             addresses: Mutex::new(None),
             asked: AtomicUsize::new(0),
         });
-        let scheduler = Scheduler::new(w.rt.clone(), core.clone(), settings);
+        let scheduler = Scheduler::with_stop(w.rt.clone(), core.clone(), settings, stop);
         Self { core, scheduler }
     }
 
@@ -1211,4 +1217,160 @@ async fn missed_due_times_are_counted() {
     assert_eq!(count(), 1);
     let all = records(&w, &seed).await;
     assert_eq!(all, ["j succeeded 200", "j missed", "j succeeded 200"]);
+}
+
+/// The stop signal: a run that goes on ends with its record, and a run that is due then is left for
+/// another replica, which starts it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduler_that_stops_claims_nothing_and_lets_its_run_end() {
+    let w = world().await;
+    let app = App::listen(200, Duration::from_millis(1000)).await;
+    let jobs = json!({ "nightly": every_five("/nightly", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (stop, stopped) = stop_pair();
+    let one = Scene::until(&w, settings(), stopped);
+    let slot = next_slot();
+    *one.core.now.lock().unwrap() = slot;
+    let running = tokio::spawn(one.scheduler.clone().run());
+    app.until_hits(1).await;
+
+    stop.stop();
+    *one.core.now.lock().unwrap() = slot + FIVE;
+    tokio::time::timeout(Duration::from_secs(2), running)
+        .await
+        .expect("the loop ends at the signal")
+        .unwrap();
+    assert_eq!(app.cut.load(Ordering::SeqCst), 0);
+    tokio::time::timeout(Duration::from_secs(5), one.scheduler.idle())
+        .await
+        .expect("the run ends");
+    assert_eq!(records(&w, &seed).await, ["nightly succeeded 200"]);
+    assert_eq!(app.hits(), 1);
+
+    assert_eq!(Scene::new(&w).round_at(slot + FIVE).await, 1);
+    assert_eq!(app.hits(), 2);
+}
+
+/// A run that is claimed but waits for its sandbox when the process stops is not reported as an
+/// error: its claim runs out and another replica starts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_did_not_start_is_left_to_another_replica() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "nightly": every_five("/nightly", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (stop, stopped) = stop_pair();
+    let core = Arc::new(AlwaysWaking {
+        svc: JobService::new(&w.state.services),
+        now: next_slot(),
+        started: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+    });
+    let scheduler = Scheduler::with_stop(w.rt.clone(), core.clone(), settings(), stopped);
+    let tasks = scheduler.round().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.stop();
+    tokio::time::timeout(Duration::from_secs(2), scheduler.idle())
+        .await
+        .expect("it does not wait for the sandbox");
+    assert_eq!(core.done.load(Ordering::SeqCst), 0, "no end is reported");
+    assert_eq!(app.hits(), 0);
+
+    // Its claim is still open (`ruum_core::apps::jobs::tests`: what comes when it runs out).
+    assert!(records(&w, &seed).await.is_empty());
+}
+
+/// A run that was claimed just before the stop signal is not started after it. One thread, so the
+/// task of the run begins only when the test waits, after the signal.
+#[tokio::test]
+async fn a_claimed_run_is_not_started_after_the_stop() {
+    let w = world().await;
+    let app = App::listen(200, Duration::ZERO).await;
+    let jobs = json!({ "nightly": every_five("/nightly", 30) });
+    let seed = app_with_jobs(&w, "acme", "garden", &app, jobs).await;
+    let (stop, stopped) = stop_pair();
+    let core = Arc::new(AlwaysWaking {
+        svc: JobService::new(&w.state.services),
+        now: next_slot(),
+        started: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+    });
+    let scheduler = Scheduler::with_stop(w.rt.clone(), core.clone(), settings(), stopped);
+    let tasks = scheduler.round().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    stop.stop();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        core.started.load(Ordering::SeqCst),
+        0,
+        "the core is not asked"
+    );
+    assert_eq!(core.done.load(Ordering::SeqCst), 0, "no end is reported");
+    assert!(records(&w, &seed).await.is_empty());
+}
+
+/// The core whose sandboxes never come up.
+struct AlwaysWaking {
+    svc: JobService,
+    now: OffsetDateTime,
+    started: AtomicUsize,
+    done: AtomicUsize,
+}
+
+#[async_trait]
+impl JobCore for AlwaysWaking {
+    async fn claim(&self, limit: u32) -> CoreResult<Vec<JobRun>> {
+        core(self.svc.claim_at(limit, self.now).await)
+    }
+    async fn start(&self, _: &RunRef) -> CoreResult<StartAnswer> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Ok(StartAnswer::Wait {
+            reason: NotStarted::Starting,
+        })
+    }
+    async fn address(&self, r: &RunRef) -> CoreResult<AddressAnswer> {
+        core(self.svc.address(r).await)
+    }
+    async fn alive(&self, r: &RunRef) -> CoreResult<bool> {
+        core(self.svc.alive(r).await)
+    }
+    async fn done(&self, d: &RunDone) -> CoreResult<DoneAnswer> {
+        self.done.fetch_add(1, Ordering::SeqCst);
+        core(self.svc.done(d).await)
+    }
+}
+
+/// The listener of a runtime API that stops: a request that runs gets its answer, an unused
+/// connection closes, and nobody new gets in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_api_that_stops_closes_its_connections() {
+    let w = world().await;
+    let (stop, stopped) = stop_pair();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let limit = Duration::from_secs(5);
+    let server = tokio::spawn(ruum_runtime_api::serve_until(
+        l,
+        w.rt.clone(),
+        stopped,
+        limit,
+    ));
+    let mut unused = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let ask = b"GET /healthz HTTP/1.1\r\nHost: runtime\r\n\r\n";
+    unused.write_all(ask).await.unwrap();
+    let mut first = [0u8; 9];
+    unused.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"HTTP/1.1 ");
+
+    stop.stop();
+    let mut rest = Vec::new();
+    tokio::time::timeout(limit, unused.read_to_end(&mut rest))
+        .await
+        .expect("the unused connection closes")
+        .unwrap();
+    assert_eq!(server.await.unwrap().unwrap(), Cut::default());
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
 }

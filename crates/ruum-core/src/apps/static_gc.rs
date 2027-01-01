@@ -392,19 +392,18 @@ impl AppService {
 
     /// [`AppService::run_static_gc`] with the first run after `first`.
     pub(crate) async fn run_static_gc_after(self: Arc<Self>, first: Duration) {
-        tokio::time::sleep(first).await;
-        loop {
-            if let Err(e) = self
-                .collect_static_all_scheduled(
-                    STATIC_GC_GRACE,
-                    STATIC_SWEEP_LEASE,
-                    STATIC_SWEEP_COOLDOWN,
-                )
-                .await
-            {
+        let rounds = self.rounds();
+        let mut wait = first;
+        while rounds.pause(wait).await {
+            let round = self.collect_static_all_scheduled(
+                STATIC_GC_GRACE,
+                STATIC_SWEEP_LEASE,
+                STATIC_SWEEP_COOLDOWN,
+            );
+            if let Some(Err(e)) = rounds.cut(round).await {
                 tracing::warn!(error = %e, "the collection of static sites failed");
             }
-            tokio::time::sleep(STATIC_GC_EVERY).await;
+            wait = STATIC_GC_EVERY;
         }
     }
 

@@ -16,6 +16,8 @@ use ruum_core::identity::app_sign_in::wire::{
     AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, PartnerKeyInfo,
     PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
+use ruum_core::runtime::SecretValue;
+use ruum_core::telemetry::source::BrowserSourceAuthenticator;
 use ruum_core::{NodeId, TenantId};
 use ruum_gateway::core_api::{CHECK_TTL, CoreApi, CoreResult, HttpCore};
 use ruum_gateway::host::{MemoryHostLookup, Resolved, parse};
@@ -1565,4 +1567,124 @@ async fn measure_recheck_load_at_open_request_cap() {
         until("open requests", 0, || gw.sandboxes.open_requests()).await;
         server.abort();
     }
+}
+
+/// The gateway stops: no new connection, a running answer ends whole, a WebSocket closes with
+/// `1012`, a stream that never ends is cut at the limit, and the counts reach the core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_that_stops_lets_answers_end_and_writes_its_counts() {
+    let w = World::new().await.unwrap();
+    let echo = WsEcho::start().await;
+    let slow = axum::Router::new().route(
+        "/slow",
+        axum::routing::get(|| async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            "the whole answer"
+        }),
+    );
+    let slow = slow.fallback_service(axum::routing::any(|| async {
+        let ticks = futures::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some((Ok::<_, std::io::Error>(bytes::Bytes::from("tick\n")), ()))
+        });
+        Response::new(Body::from_stream(ticks))
+    }));
+    let listener = listen().await;
+    let slow_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, slow).await });
+
+    // The core takes the counts from a gateway with this credential.
+    let credential = SecretValue::new(format!("t6-stop-{}", Uuid::now_v7().simple()));
+    w.state
+        .services
+        .telemetry
+        .set_browser_auth(Arc::new(BrowserSourceAuthenticator::with_token(
+            credential.clone(),
+        )));
+    let core = HttpCore::new(&format!("http://{}", w.internal))
+        .unwrap()
+        .with_token(Some(credential));
+    let (stop, stopped) = ruum_core::process::stop_pair();
+    let times = ruum_gateway::StopTimes {
+        drain: Duration::from_secs(3),
+        ws_spread: Duration::from_millis(500),
+        last_writes: Duration::from_secs(5),
+    };
+    let gw = Arc::new(
+        Gateway::new(
+            Config {
+                apps_domain: APPS_DOMAIN.into(),
+                platform_url: ISSUER.into(),
+                ui_origin: ISSUER.into(),
+            },
+            w.hosts.clone(),
+            Arc::new(core),
+            UserTokenSigner::generate(ISSUER),
+            Arc::new(NoSiteFiles),
+        )
+        .with_stop(stopped, times),
+    );
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(ruum_gateway::serve(listener, gw.clone()));
+    let t = w.seed_tenant("acme").await.unwrap();
+    let user = w.seed_user(&t, "mari").await.unwrap();
+    let mut apps = Vec::new();
+    for (slug, url) in [("slow", &slow_url), ("socket", &echo.url)] {
+        let a = w.seed_app(&t, slug, Access::Platform).await.unwrap();
+        let d = w.seed_node_deployment(&a, Env::Live, url).await.unwrap();
+        w.set_live(&a, &d).await.unwrap();
+        gw.upstreams.set(d.id.parse().unwrap(), url);
+        let member = Relation::Role("member".into());
+        w.grant(&user, &a, &member).await.unwrap();
+        let host = format!("{slug}.acme.{APPS_DOMAIN}");
+        let cookie = session(&w, &user, &host).await;
+        apps.push((a, d, host, cookie));
+    }
+    let (slow_host, socket_host) = (apps[0].2.clone(), apps[1].2.clone());
+    let (mut endless, _) =
+        open_stream(addr, &slow_host, "/endless", Some(&apps[0].3), "tick").await;
+    let mut socket = open_ws(
+        addr,
+        upgrade(&socket_host, "/ws").header("Cookie", &apps[1].3),
+    )
+    .await;
+    assert!(echoes(&mut socket, "open").await);
+    let ask = Req::get(&slow_host, "/slow").header("Cookie", &apps[0].3);
+    let answer = tokio::spawn(async move { gateway::http::send(addr, &ask, T).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    stop.stop();
+    let from = Instant::now();
+    let limit = Duration::from_secs(10);
+    let (closed, cut) = tokio::join!(
+        recv_close(&mut socket, from, limit),
+        stream_closed_within(&mut endless, from, limit),
+    );
+    assert!(TcpStream::connect(addr).await.is_err());
+    let (frame, took) = closed.expect("the WebSocket closes");
+    assert_eq!(frame.close_code(), Some(1012));
+    assert!(took < times.drain, "{took:?}");
+    let answer = answer.await.unwrap().unwrap();
+    assert_eq!(
+        (answer.status, answer.text()),
+        (200, "the whole answer".into())
+    );
+    server.await.unwrap().unwrap();
+    let (took, _) = cut.expect("the endless answer is cut");
+    assert!(took >= times.drain, "it got its time: {took:?}");
+    assert!(from.elapsed() < limit);
+
+    // What is written is not written again.
+    assert_eq!(gw.flush_metrics().await.unwrap(), 0);
+    let now = ruum_core::now();
+    let hour = time::Duration::hours(1);
+    let totals = w.state.services.apps.store().gateway_metric_totals(
+        TenantId(t.id.parse().unwrap()),
+        NodeId(apps[0].0.id.parse().unwrap()),
+        apps[0].1.id.parse().unwrap(),
+        now - hour,
+        now + hour,
+    );
+    assert!(totals.await.unwrap().requests >= 1);
 }

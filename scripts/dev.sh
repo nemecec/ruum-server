@@ -371,6 +371,8 @@ cmd_env() {
   # shellcheck disable=SC1090
   [[ -f "$apps" ]] && source "$apps"
   local dav_upstream=${RUUM_DAV_UPSTREAM:-host.docker.internal:8492}
+  # The server refuses a setting that is set but empty, and one half of the OIDC pair: both lines
+  # come once `up` made the client.
   cat <<EOF
 export DATABASE_URL=postgres://ruum:$RUUM_DB_PASSWORD@127.0.0.1:5434/ruum
 export TEST_DATABASE_URL=postgres://ruum:$RUUM_DB_PASSWORD@127.0.0.1:5434/ruum_test
@@ -402,8 +404,8 @@ export RUUM_BIND=127.0.0.1:${RUUM_UPSTREAM##*:}
 export RUUM_DAV_BIND=127.0.0.1:${dav_upstream##*:}
 export RUUM_DAV_URL=https://dav.ruum.localhost/
 export RUUM_CONTENT_URL=https://content.ruumapps.localhost
-export RUUM_OIDC_ISSUER=$ZITADEL_URL
-export RUUM_OIDC_CLIENT_ID=${ZITADEL_WEB_CLIENT_ID:-}
+${ZITADEL_WEB_CLIENT_ID:+export RUUM_OIDC_ISSUER=$ZITADEL_URL}
+${ZITADEL_WEB_CLIENT_ID:+export RUUM_OIDC_CLIENT_ID=$ZITADEL_WEB_CLIENT_ID}
 export RUUM_S3_ENDPOINT=http://127.0.0.1:3900
 export RUUM_S3_BUCKET=$S3_BUCKET
 export RUUM_STATIC_S3_BUCKET=$STATIC_BUCKET

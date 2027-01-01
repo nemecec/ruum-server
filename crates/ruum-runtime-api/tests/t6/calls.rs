@@ -10,10 +10,12 @@ use super::support::*;
 use ruum_core::NodeId;
 use ruum_core::audit::{AuditEntry, AuditLog, AuditQuery, NewAuditEntry};
 use ruum_core::authz::Role;
+use ruum_core::process::stop_pair;
 use ruum_core::telemetry::query::LogQuery;
 use ruum_core::telemetry::{
     ATTR_ACTOR, ATTR_CALL, ATTR_STATUS, LogOrigin, StoredLog, StoredValue, TelemetryFilter,
 };
+use ruum_runtime_api::Cut;
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::decode_unverified;
 use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, Resp, RuntimeApiWorld};
@@ -546,6 +548,64 @@ async fn a_caller_that_goes_away_mid_call_still_has_its_call_recorded() {
     }
     assert_eq!(rows, vec![Some(200)], "the call is recorded once");
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 1);
+}
+
+/// The stop of the process waits for a call whose caller went away: no connection is open, the
+/// called app still works, and the call's row is there before the process ends. At most for the
+/// time of the stop: a longer call is cut and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_waits_for_a_call_without_its_caller() {
+    for (limit, cut) in [
+        (Duration::from_secs(10), Cut::default()),
+        (
+            Duration::from_millis(300),
+            Cut {
+                connections: 0,
+                calls: 1,
+            },
+        ),
+    ] {
+        let (head_tx, mut head_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let url = upstream(move |_, mut s| {
+            let head = head_tx.clone();
+            async move {
+                read_head(&mut s).await;
+                let _ = head.send(());
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                let _ = s.write_all(answer).await;
+            }
+        })
+        .await;
+        let mut w = World::new().await.unwrap();
+        let (sa, sb) = apps(&w, &url).await;
+        let wt = w.token_for(&sa, sa.live, Env::Live);
+        let (stop, stopped) = stop_pair();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        w.runtime = l.local_addr().unwrap();
+        let rt = w.rt.clone();
+        let server = tokio::spawn(ruum_runtime_api::serve_until(l, rt, stopped, limit));
+
+        let mut c = w.connect_as(&wt).await;
+        let head = format!(
+            "GET /orders HTTP/1.1\r\nHost: orders.api.{INTERNAL_HOST}\r\n\
+             Authorization: Bearer {wt}\r\n\r\n"
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), head_rx.recv())
+            .await
+            .expect("the called app gets the request")
+            .unwrap();
+        drop(c);
+        stop.stop();
+        assert_eq!(server.await.unwrap().unwrap(), cut);
+        let want = if cut.calls == 0 {
+            vec![Some(200)]
+        } else {
+            vec![]
+        };
+        assert_eq!(call_rows(&w, &sb, &sa).await, want);
+    }
 }
 
 /// Card G-3c, item 3: the ticket of a call writes one row, for its own caller, with an HTTP

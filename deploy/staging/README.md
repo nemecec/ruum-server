@@ -516,7 +516,34 @@ Nothing hides these lines. A line that is not in this list needs a look.
   a disruption budget of one, a readiness check every 5 s. Stopping: a 10 s `preStop` pause
   (the pod leaves the Service first), then SIGTERM: no new connections, open requests may finish
   for `RUUM_SHUTDOWN_GRACE_SECONDS` (35 s, longer than the 30 s long poll); longer WebDAV
-  transfers and downloads are cut and the client retries.
+  transfers and downloads are cut and the client retries. The background rounds of apps (sweeps,
+  the keeper of always-on apps) begin nothing more at SIGTERM; the log shipper ends last. A signal
+  that comes while a server still starts ends it before any background work begins.
+- **The other parts stop the same way**: a 5 s pause, no new work after SIGTERM, a bounded time for
+  what runs, the counters written, exit code 0. `tests/run.sh` compares these times with the grace
+  time of the pod (35 s with the pause).
+
+  | Part | What runs may go on for | Then |
+  |---|---|---|
+  | App gateway | Answers 20 s. A WebSocket closes with code `1012` (service restart) at a random moment of the first 10 s, and its client connects again | A longer download or stream is cut. The request counts and visits are written (at most 5 s) |
+  | Runtime API | Requests, calls between apps (also without their caller) and runs of jobs 25 s. No job is claimed or started after the signal | A run that is cut counts as lost and does not start again. A run that was claimed and not started goes to another replica when its claim runs out |
+  | Egress proxy | Tunnels 15 s | A longer tunnel is closed. The proxy waits at most 8 s until ruum-server took its last byte counters; without that it says in its log that they are not counted |
+
+- **Old and new versions side by side**: a rollout needs no order and no step by hand. An old
+  ruum-server does not ask an egress proxy whether it stops: a new proxy waits the 8 s, says so in
+  its log and ends with 0. Its counts of the last 5 minutes are then lost, as before this rule. An
+  old proxy does not say that it stops; a new server counts it at the usual times. Jobs, usage and
+  the gateway feed have the same contracts in both versions.
+- **Settings**: a setting that is set but empty, or that cannot be read, stops the start of every
+  part with the name of the setting, never its value. The lists that let somebody in
+  (`RUUM_SIGNUP_ALLOWED_EMAILS`, `RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS`, `RUUM_PLATFORM_ADMINS`)
+  may be empty: then they let nobody in. So the rollout itself is the proof: a new pod with a wrong
+  setting never gets ready, and the old pods go on. See the reason with
+  `deploy/staging/tool.sh kubectl -n ruum logs deploy/ruum-server`.
+- **Proof on staging, with looks only**: after the rollout, the old pods of the gateway, the
+  runtime API, the egress proxy and the server ended without `exit code 137` in
+  `deploy/staging/tool.sh kubectl -n ruum get events`, and their last log lines say that they stop
+  and how many connections they cut.
 - **Two database roles** (Kimi review of O-25, findings 1 and 5). The serving pods log in as
   `ruum_app`: select, insert, update and delete on the tables, select only on
   `_sqlx_migrations`, no `CREATE`, owns nothing. Only the migration Job logs in as the owner
@@ -1792,7 +1819,7 @@ registers each pod at the proxy's control port (3129), over TLS with a certifica
    run the check again.
 
 `ops/egress-check.sh` proves on the live cluster, at every release: a **new build pod**
-(`ruum-server build-check` in a server pod, with its channel on port 8098; it pushes no image) installs
+(`ruum-server build-check` in a server pod, with its channel on port 8098, as `image-heal`; it pushes no image) installs
 an npm dependency, is refused an undeclared host and the metadata address, and opens nothing
 around the proxy, and its scripts do not see the build's credential; an app's own
 credential opens a public host; the same address without it, another pod with a copy of it, the

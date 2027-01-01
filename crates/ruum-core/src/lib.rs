@@ -14,6 +14,7 @@ pub mod db_pool;
 pub mod error;
 pub mod ids;
 pub mod paging;
+pub mod process;
 pub mod services;
 pub mod text;
 

@@ -185,6 +185,44 @@ async fn every_proxy_gives_its_own_counters() {
     b.abort();
 }
 
+/// A proxy that stops says so, and its last counters are taken before it ends.
+#[tokio::test]
+async fn the_last_counters_of_a_proxy_that_stops_are_taken() {
+    let dir = Dir::new();
+    let any = || "127.0.0.1:0".parse().unwrap();
+    let (a, mut b) = (
+        proxy(&dir.0, any()).await.unwrap(),
+        proxy(&dir.0, any()).await.unwrap(),
+    );
+    let r = registry(&dir, format!("{},{}", control(&a), control(&b)));
+    assert!(r.stopping().await.unwrap().is_empty());
+    let id = network("pod-1", "10.9.0.1").identity;
+    let at_proxy = ruum_egress::api::WorkloadIdentity {
+        tenant: id.tenant.0,
+        app: id.app.0,
+        deployment: id.deployment,
+        environment: ruum_egress::api::Environment::Live,
+    };
+    a.usage.add_bytes(&at_proxy, 1, 2);
+    b.usage.add_bytes(&at_proxy, 30, 10);
+    let stopping = tokio::spawn(async move {
+        let taken = b.stop(std::time::Duration::from_secs(20)).await;
+        b.abort();
+        taken
+    });
+    let last = loop {
+        if let Some(p) = r.stopping().await.unwrap().pop() {
+            break p;
+        }
+    };
+    let batch = last.next(None).await.unwrap();
+    assert_eq!(batch.hours.iter().map(|h| h.bytes).sum::<i64>(), 40);
+    assert!(!stopping.is_finished(), "nobody has confirmed the batch");
+    last.next(Some(batch.id)).await.unwrap();
+    assert!(stopping.await.unwrap(), "every counter is taken");
+    a.abort();
+}
+
 /// A proxy that is away: the call says so when nobody took it, and in time.
 #[tokio::test]
 async fn a_missing_proxy_is_an_error() {

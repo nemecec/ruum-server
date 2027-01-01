@@ -359,3 +359,48 @@ async fn binary_end_to_end() {
         );
     }
 }
+
+/// At SIGTERM the binary takes no new connection, waits for its last counters and ends with 0.
+/// Without anybody who takes them it ends too, and says so.
+#[tokio::test]
+async fn binary_stops_at_sigterm() {
+    let dir = TempDir::new();
+    for collected in [true, false] {
+        let mut p = Proc::spawn(&base_vars(&dir));
+        let started = p.wait_log("ruum-egress started").await;
+        let proxy: SocketAddr = started
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("listen="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let socket = dir.path.join("control.sock");
+        let control = async |method: &str, path: &str, body: Option<String>| {
+            let s = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            http_request(s, method, path, Some(TOKEN), body).await
+        };
+        let body = r#"{"subnet":"127.0.0.2/32","identity":{"tenant":"0190f0e2-0000-7000-8000-000000000001","app":"0190f0e2-0000-7000-8000-000000000002","deployment":"0190f0e2-0000-7000-8000-000000000003","environment":"live"}}"#;
+        assert_eq!(
+            control("PUT", "/v1/networks/a", Some(body.into())).await.0,
+            204
+        );
+        // A refused request makes a counter.
+        let head = "GET http://example.com/ HTTP/1.1\r\n\r\n";
+        assert_eq!(send(proxy, SOURCE_A, head).await.0, 405);
+
+        let pid = p.child.id().unwrap().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().await;
+        assert!(kill.unwrap().success());
+        p.wait_log("it takes no new connection").await;
+        assert!(tokio::net::TcpStream::connect(proxy).await.is_err());
+        let status = control("GET", "/v1/status", None).await;
+        assert!(status.1.contains(r#""stopping":true"#), "{}", status.1);
+        if collected {
+            assert!(p.child.try_wait().unwrap().is_none(), "a counter waits");
+            control("GET", "/v1/usage", None).await;
+        }
+        let (code, log) = p.exit().await;
+        assert_eq!(code, Some(0), "{log}");
+        assert_eq!(log.contains("nobody took"), !collected, "{log}");
+    }
+}

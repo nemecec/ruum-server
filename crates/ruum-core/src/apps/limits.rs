@@ -92,9 +92,7 @@ impl WorkspaceLimits {
                 None => Ok(default),
                 Some(v) => match v.trim().parse::<u32>() {
                     Ok(n) if (1..=max).contains(&n) => Ok(n),
-                    _ => Err(format!(
-                        "{name} must be a number from 1 to {max}, not {v:?}"
-                    )),
+                    _ => Err(format!("{name} must be a number from 1 to {max}")),
                 },
             }
         };
