@@ -65,7 +65,8 @@ pub const MAX_FLUSH_BYTES: usize =
     ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_BYTES - 1024;
 /// The length of a counting slot (the same as the core's `rollback::GATEWAY_SLOT`).
 pub const SLOT: time::Duration = ruum_core::apps::rollback::GATEWAY_SLOT;
-/// Distinct visitors kept per slot; more are not counted (the share stays as it was).
+/// Distinct visitors kept per slot; more are not counted (the share stays as it was), except up to
+/// [`RESERVED_ERROR_VISITORS_PER_SLOT`] people with an error of the app itself.
 pub const MAX_VISITORS_PER_SLOT: usize = 1_000;
 /// Distinct visitors kept across all deployments.
 pub const MAX_VISITOR_KEYS: usize = 200_000;
@@ -88,8 +89,12 @@ pub const RESERVED_VISITOR_KEYS_PER_SLOT: usize = 100;
 /// workspace can get there, and only with a server error of the deployment itself. When the
 /// budgets are full this counts error visitors that good visitors past the reserve are not:
 /// the share can then come out larger than it is (accepted: it takes at least the floor of
-/// real error visitors, and the share of the hour before still has to be beaten). The extra
-/// memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`].
+/// real error visitors, and the share of the hour before still has to be beaten).
+///
+/// People with a `5xx` of the app itself have a second reserve of this size (card W-3e), so a slot
+/// keeps at most **twice** this number past the budgets. Visitors of other kinds never use it up, and
+/// it holds also when the slot is full ([`MAX_VISITORS_PER_SLOT`]). The extra memory is bounded by
+/// twice this times [`MAX_TRACKED_DEPLOYMENTS`].
 pub const RESERVED_ERROR_VISITORS_PER_SLOT: u64 = 20;
 /// Ended slots that wait to be sent, per deployment; older ones are dropped.
 pub const MAX_ENDED_SLOTS: usize = 8;
@@ -466,12 +471,11 @@ impl DeploymentMetrics {
                 let budget = mine < MAX_VISITOR_KEYS_PER_TENANT
                     && (*keys < MAX_VISITOR_KEYS
                         || slot.named.len() < RESERVED_VISITOR_KEYS_PER_SLOT);
-                // Partner keys with errors never use up the reserve of the people.
-                let error_reserve = error && slot.error_named < RESERVED_ERROR_VISITORS_PER_SLOT
-                    || person
-                        && upstream_5xx
-                        && slot.error_people < RESERVED_ERROR_VISITORS_PER_SLOT;
-                let room = in_slot && (budget || error_reserve);
+                let error_reserve = error && slot.error_named < RESERVED_ERROR_VISITORS_PER_SLOT;
+                // Partner keys never use up the reserve of the people, and never fill their slot.
+                let people_reserve =
+                    person && upstream_5xx && slot.error_people < RESERVED_ERROR_VISITORS_PER_SLOT;
+                let room = in_slot && (budget || error_reserve) || people_reserve;
                 let seen = Seen {
                     person,
                     error,

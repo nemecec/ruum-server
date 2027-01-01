@@ -788,3 +788,41 @@ fn partner_keys_with_errors_never_hide_people() {
     let s = sample_of(&m, key);
     assert_eq!((s.sources, s.people, s.error_people), (25, 5, 5));
 }
+
+/// A slot that is full of partner keys still counts the people whom the app answers with errors, up
+/// to their reserve, and nobody else.
+#[test]
+fn a_full_slot_never_hides_people_with_errors_of_the_app() {
+    let m = DeploymentMetrics::new();
+    let t0 = ruum_core::now();
+    let key = (TenantId::new(), NodeId::new(), Uuid::from_u128(1));
+    let mut id = 0u128;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let full = MAX_VISITORS_PER_SLOT as u64;
+    for _ in 0..full {
+        m.add_at(key, Source::Named(next()), false, false, t0);
+    }
+    // No room for a partner key with an error, a person without one, or one with an error of the
+    // gateway.
+    m.add_at(key, Source::Named(next()), true, false, t0);
+    m.add_at(key, Source::Person(next()), false, false, t0);
+    m.add_at(key, Source::Person(next()), false, true, t0);
+    let counts = |s: GatewayMetricSample| (s.sources, s.error_sources, s.people, s.error_people);
+    assert_eq!(counts(sample_of(&m, key)), (full, 0, 0, 0));
+    for _ in 0..5 {
+        m.add_at(key, Source::Person(next()), true, false, t0);
+    }
+    assert_eq!(counts(sample_of(&m, key)), (full + 5, 5, 5, 5));
+    for _ in 0..RESERVED_ERROR_VISITORS_PER_SLOT * 2 {
+        m.add_at(key, Source::Person(next()), true, false, t0);
+    }
+    let most = RESERVED_ERROR_VISITORS_PER_SLOT;
+    assert_eq!(
+        counts(sample_of(&m, key)),
+        (full + most, most, most, most),
+        "the reserve has a bound"
+    );
+}
