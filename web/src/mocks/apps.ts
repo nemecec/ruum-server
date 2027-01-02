@@ -52,6 +52,10 @@ type AppState = {
   telemetryFields: Schemas['TelemetryField'][]
   /** Optional hidden changes injected by tests for `getAppDeploymentChanges` (backlog S-107). */
   hiddenChanges?: AppHiddenChange[]
+  /** What the watch of the last publish found, while `live` is the live deployment (card U-W3C). */
+  releaseWatch?: { watch: Schemas['AppReleaseWatch']; live: string }
+  /** The status of an always-on app that does not run now (card LR-5b), for a live app. */
+  alwaysOn?: Pick<Schemas['AppStatus'], 'state' | 'reason' | 'message'>
 }
 
 const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
@@ -579,14 +583,22 @@ function view(node: Node, s: AppState): App {
   const live = s.deployments.find((d) => d.id === s.liveId) ?? null
   const updating = s.deployments.some((d) => d.environment === 'live' && d.state === 'running')
   const state: Schemas['AppState'] = updating ? 'updating' : live ? 'ready' : 'provisioning'
+  const watch = s.releaseWatch
   return {
     node,
     settings: s.settings,
     slug: s.slug,
     url: address(s),
-    status: { state, reason: live ? null : 'no_deployment', message: null, at: live?.published_at ?? node.created_at },
+    status: {
+      state,
+      reason: live ? null : 'no_deployment',
+      message: null,
+      ...(state === 'ready' ? s.alwaysOn : undefined),
+      at: live?.published_at ?? node.created_at,
+    },
     live_deployment: live && deploymentView(live, s),
     previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready').map((d) => deploymentView(d, s)),
+    release_watch: s.perms.deploy && watch && watch.live === s.liveId ? watch.watch : null,
     my_permissions: { ...s.perms, manage_roles: mockCanManageRoles(s) },
   }
 }
@@ -641,6 +653,15 @@ function mockSummaryHash(input: unknown): string {
     h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
   }
   return `blake3:${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`
+}
+
+/** A rollback to `d` crosses a later live version that ran migrations: it needs `force`. */
+function crossesMigration(s: AppState, d: Deployment): boolean {
+  return (
+    d.environment === 'live' &&
+    d.id !== s.liveId &&
+    s.deployments.some((x) => x.environment === 'live' && x.created_at > d.created_at && x.migrations.some((m) => m.status === 'applied'))
+  )
 }
 
 type MockObj = Record<string, unknown>
@@ -893,7 +914,7 @@ function computeMockPublishSummary(s: AppState, d: Deployment, tenant: string): 
       public_role,
       public_role_added,
     },
-    force_required: false,
+    force_required: crossesMigration(s, d),
     hidden: s.hiddenChanges ?? [],
   }
 
@@ -1143,6 +1164,9 @@ export const appHandlers: HttpHandler[] = [
     if (d.id === s.liveId) return d
     const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
     if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')
+    if (crossesMigration(s, d) && !reqBody.force) {
+      throw new Fail(409, 'conflict', 'a release after this one ran database migrations', 'force_rollback')
+    }
     const { classes } = reqBody
     if (classes && classes.length < s.newColumns.length) {
       throw new Fail(409, 'conflict', 'this publish makes or changes table columns; choose who may see each of them', 'classes_needed', {

@@ -175,7 +175,10 @@ the action noun in -mine.
 | Go back buttons | Go back / Go back anyway |
 | Go back toast | Version *11* is live again. [Undo] |
 | No Go back (files deleted) | Too old to go back to |
-| Auto rollback banner | Ruum went back to version *13* at *14:20*: errors went up after version *14*. [See issues] [Publish version 14 again] |
+| Auto rollback banner, went back | Ruum went back to version *2* (*2 hours ago*). Errors went up after version *4* went live. Version *2* is live again, as version *5*. Version *3* was skipped. Ruum goes back only to a version that it knows works. [Publish version 4 again] [See the issue] [See versions] |
+| Auto rollback banner, suggested | Version *4* has problems. Errors went up after version *4* went live. Ruum left it live, because it can't tell if the version is broken for everyone. Going back skips version *3*. Ruum offers only a version that it knows works. [Go back to version 2] [See the issue] [See versions] |
+| Auto rollback banner, blocked | Version *4* has problems. ... Ruum didn't go back by itself, because tables may have changed since the earlier version. Ruum never undoes table changes. (The dialog of Go back says this sentence too, when the server does not ask for Go back anyway.) / Ruum left it live and didn't go back by itself. The issue says why. |
+| Always-on app that does not run | The app should run all the time, but it may sleep now. It starts when somebody opens it. / (too many stops) The app doesn't run now, because it stopped several times. Ruum starts it again by itself after a wait of up to 5 minutes. |
 | Version rows | Version *12* / Published *14:20* by *name* / (went back by *name*) / (went back by Ruum) / Ruum went back at *14:20*. |
 | Sections | Previews / Live versions / Ended previews |
 | Preview row menu | Copy address / Compare with live |
@@ -303,7 +306,7 @@ the action noun in -mine.
 | The question in the app (full mode) | Title: May this app record how you use it? Text: If you say yes, Ruum also records the buttons and links you press, the pages you open and the requests that fail, so the app's team can find problems. It doesn't read form fields. The app works the same if you say no. Buttons, equal: Yes / No. After a yes: Recording is on. Change |
 | Widget | Show it in the live app / Place: Bottom right / Bottom left / Top right / Top left |
 | Widget off, public | Off for apps on the internet until you turn it on. |
-| Auto rollback | Go back to the previous version when errors go up after a publish / When errors are at least *3* times higher than before, and above 1%. |
+| Auto rollback | Go back to an earlier version when errors go up after a publish / Ruum watches for 15 minutes after a publish. It goes back only when at least 5 people, and more than 1% of visitors, get errors, and errors are at least *3* times higher than in the hour before. |
 | Address | Your own domain / Add domain / Waiting for DNS / Getting a certificate / Active / Didn't work: *reason* / Add these DNS records at your domain's provider: / Remove domain |
 | Domain, not approved | Ruum's team must turn this on for *Studio Linn* first. |
 | API keys | New API key / Name (who uses it) / API / Calls it may make / Requests per minute, at most / Ends in (days) / Copy the key now. Ruum shows it only once. [Copy] |

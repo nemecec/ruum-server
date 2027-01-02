@@ -6,7 +6,6 @@
 import { useId, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { RuumApiError } from '../../api/client'
-import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { FailedPage } from '../../components/FailedPage'
 import { formatDate, formatWhen, formatWhenInline } from '../../components/format'
@@ -48,7 +47,7 @@ import { AppAccessTab } from './AppAccessTab'
 import { AppApiKeysTab } from './AppApiKeysTab'
 import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
 import { AppDomainsTab } from './AppDomainsTab'
-import { AppErrorNote } from './AppError'
+import { AppErrorNote, appErrorText } from './AppError'
 import type { DataClass } from '../databases/api'
 import { ColumnChoice } from '../databases/ClassChoice'
 import { startClass } from '../databases/classes'
@@ -57,6 +56,7 @@ import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
 import { PublicPrivacy, useLogDays } from './AppPrivacy'
 import { ChangeSummary } from './ChangeSummary'
 import { serverChangeTexts } from './changes'
+import { AlwaysOnNote, PublishedBy, ReleaseNote } from './ReleaseNote'
 import { appBadge, deploymentBadge, versionNumbers } from './status'
 import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, isOpenPreview, MAX_OLDER_PREVIEW_PAGES, PREVIEW_LIMIT, useAppData, useOlderOpenPreviews, type AppData } from './useAppData'
@@ -253,8 +253,22 @@ function OverviewTab(props: {
   // The folder the app is built from: the live version's, else the newest preview's (UX-4, C5).
   const from = live ?? deployments[0]
   const source = from?.source.kind === 'folder' ? from.source.node_id : undefined
+  const [goingBack, setGoingBack] = useState<{ d: Deployment; tablesMayDiffer: boolean } | null>(null)
   return (
     <Stack gap={4}>
+      <ReleaseNote app={app} deployments={deployments} numbers={numbers} tenantId={tenantId} onGoBack={(d, tablesMayDiffer) => setGoingBack({ d, tablesMayDiffer })} />
+      {goingBack && (
+        <PublishDialog
+          d={goingBack.d}
+          app={app}
+          numbers={numbers}
+          back
+          tablesMayDiffer={goingBack.tablesMayDiffer}
+          onClose={() => setGoingBack(null)}
+          onDone={props.onChanged}
+        />
+      )}
+      <AlwaysOnNote app={app} />
       <AppApprovalsInbox app={app} approvals={pendingApprovals} onReview={props.onReviewApproval} />
       {!live && (
         <Note>
@@ -281,7 +295,7 @@ function OverviewTab(props: {
                   {', '}
                   <span title={formatDate(live.published_at)}>{t('apps.fact.published', { when: formatWhenInline(live.published_at) })}</span>
                   {' · '}
-                  <Actor pair={live.created_by} />
+                  <PublishedBy d={live} />
                 </>
               )}
             </>
@@ -457,7 +471,7 @@ function DeploymentList(props: { items: Deployment[]; numbers: Map<string, numbe
                 {d.environment === 'live' && d.published_at ? t('apps.fact.published', { when: formatWhenInline(d.published_at) }) : formatWhen(d.created_at)}
               </span>
               {' · '}
-              <Actor pair={d.created_by} />
+              <PublishedBy d={d} />
               {folderId && path && (
                 <>
                   {' · '}
@@ -522,6 +536,12 @@ export function PublishDialog(props: {
   app: App
   numbers: Map<string, number>
   back: boolean
+  /**
+   * Ruum did not go back by itself because of the tables (`migration_blocked`). The server asks for
+   * `force` only across migrations of a publish; it blocks also after a migration that somebody ran
+   * directly, an in-place restore and a history that it cannot prove. Then the dialog says it.
+   */
+  tablesMayDiffer?: boolean
   onClose: () => void
   /** With the new live deployment (each publish and each Go back is a new version). */
   onDone: (live: Deployment | null) => void
@@ -537,6 +557,7 @@ export function PublishDialog(props: {
   const [extraColumns, setExtraColumns] = useState<NewColumn[]>([])
   const [colClasses, setColClasses] = useState<Record<string, DataClass>>({})
   const messageId = useId()
+  const tablesId = useId()
   const live = app.live_deployment
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
   // The new live deployment is a new version of the app node: the next number.
@@ -582,6 +603,9 @@ export function PublishDialog(props: {
   const log = useLogDays(tenant.id, opensPublic || isPublicAfter)
   const noticeShown = !(opensPublic || isPublicAfter) || log.days !== undefined
   const forceNeeded = Boolean(back && (force || serverChanges?.force_required))
+
+  // With `force` the message itself is about the tables.
+  const tablesNote = back && props.tablesMayDiffer && !forceNeeded && summaryReady
 
   const message = back
     ? forceNeeded
@@ -650,7 +674,13 @@ export function PublishDialog(props: {
       back && live
         ? {
             undo: async () => {
-              await publish(app.node.id, live.id, false, undefined, undefined, app.node.tenant_id)
+              try {
+                await publish(app.node.id, live.id, false, undefined, undefined, app.node.tenant_id)
+              } catch (e) {
+                // The toast knows only the copy of the error code; the words for apps say more.
+                const text = appErrorText(e, tenant.name)
+                throw text === null ? e : new Error(text, { cause: e })
+              }
               props.onDone(null)
               return t('apps.back.undone', { n: liveNumber ?? 1 })
             },
@@ -661,7 +691,7 @@ export function PublishDialog(props: {
 
   return (
     // Escape and the close button do nothing while the request runs (design-system 4.12).
-    <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
+    <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={tablesNote ? `${messageId} ${tablesId}` : messageId}>
       <Stack gap={4}>
         {hidden && <Note tone="warning">{t('apps.changes.hiddenChars')}</Note>}
         {byAgent && <UntrustedNote>{t('apps.publish.agentPreviewMark')}</UntrustedNote>}
@@ -701,6 +731,11 @@ export function PublishDialog(props: {
           <Text id={messageId} role={back ? 'status' : undefined}>
             {message}
           </Text>
+        )}
+        {tablesNote && (
+          <Note tone="warning" id={tablesId}>
+            {t('apps.release.migration')}
+          </Note>
         )}
         {(opensPublic || isPublicAfter) && <PublicPrivacy app={app} log={log} />}
         {staysShared && (

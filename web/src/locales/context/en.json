@@ -2254,6 +2254,146 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "apps.alwaysOn.backoff": {
+      "description": "App page, Overview. Note: an app that should run all the time stopped again and again, so Ruum waits before the next start. edit: yes for people who can edit the app, other for everybody else.",
+      "tone": "calm",
+      "maxLength": 190
+    },
+    "apps.alwaysOn.full": {
+      "description": "App page, Overview. Note: an app that should run all the time does not run, because the space runs as many apps as it may. Only people who can edit the app see it.",
+      "tone": "calm",
+      "maxLength": 190
+    },
+    "apps.alwaysOn.waiting": {
+      "description": "App page, Overview. Note: an app that should run all the time does not do so now. It still answers: a visit starts it. edit: yes for people who can edit the app.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "apps.release.blocked": {
+      "description": "App page, Overview, banner after a publish with a problem. \"It\" is the new version named in the title. Shown when Ruum did not go back to an earlier version.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.release.blockedIssue": {
+      "description": "As apps.release.blocked, when the banner has a link to the issue that holds the reason.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.release.byRuum": {
+      "description": "In the line of a version, where the name of the person who published it stands: \"published 2 hours ago · went back by Ruum\". Ruum made this version live by itself after a bad publish.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.release.goBack": {
+      "description": "Button of the banner: makes the earlier version {n} live again. A dialog asks first.",
+      "tone": "neutral",
+      "maxLength": 36
+    },
+    "apps.release.issue": {
+      "description": "Link of the banner to the issue (a tracked problem) about this publish.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.release.liveNow": {
+      "description": "Banner after Ruum went back by itself. Each time a version goes live it gets a new number: target is the number of the old version, live the number of its copy that is live now.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.release.migration": {
+      "description": "Banner after a publish with a problem. Tables are the database tables of the app.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.release.noTarget": {
+      "description": "Banner after a publish with a problem: there is no button to go back, because no earlier version is known to work. A link to all versions follows.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.release.other": {
+      "description": "Title of the banner when a newer server sends a state that this page does not know.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.release.problem": {
+      "description": "Title of the banner after a publish with a problem: version {n} is live.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.release.publishAgain": {
+      "description": "Button of the banner after Ruum went back: publishes the version that Ruum took back. A dialog asks first.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.release.skipped": {
+      "description": "Banner after Ruum went back: the versions between the one that is live again and the bad one. first and last are version numbers, count is how many there are.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.release.skips": {
+      "description": "Banner that offers to go back: the versions between the earlier version and the live one. first and last are version numbers, count is how many there are.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.release.suggested": {
+      "description": "Banner that suggests to go back: why Ruum did not do it by itself. \"It\" is the version named in the title.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.release.unsure": {
+      "description": "Title of the banner when Ruum could not finish its check in the minutes after the publish.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.release.versions": {
+      "description": "Link of the banner to the tab Versions of the app.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.release.wentBack": {
+      "description": "Title of the banner: errors went up after a publish, and Ruum made an earlier version live again. when: a relative time, \"2 hours ago\".",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.release.wentBack.unknown": {
+      "description": "As apps.release.wentBack, when the number of the earlier version is not known.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.release.why": {
+      "description": "Banner after a publish with a problem: what Ruum saw. signal: error_rate (more errors than before), crashes, unhealthy (health checks failed), start_failed.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.rollback": {
+      "description": "Settings of an app: title of the card about going back to an earlier version without a person.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.rollback.busy": {
+      "description": "Card \"Go back by itself\": the change was refused, because a publish of the app runs.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.rollback.help": {
+      "description": "Card \"Go back by itself\": when Ruum goes back. factor is a number such as 3 or 2.5.",
+      "tone": "calm",
+      "maxLength": 220
+    },
+    "apps.rollback.label": {
+      "description": "Checkbox of the card \"Go back by itself\".",
+      "tone": "neutral",
+      "maxLength": 90
+    },
+    "apps.rollback.save": {
+      "description": "Button of the card \"Go back by itself\". It saves only the checkbox of this card: each card of the page has a button of its own.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.rollback.unsure": {
+      "description": "Card \"Go back by itself\": \"neither\" means that Ruum neither goes back nor suggests it.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "apps.settings.access": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings section heading.",
       "tone": "neutral",
