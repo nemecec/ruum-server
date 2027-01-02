@@ -3812,9 +3812,7 @@ impl AppStore for MemoryAppStore {
     ) -> Result<bool> {
         let mut st = self.st();
         match st.rollback_watches.get_mut(&(tenant, deployment)) {
-            Some(w)
-                if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) =>
-            {
+            Some(w) if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) => {
                 w.check_starts = w.check_starts.saturating_add(1);
                 w.check_at = Some(at);
                 Ok(true)
@@ -3833,9 +3831,7 @@ impl AppStore for MemoryAppStore {
     ) -> Result<bool> {
         let mut st = self.st();
         match st.rollback_watches.get_mut(&(tenant, deployment)) {
-            Some(w)
-                if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) =>
-            {
+            Some(w) if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) => {
                 w.check_failures = match result {
                     StartCheckResult::Ok => 0,
                     StartCheckResult::Failed => w.check_failures.saturating_add(1),

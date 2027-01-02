@@ -671,6 +671,14 @@ pub fn install_apps(
             tracing::info!("always-on apps: the keeper is on (card LR-5a)");
             workers.add(keeper.run());
         }
+        let start_check = std::env::var("RUUM_APP_START_CHECK").ok();
+        if start_check
+            .as_deref()
+            .is_some_and(ruum_core::apps::domains::parse_switch)
+        {
+            tracing::info!("the start check after a publish is on (card W-3f1)");
+            services.apps.set_start_checks(true);
+        }
         let directory = Arc::new(directory);
         services.apps.set_sandbox_release_notice(directory.clone());
         services.sandboxes = Some(directory);

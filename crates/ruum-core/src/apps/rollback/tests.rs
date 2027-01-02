@@ -48,6 +48,14 @@ struct FlakyDriver {
     stop_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The last instance started.
     last_started: std::sync::Mutex<Option<InstanceId>>,
+    /// The status of this instance says that it ended so.
+    ended: std::sync::Mutex<Option<(InstanceId, ExitStatus)>>,
+}
+
+impl FlakyDriver {
+    fn end_as(&self, id: InstanceId, exit: ExitStatus) {
+        *self.ended.lock().unwrap() = Some((id, exit));
+    }
 }
 
 #[async_trait::async_trait]
@@ -80,7 +88,13 @@ impl RuntimeDriver for FlakyDriver {
                 reason: "the runtime's API does not answer".into(),
             });
         }
-        self.inner.status(tenant, instance).await
+        let mut st = self.inner.status(tenant, instance).await?;
+        if let Some((id, exit)) = *self.ended.lock().unwrap()
+            && id == instance
+        {
+            st.state = InstanceState::Exited(exit);
+        }
+        Ok(st)
     }
     async fn instances_of(
         &self,
@@ -167,6 +181,7 @@ async fn world_on(mut s: Services, mut parts: AppParts) -> World {
         fail_status: std::sync::atomic::AtomicBool::new(false),
         stop_gate: std::sync::Mutex::new(None),
         last_started: std::sync::Mutex::new(None),
+        ended: std::sync::Mutex::new(None),
     });
     parts.runtime = flaky.clone();
     crate::apps::install(&mut s, parts).unwrap();
@@ -406,6 +421,21 @@ impl World {
         migrations_applied: usize,
         migrations_json: Value,
     ) -> DeploymentRow {
+        let manifest = json!({ "runtime": "node22" });
+        let migrations = (migrations_applied, migrations_json);
+        self.release_node22_of(app, expected_live, label, migrations, manifest)
+            .await
+    }
+
+    /// [`World::release_node22_live`] with a manifest.
+    async fn release_node22_of(
+        &self,
+        app: NodeId,
+        expected_live: Option<Uuid>,
+        label: &str,
+        (migrations_applied, migrations_json): (usize, Value),
+        manifest: Value,
+    ) -> DeploymentRow {
         let id = Uuid::now_v7();
         let digest = OciDigest::of(format!("{app}-{label}-{id}").as_bytes());
         let identity = WorkloadIdentity {
@@ -440,7 +470,7 @@ impl World {
                         size: 32,
                         chunks: vec![1, 2, 3],
                     },
-                    manifest: Some(json!({ "runtime": "node22" })),
+                    manifest: Some(manifest),
                     stages: json!([]),
                     migrations: migrations_json,
                     published_from: None,
@@ -3292,4 +3322,5 @@ async fn a_trash_between_decision_and_release_ends_an_automatic_rollback() {
     }
 }
 
+mod start_check;
 mod suggestions;

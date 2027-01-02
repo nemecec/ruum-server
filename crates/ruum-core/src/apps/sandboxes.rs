@@ -106,6 +106,9 @@
 //!   [`SandboxDirectory::look`] what the shared slot's instance does, and starts through the flights,
 //!   the slot and the waits that a request uses. The instance keeps its idle timer.
 //!
+//! - **A start can be kept from visitors until it is healthy** (card W-3f1, [`check`]): the claim of
+//!   the slot stays until then, so every request gets `starting`.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
@@ -133,6 +136,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
+
+pub(crate) mod check;
 
 /// How long one request waits for a wake or a start before it answers `starting`.
 pub const WAKE_WAIT: Duration = Duration::from_secs(4);
@@ -2404,7 +2409,11 @@ impl Inner {
                 continue;
             };
             if slot.lease_live {
-                // Another replica is starting it: wait for its outcome.
+                // Another replica is starting it, or a start check keeps it until it is healthy
+                // (card W-3f1), which can take longer than a flight: wait for its outcome.
+                if warm_by <= tokio::time::Instant::now() {
+                    return (Flight::Later, None);
+                }
                 tokio::time::sleep(SLOT_POLL).await;
                 continue;
             }
@@ -2653,6 +2662,48 @@ impl Inner {
         })
     }
 
+    /// The spec of the start that holds `claim`, and the app's secret revision from before it was
+    /// made. `None`: no start now.
+    async fn claimed_spec(
+        &self,
+        key: Key,
+        claim: &SlotClaim,
+        row: &DeploymentRow,
+    ) -> Option<(WorkloadSpec, Option<i64>)> {
+        let (tenant, _, env) = key;
+        // Before the spec maker reads the app's secrets (card W-4): a change after this
+        // read moves the revision, also when it commits while the spec is made.
+        let rev = match &self.secret_changes {
+            // Without the revision the sweep could never tell that the values went
+            // stale: no start (Kimi re-check of W-4); the next request tries again.
+            Some(changes) => Some(changes(tenant, row.app_node_id).await?),
+            None => None,
+        };
+        let spec = match self.spec.as_ref() {
+            Some(f) => START_CLAIM.scope(claim.pending, f(row.clone())).await,
+            None => None,
+        }?;
+        let id = spec.identity;
+        if id.tenant != tenant
+            || id.app != row.app_node_id
+            || id.deployment != row.id
+            || id.environment != env
+        {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "sandbox.spec_mismatch",
+                "a sandbox spec does not belong to its deployment"
+            );
+            return None;
+        }
+        // The spec can take a while: a release meanwhile retired this version (card LR-4). One
+        // that comes later still is the sweep's.
+        if !self.still_serves(row).await {
+            return None;
+        }
+        Some((spec, rev))
+    }
+
     /// The start of a claimed slot: the instance gets the claim's pending ID.
     async fn start_claimed(
         &self,
@@ -2683,42 +2734,9 @@ impl Inner {
                 (Flight::NotRunning, None)
             }
         };
-        // Before the spec maker reads the app's secrets (card W-4): a change after this
-        // read moves the revision, also when it commits while the spec is made.
-        let rev = match &self.secret_changes {
-            Some(changes) => match changes(tenant, row.app_node_id).await {
-                Some(r) => Some(r),
-                // Without the revision the sweep could never tell that the values went
-                // stale: no start (Kimi re-check of W-4); the next request tries again.
-                None => return give_up(&mut guard).await,
-            },
-            None => None,
-        };
-        let spec = match self.spec.as_ref() {
-            Some(f) => START_CLAIM.scope(claim.pending, f(row.clone())).await,
-            None => None,
-        };
-        let Some(spec) = spec else {
+        let Some((spec, rev)) = self.claimed_spec(key, &claim, row).await else {
             return give_up(&mut guard).await;
         };
-        let id = spec.identity;
-        if id.tenant != tenant
-            || id.app != row.app_node_id
-            || id.deployment != row.id
-            || id.environment != env
-        {
-            tracing::warn!(
-                target: "ruum::security",
-                event = "sandbox.spec_mismatch",
-                "a sandbox spec does not belong to its deployment"
-            );
-            return give_up(&mut guard).await;
-        }
-        // The spec can take a while: a release meanwhile retired this version (card LR-4). One
-        // that comes later still is the sweep's.
-        if !self.still_serves(row).await {
-            return give_up(&mut guard).await;
-        }
         let st = match self.driver.start_as(spec, InstanceId(claim.pending)).await {
             Ok(st) => st,
             Err(e) => {

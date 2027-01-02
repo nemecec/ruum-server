@@ -141,6 +141,11 @@ impl Rounds {
         self.0.idle().await;
     }
 
+    /// Resolves once the server stops.
+    pub(crate) async fn stopped(&self) {
+        self.0.closed().await;
+    }
+
     /// Waits for `time`; `false` when the server stops first.
     pub(crate) async fn pause(&self, time: Duration) -> bool {
         tokio::select! {

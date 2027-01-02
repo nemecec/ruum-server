@@ -49,6 +49,8 @@
 //!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
 //!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
 //!   the run timeout) never count.
+//! - The start check ([`check`], card W-3f1, off by default) records whether the new version starts.
+//!   It is no signal: nothing here reads the record.
 //! - Failed health checks (`Health::Unhealthy`, which the driver sets after `failure_threshold`
 //!   consecutive failed HTTP health probes).
 //! - A sandbox watch never passes without a runtime reading at or after the end of the window:
@@ -125,6 +127,8 @@ use serde_json::{Map, Value};
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+pub(crate) mod check;
 
 /// The length of the gateway's counting slot of a deployment: the counts of one visitor within
 /// one slot at one gateway are one visitor, and the window after a publish falls in the first
@@ -2268,10 +2272,15 @@ async fn check_one_within(
     };
     match outcome {
         Ok(outcome) => {
-            if matches!(
-                outcome,
-                WatchOutcome::StillWatching | WatchOutcome::Disabled
-            ) {
+            // A start check takes the claim with it and ends it with its record.
+            let checks = matches!(outcome, WatchOutcome::StillWatching)
+                && check::begin(services, watch, now).await;
+            if !checks
+                && matches!(
+                    outcome,
+                    WatchOutcome::StillWatching | WatchOutcome::Disabled
+                )
+            {
                 touch(services, watch, now).await;
             }
             Checked::Outcome(outcome)

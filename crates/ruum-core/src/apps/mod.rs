@@ -763,6 +763,8 @@ pub struct AppService {
     events_enabled: std::sync::atomic::AtomicBool,
     /// A keeper runs in this server, so it takes manifests with `resources.min_instances: 1` (card LR-5b).
     always_on: std::sync::atomic::AtomicBool,
+    /// The start check after a publish (`RUUM_APP_START_CHECK`, off by default; card W-3f1).
+    start_checks: rollback::check::StartChecks,
     /// The DNS resolver used by the custom-domain verifier (card W-5).
     domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
@@ -902,6 +904,7 @@ impl AppService {
             jobs_enabled: std::sync::atomic::AtomicBool::new(false),
             events_enabled,
             always_on: std::sync::atomic::AtomicBool::new(false),
+            start_checks: Default::default(),
             domain_resolver: std::sync::RwLock::new(Arc::new(
                 domains::resolver::MemoryDomainResolver::new(),
             )),
@@ -1037,6 +1040,11 @@ impl AppService {
             .set_always_on(enabled.then(|| self.always_on_plans()));
         self.always_on
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Turns the start check after a publish on or off (card W-3f1, [`rollback::check`]).
+    pub fn set_start_checks(&self, enabled: bool) {
+        self.start_checks.set(enabled);
     }
 
     /// Sets the [`domains::resolver::DomainResolver`] used by the custom-domain verifier.
