@@ -2352,6 +2352,38 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
             .await
             .unwrap()
     );
+    // A claim is renewed by its holder only, in its tenant, and only while the lease runs (card
+    // W-3f1): the abandoned lease of c3 never came back, and neither does one that ran out.
+    let minute = Duration::from_secs(60);
+    assert!(
+        !s.renew_sandbox_start(b, d, env, c4.token, minute)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.renew_sandbox_start(a, d, env, c3.token, minute)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.renew_sandbox_start(a, d, env, c4.token, minute)
+            .await
+            .unwrap()
+    );
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!((slot.pending, slot.lease_live), (Some(c4.pending), true));
+    assert!(
+        s.renew_sandbox_start(a, d, env, c4.token, Duration::ZERO)
+            .await
+            .unwrap()
+    );
+    assert!(!s.sandbox_slot(a, d, env).await.unwrap().unwrap().lease_live);
+    assert!(
+        !s.renew_sandbox_start(a, d, env, c4.token, minute)
+            .await
+            .unwrap(),
+        "a lease that ran out"
+    );
     // The new holder ends its start; an abandoned claim keeps its token until taken over.
     s.abandon_sandbox_start(a, d, env, c4.token).await.unwrap();
     assert!(
@@ -3572,6 +3604,93 @@ pub(crate) async fn a_rollback_suggestion_is_a_mark_of_its_tenant(h: &dyn Harnes
         (w.suggestion_issue_id, w.issue_node_id),
         (Some(issue), None)
     );
+}
+
+/// Card W-3f1: the start check writes its record only for the holder of the watch's claim, only
+/// in its tenant and only while the watch watches. A start is counted before it begins; a result
+/// ends the claim and is recorded once.
+pub(crate) async fn a_start_check_is_recorded_by_the_holder_of_the_claim(h: &dyn Harness) {
+    use std::time::Duration;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let ca = ctx(a, ua);
+    let node = h.app_node(a, ua).await;
+    s.insert_app(&ca, app(node, &unique("rb-start")))
+        .await
+        .unwrap();
+    let mut live = Vec::new();
+    for _ in 0..3 {
+        let d = deployment(node, Environment::Live, DeploymentState::Live);
+        let id = d.id;
+        let release = Release {
+            kind: ReleaseKind::Publish,
+            expected_live: live.last().copied(),
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        s.release(&ca, d, release).await.unwrap();
+        live.push(id);
+    }
+    let d = live[2];
+    let now = crate::now().replace_nanosecond(0).unwrap();
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!(
+        (w.check_starts, w.check_failures, w.check_result, w.check_at),
+        (0, 0, None, None)
+    );
+    // Takes the watch as a tick does, and answers the token of the claim.
+    let claim = async |at: OffsetDateTime| {
+        s.claim_rollback_watches(at, at + Duration::from_secs(60), 1000, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.deployment_id == d)
+            .expect("due")
+            .claim_token
+            .unwrap()
+    };
+    let token = claim(now).await;
+    let ok = StartCheckResult::Ok;
+    // Another tenant, a claim that the watch does not hold, a watch that ended.
+    let other = Uuid::now_v7();
+    for (t, dep, c) in [(b, d, token), (a, d, other), (a, live[1], token)] {
+        assert!(!s.count_start_check(t, dep, c, now).await.unwrap());
+        assert!(!s.end_start_check(t, dep, c, ok, now).await.unwrap());
+    }
+    assert!(s.count_start_check(a, d, token, now).await.unwrap());
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!((w.check_starts, w.check_at), (1, Some(now)));
+    assert_eq!((w.check_result, w.claim_token), (None, Some(token)));
+
+    let later = now + time::Duration::minutes(1);
+    let failed = StartCheckResult::Failed;
+    assert!(s.end_start_check(a, d, token, failed, later).await.unwrap());
+    // Once: the claim went with the record.
+    assert!(!s.end_start_check(a, d, token, failed, later).await.unwrap());
+    assert!(!s.count_start_check(a, d, token, later).await.unwrap());
+    let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+    assert_eq!((w.check_starts, w.check_failures), (1, 1));
+    assert_eq!(w.check_result.as_deref(), Some("failed"));
+    assert_eq!((w.check_at, w.checked_at), (Some(later), Some(later)));
+    assert_eq!((w.claim_token, w.claimed_until), (None, None));
+    assert_eq!(w.state, RollbackWatchState::Watching);
+    assert_eq!((w.attempts, w.crash_count, w.unhealthy_count), (0, 0, 0));
+
+    for (result, failures) in [
+        (StartCheckResult::Unknown, 1),
+        (StartCheckResult::Failed, 2),
+        (StartCheckResult::Ok, 0),
+    ] {
+        let token = claim(later).await;
+        assert!(s.end_start_check(a, d, token, result, later).await.unwrap());
+        let w = s.get_rollback_watch(a, d).await.unwrap().unwrap();
+        assert_eq!(w.check_result.as_deref(), Some(result.as_str()));
+        assert_eq!(w.check_failures, failures, "{result:?}");
+    }
 }
 
 /// Card W-3c: `app_gateway_metrics` and `app_rollback_watches` stay in their tenant, ignore
@@ -5018,6 +5137,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     moved_pages_change_one_address_at_a_time(h).await;
     gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
     a_rollback_suggestion_is_a_mark_of_its_tenant(h).await;
+    a_start_check_is_recorded_by_the_holder_of_the_claim(h).await;
     rollback_watches_are_taken_fairly(h).await;
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;

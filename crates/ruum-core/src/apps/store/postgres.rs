@@ -2475,6 +2475,33 @@ impl AppStore for PgAppStore {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn renew_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update sandbox_slots set \
+             lease_until = clock_timestamp() + make_interval(secs => $5), updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and lease_token = $4 \
+             and lease_until > clock_timestamp()",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(token)
+        .bind(lease.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn abandon_sandbox_start(
         &self,
         tenant: TenantId,
@@ -5181,6 +5208,59 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
+    async fn count_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_rollback_watches \
+             set check_starts = check_starts + 1, check_at = $4 \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token = $3",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(claim)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn end_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        result: StartCheckResult,
+        at: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update app_rollback_watches \
+             set check_failures = case $4 when 'ok' then 0 when 'failed' then check_failures + 1 \
+                     else check_failures end, \
+                 check_result = $4, check_at = $5, checked_at = $5, \
+                 claimed_until = null, claim_token = null \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token = $3",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(claim)
+        .bind(result.as_str())
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn hand_over_rollback_watch(
         &self,
         tenant: TenantId,
@@ -5844,7 +5924,7 @@ const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
     issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at, claimed_until, \
     claim_token, issue_plan, issue_attempts, issue_retry_at, suggested_at, signal, \
-    suggestion_issue_id";
+    suggestion_issue_id, check_starts, check_failures, check_result, check_at";
 
 /// The due watches of [`AppStore::list_active_rollback_watches`] (`$1` now, `$2` per tenant,
 /// `$3` the limit): each tenant's watches checked longest ago first (at most `$2`), then the
@@ -5898,6 +5978,10 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         suggestion_issue_id: r
             .try_get::<Option<Uuid>, _>("suggestion_issue_id")?
             .map(NodeId),
+        check_starts: r.try_get("check_starts")?,
+        check_failures: r.try_get("check_failures")?,
+        check_result: r.try_get("check_result")?,
+        check_at: r.try_get("check_at")?,
     })
 }
 

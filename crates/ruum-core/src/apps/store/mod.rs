@@ -552,6 +552,37 @@ pub struct RollbackWatch {
     pub signal: Option<String>,
     /// The issue of the suggestion. The issue of the watch's end is `issue_node_id`.
     pub suggestion_issue_id: Option<NodeId>,
+    /// The starts that the start check made (card W-3f1, `rollback::check`), each counted before
+    /// it begins.
+    pub check_starts: i32,
+    /// The starts in a row that ended with a fault of the app.
+    pub check_failures: i32,
+    /// The last result of the start check ([`StartCheckResult`]; text, so a value of a newer
+    /// release reads). A record only: nothing decides on it.
+    pub check_result: Option<String>,
+    /// When the last start was counted, or the last result was recorded.
+    pub check_at: Option<OffsetDateTime>,
+}
+
+/// What the start check of a publish found (card W-3f1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCheckResult {
+    /// The app runs and passes its health check.
+    Ok,
+    /// The app itself ended or fails its health check.
+    Failed,
+    /// No statement on the app: a limit, the runtime, the image or the platform was in the way.
+    Unknown,
+}
+
+impl StartCheckResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartCheckResult::Ok => "ok",
+            StartCheckResult::Failed => "failed",
+            StartCheckResult::Unknown => "unknown",
+        }
+    }
 }
 
 /// What the watcher saw (`App.release_watch.signal`, `app.rollback_suggested`; an open set).
@@ -2029,6 +2060,19 @@ pub trait AppStore: Send + Sync {
         secrets_rev: Option<i64>,
     ) -> Result<bool>;
 
+    /// Renews the lease of the claim `token` until `lease` from now (card W-3f1: a start that
+    /// holds the slot until the app is healthy). False when the claim is not the slot's any more
+    /// or its lease ran out: a lease that ran out never comes back, as another replica may act on it
+    /// already.
+    async fn renew_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
     /// Ends the lease of the claim `token` now, and keeps its pending instance: the outcome of
     /// the start is not known (a timeout, a cancel), so the next replica stops whatever the
     /// driver made of it before it takes the slot over.
@@ -2821,6 +2865,29 @@ pub trait AppStore: Send + Sync {
         from: Option<Uuid>,
         to: Option<Uuid>,
         until: OffsetDateTime,
+    ) -> Result<bool>;
+
+    /// Counts one start of the start check (card W-3f1), before it begins: one more
+    /// `check_starts`, and `check_at`. Only while the watch still watches and holds the non-null
+    /// `claim`; answers whether it did.
+    async fn count_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<bool>;
+
+    /// Records the result of the start check and ends the claim (also `checked_at`): `failed` adds
+    /// one to `check_failures`, `ok` sets it to zero, `unknown` leaves it. Only while the watch
+    /// still watches and holds the non-null `claim`; answers whether it did.
+    async fn end_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        result: StartCheckResult,
+        at: OffsetDateTime,
     ) -> Result<bool>;
 
     /// One rollback watch of `deployment` in `tenant`.

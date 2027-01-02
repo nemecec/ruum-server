@@ -1829,6 +1829,27 @@ impl AppStore for MemoryAppStore {
         )
     }
 
+    async fn renew_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        Ok(
+            match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
+                Some(slot) if slot.token == Some(token) && slot.lease_live(now) => {
+                    slot.lease_until = Some(now + lease);
+                    true
+                }
+                _ => false,
+            },
+        )
+    }
+
     async fn abandon_sandbox_start(
         &self,
         tenant: TenantId,
@@ -2458,6 +2479,10 @@ impl AppStore for MemoryAppStore {
                     suggested_at: None,
                     signal: None,
                     suggestion_issue_id: None,
+                    check_starts: 0,
+                    check_failures: 0,
+                    check_result: None,
+                    check_at: None,
                 },
             );
         }
@@ -3776,6 +3801,55 @@ impl AppStore for MemoryAppStore {
             w.claim_token = None;
         }
         Ok(())
+    }
+
+    async fn count_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        match st.rollback_watches.get_mut(&(tenant, deployment)) {
+            Some(w)
+                if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) =>
+            {
+                w.check_starts = w.check_starts.saturating_add(1);
+                w.check_at = Some(at);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn end_start_check(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        claim: Uuid,
+        result: StartCheckResult,
+        at: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        match st.rollback_watches.get_mut(&(tenant, deployment)) {
+            Some(w)
+                if w.state == RollbackWatchState::Watching && w.claim_token == Some(claim) =>
+            {
+                w.check_failures = match result {
+                    StartCheckResult::Ok => 0,
+                    StartCheckResult::Failed => w.check_failures.saturating_add(1),
+                    StartCheckResult::Unknown => w.check_failures,
+                };
+                w.check_result = Some(result.as_str().to_owned());
+                w.check_at = Some(at);
+                w.checked_at = Some(at);
+                w.claimed_until = None;
+                w.claim_token = None;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn hand_over_rollback_watch(
