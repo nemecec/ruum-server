@@ -95,7 +95,7 @@
       ]
     },
     "event": {
-      "description": "Only for `actor: event`: the event that this request delivers, with the same values as the body (`event.schema.json`). The app compares `id` and `topic` with the body. Other actors do not get it from Ruum; its shape is in `then` below, so that the claims of the other actors stay open."
+      "description": "Only for `actor: event`: the event that this request delivers, with the same values as the body (`event.schema.json`), the subscription that it came through, and the SHA-256 of the body. The app compares them with the request (`contracts/apps/README.md`). `subscription` and `body_sha256` came with card EVTBIND, before events were turned on anywhere: no token without them was ever sent to an app outside a test, so there is no old form, and an app refuses a token without them. Other actors do not get it from Ruum; its shape is in `then` below, so that the claims of the other actors stay open."
     },
     "on_behalf_of": {
       "type": "string",
@@ -169,7 +169,9 @@
         "required": [
           "id",
           "topic",
-          "binding"
+          "binding",
+          "subscription",
+          "body_sha256"
         ],
         "additionalProperties": true,
         "properties": {
@@ -185,6 +187,17 @@
           "binding": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "subscription": {
+            "type": "string",
+            "maxLength": 100,
+            "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*(\\.\\*)?$",
+            "description": "The `topic` of the entry in `events.subscribes` of the receiving app's `app.yaml`, letter for letter, also when it is a pattern (`orders.*`). Together with `binding` it names exactly one entry. It is this text and not an ID of Ruum, because the app knows the text from its own manifest and never sees the ID."
+          },
+          "body_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The SHA-256 of the exact bytes of the request body, as 64 lowercase hexadecimal digits. Each try has its own, because `attempt` and `replay` are in the body. The app makes it from the bytes as they came, before it parses them, and compares the two in constant time."
           }
         }
       }
@@ -204,7 +217,9 @@
       "event": {
         "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
         "topic": "orders.created",
-        "binding": "shop"
+        "binding": "shop",
+        "subscription": "orders.*",
+        "body_sha256": "8e05e90e15fa1fb69b1b6c5d5bfdacff43417b27f2304c37f4eb240a3579693f"
       },
       "on_behalf_of": "pairwise:6f2c9a81d4",
       "iat": 1762379940,

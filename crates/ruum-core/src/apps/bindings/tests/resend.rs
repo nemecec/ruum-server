@@ -1,7 +1,7 @@
 //! Card R-6d1: what a person sends again goes past no check of the delivery, and who may do it. The rules of
 //! the queue are in `apps/events/conformance/resend.rs`.
 
-use super::deliveries::{BAD, Deliveries, HALF_DAY, HOLD, OK, deliveries, no, not};
+use super::deliveries::{BAD, Deliveries, HALF_DAY, HOLD, OK, deliveries, no, not, sha256, valid};
 use super::subscriptions::{receiver, to_shop};
 use super::*;
 use crate::apps::events::delivery::EventDelivery;
@@ -254,6 +254,28 @@ async fn it_goes_to_the_live_version_or_nowhere() {
         e.live(e.app, &yaml("orders.paid")).await;
         conflict(sub).await;
         assert_eq!(d.claim().await, None);
+    }
+}
+
+/// The request of an event that is sent again is made where every request is made: its token covers its own
+/// body and names the subscription (card EVTBIND).
+#[tokio::test]
+async fn the_token_of_what_is_sent_again_covers_its_own_body() {
+    for way in WAYS {
+        let d = deliveries().await;
+        d.listens_with("orders.read").await;
+        let id = d.over(way).await;
+        assert_eq!(d.again(way).await.unwrap(), ONE);
+        let r = d.due().await;
+        let got = d.ready(&r).await;
+        let sent = super::deliveries::body(&got);
+        assert_eq!(sent["id"], json!(id));
+        assert_eq!(sent["replay"], way == Way::Replay);
+        let claims = d.user_keys.verify(got.user_token.expose()).unwrap();
+        valid("user-token.schema.json", &claims);
+        let event = &claims["event"];
+        assert_eq!(event["body_sha256"], sha256(&got.body.0), "{way:?}");
+        assert_eq!(event["subscription"], "orders.*", "{way:?}");
     }
 }
 

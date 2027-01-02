@@ -5,9 +5,10 @@
  * and {@link publish} fails with the status `501`.
  *
  * The path of a subscription is an ordinary path: everybody who may use the app can call it. So
- * {@link receive} accepts a request only with the token that Ruum signs for this one event, and looks at
- * the token before it reads the body or runs the author's code. Nothing here writes a log line, and
- * no error or answer has the content, a token or a key in it.
+ * {@link receive} accepts a request only with the token that Ruum signs for this one body and subscription. It looks
+ * at the token before it reads the body, and compares the digest of the body before it parses it or runs the
+ * author's code. Nothing here writes a log line, and no error or answer has the content, a token, a digest or
+ * a key in it.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { type UserTokenVerifier, type VerifierConfig } from "./verify.js";
@@ -96,7 +97,7 @@ export interface EventFailure {
     status: number | null;
     /**
      * The {@link RuumTokenError} reason of a refused token, or `wrong_method`, `wrong_subscription`,
-     * `body_already_read`, `body_too_large`, `body_broke_off`, `bad_body`, `token_of_another_event`,
+     * `body_already_read`, `body_too_large`, `body_broke_off`, `body_changed`, `bad_body`, `token_of_another_event`,
      * `retry_later`, `dropped`, `handler_failed`, `error`.
      */
     reason: string;
@@ -139,9 +140,9 @@ export declare class DropEventError extends Error {
  * Makes the handler of one subscription, for `node:http` and for Express. Put it **before**
  * `withRuumUser` or `ruumUser`, which refuse the token of an event, and before a body parser.
  *
- * In this order: the method, the token (issuer, this app, `live`, its age, `actor: event`), the binding
- * and the topic in the token, the size, the body, and whether the body is the event that the token names.
- * Only then `handle` runs. The README has the table of the answers.
+ * In this order: the method, the token (issuer, this app, `live`, its age, `actor: event`, a digest of the body),
+ * the subscription in the token, the size, the SHA-256 of the body as it came, its form, and whether it is the event
+ * that the token names. Only then `handle` runs. The README has the table of the answers.
  *
  * @example
  * const onOrder = events.receive({ binding: "shop", topic: "orders.created", handle: saveOrder });

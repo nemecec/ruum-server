@@ -5,11 +5,13 @@
  * and {@link publish} fails with the status `501`.
  *
  * The path of a subscription is an ordinary path: everybody who may use the app can call it. So
- * {@link receive} accepts a request only with the token that Ruum signs for this one event, and looks at
- * the token before it reads the body or runs the author's code. Nothing here writes a log line, and
- * no error or answer has the content, a token or a key in it.
+ * {@link receive} accepts a request only with the token that Ruum signs for this one body and subscription. It looks
+ * at the token before it reads the body, and compares the digest of the body before it parses it or runs the
+ * author's code. Nothing here writes a log line, and no error or answer has the content, a token, a digest or
+ * a key in it.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { parseStrictJson } from "./json.js";
 import { headerToken, verifierOf } from "./middleware.js";
@@ -229,7 +231,7 @@ export interface EventFailure {
   status: number | null;
   /**
    * The {@link RuumTokenError} reason of a refused token, or `wrong_method`, `wrong_subscription`,
-   * `body_already_read`, `body_too_large`, `body_broke_off`, `bad_body`, `token_of_another_event`,
+   * `body_already_read`, `body_too_large`, `body_broke_off`, `body_changed`, `bad_body`, `token_of_another_event`,
    * `retry_later`, `dropped`, `handler_failed`, `error`.
    */
   reason: string;
@@ -334,8 +336,19 @@ function isCount(v: unknown): v is number {
   return Number.isSafeInteger(v) && (v as number) >= 1;
 }
 
+/**
+ * Whether these are the bytes that Ruum signed. In constant time, so that the time of the answer does not show
+ * how much of a digest is right.
+ */
+function isBodyOf(bytes: Buffer, token: EventToken): boolean {
+  const signed = Buffer.from(token.body_sha256, "hex");
+  const came = createHash("sha256").update(bytes).digest();
+  return signed.length === came.length && timingSafeEqual(signed, came);
+}
+
 /** The event of a body, when it is the one that the token names. */
 function eventOf(bytes: Buffer, token: EventToken): RuumEvent {
+  if (!isBodyOf(bytes, token)) throw new Refusal(403, "body_changed");
   let b: unknown;
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -391,9 +404,9 @@ function eventOf(bytes: Buffer, token: EventToken): RuumEvent {
  * Makes the handler of one subscription, for `node:http` and for Express. Put it **before**
  * `withRuumUser` or `ruumUser`, which refuse the token of an event, and before a body parser.
  *
- * In this order: the method, the token (issuer, this app, `live`, its age, `actor: event`), the binding
- * and the topic in the token, the size, the body, and whether the body is the event that the token names.
- * Only then `handle` runs. The README has the table of the answers.
+ * In this order: the method, the token (issuer, this app, `live`, its age, `actor: event`, a digest of the body),
+ * the subscription in the token, the size, the SHA-256 of the body as it came, its form, and whether it is the event
+ * that the token names. Only then `handle` runs. The README has the table of the answers.
  *
  * @example
  * const onOrder = events.receive({ binding: "shop", topic: "orders.created", handle: saveOrder });
@@ -416,7 +429,11 @@ function receive(options: ReceiveOptions): (req: IncomingMessage, res: ServerRes
       if (!(e instanceof RuumTokenError)) throw e;
       throw new Refusal(e.reason === "not_an_event" ? 403 : 401, e.reason);
     }
-    if (token.binding !== binding || !covers(topic, token.topic)) throw new Refusal(403, "wrong_subscription");
+    // The manifest has each pair of binding and topic once. Two patterns can match one topic (`orders.*` and
+    // `orders.created`), so the topic of the event alone does not say which subscription it came through.
+    if (token.binding !== binding || token.subscription !== topic || !covers(topic, token.topic)) {
+      throw new Refusal(403, "wrong_subscription");
+    }
     seen.id = token.id;
     if (req.readableDidRead) throw new Refusal(500, "body_already_read");
     const event = eventOf(await readBody(req), token);

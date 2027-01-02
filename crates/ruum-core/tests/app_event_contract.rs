@@ -115,11 +115,25 @@ fn the_token_of_an_event_is_no_call_of_an_api() {
         ("event", json!("heartbeat")),
         (
             "event",
-            json!({ "topic": "orders.created", "binding": "shop" }),
+            json!({ "topic": "orders.created", "binding": "shop", "subscription": "orders.*",
+                    "body_sha256": "0".repeat(64) }),
         ),
     ] {
         assert!(!v.is_valid(&with(event, |e| e[key] = value)), "{key}");
     }
+    // Card EVTBIND: no token of an event without the digest of its body and its subscription.
+    for key in ["id", "topic", "binding", "subscription", "body_sha256"] {
+        let e = with(event, |e| {
+            e["event"].as_object_mut().unwrap().remove(key);
+        });
+        assert!(!v.is_valid(&e), "{key}");
+    }
+    let digest = event["event"]["body_sha256"].as_str().unwrap();
+    for bad in [&digest[1..], &digest.to_uppercase(), ""] {
+        let e = with(event, |e| e["event"]["body_sha256"] = json!(bad));
+        assert!(!v.is_valid(&e), "{bad}");
+    }
+    assert!(v.is_valid(&with(event, |e| e["event"]["subscription"] = json!("orders.*"))));
     assert!(v.is_valid(&with(event, |e| e["sub"] = json!("platform:ruum"))));
     // The other actors are as before, also with a claim of this name: unknown claims are allowed.
     let user = examples.iter().find(|e| e["actor"] == "user").unwrap();
@@ -174,4 +188,48 @@ fn the_journal_entries_of_event_actions_hold_counts_only() {
             "{t}: count"
         );
     }
+}
+
+/// Each request of a delivery, also of a redelivery or a replay, is made by `Signer::request`, which makes
+/// the token from the body that it sends (card EVTBIND). A second maker could send a body that its token
+/// does not cover.
+#[test]
+fn only_one_place_makes_the_request_of_an_event() {
+    fn rust_files(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&crates).unwrap() {
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            rust_files(&src, &mut files);
+        }
+    }
+    let mut makers = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for name in ["EventRequest {", "EventBody("] {
+            let made = text
+                .lines()
+                .filter(|l| l.contains(name) && !l.contains("struct ") && !l.contains("write!"))
+                .filter(|l| !l.trim_start().starts_with("//") && !l.contains("-> EventRequest {"));
+            let file = file.file_name().unwrap().to_str().unwrap();
+            makers.extend(made.map(|l| format!("{file}: {}", l.trim())));
+        }
+    }
+    assert_eq!(
+        makers,
+        [
+            "delivery.rs: Ok(EventRequest {",
+            "delivery.rs: Ok(EventBody(body))"
+        ]
+    );
 }

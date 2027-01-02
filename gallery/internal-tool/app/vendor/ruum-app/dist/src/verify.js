@@ -102,6 +102,8 @@ const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
 const EVENT_SUB = /^(app:[0-9a-f-]{36}|platform:ruum)$/;
 const EVENT_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const EVENT_TOPIC = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/;
+const EVENT_SUBSCRIPTION = /^(?=.{1,100}$)[a-z][a-z0-9_]*(\.[a-z0-9_]+)*(\.\*)?$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
 const NODE_RIGHTS = ["view", "comment", "edit", "manage"];
 /** Header members that point to keys elsewhere, or that this SDK cannot honour. Never followed. */
@@ -196,8 +198,9 @@ export class UserTokenVerifier {
      * Verifies the `Ruum-User` token of a request that delivers an event (`actor: event`): the checks of
      * {@link verify}, then the claims that only such a token has. Every other token is refused
      * (`not_an_event`): a person, a call of an API, a scheduled job. `allowUnknownActors` changes nothing here.
+     * A token that does not say which body it is for is refused too (`no_body_digest`).
      *
-     * It does not see the body. Use `events.receive`, which also compares the token with the body.
+     * It does not see the body. Use `events.receive`, which also compares the token with the subscription and the body.
      */
     async verifyEvent(token) {
         const { claims: c, sub, roles, node_roles, on_behalf_of } = await this.check(token);
@@ -213,14 +216,18 @@ export class UserTokenVerifier {
             e === null) {
             throw new RuumTokenError("bad_claims");
         }
-        const { id, topic, binding } = e;
+        const { id, topic, binding, subscription, body_sha256 } = e;
         if (!isString(id) || !EVENT_ID.test(id))
             throw new RuumTokenError("bad_claims");
         if (!isString(topic) || !EVENT_TOPIC.test(topic))
             throw new RuumTokenError("bad_claims");
         if (!isString(binding) || !API_NAME.test(binding))
             throw new RuumTokenError("bad_claims");
-        return { id, topic, binding, sub, on_behalf_of: on_behalf_of ?? null };
+        if (!isString(subscription) || !EVENT_SUBSCRIPTION.test(subscription))
+            throw new RuumTokenError("bad_claims");
+        if (!isString(body_sha256) || !SHA256.test(body_sha256))
+            throw new RuumTokenError("no_body_digest");
+        return { id, topic, binding, subscription, body_sha256, sub, on_behalf_of: on_behalf_of ?? null };
     }
     /** All checks of {@link verify} but the last one, of the actor. */
     async check(token) {

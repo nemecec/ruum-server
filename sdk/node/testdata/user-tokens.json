@@ -396,17 +396,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudCIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
-        "qLNgFzFNSdKwVpry8n6kXvwWGXkS4lIqB-eS6O8asPtxuA3Q248HOPkMSkhW1mkDdRRRdR-TVFBW0DUUr-ScAg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudCIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifX0",
+        "lu5w8KPS8vsdGOvHeaQYjVbSN5ab6uKBlu2axmsPBoW4ondNzqx-vBdzEJviG92FQQxhKUgQjhOPKT45RJoiDg"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "accept"
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "accept"
     },
     {
       "name": "event for a person",
@@ -427,18 +431,22 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "4fd0879b77e453a8311caaff279de574e163e3a7e8188a061d49c3eae552f23d"
         },
         "on_behalf_of": "pairwise:6f2c9a81d4"
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wZXJzb24iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9LCJvbl9iZWhhbGZfb2YiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0In0",
-        "XRLT4xdBp-jclyekd8ZYNm57xNrSBKwUi463TGJwN0f_LOAv986zDqHyQHVwt7aqWUoIHLR-4TF_Jkkm88gSCg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wZXJzb24iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiI0ZmQwODc5Yjc3ZTQ1M2E4MzExY2FhZmYyNzlkZTU3NGUxNjNlM2E3ZTgxODhhMDYxZDQ5YzNlYWU1NTJmMjNkIn0sIm9uX2JlaGFsZl9vZiI6InBhaXJ3aXNlOjZmMmM5YTgxZDQifQ",
+        "N_yTTdsiSOBH0Ke0EReJCU9LqOJMba5lU7i3ZziRAQwrd7uGKj0YP2r1eRzZFfuMtUqGeUEF80tSD494ETktAw"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "accept"
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":\"pairwise:6f2c9a81d4\",\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "accept"
     },
     {
       "name": "event of Ruum itself",
@@ -459,17 +467,264 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "node.created",
-          "binding": "invoices"
+          "binding": "invoices",
+          "subscription": "node.created",
+          "body_sha256": "eefdf570757a65ab9eed48c5fb70f88bd9bc08cf13940405f10321c110f28ff9"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwbGF0Zm9ybTpydXVtIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1vZi1SdXVtLWl0c2VsZiIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJub2RlLmNyZWF0ZWQiLCJiaW5kaW5nIjoiaW52b2ljZXMifX0",
-        "hFGzUMgqUIOL0YIXoj_CrBEye4gULvgSuzhivvhSXDYLCW5bI3Gr9ZcWDRqlgwhvT-kTUp4oe3Th5Bj7k3B7CA"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwbGF0Zm9ybTpydXVtIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1vZi1SdXVtLWl0c2VsZiIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJub2RlLmNyZWF0ZWQiLCJiaW5kaW5nIjoiaW52b2ljZXMiLCJzdWJzY3JpcHRpb24iOiJub2RlLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImVlZmRmNTcwNzU3YTY1YWI5ZWVkNDhjNWZiNzBmODhiZDliYzA4Y2YxMzk0MDQwNWYxMDMyMWMxMTBmMjhmZjkifX0",
+        "QaUQbzSbzeuWrfYlqb6oSvHt1RbT0KAooL6kUGoP8u1P8qBsaAb6Jv6Jq2c52byEw6h21skKuibzJ-jVOltbBA"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "accept"
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"node.created\",\"binding\":\"invoices\",\"source\":\"ruum\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"pairwise:6f2c9a81d4\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"revision\":1,\"data\":{\"node_id\":\"0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70\",\"kind\":\"file\",\"name\":\"invoice-17.pdf\"}}",
+      "received": "accept"
+    },
+    {
+      "name": "event with text that is not ASCII",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-text-that-is-not-ASCII",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "e32e03185f634c64d57fbf3aaa308773444f650958fe2c9a3f5c2c8621d42a2a"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXRleHQtdGhhdC1pcy1ub3QtQVNDSUkiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJlMzJlMDMxODVmNjM0YzY0ZDU3ZmJmM2FhYTMwODc3MzQ0NGY2NTA5NThmZTJjOWEzZjVjMmM4NjIxZDQyYTJhIn19",
+        "_EZngAXRrSVeSc5wAGiq9TkLuoX-2MKu7hIuUq8rCNok-XNo2Cr15rI1jCS9Vl7Bkg1AKMPnmidQAsozG7hHBA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{ \"name\": \"Jüri \\u00f5 \\/ 📦\", \"n\": 1.0 }}",
+      "received": "accept"
+    },
+    {
+      "name": "event with one byte changed",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-one-byte-changed",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLW9uZS1ieXRlLWNoYW5nZWQiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn19",
+        "tb8y6-RRCdrsPQ3pIHGMlaZuUk8utb6sPDvlEvWbC-Jjtw81EZJK2glE69g05oKni7b2iT-ZumHtC3d6n44gCw"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1991}}",
+      "received": "body_changed"
+    },
+    {
+      "name": "event with one byte more",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-one-byte-more",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLW9uZS1ieXRlLW1vcmUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn19",
+        "1ctGV-47eszw8ufInbouGkOEzKXCSyfz9lKENGRbhNIvSITmVT201_yZlTSsGLEpRaD6Cxm1BZFWe0g_0HTkCQ"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}\n",
+      "received": "body_changed"
+    },
+    {
+      "name": "event of another subscription",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-of-another-subscription",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.*",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1vZi1hbm90aGVyLXN1YnNjcmlwdGlvbiIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLioiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifX0",
+        "nlHOmLsJb8vNUfCd0wlX_rvK-Dn4ekhIAR_HHV-gshV7FV06r_RK0UP9_7eZ1e3CsZMX0XyJ340RGMNkPd41CA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "accept",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_subscription"
+    },
+    {
+      "name": "event without a digest",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-without-a-digest",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.created"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRob3V0LWEtZGlnZXN0IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCJ9fQ",
+        "sXpOHp138J1jxUFovVNEUwwhLEPNTM0-kSBmTG69aSpneRURAhZHgckl4I-Ve39FUd6f9ewJEpxctJPxvyUJAQ"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "no_body_digest",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "no_body_digest"
+    },
+    {
+      "name": "event with a digest that is too short",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-with-a-digest-that-is-too-short",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtZGlnZXN0LXRoYXQtaXMtdG9vLXNob3J0IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiNzExNjQyYjcyNmIwNDQwMTYyN2NhOWZiYWMzMmY1Yzg1MzBmYjE5MDNjYzRkYjAyMjU4NzE3OTIxYTQ4ODEifX0",
+        "-sasVGNhzz2eGO7KnP6UA3mLgTmSAPEUqoLizp3Z3MSPfmhvyhK4-YTysxlDhmGgP8z3lSGYALn4bWVdW-vtBw"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "no_body_digest",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "no_body_digest"
+    },
+    {
+      "name": "event without a subscription",
+      "gateway_signs": false,
+      "claims": {
+        "iss": "https://ruum.example",
+        "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+        "typ": "app_user",
+        "env": "live",
+        "sub": "app:0190b6c4-a00d-7cc1-9a4b-00000000000b",
+        "tenant": "acme",
+        "roles": [],
+        "node_roles": {},
+        "actor": "event",
+        "iat": 1762379990,
+        "exp": 1762380050,
+        "jti": "v-event-without-a-subscription",
+        "event": {
+          "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
+          "topic": "orders.created",
+          "binding": "shop",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
+        }
+      },
+      "parts": [
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRob3V0LWEtc3Vic2NyaXB0aW9uIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifX0",
+        "jag8YiTXDCcTlCnxS1bEJepKbW3SosRWAMnpfonkVTFN1taXUVK5iNrimqjnpSlO-sePxxxYpF7tkkxUUwYDBA"
+      ],
+      "live": "unknown_actor",
+      "preview": "wrong_audience",
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event of another issuer",
@@ -490,17 +745,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL290aGVyLmV4YW1wbGUiLCJhdWQiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMWYyZTNkNGM1YjdkIiwidHlwIjoiYXBwX3VzZXIiLCJlbnYiOiJsaXZlIiwic3ViIjoiYXBwOjAxOTBiNmM0LWEwMGQtN2NjMS05YTRiLTAwMDAwMDAwMDAwYiIsInRlbmFudCI6ImFjbWUiLCJyb2xlcyI6W10sIm5vZGVfcm9sZXMiOnt9LCJhY3RvciI6ImV2ZW50IiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtZXZlbnQtb2YtYW5vdGhlci1pc3N1ZXIiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
-        "LMV0iS-EC3_Gb-v4uIsY2Q_SVC_XONGJdtQ41UB1aK0_hxKFdCOr3nId3muJ1tNqcOWRsHRaktaGNmJw4TYUAQ"
+        "eyJpc3MiOiJodHRwczovL290aGVyLmV4YW1wbGUiLCJhdWQiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMWYyZTNkNGM1YjdkIiwidHlwIjoiYXBwX3VzZXIiLCJlbnYiOiJsaXZlIiwic3ViIjoiYXBwOjAxOTBiNmM0LWEwMGQtN2NjMS05YTRiLTAwMDAwMDAwMDAwYiIsInRlbmFudCI6ImFjbWUiLCJyb2xlcyI6W10sIm5vZGVfcm9sZXMiOnt9LCJhY3RvciI6ImV2ZW50IiwiaWF0IjoxNzYyMzc5OTkwLCJleHAiOjE3NjIzODAwNTAsImp0aSI6InYtZXZlbnQtb2YtYW5vdGhlci1pc3N1ZXIiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn19",
+        "ZcV17ZXkO9UlcFmV2YVt5d-iX_hH5yED3fNzmgIImowbMDqz31dmF_d5LZgdLpnk38dfMR7L6yt-StRv9q2DDQ"
       ],
       "live": "wrong_issuer",
       "preview": "wrong_issuer",
-      "event": "wrong_issuer"
+      "event": "wrong_issuer",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_issuer"
     },
     {
       "name": "event for another app",
@@ -521,17 +780,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYW5vdGhlci1hcHAiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
-        "fsxA6HP29aJMqyRDech8YkAD7FQKhbevE-lK9UDQKAv7y2t_kjNHDMpoiLw6iDMj29sMcVjoOcUTu_-bIgjRCw"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYW5vdGhlci1hcHAiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn19",
+        "ofk1XLxS2pNsYvGw7ZgS6D8_5Kv25HuM0vSeP-0cGlBmnzLvQLsZcF6_KWSM-LWzQpgbfMqq5ikPuGS1mreoDQ"
       ],
       "live": "wrong_audience",
       "preview": "wrong_audience",
-      "event": "wrong_audience"
+      "event": "wrong_audience",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_audience"
     },
     {
       "name": "event for a preview",
@@ -552,17 +815,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QvcHJldmlldy8wMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwZDEiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wcmV2aWV3IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
-        "VLG5etK0-LrFOoCa9IwL10sbuCQ5KnFu6_0yHU_c9kCuBrvhJETPjucaAyxYjep84Jufdke9TCIm4bdbSTw4AQ"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QvcHJldmlldy8wMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwZDEiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mb3ItYS1wcmV2aWV3IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiYjQ4ODhiY2VjM2YyMGVlZTYwYTZiNjc2Yjk5MTViNjliZjRkZDM2MTQzNGY5OTY3NDBkMTJlNGVkZDE3Y2I5ZCJ9fQ",
+        "zUBPFxeL8m2CF47gIZRy5MP0f-EIjAxmZHvmEsgAX6RJx8ynALOOxTb5QJG1A5o9QiCVKXL2uTAaFJk6q5sRAA"
       ],
       "live": "wrong_audience",
       "preview": "unknown_actor",
-      "event": "wrong_audience"
+      "event": "wrong_audience",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_audience"
     },
     {
       "name": "event with the env preview",
@@ -583,17 +850,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXRoZS1lbnYtcHJldmlldyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
-        "0kPGH40X4l58TMVFiFryWcHdTvvzd2tEBRkMVr1aUbQzUCmc0vg2CDxN8BOpvyUKNsKufuzOd8tgW_27F4KFCA"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6InByZXZpZXciLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXRoZS1lbnYtcHJldmlldyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifX0",
+        "jMl3s6Tv9xq4VBzYUNB5tkDB9EvHbrMZpuZdLOQh8gJh2BiuwnxmthWUzqgXcFvaIj3AethRHOXIUkPQLje5DA"
       ],
       "live": "wrong_env",
       "preview": "wrong_audience",
-      "event": "wrong_env"
+      "event": "wrong_env",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_env"
     },
     {
       "name": "event of another type",
@@ -614,17 +885,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfZGVsZWdhdGVkIiwiZW52IjoibGl2ZSIsInN1YiI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0ZW5hbnQiOiJhY21lIiwicm9sZXMiOltdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LW9mLWFub3RoZXItdHlwZSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn19",
-        "QIVLd98SDaIxHpQ2VFFCD_XAwBBZQNea3-znuhqZETsgQzDH1NqYU8jbGkdHw01z3QtsakIakTYnySKlWAhVDw"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfZGVsZWdhdGVkIiwiZW52IjoibGl2ZSIsInN1YiI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiLCJ0ZW5hbnQiOiJhY21lIiwicm9sZXMiOltdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LW9mLWFub3RoZXItdHlwZSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifX0",
+        "j0iI5MJsnsMt3KjAW6tE1609Dq1TRCnfHJbuHrH6Yl4_5Qv0OCLh-NwwLOC2EvvGMqgWQ-c4mV-4vQBjCSvRCw"
       ],
       "live": "wrong_type",
       "preview": "wrong_audience",
-      "event": "wrong_type"
+      "event": "wrong_type",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "wrong_type"
     },
     {
       "name": "expired event",
@@ -645,17 +920,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk4ODAsImV4cCI6MTc2MjM3OTk0MCwianRpIjoidi1leHBpcmVkLWV2ZW50IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
-        "l506RoDHrjPqJTnczVUQaKwqglTRnjnQGJGzmX7PGtpj7fPl5L237TU6XKAe4Rr65KXa5SJmotKu1CyFsKE5CQ"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk4ODAsImV4cCI6MTc2MjM3OTk0MCwianRpIjoidi1leHBpcmVkLWV2ZW50IiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiYjQ4ODhiY2VjM2YyMGVlZTYwYTZiNjc2Yjk5MTViNjliZjRkZDM2MTQzNGY5OTY3NDBkMTJlNGVkZDE3Y2I5ZCJ9fQ",
+        "fghHru8KgAPmumf5o7VQYq8deBHDWAhRIVWeBgcxx2fr6VLlEPRV6vKxeZ_IYMOuPi_UsJKoHblkTimJl9XDDw"
       ],
       "live": "expired",
       "preview": "wrong_audience",
-      "event": "expired"
+      "event": "expired",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "expired"
     },
     {
       "name": "event with a long life",
@@ -676,17 +955,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MSwianRpIjoidi1ldmVudC13aXRoLWEtbG9uZy1saWZlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
-        "NQTqobUSsvtJm6zp-Q1UEOwHLNEm6t2KGoNqinm2k8yJjr_A1jJN-U0Gx7K3JYiAha7kaSvVfSuzTYSJPayAAg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MSwianRpIjoidi1ldmVudC13aXRoLWEtbG9uZy1saWZlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiYjQ4ODhiY2VjM2YyMGVlZTYwYTZiNjc2Yjk5MTViNjliZjRkZDM2MTQzNGY5OTY3NDBkMTJlNGVkZDE3Y2I5ZCJ9fQ",
+        "UOyYJKBWFUhvROSQZHqFy-Av5q2aGNyRo71PLTRY1gCDRRC3mkg6cq-7u7mIElAhT09LSg58m7W8AzEXbirgBA"
       ],
       "live": "lifetime_too_long",
       "preview": "wrong_audience",
-      "event": "lifetime_too_long"
+      "event": "lifetime_too_long",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "lifetime_too_long"
     },
     {
       "name": "event without the claim event",
@@ -712,7 +995,9 @@
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with a binding that is no name",
@@ -733,17 +1018,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "Shop!"
+          "binding": "Shop!",
+          "subscription": "orders.created",
+          "body_sha256": "5f99536307d5c185088c2e7a7a376151b8edd5d9b2d0086e840c8d95c0a0e049"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtYmluZGluZy10aGF0LWlzLW5vLW5hbWUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoiU2hvcCEifX0",
-        "5sEbad7lNY1Ajx4Zhwl8jYx1yj0OlYejr6j6oPb2gA5L0JQFSNFn_TNJ5iT5Ep2ZEJvRC91Z1AUa3jt4T2qBBg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtYmluZGluZy10aGF0LWlzLW5vLW5hbWUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoiU2hvcCEiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiNWY5OTUzNjMwN2Q1YzE4NTA4OGMyZTdhN2EzNzYxNTFiOGVkZDVkOWIyZDAwODZlODQwYzhkOTVjMGEwZTA0OSJ9fQ",
+        "yFngRPo5PlOwQ3qGrfd2z2CmfnGHHhFSB-NX4bDPyJ58giSMvhznUWnyDnSRmjHEMzelQIES4hIfqicuLMIgDQ"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"Shop!\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with an API",
@@ -764,18 +1053,22 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         },
         "api": "orders"
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWFuLUFQSSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn0sImFwaSI6Im9yZGVycyJ9",
-        "frzjNTCrRDQQPAF8MEorZinkUZpbgyAet8b8xgsL0hNE8Sot5ogt0LhgS44uGfrcleZkAZ_ZJpwaalco7840Cg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWFuLUFQSSIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifSwiYXBpIjoib3JkZXJzIn0",
+        "AbQTcu-2jtQe756QviNjJs2jo2o8kIRlnV2B5S3HxdgQjLyG0ySkIbIfJ9eP4pUMP6eOKr7-su23Bsj2vnToBw"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with scopes",
@@ -796,7 +1089,9 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         },
         "scopes": [
           "orders.read"
@@ -804,12 +1099,14 @@
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXNjb3BlcyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIn0sInNjb3BlcyI6WyJvcmRlcnMucmVhZCJdfQ",
-        "_jIio4Zk8Q9XN_P4Ni_viQqIc1jtdOhqxUPGVSLNU4bmuBMPcVgrAU6lUiG-DqqDBDDlEoD-4L3pkDCzRVoGBw"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLXNjb3BlcyIsImV2ZW50Ijp7ImlkIjoiMDE5NGExYzItM2IwMC03Y2MxLTlhNGItMWYyZTNkNGM1YjgwIiwidG9waWMiOiJvcmRlcnMuY3JlYXRlZCIsImJpbmRpbmciOiJzaG9wIiwic3Vic2NyaXB0aW9uIjoib3JkZXJzLmNyZWF0ZWQiLCJib2R5X3NoYTI1NiI6ImI0ODg4YmNlYzNmMjBlZWU2MGE2YjY3NmI5OTE1YjY5YmY0ZGQzNjE0MzRmOTk2NzQwZDEyZTRlZGQxN2NiOWQifSwic2NvcGVzIjpbIm9yZGVycy5yZWFkIl19",
+        "56WVPWwxmipIMpKMGEfaey7ZlIMKFXpV9zS-aucpHH5Q5HD-M4ZoJYynGk3kjGhwzCyBuh8_0FRYAbgGwY4cDQ"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with a chain",
@@ -830,7 +1127,9 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         },
         "chain": [
           "app:0190b6c4-a00d-7cc1-9a4b-00000000000b"
@@ -838,12 +1137,14 @@
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtY2hhaW4iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9LCJjaGFpbiI6WyJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIl19",
-        "YScFfLGFsfhFpKAM-L0trK5VkByCyB5j9BoNqvOxMD-K01LQbYp6GrALVkq4gv82AQIZIipSc5gz2n2A6FeuBg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC13aXRoLWEtY2hhaW4iLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn0sImNoYWluIjpbImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0wMDAwMDAwMDAwMGIiXX0",
+        "hLmLdBel0PqaeGwgppJwHpYKgphM4ir7TP9LliDvjIjnHfxKGLTB83qQUiMECTtCZNu0ukDW4ICT1LzSMgUNAQ"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with a role",
@@ -866,17 +1167,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciJdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1yb2xlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
-        "y0nZmPvEx_GGjF4lZQjKUtHJi2goO4_bEcp-QZQfhjAROMLjWZv_3TO3MdZJIRsAMC55r_WVmnGrBrsUcPq-BA"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciJdLCJub2RlX3JvbGVzIjp7fSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1yb2xlIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiYjQ4ODhiY2VjM2YyMGVlZTYwYTZiNjc2Yjk5MTViNjliZjRkZDM2MTQzNGY5OTY3NDBkMTJlNGVkZDE3Y2I5ZCJ9fQ",
+        "WdNuuo2_BQto1nzBMxgIWBz8qKzlktfMff_bHzMX3v300FiRVgRrlPt5S66Gn3ucARsZtKBchaE0uvz3AmuqDQ"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event with a node role",
@@ -899,17 +1204,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "b4888bcec3f20eee60a6b676b9915b69bf4dd361434f996740d12e4edd17cb9d"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6eyJkYiI6ImVkaXQifSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1ub2RlLXJvbGUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
-        "EaCi0LVwRx4Hxw1q8EC69k3VIYLgFS3_kEQv8gbsZBvWylU2FxiTNI_5SVrlQ5DPk4NUZ07MtMyMjg_4BhurCA"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJhcHA6MDE5MGI2YzQtYTAwZC03Y2MxLTlhNGItMDAwMDAwMDAwMDBiIiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6eyJkYiI6ImVkaXQifSwiYWN0b3IiOiJldmVudCIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LWV2ZW50LXdpdGgtYS1ub2RlLXJvbGUiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIiwiYm9keV9zaGEyNTYiOiJiNDg4OGJjZWMzZjIwZWVlNjBhNmI2NzZiOTkxNWI2OWJmNGRkMzYxNDM0Zjk5Njc0MGQxMmU0ZWRkMTdjYjlkIn19",
+        "tsyAgGK987MLJeMEdv6IvTO-BpWBs5Gkw6V8LPld0Qlcg3w099yxyDr-bjqMzri3Y4QJ_uShwytaWOHkdjg5Dg"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "event from a person",
@@ -930,17 +1239,21 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created",
+          "body_sha256": "dfcc6029595e114962206a1e442f740ac852e6715ad8e337d75d30f039cdb10e"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mcm9tLWEtcGVyc29uIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AifX0",
-        "Qugl6rkMYhth7MV7VEkIwBPcVr36KuXaaSz1mKoMLugn9cyoV_eA7UDxvnZj2NjuWYikhy-Vkv_-Bs6z3wjHCg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbXSwibm9kZV9yb2xlcyI6e30sImFjdG9yIjoiZXZlbnQiLCJpYXQiOjE3NjIzNzk5OTAsImV4cCI6MTc2MjM4MDA1MCwianRpIjoidi1ldmVudC1mcm9tLWEtcGVyc29uIiwiZXZlbnQiOnsiaWQiOiIwMTk0YTFjMi0zYjAwLTdjYzEtOWE0Yi0xZjJlM2Q0YzViODAiLCJ0b3BpYyI6Im9yZGVycy5jcmVhdGVkIiwiYmluZGluZyI6InNob3AiLCJzdWJzY3JpcHRpb24iOiJvcmRlcnMuY3JlYXRlZCIsImJvZHlfc2hhMjU2IjoiZGZjYzYwMjk1OTVlMTE0OTYyMjA2YTFlNDQyZjc0MGFjODUyZTY3MTVhZDhlMzM3ZDc1ZDMwZjAzOWNkYjEwZSJ9fQ",
+        "7O8m3Ev18uPk73zHEFuJc3LQDFPkUgWNMAMtBjwFl1HkQLJiiAlUU5zJWgY2ADomVzBmlPqSoQG5PjBdTwPHCQ"
       ],
       "live": "unknown_actor",
       "preview": "wrong_audience",
-      "event": "bad_claims"
+      "event": "bad_claims",
+      "body": "{\"id\":\"0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80\",\"topic\":\"orders.created\",\"binding\":\"shop\",\"source\":\"pairwise:6f2c9a81d4\",\"at\":\"2026-12-22T10:00:00Z\",\"actor\":\"app:0190b6c4-a00d-7cc1-9a4b-00000000000b\",\"on_behalf_of\":null,\"attempt\":1,\"replay\":false,\"data\":{\"order\":\"A-1042\",\"total_cents\":1990}}",
+      "received": "bad_claims"
     },
     {
       "name": "call of an API",
@@ -1022,13 +1335,14 @@
         "event": {
           "id": "0194a1c2-3b00-7cc1-9a4b-1f2e3d4c5b80",
           "topic": "orders.created",
-          "binding": "shop"
+          "binding": "shop",
+          "subscription": "orders.created"
         }
       },
       "parts": [
         "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6IjRYMU4yZUhONmxBN1lfYXVCY040QnJ4cC02YmFDUUZ5MVFjUEpuczctNFEifQ",
-        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciIsImFwcHJvdmVyIl0sIm5vZGVfcm9sZXMiOnsiZGIiOiJlZGl0In0sImFjdG9yIjoidXNlciIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LXZpc2l0b3ItZXZlbnQiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCJ9fQ",
-        "RN7qA40n6v1160yaKKqS1teY06lzdmPzqrJbE93-HpJ0BtizLUztVscAjUh840RWzfLPi8cWv5eoJzmr9AGADg"
+        "eyJpc3MiOiJodHRwczovL3J1dW0uZXhhbXBsZSIsImF1ZCI6ImFwcDowMTkwYjZjNC1hMDBkLTdjYzEtOWE0Yi0xZjJlM2Q0YzViN2QiLCJ0eXAiOiJhcHBfdXNlciIsImVudiI6ImxpdmUiLCJzdWIiOiJwYWlyd2lzZTo2ZjJjOWE4MWQ0IiwidGVuYW50IjoiYWNtZSIsInJvbGVzIjpbIm1lbWJlciIsImFwcHJvdmVyIl0sIm5vZGVfcm9sZXMiOnsiZGIiOiJlZGl0In0sImFjdG9yIjoidXNlciIsImlhdCI6MTc2MjM3OTk5MCwiZXhwIjoxNzYyMzgwMDUwLCJqdGkiOiJ2LXZpc2l0b3ItZXZlbnQiLCJldmVudCI6eyJpZCI6IjAxOTRhMWMyLTNiMDAtN2NjMS05YTRiLTFmMmUzZDRjNWI4MCIsInRvcGljIjoib3JkZXJzLmNyZWF0ZWQiLCJiaW5kaW5nIjoic2hvcCIsInN1YnNjcmlwdGlvbiI6Im9yZGVycy5jcmVhdGVkIn19",
+        "P5opDut3u0XNQVtwEo3JjsQLdzVT_TrCBEcf9JUx8auc-u88mep3pBTqwWgXwOww4DBzfVFB3djpEEZy0fwyDQ"
       ],
       "live": "accept",
       "preview": "wrong_audience",

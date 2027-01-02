@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing), **card R-6c** (delivery), **card R-6d1** (dead letters, redelivery and replay) **and card R-6f1** (the SDK). The switch is off. Sections 14 to 20 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing), **card R-6c** (delivery), **card R-6d1** (dead letters, redelivery and replay), **card R-6f1** (the SDK) **and card EVTBIND** (the token covers the body and the subscription). The switch is off. Sections 14 to 21 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -254,8 +254,8 @@ Topics in the first version: `node.created`, `node.copied`, `version.created`, `
   (`nodes.revision`). The journal's `seq` is not sent. It counts all changes of the workspace, so an app that may see one
   folder could measure how busy the rest is.
 - Headers: `Ruum-User` (60 s, signed by the core), `Ruum-Request-Id`, `traceparent` (the publisher's trace).
-- **The token has `actor: event`**, `sub: app:<publisher>` or `platform:ruum`, and a claim `event` with ID, topic
-  and binding. It has no `api` and no `scopes`. With `actor: app` an event would look like a direct call from the publisher.
+- **The token has `actor: event`**, `sub: app:<publisher>` or `platform:ruum`, and a claim `event` with ID, topic,
+  binding, subscription and the SHA-256 of the body (the last two: section 21). It has no `api` and no `scopes`. With `actor: app` an event would look like a direct call from the publisher.
   A receiver that checks `sub` and scopes could then run an API action for it. The contract already says
   that an unknown actor counts as anonymous, so an old SDK gives it no more than a visitor. `roles` is empty and
   `node_roles` is `{}` (both are required claims). `exchangeAppUserToken` refuses it already (`api.rs:568`).
@@ -931,7 +931,8 @@ Work:
    replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
 4. The warning at 80 % of the storage must reach a person of the space, not only a log of Ruum.
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
-6. ~~The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.~~ Built: section 20. Still to do: the token covers the content of the event too (EVTBIND).
+6. ~~The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.~~ Built: section 20.
+   ~~The token covers the content of the event and its subscription.~~ Built: section 21.
 7. A look at the keeper of always-on apps: its sandboxes take places too. (The stop signal is joined with SERVSAFE since run 59.)
 8. The shares of the places for a delivery need a second look before the switch goes on, with the measurement (R-6d2, R-6g).
 9. Done (R-6d1): a person sees a count by reason for each subscription, also of the four kinds of dead letters that have no record. Nobody is told without looking: that is R-6d2.
@@ -992,8 +993,8 @@ Code: `sdk/node/packages/app/src/events.ts` (`events.publish`, `events.receive`)
 | Subject | This page | Built |
 |---|---|---|
 | The token of an event in the other helpers | not named | `verify`, `withRuumUser` and `ruumUser` refuse it (`unknown_actor`), also in an app that set `allowUnknownActors`. Only `events.receive` takes it |
-| What the token binds | ID, topic and binding | `events.receive` compares ID, topic, binding, `source` with `sub`, and `on_behalf_of`. The next card (EVTBIND) makes the token cover the content too: **needed before the switch goes on for people** |
-| One subscription, one helper | not named | `events.receive` needs the binding and the topic of the entry, so it refuses an event of another subscription before it reads the body |
+| What the token binds | ID, topic and binding | Since card EVTBIND also the whole body and the subscription: section 21. `events.receive` still compares ID, topic, binding, `source` with `sub`, and `on_behalf_of` with the body |
+| One subscription, one helper | not named | `events.receive` needs the binding and the topic of the entry, so it refuses an event of another subscription before it reads the body (also one whose pattern matches the same topic: section 21) |
 | "Never again" | 3.6 has no such answer | Every answer but `2xx` is tried again. So `DropEventError` answers `204`: Ruum counts the event as delivered, and only the app's own log knows better. An answer of its own (for example `422` ends as a dead letter at once) would show it to a person |
 | An error of the author's code | a failure | `500` without a body. The SDK logs nothing; `onFailure` gives the error to the author |
 | A repeat of a publish | the author's work | With a key the SDK sends at most 3 times, after a `503`, another server error or no answer, and waits at most 5 s between two (provisional). Without a key it sends once. When one try may have stored the event, the error says `unknown`, also if a later try is refused |
@@ -1001,3 +1002,21 @@ Code: `sdk/node/packages/app/src/events.ts` (`events.publish`, `events.receive`)
 | The example | a gallery example | In `gallery/reference/`, not a template: the gallery checks each template at the start of the server, and a manifest with `events` is refused while events are off |
 | Events in dev mode | not named | Not possible: dev mode has the settings of a preview, and only live apps get events |
 | The warning at 80 % of the storage | R-6d2 or R-6f1 (section 17) | Not here: the SDK does not know it. It stays with R-6d2 |
+
+## 21. As built: what the token of an event covers (card EVTBIND)
+
+Code: `EventBody::sha256` and `Signer::request` in `crates/ruum-core/src/apps/events/delivery.rs`, `events.receive` and
+`UserTokenVerifier.verifyEvent` in the SDK. The contract: `contracts/apps/user-token.schema.json` and `contracts/apps/README.md`. No migration.
+Events are on nowhere, so the token changed without an older form beside it: a receiver refuses a token without the two new claims.
+
+| Subject | Built | Why |
+|---|---|---|
+| The body | `event.body_sha256`: the SHA-256 of the exact bytes, 64 lowercase hexadecimal digits | Who holds a fresh token (60 s) could send other content under its ID. Now the token is good for one body only. Hexadecimal, because an author in any language can compare it |
+| One place | `Signer::request` makes the body, and the token from that body. The runtime API passes both on and changes neither | The digest and the bytes cannot differ. A test compares them after the way over HTTP |
+| Each try | Has its own body (`attempt`, `replay`) and so its own digest | A token of the first try is no good for the second one |
+| The subscription | `event.subscription`: the `topic` of the entry in `app.yaml`, letter for letter, also a pattern | The app compares it with its own manifest. It does not know the ID of a subscription, and that ID changes when a binding ends and comes back. Binding and topic together name one entry, because a deploy refuses the same pair twice |
+| The order in the SDK | Token, subscription, limit of the body, digest in constant time, then `JSON.parse`, then the fields | Nothing that Ruum did not sign is parsed |
+| What the author hears | `no_body_digest` (`401`), `wrong_subscription` and `body_changed` (`403`), in `onFailure` | Each names what is wrong, and never a value, the token or a digest |
+
+What it does not do: who can read a request can send the same request again within the 60 s, token and body unchanged. The receiver
+drops it by the `id`, as every repeat. The depth of a loop (section 7) is still not built.

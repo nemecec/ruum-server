@@ -14,6 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use ruum_core::apps::events::delivery::wire::EventBody;
 use ruum_gateway::token::{UserClaims, UserTokenSigner};
 use serde_json::{Value, json};
 
@@ -75,6 +76,10 @@ fn the_gateway_signs_the_sdk_vectors_byte_for_byte() {
         "event for another app",
         "event for a preview",
         "expired event",
+        // Card EVTBIND.
+        "event with one byte changed",
+        "event of another subscription",
+        "event without a digest",
         "call of an API",
         "scheduled job",
     ] {
@@ -127,6 +132,42 @@ fn the_gateway_signs_the_sdk_vectors_byte_for_byte() {
         }
     }
     assert!(signed >= 13, "the gateway signed {signed} vectors");
+}
+
+/// Card EVTBIND: the core makes the digest of a body as the SDK reads it. The SDK's tests send the same bodies
+/// with the same tokens to `events.receive`.
+#[test]
+fn the_core_makes_the_digest_that_the_sdk_expects() {
+    let f = file();
+    let (mut same, mut changed, mut none) = (0, 0, 0);
+    for v in f["vectors"].as_array().expect("vectors") {
+        let Some(body) = v["body"].as_str() else {
+            continue;
+        };
+        let name = v["name"].as_str().expect("name");
+        let digest = EventBody(body.to_owned()).sha256();
+        let signed = &v["claims"]["event"]["body_sha256"];
+        match v["received"].as_str().expect("received") {
+            "body_changed" => {
+                assert!(signed.is_string(), "{name}");
+                assert_ne!(*signed, digest, "{name}");
+                changed += 1;
+            }
+            "no_body_digest" => {
+                assert_ne!(*signed, digest, "{name}");
+                none += 1;
+            }
+            _ if v["claims"]["event"].is_null() => {}
+            _ => {
+                assert_eq!(*signed, digest, "{name}");
+                same += 1;
+            }
+        }
+    }
+    assert!(
+        same >= 5 && changed == 2 && none == 2,
+        "{same} {changed} {none}"
+    );
 }
 
 #[test]
