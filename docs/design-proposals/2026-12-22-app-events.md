@@ -817,7 +817,7 @@ delivers yet. The server calls only the clean-up, the erasure of people and the 
 | Backlog of 10,000 | the event starts as a dead letter | It does, and as every dead letter it holds its event. The storage cap covers it |
 | The cap of the platform (2 GiB) | a cap | The sum over all tenants is read at most every 10 s, so it is not exact. The cap of a tenant is exact |
 | A lease that runs out | the delivery goes back | When it was started, it counts as a failure (`lease_ran_out`), so an event that always stops its server becomes a dead letter |
-| Journal retention and `last_seq` | R-6e | Not built. A subscription to a node has its place in the journal already |
+| Journal retention and `last_seq` | R-6e | Built by R-6e (section 22). A subscription to a node has its place in the journal already |
 | The warning at 80 % | a warning | Not built: R-6b3 or R-6c, together with the publish |
 
 Measured on 2026-12-29 on the build server (shared with other builds, a test build without optimization, Postgres 17 in a container) with 1,000,000 deliveries
@@ -850,7 +850,7 @@ Nothing publishes or delivers yet, and no server turns the switch on. With the s
 | The repair | under the live switch | The comparison runs without the switch; only a difference takes it. A round looks at the apps with a binding on the targets of that round, and at 200 apps of each tenant that have a subscription |
 | Scope at the claim and at `start` | checked again (section 7) | Both compare the scope of the event with the scopes in the row, which follow the binding. A claim ends a delivery whose scope the binding lost as a dead letter (`subscription_ended`), at most 20 in one claim. **R-6c must** still ask the binding itself (the tuple, or `view` on the node) before it calls the app |
 | The deploy check | `422` | Also at the publish of a preview, because the other app may have changed since. Not at a rollback: the way back must not depend on another app. An entry that matches nothing then gets nothing. A binding to a database, or to an API without events, is `422` too |
-| 20 subscriptions to one topic | `409` at the 21st | Built, hint `too_many_subscriptions`, for topics of apps. Ruum's own events have no such limit yet: R-6e decides |
+| 20 subscriptions to one topic | `409` at the 21st | Built, hint `too_many_subscriptions`, for topics of apps. Ruum's own events: 200 subscriptions in a space (R-6e, section 22) |
 | Names that look like Ruum's own topics | open (section 14) | **Reserved**: a new `events` API may not be named `node` or `version` (`422`, code `api_name_reserved`). A version from before keeps such an API: it has no topics, so it publishes nothing, and a publish of a stored preview and a rollback do not run this check. `http` APIs may have the names, because they make no event |
 | What a person sees before a publish | not named | `getAppDeploymentChanges` has `subscriptions_changed` (binding, topic, and the path before and after). The web page does not show it yet: R-6f2, before the switch |
 | Approvals of agents' publishes | not named | As before: an agent cannot publish a change of subscriptions (`events_need_a_person`). The bound content did not change, so `BOUND_VERSION` stays 5 and requests that wait stay good |
@@ -978,7 +978,7 @@ three actions do not ask for the switch, because a person must be able to see an
 | The rate | not named | They count in the window of new events of the space (`event_rate`). A call is admitted while the window has room and may then overfill it once; then new events and further calls wait for the rest of the minute |
 | How long an app keeps IDs | "now: 30 days" | 30 days, and it is a bound now: 21 days and 7 days of waiting are 28 |
 | The audit entry | one entry with the count | One journal entry on the app in the transaction of the action (`app.events_redelivered`, `_replayed`, `_discarded`): person, subscription, count, and the range of a replay. The audit log shows journal entries, so there is no second one. Nothing changed: no entry. In the changes feed it needs `edit` on the app |
-| What the lists leave out | not named | The content. Dropped deliveries. Every delivery of Ruum's own events (`source: node`), and its counts: R-6g makes them, and must first check that the person sees the file. `state` and `paused_until` are shown for them too, and a pause says that at least 5 events came: R-6g must look at that as well |
+| What the lists leave out | not named | The content. Dropped deliveries. Every delivery of Ruum's own events (`source: node`), and its counts. A pause says that at least 5 events came, so it is shown only to who sees the file or folder (R-6e, section 22) |
 | Dead letters without a record | 18: a count | `dead_reasons` of `listAppEventSubscriptions`: a count by reason, with `expired`, `backlog_full`, `lease_ran_out` and `subscription_ended` |
 | Ended subscriptions | not named | Shown while they have rows. Redeliver and replay are `409`; discard works. An app in the trash is the same |
 
@@ -987,3 +987,39 @@ three actions do not ask for the switch, because a person must be able to see an
 **For the owner.** One person with `manage` on one app can fill the minute of the space with a replay of 10,000 events, and then the publishers of
 the space wait for the rest of it. It needs a person and is in the audit log. A window of its own for replays ends that. It needs a column, so R-6d2 makes it, before the switch goes on (point 2 of the
 list in section 18).
+
+## 22. As built: R-6e (Ruum's own events; card EVTE)
+
+Code: `crates/ruum-core/src/apps/events/nodes.rs` (the reader of the journal), `nodes.rs` of both stores, `delivery/nodes.rs` (what one app
+gets), and `left_folder` in `journal/feed.rs`. Migration 0112 adds one index. The switches stay off; without the switch of events nothing is read.
+
+| Subject | This page | Built |
+|---|---|---|
+| The file path | no new write | The same. The reader takes no lock that a change of a file needs. A test locks the tables of the events and uploads files at the same time |
+| The reader | a bounded round | Every server runs it once a second: at most 500 tenants in a round, 4 at a time, 3 s for each, 1,000 journal entries for each page. Two servers may read the same page. Only one of them moves the subscription |
+| One read for all subscriptions of a tenant | once | Once for all subscriptions that stand at the same place. One that is behind has its own pages, so it does not slow the others |
+| The stop at 1,000 waiting | until there is room | It goes on when 500 or fewer wait |
+| The storage | not named | The deliveries of Ruum's own events take at most a quarter of the event storage of a space. The oldest delivered ones go first. When there is still no room, the subscription waits in the journal |
+| The number of subscriptions | R-6e decides | At most 200 to files and folders in a space: `409`, hint `too_many_subscriptions` |
+| Journal retention | must be reported | The reader goes on at the oldest entry that is there, and writes an error into the log of the server with both places |
+| The right | asked at the delivery | Asked at the start, after the wake, and once more before the connection. At the last look the state must still be the one in the body. If it changed, the delivery starts again with the new state, and the try does not count |
+| A node that left | `gone: true` | For a trash and a move. The old parent must be in the folder now and must have been there just before the change. So a folder that is moved in tells nothing about what left it before. If the journal does not show this any more, the event is dropped |
+| A new or renamed node that left before the delivery | not named | Dropped. Its move still comes, as `gone` |
+| `parent_id` of the bound folder itself | only inside the target | Left out |
+| The ID of the event | from tenant, `seq` and `at` | A hash with the key of the tenant |
+| The circle | "an app cannot write files" | An app can hold the key of an agent, and a later card lets apps write. So an app gets **no event of a change that it made itself** |
+| Logs of the app | not named | One record for each try for which the app was called. Nothing about events that it did not get |
+| Lists and counts | not before the check | They leave out all events of files and folders, also delivered ones |
+| Redeliver, replay, discard | not named | They work for these events too. The person also needs `view` on the file or folder, else `403`. They take only events for which the app was called |
+
+Measured in a test on the build server: 50,000 new files were read for two subscriptions in 15 s. This is no measurement of production.
+
+**Limits that stay:**
+
+- A circle through an agent, a person or a second app is not found. It is bounded: each subscription has one request at a time and at most 1,000
+  waiting events, and the writes have the limits of the API. To stop such a circle, the journal must know which event caused a change. That is a
+  card of its own, and it comes before apps may write files.
+- Dead letters of these events use the quarter of the storage until they are deleted or 14 days old. If they fill it, the other subscriptions to
+  files and folders of the space wait.
+- The release order of section 18 holds: every server needs this code before the switch goes on. A runtime API of an older release gets no address
+  for these events.

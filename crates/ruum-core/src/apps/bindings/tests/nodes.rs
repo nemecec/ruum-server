@@ -387,6 +387,45 @@ async fn the_app_hears_only_of_what_it_sees_at_the_delivery() {
     );
 }
 
+/// Another binding of the app to the place where a file went is another matter: the event is of the folder
+/// of its own binding.
+#[tokio::test]
+async fn a_file_that_left_is_gone_also_when_the_app_sees_its_new_place() {
+    let d = deliveries().await;
+    let w = &d.e.w;
+    let (s, m) = (&w.s, w.m());
+    let bindings =
+        to_folder(w.docs) + &format!("  other: {{ node: \"node:{}\", role: view }}\n", w.private);
+    let subs = [
+        ("files", "node.created", "/hook"),
+        ("files", "node.moved", "/hook"),
+        ("files", "node.trashed", "/hook"),
+    ];
+    d.e.live(d.e.app, &receiver(&bindings, &subs)).await;
+    let new = folder(s, &m, w.docs, "New").await;
+    d.read().await;
+    move_to(s, &m, new, w.private).await;
+    let (got, refused) = d.all().await;
+    assert_eq!(refused, [NotCalled::NotVisible]);
+    let gone = json!({ "node_id": new, "gone": true });
+    assert_eq!(got["node.moved"][0]["data"], gone);
+    assert_eq!(got.len(), 1);
+    // A change there is none of the folder.
+    s.nodes.trash(&m, new, None).await.unwrap();
+    d.read().await;
+    assert!(d.svc.claim(32).await.unwrap().is_empty());
+    // And one in the folder whose old parent left it before the delivery.
+    let box_ = folder(s, &m, w.docs, "Box").await;
+    let inside = folder(s, &m, box_, "Inside").await;
+    d.all().await;
+    s.nodes.trash(&m, inside, None).await.unwrap();
+    d.read().await;
+    move_to(s, &m, box_, w.private).await;
+    let (got, refused) = d.all().await;
+    assert_eq!(refused, [NotCalled::NotVisible]);
+    assert_eq!(got["node.moved"][0]["data"]["node_id"], json!(box_));
+}
+
 /// Between the request and the connection: another state is another request, and a file that left gives none.
 #[tokio::test]
 async fn a_change_after_the_start_stops_the_request() {
@@ -830,6 +869,7 @@ async fn postgres_changes_at_the_same_time_are_never_skipped(small: sqlx::PgPool
     let want = changes(&pool, t, w.docs, start).await;
     assert_eq!(want.len(), 121);
     assert_eq!(got.into_keys().collect::<HashSet<_>>(), want);
+    pool.close().await;
 }
 
 /// The whole way on Postgres. The same place of another change, as after a restore, is another event.

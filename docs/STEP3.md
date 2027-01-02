@@ -1842,7 +1842,7 @@ published. The limit of one large cell and the classes of children and partition
   least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
   0011-4). **Publishing and delivery are built (cards R-6b3 and R-6c), behind a switch that is off**: with the switch off
   `publishAppEvent` answers `501`.
-  Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
+  Ruum's own events for nodes in a binding's scope come the same way (**built**, card R-6e; section 22 of the design page). **The contract is there** (card
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
   `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five
   operations that show undelivered events and send them again (**built**, card R-6d1; section 19 of the design page). Until the later cards: a node22 app with an `events` API or with `events` stays `409

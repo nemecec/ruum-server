@@ -734,7 +734,7 @@ async fn postgres_the_largest_replay(pool: sqlx::PgPool) {
 }
 
 /// The deliveries of Ruum's own events are in no list and no count, and nothing touches them: how often
-/// something changed in a folder is for those who see it (card R-6g).
+/// something changed in a folder is for those who see it (card R-6e).
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_ruums_own_events_are_not_shown(pool: sqlx::PgPool) {
     let h = postgres(&pool);

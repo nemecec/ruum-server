@@ -22,6 +22,7 @@ use ruum_core::apps::store::{
     Archive, BindingQuery, DeploymentSource, DeploymentState, Environment as RecordEnv,
     NewDeployment, RevokeReason,
 };
+use ruum_core::ids::NodeId;
 use ruum_core::runtime::{Environment, SecretValue, WorkloadIdentity};
 use ruum_runtime_api::core_api::{CoreError, CoreResult};
 use ruum_runtime_api::events::{Deliverer, EventCore, Settings, StopSignal};
@@ -295,10 +296,27 @@ async fn receiver(w: &World, tenant: &str, name: &str, path: &str) -> AppSeed {
         on_behalf_of_user: false,
         delegate: false,
     };
+    let source = EventSource::App {
+        app: shop_of(w, tenant).app,
+        api: "orders".into(),
+        scopes: vec!["read".into()],
+    };
+    listener(w, tenant, name, path, (binding, "orders.created", source)).await
+}
+
+/// A live `node22` app that gets one topic through its only binding.
+async fn listener(
+    w: &World,
+    tenant: &str,
+    name: &str,
+    path: &str,
+    (binding, topic, source): (Binding, &str, EventSource),
+) -> AppSeed {
+    let bound = binding.name.clone();
     let app = w.seed_with(tenant, name, &[binding], "").await.unwrap();
     let mut seed = w.seed(&app).unwrap();
     seed.live = Uuid::now_v7();
-    let subscribes = json!([{ "binding": "shop", "topic": "orders.created", "path": path }]);
+    let subscribes = json!([{ "binding": bound, "topic": topic, "path": path }]);
     let d = NewDeployment {
         image_digest: None,
         id: seed.live,
@@ -331,19 +349,34 @@ async fn receiver(w: &World, tenant: &str, name: &str, path: &str) -> AppSeed {
     let apps = &w.state.services.apps;
     let ctx = World::ctx(seed.tenant, seed.owner);
     apps.store().insert_deployment(&ctx, d).await.unwrap();
+    let source = match source {
+        // The folder that the world made for the binding.
+        EventSource::Node(_) => EventSource::Node(target_of(w, &seed).await),
+        app => app,
+    };
     let wanted = [WantedSubscription {
-        binding: "shop".into(),
-        topic: "orders.created".into(),
-        source: EventSource::App {
-            app: shop_of(w, tenant).app,
-            api: "orders".into(),
-            scopes: vec!["read".into()],
-        },
+        binding: bound,
+        topic: topic.into(),
+        source,
     }];
     let events = &apps.deps().events;
     let n = events.set_subscriptions(seed.tenant, seed.app, &wanted);
     assert_eq!(n.await.unwrap(), 1);
     seed
+}
+
+/// The target of the only binding of an app.
+async fn target_of(w: &World, of: &AppSeed) -> NodeId {
+    let q = BindingQuery {
+        principal: Some(of.app.0),
+        active_only: true,
+        limit: 10,
+        ..BindingQuery::default()
+    };
+    let store = w.state.services.apps.store();
+    let rows = store.list_bindings(of.tenant, &q).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    rows[0].target_node_id
 }
 
 /// Publishes past the HTTP edge and its rates.
@@ -413,6 +446,72 @@ fn answered(status: u16) -> DeliveryEnd {
         status,
         retry_after: None,
     }
+}
+
+/// Card R-6e: a new folder in the bound folder goes to the app over HTTP, and a change between the request and
+/// the connection sends the new state, never the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_the_bound_folder_goes_to_the_app() {
+    let s = scene().await;
+    let w = &s.w;
+    let services = &w.state.services;
+    let hook = Hook::listen(&[OK]).await;
+    let binding = Binding {
+        name: "files".into(),
+        kind: BindingKind::Folder(Vec::new()),
+        on_behalf_of_user: false,
+        delegate: false,
+    };
+    let source = EventSource::Node(NodeId::new());
+    let of = (binding, "node.created", source);
+    let seed = listener(w, "acme", "reader", "/files", of).await;
+    w.rt.upstreams.set(seed.app, &hook.url);
+    let ctx = World::ctx(seed.tenant, seed.owner);
+    let new = ruum_core::nodes::NewNode {
+        parent_id: target_of(w, &seed).await,
+        name: "Plans".into(),
+        kind: ruum_core::nodes::NodeKind::Folder,
+        node_type: None,
+        link: None,
+        on_conflict: ruum_core::nodes::OnConflict::Fail,
+    };
+    let made = services.nodes.create(&ctx, new).await.unwrap().value;
+    let read = ruum_core::apps::events::nodes::read_tenant(services, seed.tenant);
+    read.await.unwrap();
+
+    let replica = Replica::new(w);
+    let changed = not_called(NotCalled::Changed);
+    *replica.core.addresses.lock().unwrap() = Some(Box::new(|n, answer| match n {
+        0 => AddressAnswer::No {
+            reason: NotCalled::Changed,
+        },
+        _ => answer,
+    }));
+    assert_eq!(replica.round().await, [changed]);
+    assert_eq!(hook.hits(), 0);
+    assert_eq!(replica.round().await, [answered(200)]);
+    let got = hook.got().remove(0);
+    assert_eq!(got.line, "POST /files HTTP/1.1");
+    let b = got.json();
+    assert_eq!(
+        (&b["topic"], &b["source"]),
+        (&json!("node.created"), &json!("ruum"))
+    );
+    assert_eq!(
+        (&b["data"]["node_id"], &b["data"]["name"]),
+        (&json!(made.id), &json!("Plans"))
+    );
+    assert!(
+        !got.body.contains(&seed.owner.to_string()),
+        "no ID of the platform"
+    );
+    // Its token opens nothing.
+    let workload = w.token_for(&seed, seed.live, Env::Live);
+    let r = w
+        .exchange(&workload, &got.headers["ruum-user"])
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "the receiver");
 }
 
 /// From `publishAppEvent` to the app over HTTP, with the credential of the runtime API; and what the token of

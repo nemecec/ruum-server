@@ -14,7 +14,7 @@ sides of an app:
 | `user-token.schema.json` | The claims of the `Ruum-User` token that the gateway adds to every request (design 9.4: the design calls the header `Platform-User`). The same token format identifies calls from other apps and partners. |
 | `delegated-token.schema.json` | The claims of the token that `exchangeAppUserToken` returns: the app acts for the signed-in user at `ruum.internal` for 5 minutes (design 9.4). |
 | `binding-token.schema.json` | The claims of the token that `issueBindingToken` returns: the app calls an external API of another app of its tenant through the app gateway, for 60 seconds (design 9.10). |
-| `event.schema.json` | The body of the request that delivers an event to an app, and the fields of Ruum's own events (design 9.10; Ruum's own events are not built yet). |
+| `event.schema.json` | The body of the request that delivers an event to an app, and the fields of Ruum's own events (design 9.10; the delivery is behind a switch that is off). |
 | `../manifests/app.schema.json` | `app.yaml`, the manifest in the deployment archive. |
 
 ## The three origins
