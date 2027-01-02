@@ -892,6 +892,27 @@ npm run dev:server                # proxies the API to the server on 8490 (see w
 For Zitadel sign-in through Vite, start the server with
 `RUUM_OIDC_REDIRECT_URI=http://localhost:5173/auth/callback`.
 
+## Checks (2027-01-01 to 2027-01-12, `main` after the integration of run 59, on the build server)
+
+`main` was `9fc5b9797` (run 58): then `s3/alwayson2` and `s3/evtc` (one commit each), three commits of the integration, `s3/autoback` and `s3/evtf1` (one commit each), and the documentation; linear.
+Conflicts: the keeper of always-on apps (a limit on starts next to the count of a clean stop), the stop of the runtime API, how a stored event is opened, and the page of an app; both sides are kept. **Migrations 0107, 0108 and 0109**, expand only; the files are `0001` to `0109`.
+No new secret, no new dependency, no setting to change. The contract has only additions. Details: `docs/digests/2027-01-12-run59.md`; new backlog rows: `docs/backlog/2027-01-12-run59.md`.
+
+- **ALWAYSON2** (LR-5c): a limit on starts, a way back that is never refused, one order of the locks. Off.
+- **EVTC** (R-6c): the runtime API delivers events to the subscribing apps, with a token for each. Off.
+- **AUTOBACK** (W-3s, W-3e, T-771): only people with an error of the app itself are proof for an automatic rollback; else Ruum suggests it in an issue. On, as the rollback before.
+- **EVTF1** (R-6f1): `events.publish` and `events.receive` in the SDK, with an example. Events stay off.
+- **Integration**: a stopping runtime API waits for its deliveries as for its jobs; the web reads `details.limit`; no render of the charts writes an empty setting; a mutation that hangs fails the check.
+
+Step 3 status after run 59 (`docs/STEP3.md` milestones): of R-6 also R-6c and R-6f1, of the long-running apps LR-5c, of the automatic rollback W-3s and W-3e.
+
+| Tip | Workspace (passed / failed / ignored) | Isolation (memory = Postgres) | Permission matrix | Privacy (memory / Postgres) | Trashed | e2e |
+|---|---|---|---|---|---|---|
+| run 58 (`c8a91d6f`) | 4160 / 0 / 27 | 528 passed | 2768 passed | 103 planned / 53 passed, 50 planned | 112 | browser 392 passed, 2 skipped; smoke 59 |
+| run 59 (`4e35d71e`) | **4210 / 1 / 28** (the one is the flaky test T-742; it passed when run again) | 528 passed | 2768 passed | 103 planned / 53 passed, 50 planned | 112 | browser **392 passed, 2 skipped**; smoke **59** |
+
+- **Mutation check**: all 1905 patterns match. **Not the whole list was run**: 78 of 1905 ran in strict mode, and all were killed: the 42 new or changed ones, and 36 that break a line near a change (the keeper, the automatic rollback, the counts of the gateway, the stop of the runtime API). 24 ran on the build server, 54 on GitHub with the code of the tip (runs 53223134553, 53223143603, 53223153903, 53223166440, 53230157774).
+
 ## Checks (2026-12-31 to 2027-01-11, `main` after the integration of run 58, on the build server)
 
 `main` was `849b77030` (run 57): then `s3/servsafe` (one commit), `s3/alwayson` (two, the generated files apart), `s3/uxwalk2` (one), four commits of the integration, and the documentation; linear.

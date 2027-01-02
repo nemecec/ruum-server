@@ -927,7 +927,7 @@ Work:
    replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
 4. The warning at 80 % of the storage must reach a person of the space, not only a log of Ruum.
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
-6. ~~The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.~~ Built: section 20.
+6. ~~The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.~~ Built: section 20. Still to do: the token covers the content of the event too (EVTBIND).
 7. A look at the keeper of always-on apps: its sandboxes take places too. (The stop signal is joined with SERVSAFE since run 59.)
 8. Many tenants with slow receivers. One tenant holds at most 4 of the 128 places of a replica, each for up to about 160 s, so 32 tenants whose
    apps never listen or answer late stop the delivery for all others. Keep a part of the places for tenants that hold none, or give a tenant
@@ -956,7 +956,7 @@ Code: `sdk/node/packages/app/src/events.ts` (`events.publish`, `events.receive`)
 | Subject | This page | Built |
 |---|---|---|
 | The token of an event in the other helpers | not named | `verify`, `withRuumUser` and `ruumUser` refuse it (`unknown_actor`), also in an app that set `allowUnknownActors`. Only `events.receive` takes it |
-| What the token binds | ID, topic and binding | **Not the content.** The claim `event` has no digest of the body, and nothing in it names `data`, `at`, `actor`, `attempt` or `replay`. `events.receive` compares what there is: ID, topic, binding, `source` with `sub`, and `on_behalf_of`. The next card (EVTBIND) makes the token cover the content too: **needed before the switch goes on for people** |
+| What the token binds | ID, topic and binding | `events.receive` compares ID, topic, binding, `source` with `sub`, and `on_behalf_of`. The next card (EVTBIND) makes the token cover the content too: **needed before the switch goes on for people** |
 | One subscription, one helper | not named | `events.receive` needs the binding and the topic of the entry, so it refuses an event of another subscription before it reads the body |
 | "Never again" | 3.6 has no such answer | Every answer but `2xx` is tried again. So `DropEventError` answers `204`: Ruum counts the event as delivered, and only the app's own log knows better. An answer of its own (for example `422` ends as a dead letter at once) would show it to a person |
 | An error of the author's code | a failure | `500` without a body. The SDK logs nothing; `onFailure` gives the error to the author |

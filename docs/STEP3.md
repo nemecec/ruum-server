@@ -2005,7 +2005,7 @@ published. The limit of one large cell and the classes of children and partition
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (from Ruum's own Postgres, decision
   0011-4). **Publishing and delivery are built (cards R-6b3 and R-6c), behind a switch that is off**: with the switch off
-  `publishAppEvent` answers `501`.
+  `publishAppEvent` answers `501`. The SDK has `events.publish` and `events.receive` (card R-6f1; section 20 of the same page).
   Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
   `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five planned
@@ -2024,7 +2024,8 @@ published. The limit of one large cell and the classes of children and partition
   entry (`app.event_published`; provisional). **`publishAppEvent` is built** (card R-6b3; section 17 of the same page): a `202`
   comes after the commit, one event goes to at most 50 subscriptions, and a preview gets `403`, as does
   a delegated token that carries an agent. Who turns the
-  switch on now sees events accepted and never delivered (`deploy/staging/README.md`, "Events between apps").
+  switch on now gets events delivered, but no page shows a lost one yet: first the list in section 18 of the same page
+  (`deploy/staging/README.md`, "Events between apps").
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
 - Calls between tenants only through external APIs.
@@ -4468,6 +4469,17 @@ Choices of run 58 (SERVSAFE, ALWAYSON, UXWALK2; provisional, `docs/digests/2027-
 - **Names**: a refused name has `details.field` and `details.reason`; a new reason needs its words in `error.name_refused`.
 
 Milestones after run 58: as after run 57, and of the long-running apps LR-5b, behind its setting.
+
+Choices of run 59 (ALWAYSON2, EVTC, AUTOBACK, EVTF1; provisional, `docs/digests/2027-01-12-run59.md`):
+
+- **Migrations 0107** (ALWAYSON2: since when a release waits for its place), **0108 and 0109** (AUTOBACK: the suggestion on a watch, and the people in the counts of the gateway). Expand only: the release before does not read or write the new columns. The next free number is 0110.
+- **ALWAYSON2** (LR-5c): "Always-on apps" above. Every rollback passes, and the app then waits for its place (P-320). The setting stays off until T-793, T-806 and the check on staging are done.
+- **EVTC** (R-6c): section 18 of `docs/design-proposals/2026-12-22-app-events.md` has the rules, the numbers and the list for the switch (question 78).
+- **AUTOBACK** (W-3s, W-3e, T-771): "Automatic rollback as built" above (P-321). A new implementation of `DatabaseEngine` must write `answers`.
+- **EVTF1** (R-6f1): section 20 of the same design page. The copies of the SDK in the gallery come from `npm run vendor`.
+- **A refused plan limit** names itself in `details.limit`; `details.max` is the number.
+
+Milestones after run 59: of R-6 also R-6c and R-6f1 are built, behind the switch; of the long-running apps LR-5c, behind its setting; of the automatic rollback W-3s and W-3e.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
