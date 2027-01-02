@@ -1,5 +1,6 @@
 //! The lists and actions of [`crate::apps::events::resend`] on Postgres. An action takes its locks in the
-//! order of the docs of `apps::events`: the usage row, the subscription, its deliveries, their events.
+//! order of the docs of `apps::events`: the usage row, the row of the app's windows, the subscription, its
+//! deliveries, their events.
 
 use super::super::resend::{
     Acted, Action, BindingStart, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY,
@@ -23,9 +24,11 @@ struct Target {
     now: OffsetDateTime,
 }
 
-/// The tenant's usage row under the lock of an action.
+/// What an action holds under its locks: the bytes that the tenant stores, and the window of what the people
+/// of the app send again.
 struct Usage {
     stored: i64,
+    app: NodeId,
     window: (OffsetDateTime, u32),
 }
 
@@ -34,6 +37,39 @@ fn sum(row: &PgRow) -> Result<u32> {
 }
 
 impl PgEventStore {
+    /// Counts [`RESEND_LOOK`] for a call in the window of the app, in a transaction of its own: so a dry run
+    /// and a call that sends nothing count too, and none holds up a publish of the app while it reads.
+    async fn look(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+        limits: &EventLimits,
+    ) -> Result<std::result::Result<(), Acted>> {
+        let mut tx = self.tenant(tenant).await?;
+        let row: Option<(OffsetDateTime, i32, OffsetDateTime)> = sqlx::query_as(
+            "insert into app_event_rates as r (tenant_id, app_node_id) \
+             select s.tenant_id, s.app_node_id from app_event_subscriptions s \
+             where s.id = $3 and s.tenant_id = $1 and s.app_node_id = $2 \
+             on conflict (tenant_id, app_node_id) do update set resend_count = r.resend_count \
+             returning resend_at, resend_count, clock_timestamp()",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(subscription)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((at, n, now)) = row else {
+            return Ok(Err(Acted::NoSubscription));
+        };
+        match count_many((at, n as u32), limits.resend_rate, now, RESEND_LOOK) {
+            Ok(window) => store_window(&mut tx, tenant, app, window).await?,
+            Err(wait) => return Ok(Err(Acted::RateLimited(wait))),
+        }
+        tx.commit().await?;
+        Ok(Ok(()))
+    }
+
     pub(super) async fn subscriptions_of(
         &self,
         tenant: TenantId,
@@ -182,6 +218,11 @@ impl PgEventStore {
         limits: &EventLimits,
     ) -> Result<Acted> {
         let tenant = ctx.tenant;
+        if !matches!(action, Action::Discard(_))
+            && let Err(refused) = self.look(tenant, app, subscription, limits).await?
+        {
+            return Ok(refused);
+        }
         let dry_run = matches!(action, Action::Replay { dry_run: true, .. });
         let cap = match action {
             Action::Replay { dry_run: false, .. } => limits.bytes(self.total().await?),
@@ -192,8 +233,22 @@ impl PgEventStore {
         let usage = if dry_run {
             None
         } else {
-            let (stored, window, _) = lock_usage(&mut tx, tenant).await?;
-            Some(Usage { stored, window })
+            let (stored, _, _) = lock_usage(&mut tx, tenant).await?;
+            let window: Option<(OffsetDateTime, i32)> = sqlx::query_as(
+                "select resend_at, resend_count from app_event_rates \
+                 where tenant_id = $1 and app_node_id = $2 for no key update",
+            )
+            .bind(tenant)
+            .bind(app)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let never = (OffsetDateTime::UNIX_EPOCH, 0);
+            let window = window.map_or(never, |(at, n)| (at, n as u32));
+            Some(Usage {
+                stored,
+                app,
+                window,
+            })
         };
         let row = sqlx::query(if dry_run {
             "select state = 'active' as active, active_since, app_node_id, binding, topic, \
@@ -311,19 +366,19 @@ async fn discard(
     Ok(Acted::Done { count, more })
 }
 
-/// Stores the window of the publish rate, and what was added to the storage.
-async fn charge(
+/// Stores the window of what the people of the app send again. The windows of new events are not touched.
+async fn store_window(
     tx: &mut Tx,
     tenant: TenantId,
-    added: i64,
+    app: NodeId,
     window: (OffsetDateTime, u32),
 ) -> Result<()> {
     sqlx::query(
-        "update app_event_usage set stored_bytes = stored_bytes + $2, window_at = $3, \
-                window_count = $4 where tenant_id = $1",
+        "update app_event_rates set resend_at = $3, resend_count = $4 \
+         where tenant_id = $1 and app_node_id = $2",
     )
     .bind(tenant)
-    .bind(added)
+    .bind(app)
     .bind(window.0)
     .bind(i32::try_from(window.1).unwrap_or(i32::MAX))
     .execute(&mut **tx)
@@ -366,7 +421,7 @@ async fn redeliver(
         None => return Ok(Acted::BacklogFull),
     };
     ids.truncate(n);
-    let window = match count_many(usage.window, limits.tenant_rate, sub.now, n as u32) {
+    let window = match count_many(usage.window, resend_cap(limits), sub.now, n as u32) {
         Ok(w) => w,
         Err(wait) => return Ok(Acted::RateLimited(wait)),
     };
@@ -381,7 +436,7 @@ async fn redeliver(
     .execute(&mut **tx)
     .await?;
     add_waiting(tx, tenant, subscription, n as u32).await?;
-    charge(tx, tenant, 0, window).await?;
+    store_window(tx, tenant, usage.app, window).await?;
     Ok(Acted::Done {
         count: n as u32,
         more: n < found,
@@ -434,7 +489,7 @@ async fn replay(
     if n > limits.waiting.saturating_sub(sub.waiting) {
         return Ok(Acted::BacklogFull);
     }
-    let window = match count_many(usage.window, limits.tenant_rate, sub.now, n) {
+    let window = match count_many(usage.window, resend_cap(limits), sub.now, n) {
         Ok(w) => w,
         Err(wait) => return Ok(Acted::RateLimited(wait)),
     };
@@ -476,7 +531,8 @@ async fn replay(
     if room(need, cost, freed, false) == Room::Full {
         return Ok(Acted::StorageFull);
     }
-    charge(tx, tenant, cost - freed, window).await?;
+    store_window(tx, tenant, usage.app, window).await?;
+    free_bytes(tx, tenant, freed - cost).await?;
     warn_when_filling(tenant, usage.stored, usage.stored + cost - freed, cap);
     Ok(done)
 }

@@ -43,6 +43,15 @@ ok "error-log: no value in the JSON report"
 out="$(bash "$CHECK" --summarize ruum-egress <"$FIX/egress.txt")"
 has "$out" "COUNT 0" "an empty log is 0"
 
+ALARM='2026-12-01T08:00:09Z ERROR ruum::app_events: alarm: leases of app events ran out value=12 limit=10'
+OTHER='2026-12-01T08:00:09Z ERROR ruum_server: the database went away'
+out="$(printf '%s\n' "$OTHER" "$OTHER" "$ALARM" "${ALARM/ERROR/ WARN}" | RUUM_STAGING_ERRORS_TOP=1 bash "$CHECK" --summarize ruum-server)"
+has "$out" "    ALARM 1  ruum::app_events: alarm: leases of app events ran out"$'\n' "an alarm is listed also when other kinds are more frequent, without its numbers"
+out="$(printf '%s\n' "${ALARM/app_events/other}" "${ALARM/ran out/of kati}" | bash "$CHECK" --summarize ruum-server)"
+lacks "$out" "ALARM"
+lacks "$out" "kati"
+has "$out" "COUNT 2" "a line of another target or without a template is an ERROR line, no alarm"
+
 mkdir -p "$TMP/badjq"
 printf '#!/bin/sh\nexit 3\n' >"$TMP/badjq/jq"
 chmod +x "$TMP/badjq/jq"
@@ -88,6 +97,9 @@ out="$(RUUM_STAGING_ERRORS_MAX=25 run)"; rc=$?
 [[ $rc == 0 && "$out" == *"PASS: 23 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
 out="$(RUUM_STAGING_ERRORS_MAX=99 RUUM_STAGING_ERRORS_LIMIT=200 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a log over the size limit fails (it may be cut)" || bad "error-log: limit ($rc): $out"
+fake "$GW" "echo '$ALARM'"
+out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
+[[ $rc == 1 && "$out" == *"ALARM 1  ruum::app_events"*"FAIL: an alarm was raised"* ]] && ok "error-log: an alarm fails the check under the threshold" || bad "error-log: alarm ($rc): $out"
 fake "$GW" 'exit 1'
 out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a failed read of a previous container fails" || bad "error-log: previous ($rc): $out"

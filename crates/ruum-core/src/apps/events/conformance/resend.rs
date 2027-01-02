@@ -461,7 +461,7 @@ pub(super) async fn the_binding_bounds_what_is_sent_again(h: &Pair) {
 }
 
 /// Redelivery counts in the same rate and queue as new events.
-pub(super) async fn redelivery_counts_like_new_events(h: &Pair) {
+pub(super) async fn redelivery_has_a_budget_of_its_own(h: &Pair) {
     let l = Listener::new(h).await;
     l.ended(4, DEAD).await;
     let ids = l.dead().await;
@@ -476,20 +476,24 @@ pub(super) async fn redelivery_counts_like_new_events(h: &Pair) {
     assert_eq!(l.act_with(&all(), &small).await, done(3, true));
     assert_eq!(l.act_with(&all(), &small).await, Acted::BacklogFull);
     assert_eq!(l.sub().await.waiting, 3);
+    // Three calls and three events.
     let slow = EventLimits {
-        tenant_rate: 3,
+        app_rate: 1,
+        tenant_rate: 1,
+        resend_rate: 3 * RESEND_LOOK + 3,
         ..limits()
     };
     let Acted::RateLimited(wait) = l.act_with(&all(), &slow).await else {
         panic!("three came in this window");
     };
     assert!(wait > Duration::ZERO && wait <= RATE_WINDOW);
-    let p = h.a.publish(&event(l.t, l.shop), &slow).await.unwrap();
-    assert!(matches!(p, Published::RateLimited(_)), "{p:?}");
-    // An ID that does not fit gets the same answer as ever.
     let unfit = l.act_with(&named(&[Uuid::now_v7()]), &slow).await;
-    assert_eq!(unfit, done(0, false));
-    h.age(RATE_WINDOW).await;
+    assert!(matches!(unfit, Acted::RateLimited(_)), "{unfit:?}");
+    // Nothing of it counts as a new event.
+    h.age(RATE_WINDOW / 2).await;
+    let p = h.a.publish(&event(l.t, l.app), &slow).await.unwrap();
+    assert_eq!(subscribers(p), 0);
+    h.age(RATE_WINDOW / 2).await;
     assert_eq!(l.act_with(&all(), &slow).await, done(1, false));
     let counts: Vec<_> = l
         .entries()
@@ -572,7 +576,7 @@ pub(super) async fn a_replay_starts_with_the_subscription(h: &Pair) {
 }
 
 /// A replay counts in the same room, queue and rate as new events; a refused one changes nothing.
-pub(super) async fn a_replay_counts_like_new_events(h: &Pair) {
+pub(super) async fn a_replay_has_a_budget_of_its_own(h: &Pair) {
     let l = Listener::new(h).await;
     // An older event gives room: 1052 bytes. The replay needs 1536.
     l.ended(1, Outcome::Delivered).await;
@@ -601,17 +605,97 @@ pub(super) async fn a_replay_counts_like_new_events(h: &Pair) {
     let seen = h.seen(l.t).await;
     assert!(seen.stored <= before.stored + 1000);
     assert_eq!((seen.events, seen.count(DeliveryState::Waiting)), (3, 3));
-    let slow = EventLimits {
-        tenant_rate: 3,
-        ..limits()
-    };
-    let p = h.a.publish(&event(l.t, l.shop), &slow).await.unwrap();
-    assert!(matches!(p, Published::RateLimited(_)), "{p:?}");
     for event in sent {
         assert_eq!(l.next().await, Some((event, true, 0)));
     }
+    // Three calls and three events.
+    let slow = EventLimits {
+        resend_rate: 3 * RESEND_LOOK + 3,
+        ..limits()
+    };
     let limited = l.act_with(&replay, &slow).await;
     assert!(matches!(limited, Acted::RateLimited(_)), "{limited:?}");
+}
+
+/// The people of one app use up its budget: new events of the space and another app go on.
+pub(super) async fn one_app_does_not_use_up_the_space(h: &Pair) {
+    let one = Listener::new(h).await;
+    let [other] = h.apps(one.t, one.person()).await;
+    h.subscribe(one.t, one.shop, &[other], TOPIC).await;
+    let mut two = Listener {
+        h,
+        t: one.t,
+        shop: one.shop,
+        app: other,
+        id: Uuid::nil(),
+        ctx: one.ctx.clone(),
+    };
+    two.id = two.subs().await[0].id;
+    h.a.publish(&event(one.t, one.shop), &limits())
+        .await
+        .unwrap();
+    for c in h.claim(4).await {
+        h.a.done(&c.lease, Outcome::Delivered).await.unwrap();
+    }
+    h.age(MINUTE).await;
+    let tight = EventLimits {
+        app_rate: 1,
+        tenant_rate: 1,
+        resend_rate: RESEND_LOOK + 1,
+        ..limits()
+    };
+    let replay = last(MINUTE * 5, false);
+    // The other app has a window of its own already, with room for one more call.
+    let count = last(MINUTE * 5, true);
+    assert_eq!(two.act_with(&count, &tight).await, done(1, false));
+    assert_eq!(one.act_with(&replay, &tight).await, done(1, false));
+    let again = one.act_with(&replay, &tight).await;
+    assert!(matches!(again, Acted::RateLimited(_)), "{again:?}");
+    assert_eq!(two.act_with(&replay, &tight).await, done(1, false));
+    let p = h.a.publish(&event(one.t, one.shop), &tight).await.unwrap();
+    assert_eq!(subscribers(p), 2, "the rate of new events is untouched");
+    let p = h.a.publish(&event(one.t, one.shop), &tight).await.unwrap();
+    assert!(matches!(p, Published::RateLimited(_)), "{p:?}");
+}
+
+/// A call that changes nothing counts too: a dry run, one that finds nothing, and one for a subscription that
+/// ended. A discard is free, and the subscription of another app counts for nobody.
+pub(super) async fn a_look_counts(h: &Pair) {
+    let l = Listener::new(h).await;
+    l.ended(1, Outcome::Delivered).await;
+    let two = EventLimits {
+        resend_rate: 2 * RESEND_LOOK,
+        ..limits()
+    };
+    let limited =
+        async |action: &Action| matches!(l.act_with(action, &two).await, Acted::RateLimited(_));
+    for action in [last(DAY, true), all(), last(DAY, false)] {
+        h.age(RATE_WINDOW).await;
+        // The third finds nothing: its event waits already, or it finds no dead letter.
+        assert!(!limited(&action).await, "{action:?}");
+        assert!(!limited(&last(DAY, true)).await);
+        assert!(limited(&action).await, "{action:?}");
+        assert!(limited(&last(DAY, true)).await);
+        assert_eq!(
+            l.act_with(&Action::Discard(Letters::All), &two).await,
+            done(0, false)
+        );
+    }
+    h.age(RATE_WINDOW).await;
+    let foreign = Listener {
+        app: l.shop,
+        ctx: l.ctx.clone(),
+        ..l
+    };
+    for _ in 0..3 {
+        let none = foreign.act_with(&all(), &two).await;
+        assert_eq!(none, Acted::NoSubscription);
+    }
+    h.a.set_subscriptions(l.t, l.app, &[]).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(l.act_with(&all(), &two).await, Acted::Ended);
+    }
+    assert!(limited(&all()).await);
 }
 
 /// Dead letters go for good, also those of a subscription that ended; nothing else does.
@@ -731,6 +815,12 @@ async fn postgres_the_largest_replay(pool: sqlx::PgPool) {
     let seen = h.seen(l.t).await;
     assert!(seen.stored <= stored);
     assert_eq!(seen.count(DeliveryState::Waiting), MAX_REPLAY);
+    // In the same minute, with the real rates: a new event is accepted, and no second replay.
+    let real = EventLimits::of(Plan::Team);
+    let p = h.a.publish(&event(l.t, l.shop), &real).await.unwrap();
+    assert!(matches!(p, Published::Accepted { .. }), "{p:?}");
+    let again = l.act_with(&last(DAY, true), &real).await;
+    assert!(matches!(again, Acted::RateLimited(_)), "{again:?}");
 }
 
 /// The deliveries of Ruum's own events are in no list and no count, and nothing touches them: how often

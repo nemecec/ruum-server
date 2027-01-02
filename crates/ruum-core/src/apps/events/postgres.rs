@@ -2,6 +2,7 @@
 //! [`super`]. Each statement names its tenant; the reads over all tenants (which queue is due, which
 //! leases ran out, whom to erase) run as the system and give only IDs.
 
+mod look;
 mod resend;
 
 use super::*;
@@ -38,6 +39,9 @@ pub struct PgEventStore {
     total_kept: Duration,
     statement_timeout: Duration,
     lock_timeout: Duration,
+    counters: watch::Counters,
+    /// See [`EventStore::take_lost_tries`].
+    lost_tries: Mutex<Vec<LostTry>>,
 }
 
 /// The settled events that a publish removes for room.
@@ -198,7 +202,8 @@ async fn end_try(
     let h = &sub.health;
     sqlx::query(
         "update app_event_subscriptions set failed_events = $3, pauses = $4, looks = $5, \
-                paused_until = $6, waiting = waiting - $7 where tenant_id = $1 and id = $2",
+                paused_until = $6, waiting = waiting - $7, served_at = clock_timestamp() \
+         where tenant_id = $1 and id = $2",
     )
     .bind(lease.tenant)
     .bind(lease.subscription)
@@ -323,6 +328,8 @@ impl PgEventStore {
             total_kept: TOTAL_KEPT,
             statement_timeout: STATEMENT_TIMEOUT,
             lock_timeout: LOCK_TIMEOUT,
+            counters: watch::Counters::default(),
+            lost_tries: Mutex::default(),
         }
     }
 
@@ -391,9 +398,12 @@ impl PgEventStore {
     async fn release_expired(&self, began: Instant) -> Result<()> {
         let mut tx = self.system().await?;
         let rows = sqlx::query(
-            "select tenant_id, subscription_id, id, claim_id from app_event_deliveries \
-             where state = 'leased' and lease_until <= statement_timestamp() \
-             order by lease_until limit $1",
+            "select d.tenant_id, d.subscription_id, d.id, d.claim_id, s.app_node_id, \
+                    d.started_at is not null as started \
+             from app_event_deliveries d \
+             join app_event_subscriptions s on s.tenant_id = d.tenant_id and s.id = d.subscription_id \
+             where d.state = 'leased' and d.lease_until <= statement_timestamp() \
+             order by d.lease_until limit $1",
         )
         .bind(EXPIRED_PER_ROUND)
         .fetch_all(&mut *tx)
@@ -401,6 +411,7 @@ impl PgEventStore {
         tx.commit().await?;
         for row in rows {
             if began.elapsed() >= CLAIM_TIME {
+                self.counters.claim_failed();
                 break;
             }
             let lease = Lease {
@@ -409,15 +420,29 @@ impl PgEventStore {
                 delivery: row.try_get("id")?,
                 claim: row.try_get("claim_id")?,
             };
-            if let Err(e) = self.release(&lease).await {
-                let error = crate::providers::store::error_text(&e);
-                tracing::warn!(tenant = %lease.tenant, error = %error, "a lease of an app event that ran out stays for now");
+            match self.release(&lease).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.counters.lease_ran_out();
+                    // A lease that ran out cannot start any more, so what the search saw still holds.
+                    if row.try_get("started")? {
+                        let (tenant, app) = (lease.tenant, row.try_get("app_node_id")?);
+                        let mut lost = self.lost_tries.lock().unwrap_or_else(|e| e.into_inner());
+                        lost.push(LostTry { tenant, app });
+                    }
+                }
+                Err(e) => {
+                    self.counters.claim_failed();
+                    let error = crate::providers::store::error_text(&e);
+                    tracing::warn!(tenant = %lease.tenant, error = %error, "a lease of an app event that ran out stays for now");
+                }
             }
         }
         Ok(())
     }
 
-    async fn release(&self, lease: &Lease) -> Result<()> {
+    /// Whether the lease was there and ended.
+    async fn release(&self, lease: &Lease) -> Result<bool> {
         let mut tx = self.tenant(lease.tenant).await?;
         if let Some(mut sub) = lock_subscription(&mut tx, lease.tenant, lease.subscription).await?
             && end_try(&mut tx, lease, &mut sub, LEASE_RAN_OUT, true)
@@ -425,8 +450,9 @@ impl PgEventStore {
                 .is_some()
         {
             tx.commit().await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Leases the delivery that is due for the subscription, when it still is. Before it, ends those of
@@ -1194,6 +1220,7 @@ impl EventStore for PgEventStore {
         let mut out = Vec::new();
         for (i, &(tenant, subscription)) in due.iter().enumerate() {
             if i > 0 && began.elapsed() >= CLAIM_TIME {
+                self.counters.claim_failed();
                 next = cut_at(&due, i, next);
                 break;
             }
@@ -1201,6 +1228,7 @@ impl EventStore for PgEventStore {
                 Ok(claimed) => out.extend(claimed),
                 // What is leased already must reach the caller.
                 Err(e) => {
+                    self.counters.claim_failed();
                     let error = crate::providers::store::error_text(&e);
                     tracing::warn!(%tenant, error = %error, "an app event was not claimed; the next round tries again");
                 }
@@ -1695,5 +1723,36 @@ impl EventStore for PgEventStore {
     ) -> Result<super::resend::Acted> {
         self.act_on(ctx, app, subscription, action, starts, limits)
             .await
+    }
+
+    fn counters(&self) -> &watch::Counters {
+        &self.counters
+    }
+
+    fn take_lost_tries(&self) -> Vec<LostTry> {
+        std::mem::take(&mut *self.lost_tries.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn gauges(&self) -> Result<watch::Gauges> {
+        self.read_gauges().await
+    }
+
+    async fn stored(&self, tenant: TenantId) -> Result<i64> {
+        let mut tx = self.tenant(tenant).await?;
+        let stored: Option<i64> =
+            sqlx::query_scalar("select stored_bytes from app_event_usage where tenant_id = $1")
+                .bind(tenant)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(stored.unwrap_or_default())
+    }
+
+    async fn stored_by_app(&self, tenant: TenantId) -> Result<Vec<(NodeId, i64)>> {
+        self.read_stored_by_app(tenant).await
+    }
+
+    async fn warn_filling(&self) -> Result<u32> {
+        self.mail_full_spaces().await
     }
 }

@@ -6,12 +6,12 @@ use super::subscriptions::{Events, events_world, receiver, to_shop};
 use super::*;
 use crate::apps::events::delivery::EventDelivery;
 use crate::apps::events::delivery::wire::{
-    AddressAnswer, AddressQuery, DeliveryDone, DeliveryEnd, DeliveryRef, DoneAnswer, EventRequest,
-    NotCalled, StartAnswer,
+    AddressAnswer, AddressQuery, ClaimQuery, DeliveryDone, DeliveryEnd, DeliveryRef, DoneAnswer,
+    EventRequest, NotCalled, StartAnswer,
 };
 use crate::apps::events::{
-    AppEvents, EventLimits, EventSource, EventStore, PlainEvent, Published as Accepted,
-    WantedSubscription,
+    AppEvents, EventLimits, EventSource, EventStore, LONGEST_LOOK, PlainEvent,
+    Published as Accepted, WantedSubscription,
 };
 use crate::apps::runtime_tokens::KeySet;
 use crate::apps::store::AppStore;
@@ -92,7 +92,7 @@ impl Deliveries {
     }
 
     pub(super) async fn claim(&self) -> Option<DeliveryRef> {
-        let mut all = self.svc.claim(32).await.unwrap();
+        let mut all = self.svc.claim(&ClaimQuery::any(32)).await.unwrap();
         assert!(all.len() <= 1, "one of a subscription");
         all.pop()
     }
@@ -465,7 +465,8 @@ async fn an_app_that_may_not_run_gets_nothing_and_loses_nothing() {
         );
         d.end(&r, not(got)).await;
         assert_eq!(d.claim().await, None);
-        d.pass(HOLD);
+        // The waits grow while nothing changes, up to this.
+        d.pass(LONGEST_LOOK);
         set(Ready, None).await;
     }
     // In the trash after the start: no address.
@@ -479,7 +480,7 @@ async fn an_app_that_may_not_run_gets_nothing_and_loses_nothing() {
         .restore(&m, e.app, Default::default())
         .await
         .unwrap();
-    d.pass(HOLD);
+    d.pass(LONGEST_LOOK);
     let r = d.due().await;
     let got = d.ready(&r).await;
     assert_eq!(body(&got)["attempt"], 1, "no attempt was burned");
@@ -655,14 +656,14 @@ async fn a_lost_or_late_done_holds_nothing() {
     // The replica is gone. Nobody else gets the event while the lease holds.
     let other = EventDelivery::new(&d.e.w.s);
     d.pass(Duration::from_secs(239));
-    assert!(other.claim(32).await.unwrap().is_empty());
+    assert!(other.claim(&ClaimQuery::any(32)).await.unwrap().is_empty());
     d.pass(Duration::from_secs(1));
     assert!(
-        other.claim(32).await.unwrap().is_empty(),
+        other.claim(&ClaimQuery::any(32)).await.unwrap().is_empty(),
         "a failed try waits"
     );
     d.pass(Duration::from_secs(12));
-    let again = other.claim(32).await.unwrap().remove(0);
+    let again = other.claim(&ClaimQuery::any(32)).await.unwrap().remove(0);
     assert_eq!(again.delivery_id, r.delivery_id);
     assert_eq!(d.end(&r, OK).await, DoneAnswer::default(), "late");
     let got = d.ready(&again).await;
@@ -847,11 +848,117 @@ async fn a_tenant_has_four_places() {
         e.live(app, &yaml).await;
     }
     d.order().await;
-    let all = d.svc.claim(u32::MAX).await.unwrap();
+    let all = d.svc.claim(&ClaimQuery::any(u32::MAX)).await.unwrap();
     assert_eq!(all.len(), 4);
-    assert!(d.svc.claim(32).await.unwrap().is_empty());
+    assert!(d.svc.claim(&ClaimQuery::any(32)).await.unwrap().is_empty());
     d.end(&all[0], OK).await;
-    assert_eq!(d.svc.claim(32).await.unwrap().len(), 1);
+    assert_eq!(d.svc.claim(&ClaimQuery::any(32)).await.unwrap().len(), 1);
+}
+
+/// The places that a replica keeps for quiet spaces: a space that holds a delivery gets none of them, and one
+/// that holds none gets one (card R-6d2).
+#[tokio::test]
+async fn a_kept_place_is_only_for_a_space_that_holds_none() {
+    let d = deliveries().await;
+    let w = &d.e.w;
+    let yaml = receiver(
+        &to_shop(d.e.shop, "orders.read"),
+        &[("shop", "orders.created", "/hook")],
+    );
+    for i in 0..3 {
+        let app = w.app_in(&w.m(), w.projects, &format!("Listener {i}")).await;
+        d.e.live(app, &yaml).await;
+    }
+    d.order().await;
+    let kept = ClaimQuery {
+        limit: 32,
+        idle_spaces: true,
+    };
+    let one = d.svc.claim(&kept).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert!(d.svc.claim(&kept).await.unwrap().is_empty());
+    d.end(&one[0], OK).await;
+    assert_eq!(d.svc.claim(&kept).await.unwrap().len(), 1);
+    assert_eq!(
+        d.svc.claim(&ClaimQuery::any(32)).await.unwrap().len(),
+        1,
+        "the third"
+    );
+}
+
+/// What a test run did is in the meters: what the publisher sent once, each try that called the receiver, and
+/// the bytes, each for the app that pays (card R-6d2).
+#[tokio::test]
+async fn the_meters_equal_the_events_tries_and_bytes() {
+    use crate::apps::runtime_api::RuntimeApiService;
+    use crate::apps::runtime_api::wire::{Caller, EventQuery};
+    use crate::usage::{EventUsage, Meter, UsageService};
+    let d = deliveries().await;
+    let e = &d.e;
+    let (s, team) = (&e.w.s, e.w.team.id);
+    let usage = UsageService::new(e.metering.clone(), s.apps.clone());
+    let live = live_of(&e.w, e.shop).await.unwrap();
+    let caller: Caller = crate::apps::jobs::live_caller(team, e.shop, live);
+    let publish = async |key: &str| {
+        let q: EventQuery = serde_json::from_value(json!({
+            "caller": caller, "topic": "orders.created", "content": "{\"n\":1}",
+            "idempotency_key": key,
+        }))
+        .unwrap();
+        RuntimeApiService::new(s).publish_event(&q).await.unwrap();
+    };
+    publish("for nobody").await;
+    e.listens("orders.created").await;
+    for key in ["one", "one", "two"] {
+        publish(key).await;
+    }
+    // Two failures, one success; a look at an app that is not there is no try.
+    d.once(BAD).await;
+    let r = d.due().await;
+    d.end(&r, not(NotCalled::Stopped)).await;
+    d.pass(HOLD);
+    d.once(DeliveryEnd::TimedOut).await;
+    d.pass(HALF_DAY);
+    d.once(OK).await;
+    // The server of this one is gone.
+    d.pass(HALF_DAY);
+    let r = d.due().await;
+    d.ready(&r).await;
+    d.pass(HALF_DAY);
+    d.claim().await;
+
+    // Two events of 7 bytes, sealed with a nonce and a tag, and a row for each and for each delivery.
+    let want = EventUsage {
+        accepted: 2,
+        deliveries: 4,
+        stored_bytes: 2 * (7 + 28 + 512 + 512),
+    };
+    usage.flush().await;
+    let got = usage.app_usage(team).await.unwrap().events;
+    assert_eq!(got, Some(want));
+    let now = crate::now();
+    usage.pass(now).await;
+    usage.pass(now).await;
+    let day = time::Duration::days(1);
+    let rows = e.metering.store.counters(team, now - day, now + day).await;
+    let mut of: Vec<(NodeId, Meter, i64)> = Vec::new();
+    for (c, n) in rows.unwrap() {
+        if c.meter.as_str().starts_with("event_") {
+            match of.iter_mut().find(|o| (o.0, o.1) == (c.app, c.meter)) {
+                Some(o) => o.2 += n,
+                None => of.push((c.app, c.meter, n)),
+            }
+        }
+    }
+    of.sort_by_key(|o| o.1.as_str());
+    let want = [
+        (e.shop, Meter::EventBytes, want.stored_bytes),
+        (e.app, Meter::EventDeliveries, 4),
+        (e.shop, Meter::EventMessages, 2),
+    ];
+    assert_eq!(of, want);
+    s.apps.set_events_enabled(false);
+    assert_eq!(usage.app_usage(team).await.unwrap().events, None);
 }
 
 /// The publisher hears how many get it, not who.

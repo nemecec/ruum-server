@@ -2079,7 +2079,7 @@ mod events {
         let Ok(_slot) = CLAIM_SLOTS.try_acquire() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let claimed = s.claim(q.limit).await;
+        let claimed = s.claim(&q).await;
         answer(
             "the claim of due events",
             claimed.map(|deliveries| ClaimAnswer { deliveries }),

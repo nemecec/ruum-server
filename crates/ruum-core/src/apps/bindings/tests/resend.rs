@@ -5,7 +5,7 @@ use super::deliveries::{BAD, Deliveries, HALF_DAY, HOLD, OK, deliveries, no, not
 use super::subscriptions::{receiver, to_shop};
 use super::*;
 use crate::apps::events::delivery::EventDelivery;
-use crate::apps::events::delivery::wire::{NotCalled, StartAnswer};
+use crate::apps::events::delivery::wire::{ClaimQuery, NotCalled, StartAnswer};
 use crate::apps::events::resend::{
     Acted, Action, AppEventActionResult, AppEventDelivery, AppEventSelection, AppEventSubscription,
     Letters, ListedState, ReplayAppEvents,
@@ -502,7 +502,7 @@ async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
         .unwrap();
     drop(tx);
     assert!(queued > new[0].created_at, "the delivery itself is new");
-    let due = svc.claim(32).await.unwrap();
+    let due = svc.claim(&ClaimQuery::any(32)).await.unwrap();
     assert_eq!(due.len(), 1);
     let old = NotCalled::BeforeBinding;
     assert_eq!(svc.start(&due[0]).await.unwrap(), no(old), "{way:?}");
@@ -515,7 +515,7 @@ async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
     assert!(svc.done(&done).await.unwrap().recorded);
     // The same way with an event of the present binding: it comes.
     publish().await;
-    let due = svc.claim(32).await.unwrap();
+    let due = svc.claim(&ClaimQuery::any(32)).await.unwrap();
     let got = svc.start(&due[0]).await.unwrap();
     assert!(matches!(got, StartAnswer::Ready(_)), "{got:?}");
 }

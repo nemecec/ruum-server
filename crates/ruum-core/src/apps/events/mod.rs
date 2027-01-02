@@ -21,7 +21,11 @@
 //!
 //! [`resend`] (card R-6d1) is what a person sees and does: the lists of subscriptions and deliveries,
 //! the count of dead letters, and redelivery, replay and discard. None of them goes around a check: they
-//! only make deliveries wait, and [`delivery`] asks everything again before each request.
+//! only make deliveries wait, and [`delivery`] asks everything again before each request. What they send
+//! counts in a window of the receiving app, never in the one of new events.
+//!
+//! [`watch`] (card R-6d2) raises the alarms of the platform; the meters of an app are in
+//! [`crate::usage`].
 //!
 //! # Order of locks (Postgres)
 //!
@@ -55,6 +59,7 @@ pub mod postgres;
 pub mod resend;
 pub mod subscriptions;
 pub mod upkeep;
+pub mod watch;
 
 #[cfg(test)]
 mod conformance;
@@ -105,6 +110,15 @@ pub const PAUSE_AFTER: usize = 5;
 pub const FIRST_HOLD: Duration = Duration::from_secs(30);
 /// The longest such wait, and the longest `Retry-After` that is respected.
 pub const LONGEST_HOLD: Duration = Duration::from_secs(3600);
+/// The longest wait for an app that may not get events now (in the trash, suspended, over its cap, or
+/// without its relationship). Such a look costs little, and when the app may run again its events come
+/// within this time.
+pub const LONGEST_LOOK: Duration = Duration::from_secs(600);
+/// What one redelivery, replay or dry run counts in [`EventLimits::resend_rate`] before it reads
+/// anything. So there are at most 20 in a window, also of those that find or send nothing.
+pub const RESEND_LOOK: u32 = 60;
+/// How often the people who run a space are told that its storage of events is over 80 %.
+pub const WARN_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The lease of a claim that was not started.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(150);
 /// The lease of a started delivery.
@@ -117,6 +131,9 @@ pub const BATCH: u32 = 1000;
 /// The deliveries of a scope that the binding lost which one claim ends before it takes one.
 const LOST_PER_CLAIM: usize = 20;
 
+/// The looks that are counted; more change no wait.
+const LOOKS: u32 = 1000;
+
 /// The waits after the first to the ninth failure, in seconds.
 const RETRY_SECS: [u64; MAX_ATTEMPTS as usize - 1] =
     [10, 30, 120, 600, 1800, 3600, 10_800, 21_600, 43_200];
@@ -128,6 +145,9 @@ pub struct EventLimits {
     pub app_rate: u32,
     /// Events of the tenant in [`RATE_WINDOW`].
     pub tenant_rate: u32,
+    /// Events that the people of one receiving app send again in [`RATE_WINDOW`], and [`RESEND_LOOK`]
+    /// for each call. Nothing of it counts in the two rates above.
+    pub resend_rate: u32,
     /// Deliveries that wait for one subscription. The next one starts as a dead letter.
     pub waiting: u32,
     /// The most subscriptions that one event goes to. With more the whole publish is refused, so that
@@ -145,6 +165,7 @@ impl EventLimits {
         Self {
             app_rate: 600,
             tenant_rate: 1200,
+            resend_rate: 1200,
             waiting: 10_000,
             // A deploy allows 20 for a topic; deploys at the same time can pass that by a few. So 50
             // is out of reach in normal use, and bounds the rows and locks of one transaction.
@@ -403,8 +424,11 @@ pub enum Outcome {
         retry_after: Option<Duration>,
     },
     /// The app was not called: no attempt counts. `crashed`: it does not start, so the waits
-    /// double; else (no free place, suspended, in the trash) they stay short.
+    /// double; else (a fault of Ruum) they stay short.
     NotReady { crashed: bool },
+    /// The app may not get it now (in the trash, suspended, over its cap, no relationship): no attempt
+    /// counts, and the waits double up to [`LONGEST_LOOK`].
+    OnHold,
     /// The live manifest has no such subscription any more.
     SubscriptionEnded,
     /// The app may not see the node (any more).
@@ -465,6 +489,14 @@ pub struct Done {
     pub more: bool,
     /// This outcome paused the subscription.
     pub paused: bool,
+}
+
+/// A started delivery whose lease ran out: a try of this app that nobody reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostTry {
+    pub tenant: TenantId,
+    /// The receiving app.
+    pub app: NodeId,
 }
 
 /// The store of app events. Every method but those marked "all tenants" names its tenant.
@@ -587,6 +619,30 @@ pub trait EventStore: Send + Sync {
         starts: &[resend::BindingStart],
         limits: &EventLimits,
     ) -> Result<resend::Acted>;
+
+    /// What this process counted for the alarms ([`watch`]).
+    fn counters(&self) -> &watch::Counters;
+
+    /// The started deliveries whose lease the rounds of this process ended since the last call, for the
+    /// meter of tries.
+    fn take_lost_tries(&self) -> Vec<LostTry>;
+
+    /// The state of the delivery over all tenants, for the alarms: sums only, no name of anybody.
+    async fn gauges(&self) -> Result<watch::Gauges>;
+
+    /// What the tenant stores: the bytes that its cap counts.
+    async fn stored(&self, tenant: TenantId) -> Result<i64>;
+
+    /// The same for each app: the content of its events and [`ROW_BYTES`] for each of them and of their
+    /// deliveries. A delivery of Ruum's own event is its receiver's.
+    async fn stored_by_app(&self, tenant: TenantId) -> Result<Vec<(NodeId, i64)>>;
+
+    /// Queues a mail to the people who run a space whose storage of events is over 80 % of its cap, at most
+    /// once in [`WARN_EVERY`] for each space (all tenants). How many spaces. A store without a mail outbox
+    /// tells nobody.
+    async fn warn_filling(&self) -> Result<u32> {
+        Ok(0)
+    }
 }
 
 // -------------------------------------------------------------------------------------- rules
@@ -645,13 +701,19 @@ fn audit_entry(e: &NewEvent, person: Option<UserId>, subscribers: u32) -> (Conte
     (ctx, entry)
 }
 
+/// 80 % of a cap of storage.
+fn nearly(cap: i64) -> i64 {
+    cap / 5 * 4
+}
+
 /// Whether a publish took the storage of a tenant over 80 % of its cap.
 fn fills_up(before: i64, after: i64, cap: i64) -> bool {
-    let limit = cap / 5 * 4;
+    let limit = nearly(cap);
     before < limit && after >= limit
 }
 
-/// Says once that the storage of a tenant passed 80 % of its cap, and again when it does so again.
+/// Says once that the storage of a tenant passed 80 % of its cap, and again when it does so again. The
+/// people of the space get a mail ([`EventStore::warn_filling`]).
 fn warn_when_filling(tenant: TenantId, before: i64, after: i64, cap: i64) {
     if fills_up(before, after, cap) {
         tracing::warn!(
@@ -790,6 +852,11 @@ fn settle(h: &mut Health, d: &mut Try, outcome: Outcome, now: OffsetDateTime, ji
             h.looks = if crashed { h.looks + 1 } else { 0 };
             h.until = Some(now + wait);
         }
+        Outcome::OnHold => {
+            d.reason = Some("not_ready".into());
+            h.until = Some(now + hold(h.looks).min(LONGEST_LOOK));
+            h.looks = h.looks.saturating_add(1).min(LOOKS);
+        }
         Outcome::Failed {
             status,
             reason,
@@ -858,6 +925,12 @@ fn count_many(
             .max(Duration::from_secs(1)));
     }
     Ok((at, n.saturating_add(more)))
+}
+
+/// The cap for the events of a redelivery or replay, whose own look ([`RESEND_LOOK`]) is in the window
+/// already.
+fn resend_cap(limits: &EventLimits) -> u32 {
+    limits.resend_rate.saturating_add(RESEND_LOOK)
 }
 
 /// Orders the due subscriptions of the tenants that a round visited: the first of every tenant
@@ -1220,6 +1293,22 @@ mod tests {
         );
         assert_eq!(h.until, Some(NOW + FIRST_HOLD));
         assert_eq!((d.attempts, d.state), (0, DeliveryState::Waiting));
+    }
+
+    /// Point 10 of section 18 of the design: an app in the trash is not looked at twice a minute for days.
+    #[test]
+    fn an_app_that_may_not_run_is_looked_at_less_and_less_often() {
+        let (mut h, mut d) = (Health::default(), leased(Uuid::now_v7()));
+        for wait in [30, 60, 120, 240, 480, 600, 600] {
+            settle(&mut h, &mut d, Outcome::OnHold, NOW, 0.0);
+            assert_eq!(h.until, Some(NOW + Duration::from_secs(wait)));
+        }
+        assert_eq!((d.attempts, d.state), (0, DeliveryState::Waiting));
+        h.looks = LOOKS;
+        settle(&mut h, &mut d, Outcome::OnHold, NOW, 0.0);
+        assert_eq!(h.looks, LOOKS);
+        settle(&mut h, &mut d, Outcome::Delivered, NOW, 0.0);
+        assert_eq!(h, Health::default());
     }
 
     #[test]

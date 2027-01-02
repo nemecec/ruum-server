@@ -19,7 +19,8 @@
 //!    gets each event at least once.
 //!
 //! The places of a replica ([`PLACES`]) are for all tenants; the core gives one tenant only a few at a time, so
-//! slow apps of one tenant leave places for the others.
+//! slow apps of one tenant leave places for the others. A quarter of the places is only for spaces that hold no
+//! delivery ([`Settings::reserved`]; card R-6d2): so many busy spaces together do not hold up a quiet one.
 //!
 //! **After the signal to stop** ([`StopSignal`]) it claims nothing, gives back what it did not start, and ends
 //! what it started.
@@ -84,7 +85,7 @@ impl StopSignal {
 /// The core's routes of the delivery.
 #[async_trait]
 pub trait EventCore: Send + Sync {
-    async fn claim(&self, limit: u32) -> CoreResult<Vec<DeliveryRef>>;
+    async fn claim(&self, q: &ClaimQuery) -> CoreResult<Vec<DeliveryRef>>;
     async fn start(&self, r: &DeliveryRef) -> CoreResult<StartAnswer>;
     async fn address(&self, q: &AddressQuery) -> CoreResult<AddressAnswer>;
     async fn done(&self, d: &DeliveryDone) -> CoreResult<DoneAnswer>;
@@ -93,9 +94,8 @@ pub trait EventCore: Send + Sync {
 /// Over the core's internal listener, as the job scheduler and with its credential.
 #[async_trait]
 impl EventCore for HttpJobCore {
-    async fn claim(&self, limit: u32) -> CoreResult<Vec<DeliveryRef>> {
-        let q = ClaimQuery { limit };
-        let a: ClaimAnswer = self.post(CLAIM, ASK_TIMEOUT, &q).await?;
+    async fn claim(&self, q: &ClaimQuery) -> CoreResult<Vec<DeliveryRef>> {
+        let a: ClaimAnswer = self.post(CLAIM, ASK_TIMEOUT, q).await?;
         Ok(a.deliveries)
     }
     async fn start(&self, r: &DeliveryRef) -> CoreResult<StartAnswer> {
@@ -128,6 +128,13 @@ impl Default for Settings {
             connect_limit: delivery::CONNECT_LIMIT,
             answer_limit: delivery::ANSWER_LIMIT,
         }
+    }
+}
+
+impl Settings {
+    /// The places that only spaces without a delivery get.
+    pub fn reserved(&self) -> usize {
+        self.places / 4
     }
 }
 
@@ -195,8 +202,13 @@ impl Deliverer {
 
     /// One round: claims due deliveries and starts a task for each. The tasks (for tests).
     pub async fn round(self: &Arc<Self>) -> CoreResult<Vec<tokio::task::JoinHandle<()>>> {
-        let free = u32::try_from(self.free.available_permits()).unwrap_or(MAX_CLAIM);
-        let limit = free.min(MAX_CLAIM);
+        let free = self.free.available_permits();
+        // With only reserved places left, the core gives one delivery to each space that holds none.
+        let ordinary = free.saturating_sub(self.settings.reserved());
+        let idle_spaces = ordinary == 0;
+        let usable = if idle_spaces { free } else { ordinary };
+        let limit = u32::try_from(usable).unwrap_or(MAX_CLAIM).min(MAX_CLAIM);
+        let query = ClaimQuery { limit, idle_spaces };
         // The places are taken before the claim: so each claimed delivery has one, and `idle` waits also
         // for a claim that is on its way.
         let Ok(mut places) = self.free.clone().try_acquire_many_owned(limit) else {
@@ -205,7 +217,7 @@ impl Deliverer {
         if self.stop.is_stopped() || limit == 0 {
             return Ok(Vec::new());
         }
-        let claimed = self.core.claim(limit).await?;
+        let claimed = self.core.claim(&query).await?;
         if claimed.len() >= limit as usize {
             self.more.notify_one();
         }
@@ -218,7 +230,7 @@ impl Deliverer {
             let me = self.clone();
             tasks.push(tokio::spawn(async move {
                 me.deliver(r).await;
-                let full = me.free.available_permits() == 0;
+                let full = me.free.available_permits() <= me.settings.reserved();
                 drop(place);
                 if full {
                     me.more.notify_one();

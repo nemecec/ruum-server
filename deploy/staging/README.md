@@ -175,6 +175,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `tool.sh bash deploy/staging/ops/restore-test-data.sh` | Monthly restore test of the data cluster ("The data cluster"). |
 | `tool.sh bash deploy/staging/ops/image-gc-check.sh` | Before the kubelets clean images earlier (card OPS-12): every image on every node, except the pinned one, can be pulled again from where it came. Read-only, about 5 minutes; exit 1 on a FAIL, 2 when something could not be read. "Room on the nodes' disks". |
 | `ops/data-cluster-check.sh` | In `status.sh --checks`: the free room of `/var` on every node (backlog O-85), the point at which each kubelet starts to clean images (a NOTE while it is not the committed one) and, with `DATA_CLUSTER=on`, the health of the data cluster, its backups, its disk and its memory limit. |
+| `ops/error-log-check.sh` | In `status.sh --checks`: the ERROR lines of the servers since the last deploy, by kind and without values (card ERR-1). Over 10 is FAIL. One alarm of the events between apps (`ALARM`, card R-6d2) is FAIL too, whatever the number. |
 | `ops/data-app-check.sh` | An app with a database from end to end ("The data cluster", "The test app"). |
 | `ops/check-backup.sh` | Bring-up check (`up.sh --apply` runs it after the platform): a forced WAL switch is archived into the COMPLIANCE-locked bucket and an on-demand base backup completes (code review F-7). |
 

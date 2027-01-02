@@ -16,6 +16,8 @@
 //!   expired). It mints a new token at the send (`invitation_tokens`), so no token is ever
 //!   stored in the outbox; a failed send takes the token back.
 //! - identity notice (card MAIL-1): sends while the account exists.
+//! - the notice that the storage of app events fills up (card R-6d2): sends while the person is an
+//!   owner or admin of the space and holds the address.
 //! - sends; on success sets `sent_at` and clears `payload`. On failure it retries after 1, 5
 //!   and 30 minutes, then every hour, and gives up 24 hours after the row was made
 //!   (`given_up_at`, `payload` cleared).
@@ -33,8 +35,8 @@
 //! invitation row keeps its state), and rate counter windows older than a day.
 
 use super::{
-    IdentityEmailChangedFields, IdentityLinkedFields, IdentityRemovedFields, InvitationFields,
-    IssueRevealFields, ShareFields,
+    EventStorageFields, IdentityEmailChangedFields, IdentityLinkedFields, IdentityRemovedFields,
+    InvitationFields, IssueRevealFields, ShareFields,
 };
 use crate::error::{Error, Result};
 use crate::identity::{email_is, holds_address, secret};
@@ -89,6 +91,10 @@ pub enum Queued {
     IdentityEmailChanged {
         fields: IdentityEmailChangedFields,
     },
+    /// To an owner or admin of a space, who is also the `sender` (card R-6d2).
+    EventStorage {
+        fields: EventStorageFields,
+    },
 }
 
 /// Writes a mail row in the caller's transaction (which has set `ruum.tenant_id`). `sender` is
@@ -116,6 +122,7 @@ pub async fn queue(
         Queued::IdentityEmailChanged { fields } => {
             ("identity_email_changed", None, None, json(fields)?)
         }
+        Queued::EventStorage { fields } => ("event_storage", None, None, json(fields)?),
     };
     sqlx::query(
         "insert into mail_outbox (tenant_id, id, kind, to_email, node_id, invitation_id, \
@@ -228,6 +235,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
                 | "identity_linked"
                 | "identity_removed"
                 | "identity_email_changed"
+                | "event_storage"
         ) {
             set_aside(
                 &mut tx,
@@ -250,6 +258,13 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
                     None => false,
                 }
             }
+            ("event_storage", _, _) => match sender {
+                Some(user) => {
+                    runs_space(&mut tx, tenant, user).await?
+                        && holds_now(&mut tx, sender, &to).await?
+                }
+                None => false,
+            },
             _ => false,
         };
         let Some(payload) = payload.filter(|_| alive) else {
@@ -286,6 +301,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
             Content::IdentityLinked(fields) => fields.render(&to, public_url),
             Content::IdentityRemoved(fields) => fields.render(&to, public_url),
             Content::IdentityEmailChanged(fields) => fields.render(&to, public_url),
+            Content::EventStorage(fields) => fields.render(&to),
             Content::Invitation(i, fields) => {
                 let token = secret::random_secret(INVITATION_PREFIX);
                 sqlx::query(
@@ -354,6 +370,7 @@ enum Content {
     IdentityLinked(IdentityLinkedFields),
     IdentityRemoved(IdentityRemovedFields),
     IdentityEmailChanged(IdentityEmailChangedFields),
+    EventStorage(EventStorageFields),
 }
 
 impl Content {
@@ -384,6 +401,9 @@ impl Content {
             ("identity_email_changed", _, _) => serde_json::from_value(payload)
                 .ok()
                 .map(Content::IdentityEmailChanged),
+            ("event_storage", _, _) => serde_json::from_value(payload)
+                .ok()
+                .map(Content::EventStorage),
             _ => None,
         }
     }
@@ -437,6 +457,19 @@ async fn account_alive(conn: &mut PgConnection, user: Uuid) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (select 1 from users where id = $1 and deleted_at is null)",
     )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The person is still an owner or admin of the space.
+async fn runs_space(conn: &mut PgConnection, tenant: Uuid, user: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from memberships m join users u on u.id = m.user_id \
+         where m.tenant_id = $1 and m.user_id = $2 and m.role in ('owner', 'admin') \
+           and u.deleted_at is null)",
+    )
+    .bind(tenant)
     .bind(user)
     .fetch_one(conn)
     .await?)

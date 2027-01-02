@@ -26,6 +26,7 @@ pub(super) struct Events {
     pub(super) w: World,
     pub(super) events: Arc<MemoryEventStore>,
     pub(super) store: Arc<MemoryAppStore>,
+    pub(super) metering: crate::usage::UsageParts,
     pub(super) shop: NodeId,
     pub(super) app: NodeId,
 }
@@ -40,6 +41,7 @@ pub(super) async fn events_world() -> Events {
     parts.store = store.clone();
     parts.events = events.clone();
     parts.runtime = Arc::new(MemoryDriver::new(registry.clone(), usage.clone()));
+    let metering = parts.metering.clone();
     crate::apps::install(&mut w.s, parts).unwrap();
     w.s.apps.set_node22(Node22 {
         builder: Arc::new(MemoryBuilder::new(registry, usage)),
@@ -56,6 +58,7 @@ pub(super) async fn events_world() -> Events {
         w,
         events,
         store,
+        metering,
         shop,
         app,
     };

@@ -17,6 +17,8 @@ struct Sub {
     created_at: OffsetDateTime,
     waiting: u32,
     health: Health,
+    /// When its last try ended.
+    served_at: Option<OffsetDateTime>,
 }
 
 struct Event {
@@ -46,6 +48,8 @@ struct Rows {
     deliveries: BTreeMap<Uuid, Delivery>,
     window: Option<Window>,
     rates: BTreeMap<NodeId, Window>,
+    /// What the people of a receiving app send again.
+    resends: BTreeMap<NodeId, Window>,
     erased: BTreeMap<UserId, OffsetDateTime>,
     /// The purged apps: this store cannot ask whether an app exists.
     purged: HashSet<NodeId>,
@@ -143,6 +147,7 @@ impl Rows {
             return false;
         };
         (d.claim, d.started) = (None, false);
+        s.served_at = Some(now);
         let paused = settle(&mut s.health, &mut d.state, outcome, now, rand::random());
         if d.state.state != DeliveryState::Waiting {
             s.waiting -= 1;
@@ -157,6 +162,8 @@ pub struct MemoryEventStore {
     tenants: Mutex<BTreeMap<TenantId, Rows>>,
     audit: std::sync::RwLock<Option<Arc<dyn AuditLog>>>,
     journal: Option<Arc<MemoryJournal>>,
+    counters: watch::Counters,
+    lost_tries: Mutex<Vec<LostTry>>,
     /// How many of the next calls of [`EventStore::set_subscriptions`] fail.
     #[cfg(test)]
     pub(crate) fail_sets: std::sync::atomic::AtomicU32,
@@ -386,6 +393,7 @@ impl EventStore for MemoryEventStore {
                         created_at: now,
                         waiting: 0,
                         health: Health::default(),
+                        served_at: None,
                     };
                     rows.subs.insert(Uuid::now_v7(), s);
                 }
@@ -494,7 +502,14 @@ impl EventStore for MemoryEventStore {
                 .map(|(id, d)| (*id, d.started))
                 .collect();
             for (id, started) in ran_out {
+                self.counters.lease_ran_out();
                 if started {
+                    let sub = rows.deliveries.get(&id).map(|d| d.sub);
+                    if let Some(s) = sub.and_then(|s| rows.subs.get(&s)) {
+                        let (tenant, app) = (*tenant, s.app);
+                        let mut lost = self.lost_tries.lock().unwrap_or_else(|e| e.into_inner());
+                        lost.push(LostTry { tenant, app });
+                    }
                     rows.end(id, LEASE_RAN_OUT, now);
                 } else if let Some(d) = rows.deliveries.get_mut(&id) {
                     d.claim = None;
@@ -736,6 +751,7 @@ impl EventStore for MemoryEventStore {
         if !rows.subs.values().any(gone) {
             rows.events.retain(|_, e| !take(e.row.app == app));
             rows.rates.retain(|a, _| !take(*a == app));
+            rows.resends.remove(&app);
         }
         Ok(n)
     }
@@ -794,6 +810,66 @@ impl EventStore for MemoryEventStore {
     ) -> Result<super::resend::Acted> {
         self.act_on(ctx, app, subscription, action, starts, limits)
     }
+
+    fn counters(&self) -> &watch::Counters {
+        &self.counters
+    }
+
+    fn take_lost_tries(&self) -> Vec<LostTry> {
+        std::mem::take(&mut *self.lost_tries.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn gauges(&self) -> Result<watch::Gauges> {
+        let (all, now) = (self.lock(), crate::now());
+        let mut g = watch::Gauges::default();
+        for rows in all.values() {
+            g.stored_bytes += rows.stored();
+            let mut dead = HashSet::new();
+            for d in rows.deliveries.values() {
+                let ended = d
+                    .state
+                    .finished_at
+                    .filter(|_| d.state.state == DeliveryState::Dead);
+                if ended.is_some_and(|at| at > now - watch::DEAD_SPAN) {
+                    dead.insert(d.sub);
+                }
+            }
+            g.dead += dead.len() as u64;
+            for (id, s) in rows.subs.iter().filter(|(_, s)| s.ended_at.is_none()) {
+                g.paused += u64::from(s.health.pauses > 0);
+                let mine = || rows.deliveries.values().filter(|d| d.sub == *id);
+                if mine().any(|d| d.state.state == DeliveryState::Leased) {
+                    continue;
+                }
+                let waits = mine().filter(|d| d.state.state == DeliveryState::Waiting);
+                let Some(next) = waits.map(|d| d.state.next_try).min() else {
+                    continue;
+                };
+                let since = [s.health.until, s.served_at, Some(s.active_since)];
+                let since = since.into_iter().flatten().fold(next, OffsetDateTime::max);
+                let due = Duration::try_from(now - since).unwrap_or_default();
+                g.oldest_due = g.oldest_due.max(due);
+            }
+        }
+        Ok(g)
+    }
+
+    async fn stored(&self, tenant: TenantId) -> Result<i64> {
+        Ok(self.lock().get(&tenant).map_or(0, Rows::stored))
+    }
+
+    async fn stored_by_app(&self, tenant: TenantId) -> Result<Vec<(NodeId, i64)>> {
+        let all = self.lock();
+        let mut apps: BTreeMap<NodeId, i64> = BTreeMap::new();
+        if let Some(rows) = all.get(&tenant) {
+            for (id, e) in &rows.events {
+                let n = rows.deliveries.values().filter(|d| d.event == *id).count();
+                *apps.entry(e.row.app).or_default() +=
+                    e.row.content.len() as i64 + ROW_BYTES * (1 + n as i64);
+            }
+        }
+        Ok(apps.into_iter().collect())
+    }
 }
 
 impl MemoryEventStore {
@@ -804,7 +880,8 @@ impl MemoryEventStore {
             for s in rows.subs.values_mut() {
                 s.active_since -= by;
                 s.created_at -= by;
-                for at in [&mut s.ended_at, &mut s.health.until].into_iter().flatten() {
+                let times = [&mut s.ended_at, &mut s.health.until, &mut s.served_at];
+                for at in times.into_iter().flatten() {
                     *at -= by;
                 }
             }
@@ -822,7 +899,8 @@ impl MemoryEventStore {
                     *until -= by;
                 }
             }
-            for (at, _) in rows.window.iter_mut().chain(rows.rates.values_mut()) {
+            let rates = rows.rates.values_mut().chain(rows.resends.values_mut());
+            for (at, _) in rows.window.iter_mut().chain(rates) {
                 *at -= by;
             }
             for at in rows.erased.values_mut() {

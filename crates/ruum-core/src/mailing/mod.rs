@@ -146,6 +146,20 @@ impl IdentityRemovedFields {
     }
 }
 
+/// The fields of the notice that the stored app events of a space take over 80 % of its room (card R-6d2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventStorageFields {
+    pub space: String,
+    pub stored_bytes: i64,
+    pub cap_bytes: i64,
+}
+
+impl EventStorageFields {
+    pub fn render(&self, to: &str) -> Mail {
+        mail::event_storage_mail(to, &self.space, self.stored_bytes, self.cap_bytes)
+    }
+}
+
 /// The fields of the notice that the address of a known identity changed (card MAIL-1, AUTH-1).
 /// They do not hold the new address: an address of until now can belong to another person.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

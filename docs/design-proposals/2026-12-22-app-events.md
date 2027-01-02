@@ -1,7 +1,7 @@
 # Design: events between apps (R-6) and the rest of the internal gateway (T-255)
 
 > **Status: proposal of 2026-12-22, not decided and not built, except where a decision record says so.** Question 1 is answered: events run in Postgres and NATS goes (decision 0011-4).
-> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing), **card R-6c** (delivery) **and card R-6d1** (dead letters, redelivery and replay). The switch is off. Sections 14 to 19 say where they differ from this page.
+> **Built: cards R-6a1 and R-6a2** (the contract and the texts; card EVT-A), **card R-6b1** (the store), **card R-6b2** (the subscriptions), **card R-6b3** (publishing), **card R-6c** (delivery), **card R-6d1** (dead letters, redelivery and replay) **and card R-6d2** (meters, alarms and budgets). The switch is off. Sections 14 to 20 say where they differ from this page.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an
 > open security fault can be used were left out here; they are in the panel copy.
@@ -924,22 +924,20 @@ commit, while a late sync kept the old subscription active, counts as "after" an
 Work:
 
 1. A web page that shows dead letters (R-6f2). The operations and the command are there (R-6d1, section 19). The web page must also show `subscriptions_changed` before a publish (section 16).
-2. The meters and alarms (R-6d2): the age of the oldest due event, claims that fail, dead letters, records that were lost.
-   And a budget of their own for redeliveries and replays, which counts dry runs too: today one person with `manage` on one app can hold up all
-   publishers of the space, minute after minute (section 19). The test: after a replay of 10,000 events a publish in the same minute is accepted.
+2. Done (R-6d2, section 20): the meters and alarms, and a budget of their own for redeliveries, replays and dry runs.
 3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again. Also with receivers that answer fast: a
    replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
-4. The warning at 80 % of the storage must reach a person of the space, not only a log of Ruum.
+4. Done (R-6d2): the owners and admins of a space get a mail at 80 % of its storage.
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
 6. The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.
 7. The stop signal joined with SERVSAFE, and a look at the keeper of always-on apps: its sandboxes take places too. SERVSAFE comes first: until
    then the process ends 5 s after the signal when no delivery runs, also when a job or a call between apps still goes on.
 8. Many tenants with slow receivers. One tenant holds at most 4 of the 128 places of a replica, each for up to about 160 s, so 32 tenants whose
-   apps never listen or answer late stop the delivery for all others. Keep a part of the places for tenants that hold none, or give a tenant
-   fewer leases while its receivers are slow, and measure how many tenants one person can make (R-6g).
-9. Done (R-6d1): a person sees a count by reason for each subscription, also of the four kinds of dead letters that have no record. Nobody is told without looking: that is R-6d2.
-10. An app that stays in the trash or suspended, over its cap, or without its relationship is looked at each 30 s until the event is 7 days old. Let
-    the wait grow, or end such a delivery earlier (R-6d2, with the measurement).
+   apps never listen or answer late stop the delivery for all others. **Since R-6d2** a quarter of the places is only for tenants that hold none
+   (section 20). Still to do: measure it, and how many tenants one person can make (R-6g).
+9. Done (R-6d1): a person sees a count by reason for each subscription, also of the four kinds of dead letters that have no record. The people of a space are still not told without looking; the alarm of R-6d2 is for those who run Ruum.
+10. Done (R-6d2): an app that stays in the trash or suspended, over its cap, or without its relationship is looked at after 30 s, then less and
+    less often, at least every 10 minutes.
 
 Decisions of the owner:
 
@@ -975,7 +973,7 @@ three actions do not ask for the switch, because a person must be able to see an
 | What can be replayed | delivered events of the last 7 days | The same, when the content is still there and no delivery of the event waits for the subscription. `dry_run` writes nothing and holds no lock |
 | Bounds of one call | not named | 1000 dead letters, 10,000 events. `all` takes the oldest and says `more` |
 | The room | not named | Redelivered and replayed events count in the backlog of the subscription (`429`, hint `event_backlog_full`), and the rows of a replay in the storage of the space (`event_storage_full`); older events make room as in a publish |
-| The rate | not named | They count in the window of new events of the space (`event_rate`). A call is admitted while the window has room and may then overfill it once; then new events and further calls wait for the rest of the minute |
+| The rate | not named | **Since R-6d2** a window of the app itself, never the one of new events (section 20; hint `event_rate`). A call is admitted while the window has room and may then overfill it once; then further calls for this app wait for the rest of the minute |
 | How long an app keeps IDs | "now: 30 days" | 30 days, and it is a bound now: 21 days and 7 days of waiting are 28 |
 | The audit entry | one entry with the count | One journal entry on the app in the transaction of the action (`app.events_redelivered`, `_replayed`, `_discarded`): person, subscription, count, and the range of a replay. The audit log shows journal entries, so there is no second one. Nothing changed: no entry. In the changes feed it needs `edit` on the app |
 | What the lists leave out | not named | The content. Dropped deliveries. Every delivery of Ruum's own events (`source: node`), and its counts: R-6g makes them, and must first check that the person sees the file. `state` and `paused_until` are shown for them too, and a pause says that at least 5 events came: R-6g must look at that as well |
@@ -984,6 +982,43 @@ three actions do not ask for the switch, because a person must be able to see an
 
 **Not built:** the comparison of the live manifest with the rows (the table of section 16, "The deploy record shows it"); it stays for R-6f2.
 
-**For the owner.** One person with `manage` on one app can fill the minute of the space with a replay of 10,000 events, and then the publishers of
-the space wait for the rest of it. It needs a person and is in the audit log. A window of its own for replays ends that. It needs a column, so R-6d2 makes it, before the switch goes on (point 2 of the
-list in section 18).
+**For the owner.** R-6d1 counted a replay in the rate of new events of the space. R-6d2 gave it a window of its own (section 20), so the release
+that turns the switch on must have R-6d2 on every server.
+
+## 20. As built: R-6d2 (meters, alarms and budgets; card EVTD2)
+
+Code: `crates/ruum-core/src/apps/events/watch.rs` (the alarms), `postgres/look.rs` (what they read, and the mails), `resend.rs` of both stores (the
+budget), `crates/ruum-core/src/usage/` (the meters), `crates/ruum-runtime-api/src/events.rs` (the places). Migration `0110_app_event_budgets.sql`,
+expand only. The switches stay off.
+
+| Subject | This page | Built |
+|---|---|---|
+| The budget of redeliveries, replays and dry runs | "a budget of their own" | A window of a minute **for each receiving app**: 1,200 events. Each call costs 60 before it reads anything, also a dry run, a call that finds nothing and one for an ended subscription, so there are at most 20 calls in a minute. A call is admitted while the window has room and may overfill it once, as before. Nothing of it counts in the two rates of new events, and a publish never counts here. Discard is free. The backlog and the storage still bound what is sent again. Over it: `429`, hint `event_rate` |
+| Meter: events accepted | per app and day | `event_messages`, for the publisher: accepted, not repeated, with a subscriber. Without one nothing is stored and nobody pays |
+| Meter: deliveries tried | per app and day | `event_deliveries`, for the receiver: each try that called the app, also a failed one, and a started one whose server never said how it ended. An app that was not called costs nothing |
+| Meter: bytes stored | per app and day | `event_bytes`, for the publisher: a snapshot once a day with the one of the storage. An event is its content, 512 bytes, and 512 bytes for each of its deliveries; all apps together are what the limit of the space counts. A delivery of Ruum's own event counts for its receiver |
+| Where a person sees them | not named | `events` of `AppUsage` (`getTenantAppUsage`): the sums of the month, and the stored bytes now. It is absent while the switch is off |
+| The warning at 80 % | "a warning" | A mail to the owners and admins of the space (at most 20, owners first) whose address their identity provider confirms, at most once in 7 days while it stays over 80 %. The server looks once a minute. It names the space and the numbers, no app and no topic. A person who lost the role before the mail goes out gets none. Only with Postgres: the mail outbox is there |
+| Places | 128 per replica, 4 per tenant | A quarter of them is only for spaces that hold no delivery: with only those left the runtime API asks with `idle_spaces`, and the core gives one delivery to each space that holds none. A core of an older release does not know the word and gives to any space, as before |
+| An app that may not get events now | a look each 30 s | The waits double from 30 s to 10 minutes (an app that crashes: to an hour). An app that comes back gets its events within 10 minutes. A success or a real failure starts the count again. A fault of Ruum and a full server stay at 30 s |
+| Alarms | age, bytes, leases, paused | The table below. One line at the level ERROR of the target `ruum::app_events` whose text begins with `alarm: `, at most once an hour for each alarm and server process. `deploy/staging/ops/error-log-check.sh` fails on one, whatever its threshold. No space, app or topic is in it |
+
+| Alarm | At (provisional, not measured) |
+|---|---|
+| The oldest due delivery had no turn for | 15 minutes |
+| Stored bytes of all spaces | 1 GiB |
+| Paused subscriptions | 10 |
+| Subscriptions with a dead letter in the last hour | 10 |
+| Leases that ran out, in 10 minutes and one process | 10 |
+| Claims that failed, rounds that ran out of time, and leases that could not be ended, in 10 minutes and one process | 5 |
+| Records for the logs of apps that were lost, in 10 minutes and one process | 10 |
+| The state could not be read | 3 looks in a row |
+
+The age counts from the end of the last turn of the subscription: a long backlog that moves raises nothing. Paused and dead letters count by
+subscription, so one broken app raises nothing either.
+
+**Order of the release.** During the rollout a server of the release before counts a replay in the window of new events and does not write
+`served_at`. Neither does harm while the switch is off.
+
+**What stays open.** The numbers are not measured (R-6g). An alarm is a line that the check of the logs finds when somebody runs it; nothing sends it
+to a person yet (backlog ERR1-3).

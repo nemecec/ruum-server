@@ -62,6 +62,7 @@ use crate::telemetry::{
     ATTR_STATUS, ATTR_SUBSCRIBERS, ATTR_TOPIC, Severity, SourceIdentity, StoredAttribute,
     StoredValue,
 };
+use crate::usage::{Charged, Meter, UsageEvent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -112,9 +113,23 @@ pub mod wire {
     pub const DONE: &str = "/events/done";
 
     /// `POST /events/claim`: at most `limit` deliveries.
-    #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ClaimQuery {
         pub limit: u32,
+        /// Only for spaces that hold no delivery now, one for each: the places that a replica keeps for
+        /// them. A core that does not know it gives deliveries of any space.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub idle_spaces: bool,
+    }
+
+    impl ClaimQuery {
+        /// At most `limit` deliveries of any space.
+        pub fn any(limit: u32) -> Self {
+            Self {
+                limit,
+                idle_spaces: false,
+            }
+        }
     }
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -302,9 +317,9 @@ impl NotCalled {
             },
             Self::Stopping => Outcome::GivenBack,
             // Not at once, so that an answer that gets lost each time makes no fast loop.
-            Self::OverLimit | Self::Stopped | Self::NotAllowed | Self::NotClaimed | Self::Error => {
-                Outcome::NotReady { crashed: false }
-            }
+            Self::NotClaimed | Self::Error => Outcome::NotReady { crashed: false },
+            // It can stay so for days.
+            Self::OverLimit | Self::Stopped | Self::NotAllowed => Outcome::OnHold,
         }
     }
 }
@@ -425,18 +440,23 @@ impl EventDelivery {
     }
 
     /// `POST /events/claim`.
-    pub async fn claim(&self, limit: u32) -> Result<Vec<DeliveryRef>> {
-        if !self.s.apps.events_enabled() || limit == 0 {
+    pub async fn claim(&self, q: &ClaimQuery) -> Result<Vec<DeliveryRef>> {
+        if !self.s.apps.events_enabled() || q.limit == 0 {
             return Ok(Vec::new());
         }
         let after = self.claimed.get();
         let round = ClaimRound {
-            limit: limit.min(MAX_CLAIM),
-            tenant_leases: TENANT_LEASES,
+            limit: q.limit.min(MAX_CLAIM),
+            // With one, a space that holds a delivery gets nothing.
+            tenant_leases: if q.idle_spaces { 1 } else { TENANT_LEASES },
             lease: CLAIM_LEASE,
             after,
         };
-        let (claimed, next) = self.store().claim(&round).await?;
+        let claimed = self.store().claim(&round).await;
+        for lost in self.store().take_lost_tries() {
+            meter_events(&self.s, lost.tenant, lost.app, Meter::EventDeliveries).await;
+        }
+        let (claimed, next) = claimed.inspect_err(|_| self.store().counters().claim_failed())?;
         self.claimed.advance(after, next);
         let named = claimed.iter().map(|c| DeliveryRef {
             tenant_id: c.lease.tenant,
@@ -649,6 +669,9 @@ impl EventDelivery {
         let Some(done) = self.store().done(&lease, d.end.outcome()).await? else {
             return Ok(DoneAnswer::default());
         };
+        if !matches!(d.end, DeliveryEnd::NotCalled { .. }) {
+            meter_events(&self.s, lease.tenant, h.app, Meter::EventDeliveries).await;
+        }
         self.record_try(&lease, &h, d, &done).await;
         Ok(DoneAnswer {
             recorded: true,
@@ -882,8 +905,10 @@ fn write<P: Send + 'static>(
     place: Option<P>,
     remarks: Remarks,
 ) {
+    let events = s.apps.deps().events.clone();
     let lost = move |remark, why: String| {
         remarks.give_back(remark);
+        events.counters().record_lost();
         tracing::warn!(
             target: "ruum::app_events", tenant = %source.tenant, app = %source.app, error = why,
             "the record of an event was not written"
@@ -907,6 +932,23 @@ fn write<P: Send + 'static>(
             }
         }
     });
+}
+
+/// Counts one in a meter of events of `app`, which pays for it.
+pub(crate) async fn meter_events(s: &Services, tenant: TenantId, app: NodeId, meter: Meter) {
+    let event = UsageEvent {
+        tenant,
+        app,
+        deployment: None,
+        charged: Charged::App,
+        meter,
+        quantity: 1,
+        at: crate::now(),
+    };
+    if let Err(e) = s.apps.usage().record(event).await {
+        tracing::error!(target: "ruum::app_events", %tenant, %app, meter = meter.as_str(), error = %e,
+            "the use of events is not counted");
+    }
 }
 
 /// The record of an accepted event in the logs of its publisher.

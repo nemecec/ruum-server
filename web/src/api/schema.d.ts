@@ -4563,8 +4563,10 @@ export interface paths {
          *     counted; the answer does not say which. A release that changes the binding, for example by one more
          *     scope, starts a new one: the dead letters from before it stay listed, and can only be discarded.
          *
-         *     `409 conflict` when the subscription has ended or the app is in the trash. The events count in the
-         *     space's rate of new events (`429`, hint `event_rate`), and at most 10,000 events wait for one
+         *     `409 conflict` when the subscription has ended or the app is in the trash. Each call counts as 60
+         *     events, also one that sends nothing, and then the events that it sends, in a rate of 1,200 events a
+         *     minute of the app that receives them (`429`, hint `event_rate`). New events of the space do not
+         *     count there, and what is sent again does not count as new. At most 10,000 events wait for one
          *     subscription (`429`, hint `event_backlog_full`): then `all` sends as many as fit, and
          *     `delivery_ids` none. Writes `app.events_redelivered` when it sent something.
          */
@@ -4605,7 +4607,7 @@ export interface paths {
          *     each delivery.
          *
          *     `409 conflict` when the subscription has ended or the app is in the trash. `429` as for
-         *     `redeliverAppEvents`, and with the hint `event_storage_full` when the storage of the space has no
+         *     `redeliverAppEvents` (a `dry_run` counts as a call too), and with the hint `event_storage_full` when the storage of the space has no
          *     room; then nothing is sent. Writes `app.events_replayed` when it sent something.
          */
         post: operations["replayAppEvents"];

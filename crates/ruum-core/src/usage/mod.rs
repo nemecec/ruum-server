@@ -48,7 +48,7 @@ mod store_tests;
 #[cfg(test)]
 mod tests;
 
-pub use service::{AppUsage, UsageParts, UsageService};
+pub use service::{AppUsage, EventUsage, UsageParts, UsageService};
 
 /// The start of the hour (UTC) of `at`.
 pub fn hour_of(at: OffsetDateTime) -> OffsetDateTime {
@@ -88,14 +88,18 @@ pub enum Meter {
     StorageBytes,
     /// Telemetry bytes ingested and stored (the app; processor).
     TelemetryBytes,
-    /// Messages of app events on the bus (the app; runtime API).
+    /// Events that an app published and that had a subscriber (the publisher; `publishAppEvent`).
     EventMessages,
+    /// Tries to deliver an event that called the app, also the failed ones (the receiver; the delivery).
+    EventDeliveries,
+    /// The stored events of an app with their rows, a daily snapshot (the publisher; this module).
+    EventBytes,
     /// Certificates of custom domains (the app; gateway).
     DomainCertificates,
 }
 
 impl Meter {
-    const ALL: [Meter; 12] = [
+    const ALL: [Meter; 14] = [
         Meter::InstanceSeconds,
         Meter::MemoryMbSeconds,
         Meter::PreviewInstanceSeconds,
@@ -107,6 +111,8 @@ impl Meter {
         Meter::StorageBytes,
         Meter::TelemetryBytes,
         Meter::EventMessages,
+        Meter::EventDeliveries,
+        Meter::EventBytes,
         Meter::DomainCertificates,
     ];
 
@@ -124,6 +130,8 @@ impl Meter {
             Meter::StorageBytes => "storage_bytes",
             Meter::TelemetryBytes => "telemetry_bytes",
             Meter::EventMessages => "event_messages",
+            Meter::EventDeliveries => "event_deliveries",
+            Meter::EventBytes => "event_bytes",
             Meter::DomainCertificates => "domain_certificates",
         }
     }

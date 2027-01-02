@@ -76,6 +76,18 @@ pub struct AppUsage {
     pub check_seconds: i64,
     /// The newest daily snapshot.
     pub storage_bytes: i64,
+    /// `None`: this server publishes and delivers no events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<EventUsage>,
+}
+
+/// `AppUsage.events` of `openapi.yaml`: the events between the apps of a space (card R-6d2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventUsage {
+    pub accepted: i64,
+    pub deliveries: i64,
+    /// Now, not in the month.
+    pub stored_bytes: i64,
 }
 
 /// The parts that the apps area is built with: the sink that the areas record into and the
@@ -178,6 +190,14 @@ impl UsageService {
                 .storage_bytes(tenant)
                 .await?
                 .unwrap_or_default(),
+            events: match self.apps.events_enabled() {
+                false => None,
+                true => Some(EventUsage {
+                    accepted: t.get(Meter::EventMessages),
+                    deliveries: t.get(Meter::EventDeliveries),
+                    stored_bytes: self.apps.deps().events.stored(tenant).await?,
+                }),
+            },
         })
     }
 
@@ -820,8 +840,36 @@ impl UsageService {
         let total = i64::try_from(sites.saturating_add(images))
             .unwrap_or(i64::MAX)
             .saturating_add(self.archive_bytes(tenant).await?);
+        // The caps of the storage must not wait for the meter of events.
+        let events = match self.apps.deps().events.stored_by_app(tenant).await {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::error!(target: "ruum::usage", %tenant, error = %e,
+                    "the stored events of a day are not counted");
+                Vec::new()
+            }
+        };
         // `false`: another process took the claim over, and may still measure.
-        store.put_storage_day(tenant, day, claim, total).await
+        if !store.put_storage_day(tenant, day, claim, total).await? {
+            return Ok(false);
+        }
+        // Only the process that measured the day: the counters add up.
+        for (app, quantity) in events {
+            let event = UsageEvent {
+                tenant,
+                app,
+                deployment: None,
+                charged: Charged::App,
+                meter: Meter::EventBytes,
+                quantity,
+                at: now,
+            };
+            if let Err(e) = self.parts.sink.record(event).await {
+                tracing::error!(target: "ruum::usage", %tenant, %app, error = %e,
+                    "the stored events are not counted");
+            }
+        }
+        Ok(true)
     }
 
     /// The archives that the space keeps: of every live deployment (the rollback list) and of

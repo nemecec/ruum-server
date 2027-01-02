@@ -1706,6 +1706,11 @@ impl RuntimeApiService {
         } = answer
         {
             events::delivery::record_accepted(&self.s, c, &q.topic, event, subscribers);
+            // Without a subscriber nothing is stored and nobody pays.
+            if subscribers > 0 {
+                let meter = crate::usage::Meter::EventMessages;
+                events::delivery::meter_events(&self.s, c.tenant_id, c.app_id, meter).await;
+            }
         }
         Ok(match answer {
             Published::Accepted {

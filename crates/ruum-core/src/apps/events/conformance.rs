@@ -1,6 +1,7 @@
 //! One conformance suite for both stores, then what only Postgres can show: locks, row-level security,
 //! the triggers of an erasure, and what a dump of the tables holds.
 
+mod look;
 mod resend;
 
 use super::memory::MemoryEventStore;
@@ -134,9 +135,10 @@ impl Pair {
         sqlx::query(rows).execute(&mut *tx).await.unwrap();
         for sql in [
             "update app_event_usage set window_at = window_at - $1",
-            "update app_event_rates set window_at = window_at - $1",
+            "update app_event_rates set window_at = window_at - $1, resend_at = resend_at - $1",
             "update app_event_subscriptions set active_since = active_since - $1, \
-                    ended_at = ended_at - $1, paused_until = paused_until - $1",
+                    ended_at = ended_at - $1, paused_until = paused_until - $1, \
+                    served_at = served_at - $1",
             "update app_event_deliveries set next_try = next_try - $1, last_try = last_try - $1, \
                     lease_until = lease_until - $1, queued_at = queued_at - $1, \
                     finished_at = finished_at - $1",
@@ -158,6 +160,15 @@ impl Pair {
 
     /// The rows of the tenant. Also checks that every kept count is the true one.
     async fn seen(&self, t: TenantId) -> Seen {
+        let seen = self.rows(t).await;
+        let apps = self.a.stored_by_app(t).await.unwrap();
+        let sum: i64 = apps.iter().map(|a| a.1).sum();
+        assert_eq!(sum, seen.stored, "the meter of bytes: {apps:?}");
+        assert_eq!(self.b.stored(t).await.unwrap(), sum);
+        seen
+    }
+
+    async fn rows(&self, t: TenantId) -> Seen {
         if let Some((m, _)) = &self.memory {
             return m.seen(t);
         }
@@ -1460,17 +1471,23 @@ suite!(
     redelivery,
     redelivery_has_bounds,
     the_binding_bounds_what_is_sent_again,
-    redelivery_counts_like_new_events,
+    redelivery_has_a_budget_of_its_own,
     replays,
     a_replay_starts_with_the_subscription,
-    a_replay_counts_like_new_events,
+    a_replay_has_a_budget_of_its_own,
     discards,
-    one_call_has_a_bound
+    one_call_has_a_bound,
+    one_app_does_not_use_up_the_space,
+    a_look_counts,
+    gauges,
+    lost_tries
 );
+use look::{gauges, lost_tries};
 use resend::{
-    a_replay_counts_like_new_events, a_replay_starts_with_the_subscription, discards, lists,
-    one_call_has_a_bound, redelivery, redelivery_counts_like_new_events, redelivery_has_bounds,
-    replays, the_binding_bounds_what_is_sent_again,
+    a_look_counts, a_replay_has_a_budget_of_its_own, a_replay_starts_with_the_subscription,
+    discards, lists, one_app_does_not_use_up_the_space, one_call_has_a_bound, redelivery,
+    redelivery_has_a_budget_of_its_own, redelivery_has_bounds, replays,
+    the_binding_bounds_what_is_sent_again,
 };
 
 // ------------------------------------------------------------------------------- only Postgres
@@ -2326,6 +2343,14 @@ async fn postgres_a_twin_with_the_same_ids_touches_nothing(pool: sqlx::PgPool) {
     tx.commit().await.unwrap();
     let leases = h.claim(4).await;
     assert_eq!(leases.len(), 2);
+    let mut tx = system(&pool).await;
+    sqlx::query("insert into app_event_rates (tenant_id, app_node_id) values ($1, $2)")
+        .bind(a)
+        .bind(app)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 
     // The copy. An app of B with the ID of A's app has no node of its own.
     let (b, _) = h.tenant().await;

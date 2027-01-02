@@ -28,6 +28,10 @@
 # {"level":"error"}); only a text or JSON line of
 # another level (TRACE, DEBUG, INFO, WARN) is skipped.
 #
+# An alarm of the code fails the check whatever the threshold, and is always listed (card R-6d2): a
+# line of the target ruum::app_events whose template begins with "alarm: " (the alarms of events
+# between apps, crates/ruum-core/src/apps/events/watch.rs). Each comes at most once an hour.
+#
 # Fails closed: a failed kubectl call, an unreadable pod list, a log over the size limit (it may
 # be cut) or a jq failure is exit 2, never a count of zero.
 #
@@ -143,6 +147,8 @@ summarize() {
     printf '%s\n' "$k" | sort | uniq -c | sort -rn -k1,1 | head -n "$TOP" |
       awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "    %6d  %s\n", c, $0 }'
   fi
+  printf '%s\n' "$k" | grep '^ruum::app_events: alarm: ' | sort | uniq -c |
+    awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "    ALARM %d  %s\n", c, $0 }'
   printf 'COUNT %s\n' "$n"
 }
 
@@ -173,7 +179,7 @@ fetch() {
   [[ "$size" -lt "$LIMIT" ]]
 }
 
-total=0 unreadable=0
+total=0 unreadable=0 alarms=0
 for app in "${APPS[@]}"; do
   if ! k get pods -l "app=$app" -o json >"$TMP/pods.json" 2>/dev/null; then
     echo "  $app: FAIL the pods could not be listed"
@@ -248,10 +254,17 @@ for app in "${APPS[@]}"; do
   printf '%s\n' "$report" | sed '/^COUNT /d' |
     sed "1s|\$| ($pods_n pods since $since, $restarts restarts)|"
   total=$((total + n))
+  if [[ "$report" == *$'\n'"    ALARM "* ]]; then
+    alarms=1
+  fi
 done
 if [[ $unreadable == 1 ]]; then
   echo "  FAIL: some logs could not be read ($total ERROR lines in what was read)"
   exit 2
+fi
+if [[ $alarms == 1 ]]; then
+  echo "  FAIL: an alarm was raised ($total ERROR lines since the last deploy)"
+  exit 1
 fi
 if [[ $total -gt $MAX ]]; then
   echo "  FAIL: $total ERROR lines since the last deploy (threshold $MAX, RUUM_STAGING_ERRORS_MAX)"

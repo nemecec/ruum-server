@@ -10,8 +10,8 @@ use super::support::*;
 use async_trait::async_trait;
 use ruum_core::apps::events::delivery::EventDelivery;
 use ruum_core::apps::events::delivery::wire::{
-    ADDRESS, AddressAnswer, AddressQuery, CLAIM, DONE, DeliveryDone, DeliveryEnd, DeliveryRef,
-    DoneAnswer, NotCalled, START, StartAnswer,
+    ADDRESS, AddressAnswer, AddressQuery, CLAIM, ClaimQuery, DONE, DeliveryDone, DeliveryEnd,
+    DeliveryRef, DoneAnswer, NotCalled, START, StartAnswer,
 };
 use ruum_core::apps::events::memory::MemoryEventStore;
 use ruum_core::apps::events::{
@@ -180,9 +180,9 @@ fn core<T>(r: ruum_core::Result<T>) -> CoreResult<T> {
 
 #[async_trait]
 impl EventCore for Core {
-    async fn claim(&self, limit: u32) -> CoreResult<Vec<DeliveryRef>> {
+    async fn claim(&self, q: &ClaimQuery) -> CoreResult<Vec<DeliveryRef>> {
         self.claims.fetch_add(1, SeqCst);
-        let claimed = core(self.svc.claim(limit).await);
+        let claimed = core(self.svc.claim(q).await);
         tokio::time::sleep(self.claim_takes).await;
         claimed
     }
@@ -754,6 +754,48 @@ async fn slow_receivers_of_one_space_do_not_delay_another() {
     task.abort();
 }
 
+/// Many busy spaces together take the ordinary places and, each once, the reserved ones. A space that holds
+/// nothing gets a place as soon as it has an event, and the busy ones never have all of them (card R-6d2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_busy_spaces_leave_a_place_for_a_quiet_one() {
+    let s = scene().await;
+    let w = &s.w;
+    let slow = Hook::listen(&[Reply::After(Duration::from_secs(60))]).await;
+    let busy = ["acme", "busy-1", "busy-2"];
+    for tenant in busy {
+        if tenant != "acme" {
+            w.seed_with(tenant, "shop", &[], SHOP).await.unwrap();
+        }
+        for i in 0..4 {
+            let seed = receiver(w, tenant, &format!("slow-{i}"), "/hook").await;
+            w.rt.upstreams.set(seed.app, &slow.url);
+        }
+        publish(w, tenant, "{}").await;
+    }
+    w.seed_with("globex", "shop", &[], SHOP).await.unwrap();
+    let quick = Hook::listen(&[OK]).await;
+    let seed = receiver(w, "globex", "garden", "/hook").await;
+    w.rt.upstreams.set(seed.app, &quick.url);
+    // Three spaces with four due deliveries each could take twelve places.
+    let few = Settings {
+        places: 12,
+        answer_limit: Duration::from_secs(30),
+        ..Settings::default()
+    };
+    assert_eq!(few.reserved(), 3);
+    let replica = Replica::with(w, few, Duration::ZERO);
+    let task = tokio::spawn(replica.loops.clone().run());
+    slow.until_hits(9).await;
+    for n in 1..=3 {
+        publish(w, "globex", "{}").await;
+        let began = Instant::now();
+        quick.until_hits(n).await;
+        assert!(began.elapsed() < few.poll * 2, "{:?}", began.elapsed());
+    }
+    assert_eq!(slow.hits(), 9, "the reserved places stay free");
+    task.abort();
+}
+
 /// After the signal to stop: what runs ends well, nothing is claimed, and a claim that was on its way goes back
 /// at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -910,7 +952,7 @@ async fn a_binding_that_ends_during_the_wake_gives_no_request() {
     c.driver.set_delay(Duration::from_millis(200));
     publish(w, "acme", "{}").await;
     let svc = EventDelivery::new(&w.state.services);
-    let r = svc.claim(1).await.unwrap()[0];
+    let r = svc.claim(&ClaimQuery::any(1)).await.unwrap()[0];
     let wakes = c.driver.wakes();
     let (answer, ()) = tokio::join!(
         async {
@@ -946,7 +988,10 @@ async fn an_event_never_wakes_a_space_over_its_usage_cap() {
     let seed = receiver(w, "acme", "garden", "/hook").await;
     publish(w, "acme", "{}").await;
     let mut services = w.state.services.clone();
-    let claimed = EventDelivery::new(&services).claim(5).await.unwrap();
+    let claimed = EventDelivery::new(&services)
+        .claim(&ClaimQuery::any(5))
+        .await
+        .unwrap();
     let event = UsageEvent {
         tenant: seed.tenant,
         app: seed.app,

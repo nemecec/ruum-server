@@ -9,6 +9,12 @@ use super::*;
 use crate::sharing::rules::{id_cursor, parse_id_cursor};
 
 impl Rows {
+    /// The window of what the people of `app` send again.
+    fn resent(&self, app: NodeId) -> Window {
+        let never = (OffsetDateTime::UNIX_EPOCH, 0);
+        self.resends.get(&app).copied().unwrap_or(never)
+    }
+
     /// The dead letters of the subscription among `letters`, the oldest events first. `sendable`: only those
     /// whose event was published since then and has a scope of the subscription.
     fn letters(&self, sub: Uuid, letters: &Letters, sendable: Option<OffsetDateTime>) -> Vec<Uuid> {
@@ -80,7 +86,9 @@ impl Rows {
     ) -> Acted {
         let ids = self.letters(sub, letters, Some(since.max(now - RESEND_AGE)));
         let found = ids.len().min(MAX_LETTERS + 1);
-        let waiting = self.subs.get(&sub).map_or(0, |s| s.waiting);
+        let Some((app, waiting)) = self.subs.get(&sub).map(|s| (s.app, s.waiting)) else {
+            return Acted::NoSubscription;
+        };
         if found == 0 {
             return Acted::Done {
                 count: 0,
@@ -91,16 +99,10 @@ impl Rows {
         let Some(n) = fits(letters, found, free) else {
             return Acted::BacklogFull;
         };
-        let never = (OffsetDateTime::UNIX_EPOCH, 0);
-        match count_many(
-            self.window.unwrap_or(never),
-            limits.tenant_rate,
-            now,
-            n as u32,
-        ) {
-            Ok(w) => self.window = Some(w),
+        match count_many(self.resent(app), resend_cap(limits), now, n as u32) {
+            Ok(w) => self.resends.insert(app, w),
             Err(wait) => return Acted::RateLimited(wait),
-        }
+        };
         for id in &ids[..n] {
             if let Some(d) = self.deliveries.get_mut(id) {
                 d.queued_at = now;
@@ -129,13 +131,13 @@ impl Rows {
         now: OffsetDateTime,
     ) -> Acted {
         let n = events.len() as u32;
-        let waiting = self.subs.get(&sub).map_or(0, |s| s.waiting);
+        let Some((app, waiting)) = self.subs.get(&sub).map(|s| (s.app, s.waiting)) else {
+            return Acted::NoSubscription;
+        };
         if n > limits.waiting.saturating_sub(waiting) {
             return Acted::BacklogFull;
         }
-        let never = (OffsetDateTime::UNIX_EPOCH, 0);
-        let window = self.window.unwrap_or(never);
-        let window = match count_many(window, limits.tenant_rate, now, n) {
+        let window = match count_many(self.resent(app), resend_cap(limits), now, n) {
             Ok(w) => w,
             Err(wait) => return Acted::RateLimited(wait),
         };
@@ -160,7 +162,7 @@ impl Rows {
             return Acted::StorageFull;
         }
         self.make_room(gone);
-        self.window = Some(window);
+        self.resends.insert(app, window);
         for event in events {
             let delivery = Delivery {
                 sub,
@@ -306,10 +308,17 @@ impl MemoryEventStore {
         let Some(s) = rows.subs.get(&subscription).filter(|s| s.app == app) else {
             return Ok(Acted::NoSubscription);
         };
-        if s.ended_at.is_some() && !matches!(action, Action::Discard(_)) {
-            return Ok(Acted::Ended);
-        }
+        let ended = s.ended_at.is_some();
         let since = sendable_since(s.active_since, &s.wanted, starts);
+        if !matches!(action, Action::Discard(_)) {
+            match count_many(rows.resent(app), limits.resend_rate, now, RESEND_LOOK) {
+                Ok(w) => rows.resends.insert(app, w),
+                Err(wait) => return Ok(Acted::RateLimited(wait)),
+            };
+            if ended {
+                return Ok(Acted::Ended);
+            }
+        }
         let acted = match action {
             Action::Discard(letters) => rows.discard(subscription, letters),
             Action::Redeliver(letters) => rows.redeliver(subscription, letters, since, limits, now),
