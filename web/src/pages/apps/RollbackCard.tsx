@@ -37,10 +37,10 @@ export function RollbackCard({ app, onChanged }: { app: App; onChanged: () => vo
   }
 
   // The change waits for a publish that runs; after 30 s the server answers `409 conflict`.
+  // An answer that names its own reason keeps its own words.
   const text =
-    error instanceof RuumApiError && error.status === 409 && error.code === 'conflict'
-      ? t('apps.rollback.busy')
-      : (appErrorText(error, tenant.name) ?? undefined)
+    appErrorText(error, tenant.name) ??
+    (error instanceof RuumApiError && error.status === 409 && error.code === 'conflict' ? t('apps.rollback.busy') : undefined)
   return (
     <Card aria-labelledby="rollback-title">
       <Stack as="form" gap={3} onSubmit={save}>

@@ -40,7 +40,7 @@ describe('the banner of the automatic rollback (card U-W3C)', () => {
     const b = await banner('Ruum went back to version 2 (20 minutes ago).')
     expect(within(b).getByText('Errors went up after version 4 went live.')).toBeInTheDocument()
     expect(within(b).getByText('Version 2 is live again, as version 5.')).toBeInTheDocument()
-    expect(within(b).getByText("Version 3 was skipped, because Ruum can't tell if it works.")).toBeInTheDocument()
+    expect(within(b).getByText("Version 3 was skipped. Ruum goes back only to a version that it knows works.")).toBeInTheDocument()
     expect(await within(b).findByRole('link', { name: 'See the issue' })).toHaveAttribute('href', `${team}/issues/${releaseIds.issue}`)
     // The live version names Ruum, not the app, as the one who published it.
     expect(screen.getByText('went back by Ruum')).toBeInTheDocument()
@@ -62,7 +62,7 @@ describe('the banner of the automatic rollback (card U-W3C)', () => {
     const { user } = renderApp(app)
     const b = await banner('Version 4 has problems.')
     expect(within(b).getByText("Ruum left it live, because it can't tell if the version is broken for everyone.")).toBeInTheDocument()
-    expect(within(b).getByText("Going back skips version 3, because Ruum can't tell if it works.")).toBeInTheDocument()
+    expect(within(b).getByText("Going back skips version 3. Ruum offers only a version that it knows works.")).toBeInTheDocument()
     await user.click(within(b).getByRole('button', { name: 'Go back to version 2' }))
     const d = await dialog('Go back to Version 2?')
     expect(await within(d).findByText('Version 2 becomes live again as a new version. Version 4 stays in Versions; you can publish it again later.')).toBeInTheDocument()
@@ -112,6 +112,42 @@ describe('the banner of the automatic rollback (card U-W3C)', () => {
     expect(await within(d).findByText(/^Tables changed since that version\./)).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Go back anyway' }))
     expect(await screen.findByText('Version 2 is live again.')).toBeInTheDocument()
+  })
+
+  it('says it about the tables also when the server asks for no second yes, and sends no force', async () => {
+    // A migration that somebody ran directly, an in-place restore, or a history that the server cannot
+    // prove: no deployment applied a migration, so `force_required` is false.
+    mockRelease('migration_blocked')
+    appState(appIds.app).deployments.find((d) => d.id === releaseIds.bad)!.migrations = []
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    const b = await banner('Version 4 has problems.')
+    await user.click(within(b).getByRole('button', { name: 'Go back to version 2' }))
+    const d = await dialog('Go back to Version 2?')
+    expect(await within(d).findByText(/^Version 2 becomes live again as a new version\./)).toBeInTheDocument()
+    expect(within(d).getByText(/tables may have changed since the earlier version/)).toBeInTheDocument()
+    expect(d).toHaveAccessibleDescription(/becomes live again.*tables may have changed/)
+    await user.click(within(d).getByRole('button', { name: 'Go back' }))
+    expect(await screen.findByText('Version 2 is live again.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'POST' && r.path.endsWith(`/deployments/${appIds.live2}/publish`))!.body).toMatchObject({ force: false })
+  })
+
+  it('says nothing about the tables when Ruum only suggests to go back', async () => {
+    mockRelease('suggested')
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Go back to version 2' }))
+    const d = await dialog('Go back to Version 2?')
+    await within(d).findByText(/^Version 2 becomes live again/)
+    expect(within(d).queryByText(/tables may have changed/)).not.toBeInTheDocument()
+  })
+
+  it.each(['rolled_back', 'suggested'] as const)('gives a reason that is true for a skipped version that Ruum took back itself (%s)', async (state) => {
+    mockRelease(state)
+    appState(appIds.app).deployments.find((d) => d.id === releaseIds.skipped)!.state = 'rolled_back'
+    renderApp(app)
+    const b = await banner(state === 'suggested' ? 'Version 4 has problems.' : /^Ruum went back to version 2/)
+    expect(within(b).getByText(/skip.* version that it knows works\.$/)).toBeInTheDocument()
+    expect(within(b).queryByText(/can't tell if (it|they) works?/)).not.toBeInTheDocument()
   })
 
   it('offers no version when none is known to work', async () => {
@@ -213,6 +249,22 @@ describe('the setting "Go back by itself" (card U-W3C)', () => {
     await user.click(within(c).getByRole('button', { name: 'Save this choice' }))
     expect(await within(c).findByText("A publish of this app is under way, so the setting didn't change. Try again in a minute.")).toBeInTheDocument()
     expect(within(c).getByRole('checkbox', { name: label })).not.toBeChecked()
+  })
+})
+
+describe('the setting "Go back by itself", refused for a named reason', () => {
+  it('says the reason that the server names, not that a publish runs', async () => {
+    server.use(
+      http.patch('*/v1/apps/:app/settings', () =>
+        HttpResponse.json({ error: { code: 'conflict', message: 'busy', details: { reason: 'space_busy' } } }, { status: 409 }),
+      ),
+    )
+    const { user } = renderApp(`${app}/settings`)
+    const c = await screen.findByRole('region', { name: 'Go back by itself' })
+    await user.click(within(c).getByRole('checkbox'))
+    await user.click(within(c).getByRole('button', { name: 'Save this choice' }))
+    expect(await within(c).findByText(/Another change in this space is under way/)).toBeInTheDocument()
+    expect(within(c).queryByText(/A publish of this app is under way/)).not.toBeInTheDocument()
   })
 })
 

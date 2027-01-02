@@ -45,8 +45,11 @@ type ReleaseNoteProps = {
   deployments: Deployment[]
   numbers: Map<string, number>
   tenantId: string
-  /** Opens the dialog that makes an older version live again. */
-  onGoBack: (d: Deployment) => void
+  /**
+   * Opens the dialog that makes an older version live again. `tablesMayDiffer`: Ruum did not go back
+   * by itself because of the tables, so the dialog must say it too.
+   */
+  onGoBack: (d: Deployment, tablesMayDiffer: boolean) => void
 }
 
 /** The banner of the last publish: Ruum went back, suggests it, or could not do it. */
@@ -117,7 +120,7 @@ function WatchNote({ app, deployments, numbers, tenantId, onGoBack, watch }: Rel
           ))}
           <Actions align="start">
             {known && canPublish && canGoLive(choice) && choiceNumber !== undefined && (
-              <Button variant={wentBack ? 'secondary' : 'primary'} onClick={() => onGoBack(choice)}>
+              <Button variant={wentBack ? 'secondary' : 'primary'} onClick={() => onGoBack(choice, watch.state === 'migration_blocked')}>
                 {wentBack ? t('apps.release.publishAgain', { n: choiceNumber }) : t('apps.release.goBack', { n: choiceNumber })}
               </Button>
             )}
