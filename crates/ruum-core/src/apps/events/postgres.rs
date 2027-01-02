@@ -2,6 +2,8 @@
 //! [`super`]. Each statement names its tenant; the reads over all tenants (which queue is due, which
 //! leases ran out, whom to erase) run as the system and give only IDs.
 
+mod resend;
+
 use super::*;
 use crate::db_pool::begin_tenant_with_timeout;
 use sqlx::Row;
@@ -1085,11 +1087,13 @@ impl EventStore for PgEventStore {
                 .execute(&mut *tx)
                 .await?;
             }
+            // `published_at` is read after the locks of the subscriptions, so it is later than the start of
+            // their bindings (`apps::events::delivery` compares the two).
             sqlx::query(
                 "insert into app_events (tenant_id, id, source_app_id, topic, scope, on_behalf_of, \
                         trace, content, bytes, key_hash, content_hash, subscribers, open, \
                         published_at) \
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)",
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, clock_timestamp())",
             )
             .bind(e.tenant)
             .bind(e.id)
@@ -1103,11 +1107,8 @@ impl EventStore for PgEventStore {
             .bind(e.key_hash.as_ref().map(|k| k.as_slice()))
             .bind(e.content_hash.as_slice())
             .bind(subs.len() as i32)
-            .bind(now)
             .execute(&mut *tx)
             .await?;
-            // `queued_at` is read after the subscriptions, so it is later than the start of their bindings
-            // (`apps::events::delivery` compares the two).
             let full = |waiting: i32| i64::from(waiting) >= i64::from(limits.waiting);
             sqlx::query(
                 "insert into app_event_deliveries (tenant_id, id, subscription_id, event_id, state, \
@@ -1212,10 +1213,11 @@ impl EventStore for PgEventStore {
         let mut tx = self.tenant(lease.tenant).await?;
         let row = sqlx::query(
             "select s.app_node_id, s.binding, s.topic, s.target_node_id, s.source, s.api, s.scopes, \
-                    s.state = 'active' as active, d.attempts, d.replay, d.queued_at, \
+                    s.state = 'active' as active, d.attempts, d.replay, \
                     d.started_at is not null as started, \
                     d.lease_until <= clock_timestamp() as expired, \
-                    e.id as event_id, e.source_app_id, e.topic as event_topic, e.scope as event_scope \
+                    e.id as event_id, e.source_app_id, e.topic as event_topic, e.scope as event_scope, \
+                    e.published_at \
              from app_event_deliveries d \
              join app_event_subscriptions s on s.tenant_id = $1 and s.id = d.subscription_id \
              left join app_events e on e.tenant_id = $1 and e.id = d.event_id \
@@ -1240,6 +1242,7 @@ impl EventStore for PgEventStore {
                 app: row.try_get("source_app_id")?,
                 topic: row.try_get("event_topic")?,
                 scope: row.try_get("event_scope")?,
+                published_at: row.try_get("published_at")?,
             }),
         };
         Ok(Some(Held {
@@ -1248,7 +1251,6 @@ impl EventStore for PgEventStore {
             active: row.try_get("active")?,
             attempts: unsigned(&row, "attempts")?,
             replay: row.try_get("replay")?,
-            queued_at: row.try_get("queued_at")?,
             started: row.try_get("started")?,
             expired: row.try_get("expired")?,
             event,
@@ -1659,5 +1661,39 @@ impl EventStore for PgEventStore {
         .await?;
         tx.commit().await?;
         Ok(pending)
+    }
+
+    async fn list_subscriptions(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        page: PageRequest,
+    ) -> Result<Page<super::resend::SubscriptionRow>> {
+        self.subscriptions_of(tenant, app, page).await
+    }
+
+    async fn list_deliveries(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+        state: Option<super::resend::ListedState>,
+        page: PageRequest,
+    ) -> Result<Option<Page<super::resend::DeliveryRow>>> {
+        self.deliveries_of(tenant, app, subscription, state, page)
+            .await
+    }
+
+    async fn act(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        subscription: Uuid,
+        action: &super::resend::Action,
+        starts: &[super::resend::BindingStart],
+        limits: &EventLimits,
+    ) -> Result<super::resend::Acted> {
+        self.act_on(ctx, app, subscription, action, starts, limits)
+            .await
     }
 }

@@ -454,7 +454,7 @@ impl AppParts {
             api_keys: Arc::new(apis::memory::MemoryApiKeyStore::new(journal.clone())),
             secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
             domains: Arc::new(domains::memory::MemoryDomainStore::new(journal.clone())),
-            events: Arc::new(events::memory::MemoryEventStore::default()),
+            events: Arc::new(events::memory::MemoryEventStore::new(journal.clone())),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
             usage: metering.sink.clone(),
             config: AppConfig::default(),

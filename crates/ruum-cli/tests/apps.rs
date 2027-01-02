@@ -1052,3 +1052,117 @@ async fn exit_codes_and_error_reference_match_contract() {
     .unwrap_err();
     assert_eq!(ruum_cli::exit_code(&err), 3);
 }
+
+const SUB_ID: &str = "00000000-0000-7000-8000-000000000020";
+const DELIVERY_ID: &str = "00000000-0000-7000-8000-000000000021";
+
+#[tokio::test]
+async fn events_are_listed_without_control_characters_and_sent_again() {
+    let (server, dir) = mock_env().await;
+    let base = format!("/v1/apps/{APP_ID}/event-subscriptions");
+    Mock::given(method("GET"))
+        .and(path(base.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": SUB_ID, "binding": "shop", "topic": "orders.*", "state": "active",
+                "waiting": 2, "dead": 3, "dead_reasons": { "expired": 1, "app_error": 2 },
+                "oldest_waiting_at": null, "paused_until": null
+            }],
+            "next_cursor": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{base}/{SUB_ID}/deliveries")))
+        .and(query_param("state", "dead"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": DELIVERY_ID, "event_id": DEP_ID, "topic": "orders.created\u{1b}[31m",
+                "state": "dead", "reason": "app_error", "attempts": 10, "last_status": 500,
+                "replay": false, "event_at": "2026-12-22T00:00:00Z", "next_try_at": null
+            }],
+            "next_cursor": "abc"
+        })))
+        .mount(&server)
+        .await;
+    for (action, body) in [
+        ("redeliver", json!({ "delivery_ids": [DELIVERY_ID] })),
+        ("discard", json!({ "all": true })),
+        (
+            "replay",
+            json!({ "from": "2026-12-22T00:00:00Z", "dry_run": true }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("{base}/{SUB_ID}/{action}")))
+            .and(body_partial_json(body))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "count": 1, "more": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let run = async |args: &[&str]| {
+        let mut all = vec!["app", "events"];
+        all.extend_from_slice(args);
+        run_mock(&server, &dir, &all).await
+    };
+    let app = "/Projects/planner";
+    let out = run(&["subscriptions", app]).await.unwrap();
+    assert!(
+        out.contains("waiting 2  dead 3 (app_error 2, expired 1)"),
+        "{out}"
+    );
+    let out = run(&["deliveries", app, SUB_ID, "--state", "dead"]).await;
+    let out = out.unwrap();
+    assert!(out.contains("reason app_error  status 500"), "{out}");
+    assert!(
+        out.contains("next cursor abc") && !out.contains('\u{1b}'),
+        "{out}"
+    );
+    let out = run(&["redeliver", app, SUB_ID, "--delivery", DELIVERY_ID]).await;
+    assert!(
+        out.unwrap()
+            .starts_with("will send 1 event(s)\nthere are more")
+    );
+    let out = run(&["discard", app, SUB_ID, "--all"]).await.unwrap();
+    assert!(out.starts_with("deleted 1 event(s)"), "{out}");
+    let from = "2026-12-22T00:00:00Z";
+    let out = run(&["replay", app, SUB_ID, "--from", from, "--dry-run"]).await;
+    assert!(out.unwrap().starts_with("would send 1 event(s)"));
+    // Exactly one of the two ways to name the letters.
+    assert!(run(&["discard", app, SUB_ID]).await.is_err());
+    let both = ["discard", app, SUB_ID, "--all", "--delivery", DELIVERY_ID];
+    assert!(run(&both).await.is_err());
+    // An ID that is no ID never becomes another path.
+    for id in ["", ".", ".."] {
+        let refused = run(&["discard", app, id, "--all"]).await.unwrap_err();
+        assert!(refused.to_string().contains("subscription ID"), "{refused}");
+    }
+}
+
+/// The three actions make the app act again, so a person is asked; a script needs `--yes`. An agent is
+/// refused by the server.
+#[tokio::test]
+async fn sending_events_again_needs_a_yes_and_a_person() {
+    let srv = server().await;
+    ok(srv.person(&["app", "create", "/listener"]).await);
+    let none = ok(srv
+        .person(&["app", "events", "subscriptions", "/listener"])
+        .await);
+    assert!(none.contains("no event subscriptions"), "{none}");
+    let replay = ["replay", "/listener", SUB_ID, "--from", "1h"];
+    let letters = |action| [action, "/listener", SUB_ID, "--all"];
+    for args in [&replay[..], &letters("redeliver"), &letters("discard")] {
+        let mut all = vec!["app", "events"];
+        all.extend_from_slice(args);
+        let asked = srv.person(&all).await.unwrap_err().to_string();
+        assert!(asked.contains("needs confirmation"), "{asked}");
+        all.push("--yes");
+        let unknown = srv.person(&all).await.unwrap_err().to_string();
+        assert!(unknown.contains("not_found"), "{unknown}");
+        let agent = srv.agent(&all).await.unwrap_err().to_string();
+        assert!(agent.contains("user_required"), "{agent}");
+    }
+}

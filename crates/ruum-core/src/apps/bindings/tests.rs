@@ -21,6 +21,7 @@ use crate::{Services, UserId};
 use std::time::Duration;
 
 mod deliveries;
+mod resend;
 mod subscriptions;
 
 const INDEX: &[u8] = b"<!doctype html><title>x</title>";
@@ -86,6 +87,11 @@ async fn folder(s: &Services, c: &Context, parent: NodeId, name: &str) -> NodeId
 
 async fn world() -> World {
     let (s, handles) = Services::in_memory_with_handles();
+    world_of(s, handles.journal).await
+}
+
+/// `journal` is that of `s` when `s` is in memory.
+async fn world_of(s: Services, journal: Arc<MemoryJournal>) -> World {
     let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
     let member = s
         .identity
@@ -141,7 +147,7 @@ async fn world() -> World {
         .id;
     World {
         s,
-        journal: handles.journal,
+        journal,
         team,
         owner: owner.id,
         member: member.id,

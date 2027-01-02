@@ -74,7 +74,7 @@ built yet); the card that builds an operation removes its mark and its list entr
 | `apps` | `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments`, `createAppDeployment`, `getAppDeployment`, `getAppDeploymentChanges` (S-107), `publishAppDeployment`, `listAppSecrets`, `setAppSecret` (users only), `rotateAppSecret`, `listAppDomains`, `addAppDomain` (users only), `removeAppDomain`, `listAppApprovals`, `getAppApproval`, `decideAppApproval` (users only) |
 | `roles` | `listAppRoles`, `listAppRoleGrants`, `addAppRoleGrant`, `removeAppRoleGrant` |
 | `apis` | `listAppApiKeys`, `createAppApiKey` (users only), `revokeAppApiKey` |
-| `events` | `listAppEventSubscriptions`, `listAppEventDeliveries`, `redeliverAppEvents`, `replayAppEvents`, `discardAppEvents` (the last three users only); all planned (card R-6d1) |
+| `events` | `listAppEventSubscriptions`, `listAppEventDeliveries`, `redeliverAppEvents`, `replayAppEvents`, `discardAppEvents` (the last three users only) |
 | `telemetry` | `searchAppLogs`, `getAppMetrics`, `getAppTrace`, `compareAppDeployment`, `listAppTelemetryFields`, `confirmAppTelemetryFields` (users only), `computeAppPseudonym` (users only) |
 | `issues` | `createIssue`, `listIssues`, `getIssue`, `updateIssue`, `listIssueEvents`, `createIssueRevealRequest` (users only), `resolveIssueReceipt` (public, token), `decideIssueReveal` (public, token) |
 | `templates` | `listTemplates`, `getTemplate`, `createTemplate`, `instantiateTemplate`, `getTemplateSetup` |
@@ -2008,8 +2008,8 @@ published. The limit of one large cell and the classes of children and partition
   `publishAppEvent` answers `501`. The SDK has `events.publish` and `events.receive` (card R-6f1; section 20 of the same page).
   Ruum's own events for nodes in a binding's scope come the same way. **The contract is there** (card
   R-6a1): `apis.<name>.topics` in `app.yaml` (required for `protocol: events`, which is always
-  `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five planned
-  operations. Until the later cards: a node22 app with an `events` API or with `events` stays `409
+  `internal`), the body `contracts/apps/event.schema.json`, `actor: event` of the user token, and five
+  operations that show undelivered events and send them again (**built**, card R-6d1; section 19 of the design page). Until the later cards: a node22 app with an `events` API or with `events` stays `409
   runtime_not_ready`; the same holds for a static app whose manifest has `topics`, so for each new `events` API (a
   version from before, without topics, stays live, and its publish answers `501`); an
   agent's publish that adds or changes topics or subscriptions is `409 conflict`, hint
@@ -3674,6 +3674,7 @@ M-2a is built (run 27): `ruum app create|deploy|status|publish|logs` (`crates/ru
 `deploy` packs a folder into one `.ruum/<slug>.tar.gz` with versions and skips `.env` and `.env.*`
 (it says so on stderr); a person's `publish` asks on a terminal and needs `--yes` in scripts; an
 agent's publish waits for the approval (exit code 6); `logs --follow` polls every 5 s.
+`ruum app events` (card R-6d1) shows undelivered events; a person sends them again or deletes them.
 
 ```markdown
 ID:          M-2b

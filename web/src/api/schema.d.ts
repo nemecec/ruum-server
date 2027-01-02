@@ -4508,7 +4508,8 @@ export interface paths {
          * List the event subscriptions of an app
          * @description What the app subscribes to (`events.subscribes` of the live app.yaml, design 9.10), with the
          *     state and the counts of each subscription. Never the content of an event. Needs `edit` on
-         *     the app that receives the events.
+         *     the app that receives the events. For Ruum's own events (`source: node`) the counts are 0: how
+         *     often something changed in a file or folder is not shown here.
          */
         get: operations["listAppEventSubscriptions"];
         put?: never;
@@ -4538,7 +4539,9 @@ export interface paths {
         /**
          * List the event deliveries of a subscription
          * @description The deliveries that wait, run, ended or failed for good (dead letters), with times, tries and
-         *     the reason. Never the content of an event. Needs `edit` on the app that receives the events.
+         *     the reason. Never the content of an event. Needs `edit` on the app that receives the events. The
+         *     list leaves out what the app had no right to get (an event from before its present binding) and
+         *     the deliveries of Ruum's own events (`source: node`).
          */
         get: operations["listAppEventDeliveries"];
         put?: never;
@@ -4573,8 +4576,18 @@ export interface paths {
          *     the ones in `delivery_ids`, or with `all` up to 1,000 (`more` says that there are others).
          *     The app can do a real action again, such as an e-mail or an order, so only a person with
          *     `manage` on the app that receives the events may call it. The rights of the app are checked again
-         *     before each delivery. `409 conflict` when the subscription has ended. Writes
-         *     `app.events_redelivered`.
+         *     before each delivery: an event from before the present binding is not sent.
+         *
+         *     A dead letter can be sent again while its event is at most 21 days old, not from before
+         *     `active_since` or from before the present binding, and of a scope that the binding still has. Every
+         *     other ID (unknown, not a dead letter, of another subscription, too old) changes nothing and is not
+         *     counted; the answer does not say which. A release that changes the binding, for example by one more
+         *     scope, starts a new one: the dead letters from before it stay listed, and can only be discarded.
+         *
+         *     `409 conflict` when the subscription has ended or the app is in the trash. The events count in the
+         *     space's rate of new events (`429`, hint `event_rate`), and at most 10,000 events wait for one
+         *     subscription (`429`, hint `event_backlog_full`): then `all` sends as many as fit, and
+         *     `delivery_ids` none. Writes `app.events_redelivered` when it sent something.
          */
         post: operations["redeliverAppEvents"];
         delete?: never;
@@ -4605,10 +4618,16 @@ export interface paths {
          * Send the events of a time range again
          * @description Sends the events that the subscription got between `from` and `to` again, with the same event
          *     ID and `replay: true`, after the events that wait: at most the last 7 days, 10,000 events, and
-         *     never an event from before `active_since`. With `dry_run` it only counts. More than 10,000
-         *     events are `422`: choose a shorter range. Users only; needs `manage` on the app that receives
-         *     the events. `409 conflict` when the subscription has ended. Writes `app.events_replayed`
-         *     (not for a dry run).
+         *     never an event from before `active_since` or from before the present binding. An event that the app did not take yet (it waits or is
+         *     a dead letter) is left out, and so is one that Ruum deleted early to make room for new ones. With
+         *     `dry_run` it only counts. More than 10,000 events are `422`: choose a shorter range. `from` and `to`
+         *     are in the years 0000 to 9999 in UTC (else `422`). Users only;
+         *     needs `manage` on the app that receives the events. The rights of the app are checked again before
+         *     each delivery.
+         *
+         *     `409 conflict` when the subscription has ended or the app is in the trash. `429` as for
+         *     `redeliverAppEvents`, and with the hint `event_storage_full` when the storage of the space has no
+         *     room; then nothing is sent. Writes `app.events_replayed` when it sent something.
          */
         post: operations["replayAppEvents"];
         delete?: never;
@@ -4638,8 +4657,10 @@ export interface paths {
         /**
          * Delete dead letters
          * @description Deletes dead letters of the subscription: the ones in `delivery_ids`, or with `all` up to
-         *     1,000 (`more` says that there are others). There is no way back. Users only; needs `manage` on the app
-         *     that receives the events. Writes `app.events_discarded`.
+         *     1,000 (`more` says that there are others). There is no way back. An ID that is not a dead letter of
+         *     this subscription changes nothing and is not counted. It works for a subscription that has ended
+         *     too. Users only; needs `manage` on the app that receives the events. Writes `app.events_discarded`
+         *     when it deleted something.
          */
         post: operations["discardAppEvents"];
         delete?: never;
@@ -8049,7 +8070,7 @@ export interface components {
             items: components["schemas"]["AppApiKey"][];
             next_cursor: components["schemas"]["NextCursor"];
         };
-        /** @description One entry of `events.subscribes` of an app (design 9.10). Step 3, planned. */
+        /** @description One entry of `events.subscribes` of an app (design 9.10). */
         AppEventSubscription: {
             id: components["schemas"]["Uuid"];
             binding: string;
@@ -8071,7 +8092,10 @@ export interface components {
              * @enum {string}
              */
             state: "active" | "paused" | "ended";
-            /** @description The subscription gets no event from before this time, also not with a replay. */
+            /**
+             * @description The subscription gets no event from before this time, also not with a replay. A later release can
+             *     start a new binding and keep this time; then no event from before that binding comes either.
+             */
             active_since: components["schemas"]["Timestamp"];
             /** @description The time of the next try while `paused`. */
             paused_until: components["schemas"]["Timestamp"] | null;
@@ -8080,6 +8104,15 @@ export interface components {
             waiting: number;
             /** @description Dead letters. */
             dead: number;
+            /**
+             * @description The dead letters by `reason` of `AppEventDelivery`, also those that no log of the app names: `expired`,
+             *     `backlog_full`, `lease_ran_out` (Ruum does not know how the last try ended) and
+             *     `subscription_ended`. An open set; the sum is `dead`.
+             */
+            dead_reasons: {
+                [key: string]: number;
+            };
+            /** @description Since when the oldest of them waits. A dead letter that is sent again waits anew. */
             oldest_waiting_at: components["schemas"]["Timestamp"] | null;
             created_at: components["schemas"]["Timestamp"];
         };
@@ -8093,7 +8126,7 @@ export interface components {
          * @enum {string}
          */
         AppEventDeliveryState: "waiting" | "delivering" | "delivered" | "dead";
-        /** @description One event for one subscription, without its content. Step 3, planned. */
+        /** @description One event for one subscription, without its content. */
         AppEventDelivery: {
             id: components["schemas"]["Uuid"];
             /** @description The `id` that the app gets. The same in each try and each replay. */
@@ -8102,8 +8135,8 @@ export interface components {
             state: components["schemas"]["AppEventDeliveryState"];
             /**
              * @description Why the last try failed or the delivery is a dead letter, for example `app_error` (a status
-             *     other than `2xx`), `no_answer`, `timeout`, `expired` (it waited 7 days), `backlog_full` or
-             *     `subscription_ended`. An open set.
+             *     other than `2xx`), `no_answer`, `timeout`, `expired` (it waited 7 days), `backlog_full`,
+             *     `lease_ran_out` or `subscription_ended`. An open set.
              */
             reason: string | null;
             /** @description The tries that counted. A wait for an app that cannot start does not count. */
@@ -8112,10 +8145,14 @@ export interface components {
             last_status: number | null;
             replay: boolean;
             event_at: components["schemas"]["Timestamp"];
+            /** @description The start of the last try, also of one from before a redelivery, which sets `attempts` to 0. */
             last_try_at: components["schemas"]["Timestamp"] | null;
             next_try_at: components["schemas"]["Timestamp"] | null;
             finished_at: components["schemas"]["Timestamp"] | null;
-            /** @description When Ruum deletes the delivery, for one that is `delivered` or `dead`. */
+            /**
+             * @description When Ruum deletes the delivery, for one that is `delivered` or `dead`. A delivered one can go
+             *     earlier, when the space needs room for new events.
+             */
             removed_at: components["schemas"]["Timestamp"] | null;
         };
         AppEventDeliveryPage: {
@@ -8130,6 +8167,7 @@ export interface components {
         } & (unknown | unknown);
         ReplayAppEventsRequest: {
             from: components["schemas"]["Timestamp"];
+            /** @description After `from`. */
             to: components["schemas"]["Timestamp"];
             /**
              * @description Only count the events.
@@ -8140,7 +8178,7 @@ export interface components {
         AppEventActionResult: {
             /** @description The events that the call changed, or with `dry_run` would send again. */
             count: number;
-            /** @description Other dead letters are left (only with `all`). */
+            /** @description Other dead letters are left that the same call would take (only with `all`). */
             more: boolean;
         };
         CreateAppApiKeyRequest: {

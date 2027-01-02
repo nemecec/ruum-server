@@ -135,6 +135,20 @@ async fn live_rows(store: &dyn AppStore, tenant: TenantId, app: NodeId) -> Resul
     store.list_bindings(tenant, &query).await
 }
 
+/// The active bindings of the live version of an app with their starts ([`resend::sendable_since`]).
+pub(super) async fn binding_starts(
+    store: &dyn AppStore,
+    tenant: TenantId,
+    app: NodeId,
+) -> Result<Vec<resend::BindingStart>> {
+    let rows = live_rows(store, tenant, app).await?;
+    let start = |row: &BindingRow| resend::BindingStart {
+        binding: held_of(row),
+        at: row.created_at,
+    };
+    Ok(rows.iter().map(start).collect())
+}
+
 /// Ends subscriptions where bindings end (module docs).
 pub(crate) struct Subscriptions<'a> {
     pub events: &'a dyn EventStore,

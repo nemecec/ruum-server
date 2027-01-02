@@ -379,6 +379,10 @@ pub struct TenantFixture {
     pub app_domain: Uuid,
     /// A partner API key of the app's `orders` API.
     pub app_api_key: Uuid,
+    /// The event subscription of the app, a dead letter of it, and the event of that (card R-6d1).
+    pub app_subscription: Uuid,
+    pub app_delivery: Uuid,
+    pub app_event: Uuid,
     /// A pending publish request of `agent` on the app.
     pub app_approval: Uuid,
     /// A trace of the app in the telemetry store (32 hex characters): one span of W, seeded
@@ -489,6 +493,9 @@ impl TenantFixture {
             app_role_grant: Uuid::now_v7(),
             app_domain: Uuid::now_v7(),
             app_api_key: Uuid::now_v7(),
+            app_subscription: Uuid::now_v7(),
+            app_delivery: Uuid::now_v7(),
+            app_event: Uuid::now_v7(),
             app_approval: Uuid::now_v7(),
             app_trace: Uuid::new_v4().simple().to_string(),
             issue: NodeId::new(),
@@ -550,6 +557,11 @@ impl TenantFixture {
         }
     }
 
+    /// What is in the event `app_event`: no operation shows it.
+    pub fn app_event_content(&self) -> String {
+        format!("{}-event-content", self.prefix)
+    }
+
     /// The BLAKE3 hash of [`TenantFixture::chunk`], as lower case hex.
     pub fn chunk_hash(&self) -> String {
         blake3::hash(&self.chunk).to_hex().to_string()
@@ -589,6 +601,10 @@ impl TenantFixture {
             self.app_role_grant.to_string(),
             self.app_domain.to_string(),
             self.app_api_key.to_string(),
+            self.app_subscription.to_string(),
+            self.app_delivery.to_string(),
+            self.app_event.to_string(),
+            self.app_event_content(),
             self.app_approval.to_string(),
             self.app_trace.clone(),
             self.issue.to_string(),
@@ -1619,6 +1635,67 @@ mod seed {
                 .map(|_| ())
         })
         .await;
+
+        // W subscribes to its own `orders` API (card R-6d1): one event that waits and one that found the
+        // queue full, so it is a dead letter at once.
+        let (s2, app, content) = (s.clone(), t.app, t.app_event_content());
+        if let Some((subscription, delivery, event)) = step("app events", async move {
+            use ruum_core::apps::events::resend::ListedState;
+            use ruum_core::apps::events::{
+                AppEvents, EventLimits, EventSource, PlainEvent, Published, WantedSubscription,
+            };
+            let store = &s2.apps.deps().events;
+            let wanted = WantedSubscription {
+                binding: "shop".into(),
+                topic: "orders.created".into(),
+                source: EventSource::App {
+                    app,
+                    api: "orders".into(),
+                    scopes: vec!["orders.read".into()],
+                },
+            };
+            store.set_subscriptions(tid, app, &[wanted]).await?;
+            let events = AppEvents::new(store.clone(), s2.tenant_keys.clone());
+            let content = serde_json::json!({ "note": content }).to_string();
+            let limits = EventLimits::of(ruum_core::tenants::Plan::Team);
+            let mut last = None;
+            for waiting in [limits.waiting, 1] {
+                let event = PlainEvent {
+                    tenant: tid,
+                    app,
+                    topic: "orders.created",
+                    scope: "orders.read",
+                    content: content.as_bytes(),
+                    idempotency_key: None,
+                    on_behalf_of: None,
+                    trace: None,
+                };
+                let limits = EventLimits {
+                    waiting,
+                    ..limits.clone()
+                };
+                last = match events.publish(event, &limits).await? {
+                    Published::Accepted { event, .. } => Some(event),
+                    _ => None,
+                };
+            }
+            let page = ruum_core::paging::PageRequest::default;
+            let subs = store.list_subscriptions(tid, app, page()).await?.items;
+            let dead = Some(ListedState::Dead);
+            let id = subs.first().map(|s| s.id).unwrap_or_default();
+            let dead = store.list_deliveries(tid, app, id, dead, page()).await?;
+            let dead = dead.and_then(|d| d.items.into_iter().next());
+            match (dead, last) {
+                (Some(d), Some(e)) if d.event == e => Ok((id, d.id, e)),
+                other => Err(ruum_core::Error::Internal(format!(
+                    "no dead letter: {other:?}"
+                ))),
+            }
+        })
+        .await
+        {
+            (t.app_subscription, t.app_delivery, t.app_event) = (subscription, delivery, event);
+        }
 
         // The custom domain of W (card W-5): seeded directly in the domain store with ID
         // `t.app_domain` and a distinct host from the standard `addAppDomain` request

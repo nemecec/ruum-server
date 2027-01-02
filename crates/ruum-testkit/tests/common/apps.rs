@@ -56,6 +56,7 @@ pub fn all_cases() -> Vec<Case> {
     v.extend(super::apps_telemetry::cases());
     v.extend(super::apps_approvals::cases());
     v.extend(super::apps_apis::cases());
+    v.extend(super::apps_events::cases());
     v
 }
 

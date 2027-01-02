@@ -232,6 +232,8 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         AppTelemetryFieldsConfirmed => None,
         // Only a person decides a publish request (card W-3b); an agent never wrote one.
         AppApprovalDecided => None,
+        // Only a person sends events again or deletes dead letters (card R-6d1).
+        AppEventsRedelivered | AppEventsReplayed | AppEventsDiscarded => None,
         // The undo of filing is the undo of the issue's `node.created` (trash it), and the undo
         // of a status change is the undo of its `version.created` (card X-1).
         IssueCreated | IssueStatusChanged => None,

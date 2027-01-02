@@ -28,24 +28,24 @@ use crate::telemetry::{
 
 const ISSUER: &str = "https://ruum.example";
 const TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-const OK: DeliveryEnd = DeliveryEnd::Answered {
+pub(super) const OK: DeliveryEnd = DeliveryEnd::Answered {
     status: 204,
     retry_after: None,
 };
-const BAD: DeliveryEnd = DeliveryEnd::Answered {
+pub(super) const BAD: DeliveryEnd = DeliveryEnd::Answered {
     status: 500,
     retry_after: None,
 };
-const HOLD: Duration = Duration::from_secs(30);
-const HALF_DAY: Duration = Duration::from_secs(15 * 3600);
+pub(super) const HOLD: Duration = Duration::from_secs(30);
+pub(super) const HALF_DAY: Duration = Duration::from_secs(15 * 3600);
 
-struct Deliveries {
-    e: Events,
-    svc: EventDelivery,
+pub(super) struct Deliveries {
+    pub(super) e: Events,
+    pub(super) svc: EventDelivery,
     user_keys: KeySet,
 }
 
-async fn deliveries() -> Deliveries {
+pub(super) async fn deliveries() -> Deliveries {
     let mut e = events_world().await;
     let key = Ed25519Key::from_seed([7; 32]).unwrap();
     let user_keys = KeySet::from_jwks(&json!({ "keys": [key.jwks()["keys"][0]] })).unwrap();
@@ -58,16 +58,16 @@ async fn deliveries() -> Deliveries {
     }
 }
 
-fn no(reason: NotCalled) -> StartAnswer {
+pub(super) fn no(reason: NotCalled) -> StartAnswer {
     StartAnswer::No { reason }
 }
 
-fn not(reason: NotCalled) -> DeliveryEnd {
+pub(super) fn not(reason: NotCalled) -> DeliveryEnd {
     DeliveryEnd::NotCalled { reason }
 }
 
 impl Deliveries {
-    async fn publish(&self, topic: &str, content: &str, person: Option<UserId>) -> Uuid {
+    pub(super) async fn publish(&self, topic: &str, content: &str, person: Option<UserId>) -> Uuid {
         let e = &self.e;
         let limits = EventLimits::of(crate::tenants::Plan::Team);
         let event = PlainEvent {
@@ -87,28 +87,28 @@ impl Deliveries {
         }
     }
 
-    async fn order(&self) -> Uuid {
+    pub(super) async fn order(&self) -> Uuid {
         self.publish("orders.created", "{}", None).await
     }
 
-    async fn claim(&self) -> Option<DeliveryRef> {
+    pub(super) async fn claim(&self) -> Option<DeliveryRef> {
         let mut all = self.svc.claim(32).await.unwrap();
         assert!(all.len() <= 1, "one of a subscription");
         all.pop()
     }
 
-    async fn due(&self) -> DeliveryRef {
+    pub(super) async fn due(&self) -> DeliveryRef {
         self.claim().await.expect("a due event")
     }
 
-    async fn ready(&self, r: &DeliveryRef) -> EventRequest {
+    pub(super) async fn ready(&self, r: &DeliveryRef) -> EventRequest {
         match self.svc.start(r).await.unwrap() {
             StartAnswer::Ready(request) => request,
             other => panic!("{other:?}"),
         }
     }
 
-    async fn end(&self, r: &DeliveryRef, end: DeliveryEnd) -> DoneAnswer {
+    pub(super) async fn end(&self, r: &DeliveryRef, end: DeliveryEnd) -> DoneAnswer {
         let done = DeliveryDone {
             delivery: *r,
             deployment_id: None,
@@ -119,14 +119,14 @@ impl Deliveries {
     }
 
     /// One try of the next due event. Which event it was.
-    async fn once(&self, end: DeliveryEnd) -> Uuid {
+    pub(super) async fn once(&self, end: DeliveryEnd) -> Uuid {
         let r = self.due().await;
         let request = self.ready(&r).await;
         assert!(self.end(&r, end).await.recorded);
         body(&request)["id"].as_str().unwrap().parse().unwrap()
     }
 
-    async fn address(&self, r: &DeliveryRef, deployment_id: Uuid) -> AddressAnswer {
+    pub(super) async fn address(&self, r: &DeliveryRef, deployment_id: Uuid) -> AddressAnswer {
         let q = AddressQuery {
             delivery: *r,
             deployment_id,
@@ -135,13 +135,13 @@ impl Deliveries {
     }
 
     /// Time goes by, for the events and for the bindings.
-    fn pass(&self, by: Duration) {
+    pub(super) fn pass(&self, by: Duration) {
         self.e.events.age(by);
         self.e.store.age_bindings(by);
     }
 
     /// The records of events in the logs of `app`: severity, outcome, reason or status, attempt.
-    async fn records(&self, app: NodeId) -> Vec<(Severity, String)> {
+    pub(super) async fn records(&self, app: NodeId) -> Vec<(Severity, String)> {
         // They are written on the side.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let s = &self.e.w.s;
@@ -175,7 +175,7 @@ impl Deliveries {
     }
 
     /// Ends the active bindings of the app and leaves the subscriptions, as a sync does that was late.
-    async fn end_bindings(&self) {
+    pub(super) async fn end_bindings(&self) {
         let e = &self.e;
         let ids: Vec<Uuid> = e.binding_rows().await.iter().map(|b| b.id).collect();
         let ctx = app_ctx(e.w.team.id, e.app);
@@ -188,7 +188,7 @@ impl Deliveries {
     }
 
     /// Writes the subscription as it was with both scopes: a sync that read the old binding.
-    async fn late_sync(&self) {
+    pub(super) async fn late_sync(&self) {
         let e = &self.e;
         let wanted = WantedSubscription {
             binding: "shop".into(),
@@ -206,18 +206,18 @@ impl Deliveries {
         assert_eq!(n.unwrap(), 1);
     }
 
-    async fn listens_with(&self, scopes: &str) -> Uuid {
+    pub(super) async fn listens_with(&self, scopes: &str) -> Uuid {
         let e = &self.e;
         let yaml = receiver(&to_shop(e.shop, scopes), &[("shop", "orders.*", "/hook")]);
         e.live(e.app, &yaml).await
     }
 }
 
-fn body(r: &EventRequest) -> Value {
+pub(super) fn body(r: &EventRequest) -> Value {
     serde_json::from_str(&r.body.0).unwrap()
 }
 
-fn valid(schema: &str, v: &Value) {
+pub(super) fn valid(schema: &str, v: &Value) {
     let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../contracts/apps")
         .join(schema);

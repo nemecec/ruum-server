@@ -39,6 +39,13 @@ An app is addressed by its path from the space root (`/Projects/planner`) or by 
   - An agent receives a pending approval request: without `--wait`, the CLI prints the `review_url` on stderr (and JSON on stdout with `--json`) and exits with code **6**. With `--wait`, it long-polls `getAppApproval?wait=30` and completes the publish once approved.
 - **`ruum app logs <app>`** (`-q/--query`, `--level`, `--origin`, `--deployment`/`--preview`, `--trace`, `--since`, `--until`, `--limit`, `--cursor`, `-f/--follow`)
   Searches backend, frontend, and platform logs (needs `edit`). `--since` and `--until` accept RFC 3339 timestamps or relative durations (`30s`, `15m`, `1h`, `7d`). Personal fields render as `<pseudonym ...>`, secrets as `<hidden secret>`, and control characters in untrusted log text are escaped. `--follow` polls every 5 seconds and reads every page of new records (up to 10 pages per poll; beyond that it says on stderr that older records were skipped). `--cursor` and `--until` do not go with `--follow`. With `--follow --json`, prints one `AppLogRecord` per line (NDJSON).
+- **`ruum app events subscriptions <app>`**, **`ruum app events deliveries <app> <subscription>`** (`--state`, `--limit`, `--cursor`)
+  Show the events that the app receives from other apps: how many wait, how many Ruum gave up and why, and each delivery (needs `edit`). The content of an event is never shown.
+- **`ruum app events redeliver <app> <subscription>`** and **`ruum app events discard <app> <subscription>`** (`--delivery <id>` more than once, or `--all`; `--yes`)
+  Send undelivered events again, or delete them. For people with `manage` only. One call takes at most 1000 events; run it again while it says that there are more.
+- **`ruum app events replay <app> <subscription>`** (`--from <time>`, `--to <time>`, `--dry-run`, `--yes`)
+  Sends the events of a time range again that the app got in the last 7 days, with the same IDs. `--dry-run` only counts them. For people with `manage` only.
+  - The app can do a real action again, so these three ask on a terminal, and need `--yes` in scripts.
 
 ## Files and databases
 

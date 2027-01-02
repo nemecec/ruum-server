@@ -6,7 +6,7 @@
 //! Card W-1 builds `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments` and
 //! `getAppDeployment` (in [`apps`]). The other handlers of the tag live in the submodule of their
 //! card: `deployments` (W-2, W-3a), `secrets` (W-4), `domains` (W-5), `approvals` (W-3b), `roles`
-//! (B-2), `apis` (B-3) and `telemetry` (the O cards). Project publication (card V-1a) lives in
+//! (B-2), `apis` (B-3), `events` (R-6d1) and `telemetry` (the O cards). Project publication (card V-1a) lives in
 //! `routes::projects`.
 
 pub mod apis;
@@ -16,6 +16,7 @@ pub mod approvals;
 pub mod apps;
 pub mod deployments;
 pub mod domains;
+pub mod events;
 pub mod roles;
 pub mod secrets;
 pub mod telemetry;
@@ -32,5 +33,6 @@ pub fn router() -> Router<AppState> {
         .merge(approvals::router())
         .merge(roles::router())
         .merge(apis::router())
+        .merge(events::router())
         .merge(telemetry::router())
 }

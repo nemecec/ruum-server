@@ -33,7 +33,7 @@ pub(super) struct Events {
 /// A world with the switch of events on, a publisher that is live and an app that is not yet.
 pub(super) async fn events_world() -> Events {
     let mut w = world().await;
-    let events = Arc::new(MemoryEventStore::default());
+    let events = Arc::new(MemoryEventStore::new(Some(w.journal.clone())));
     let store = Arc::new(MemoryAppStore::new(Some(w.journal.clone())));
     let (registry, usage) = (MemoryRegistry::new(), Arc::new(MemoryUsage::new()));
     let mut parts = crate::apps::AppParts::memory(Some(w.journal.clone()));

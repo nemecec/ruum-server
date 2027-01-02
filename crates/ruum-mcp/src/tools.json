@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "52a8b6cd35c282f274ca4430e9204fadd37708580659eb6c1e8ec8a128ed0714",
+ "openapi_sha256": "1b623aa1a1517ee975ceebb6a76a6178d4f308cc22424d3d65e558b73a16df74",
  "tools_sha256": "ae0151f0bed70f9cb3b0318b860a974801d4927aa73d9c0809f70cf0ca677e9a",
  "tools": [
   {
@@ -5532,7 +5532,7 @@
   {
    "name": "list_app_event_subscriptions",
    "operation": "listAppEventSubscriptions",
-   "planned": true,
+   "planned": false,
    "untrusted_output": true,
    "destructive": false,
    "idempotent": true,
@@ -5587,7 +5587,7 @@
   {
    "name": "list_app_event_deliveries",
    "operation": "listAppEventDeliveries",
-   "planned": true,
+   "planned": false,
    "untrusted_output": true,
    "destructive": false,
    "idempotent": true,

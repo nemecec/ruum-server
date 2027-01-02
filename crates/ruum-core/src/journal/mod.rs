@@ -114,6 +114,14 @@ pub enum EventType {
     /// per class only; it changes no person's or agent's view of any node, so it needs no feed
     /// rule of its own.
     AppTelemetryFieldsConfirmed,
+    /// A person sent dead letters of an event subscription again (card R-6d1). On the app that receives
+    /// the events, the subscription and a count only. Like the two below it reaches only callers with
+    /// `edit` on the app (`journal::feed`), as the lists of deliveries do.
+    AppEventsRedelivered,
+    /// A person sent the events of a time range again (card R-6d1): also the range.
+    AppEventsReplayed,
+    /// A person deleted dead letters (card R-6d1).
+    AppEventsDiscarded,
     /// A person decided an agent's publish request (card W-3b). On the app node, IDs, the
     /// decision and a count only. It changes no person's or agent's view of any node, but it
     /// has a feed rule of its own (`journal::feed`): it reaches only those who read publish
@@ -193,6 +201,9 @@ impl EventType {
         EventType::AppDomainRemoved,
         EventType::AppTelemetryFieldsConfirmed,
         EventType::AppApprovalDecided,
+        EventType::AppEventsRedelivered,
+        EventType::AppEventsReplayed,
+        EventType::AppEventsDiscarded,
         EventType::IssueCreated,
         EventType::IssueStatusChanged,
         EventType::IssueRevealRequested,
@@ -249,6 +260,9 @@ impl EventType {
             AppDomainRemoved => "app.domain_removed",
             AppTelemetryFieldsConfirmed => "app.telemetry_fields_confirmed",
             AppApprovalDecided => "app.approval_decided",
+            AppEventsRedelivered => "app.events_redelivered",
+            AppEventsReplayed => "app.events_replayed",
+            AppEventsDiscarded => "app.events_discarded",
             IssueCreated => "issue.created",
             IssueStatusChanged => "issue.status_changed",
             IssueRevealRequested => "issue.reveal_requested",
@@ -773,6 +787,14 @@ mod tests {
                     // Only a person decides a publish request (`decideAppApproval` is users
                     // only, card W-3b), so `undoAgent` never meets this entry.
                     || *e == EventType::AppApprovalDecided
+                    // Only a person sends events again or deletes dead letters (users only, card
+                    // R-6d1), and a request that an app got cannot be taken back.
+                    || matches!(
+                        e,
+                        EventType::AppEventsRedelivered
+                            | EventType::AppEventsReplayed
+                            | EventType::AppEventsDiscarded
+                    )
                     // A rotation cannot be undone: the old value is not given back (card W-4);
                     // an agent never enters or removes a value (users only).
                     || *e == EventType::AppSecretChanged
