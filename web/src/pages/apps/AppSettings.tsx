@@ -58,6 +58,7 @@ import {
 import { LogFieldsCard } from './LogFieldsCard'
 import { AppErrorNote } from './AppError'
 import { PrivacyCard, PublicPrivacy, useLogDays } from './AppPrivacy'
+import { RollbackCard } from './RollbackCard'
 
 export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => void }) {
   const { tenant } = useTenant()
@@ -81,6 +82,7 @@ export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => 
       {app.my_permissions?.read_telemetry && <LogFieldsCard key={app.node.id} app={app} />}
       <RolesCard app={app} />
       <SecretsCard app={app} />
+      <RollbackCard key={`rollback:${app.node.id}:${app.settings.auto_rollback?.enabled ?? true}`} app={app} onChanged={onChanged} />
       <AddressCard app={app} domainsApproved={approval?.custom_domains} />
     </Stack>
   )

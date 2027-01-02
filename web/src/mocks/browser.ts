@@ -11,6 +11,7 @@ import { appHandlers, setMockStepMs } from './apps'
 import { handlers, setMockLatency } from './handlers'
 import { issueHandlers } from './issues'
 import { setPlatformAdmin } from './platform'
+import { MOCK_RELEASES, mockRelease } from './release'
 import { reportHandlers } from './reports'
 import { templateHandlers } from './templates'
 
@@ -25,6 +26,10 @@ export function startMockApi(): void {
   setMockLatency(150)
   // `?mockPlatformAdmin=1` on a page load: the person is a Ruum platform admin (card ADMIN-1).
   if (new URLSearchParams(location.search).get('mockPlatformAdmin') === '1') setPlatformAdmin(true)
+  // `?mockRelease=suggested` on a page load: what Ruum found after the last publish of "Garden
+  // planner" (card U-W3C).
+  const release = MOCK_RELEASES.find((r) => r === new URLSearchParams(location.search).get('mockRelease'))
+  if (release) mockRelease(release)
   // `?mockStepMs=1500` on a page load: each app deployment step takes that long, for UX checks of
   // a running step. It holds for this tab (sessionStorage); `?mockStepMs=0` turns it off.
   try {

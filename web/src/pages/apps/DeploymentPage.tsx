@@ -7,7 +7,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { useApi } from '../../api/useApi'
-import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { formatDate, formatWhen } from '../../components/format'
 import {
@@ -42,6 +41,7 @@ import {
 import { t, type MessageKey } from '../../i18n'
 import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type LogRecord, type Stage } from './api'
 import { AppErrorNote } from './AppError'
+import { PublishedBy } from './ReleaseNote'
 import { stepErrorReport, stepProblem, stepWaitingFor } from './stepErrors'
 import { useSession } from '../../app/useSession'
 import { migrationResult } from '../databases/migrationResult'
@@ -224,7 +224,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
         {' · '}
         <span title={formatDate(d.created_at)}>{formatWhen(d.created_at)}</span>
         {' · '}
-        <Actor pair={d.created_by} />
+        <PublishedBy d={d} />
       </Text>
       <AppErrorNote error={retryError} space={tenant.name} deploy />
       {d.state === 'live' && <Note tone="success">{t('apps.version.isLive')}</Note>}
