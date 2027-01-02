@@ -5,4 +5,6 @@
 --
 -- Expand only (design 12.7, decision 42): a nullable column without a default, so no row is
 -- rewritten. The previous release does not read it, and its releases leave it NULL.
+-- The change is short; it must not wait behind a long transaction, because others then wait behind it.
+set local lock_timeout = '10s';
 alter table app_deployments add column always_on_waits_since timestamptz;

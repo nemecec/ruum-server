@@ -929,9 +929,7 @@ Work:
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
 6. ~~The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.~~ Built: section 20. Still to do: the token covers the content of the event too (EVTBIND).
 7. A look at the keeper of always-on apps: its sandboxes take places too. (The stop signal is joined with SERVSAFE since run 59.)
-8. Many tenants with slow receivers. One tenant holds at most 4 of the 128 places of a replica, each for up to about 160 s, so 32 tenants whose
-   apps never listen or answer late stop the delivery for all others. Keep a part of the places for tenants that hold none, or give a tenant
-   fewer leases while its receivers are slow, and measure how many tenants one person can make (R-6g).
+8. The shares of the places for a delivery need a second look before the switch goes on, with the measurement (R-6d2, R-6g).
 9. An error record, or a count that a person sees, for the four kinds of dead letters that have none (the table above; R-6d1 or R-6d2).
 10. An app that stays in the trash or suspended, over its cap, or without its relationship is looked at each 30 s until the event is 7 days old. Let
     the wait grow, or end such a delivery earlier (R-6d2, with the measurement).

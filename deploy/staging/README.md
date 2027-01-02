@@ -550,7 +550,7 @@ Nothing hides these lines. A line that is not in this list needs a look.
 - **Proof of a clean stop on staging, with looks only**: follow the log of one pod of each part while it
   stops: start `deploy/staging/tool.sh kubectl -n ruum logs -f <pod>` before the rollout. The stop was
   clean when its last lines say so: "every connection is closed and no publish runs; bye" (ruum-server),
-  "the app gateway stops", "the runtime API stops", or that the egress proxy stops. A log that ends without
+  "the app gateway stops", "the runtime API stops", or "ruum-egress ended". A log that ends without
   them is from a process that was killed after the grace time. No event of Kubernetes says that.
 - **Two database roles** (Kimi review of O-25, findings 1 and 5). The serving pods log in as
   `ruum_app`: select, insert, update and delete on the tables, select only on

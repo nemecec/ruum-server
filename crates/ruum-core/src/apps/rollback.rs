@@ -69,8 +69,8 @@
 //! - A binding that an agent gave to an API of another app is checked with the rights of the agent's
 //!   person, also when the agent is gone or has a smaller scope now. It gives the app nothing new:
 //!   the live version holds the same binding.
-//! - Somebody of the workspace with very many partner keys or calling apps can lower the share under
-//!   the limit, and so stop a rollback of an app of the own workspace.
+//! - The share counts all visitors of the workspace, so its own members have an influence on it, for
+//!   the apps of their own workspace only.
 //! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
 //!   its first 100 visitors and, past that, up to 20 visitors with a server error and 20
 //!   people with an error of the app (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
