@@ -953,6 +953,109 @@ async fn a_database_that_does_not_answer_stops_the_release() {
     assert_ne!(live(w, app).await, bad);
 }
 
+/// Card W-3f1: an app that fails at its start while its database gives no answer did not fail by
+/// itself. With the database there, the same end is a failure of the app.
+#[tokio::test]
+async fn a_start_check_blames_no_app_whose_database_is_away() {
+    use crate::apps::sandboxes::{Locator, SandboxDirectory, SpecMaker};
+    use crate::apps::store::{Environment, Release, ReleaseKind, conformance};
+    use crate::runtime::program::{Step, command};
+    use crate::runtime::{self, MemoryDriver, MemoryRegistry, MemoryUsage};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut w = world_on(memory(), true).await;
+    let app = w.app(w.data, "Checked").await;
+    let db = w.database(w.data, "Checked data").await;
+    // The binding of the live version is there; the next version is a server with the same one.
+    let before = publish(&w, app, &bound(db), &[]).await;
+    let mut next = conformance::deployment(app, Environment::Live, DeploymentState::Live);
+    let id = next.id;
+    next.manifest = Some(serde_json::json!({
+        "runtime": "node22",
+        "bindings": { "db": { "node": format!("node:{db}"), "role": "edit" } },
+    }));
+    let release = Release {
+        kind: ReleaseKind::Publish,
+        expected_live: Some(before),
+        restored_from: None,
+        rollback_of: None,
+        approval_id: None,
+        migrations_applied: 0,
+        rollback: None,
+    };
+    let store = w.s.apps.store();
+    store.release(&w.a(), next, release).await.unwrap();
+
+    let row = w.s.databases.deps().store.get(w.team.id, db).await;
+    let row = row.unwrap().unwrap();
+    let engine = w.s.database_engines.get(row.engine).unwrap().clone();
+    let away = Arc::new(AtomicBool::new(false));
+    let (gone, registry) = (away.clone(), MemoryRegistry::new());
+    let driver = MemoryDriver::new(registry.clone(), Arc::new(MemoryUsage::new()));
+    let image = runtime::OciDigest::of(b"a server that ends");
+    let spec: SpecMaker = Arc::new(move |d| {
+        let identity = runtime::WorkloadIdentity {
+            tenant: d.tenant_id,
+            app: d.app_node_id,
+            deployment: d.id,
+            environment: runtime::Environment::Live,
+        };
+        registry.push(&identity, &image);
+        let spec = runtime::WorkloadSpec {
+            identity,
+            kind: runtime::WorkloadKind::Service(runtime::ServiceSpec {
+                port: 3000,
+                health: None,
+                idle_timeout: None,
+            }),
+            image: runtime::ImageRef::Oci(image.clone()),
+            command: command(&[Step::Exit(1)]),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: runtime::SecretValue::new("start-check-token"),
+            limits: runtime::Limits {
+                cpu_millis: 250,
+                memory_bytes: 64 << 20,
+                disk_bytes: 64 << 20,
+            },
+            routes: Vec::new(),
+            egress_allow: None,
+        };
+        let (engine, database) = (engine.clone(), row.database_ref());
+        let gone = gone.load(Ordering::SeqCst);
+        Box::pin(async move {
+            // It goes away while the app starts.
+            if gone {
+                engine.drop_database(&database).await.unwrap();
+            }
+            Some(spec)
+        })
+    });
+    let nowhere: Locator = Arc::new(|_: &crate::runtime::InstanceStatus| None);
+    let directory =
+        SandboxDirectory::new(w.s.run_gate(), Arc::new(driver), nowhere).with_spec_maker(spec);
+    w.s.sandboxes = Some(Arc::new(directory));
+    w.s.apps.set_start_checks(true);
+    w.s.apps
+        .start_checks
+        .set_times(crate::apps::rollback::check::Times {
+            after_publish: time::Duration::ZERO,
+            every: time::Duration::ZERO,
+            ..Default::default()
+        });
+    for (gone, result, starts, failures) in [(false, "failed", 1, 1), (true, "unknown", 2, 1)] {
+        away.store(gone, Ordering::SeqCst);
+        tick(&w).await;
+        w.s.apps.background_idle().await;
+        let found = watch(&w, id).await;
+        assert_eq!(found.check_result.as_deref(), Some(result));
+        assert_eq!(
+            (found.check_starts, found.check_failures),
+            (starts, failures)
+        );
+    }
+    assert_eq!(live(&w, app).await, id);
+}
+
 #[tokio::test]
 async fn rollback_safety_memory() {
     run_cases(&world_on(memory(), true).await).await;

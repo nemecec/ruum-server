@@ -2931,6 +2931,7 @@ mod tests {
     use crate::actor::{Actor, Context};
     use crate::apps::run_gate::CapCheck;
 
+    mod check;
     mod keeper;
     mod trash;
 

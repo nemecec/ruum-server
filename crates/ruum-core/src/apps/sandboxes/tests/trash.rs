@@ -112,6 +112,7 @@ macro_rules! on_both {
         }
     )*};
 }
+pub(super) use on_both;
 
 on_both!(
     the_trash_stops_the_live_instance_and_the_previews,

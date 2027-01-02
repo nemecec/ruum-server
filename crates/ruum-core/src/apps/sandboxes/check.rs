@@ -57,7 +57,7 @@ pub(crate) struct Free {
 
 /// The answer of [`SandboxDirectory::hold_start`].
 pub(crate) enum Hold {
-    Held(HeldStart),
+    Held(Box<HeldStart>),
     /// Another start or another instance has the slot.
     Taken,
     /// The workspace has no free place.
@@ -234,12 +234,12 @@ impl SandboxDirectory {
                     // Requests here wait for this start instead of reporting the ended instance.
                     inner.drop_instance(&key, InstanceId(dead));
                 }
-                return Hold::Held(HeldStart {
+                return Hold::Held(Box::new(HeldStart {
                     dir: self.clone(),
                     q: q.clone(),
                     row: Arc::new(row),
                     holding,
-                });
+                }));
             }
             Ok(Some(_)) => Hold::Taken,
             Err(Flight::OverLimit) => Hold::Full,
