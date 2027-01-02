@@ -425,6 +425,10 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(ruum_core::apps::events::upkeep::run(events));
     }
 
+    // The reader of the journal that makes Ruum's own events of bound folders (card R-6e). It reads nothing
+    // while the switch of events is off.
+    tokio::spawn(ruum_core::apps::events::nodes::run(services.clone()));
+
     let platform = app::platform(state.clone(), config.request_timeout);
     let dav = app::dav(&state, config.request_timeout);
 

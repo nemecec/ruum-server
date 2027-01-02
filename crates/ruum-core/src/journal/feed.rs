@@ -365,6 +365,47 @@ struct Gone {
     ended: Option<JournalEntry>,
 }
 
+impl<'a> Memo<'a> {
+    fn new(access: &'a dyn FeedAccess, journal: &'a dyn Journal, ctx: &'a Context) -> Self {
+        Memo {
+            access,
+            journal,
+            ctx,
+            view: HashMap::new(),
+            emails: HashMap::new(),
+            ancestors: HashMap::new(),
+            member: None,
+            member_since: None,
+            manager_since: None,
+            gone: HashMap::new(),
+            parents: HashMap::new(),
+            older_parents: HashMap::new(),
+        }
+    }
+}
+
+/// The old parent of a move or a trash, when the caller sees it now, and it is `folder` or below it, now
+/// and also just before the change as the journal knows it. So a folder that came in later tells nothing of
+/// what left it before. For Ruum's own events (`apps::events`, card R-6e), which share the rules of the
+/// feed.
+pub(crate) async fn left_folder(
+    access: &dyn FeedAccess,
+    journal: &dyn Journal,
+    ctx: &Context,
+    entry: &JournalEntry,
+    folder: NodeId,
+) -> Result<bool> {
+    let mut memo = Memo::new(access, journal, ctx);
+    let Some(parent) = memo.old_parent(entry).await? else {
+        return Ok(false);
+    };
+    if !memo.can_view(parent).await? || !memo.inside(parent, folder).await? {
+        return Ok(false);
+    }
+    let chain = memo.chain_before(parent, folder, entry.seq).await?;
+    Ok(chain.last() == Some(&folder))
+}
+
 impl Memo<'_> {
     async fn can_view(&mut self, node: NodeId) -> Result<bool> {
         if let Some(v) = self.view.get(&node) {
@@ -1077,20 +1118,7 @@ pub async fn list_changes_filtered(
     filter: &ChangesFilter,
 ) -> Result<ChangesPage> {
     require_feed_caller(ctx)?;
-    let mut memo = Memo {
-        access,
-        journal,
-        ctx,
-        view: HashMap::new(),
-        emails: HashMap::new(),
-        ancestors: HashMap::new(),
-        member: None,
-        member_since: None,
-        manager_since: None,
-        gone: HashMap::new(),
-        parents: HashMap::new(),
-        older_parents: HashMap::new(),
-    };
+    let mut memo = Memo::new(access, journal, ctx);
     if let Some(folder) = query.node
         && !memo.can_view(folder).await?
     {

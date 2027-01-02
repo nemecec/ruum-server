@@ -1757,6 +1757,28 @@ impl RuntimeApiService {
         Ok(Some((row, allowed)))
     }
 
+    /// The active binding `name` of the live app `c` to the file or folder `target`, as
+    /// [`Self::events_binding`] finds it, and whether the relationship store gives the app `view` on it (card
+    /// R-6e). It says nothing of a node below the target.
+    pub(crate) async fn node_events_binding(
+        &self,
+        c: &Caller,
+        name: &str,
+        target: NodeId,
+    ) -> Result<Option<(BindingRow, bool)>> {
+        self.fresh(c.tenant_id).await?;
+        let holds = |r: &BindingRow| {
+            r.kind == BindingKind::Node && r.name == name && r.target_node_id == target
+        };
+        let rows = self.active_rows(c).await?.into_iter().filter(holds);
+        let Some(row) = rows.min_by_key(|r| r.created_at) else {
+            return Ok(None);
+        };
+        let (subject, object) = (app_subject(c.principal), ObjectRef::node(target));
+        let allowed = self.s.authz.check(&subject, "view", &object, None).await?;
+        Ok(Some((row, allowed)))
+    }
+
     /// `POST /topic`: whether the live manifest declares the topic, for a runtime API whose switch
     /// of events is off ([`topic_declared`]). A preview publishes nothing.
     pub async fn topic(&self, q: &TopicQuery) -> Result<TopicAnswer> {

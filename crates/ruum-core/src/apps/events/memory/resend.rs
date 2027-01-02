@@ -5,16 +5,26 @@ use super::super::resend::{
     RESEND_AGE, SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
     sendable_since,
 };
+use super::nodes::Times;
 use super::*;
 use crate::sharing::rules::{id_cursor, parse_id_cursor};
 
 impl Rows {
     /// The dead letters of the subscription among `letters`, the oldest events first. `sendable`: only those
     /// whose event was published since then and has a scope of the subscription.
-    fn letters(&self, sub: Uuid, letters: &Letters, sendable: Option<OffsetDateTime>) -> Vec<Uuid> {
+    fn letters(
+        &self,
+        sub: Uuid,
+        letters: &Letters,
+        sendable: Option<OffsetDateTime>,
+        times: &Times,
+    ) -> Vec<Uuid> {
         let Some(s) = self.subs.get(&sub) else {
             return Vec::new();
         };
+        if matches!(s.wanted.source, EventSource::Node(_)) {
+            return self.node_letters(sub, letters, sendable, times);
+        }
         let fit = |event: &StoredEvent| {
             sendable.is_none_or(|since| {
                 event.published_at >= since && s.wanted.source.scopes().contains(&event.scope)
@@ -58,8 +68,8 @@ impl Rows {
         found.into_iter().map(|e| e.row.id).collect()
     }
 
-    fn discard(&mut self, sub: Uuid, letters: &Letters) -> Acted {
-        let ids = self.letters(sub, letters, None);
+    fn discard(&mut self, sub: Uuid, letters: &Letters, times: &Times) -> Acted {
+        let ids = self.letters(sub, letters, None, times);
         let n = ids.len().min(MAX_LETTERS);
         for id in &ids[..n] {
             self.deliveries.remove(id);
@@ -73,12 +83,12 @@ impl Rows {
     fn redeliver(
         &mut self,
         sub: Uuid,
-        letters: &Letters,
+        (letters, times): (&Letters, &Times),
         since: OffsetDateTime,
         limits: &EventLimits,
         now: OffsetDateTime,
     ) -> Acted {
-        let ids = self.letters(sub, letters, Some(since.max(now - RESEND_AGE)));
+        let ids = self.letters(sub, letters, Some(since.max(now - RESEND_AGE)), times);
         let found = ids.len().min(MAX_LETTERS + 1);
         let waiting = self.subs.get(&sub).map_or(0, |s| s.waiting);
         if found == 0 {
@@ -123,12 +133,12 @@ impl Rows {
     fn replay(
         &mut self,
         sub: Uuid,
-        events: Vec<Uuid>,
+        (events, places): (Vec<Uuid>, Vec<i64>),
         limits: &EventLimits,
         cap: i64,
         now: OffsetDateTime,
     ) -> Acted {
-        let n = events.len() as u32;
+        let n = (events.len() + places.len()) as u32;
         let waiting = self.subs.get(&sub).map_or(0, |s| s.waiting);
         if n > limits.waiting.saturating_sub(waiting) {
             return Acted::BacklogFull;
@@ -165,6 +175,7 @@ impl Rows {
             let delivery = Delivery {
                 sub,
                 event,
+                seq: None,
                 state: Try::new(event, now),
                 replay: true,
                 claim: None,
@@ -172,6 +183,10 @@ impl Rows {
                 queued_at: now,
             };
             self.deliveries.insert(Uuid::now_v7(), delivery);
+        }
+        for seq in places {
+            let d = Delivery::of_place(sub, seq, true, now);
+            self.deliveries.insert(Uuid::now_v7(), d);
         }
         if let Some(s) = self.subs.get_mut(&sub) {
             s.waiting += n;
@@ -203,8 +218,9 @@ impl MemoryEventStore {
             .collect();
         subs.sort_unstable_by_key(|(id, s)| place(id, s));
         let row = |(id, s): (&Uuid, &Sub)| {
-            // This store has no events of Ruum itself: a delivery always has an event.
-            let mine = || rows.deliveries.values().filter(|d| d.sub == *id);
+            // None of Ruum's own events (the docs of `apps::events::resend`).
+            let shown = |d: &&Delivery| d.sub == *id && d.seq.is_none();
+            let mine = || rows.deliveries.values().filter(shown);
             let mut dead = std::collections::BTreeMap::new();
             for d in mine().filter(|d| d.state.state == DeliveryState::Dead) {
                 let reason = d.state.reason.clone().unwrap_or_else(|| "unknown".into());
@@ -218,7 +234,10 @@ impl MemoryEventStore {
                 active_since: s.active_since,
                 ended_at: s.ended_at,
                 created_at: s.created_at,
-                waiting: s.waiting,
+                waiting: match s.wanted.source {
+                    EventSource::App { .. } => s.waiting,
+                    EventSource::Node(_) => 0,
+                },
                 oldest_waiting: mine()
                     .filter(|d| d.state.finished_at.is_none())
                     .map(|d| d.queued_at)
@@ -297,6 +316,7 @@ impl MemoryEventStore {
         starts: &[BindingStart],
         limits: &EventLimits,
     ) -> Result<Acted> {
+        let times = self.times(ctx.tenant);
         let mut all = self.lock();
         let cap = limits.bytes(all.values().map(Rows::stored).sum());
         let now = crate::now();
@@ -311,21 +331,25 @@ impl MemoryEventStore {
         }
         let since = sendable_since(s.active_since, &s.wanted, starts);
         let acted = match action {
-            Action::Discard(letters) => rows.discard(subscription, letters),
-            Action::Redeliver(letters) => rows.redeliver(subscription, letters, since, limits, now),
+            Action::Discard(letters) => rows.discard(subscription, letters, &times),
+            Action::Redeliver(letters) => {
+                rows.redeliver(subscription, (letters, &times), since, limits, now)
+            }
             Action::Replay { from, to, dry_run } => {
                 let from = (*from).max(since).max(now - EVENT_KEPT);
                 let events = rows.replayable(subscription, from, *to);
-                if events.len() > MAX_REPLAY {
+                let places = rows.places_to_replay(subscription, (from, *to), &times);
+                let n = events.len() + places.len();
+                if n > MAX_REPLAY {
                     return Ok(Acted::TooMany);
                 }
-                if *dry_run || events.is_empty() {
+                if *dry_run || n == 0 {
                     return Ok(Acted::Done {
-                        count: events.len() as u32,
+                        count: n as u32,
                         more: false,
                     });
                 }
-                rows.replay(subscription, events, limits, cap, now)
+                rows.replay(subscription, (events, places), limits, cap, now)
             }
         };
         if let (Acted::Done { count: n @ 1.., .. }, Some(journal)) = (acted, &self.journal) {

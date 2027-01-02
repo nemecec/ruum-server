@@ -23,6 +23,9 @@
 //! the count of dead letters, and redelivery, replay and discard. None of them goes around a check: they
 //! only make deliveries wait, and [`delivery`] asks everything again before each request.
 //!
+//! [`nodes`] (card R-6e) makes the deliveries of Ruum's own events of a bound file or folder, from the
+//! journal. They name a place in it and nothing of the change.
+//!
 //! # Order of locks (Postgres)
 //!
 //! Every transaction takes its locks in this order and leaves out what it does not need:
@@ -51,6 +54,7 @@
 
 pub mod delivery;
 pub mod memory;
+pub mod nodes;
 pub mod postgres;
 pub mod resend;
 pub mod subscriptions;
@@ -389,6 +393,8 @@ pub struct Held {
     pub expired: bool,
     /// `None` for a place in the journal.
     pub event: Option<HeldEvent>,
+    /// The place in the journal of one of Ruum's own events.
+    pub seq: Option<i64>,
 }
 
 /// How a try ended.
@@ -510,6 +516,34 @@ pub trait EventStore: Send + Sync {
         after: Option<NodeId>,
         limit: u32,
     ) -> Result<Vec<NodeId>>;
+
+    /// The tenants after `after`, in ID order, where a subscription of Ruum's own events has entries of
+    /// the journal to read and room for deliveries (all tenants).
+    async fn node_tenants(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<TenantId>>;
+
+    /// Those subscriptions of a tenant.
+    async fn node_readers(&self, tenant: TenantId) -> Result<Vec<nodes::NodeReader>>;
+
+    /// Moves a subscription on and makes the deliveries of the step, in one transaction, when it is active
+    /// and still stands at `from`. It stops before the first delivery that is over
+    /// [`nodes::NODE_WAITING`] or over the part of the storage for Ruum's own events. Whether it moved.
+    async fn advance(
+        &self,
+        tenant: TenantId,
+        step: &nodes::NodeStep,
+        limits: &EventLimits,
+    ) -> Result<bool>;
+
+    /// The active subscriptions of Ruum's own events in the tenant, without those of `except`.
+    async fn node_subscriptions(&self, tenant: TenantId, except: NodeId) -> Result<usize>;
+
+    /// The file or folder of a subscription of the app to Ruum's own events; `None` for any other.
+    async fn node_target(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+    ) -> Result<Option<NodeId>>;
 
     /// Accepts an event: counts it, makes room if need be, and stores it with one delivery for each
     /// active subscription that matches its topic and scope, in one transaction. One call removes

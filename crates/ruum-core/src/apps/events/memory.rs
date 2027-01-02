@@ -2,6 +2,7 @@
 //! all rows, so each call is one transaction. A call looks at all rows, whatever its limit: this
 //! store is for few rows.
 
+mod nodes;
 mod resend;
 
 use super::*;
@@ -17,6 +18,8 @@ struct Sub {
     created_at: OffsetDateTime,
     waiting: u32,
     health: Health,
+    /// Ruum's own events: the place in the journal up to which deliveries were made.
+    last_seq: i64,
 }
 
 struct Event {
@@ -29,7 +32,9 @@ struct Event {
 
 struct Delivery {
     sub: Uuid,
+    /// For one of Ruum's own events an ID that no event has.
     event: Uuid,
+    seq: Option<i64>,
     state: Try,
     replay: bool,
     claim: Option<(Uuid, OffsetDateTime)>,
@@ -123,9 +128,13 @@ impl Rows {
         }
     }
 
-    /// Whether the binding of the delivery's subscription has the scope of its event.
+    /// Whether the binding of the delivery's subscription has the scope of its event. Ruum's own events have
+    /// none.
     fn scope_held(&self, delivery: Uuid) -> bool {
         self.deliveries.get(&delivery).is_some_and(|d| {
+            if d.seq.is_some() {
+                return true;
+            }
             let scope = self.events.get(&d.event).map(|e| &e.row.scope);
             let sub = self.subs.get(&d.sub);
             scope
@@ -310,6 +319,7 @@ impl MemoryEventStore {
                 let delivery = Delivery {
                     sub: *id,
                     event: e.id,
+                    seq: None,
                     state,
                     replay: false,
                     claim: None,
@@ -351,6 +361,7 @@ impl EventStore for MemoryEventStore {
                 return Err(Error::Internal("the event store failed (test)".into()));
             }
         }
+        let latest = self.latest(tenant);
         let mut all = self.lock();
         let rows = all.entry(tenant).or_default();
         if rows.purged.contains(&app) {
@@ -375,6 +386,7 @@ impl EventStore for MemoryEventStore {
                     s.wanted = w.clone();
                     if s.ended_at.take().is_some() {
                         (s.active_since, s.health) = (now, Health::default());
+                        s.last_seq = latest;
                     }
                 }
                 None => {
@@ -386,6 +398,7 @@ impl EventStore for MemoryEventStore {
                         created_at: now,
                         waiting: 0,
                         health: Health::default(),
+                        last_seq: latest,
                     };
                     rows.subs.insert(Uuid::now_v7(), s);
                 }
@@ -468,6 +481,40 @@ impl EventStore for MemoryEventStore {
             .map(|s| s.app)
             .collect();
         Ok(apps.into_iter().take(limit as usize).collect())
+    }
+
+    async fn node_tenants(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<TenantId>> {
+        Ok(self.tenants_to_read(after, limit))
+    }
+
+    async fn node_readers(&self, tenant: TenantId) -> Result<Vec<super::nodes::NodeReader>> {
+        Ok(self.readers_of(tenant))
+    }
+
+    async fn advance(
+        &self,
+        tenant: TenantId,
+        step: &super::nodes::NodeStep,
+        limits: &EventLimits,
+    ) -> Result<bool> {
+        Ok(self.move_on(tenant, step, limits))
+    }
+
+    async fn node_subscriptions(&self, tenant: TenantId, except: NodeId) -> Result<usize> {
+        let all = self.lock();
+        let subs = all.get(&tenant).into_iter().flat_map(|r| r.subs.values());
+        let node = |s: &&Sub| matches!(s.wanted.source, EventSource::Node(_));
+        let active = |s: &&Sub| s.ended_at.is_none() && s.app != except;
+        Ok(subs.filter(node).filter(active).count())
+    }
+
+    async fn node_target(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+    ) -> Result<Option<NodeId>> {
+        Ok(self.target_of(tenant, app, subscription))
     }
 
     async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
@@ -582,6 +629,7 @@ impl EventStore for MemoryEventStore {
                     scope: e.row.scope.clone(),
                     published_at: e.row.published_at,
                 }),
+                seq: d.seq,
             })
         };
         Ok(held())
@@ -609,6 +657,9 @@ impl EventStore for MemoryEventStore {
         }
         d.started = true;
         d.claim = Some((lease.claim, now + extend));
+        if let Some(seq) = d.seq {
+            return Ok(Some(Item::Journal(seq)));
+        }
         Ok(rows
             .events
             .get(&d.event)
@@ -658,7 +709,10 @@ impl EventStore for MemoryEventStore {
         }
         rows.deliveries.retain(|_, d| {
             let ended = d.state.finished_at.is_some_and(|at| at + DEAD_KEPT <= now);
+            let replayed = d.seq.is_some() && d.state.state == DeliveryState::Delivered;
+            let old = d.state.finished_at.is_some_and(|at| at + EVENT_KEPT <= now);
             let gone = d.state.state == DeliveryState::Dropped
+                || (replayed && old)
                 || (d.state.state == DeliveryState::Dead && ended);
             let now_gone = gone && n < limit;
             n += u32::from(now_gone);

@@ -6,6 +6,7 @@ use super::super::resend::{
     RESEND_AGE, SubscriptionRow, entry_of, fits, page_of, parse_place, place_cursor,
     sendable_since,
 };
+use super::nodes;
 use super::*;
 use crate::sharing::rules::{id_cursor, parse_id_cursor};
 
@@ -15,6 +16,8 @@ const REPLAY_ROOM_TRIES: u32 = 24;
 
 /// The locked subscription of an action.
 struct Target {
+    /// The subscription is one of Ruum's own events.
+    node: bool,
     active: bool,
     /// Events from before it are not sent again ([`sendable_since`]).
     since: OffsetDateTime,
@@ -213,13 +216,11 @@ impl PgEventStore {
         let Some(row) = row else {
             return Ok(Acted::NoSubscription);
         };
+        let wanted = subscription_of(&row)?.1;
         let sub = Target {
+            node: matches!(wanted.source, EventSource::Node(_)),
             active: row.try_get("active")?,
-            since: sendable_since(
-                row.try_get("active_since")?,
-                &subscription_of(&row)?.1,
-                starts,
-            ),
+            since: sendable_since(row.try_get("active_since")?, &wanted, starts),
             scopes: row.try_get("scopes")?,
             waiting: unsigned(&row, "waiting")?,
             now: row.try_get("now")?,
@@ -228,7 +229,9 @@ impl PgEventStore {
             return Ok(Acted::Ended);
         }
         let acted = match action {
-            Action::Discard(letters) => discard(&mut tx, tenant, subscription, letters).await?,
+            Action::Discard(letters) => {
+                discard(&mut tx, tenant, subscription, letters, sub.node).await?
+            }
             Action::Redeliver(letters) => {
                 redeliver(&mut tx, tenant, subscription, letters, &sub, usage, limits).await?
             }
@@ -268,8 +271,12 @@ async fn letters_of(
     subscription: Uuid,
     letters: &Letters,
     sendable: Option<&Target>,
+    node: bool,
 ) -> Result<Vec<Uuid>> {
     let since = sendable.map(|s| s.since.max(s.now - RESEND_AGE));
+    if node {
+        return nodes::letters(tx, tenant, subscription, letters, since).await;
+    }
     let ids = sqlx::query_scalar(
         "select d.id from app_event_deliveries d \
          join app_events e on e.tenant_id = $1 and e.id = d.event_id \
@@ -294,11 +301,12 @@ async fn discard(
     tenant: TenantId,
     subscription: Uuid,
     letters: &Letters,
+    node: bool,
 ) -> Result<Acted> {
-    let mut ids = letters_of(tx, tenant, subscription, letters, None).await?;
+    let mut ids = letters_of(tx, tenant, subscription, letters, None, node).await?;
     let more = ids.len() > MAX_LETTERS;
     ids.truncate(MAX_LETTERS);
-    let events: Vec<Uuid> = sqlx::query_scalar(
+    let events: Vec<Option<Uuid>> = sqlx::query_scalar(
         "delete from app_event_deliveries where tenant_id = $1 and id = any($2) returning event_id",
     )
     .bind(tenant)
@@ -306,7 +314,7 @@ async fn discard(
     .fetch_all(&mut **tx)
     .await?;
     let count = events.len() as u32;
-    close_events(tx, tenant, events).await?;
+    close_events(tx, tenant, events.into_iter().flatten().collect()).await?;
     free_bytes(tx, tenant, ROW_BYTES * i64::from(count)).await?;
     Ok(Acted::Done { count, more })
 }
@@ -352,7 +360,7 @@ async fn redeliver(
     usage: Option<Usage>,
     limits: &EventLimits,
 ) -> Result<Acted> {
-    let mut ids = letters_of(tx, tenant, subscription, letters, Some(sub)).await?;
+    let mut ids = letters_of(tx, tenant, subscription, letters, Some(sub), sub.node).await?;
     let found = ids.len();
     let (Some(usage), 1..) = (usage, found) else {
         return Ok(Acted::Done {
@@ -420,8 +428,12 @@ async fn replay(
     .bind(MAX_REPLAY as i64 + 1)
     .fetch_all(&mut **tx)
     .await?;
-    let n = events.len() as u32;
-    if events.len() > MAX_REPLAY {
+    let places = match sub.node {
+        true => nodes::replayable(tx, tenant, subscription, (since, to)).await?,
+        false => Vec::new(),
+    };
+    let n = (events.len() + places.len()) as u32;
+    if n as usize > MAX_REPLAY {
         return Ok(Acted::TooMany);
     }
     let done = Acted::Done {
@@ -451,6 +463,7 @@ async fn replay(
     .bind(sub.now)
     .execute(&mut **tx)
     .await?;
+    nodes::insert(tx, tenant, subscription, &places, true, sub.now).await?;
     add_waiting(tx, tenant, subscription, n).await?;
     // Before the look for room, which takes only events that nobody waits for.
     sqlx::query("update app_events set open = open + 1 where tenant_id = $1 and id = any($2)")

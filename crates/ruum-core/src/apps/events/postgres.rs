@@ -2,6 +2,7 @@
 //! [`super`]. Each statement names its tenant; the reads over all tenants (which queue is due, which
 //! leases ran out, whom to erase) run as the system and give only IDs.
 
+mod nodes;
 mod resend;
 
 use super::*;
@@ -945,6 +946,36 @@ impl EventStore for PgEventStore {
         Ok(apps)
     }
 
+    async fn node_tenants(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<TenantId>> {
+        self.tenants_to_read(after, limit).await
+    }
+
+    async fn node_readers(&self, tenant: TenantId) -> Result<Vec<super::nodes::NodeReader>> {
+        self.readers_of(tenant).await
+    }
+
+    async fn advance(
+        &self,
+        tenant: TenantId,
+        step: &super::nodes::NodeStep,
+        limits: &EventLimits,
+    ) -> Result<bool> {
+        self.move_on(tenant, step, limits).await
+    }
+
+    async fn node_subscriptions(&self, tenant: TenantId, except: NodeId) -> Result<usize> {
+        self.active_node_subscriptions(tenant, except).await
+    }
+
+    async fn node_target(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subscription: Uuid,
+    ) -> Result<Option<NodeId>> {
+        self.target_of(tenant, app, subscription).await
+    }
+
     async fn publish(&self, e: &NewEvent, limits: &EventLimits) -> Result<Published> {
         let cap = limits.bytes(self.total().await?);
         let mut tx = self.tenant(e.tenant).await?;
@@ -1217,7 +1248,7 @@ impl EventStore for PgEventStore {
                     d.started_at is not null as started, \
                     d.lease_until <= clock_timestamp() as expired, \
                     e.id as event_id, e.source_app_id, e.topic as event_topic, e.scope as event_scope, \
-                    e.published_at \
+                    e.published_at, d.seq \
              from app_event_deliveries d \
              join app_event_subscriptions s on s.tenant_id = $1 and s.id = d.subscription_id \
              left join app_events e on e.tenant_id = $1 and e.id = d.event_id \
@@ -1254,6 +1285,7 @@ impl EventStore for PgEventStore {
             started: row.try_get("started")?,
             expired: row.try_get("expired")?,
             event,
+            seq: row.try_get("seq")?,
         }))
     }
 

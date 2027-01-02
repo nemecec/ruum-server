@@ -313,6 +313,7 @@ impl Deliverer {
         let query = AddressQuery {
             delivery: *r,
             deployment_id: request.deployment_id,
+            seen: request.seen,
         };
         let mut pause = WAKE_RETRY_FIRST;
         loop {

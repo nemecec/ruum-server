@@ -39,7 +39,7 @@ const BINDINGS_READ: u32 = 500;
 /// The apps with subscriptions that one round of the repair visits for each tenant.
 const APPS_PER_ROUND: u32 = 200;
 /// Ruum's own topics, for a binding to a file or a folder.
-const NODE_TOPICS: [&str; 7] = [
+pub(super) const NODE_TOPICS: [&str; 7] = [
     "node.created",
     "node.copied",
     "version.created",
@@ -322,6 +322,8 @@ impl AppService {
         let mut others: HashMap<NodeId, Vec<WantedSubscription>> = HashMap::new();
         // The topics that this app gets, one for each entry that gives it.
         let mut mine: Vec<(NodeId, &str, String)> = Vec::new();
+        // Ruum's own events: of other apps, and of this one.
+        let mut nodes: Option<usize> = None;
         for (i, e) in entries.iter().enumerate() {
             let twice = |o: &Listens<'_>| o.binding == e.binding && o.topic == e.topic;
             if entries[..i].iter().any(twice) {
@@ -338,6 +340,18 @@ impl AppService {
                         let text = format!("{} is not an event of a file or a folder", e.topic);
                         return Err(invalid(i, "topic", "topic_unknown", text));
                     }
+                    let n = match nodes {
+                        Some(n) => n,
+                        None => self.deps().events.node_subscriptions(tenant, app).await?,
+                    } + 1;
+                    if n > super::nodes::NODE_SUBSCRIPTIONS {
+                        let text = format!(
+                            "a space has at most {} subscriptions to events of files and folders",
+                            super::nodes::NODE_SUBSCRIPTIONS
+                        );
+                        return Err(too_many(i, text, super::nodes::NODE_SUBSCRIPTIONS));
+                    }
+                    nodes = Some(n);
                 }
                 ResolvedKind::Database => {
                     let text = format!("the database {} has no events", e.binding);
@@ -383,17 +397,9 @@ impl AppService {
                             .filter(|w| w.source.api() == Some(name) && matches(&w.topic, topic))
                             .count();
                         if own + theirs > MAX_SUBSCRIBERS {
-                            return Err(Error::Api(
-                                ApiError::new(
-                                    ErrorCode::Conflict,
-                                    format!("a topic has at most {MAX_SUBSCRIBERS} subscriptions"),
-                                )
-                                .with_hint("too_many_subscriptions")
-                                .with_details(json!({
-                                    "pointer": format!("/events/subscribes/{i}/topic"),
-                                    "max": MAX_SUBSCRIBERS,
-                                })),
-                            ));
+                            let text =
+                                format!("a topic has at most {MAX_SUBSCRIBERS} subscriptions");
+                            return Err(too_many(i, text, MAX_SUBSCRIBERS));
                         }
                     }
                 }
@@ -401,6 +407,18 @@ impl AppService {
         }
         Ok(())
     }
+}
+
+/// The refusal of the `i`th entry, which is one more than `max` subscriptions.
+fn too_many(i: usize, text: String, max: usize) -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Conflict, text)
+            .with_hint("too_many_subscriptions")
+            .with_details(json!({
+                "pointer": format!("/events/subscribes/{i}/topic"),
+                "max": max,
+            })),
+    )
 }
 
 /// Where the repair of each tenant goes on (this process).

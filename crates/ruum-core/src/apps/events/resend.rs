@@ -32,7 +32,11 @@
 //!
 //! The content, always. Deliveries that Ruum dropped (the app had no right to them). And every delivery of
 //! Ruum's own events of a file or folder (`source: node`): a count of them says how often something
-//! changed that the person perhaps does not see. Card R-6g, which makes them, must check that first.
+//! changed that the person perhaps does not see, and a part of them was never checked for the app
+//! ([`super::nodes`]). Whether such a subscription is paused is shown only to who sees the bound folder.
+//!
+//! Redeliver, replay and discard of such a subscription answer with a count, so they also need `view` on its
+//! file or folder, and they take only events for which the app was called.
 
 use super::*;
 use crate::apps::{AppService, refuse_share_link};
@@ -499,11 +503,29 @@ impl AppService {
     ) -> Result<Page<AppEventSubscription>> {
         self.events_reader(ctx, app).await?;
         let events = &self.deps().events;
-        let p = events.list_subscriptions(ctx.tenant, app, page).await?;
+        let mut p = events.list_subscriptions(ctx.tenant, app, page).await?;
+        for row in &mut p.items {
+            if let EventSource::Node(target) = row.wanted.source
+                && row.paused
+                && !self.sees(ctx, target).await?
+            {
+                (row.paused, row.paused_until) = (false, None);
+            }
+        }
         Ok(Page {
             items: p.items.into_iter().map(Into::into).collect(),
             next_cursor: p.next_cursor,
         })
+    }
+
+    /// Whether the caller sees the file or folder now.
+    async fn sees(&self, ctx: &Context, node: NodeId) -> Result<bool> {
+        let d = self.deps();
+        match d.nodes.get(ctx, node).await {
+            Ok(_) => Ok(true),
+            Err(Error::Api(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// `listAppEventDeliveries`.
@@ -598,6 +620,18 @@ impl AppService {
             return Err(Error::Api(
                 ApiError::new(ErrorCode::Conflict, "the app is in the trash")
                     .with_hint("restore the app first (restoreNode)"),
+            ));
+        }
+        let target = d.events.node_target(ctx.tenant, app, subscription).await?;
+        if let Some(target) = target
+            && !self.sees(ctx, target).await?
+        {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "only people who see the bound file or folder can do this",
+                )
+                .with_hint("ask for access to the target of the binding"),
             ));
         }
         let limits = EventLimits::of(d.tenants.find(ctx.tenant).await?.plan);

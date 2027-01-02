@@ -27,6 +27,9 @@
 //!
 //! What stays is the moment between the answer of `address` and the connection, as for a direct call.
 //!
+//! One of Ruum's own events (card R-6e) is made from the state of the file at this time, with the checks of
+//! [`nodes`]. `address` makes it again and refuses when it is another one than the request has.
+//!
 //! # The token
 //!
 //! `Ruum-User` with `actor: event` (`contracts/apps/user-token.schema.json`), for the receiver only, 60 s. It
@@ -43,9 +46,11 @@
 //!
 //! All numbers are PROVISIONAL, not measured.
 
+mod nodes;
+
 use super::{
     CLAIM_LEASE, ClaimRound, DeliveryState, Done, EventSource, EventStore, Held, Item,
-    LONGEST_HOLD, Lease, Outcome, START_LEASE, StoredEvent, is_trace, open_with,
+    LONGEST_HOLD, Lease, Outcome, START_LEASE, is_trace, open_with,
 };
 use crate::Services;
 use crate::apps::jobs::{Cursor, live_caller};
@@ -155,6 +160,9 @@ pub mod wire {
         /// The `traceparent` of the publisher.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub trace: Option<String>,
+        /// Only for Ruum's own events: what [`AddressQuery::seen`] brings back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub seen: Option<Uuid>,
     }
 
     /// The answer of `POST /events/start` (a [`DeliveryRef`]).
@@ -176,6 +184,9 @@ pub mod wire {
         pub delivery: DeliveryRef,
         /// [`EventRequest::deployment_id`].
         pub deployment_id: Uuid,
+        /// [`EventRequest::seen`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub seen: Option<Uuid>,
     }
 
     /// The answer of `POST /events/address`, good for one connection made at once.
@@ -215,6 +226,10 @@ pub mod wire {
         BeforeBinding,
         /// The binding is there, and the relationship store does not know it (yet).
         NotAllowed,
+        /// The app may not see the file of the event (any more), or it is not in the bound folder.
+        NotVisible,
+        /// The file changed after the request was made.
+        Changed,
         /// The stored event does not open.
         Unreadable,
         /// The delivery is not claimed any more, or it started before.
@@ -279,6 +294,8 @@ impl NotCalled {
             Self::SubscriptionEnded => "subscription_ended",
             Self::BeforeBinding => "before_binding",
             Self::NotAllowed => "not_allowed",
+            Self::NotVisible => "not_visible",
+            Self::Changed => "changed",
             Self::Unreadable => "unreadable",
             Self::NotClaimed => "not_claimed",
             Self::Stopping => "stopping",
@@ -294,13 +311,15 @@ impl NotCalled {
             }
             Self::SubscriptionEnded => Outcome::SubscriptionEnded,
             Self::BeforeBinding => Outcome::BeforeBinding,
+            Self::NotVisible => Outcome::NotVisible,
             // It must end some day: it counts.
             Self::Unreadable => Outcome::Failed {
                 status: None,
                 reason: "unreadable",
                 retry_after: None,
             },
-            Self::Stopping => Outcome::GivenBack,
+            // The next request has the new state.
+            Self::Stopping | Self::Changed => Outcome::GivenBack,
             // Not at once, so that an answer that gets lost each time makes no fast loop.
             Self::OverLimit | Self::Stopped | Self::NotAllowed | Self::NotClaimed | Self::Error => {
                 Outcome::NotReady { crashed: false }
@@ -338,6 +357,24 @@ impl DeliveryEnd {
 struct Receiver {
     deployment: Uuid,
     path: String,
+    /// What it gets of one of Ruum's own events; `None` for an event of an app.
+    news: Option<nodes::News>,
+}
+
+/// An event as its receiver gets it, without what the delivery itself says.
+struct Told<'a> {
+    id: Uuid,
+    topic: &'a str,
+    /// `sub` of the token.
+    from: String,
+    source: String,
+    actor: String,
+    at: time::OffsetDateTime,
+    revision: Option<i64>,
+    /// `on_behalf_of`.
+    person: Option<String>,
+    /// JSON.
+    data: &'a str,
 }
 
 /// What a remark is about.
@@ -460,15 +497,12 @@ impl EventDelivery {
         if !self.s.apps.events_enabled() {
             return no(NotCalled::Stopped);
         }
-        // Ruum's own events are not built (card R-6g).
-        let (
-            Some(event),
-            EventSource::App {
-                app: target, api, ..
-            },
-        ) = (&h.event, &h.subscription.source)
-        else {
-            return no(NotCalled::Error);
+        let (event, target, api) = match (&h.subscription.source, &h.event, h.seq) {
+            (EventSource::App { app, api, .. }, Some(event), _) => (event, app, api),
+            (EventSource::Node(target), None, Some(seq)) => {
+                return self.may_get_news(tenant, h, *target, seq, deployment).await;
+            }
+            _ => return no(NotCalled::Error),
         };
         // The fan-out of the publish makes them equal; the binding is asked only for the target.
         if event.app != *target {
@@ -478,6 +512,38 @@ impl EventDelivery {
             );
             return no(NotCalled::SubscriptionEnded);
         }
+        let (caller, to) = match self.receiving(tenant, h, deployment).await? {
+            Ok(found) => found,
+            Err(reason) => return no(reason),
+        };
+        let source = (*target, api.as_str(), event.scope.as_str());
+        let bound = self
+            .runtime
+            .events_binding(&caller, &h.subscription.binding, source)
+            .await?;
+        let Some((row, allowed)) = bound else {
+            return no(NotCalled::SubscriptionEnded);
+        };
+        // The time of the event, not of the delivery: a redelivery renews how long it waits, and a replay
+        // makes a new one.
+        if event.published_at < row.created_at {
+            return no(NotCalled::BeforeBinding);
+        }
+        if !allowed {
+            return no(NotCalled::NotAllowed);
+        }
+        Ok(Ok(to))
+    }
+
+    /// The app with `deployment` or else its live one, when it may run now and its manifest has the
+    /// subscription.
+    async fn receiving(
+        &self,
+        tenant: TenantId,
+        h: &Held,
+        deployment: Option<Uuid>,
+    ) -> Result<std::result::Result<(Caller, Receiver), NotCalled>> {
+        let no = |reason| Ok(Err(reason));
         let deployment = match deployment {
             Some(d) => d,
             None => {
@@ -502,26 +568,12 @@ impl EventDelivery {
         let Some(path) = path.filter(|_| h.active) else {
             return no(NotCalled::SubscriptionEnded);
         };
-        let source = (*target, api.as_str(), event.scope.as_str());
-        let bound = self
-            .runtime
-            .events_binding(&caller, binding, source)
-            .await?;
-        let Some((row, allowed)) = bound else {
-            return no(NotCalled::SubscriptionEnded);
-        };
-        // The time of the event, not of the delivery: a redelivery renews how long it waits, and a replay
-        // makes a new one.
-        if event.published_at < row.created_at {
-            return no(NotCalled::BeforeBinding);
-        }
-        if !allowed {
-            return no(NotCalled::NotAllowed);
-        }
-        Ok(Ok(Receiver {
+        let to = Receiver {
             deployment,
             path: path.to_owned(),
-        }))
+            news: None,
+        };
+        Ok(Ok((caller, to)))
     }
 
     /// `POST /events/start` (see the module docs).
@@ -547,13 +599,21 @@ impl EventDelivery {
         let signer = self.signer(r.tenant_id).await?;
         let keys = self.s.tenant_keys.app_event_keys(r.tenant_id).await?;
         // The wake took its time.
-        if let Err(reason) = self.may_get(r.tenant_id, &h, Some(to.deployment)).await? {
-            return no(reason);
-        }
+        let to = match self.may_get(r.tenant_id, &h, Some(to.deployment)).await? {
+            Ok(to) => to,
+            Err(reason) => return no(reason),
+        };
         // The last step that can say no: after it the delivery counts as started, also when the answer
         // gets lost.
-        let Some(Item::Event(event)) = self.store().start(&lease, START_LEASE).await? else {
-            return no(NotCalled::NotClaimed);
+        let event = match (self.store().start(&lease, START_LEASE).await?, &to.news) {
+            (Some(Item::Event(event)), None) => event,
+            (Some(Item::Journal(_)), Some(news)) => {
+                return Ok(StartAnswer::Ready(EventRequest {
+                    seen: Some(news.seen()),
+                    ..signer.request(&to, &h, &news.told())?
+                }));
+            }
+            _ => return no(NotCalled::NotClaimed),
         };
         let content = open_with(&keys, r.tenant_id, &event);
         let Some(content) = content.and_then(|c| String::from_utf8(c).ok()) else {
@@ -572,13 +632,21 @@ impl EventDelivery {
                 Some(pairwise(key.as_bytes(), h.app, p.0))
             }
         };
-        let user_token = signer.token(&h, &event, person.as_deref())?;
+        let publisher = format!("app:{}", event.app.0);
+        let told = Told {
+            id: event.id,
+            topic: &event.topic,
+            from: publisher.clone(),
+            source: publisher.clone(),
+            actor: publisher,
+            at: event.published_at,
+            revision: None,
+            person,
+            data: &content,
+        };
         Ok(StartAnswer::Ready(EventRequest {
-            deployment_id: to.deployment,
-            path: to.path,
-            user_token,
-            body: body_of(&h, &event, person.as_deref(), &content)?,
-            trace: event.trace.filter(|t| is_trace(t)),
+            trace: event.trace.clone().filter(|t| is_trace(t)),
+            ..signer.request(&to, &h, &told)?
         }))
     }
 
@@ -590,8 +658,17 @@ impl EventDelivery {
         let Some(h) = held.filter(|h| h.started && !h.expired) else {
             return no(NotCalled::NotClaimed);
         };
-        if let Err(reason) = self.may_get(r.tenant_id, &h, Some(q.deployment_id)).await? {
-            return no(reason);
+        let to = match self.may_get(r.tenant_id, &h, Some(q.deployment_id)).await? {
+            Ok(to) => to,
+            Err(reason) => return no(reason),
+        };
+        if let Some(news) = &to.news {
+            match q.seen {
+                Some(seen) if seen == news.seen() => {}
+                Some(_) => return no(NotCalled::Changed),
+                // A runtime API of an older release, which cannot say what it has.
+                None => return no(NotCalled::Error),
+            }
         }
         self.locate(r.tenant_id, h.app, q.deployment_id).await
     }
@@ -665,7 +742,13 @@ impl EventDelivery {
 
     /// The records of a try in the logs of the receiving app.
     async fn record_try(&self, lease: &Lease, h: &Held, d: &DeliveryDone, done: &Done) {
-        let Some(event) = &h.event else { return };
+        let (event, topic) = match &h.event {
+            Some(event) => (event.id, event.topic.clone()),
+            None => match self.called_news(lease.tenant, h, d.end).await {
+                Some(named) => named,
+                None => return,
+            },
+        };
         let key = |what| (lease.subscription, what);
         let mut made = None;
         let (outcome, reason) = match (done.state, d.end) {
@@ -687,8 +770,8 @@ impl EventDelivery {
             (_, end) => ("failed", failure(end)),
         };
         let mut fields = vec![
-            StoredAttribute::text(ATTR_EVENT, event.id.to_string()),
-            StoredAttribute::text(ATTR_TOPIC, &event.topic),
+            StoredAttribute::text(ATTR_EVENT, event.to_string()),
+            StoredAttribute::text(ATTR_TOPIC, &topic),
             StoredAttribute::text(ATTR_BINDING, &h.subscription.binding),
             int(ATTR_ATTEMPT, u64::from(h.attempts) + 1),
         ];
@@ -768,20 +851,27 @@ impl EventDelivery {
 }
 
 impl Signer<'_> {
+    /// The request of one try, without a trace.
+    fn request(&self, to: &Receiver, h: &Held, event: &Told<'_>) -> Result<EventRequest> {
+        Ok(EventRequest {
+            deployment_id: to.deployment,
+            path: to.path.clone(),
+            user_token: self.token(h, event)?,
+            body: body_of(h, event)?,
+            trace: None,
+            seen: None,
+        })
+    }
+
     /// The `Ruum-User` of a delivery (see the module docs).
-    fn token(
-        &self,
-        h: &Held,
-        event: &StoredEvent,
-        person: Option<&str>,
-    ) -> Result<SignedUserToken> {
+    fn token(&self, h: &Held, event: &Told<'_>) -> Result<SignedUserToken> {
         let now = crate::now().unix_timestamp();
         let mut claims = json!({
             "iss": self.issuer,
             "aud": format!("app:{}", h.app.0),
             "typ": "app_user",
             "env": "live",
-            "sub": format!("app:{}", event.app.0),
+            "sub": event.from,
             "tenant": self.tenant,
             "roles": [],
             "node_roles": {},
@@ -795,7 +885,7 @@ impl Signer<'_> {
             "exp": now + EVENT_TOKEN_SECONDS,
             "jti": Uuid::now_v7().to_string(),
         });
-        if let Some(person) = person {
+        if let Some(person) = &event.person {
             claims["on_behalf_of"] = json!(person);
         }
         Ok(SignedUserToken(self.key.sign(&claims)?))
@@ -836,32 +926,29 @@ fn path_of<'a>(manifest: &'a Value, binding: &str, topic: &str) -> Option<&'a st
 
 /// `contracts/apps/event.schema.json`. The content goes in as the publisher sent it: numbers and the order
 /// of its fields stay.
-fn body_of(
-    h: &Held,
-    event: &StoredEvent,
-    person: Option<&str>,
-    content: &str,
-) -> Result<EventBody> {
-    let at = event.published_at.to_offset(time::UtcOffset::UTC);
+fn body_of(h: &Held, event: &Told<'_>) -> Result<EventBody> {
+    let at = event.at.to_offset(time::UtcOffset::UTC);
     let at = at
         .format(&Rfc3339)
         .map_err(|e| Error::Internal(e.to_string()))?;
-    let publisher = format!("app:{}", event.app.0);
-    let head = json!({
+    let mut head = json!({
         "id": event.id,
         "topic": event.topic,
         "binding": h.subscription.binding,
-        "source": publisher,
+        "source": event.source,
         "at": at,
-        "actor": publisher,
-        "on_behalf_of": person,
+        "actor": event.actor,
+        "on_behalf_of": event.person,
         "attempt": h.attempts + 1,
         "replay": h.replay,
     });
+    if let Some(revision) = event.revision {
+        head["revision"] = json!(revision);
+    }
     let mut body = head.to_string();
     body.pop();
     body.push_str(",\"data\":");
-    body.push_str(content);
+    body.push_str(event.data);
     body.push('}');
     Ok(EventBody(body))
 }
