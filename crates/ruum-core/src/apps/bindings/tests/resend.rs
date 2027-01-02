@@ -386,7 +386,7 @@ async fn postgres_an_event_from_before_the_present_binding_never_comes(
     .await;
 }
 
-async fn system(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+pub(super) async fn system(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("set local ruum.system = 'on'")
         .execute(&mut *tx)
@@ -395,7 +395,8 @@ async fn system(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgre
     tx
 }
 
-async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
+/// A world with the switch of events on and its rows in Postgres.
+pub(super) async fn postgres_world(pool: &sqlx::PgPool) -> World {
     use crate::apps::deployments::node22::{Node22, Node22Settings};
     use crate::runtime::{MemoryBuilder, MemoryDriver, MemoryRegistry, MemoryUsage};
     let mut s = crate::nodes::copy_limits_tests::pg_services(pool.clone());
@@ -422,7 +423,11 @@ async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
     let workload =
         crate::apps::workload_tokens::WorkloadTokenIssuer::generate("https://ruum.example");
     s.workload_tokens = Some(Arc::new(workload));
-    let w = world_of(s, Arc::new(MemoryJournal::default())).await;
+    world_of(s, Arc::new(MemoryJournal::default())).await
+}
+
+async fn before_the_binding_on_postgres(pool: &sqlx::PgPool, way: Way) {
+    let w = postgres_world(pool).await;
     let (m, t) = (w.m(), w.team.id);
     let shop = w.app_in(&m, w.projects, "Shop").await;
     let app = w.app_in(&m, w.projects, "Invoices").await;

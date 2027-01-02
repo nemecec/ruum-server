@@ -121,22 +121,6 @@ fn own_change(e: &JournalEntry, app: NodeId) -> bool {
     by.kind == PrincipalKind::App && by.id.0 == app.0
 }
 
-/// The context that reads the journal and the tree of a tenant. Nothing of what it reads leaves the reader.
-fn reading(tenant: TenantId, app: NodeId) -> Context {
-    Context {
-        tenant,
-        actor: Actor {
-            actor: PrincipalRef {
-                kind: PrincipalKind::App,
-                id: PrincipalId(app.0),
-            },
-            on_behalf_of: None,
-        },
-        scope: None,
-        idempotency_key: None,
-    }
-}
-
 fn said(e: &Error) -> String {
     crate::providers::store::error_text(e)
 }
@@ -233,7 +217,8 @@ async fn turn(s: &Services, tenant: TenantId, began: Instant) -> Result<bool> {
         if began.elapsed() >= TENANT_TIME {
             break;
         }
-        let ctx = reading(tenant, readers[0].app);
+        // It reads the journal and the tree of the tenant; nothing of that leaves the reader.
+        let ctx = crate::apps::bindings::app_ctx(tenant, readers[0].app);
         let Some((entries, to)) = page_after(s, &ctx, from).await? else {
             continue;
         };

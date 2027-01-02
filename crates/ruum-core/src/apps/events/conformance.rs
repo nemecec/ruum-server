@@ -1,6 +1,7 @@
 //! One conformance suite for both stores, then what only Postgres can show: locks, row-level security,
 //! the triggers of an erasure, and what a dump of the tables holds.
 
+mod nodes;
 mod resend;
 
 use super::memory::MemoryEventStore;
@@ -861,6 +862,7 @@ async fn leases(h: &Pair) {
         started: false,
         expired: false,
         event: Some(meta),
+        seq: None,
     };
     assert_eq!(held, want);
     let published = held.event.unwrap().published_at;
@@ -1465,8 +1467,18 @@ suite!(
     a_replay_starts_with_the_subscription,
     a_replay_counts_like_new_events,
     discards,
-    one_call_has_a_bound
+    one_call_has_a_bound,
+    a_place_is_taken_once,
+    an_empty_step_stores_nothing,
+    a_full_subscription_waits_in_the_journal,
+    the_rest_of_the_storage_stays_for_apps,
+    places_are_sent_again,
+    targets
 );
+use nodes::{
+    a_full_subscription_waits_in_the_journal, a_place_is_taken_once, an_empty_step_stores_nothing,
+    places_are_sent_again, targets, the_rest_of_the_storage_stays_for_apps,
+};
 use resend::{
     a_replay_counts_like_new_events, a_replay_starts_with_the_subscription, discards, lists,
     one_call_has_a_bound, redelivery, redelivery_counts_like_new_events, redelivery_has_bounds,
@@ -2233,6 +2245,31 @@ async fn postgres_store_filters_by_tenant_without_rls(pool: sqlx::PgPool) {
     let page = PageRequest::default();
     let none = h.a.list_deliveries(b, app, lease.subscription, None, page);
     assert!(none.await.unwrap().is_none());
+    // Ruum's own events (card R-6e).
+    assert_eq!(h.a.set_subscriptions(a, app, &folder).await.unwrap(), 1);
+    let mut tx = system(&pool).await;
+    let counted = "insert into journal_counters (tenant_id, last_seq) select unnest($1::uuid[]), 1 \
+                   on conflict (tenant_id) do update set last_seq = journal_counters.last_seq + 1";
+    sqlx::query(counted)
+        .bind([a, b])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mine = h.a.node_readers(a).await.unwrap().remove(0);
+    let step = super::nodes::NodeStep {
+        subscription: mine.subscription,
+        from: mine.last_seq,
+        to: mine.last_seq + 1,
+        places: vec![mine.last_seq + 1],
+    };
+    assert_eq!(h.a.node_readers(b).await.unwrap(), []);
+    assert!(!h.a.advance(b, &step, &limits()).await.unwrap());
+    assert_eq!(h.a.node_subscriptions(b, shop).await.unwrap(), 0);
+    let target = h.a.node_target(b, app, mine.subscription).await;
+    assert_eq!(target.unwrap(), None);
+    assert_eq!(h.a.node_readers(a).await.unwrap(), [mine]);
+    let before = h.seen(a).await;
     assert_eq!(h.a.erase_person(b, person, 10).await.unwrap(), 0);
     assert_eq!(h.a.purge_app(b, app, 10).await.unwrap(), 0);
     assert_eq!(h.a.purge_app(b, shop, 10).await.unwrap(), 0);

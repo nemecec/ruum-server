@@ -21,6 +21,7 @@ use crate::{Services, UserId};
 use std::time::Duration;
 
 mod deliveries;
+mod nodes;
 mod resend;
 mod subscriptions;
 

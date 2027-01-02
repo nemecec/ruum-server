@@ -130,6 +130,7 @@ impl Deliveries {
         let q = AddressQuery {
             delivery: *r,
             deployment_id,
+            seen: None,
         };
         self.svc.address(&q).await.unwrap()
     }
