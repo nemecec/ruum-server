@@ -34,9 +34,10 @@ describe('the banner of the automatic rollback (card U-W3C)', () => {
   })
 
   it('says that Ruum went back, why, and which version it skipped', async () => {
-    mockRelease('rolled_back')
+    // Less than an hour ago: an older time reads "yesterday at ..." when the test runs after midnight.
+    mockRelease('rolled_back', { at: new Date(Date.now() - 20 * 60_000).toISOString() })
     const { user } = renderApp(app)
-    const b = await banner('Ruum went back to version 2 (2 hours ago).')
+    const b = await banner('Ruum went back to version 2 (20 minutes ago).')
     expect(within(b).getByText('Errors went up after version 4 went live.')).toBeInTheDocument()
     expect(within(b).getByText('Version 2 is live again, as version 5.')).toBeInTheDocument()
     expect(within(b).getByText("Version 3 was skipped, because Ruum can't tell if it works.")).toBeInTheDocument()
