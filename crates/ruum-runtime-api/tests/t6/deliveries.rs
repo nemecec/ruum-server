@@ -257,7 +257,8 @@ struct Scene {
 
 /// A world with events on and a live publisher `shop` in `acme`.
 async fn scene() -> Scene {
-    let events = Arc::new(MemoryEventStore::default());
+    let (services, handles) = ruum_core::Services::in_memory_with_handles();
+    let events = Arc::new(MemoryEventStore::new(Some(handles.journal)));
     let store = Arc::new(MemoryAppStore::new(None));
     let (e, s) = (events.clone(), store.clone());
     let tweak: Tweak = Arc::new(move |services: &mut ruum_core::Services| {
@@ -270,7 +271,8 @@ async fn scene() -> Scene {
         events: true,
         ..Opts::default()
     };
-    let w = World::with_services(opts, Some(tweak)).await.unwrap();
+    let state = ruum_api::AppState::new(services, ruum_api::ApiConfig::default());
+    let w = World::over(state, opts, Some(tweak)).await.unwrap();
     w.seed_with("acme", "shop", &[], SHOP).await.unwrap();
     Scene { w, events, store }
 }
