@@ -43,8 +43,9 @@
 //! 6. events.
 //!
 //! Who changes `stored_bytes`, adds deliveries or removes rows (publish, clean-up, purge, erasure,
-//! redelivery, replay, discard) holds the usage row first, so of these only one runs in a tenant at a time, and only they lock
-//! more than one delivery or event. Claim, start, done and the release of a lease lock one
+//! redelivery, replay, discard) holds the usage row first, so of these only one runs in a tenant at a
+//! time, and only they lock more than one delivery or event. A redelivery, replay or discard searches before
+//! it takes the row, so one that changes nothing never holds up a publish. Claim, start, done and the release of a lease lock one
 //! subscription, then one of its deliveries, then its event; they never take the usage row. (A claim
 //! that ends deliveries of a scope that the binding lost does so in one transaction for each.) The
 //! claim skips locked subscriptions. Every wait for a lock ends after 900 ms, before Postgres looks
@@ -117,7 +118,8 @@ pub const LONGEST_LOOK: Duration = Duration::from_secs(600);
 /// What one redelivery, replay or dry run counts in [`EventLimits::resend_rate`] before it reads
 /// anything. So there are at most 20 in a window, also of those that find or send nothing.
 pub const RESEND_LOOK: u32 = 60;
-/// How often the people who run a space are told that its storage of events is over 80 %.
+/// How often the people who run a space are told that events which its apps did not take use over 80 % of its
+/// storage.
 pub const WARN_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The lease of a claim that was not started.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(150);
@@ -637,8 +639,10 @@ pub trait EventStore: Send + Sync {
     /// deliveries. A delivery of Ruum's own event is its receiver's.
     async fn stored_by_app(&self, tenant: TenantId) -> Result<Vec<(NodeId, i64)>>;
 
-    /// Queues a mail to the people who run a space whose storage of events is over 80 % of its cap, at most
-    /// once in [`WARN_EVERY`] for each space (all tenants). How many spaces. A store without a mail outbox
+    /// Queues a mail to the people who run a space when what no publish can free is over 80 % of its cap
+    /// (events that wait or are dead letters), at most once in [`WARN_EVERY`] for each space (all tenants).
+    /// Delivered events do not count: a space that publishes much is always full of them, and nobody has to do
+    /// anything. How many spaces. A store without a mail outbox
     /// tells nobody.
     async fn warn_filling(&self) -> Result<u32> {
         Ok(0)
@@ -713,7 +717,7 @@ fn fills_up(before: i64, after: i64, cap: i64) -> bool {
 }
 
 /// Says once that the storage of a tenant passed 80 % of its cap, and again when it does so again. The
-/// people of the space get a mail ([`EventStore::warn_filling`]).
+/// people of the space get a mail when it is not delivered events ([`EventStore::warn_filling`]).
 fn warn_when_filling(tenant: TenantId, before: i64, after: i64, cap: i64) {
     if fills_up(before, after, cap) {
         tracing::warn!(

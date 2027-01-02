@@ -460,7 +460,7 @@ pub(super) async fn the_binding_bounds_what_is_sent_again(h: &Pair) {
     }
 }
 
-/// Redelivery counts in the same rate and queue as new events.
+/// Redelivery counts in the same queue as new events, and in a rate of its own.
 pub(super) async fn redelivery_has_a_budget_of_its_own(h: &Pair) {
     let l = Listener::new(h).await;
     l.ended(4, DEAD).await;
@@ -575,7 +575,8 @@ pub(super) async fn a_replay_starts_with_the_subscription(h: &Pair) {
     assert_eq!(l.next().await, None);
 }
 
-/// A replay counts in the same room, queue and rate as new events; a refused one changes nothing.
+/// A replay counts in the same room and queue as new events, and in a rate of its own; a refused one changes
+/// nothing.
 pub(super) async fn a_replay_has_a_budget_of_its_own(h: &Pair) {
     let l = Listener::new(h).await;
     // An older event gives room: 1052 bytes. The replay needs 1536.
@@ -821,6 +822,142 @@ async fn postgres_the_largest_replay(pool: sqlx::PgPool) {
     assert!(matches!(p, Published::Accepted { .. }), "{p:?}");
     let again = l.act_with(&last(DAY, true), &real).await;
     assert!(matches!(again, Acted::RateLimited(_)), "{again:?}");
+}
+
+/// Waits until an action wants the usage row that a test holds.
+async fn waits_for_usage(pool: &sqlx::PgPool, action: &tokio::task::JoinHandle<Acted>) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and query like 'insert into app_event_usage%')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        assert!(!action.is_finished(), "it did not wait for the usage row");
+        assert!(std::time::Instant::now() < end, "it never came to the row");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A call that sends and deletes nothing never waits for the usage row, so it never holds up a publish.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_only_a_call_that_changes_something_takes_the_usage_row(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let l = Listener::new(&h).await;
+    l.ended(1, Outcome::Delivered).await;
+    let large = Listener::new(&h).await;
+    large.ended(1, Outcome::Delivered).await;
+    delivered(&pool, &large, MAX_REPLAY as i32).await;
+    let dead = Listener::new(&h).await;
+    dead.ended(2, DEAD).await;
+    let full = EventLimits {
+        waiting: 0,
+        ..limits()
+    };
+    let spent = EventLimits {
+        resend_rate: 0,
+        ..limits()
+    };
+    let mut held = system(&pool).await;
+    sqlx::query("select 1 from app_event_usage for update")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let act = async |l: &Listener<'_>, action: Action, limits: &EventLimits| {
+        h.a.act(&l.ctx, l.app, l.id, &action, &[], limits).await
+    };
+    let none = || Action::Discard(Letters::All);
+    let old = Action::Replay {
+        from: crate::now() - DAY * 2,
+        to: crate::now() - DAY,
+        dry_run: false,
+    };
+    for (who, action, limits, want) in [
+        (&large, last(DAY, false), &limits(), Acted::TooMany),
+        (&l, old, &limits(), done(0, false)),
+        (&l, all(), &limits(), done(0, false)),
+        (&l, none(), &limits(), done(0, false)),
+        (&l, last(DAY, false), &full, Acted::BacklogFull),
+        (&dead, all(), &full, Acted::BacklogFull),
+    ] {
+        let acted = act(who, action.clone(), limits).await;
+        assert_eq!(acted.unwrap(), want, "{action:?}");
+    }
+    for action in [last(DAY, false), all()] {
+        let acted = act(&l, action, &spent).await.unwrap();
+        assert!(matches!(acted, Acted::RateLimited(_)), "{acted:?}");
+    }
+    // One that has something to do waits, and its wait has an end.
+    for (who, action) in [(&l, last(DAY, false)), (&dead, all()), (&dead, none())] {
+        assert_lock_timeout(&act(who, action, &limits()).await.unwrap_err());
+    }
+    held.rollback().await.unwrap();
+    assert_eq!(l.act(&last(DAY, false)).await, done(1, false));
+    assert_eq!(dead.act(&all()).await, done(2, false));
+}
+
+/// What an action found before its locks can be gone, and its budget spent, when it has them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_an_action_looks_again_under_its_locks(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let l = Listener::new(&h).await;
+    let sent = l.ended(3, Outcome::Delivered).await;
+    let store = Arc::new(PgEventStore::new(pool.clone()).with_timeouts(Duration::from_secs(60)));
+    let start = |action: Action| {
+        let (store, ctx, app, id) = (store.clone(), l.ctx.clone(), l.app, l.id);
+        tokio::spawn(async move {
+            let acted = store.act(&ctx, app, id, &action, &[], &limits()).await;
+            acted.unwrap()
+        })
+    };
+    let hold = async || {
+        let mut held = system(&pool).await;
+        sqlx::query("select 1 from app_event_usage for update")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held
+    };
+
+    // A publish makes room with the first event meanwhile.
+    let mut held = hold().await;
+    let replay = start(last(DAY, false));
+    waits_for_usage(&pool, &replay).await;
+    for sql in [
+        "delete from app_event_deliveries where tenant_id = $1 and event_id = $2",
+        "delete from app_events where tenant_id = $1 and id = $2",
+        "update app_event_usage set stored_bytes = stored_bytes - 1052 \
+         where tenant_id = $1 and $2::uuid is not null",
+    ] {
+        let sql = sqlx::query(sql).bind(l.t).bind(sent[0]);
+        assert_eq!(sql.execute(&mut *held).await.unwrap().rows_affected(), 1);
+    }
+    held.commit().await.unwrap();
+    assert_eq!(replay.await.unwrap(), done(2, false));
+    assert_eq!(h.seen(l.t).await.count(DeliveryState::Waiting), 2);
+    for event in &sent[1..] {
+        assert_eq!(l.next().await, Some((*event, true, 0)));
+    }
+
+    // Another call of the same people spends the budget meanwhile.
+    let before = h.seen(l.t).await;
+    let mut held = hold().await;
+    let replay = start(last(DAY, false));
+    waits_for_usage(&pool, &replay).await;
+    sqlx::query("update app_event_rates set resend_count = 1000000 where tenant_id = $1")
+        .bind(l.t)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+    let acted = replay.await.unwrap();
+    assert!(matches!(acted, Acted::RateLimited(_)), "{acted:?}");
+    assert_eq!(h.seen(l.t).await, before);
 }
 
 /// The deliveries of Ruum's own events are in no list and no count, and nothing touches them: how often

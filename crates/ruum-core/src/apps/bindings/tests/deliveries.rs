@@ -825,12 +825,15 @@ async fn a_lost_record_does_not_use_up_the_remark() {
     d.end(&r, silent).await;
     drop(full);
     assert!(d.records(d.e.app).await.is_empty(), "it was lost");
+    let lost = || d.e.events.counters().counted()[2];
+    assert_eq!(lost(), 1, "the alarm counts it");
     for _ in 0..2 {
         d.pass(HOLD * 4);
         let r = d.due().await;
         d.end(&r, silent).await;
     }
     assert_eq!(d.records(d.e.app).await.len(), 1);
+    assert_eq!(lost(), 1);
 }
 
 /// One tenant holds at most four places, and a claim is bounded.

@@ -146,17 +146,18 @@ impl IdentityRemovedFields {
     }
 }
 
-/// The fields of the notice that the stored app events of a space take over 80 % of its room (card R-6d2).
+/// The fields of the notice that the app events of a space that were not taken use over 80 % of its room (card R-6d2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventStorageFields {
     pub space: String,
-    pub stored_bytes: i64,
+    /// What the events that the apps did not take use of it.
+    pub held_bytes: i64,
     pub cap_bytes: i64,
 }
 
 impl EventStorageFields {
     pub fn render(&self, to: &str) -> Mail {
-        mail::event_storage_mail(to, &self.space, self.stored_bytes, self.cap_bytes)
+        mail::event_storage_mail(to, &self.space, self.held_bytes, self.cap_bytes)
     }
 }
 

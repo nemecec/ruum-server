@@ -927,7 +927,7 @@ Work:
 2. Done (R-6d2, section 20): the meters and alarms, and a budget of their own for redeliveries, replays and dry runs.
 3. The measurement of the claim and the publish with many tenants (R-6g), then the numbers above again. Also with receivers that answer fast: a
    replica then claims up to 20 times a second, and each claim reads the queues of all tenants.
-4. Done (R-6d2): the owners and admins of a space get a mail at 80 % of its storage.
+4. Done (R-6d2): the owners and admins of a space get a mail when events that its apps did not take use 80 % of its storage.
 5. A bound on refused publishes over all servers, or a measured decision that the bound of each process is enough.
 6. The SDK helper that checks the token (`events.receive`, R-6f1), so that no author forgets it.
 7. The stop signal joined with SERVSAFE, and a look at the keeper of always-on apps: its sandboxes take places too. SERVSAFE comes first: until
@@ -947,6 +947,12 @@ Decisions of the owner:
 14. How long the audit entries of published events are kept (section 17).
 15. Events that were accepted after the last backup are lost after a restore ("Open" 6).
 16. An app in the trash publishes nothing more, but what it published before is still delivered. Is that what a person expects who stops an app so?
+
+To measure with full spaces (R-6g), and then the numbers again:
+
+17. How long a replay of 10,000 events holds the row that publishes need, and whether it must go in steps.
+18. The search of the alarms (all spaces, once a minute on each server), the daily meter of bytes, and the look for the mail of a space that is
+    nearly full. Also whether paused subscriptions and dead letters should count by space.
 
 Order of the release: first a release with this code and the switches off on **every** server, then the switch in a later one. A rollback then
 always finds a release that knows the routes. "This code" includes R-6d1 (section 19). A server with R-6c but without R-6d1 compares the time of
@@ -993,12 +999,12 @@ expand only. The switches stay off.
 
 | Subject | This page | Built |
 |---|---|---|
-| The budget of redeliveries, replays and dry runs | "a budget of their own" | A window of a minute **for each receiving app**: 1,200 events. Each call costs 60 before it reads anything, also a dry run, a call that finds nothing and one for an ended subscription, so there are at most 20 calls in a minute. A call is admitted while the window has room and may overfill it once, as before. Nothing of it counts in the two rates of new events, and a publish never counts here. Discard is free. The backlog and the storage still bound what is sent again. Over it: `429`, hint `event_rate` |
+| The budget of redeliveries, replays and dry runs | "a budget of their own" | A window of a minute **for each receiving app**: 1,200 events. Each call costs 60 before it reads anything, also a dry run, a call that finds nothing and one for an ended subscription, so there are at most 20 calls in a minute. An action first searches without a lock. Only one that has something to send or delete takes the row that publishes need, asks the budget again, and then looks only at what it found. So a call that is too large, finds nothing or has no budget holds up no publish. A call is admitted while the window has room and may overfill it once, as before. Nothing of it counts in the two rates of new events, and a publish never counts here. Discard is free. The backlog and the storage still bound what is sent again. Over it: `429`, hint `event_rate` |
 | Meter: events accepted | per app and day | `event_messages`, for the publisher: accepted, not repeated, with a subscriber. Without one nothing is stored and nobody pays |
 | Meter: deliveries tried | per app and day | `event_deliveries`, for the receiver: each try that called the app, also a failed one, and a started one whose server never said how it ended. An app that was not called costs nothing |
 | Meter: bytes stored | per app and day | `event_bytes`, for the publisher: a snapshot once a day with the one of the storage. An event is its content, 512 bytes, and 512 bytes for each of its deliveries; all apps together are what the limit of the space counts. A delivery of Ruum's own event counts for its receiver |
 | Where a person sees them | not named | `events` of `AppUsage` (`getTenantAppUsage`): the sums of the month, and the stored bytes now. It is absent while the switch is off |
-| The warning at 80 % | "a warning" | A mail to the owners and admins of the space (at most 20, owners first) whose address their identity provider confirms, at most once in 7 days while it stays over 80 %. The server looks once a minute. It names the space and the numbers, no app and no topic. A person who lost the role before the mail goes out gets none. Only with Postgres: the mail outbox is there |
+| The warning at 80 % | "a warning" | A mail to the owners and admins of the space (at most 20, owners first) whose address their identity provider confirms, at most once in 7 days while it stays over 80 %. **Only what a publish cannot free counts**: events that wait or are dead letters, with all their deliveries. A space that publishes much is always full of delivered events; they go when room is needed, and nobody has to do anything. When nobody has such an address, the server asks again a day later. The server looks once a minute. It names the space and the numbers, no app and no topic. A person who lost the role before the mail goes out gets none. Only with Postgres: the mail outbox is there |
 | Places | 128 per replica, 4 per tenant | A quarter of them is only for spaces that hold no delivery: with only those left the runtime API asks with `idle_spaces`, and the core gives one delivery to each space that holds none. A core of an older release does not know the word and gives to any space, as before |
 | An app that may not get events now | a look each 30 s | The waits double from 30 s to 10 minutes (an app that crashes: to an hour). An app that comes back gets its events within 10 minutes. A success or a real failure starts the count again. A fault of Ruum and a full server stay at 30 s |
 | Alarms | age, bytes, leases, paused | The table below. One line at the level ERROR of the target `ruum::app_events` whose text begins with `alarm: `, at most once an hour for each alarm and server process. `deploy/staging/ops/error-log-check.sh` fails on one, whatever its threshold. No space, app or topic is in it |

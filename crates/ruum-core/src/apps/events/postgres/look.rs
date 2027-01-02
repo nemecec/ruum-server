@@ -7,6 +7,8 @@ use crate::mailing::outbox::{Queued, queue, wake};
 
 /// The spaces that one page of the search for full ones has.
 const SPACES: i64 = 200;
+/// How long a space where nobody has an address for the mail is left alone.
+const ASK_AGAIN: Duration = Duration::from_secs(24 * 3600);
 /// The people of one space who get the mail, at most: the owners first.
 const MANAGERS: i64 = 20;
 
@@ -71,7 +73,30 @@ impl PgEventStore {
         Ok(apps)
     }
 
-    /// [`EventStore::warn_filling`]. A space that fails is tried again in the next look.
+    /// The bytes of the tenant that no publish can free: the events that an app still has to take or did not
+    /// take, with all their deliveries, and such deliveries of Ruum's own events. It reads the rows of those
+    /// only, not what was delivered.
+    async fn held_bytes(&self, tenant: TenantId) -> Result<i64> {
+        let mut tx = self.tenant(tenant).await?;
+        let held = sqlx::query_scalar(
+            "with d as (select event_id from app_event_deliveries \
+                 where tenant_id = $1 and state in ('waiting', 'leased', 'dead')) \
+             select (coalesce((select sum(e.bytes + $2 * (1 + (select count(*) \
+                         from app_event_deliveries a where a.tenant_id = $1 and a.event_id = e.id))) \
+                     from app_events e where e.tenant_id = $1 \
+                       and e.id in (select event_id from d)), 0) \
+                 + $2 * (select count(*) from d where event_id is null))::bigint",
+        )
+        .bind(tenant)
+        .bind(ROW_BYTES)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held)
+    }
+
+    /// [`EventStore::warn_filling`]. Only a space that stores so much at all is looked at more closely. A
+    /// space that fails is tried again in the next look.
     pub(super) async fn mail_full_spaces(&self) -> Result<u32> {
         let total = self.total().await?;
         let cap = |plan| EventLimits::of(plan).bytes(total);
@@ -124,20 +149,23 @@ impl PgEventStore {
     /// Tells the owners and admins of one space, unless another server just did. The mark and the mails are
     /// one transaction.
     async fn mail_full_space(&self, tenant: TenantId, cap: i64) -> Result<bool> {
+        let held = self.held_bytes(tenant).await?;
+        if held < nearly(cap) {
+            return Ok(false);
+        }
         // The addresses of people are not the tenant's to read (row-level security): a system transaction.
         let mut tx = self.system().await?;
-        let space: Option<(String, i64)> = sqlx::query_as(
+        let space: Option<String> = sqlx::query_scalar(
             "update app_event_usage u set warned_at = clock_timestamp() from tenants t \
-             where u.tenant_id = $1 and t.id = $1 and u.stored_bytes >= $2 \
-               and (u.warned_at is null or u.warned_at <= now() - make_interval(secs => $3)) \
-             returning t.name, u.stored_bytes",
+             where u.tenant_id = $1 and t.id = $1 \
+               and (u.warned_at is null or u.warned_at <= now() - make_interval(secs => $2)) \
+             returning t.name",
         )
         .bind(tenant)
-        .bind(nearly(cap))
         .bind(secs(WARN_EVERY))
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((space, stored)) = space else {
+        let Some(space) = space else {
             return Ok(false);
         };
         let people: Vec<(Uuid, String)> = sqlx::query_as(concat!(
@@ -152,7 +180,7 @@ impl PgEventStore {
         .await?;
         let fields = EventStorageFields {
             space,
-            stored_bytes: stored,
+            held_bytes: held,
             cap_bytes: cap,
         };
         for (user, email) in &people {
@@ -160,6 +188,16 @@ impl PgEventStore {
                 fields: fields.clone(),
             };
             queue(&mut tx, tenant, email, Some(*user), &what).await?;
+        }
+        if people.is_empty() {
+            sqlx::query(
+                "update app_event_usage set warned_at = warned_at - make_interval(secs => $2) \
+                 where tenant_id = $1",
+            )
+            .bind(tenant)
+            .bind(secs(WARN_EVERY - ASK_AGAIN))
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         if people.is_empty() {

@@ -783,22 +783,21 @@ pub fn identity_email_changed_mail(to: &str, at: OffsetDateTime, account_url: &s
     }
 }
 
-/// The notice to an owner or admin that the stored app events of a space take over 80 % of its room (card
-/// R-6d2). It names no app and no topic.
-pub fn event_storage_mail(to: &str, space: &str, stored: i64, cap: i64) -> Mail {
+/// The notice to an owner or admin that the app events of a space that its apps did not take use over 80 %
+/// of its room (card R-6d2). It names no app and no topic.
+pub fn event_storage_mail(to: &str, space: &str, held: i64, cap: i64) -> Mail {
     let space = header_text(space, 80);
     let mib = |bytes: i64| bytes / (1024 * 1024);
     let whole = i128::from(cap.max(1));
-    let percent = ((i128::from(stored) * 100 + whole / 2) / whole).clamp(0, 999);
-    let (stored, cap) = (mib(stored), mib(cap));
+    let percent = ((i128::from(held) * 100 + whole / 2) / whole).clamp(0, 999);
+    let (held, cap) = (mib(held), mib(cap));
     let first = format!(
-        "The events between the apps of the space \"{space}\" take {percent} % of their room ({stored} of \
-         {cap} MiB)."
+        "Events that the apps of the space \"{space}\" did not take use {percent} % of the room for \
+         events ({held} of {cap} MiB)."
     );
-    let why = "Ruum deletes events that were delivered when it needs room for new ones. Events that wait \
-               for an app, and events that Ruum could not deliver, stay. When only those are left, the apps \
-               of the space cannot publish new events.";
-    let what = "Look at the events that the apps of the space did not take (\"ruum app events\" on the \
+    let why = "They wait for an app, or Ruum could not deliver them. Ruum does not delete them to make room. \
+               When they fill the room, the apps of the space cannot publish new events.";
+    let what = "Look at these events (\"ruum app events\" on the \
                 command line): send them again, or delete them. An app that does not work keeps its events \
                 waiting for 7 days.";
     let again = "You get this mail at most once a week, because you run this space.";

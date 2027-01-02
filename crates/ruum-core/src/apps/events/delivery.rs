@@ -93,6 +93,8 @@ const REMARKS: usize = 10_000;
 /// The records of deliveries, and those of published events, that a process writes at a time; more are
 /// lost.
 const RECORDS: usize = 64;
+/// How often there is a line about uses that were not counted.
+const UNCOUNTED_EVERY: Duration = Duration::from_secs(60);
 /// The longest write of a record.
 const RECORD_LIMIT: Duration = Duration::from_secs(5);
 
@@ -934,6 +936,26 @@ fn write<P: Send + 'static>(
     });
 }
 
+/// The uses that were not counted. Apps decide how often that happens, so there is one line for many.
+#[derive(Default)]
+struct Uncounted {
+    n: u64,
+    said: Option<Instant>,
+}
+
+impl Uncounted {
+    /// One more. How many to write a line about now, if it is time.
+    fn add(&mut self, now: Instant) -> Option<u64> {
+        self.n += 1;
+        let early = |at: Instant| now.duration_since(at) < UNCOUNTED_EVERY;
+        if self.said.is_some_and(early) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.n))
+    }
+}
+
 /// Counts one in a meter of events of `app`, which pays for it.
 pub(crate) async fn meter_events(s: &Services, tenant: TenantId, app: NodeId, meter: Meter) {
     let event = UsageEvent {
@@ -946,8 +968,13 @@ pub(crate) async fn meter_events(s: &Services, tenant: TenantId, app: NodeId, me
         at: crate::now(),
     };
     if let Err(e) = s.apps.usage().record(event).await {
-        tracing::error!(target: "ruum::app_events", %tenant, %app, meter = meter.as_str(), error = %e,
-            "the use of events is not counted");
+        static UNCOUNTED: Mutex<Uncounted> = Mutex::new(Uncounted { n: 0, said: None });
+        let mut uncounted = UNCOUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(uses) = uncounted.add(Instant::now()) {
+            // The names and the error are those of the last one.
+            tracing::error!(target: "ruum::app_events", uses, %tenant, %app, meter = meter.as_str(),
+                error = %e, "the use of events is not counted");
+        }
     }
 }
 
@@ -973,4 +1000,18 @@ pub(crate) fn record_accepted(s: &Services, c: &Caller, topic: &str, event: Uuid
     };
     let place = PLACES.try_acquire().ok();
     write(s, source, vec![record], place, Remarks::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_uses_that_are_not_counted_give_one_line_a_minute() {
+        let (mut u, began) = (Uncounted::default(), Instant::now());
+        let lines: Vec<u64> = (0..=120_000)
+            .filter_map(|ms| u.add(began + Duration::from_millis(ms)))
+            .collect();
+        assert_eq!(lines, [1, 60_000, 60_000], "each is in one line");
+    }
 }

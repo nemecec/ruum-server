@@ -1,6 +1,8 @@
-//! The lists and actions of [`crate::apps::events::resend`] on Postgres. An action takes its locks in the
-//! order of the docs of `apps::events`: the usage row, the row of the app's windows, the subscription, its
-//! deliveries, their events.
+//! The lists and actions of [`crate::apps::events::resend`] on Postgres. An action first searches without a
+//! lock, so a call that sends and deletes nothing holds up no publish of the space. Only one that has
+//! something to do takes its locks, in the order of the docs of `apps::events`: the usage row, the row of
+//! the app's windows, the subscription, its deliveries, their events. Then it looks again, because what it
+//! found can have changed.
 
 use super::super::resend::{
     Acted, Action, BindingStart, DeliveryRow, Letters, ListedState, MAX_LETTERS, MAX_REPLAY,
@@ -14,7 +16,7 @@ use crate::sharing::rules::{id_cursor, parse_id_cursor};
 /// for 10,000.
 const REPLAY_ROOM_TRIES: u32 = 24;
 
-/// The locked subscription of an action.
+/// The subscription of an action.
 struct Target {
     active: bool,
     /// Events from before it are not sent again ([`sendable_since`]).
@@ -24,12 +26,50 @@ struct Target {
     now: OffsetDateTime,
 }
 
-/// What an action holds under its locks: the bytes that the tenant stores, and the window of what the people
-/// of the app send again.
-struct Usage {
-    stored: i64,
-    app: NodeId,
-    window: (OffsetDateTime, u32),
+/// What an action takes: dead letters, or the events of a replay.
+struct Picked {
+    ids: Vec<Uuid>,
+    /// `all` left others.
+    more: bool,
+}
+
+/// The subscription `$2` of the app `$3`.
+macro_rules! target {
+    () => {
+        "select state = 'active' as active, active_since, app_node_id, binding, topic, \
+                target_node_id, api, scopes, waiting, clock_timestamp() as now \
+         from app_event_subscriptions where tenant_id = $1 and id = $2 and app_node_id = $3"
+    };
+}
+
+/// See [`letters_of`].
+macro_rules! letters {
+    () => {
+        "select d.id from app_event_deliveries d \
+         join app_events e on e.tenant_id = $1 and e.id = d.event_id \
+         where d.tenant_id = $1 and d.subscription_id = $2 and d.state = 'dead' \
+           and ($3::uuid[] is null or d.id = any($3)) \
+           and ($4::timestamptz is null or (e.published_at >= $4 and e.scope = any($5))) \
+         order by e.published_at, d.id limit $6"
+    };
+}
+
+/// See [`replayable`]. The subscription is no condition of the inner search: with old statistics Postgres
+/// would then read all deliveries of the subscription for each event, not the few of the event.
+macro_rules! replayable {
+    ($only:literal) => {
+        concat!(
+            "select e.id from app_events e cross join lateral \
+                 (select array_agg(d.state) filter (where d.subscription_id = $2) as states \
+                  from app_event_deliveries d where d.tenant_id = $1 and d.event_id = e.id) x \
+             where e.tenant_id = $1 and e.content is not null \
+               and e.published_at >= $3 and e.published_at <= $4 and e.scope = any($5) \
+               and 'delivered' = any(x.states) \
+               and not x.states && array['waiting', 'leased', 'dead'] ",
+            $only,
+            " order by e.published_at, e.id limit $6"
+        )
+    };
 }
 
 fn sum(row: &PgRow) -> Result<u32> {
@@ -229,90 +269,188 @@ impl PgEventStore {
             _ => 0,
         };
         let mut tx = self.tenant(tenant).await?;
-        // A count waits for nobody and holds up no publish.
-        let usage = if dry_run {
-            None
-        } else {
-            let (stored, _, _) = lock_usage(&mut tx, tenant).await?;
-            let window: Option<(OffsetDateTime, i32)> = sqlx::query_as(
-                "select resend_at, resend_count from app_event_rates \
-                 where tenant_id = $1 and app_node_id = $2 for no key update",
-            )
-            .bind(tenant)
-            .bind(app)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let never = (OffsetDateTime::UNIX_EPOCH, 0);
-            let window = window.map_or(never, |(at, n)| (at, n as u32));
-            Some(Usage {
-                stored,
-                app,
-                window,
-            })
+        // Without a lock: it waits for nobody and holds up no publish.
+        let Some(sub) = target(&mut tx, tenant, app, subscription, starts, false).await? else {
+            return Ok(Acted::NoSubscription);
         };
-        let row = sqlx::query(if dry_run {
-            "select state = 'active' as active, active_since, app_node_id, binding, topic, \
-                    target_node_id, api, scopes, waiting, clock_timestamp() as now \
-             from app_event_subscriptions where tenant_id = $1 and id = $2 and app_node_id = $3"
-        } else {
-            "select state = 'active' as active, active_since, app_node_id, binding, topic, \
-                    target_node_id, api, scopes, waiting, clock_timestamp() as now \
-             from app_event_subscriptions where tenant_id = $1 and id = $2 and app_node_id = $3 \
-             for no key update"
-        })
+        let window = window_of(&mut tx, tenant, app, false).await?;
+        let first = pick(
+            &mut tx,
+            tenant,
+            subscription,
+            action,
+            &sub,
+            window,
+            limits,
+            None,
+        );
+        let first = match first.await? {
+            Ok(picked) => picked,
+            Err(answer) => return Ok(answer),
+        };
+        if dry_run {
+            return Ok(Acted::Done {
+                count: first.ids.len() as u32,
+                more: false,
+            });
+        }
+
+        let (stored, _, _) = lock_usage(&mut tx, tenant).await?;
+        let window = window_of(&mut tx, tenant, app, true).await?;
+        let Some(sub) = target(&mut tx, tenant, app, subscription, starts, true).await? else {
+            return Ok(Acted::NoSubscription);
+        };
+        let again = pick(
+            &mut tx,
+            tenant,
+            subscription,
+            action,
+            &sub,
+            window,
+            limits,
+            Some(&first.ids),
+        );
+        let Picked { ids, more } = match again.await? {
+            Ok(picked) => picked,
+            Err(answer) => return Ok(answer),
+        };
+        let count = ids.len() as u32;
+        if !matches!(action, Action::Discard(_)) {
+            match count_many(window, resend_cap(limits), sub.now, count) {
+                Ok(window) => store_window(&mut tx, tenant, app, window).await?,
+                Err(wait) => return Ok(Acted::RateLimited(wait)),
+            }
+        }
+        match action {
+            Action::Discard(_) => discard(&mut tx, tenant, &ids).await?,
+            Action::Redeliver(_) => {
+                redeliver(&mut tx, tenant, subscription, &ids, sub.now).await?;
+            }
+            Action::Replay { .. } => {
+                if !replay(&mut tx, tenant, subscription, &ids, sub.now, stored, cap).await? {
+                    return Ok(Acted::StorageFull);
+                }
+            }
+        }
+        let entry = entry_of(app, subscription, action, count)?;
+        crate::journal::postgres::append(&mut tx, ctx, entry).await?;
+        tx.commit().await?;
+        Ok(Acted::Done { count, more })
+    }
+}
+
+/// The subscription, when it is the app's. `lock`: for the rest of the transaction.
+async fn target(
+    tx: &mut Tx,
+    tenant: TenantId,
+    app: NodeId,
+    subscription: Uuid,
+    starts: &[BindingStart],
+    lock: bool,
+) -> Result<Option<Target>> {
+    let sql = if lock {
+        concat!(target!(), " for no key update")
+    } else {
+        target!()
+    };
+    let row = sqlx::query(sql)
         .bind(tenant)
         .bind(subscription)
         .bind(app)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        let Some(row) = row else {
-            return Ok(Acted::NoSubscription);
-        };
-        let sub = Target {
-            active: row.try_get("active")?,
-            since: sendable_since(
-                row.try_get("active_since")?,
-                &subscription_of(&row)?.1,
-                starts,
-            ),
-            scopes: row.try_get("scopes")?,
-            waiting: unsigned(&row, "waiting")?,
-            now: row.try_get("now")?,
-        };
-        if !sub.active && !matches!(action, Action::Discard(_)) {
-            return Ok(Acted::Ended);
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Target {
+        active: row.try_get("active")?,
+        since: sendable_since(
+            row.try_get("active_since")?,
+            &subscription_of(&row)?.1,
+            starts,
+        ),
+        scopes: row.try_get("scopes")?,
+        waiting: unsigned(&row, "waiting")?,
+        now: row.try_get("now")?,
+    }))
+}
+
+/// The window of what the people of the app send again.
+async fn window_of(
+    tx: &mut Tx,
+    tenant: TenantId,
+    app: NodeId,
+    lock: bool,
+) -> Result<(OffsetDateTime, u32)> {
+    let sql = if lock {
+        "select resend_at, resend_count from app_event_rates \
+         where tenant_id = $1 and app_node_id = $2 for no key update"
+    } else {
+        "select resend_at, resend_count from app_event_rates \
+         where tenant_id = $1 and app_node_id = $2"
+    };
+    let window: Option<(OffsetDateTime, i32)> = sqlx::query_as(sql)
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(window.map_or((OffsetDateTime::UNIX_EPOCH, 0), |(at, n)| (at, n as u32)))
+}
+
+/// What the action takes, or its answer when it changes nothing. `found`: what the search without a lock
+/// found. With it the rows are locked, and a replay looks only at those events, so its work under the locks
+/// is bounded by what it sends, not by what the space stores.
+#[allow(clippy::too_many_arguments)]
+async fn pick(
+    tx: &mut Tx,
+    tenant: TenantId,
+    subscription: Uuid,
+    action: &Action,
+    sub: &Target,
+    window: (OffsetDateTime, u32),
+    limits: &EventLimits,
+    found: Option<&[Uuid]>,
+) -> Result<std::result::Result<Picked, Acted>> {
+    if !matches!(action, Action::Discard(_)) {
+        if !sub.active {
+            return Ok(Err(Acted::Ended));
         }
-        let acted = match action {
-            Action::Discard(letters) => discard(&mut tx, tenant, subscription, letters).await?,
-            Action::Redeliver(letters) => {
-                redeliver(&mut tx, tenant, subscription, letters, &sub, usage, limits).await?
-            }
-            Action::Replay { from, to, .. } => {
-                let range = (*from, *to);
-                replay(
-                    &mut tx,
-                    tenant,
-                    subscription,
-                    range,
-                    &sub,
-                    usage,
-                    limits,
-                    cap,
-                )
-                .await?
-            }
-        };
-        if let Acted::Done {
-            count: count @ 1.., ..
-        } = acted
-            && !dry_run
-        {
-            let entry = entry_of(app, subscription, action, count)?;
-            crate::journal::postgres::append(&mut tx, ctx, entry).await?;
-            tx.commit().await?;
+        // Before the search: of many calls at the same time only the first searches under the locks.
+        if let Err(wait) = count_many(window, resend_cap(limits), sub.now, 0) {
+            return Ok(Err(Acted::RateLimited(wait)));
         }
-        Ok(acted)
     }
+    let lock = found.is_some();
+    let mut ids = match action {
+        Action::Discard(letters) => {
+            letters_of(tx, tenant, subscription, letters, None, lock).await?
+        }
+        Action::Redeliver(letters) => {
+            letters_of(tx, tenant, subscription, letters, Some(sub), lock).await?
+        }
+        Action::Replay { from, to, .. } => {
+            replayable(tx, tenant, subscription, (*from, *to), sub, found).await?
+        }
+    };
+    let n = ids.len();
+    if n == 0 {
+        return Ok(Err(Acted::Done {
+            count: 0,
+            more: false,
+        }));
+    }
+    let free = limits.waiting.saturating_sub(sub.waiting) as usize;
+    let fit = match action {
+        Action::Discard(_) => Some(n.min(MAX_LETTERS)),
+        Action::Redeliver(letters) => fits(letters, n, free),
+        Action::Replay { .. } if n > MAX_REPLAY => return Ok(Err(Acted::TooMany)),
+        Action::Replay { dry_run, .. } => (*dry_run || n <= free).then_some(n),
+    };
+    let Some(fit) = fit else {
+        return Ok(Err(Acted::BacklogFull));
+    };
+    ids.truncate(fit);
+    Ok(Ok(Picked { ids, more: fit < n }))
 }
 
 /// The chosen dead letters, the oldest events first, at most one more than [`MAX_LETTERS`]. `sendable`: only
@@ -323,47 +461,66 @@ async fn letters_of(
     subscription: Uuid,
     letters: &Letters,
     sendable: Option<&Target>,
+    lock: bool,
 ) -> Result<Vec<Uuid>> {
     let since = sendable.map(|s| s.since.max(s.now - RESEND_AGE));
-    let ids = sqlx::query_scalar(
-        "select d.id from app_event_deliveries d \
-         join app_events e on e.tenant_id = $1 and e.id = d.event_id \
-         where d.tenant_id = $1 and d.subscription_id = $2 and d.state = 'dead' \
-           and ($3::uuid[] is null or d.id = any($3)) \
-           and ($4::timestamptz is null or (e.published_at >= $4 and e.scope = any($5))) \
-         order by e.published_at, d.id limit $6 for update of d",
-    )
-    .bind(tenant)
-    .bind(subscription)
-    .bind(letters.ids())
-    .bind(since)
-    .bind(sendable.map_or(&[][..], |s| &s.scopes))
-    .bind(MAX_LETTERS as i64 + 1)
-    .fetch_all(&mut **tx)
-    .await?;
+    let sql = if lock {
+        concat!(letters!(), " for update of d")
+    } else {
+        letters!()
+    };
+    let ids = sqlx::query_scalar(sql)
+        .bind(tenant)
+        .bind(subscription)
+        .bind(letters.ids())
+        .bind(since)
+        .bind(sendable.map_or(&[][..], |s| &s.scopes))
+        .bind(MAX_LETTERS as i64 + 1)
+        .fetch_all(&mut **tx)
+        .await?;
     Ok(ids)
 }
 
-async fn discard(
+/// The events that a replay sends, the oldest first, at most one more than [`MAX_REPLAY`]. `found`: only
+/// those of them.
+async fn replayable(
     tx: &mut Tx,
     tenant: TenantId,
     subscription: Uuid,
-    letters: &Letters,
-) -> Result<Acted> {
-    let mut ids = letters_of(tx, tenant, subscription, letters, None).await?;
-    let more = ids.len() > MAX_LETTERS;
-    ids.truncate(MAX_LETTERS);
+    (from, to): (OffsetDateTime, OffsetDateTime),
+    sub: &Target,
+    found: Option<&[Uuid]>,
+) -> Result<Vec<Uuid>> {
+    let since = from.max(sub.since).max(sub.now - EVENT_KEPT);
+    let query = match found {
+        None => sqlx::query_scalar(replayable!("")),
+        Some(_) => sqlx::query_scalar(replayable!("and e.id = any($7)")),
+    };
+    let query = query
+        .bind(tenant)
+        .bind(subscription)
+        .bind(since)
+        .bind(to)
+        .bind(&sub.scopes)
+        .bind(MAX_REPLAY as i64 + 1);
+    let query = match found {
+        None => query,
+        Some(ids) => query.bind(ids),
+    };
+    Ok(query.fetch_all(&mut **tx).await?)
+}
+
+async fn discard(tx: &mut Tx, tenant: TenantId, letters: &[Uuid]) -> Result<()> {
     let events: Vec<Uuid> = sqlx::query_scalar(
         "delete from app_event_deliveries where tenant_id = $1 and id = any($2) returning event_id",
     )
     .bind(tenant)
-    .bind(&ids)
+    .bind(letters)
     .fetch_all(&mut **tx)
     .await?;
-    let count = events.len() as u32;
+    let bytes = ROW_BYTES * events.len() as i64;
     close_events(tx, tenant, events).await?;
-    free_bytes(tx, tenant, ROW_BYTES * i64::from(count)).await?;
-    Ok(Acted::Done { count, more })
+    free_bytes(tx, tenant, bytes).await
 }
 
 /// Stores the window of what the people of the app send again. The windows of new events are not touched.
@@ -402,97 +559,33 @@ async fn redeliver(
     tx: &mut Tx,
     tenant: TenantId,
     subscription: Uuid,
-    letters: &Letters,
-    sub: &Target,
-    usage: Option<Usage>,
-    limits: &EventLimits,
-) -> Result<Acted> {
-    let mut ids = letters_of(tx, tenant, subscription, letters, Some(sub)).await?;
-    let found = ids.len();
-    let (Some(usage), 1..) = (usage, found) else {
-        return Ok(Acted::Done {
-            count: 0,
-            more: false,
-        });
-    };
-    let free = limits.waiting.saturating_sub(sub.waiting) as usize;
-    let n = match fits(letters, found, free) {
-        Some(n) => n,
-        None => return Ok(Acted::BacklogFull),
-    };
-    ids.truncate(n);
-    let window = match count_many(usage.window, resend_cap(limits), sub.now, n as u32) {
-        Ok(w) => w,
-        Err(wait) => return Ok(Acted::RateLimited(wait)),
-    };
+    letters: &[Uuid],
+    now: OffsetDateTime,
+) -> Result<()> {
     sqlx::query(
         "update app_event_deliveries set state = 'waiting', attempts = 0, reason = null, \
                 last_status = null, finished_at = null, next_try = $3, queued_at = $3 \
          where tenant_id = $1 and id = any($2)",
     )
     .bind(tenant)
-    .bind(&ids)
-    .bind(sub.now)
+    .bind(letters)
+    .bind(now)
     .execute(&mut **tx)
     .await?;
-    add_waiting(tx, tenant, subscription, n as u32).await?;
-    store_window(tx, tenant, usage.app, window).await?;
-    Ok(Acted::Done {
-        count: n as u32,
-        more: n < found,
-    })
+    add_waiting(tx, tenant, subscription, letters.len() as u32).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whether the storage of the tenant had room. If not, the caller ends the transaction.
 async fn replay(
     tx: &mut Tx,
     tenant: TenantId,
     subscription: Uuid,
-    (from, to): (OffsetDateTime, OffsetDateTime),
-    sub: &Target,
-    usage: Option<Usage>,
-    limits: &EventLimits,
+    events: &[Uuid],
+    now: OffsetDateTime,
+    stored: i64,
     cap: i64,
-) -> Result<Acted> {
-    let since = from.max(sub.since).max(sub.now - EVENT_KEPT);
-    // The subscription is no condition of the inner search: with old statistics Postgres would then read all
-    // deliveries of the subscription for each event, not the few of the event.
-    let events: Vec<Uuid> = sqlx::query_scalar(
-        "select e.id from app_events e cross join lateral \
-             (select array_agg(d.state) filter (where d.subscription_id = $2) as states \
-              from app_event_deliveries d where d.tenant_id = $1 and d.event_id = e.id) x \
-         where e.tenant_id = $1 and e.content is not null \
-           and e.published_at >= $3 and e.published_at <= $4 and e.scope = any($5) \
-           and 'delivered' = any(x.states) \
-           and not x.states && array['waiting', 'leased', 'dead'] \
-         order by e.published_at, e.id limit $6",
-    )
-    .bind(tenant)
-    .bind(subscription)
-    .bind(since)
-    .bind(to)
-    .bind(&sub.scopes)
-    .bind(MAX_REPLAY as i64 + 1)
-    .fetch_all(&mut **tx)
-    .await?;
+) -> Result<bool> {
     let n = events.len() as u32;
-    if events.len() > MAX_REPLAY {
-        return Ok(Acted::TooMany);
-    }
-    let done = Acted::Done {
-        count: n,
-        more: false,
-    };
-    let (Some(usage), 1..) = (usage, n) else {
-        return Ok(done);
-    };
-    if n > limits.waiting.saturating_sub(sub.waiting) {
-        return Ok(Acted::BacklogFull);
-    }
-    let window = match count_many(usage.window, resend_cap(limits), sub.now, n) {
-        Ok(w) => w,
-        Err(wait) => return Ok(Acted::RateLimited(wait)),
-    };
     let ids: Vec<Uuid> = events.iter().map(|_| Uuid::now_v7()).collect();
     sqlx::query(
         "insert into app_event_deliveries (tenant_id, id, subscription_id, event_id, replay, next_try, \
@@ -502,25 +595,25 @@ async fn replay(
     .bind(tenant)
     .bind(subscription)
     .bind(&ids)
-    .bind(&events)
-    .bind(sub.now)
+    .bind(events)
+    .bind(now)
     .execute(&mut **tx)
     .await?;
     add_waiting(tx, tenant, subscription, n).await?;
     // Before the look for room, which takes only events that nobody waits for.
     sqlx::query("update app_events set open = open + 1 where tenant_id = $1 and id = any($2)")
         .bind(tenant)
-        .bind(&events)
+        .bind(events)
         .execute(&mut **tx)
         .await?;
     let cost = ROW_BYTES * i64::from(n);
-    let need = usage.stored + cost - cap;
+    let need = stored + cost - cap;
     let mut freed = 0;
     for _ in 0..REPLAY_ROOM_TRIES {
         if freed >= need {
             break;
         }
-        let chosen = PgEventStore::choose_room(tx, tenant, need - freed, sub.now).await?;
+        let chosen = PgEventStore::choose_room(tx, tenant, need - freed, now).await?;
         if chosen.freed == 0 {
             break;
         }
@@ -529,10 +622,9 @@ async fn replay(
     }
     // The rule of a publish. Nothing of this transaction stays when it does not fit.
     if room(need, cost, freed, false) == Room::Full {
-        return Ok(Acted::StorageFull);
+        return Ok(false);
     }
-    store_window(tx, tenant, usage.app, window).await?;
     free_bytes(tx, tenant, freed - cost).await?;
-    warn_when_filling(tenant, usage.stored, usage.stored + cost - freed, cap);
-    Ok(done)
+    warn_when_filling(tenant, stored, stored + cost - freed, cap);
+    Ok(true)
 }

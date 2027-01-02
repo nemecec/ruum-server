@@ -190,26 +190,129 @@ async fn person(pool: &sqlx::PgPool, t: TenantId, role: &str, confirmed: bool) -
     email
 }
 
-/// The owners and admins of a space hear that its storage fills up: once a week, nobody else, and only with an
-/// address that is theirs.
+/// Gives the tenant events of its first app with one delivery each in `state`, which take `bytes`.
+async fn fill(pool: &sqlx::PgPool, t: TenantId, bytes: i64, state: &str) {
+    const EACH: i64 = 100_000;
+    let mut tx = system(pool).await;
+    let n = bytes / EACH;
+    // The first event has what is left over.
+    let sql = "with s as (select id, target_app_id from app_event_subscriptions where tenant_id = $1), \
+         e as (insert into app_events (tenant_id, id, source_app_id, topic, scope, content, bytes, \
+                 content_hash, subscribers, open, published_at) \
+             select $1, gen_random_uuid(), s.target_app_id, $2, $3, \
+                 convert_to(repeat('x', x.size), 'UTF8'), x.size, decode(repeat('01', 32), 'hex'), 1, \
+                 case when $4 = 'delivered' then 0 else 1 end, clock_timestamp() \
+             from s, (select ($6::bigint - 1024 + case when i = 1 then $7::bigint else 0 end)::int as size \
+                      from generate_series(1, $5) i) x returning id), \
+         d as (insert into app_event_deliveries (tenant_id, id, subscription_id, event_id, state, \
+                 next_try, queued_at, finished_at) \
+             select $1, gen_random_uuid(), s.id, e.id, $4, now(), now(), \
+                 case when $4 <> 'waiting' then now() end from s, e), \
+         w as (update app_event_subscriptions set waiting = waiting + $5 \
+             where tenant_id = $1 and $4 = 'waiting') \
+         insert into app_event_usage as u (tenant_id, stored_bytes) values ($1, $5 * $6 + $7) \
+         on conflict (tenant_id) do update set stored_bytes = u.stored_bytes + excluded.stored_bytes";
+    sqlx::query(sql)
+        .bind(t)
+        .bind(TOPIC)
+        .bind(SCOPE)
+        .bind(state)
+        .bind(n as i32)
+        .bind(EACH)
+        .bind(bytes % EACH)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A space on the free plan, where one app listens to another.
+async fn free_space(h: &Pair, pool: &sqlx::PgPool) -> TenantId {
+    let (t, u) = h.tenant().await;
+    let [shop, app] = h.apps(t, u).await;
+    h.subscribe(t, shop, &[app], TOPIC).await;
+    let mut tx = system(pool).await;
+    sqlx::query("update tenants set plan = 'free' where id = $1")
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    t
+}
+
+/// Only what no publish can free counts: a space full of delivered events is well, and hears nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_space_full_of_delivered_events_hears_nothing(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let cap = EventLimits::of(Plan::Free).bytes(0);
+    let t = free_space(&h, &pool).await;
+    person(&pool, t, "owner", true).await;
+    fill(&pool, t, cap / 2, "delivered").await;
+    fill(&pool, t, cap / 2, "waiting").await;
+    assert_eq!(h.seen(t).await.stored, cap);
+    assert_eq!(h.a.warn_filling().await.unwrap(), 0);
+    // Waiting events and dead letters count together.
+    fill(&pool, t, nearly(cap) - cap / 2 - 1, "dead").await;
+    h.seen(t).await;
+    assert_eq!(h.a.warn_filling().await.unwrap(), 0);
+    let mut tx = system(&pool).await;
+    sqlx::query(
+        "with s as (select id from app_event_subscriptions where tenant_id = $1), \
+              u as (update app_event_usage set stored_bytes = stored_bytes + 512 where tenant_id = $1) \
+         insert into app_event_deliveries (tenant_id, id, subscription_id, seq, state, next_try, \
+                 queued_at, finished_at) \
+         select $1, gen_random_uuid(), s.id, 7, 'dead', now(), now(), now() from s",
+    )
+    .bind(t)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    h.seen(t).await;
+    assert_eq!(h.a.warn_filling().await.unwrap(), 1);
+}
+
+/// When nobody of the space has an address, it is asked again the next day, not the next week.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_space_without_an_address_is_asked_again_the_next_day(pool: sqlx::PgPool) {
+    let h = postgres(&pool);
+    let t = free_space(&h, &pool).await;
+    fill(&pool, t, EventLimits::of(Plan::Free).bytes(0), "dead").await;
+    person(&pool, t, "owner", false).await;
+    assert_eq!(h.a.warn_filling().await.unwrap(), 0);
+    person(&pool, t, "owner", true).await;
+    for (wait, told) in [(DAY - MINUTE, 0), (MINUTE, 1)] {
+        told_ago(&pool, wait).await;
+        assert_eq!(h.a.warn_filling().await.unwrap(), told, "{wait:?}");
+    }
+}
+
+/// Lets `wait` go by since the last mails.
+async fn told_ago(pool: &sqlx::PgPool, wait: Duration) {
+    let mut tx = system(pool).await;
+    sqlx::query("update app_event_usage set warned_at = warned_at - make_interval(secs => $1)")
+        .bind(wait.as_secs_f64())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The owners and admins of a space hear that events which nobody took fill its storage: once a week, nobody
+/// else, and only with an address that is theirs.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_a_full_space_tells_the_people_who_run_it(pool: sqlx::PgPool) {
     let h = postgres(&pool);
-    let cap = EventLimits::of(Plan::Team).bytes(0);
+    let cap = EventLimits::of(Plan::Free).bytes(0);
     let mut people = Vec::new();
     for share in [nearly(cap) - 1, nearly(cap)] {
-        let (t, _) = h.tenant().await;
+        let t = free_space(&h, &pool).await;
         people.push((t, person(&pool, t, "owner", true).await));
         person(&pool, t, "member", true).await;
         person(&pool, t, "admin", false).await;
-        let mut tx = system(&pool).await;
-        sqlx::query("insert into app_event_usage (tenant_id, stored_bytes) values ($1, $2)")
-            .bind(t)
-            .bind(share)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        fill(&pool, t, share, "dead").await;
+        assert_eq!(h.seen(t).await.stored, share);
     }
     let (full, owner) = people.remove(1);
     let admin = person(&pool, full, "admin", true).await;
@@ -238,13 +341,7 @@ async fn postgres_a_full_space_tells_the_people_who_run_it(pool: sqlx::PgPool) {
     assert!(mail.body.contains("80 %"), "{}", mail.body);
 
     for (wait, told) in [(WARN_EVERY - MINUTE, 0), (MINUTE, 1)] {
-        let mut tx = system(&pool).await;
-        sqlx::query("update app_event_usage set warned_at = warned_at - make_interval(secs => $1)")
-            .bind(wait.as_secs_f64())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        told_ago(&pool, wait).await;
         assert_eq!(h.a.warn_filling().await.unwrap(), told, "{wait:?}");
     }
 }
