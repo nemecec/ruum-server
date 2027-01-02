@@ -4,7 +4,9 @@
 > **Card W-3d of this proposal is built (run 54), with two changed rules.** A pass proves a release only when its reason
 > is `clean`, not null: a server of an older release writes null also when the setting is off. A rollback does not take over
 > the proof of the release that it copies, because a person can go back across a migration.
-> **Cards C-W3C, W-3s and W-3e are built (run 59).** Open: W-3f1, W-3f2 and U-W3C. "5 people in the hour before" is
+> **Card W-3f1 is built, off by default** (`RUUM_APP_START_CHECK`; `docs/STEP3.md`, "The start check"). Two rules are added: the
+> check starts nothing beside an instance that the slot does not name, and a replaced crash is kept for the watcher.
+> **Cards C-W3C, W-3s and W-3e are built (run 59).** Open: W-3f2 and U-W3C. "5 people in the hour before" is
 > built as 5 people in one slot of one gateway (15 minutes) of that hour, because a sum would count one person several times.
 > `docs/DESIGN.md` and `docs/STEP3.md` win where they differ. Card IDs are placeholders and numbers are first guesses.
 > "Panel" files are the working files of the agents and are not in this repository. The steps that show how an

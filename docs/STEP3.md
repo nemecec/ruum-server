@@ -1380,6 +1380,35 @@ then given up as `rollback_blocked` with an issue). A change of `auto_rollback` 
 conflict` with `retry_after` after 30 seconds. Accepted limits and numbers: backlog W3C-D1,
 W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the core pool").
 
+**The start check (card W-3f1, off by default: `RUUM_APP_START_CHECK=on`; `apps/rollback/check.rs`,
+`apps/sandboxes/check.rs`).** After a publish that is watched, Ruum tries whether the new live version starts, and
+records what it found on the watch (`check_starts`, `check_failures`, `check_result`, `check_at`, migration 0111).
+**The record decides nothing**: no rollback, no suggestion, and no answer shows it. The log has one line per check
+with the result and a fixed code. Numbers are provisional.
+
+- **No start** for a static app and for an app without bindings (its publish started the image already): `ok`. A live
+  instance that runs and stays healthy for 10 s is `ok` too. While a live instance starts, sleeps or is not healthy
+  yet, or another start holds the slot, the check waits for the next tick: nothing starts beside it.
+- **Else Ruum starts the live instance itself**, 5 s after the publish at the earliest. It claims the shared slot as a
+  visitor's request does and **keeps the claim**, renewed while the start runs, until the app was healthy for 10 s.
+  Until then visitors get the page "starting"; after it the same instance serves them. On any other result the
+  instance is stopped and the slot is free again.
+- `failed` is only what the app did: it ended by itself, or its health check fails, while its databases answer.
+  Everything else is `unknown`: no free place in the space, a usage cap, a missing image, a runtime or a store that does not
+  answer, an instance that the platform ended, live bindings that are not written yet, or no verdict within the health
+  timeout of the app plus 70 s.
+- At most 6 starts per watch, 30 s apart. The check ends after an `ok` or after two failures in a row. A start is counted
+  before it begins. A check that loses the slot or the watch, whose app goes to the trash or gets a newer version, or whose
+  server stops, ends without a result and stops its instance. What a server that died leaves is stopped by the next start
+  through the slot.
+- It needs a sandbox place of the space and no build slot, so a publish is never refused because of it. An app that
+  asks for its automatic rollback to be off is not checked.
+- **For app authors:** with the setting on, an app with bindings starts once after each publish, also without a
+  visitor, and keeps its place until it goes to sleep.
+
+A request that waits for a start held by another process gets "starting" also when that start takes longer than one
+minute (before: "not running"). This holds with the setting off too.
+
 **Where it goes back to, and on what evidence (card W-3d, decision 0011-3)**:
 
 - **Only people with an error of the app are proof (card W-3e).** The gateway counts in each slot the people
@@ -1413,7 +1442,7 @@ W3C-D2, P-210. The database ends a write that gets no answer (see "Limits of the
   the release passes as `clean`; otherwise one crash anywhere in the window would keep the release unproven.
   A crash shortly before the end can still do that, on the safe side: live, unproven, with an issue. The
   cost: a release that crashes now and then, but runs at the last reading, counts as proven. The start check
-  that can prove "it does not start" is not built yet (cards W-3f1 and W-3f2, backlog T-457).
+  (below) only records whether a version starts; the rollback that uses its record is not built (card W-3f2, backlog T-457).
 - **The target is the newest proven release** before the live one that was live in the 24 hours before the
   publish, not simply the one before. A release is proven when its watch passed with the setting on
   (`reason` = `clean`), or when it has no watch (a first publish or a rollback) and was live for 24 hours.
