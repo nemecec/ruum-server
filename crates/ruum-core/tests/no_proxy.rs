@@ -1,14 +1,17 @@
 //! Core HTTP clients that carry credentials never honour proxy variables of the environment
 //! (backlog S-81): SpiceDB (preshared key), the telemetry store (Collector bearer token),
-//! OpenBao (Vault token) and OIDC (authorization code, PKCE verifier, client secret).
+//! OpenBao (Vault token), OIDC (authorization code, PKCE verifier, client secret) and the blob
+//! store (the files of every tenant; backlog T-563).
 //!
 //! The workspace forbids `unsafe`, so a test cannot set `HTTP_PROXY` in its own process. Each
 //! test runs this binary again as a child with `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set
 //! and `NO_PROXY` removed. The child checks that its call reached the fake server directly; the
 //! parent checks that the proxy got no connection.
 
+use object_store::ObjectStoreExt as _;
 use ruum_core::TenantId;
 use ruum_core::authz::spicedb::{SpiceDbAuthz, SpiceDbConfig};
+use ruum_core::blobs::object::S3Settings;
 use ruum_core::identity::oidc::HttpOidcClient;
 use ruum_core::identity::{OidcClient, OidcSettings};
 use ruum_core::privacy::PseudonymKey;
@@ -156,4 +159,29 @@ async fn child_core_clients_reach_their_servers_directly() {
         req.starts_with("GET /.well-known/openid-configuration "),
         "{req}"
     );
+
+    // 5. The blob store: an address, and a name.
+    for host in ["127.0.0.1", "localhost"] {
+        let (base, server) = one_shot_server().await;
+        let store = S3Settings {
+            endpoint: Some(base.replace("127.0.0.1", host)),
+            region: "garage".into(),
+            bucket: "test-bucket".into(),
+            access_key_id: "test-id".into(),
+            secret_access_key: "test-secret".into(),
+            force_path_style: true,
+        }
+        .build()
+        .expect("blob store client");
+        // The client tries an error again; only the first request matters here.
+        let read = tokio::spawn(async move {
+            let _ = store.get(&object_store::path::Path::from("a/b")).await;
+        });
+        let req = tokio::time::timeout(timeout, server)
+            .await
+            .expect("the blob store got no direct request (went to proxy)")
+            .expect("fake blob store");
+        read.abort();
+        assert!(req.starts_with("GET /test-bucket/a/b "), "{req}");
+    }
 }

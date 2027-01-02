@@ -242,7 +242,8 @@ impl S3Settings {
         }
     }
 
-    /// The `object_store` S3 builder of these settings.
+    /// The `object_store` S3 builder of these settings. Only [`Self::build`] makes the
+    /// clients of the server: it also keeps the proxies of the environment away.
     pub fn builder(&self) -> Result<object_store::aws::AmazonS3Builder> {
         let mut b = object_store::aws::AmazonS3Builder::new()
             .with_region(&self.region)
@@ -259,8 +260,16 @@ impl S3Settings {
 
     /// The `object_store` S3 client. Blob writes, static site writes and the links that the
     /// core signs for the gateway (decision 0008-4) all use its bucket URL.
+    ///
+    /// The client never uses a proxy of the environment (`HTTP_PROXY`, `ALL_PROXY`; backlog S-81,
+    /// T-563). `object_store` has no switch for that, but a proxy of its own takes the place of
+    /// those of the environment, and this one is for no host at all: every name (`*`) and every
+    /// address is excluded. Nothing listens at its address, so a host that the list missed would
+    /// get an error, never a proxy.
     pub fn build(&self) -> Result<object_store::aws::AmazonS3> {
         self.builder()?
+            .with_proxy_url("http://127.0.0.1:9")
+            .with_proxy_excludes("*,0.0.0.0/0,::/0")
             .build()
             .map_err(|e| Error::Internal(format!("S3 settings: {e}")))
     }

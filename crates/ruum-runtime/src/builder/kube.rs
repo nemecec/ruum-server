@@ -1146,7 +1146,9 @@ impl KubeBuilder {
         let un = |what: &str, e: &dyn std::fmt::Display| RuntimeError::Unavailable {
             reason: format!("mirroring the base image ({what}): {e}"),
         };
+        // Never through a proxy of the environment (backlog S-81, T-563).
         let c = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(10))
             .build()

@@ -39,9 +39,10 @@
 //!   closes after it), at most [`Caps::connections`] open connections in all and
 //!   [`Caps::connections_per_peer`] per peer address. With a caller network lookup
 //!   (`crate::caller`; in production the core's `peer/tenant` over the runtime driver's record,
-//!   kept 5 s per address, card RT-GATE) also at most [`Caps::connections_per_tenant`] per
-//!   tenant; the peers the
-//!   lookup does not know share one such share. Who is refused first: a peer at its own cap, then
+//!   kept 5 s per address, with a share of the lookups for each tenant, cards RT-GATE and
+//!   SMALL60) also at most [`Caps::connections_per_tenant`] per tenant; the peers the
+//!   lookup does not know share one such share. The connections that wait for the lookup are
+//!   bounded for each tenant too (`crate::caller::WAITING_PER_TENANT`). Who is refused first: a peer at its own cap, then
 //!   a tenant at its cap (1/8 of the total by default), before any other tenant feels anything;
 //!   at the total cap every new connection is closed, across tenants, until one ends, and no
 //!   tenant holds more than its share of it. Without a lookup (tests and the laptop until card

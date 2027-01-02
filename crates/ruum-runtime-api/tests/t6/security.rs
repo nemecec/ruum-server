@@ -1473,6 +1473,131 @@ async fn one_tenant_share(core: bool) {
     }
 }
 
+/// A driver's record that takes a moment for each answer, as the Kubernetes one does.
+struct SlowBook(MemoryPeerBook);
+
+#[async_trait::async_trait]
+impl PeerBook for SlowBook {
+    async fn peer(&self, peer: IpAddr) -> Result<PeerLookup, ruum_core::runtime::RuntimeError> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.0.peer(peer).await
+    }
+}
+
+/// Backlog T-444: a hundred connections of one space arrive at once, before the core has said
+/// whose address theirs is. They count in that space's share, and a new connection of another
+/// space that comes in the same moment is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_one_tenant_does_not_stop_anothers_new_connection() {
+    let book = Arc::new(SlowBook(MemoryPeerBook::new()));
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            connections_per_tenant: 2,
+            ..Caps::default()
+        }),
+        peers: Some(book.clone() as Arc<dyn PeerBook>),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let b = w.seed_app("globex", "garden", &[]).await.unwrap();
+    for (app, ip) in [(&a, "127.0.0.1"), (&b, "127.0.0.2")] {
+        book.0.record(
+            ip.parse().unwrap(),
+            World::identity(&w.seed(app).unwrap(), Env::Live),
+            InstanceId(Uuid::now_v7()),
+        );
+    }
+    let tb = w.workload_token(&b, Env::Live).await.unwrap();
+    let mut burst = Vec::new();
+    for _ in 0..100 {
+        burst.push(idle_connection(w.runtime, "127.0.0.1").await);
+    }
+    assert_eq!(
+        raw_self(w.runtime, "127.0.0.2", tb.expose()).await,
+        Some(200),
+        "globex during the burst of acme"
+    );
+    let mut open = 0;
+    for c in burst.iter_mut() {
+        open += usize::from(still_open(c).await);
+    }
+    assert_eq!(open, 2, "acme holds its own share and no more");
+}
+
+/// A driver's record that takes long for the addresses of `slow`.
+#[derive(Default)]
+struct SlowFor {
+    book: MemoryPeerBook,
+    slow: std::sync::Mutex<Vec<IpAddr>>,
+}
+
+#[async_trait::async_trait]
+impl PeerBook for SlowFor {
+    async fn peer(&self, peer: IpAddr) -> Result<PeerLookup, ruum_core::runtime::RuntimeError> {
+        if self.slow.lock().unwrap().contains(&peer) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        self.book.peer(peer).await
+    }
+}
+
+/// Card SMALL60: the connections of one space that wait until the core says whose they are do not
+/// fill the listener, whatever the number of its addresses. More of them than the listener takes
+/// in all arrive at once, and a new connection of another space is served meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_that_wait_for_their_space_do_not_fill_the_listener() {
+    use ruum_runtime_api::caller::{TENANT_TTL, WAITING_PER_TENANT};
+    let total = WAITING_PER_TENANT + 44;
+    let book = Arc::new(SlowFor::default());
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            connections: total,
+            connections_per_tenant: 4,
+            ..Caps::default()
+        }),
+        peers: Some(book.clone() as Arc<dyn PeerBook>),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let b = w.seed_app("globex", "garden", &[]).await.unwrap();
+    let of_a = ["127.0.0.1", "127.0.0.3", "127.0.0.4"];
+    for (app, ip) in of_a
+        .map(|ip| (&a, ip))
+        .into_iter()
+        .chain([(&b, "127.0.0.2")])
+    {
+        book.book.record(
+            ip.parse().unwrap(),
+            World::identity(&w.seed(app).unwrap(), Env::Live),
+            InstanceId(Uuid::now_v7()),
+        );
+    }
+    let ta = w.workload_token(&a, Env::Live).await.unwrap();
+    let tb = w.workload_token(&b, Env::Live).await.unwrap();
+    // The addresses of acme are known, and their answers are over.
+    for ip in of_a {
+        assert_eq!(raw_self(w.runtime, ip, ta.expose()).await, Some(200));
+    }
+    tokio::time::sleep(TENANT_TTL).await;
+    *book.slow.lock().unwrap() = of_a.map(|ip| ip.parse().unwrap()).to_vec();
+    let mut burst = Vec::new();
+    for _ in 0..total.div_ceil(of_a.len()) + 5 {
+        for ip in of_a {
+            burst.push(idle_connection(w.runtime, ip).await);
+        }
+    }
+    assert!(burst.len() > total);
+    assert_eq!(
+        raw_self(w.runtime, "127.0.0.2", tb.expose()).await,
+        Some(200),
+        "globex while the connections of acme wait"
+    );
+}
+
 /// Kimi review of run 14, R-3 finding 2: a user token is exchanged once across runtime API
 /// processes (a rolling deploy runs two; a restart forgets the replay set). The core claims the
 /// token's `jti` in its shared store, so the second process gets `401`; a new token of the same
